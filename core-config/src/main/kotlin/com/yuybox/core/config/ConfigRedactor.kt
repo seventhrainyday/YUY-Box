@@ -1,0 +1,99 @@
+package com.yuybox.core.config
+
+import com.yuybox.core.model.AppJson
+import com.yuybox.core.model.PrettyJson
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+/**
+ * 脱敏工具：
+ * - [redactJson] 用于「配置预览」，保留结构但把凭据替换为 ***；
+ * - [redactText] 用于日志/导出文本，覆盖 UUID、分享链接、订阅链接、令牌与长 base64 串。
+ *
+ * 宁可多打码，不可漏凭据。日志出口默认调用 [LogRedactor.redact]。
+ */
+object ConfigRedactor {
+    private val SENSITIVE_KEYS = setOf(
+        "password", "passwd", "pass", "uuid", "private_key", "pre_shared_key",
+        "auth", "auth_str", "token", "secret", "authorization", "proxy-authorization",
+        "cookie", "set-cookie", "plugin_opts", "api_key", "apikey", "access_token",
+        "refresh_token", "session", "session_id",
+    )
+    private val SENSITIVE_HEADER_KEYS = setOf(
+        "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
+    )
+
+    fun redactJson(json: String): String {
+        val root = try {
+            AppJson.parseToJsonElement(json)
+        } catch (t: Throwable) {
+            // 非法 JSON 兜底：按文本规则脱敏，至少不会把凭据原样展示。
+            return redactText(json)
+        }
+        return try {
+            PrettyJson.encodeToString(JsonElement.serializer(), redactElement(root))
+        } catch (t: Throwable) {
+            redactText(json)
+        }
+    }
+
+    private fun redactElement(element: JsonElement, parentKey: String = ""): JsonElement {
+        return when (element) {
+            is JsonObject -> {
+                val out = LinkedHashMap<String, JsonElement>()
+                for ((key, value) in element) {
+                    val lower = key.lowercase()
+                    when {
+                        parentKey == "headers" || parentKey == "extra_headers" ->
+                            if (lower in SENSITIVE_HEADER_KEYS) out[key] = JsonPrimitive("***")
+                            else out[key] = redactElement(value, lower)
+                        lower in SENSITIVE_KEYS -> out[key] = JsonPrimitive("***")
+                        else -> out[key] = redactElement(value, lower)
+                    }
+                }
+                JsonObject(out)
+            }
+            is JsonArray -> JsonArray(element.map { redactElement(it, parentKey) })
+            else -> element
+        }
+    }
+
+    private val UUID_REGEX =
+        Regex("""[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}""")
+    private val LINK_REGEX = Regex(
+        """(?i)\b(ss|ssr|vmess|vless|trojan|hysteria2?|hy2|tuic|anytls|wireguard|wg|socks5?|http|https|ssh|naive\+https|naive\+quic)://[^\s"'<>]+""",
+    )
+    private val JSON_KV_REGEX = Regex(
+        """(?i)("?(?:password|passwd|uuid|token|secret|private_key|pre_shared_key|authorization|cookie|auth_str|auth|plugin_opts)"?\s*[:=]\s*)"[^"]*""",
+    )
+    private val KV_REGEX = Regex(
+        """(?i)\b(password|passwd|token|uuid|secret|private_key|pre_shared_key|authorization|cookie|auth_str|auth|plugin_opts)=([^\s&;"']+)""",
+    )
+    private val BEARER_REGEX = Regex("""(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+""")
+    private val LONG_BLOB_REGEX = Regex("""[A-Za-z0-9+/=_-]{64,}""")
+
+    fun redactText(text: String): String {
+        if (text.isEmpty()) return text
+        var out = UUID_REGEX.replace(text, "[REDACTED-UUID]")
+        out = LINK_REGEX.replace(out) { match ->
+            val full = match.value
+            val scheme = full.substringBefore("://")
+            "$scheme://[REDACTED]"
+        }
+        out = JSON_KV_REGEX.replace(out) { match ->
+            val prefix = match.groupValues[1]
+            val quoted = match.value.contains("\"")
+            if (quoted) "$prefix\"***\"" else "$prefix***"
+        }
+        out = KV_REGEX.replace(out, "$1=***")
+        out = BEARER_REGEX.replace(out, "Bearer ***")
+        out = LONG_BLOB_REGEX.replace(out, "[REDACTED-BLOB]")
+        return out
+    }
+}
+
+object LogRedactor {
+    fun redact(line: String): String = ConfigRedactor.redactText(line)
+}

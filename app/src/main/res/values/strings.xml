@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YUY-Box</string>
+    <string name="shortcut_connect">Toggle proxy</string>
+    <string name="shortcut_import">Import nodes</string>
+    <string name="shortcut_logs">Open logs</string>
+</resources>

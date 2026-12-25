@@ -1,0 +1,673 @@
+package com.yuybox.app.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.yuybox.app.BuildConfig
+import com.yuybox.app.ui.components.BannerTone
+import com.yuybox.app.ui.components.CodeText
+import com.yuybox.app.ui.components.DropdownField
+import com.yuybox.app.ui.components.InfoBanner
+import com.yuybox.app.ui.components.LabeledField
+import com.yuybox.app.ui.components.SectionTitle
+import com.yuybox.app.ui.components.SwitchRow
+import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.ui.state.AppScreen
+import com.yuybox.app.ui.state.MainViewModel
+import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.tr
+import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.LogLevel
+import com.yuybox.core.model.ServiceMode
+import com.yuybox.core.model.ThemeMode
+import com.yuybox.core.model.TunStack
+
+@Composable
+private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+    YuyCard(Modifier.fillMaxWidth()) {
+        Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.height(6.dp))
+        content()
+    }
+}
+
+@Composable
+fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+    var mtuText by remember(ui.settings.tunMtu) { mutableStateOf(ui.settings.tunMtu.toString()) }
+    var portText by remember(ui.settings.localSocksPort) { mutableStateOf(ui.settings.localSocksPort.toString()) }
+    var lanUser by remember(ui.settings.lanUsername) { mutableStateOf(ui.settings.lanUsername) }
+    var lanPass by remember(ui.settings.lanPassword) { mutableStateOf(ui.settings.lanPassword) }
+    var testUrl by remember(ui.settings.testUrl) { mutableStateOf(ui.settings.testUrl) }
+    var timeoutText by remember(ui.settings.testTimeoutMs) { mutableStateOf(ui.settings.testTimeoutMs.toString()) }
+    var concurrencyText by remember(ui.settings.testConcurrency) { mutableStateOf(ui.settings.testConcurrency.toString()) }
+    var intervalText by remember(ui.settings.subscriptionIntervalHours) { mutableStateOf(ui.settings.subscriptionIntervalHours.toString()) }
+    var tunError by remember { mutableStateOf<String?>(null) }
+    var netError by remember { mutableStateOf<String?>(null) }
+    var speedError by remember { mutableStateOf<String?>(null) }
+    var subError by remember { mutableStateOf<String?>(null) }
+    var pinDialogEnable by remember { mutableStateOf<Boolean?>(null) }
+    val mtuErrorMsg = tr("MTU 必须是 1280 到 65535 的整数", "MTU must be 1280..65535")
+    val portErrorMsg = tr("本地入站端口必须是 1 到 65535 的整数", "Port must be 1..65535")
+    val speedUrlErrorMsg = tr("测速地址必须是 http(s) URL", "Test URL must be http(s)")
+    val speedTimeoutErrorMsg = tr("超时必须在 500 到 30000 毫秒之间", "Timeout must be 500..30000 ms")
+    val speedConcurrencyErrorMsg = tr("并发数必须在 1 到 32 之间", "Concurrency must be 1..32")
+    val intervalErrorMsg = tr("订阅更新间隔必须在 1 到 168 小时之间", "Interval must be 1..168 hours")
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "appearance") {
+            SettingsCard(tr("外观", "Appearance")) {
+                DropdownField(
+                    label = tr("主题", "Theme"),
+                    value = ui.settings.themeMode.name,
+                    options = listOf(
+                        ThemeMode.SYSTEM.name to tr("跟随系统", "Follow system"),
+                        ThemeMode.LIGHT.name to tr("浅色", "Light"),
+                        ThemeMode.DARK.name to tr("深色", "Dark"),
+                    ),
+                    onSelect = { viewModel.updateSettings { s -> s.copy(themeMode = ThemeMode.valueOf(it)) } },
+                )
+                Spacer(Modifier.height(6.dp))
+                SwitchRow(
+                    title = tr("动态取色（Android 12+）", "Dynamic color (Android 12+)"),
+                    subtitle = tr("使用系统壁纸配色；关闭后使用 YUY-Box 自有配色", "Use wallpaper colors; off uses YUY-Box colors"),
+                    checked = ui.settings.dynamicColor,
+                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(dynamicColor = checked) } },
+                )
+            }
+        }
+        item(key = "language") {
+            SettingsCard(tr("语言", "Language")) {
+                DropdownField(
+                    label = tr("界面语言", "Interface language"),
+                    value = ui.settings.language,
+                    options = listOf(
+                        "system" to tr("跟随系统", "Follow system"),
+                        "zh" to "中文",
+                        "en" to "English",
+                    ),
+                    onSelect = { viewModel.updateSettings { s -> s.copy(language = it) } },
+                )
+            }
+        }
+        item(key = "service") {
+            SettingsCard(tr("服务模式与网络", "Service & network")) {
+                DropdownField(
+                    label = tr("运行模式", "Service mode"),
+                    value = ui.settings.serviceMode.name,
+                    options = listOf(
+                        ServiceMode.VPN.name to tr("VPN（TUN 全局隧道）", "VPN (TUN tunnel)"),
+                        ServiceMode.PROXY_ONLY.name to tr("仅代理（本地 SOCKS/HTTP 入站）", "Proxy only (local SOCKS/HTTP)"),
+                    ),
+                    onSelect = { viewModel.updateSettings { s -> s.copy(serviceMode = ServiceMode.valueOf(it)) } },
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    when (ui.settings.serviceMode) {
+                        ServiceMode.VPN -> tr("通过 Android VpnService 建立 TUN 虚拟网卡，应用流量进入 sing-box；需要授予 VPN 权限。", "Uses Android VpnService to create a TUN interface; requires VPN permission.")
+                        ServiceMode.PROXY_ONLY -> tr("不建立 VPN，只在本机提供 SOCKS/HTTP 混合入站（默认 127.0.0.1:${ui.settings.localSocksPort}）；应用需手动设置代理。", "No VPN tunnel; serves a local SOCKS/HTTP inbound only.")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                SwitchRow(
+                    title = tr("允许应用绕过 VPN（allowBypass）", "Allow apps to bypass VPN"),
+                    subtitle = tr("部分系统应用可绕过 VPN 直连；普通场景不必开启", "Some system apps may bypass the VPN; usually unnecessary"),
+                    checked = ui.settings.allowBypass,
+                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(allowBypass = checked) } },
+                )
+                SwitchRow(
+                    title = tr("开机自动连接", "Connect on boot"),
+                    subtitle = tr("仅在系统已保存 VPN 授权时生效；否则静默跳过不打扰", "Only when VPN consent is already granted; otherwise silently skipped"),
+                    checked = ui.settings.autoConnectOnBoot,
+                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(autoConnectOnBoot = checked) } },
+                )
+                Text(
+                    tr("断线后会自动重连（指数退避）；网络切换由内核的默认网络监控处理。", "Reconnects automatically with backoff; network changes are handled by the core's default-network monitor."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        item(key = "tun") {
+            SettingsCard(tr("TUN 与入站", "TUN & inbounds")) {
+                DropdownField(
+                    label = tr("TUN 栈", "TUN stack"),
+                    value = ui.settings.tunStack.name,
+                    options = listOf(
+                        TunStack.SYSTEM.name to "system",
+                        TunStack.GVISOR.name to "gvisor",
+                        TunStack.MIXED.name to "mixed",
+                    ),
+                    onSelect = { viewModel.updateSettings { s -> s.copy(tunStack = TunStack.valueOf(it)) } },
+                )
+                Spacer(Modifier.height(8.dp))
+                DropdownField(
+                    label = tr("IPv6 模式", "IPv6 mode"),
+                    value = ui.settings.ipv6Mode.name,
+                    options = listOf(
+                        Ipv6Mode.ENABLED.name to tr("开：分配 IPv6 并代理全部 IPv6", "On: assign IPv6 and proxy it"),
+                        Ipv6Mode.DISABLED.name to tr("关：不分配 IPv6，DNS 屏蔽 AAAA", "Off: no IPv6, block AAAA"),
+                        Ipv6Mode.PROXY_ONLY.name to tr("仅代理：公网 IPv6 走代理，局域网 IPv6 绕过（Android 13+）", "Proxy-only: global IPv6 proxied, LAN IPv6 bypassed (Android 13+)"),
+                    ),
+                    onSelect = { viewModel.updateSettings { s -> s.copy(ipv6Mode = Ipv6Mode.valueOf(it)) } },
+                )
+                Spacer(Modifier.height(4.dp))
+                SwitchRow(
+                    title = tr("协议嗅探 sniff", "Protocol sniffing"),
+                    subtitle = tr("TUN 入站启用 sniff，便于按域名/协议分流", "Enable sniffing on the TUN inbound"),
+                    checked = ui.settings.sniffEnabled,
+                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(sniffEnabled = checked) } },
+                )
+                LabeledField(mtuText, { mtuText = it.filter { ch -> ch.isDigit() }.take(5) }, tr("MTU（1280–65535）", "MTU (1280–65535)"), keyboardType = KeyboardType.Number)
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(onClick = {
+                    val mtu = mtuText.toIntOrNull()
+                    if (mtu == null || mtu !in 1280..65535) {
+                        tunError = mtuErrorMsg
+                    } else {
+                        tunError = null
+                        viewModel.updateSettings { s -> s.copy(tunMtu = mtu) }
+                    }
+                }) { Text(tr("应用 MTU", "Apply MTU")) }
+                tunError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                Spacer(Modifier.height(8.dp))
+                SwitchRow(
+                    title = tr("本地 SOCKS/HTTP 混合入站", "Local SOCKS/HTTP mixed inbound"),
+                    subtitle = tr("监听本机或局域网，便于手动设置代理与测试", "Listen locally or on LAN for manual proxy clients"),
+                    checked = ui.settings.localMixedEnabled,
+                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(localMixedEnabled = checked) } },
+                )
+                LabeledField(portText, { portText = it.filter { ch -> ch.isDigit() }.take(5) }, tr("本地入站端口", "Local inbound port"), keyboardType = KeyboardType.Number)
+                Spacer(Modifier.height(4.dp))
+                SwitchRow(
+                    title = tr("局域网共享", "Share on LAN"),
+                    subtitle = tr("监听 0.0.0.0（请设置用户名密码）；同网段设备可使用此代理", "Listen on 0.0.0.0 (set username/password)"),
+                    checked = ui.settings.lanShareEnabled,
+                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(lanShareEnabled = checked) } },
+                )
+                if (ui.settings.lanShareEnabled) {
+                    LabeledField(lanUser, { lanUser = it }, tr("局域网用户名", "LAN username"))
+                    Spacer(Modifier.height(6.dp))
+                    LabeledField(lanPass, { lanPass = it }, tr("局域网密码", "LAN password"), visualTransformation = PasswordVisualTransformation())
+                    Spacer(Modifier.height(6.dp))
+                }
+                OutlinedButton(onClick = {
+                    val port = portText.toIntOrNull()
+                    if (port == null || port !in 1..65535) {
+                        tunError = portErrorMsg
+                    } else {
+                        tunError = null
+                        val user = lanUser
+                        val pass = lanPass
+                        viewModel.updateSettings { s ->
+                            s.copy(localSocksPort = port, lanUsername = user, lanPassword = pass)
+                        }
+                    }
+                }) { Text(tr("应用入站与局域网设置", "Apply inbound & LAN settings")) }
+                tunError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr("局域网共享开启且未填写用户名/密码时，生成配置会给出警告；请只在可信网络使用。仅代理模式下必须启用本地入站。", "Sharing without credentials triggers a warning; only use on trusted networks. Proxy-only mode requires the local inbound."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        item(key = "speed") {
+            SettingsCard(tr("测速与订阅", "Speed test & subscriptions")) {
+                LabeledField(testUrl, { testUrl = it }, tr("URL 测速地址", "Test URL"), hint = "https://www.gstatic.com/generate_204", keyboardType = KeyboardType.Uri)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LabeledField(timeoutText, { timeoutText = it.filter { ch -> ch.isDigit() }.take(5) }, tr("超时（毫秒）", "Timeout (ms)"), keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
+                    LabeledField(concurrencyText, { concurrencyText = it.filter { ch -> ch.isDigit() }.take(2) }, tr("并发数", "Concurrency"), keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(onClick = {
+                    val timeout = timeoutText.toIntOrNull()
+                    val concurrency = concurrencyText.toIntOrNull()
+                    val url = testUrl.trim()
+                    when {
+                        !(url.startsWith("http://") || url.startsWith("https://")) ->
+                            speedError = speedUrlErrorMsg
+                        timeout == null || timeout !in 500..30000 ->
+                            speedError = speedTimeoutErrorMsg
+                        concurrency == null || concurrency !in 1..32 ->
+                            speedError = speedConcurrencyErrorMsg
+                        else -> {
+                            speedError = null
+                            viewModel.updateSettings { s -> s.copy(testUrl = url, testTimeoutMs = timeout, testConcurrency = concurrency) }
+                        }
+                    }
+                }) { Text(tr("应用测速设置", "Apply speed test settings")) }
+                speedError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Spacer(Modifier.height(10.dp))
+                LabeledField(intervalText, { intervalText = it.filter { ch -> ch.isDigit() }.take(3) }, tr("订阅更新间隔（小时）", "Subscription interval (hours)"), keyboardType = KeyboardType.Number)
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(onClick = {
+                    val hours = intervalText.toIntOrNull()
+                    if (hours == null || hours !in 1..168) {
+                        subError = intervalErrorMsg
+                    } else {
+                        subError = null
+                        viewModel.updateSettings { s -> s.copy(subscriptionIntervalHours = hours) }
+                    }
+                }) { Text(tr("应用订阅间隔", "Apply interval")) }
+                subError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    tr("TCP 测速直接用当前网络连接节点；URL 测速通过运行中的内核出站完成，需要先连接，且不会打断已有连接。", "TCP tests connect to the node directly; URL tests run through the active core and require a connection."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        item(key = "security") {
+            SettingsCard(tr("安全与隐私", "Security & privacy")) {
+                SwitchRow(
+                    title = tr("应用锁（PIN）", "App lock (PIN)"),
+                    subtitle = tr("启动或切回时要求输入 PIN；PIN 以 PBKDF2 哈希保存", "Require a PIN at launch; stored as a PBKDF2 hash"),
+                    checked = ui.settings.appLockEnabled,
+                    onCheckedChange = { want -> pinDialogEnable = want },
+                )
+                SwitchRow(
+                    title = tr("禁止截屏/录屏", "Block screenshots/recording"),
+                    subtitle = tr("对最近任务界面隐藏内容（FLAG_SECURE）", "Hide content in screenshots and recents (FLAG_SECURE)"),
+                    checked = ui.settings.secureScreen,
+                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(secureScreen = checked) } },
+                )
+                Text(
+                    tr("节点凭据、订阅 URL 与 WebDAV/局域网友口令以 AES-GCM 加密存储；密钥优先放在 Android Keystore。日志与配置预览会自动脱敏。", "Credentials and passwords are stored with AES-GCM using Android Keystore. Logs and config preview are redacted."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (ui.about?.fallbackCipher == true) {
+                    Spacer(Modifier.height(6.dp))
+                    InfoBanner(tr("注意：本机 Keystore 不可用，已回退到应用私有目录内的随机密钥（安全性弱于 Keystore）。", "Note: Keystore is unavailable; an app-private fallback key is in use."), tone = BannerTone.WARN)
+                }
+            }
+        }
+        item(key = "logs") {
+            SettingsCard(tr("日志", "Logs")) {
+                DropdownField(
+                    label = tr("日志级别", "Log level"),
+                    value = ui.settings.logLevel.name,
+                    options = LogLevel.values().map { it.name to it.name.lowercase() },
+                    onSelect = { viewModel.updateSettings { s -> s.copy(logLevel = LogLevel.valueOf(it)) } },
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr("级别在连接/重载时下发给内核；界面始终只保留最近 ${ui.settings.logMaxLines} 行，空闲时不轮询。", "The level is sent on connect/reload; at most the latest ${ui.settings.logMaxLines} lines are kept; no polling when idle."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        item(key = "update-entry") {
+            OutlinedButton(onClick = { viewModel.selectScreen(AppScreen.ABOUT) }, modifier = Modifier.fillMaxWidth()) {
+                Text(tr("关于、内核版本与检查更新", "About, core version & updates"))
+            }
+        }
+    }
+
+    pinDialogEnable?.let { enable ->
+        PinDialog(
+            enable = enable,
+            onDismiss = { pinDialogEnable = null },
+            onConfirm = { pin ->
+                pinDialogEnable = null
+                viewModel.setAppLock(enable, pin)
+            },
+        )
+    }
+}
+
+@Composable
+private fun PinDialog(enable: Boolean, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+    var pin by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val pinMinMsg = tr("PIN 至少 4 位", "PIN must be at least 4 digits")
+    val pinMismatchMsg = tr("两次输入的 PIN 不一致", "PINs do not match")
+    val pinCurrentMsg = tr("请输入当前 PIN", "Enter the current PIN")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (enable) tr("开启应用锁", "Enable app lock") else tr("关闭应用锁", "Disable app lock")) },
+        text = {
+            Column {
+                if (enable) {
+                    Text(tr("设置 4–12 位数字 PIN。请牢记：忘记 PIN 需要清除应用数据。", "Choose a 4–12 digit PIN. If you forget it you must clear app data."), style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    LabeledField(pin, { pin = it.filter { ch -> ch.isDigit() }.take(12) }, tr("新 PIN", "New PIN"), keyboardType = KeyboardType.NumberPassword, visualTransformation = PasswordVisualTransformation())
+                    Spacer(Modifier.height(8.dp))
+                    LabeledField(confirm, { confirm = it.filter { ch -> ch.isDigit() }.take(12) }, tr("确认 PIN", "Confirm PIN"), keyboardType = KeyboardType.NumberPassword, visualTransformation = PasswordVisualTransformation())
+                } else {
+                    Text(tr("输入当前 PIN 以关闭应用锁。", "Enter the current PIN to disable app lock."), style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    LabeledField(pin, { pin = it.filter { ch -> ch.isDigit() }.take(12) }, tr("当前 PIN", "Current PIN"), keyboardType = KeyboardType.NumberPassword, visualTransformation = PasswordVisualTransformation())
+                }
+                error?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (enable) {
+                    if (pin.length < 4) {
+                        error = pinMinMsg
+                    } else if (pin != confirm) {
+                        error = pinMismatchMsg
+                    } else {
+                        onConfirm(pin)
+                    }
+                } else {
+                    if (pin.length < 4) {
+                        error = pinCurrentMsg
+                    } else {
+                        onConfirm(pin)
+                    }
+                }
+            }) { Text(tr("确定", "Confirm")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
+    )
+}
+
+@Composable
+private fun InfoRow(label: String, value: String, valueColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurface) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.Top) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(112.dp))
+        Text(value, style = MaterialTheme.typography.bodyMedium, color = valueColor, modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val about = ui.about
+    val update = ui.updateState
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "header") {
+            YuyCard(Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.foundation.Image(
+                        painter = androidx.compose.ui.res.painterResource(com.yuybox.app.R.drawable.ic_tile),
+                        contentDescription = null,
+                        modifier = Modifier.size(52.dp).padding(6.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text("YUY-Box", style = MaterialTheme.typography.headlineSmall)
+                        Text(
+                            tr("基于 sing-box 的 Android 代理客户端 · GPL-3.0", "sing-box based Android proxy client · GPL-3.0"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                InfoRow(tr("应用版本", "App version"), "${about?.appVersion ?: BuildConfig.VERSION_NAME} (${about?.versionCode ?: BuildConfig.VERSION_CODE})")
+                val reported = about?.reportedKernel?.takeIf { it.isNotBlank() } ?: tr("未读取到", "unavailable")
+                InfoRow(
+                    tr("sing-box 内核", "sing-box core"),
+                    tr("预期 ${about?.expectedKernel ?: BuildConfig.LIBBOX_VERSION} · 实际报告 $reported", "expected ${about?.expectedKernel ?: BuildConfig.LIBBOX_VERSION} · reported $reported"),
+                )
+                InfoRow(tr("设备", "Device"), "${about?.device ?: ""} · Android SDK ${about?.androidSdk ?: 0}")
+                val initError = about?.libboxInitError
+                if (!initError.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    InfoBanner(initError, tone = BannerTone.ERROR)
+                }
+            }
+        }
+        item(key = "update") {
+            YuyCard(Modifier.fillMaxWidth()) {
+                Text(tr("检查更新", "Check for updates"), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr(
+                        "只查询本项目仓库（${about?.updateRepo ?: BuildConfig.UPDATE_REPO}）的正式发布；只有远端版本严格高于当前版本时才会提示更新，绝不提示降级。",
+                        "Only checks this project's repository (${about?.updateRepo ?: BuildConfig.UPDATE_REPO}) for stable releases; only strictly newer versions are offered, never downgrades.",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { viewModel.checkForUpdates() }, enabled = !update.checking) {
+                    if (update.checking) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                    } else {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(if (update.checking) tr("检查中…", "Checking…") else tr("检查更新", "Check for updates"))
+                }
+                val err = update.error
+                if (!err.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    InfoBanner(err, tone = BannerTone.ERROR)
+                }
+                when (update.newer) {
+                    true -> {
+                        Spacer(Modifier.height(8.dp))
+                        InfoBanner(
+                            tr(
+                                "发现新版本 v${update.latestVersion}（当前 v${about?.appVersion ?: BuildConfig.VERSION_NAME}）。",
+                                "New version v${update.latestVersion} is available (current v${about?.appVersion ?: BuildConfig.VERSION_NAME}).",
+                            ),
+                            tone = BannerTone.OK,
+                            icon = Icons.Rounded.Check,
+                        )
+                        if (update.notes.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(update.notes.take(1200), style = MaterialTheme.typography.bodySmall, maxLines = 12, overflow = TextOverflow.Ellipsis)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(onClick = {
+                            if (update.url.isNotBlank()) {
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url))) }
+                            }
+                        }) { Text(tr("打开发布页（手动下载安装）", "Open release page (manual download)")) }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            tr("本项目不提供应用内静默安装；请从发布页下载签名 APK 手工安装。", "No in-app silent install; download the signed APK from the release page."),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    false -> {
+                        Spacer(Modifier.height(8.dp))
+                        InfoBanner(
+                            tr(
+                                "当前已是最新版本（最新正式版：v${update.latestVersion}）。",
+                                "You are up to date (latest stable: v${update.latestVersion}).",
+                            ),
+                            tone = BannerTone.OK,
+                            icon = Icons.Rounded.Check,
+                        )
+                    }
+                    null -> Unit
+                }
+            }
+        }
+        item(key = "tools") {
+            YuyCard(Modifier.fillMaxWidth()) {
+                Text(tr("工具", "Tools"), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = {
+                        viewModel.selectScreen(AppScreen.CONFIG_PREVIEW)
+                        viewModel.generatePreview()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(tr("查看当前生成的 sing-box 配置（脱敏）", "View generated sing-box config (redacted)")) }
+            }
+        }
+        item(key = "license") {
+            YuyCard(Modifier.fillMaxWidth()) {
+                Text(tr("开源许可与版权", "License & copyright"), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    tr(
+                        "YUY-Box 是全新项目，以 GNU 通用公共许可证第 3 版（GPL-3.0-or-later）发布，包含/链接同样以 GPL-3.0 发布的 sing-box 内核（libbox 1.14.11）。完整许可证见仓库根目录 LICENSE。\n\n" +
+                            "界面布局与交互仅参考 NekoBox 的公开信息结构，不包含其代码、图标、素材或商标。\n\n" +
+                            "Copyright (C) 2026 YUY-Box contributors.",
+                        "YUY-Box is a new project licensed under GNU GPL v3 or later and links sing-box (libbox 1.14.11), also GPL-3.0. See the LICENSE file in the repository.\n\n" +
+                            "Layout and interactions only reference NekoBox's public information structure; no NekoBox code, assets, icons or trademarks are used.\n\n" +
+                            "Copyright (C) 2026 YUY-Box contributors.",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    tr("源码仓库：https://github.com/${about?.updateRepo ?: BuildConfig.UPDATE_REPO}", "Source: https://github.com/${about?.updateRepo ?: BuildConfig.UPDATE_REPO}"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ConfigPreviewScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+    val preview = ui.configPreview
+    LaunchedEffect(Unit) {
+        if (preview.json == null && !preview.loading && preview.errors.isEmpty() && preview.kernelError == null) {
+            viewModel.generatePreview()
+        }
+    }
+    Column(
+        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                tr("当前生成的完整配置（脱敏版）", "Generated sing-box config (redacted)"),
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+            )
+            Button(onClick = { viewModel.generatePreview() }, enabled = !preview.loading) {
+                if (preview.loading) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(tr("重新生成", "Regenerate"))
+            }
+        }
+        InfoBanner(
+            tr(
+                "预览与连接使用同一套生成逻辑；密码、UUID、私钥、预共享密钥、认证串、Cookie 等会替换为 ***。校验错误带 field path，便于定位。",
+                "Preview uses the same generator as connecting; passwords, UUIDs, keys, auth strings and cookies are replaced with ***. Errors carry a field path.",
+            ),
+            tone = BannerTone.INFO,
+        )
+        if (preview.loading) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+                Text(tr("正在生成并校验…", "Generating & validating…"))
+            }
+        }
+        preview.kernelError?.let {
+            InfoBanner(tr("内核校验未通过：", "Kernel validation failed: ") + it, tone = BannerTone.ERROR)
+        }
+        if (preview.errors.isNotEmpty()) {
+            YuyCard(Modifier.fillMaxWidth()) {
+                Text(tr("配置生成错误（${preview.errors.size}）", "Config errors (${preview.errors.size})"), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.error)
+                Spacer(Modifier.height(4.dp))
+                preview.errors.forEach { msg ->
+                    Column(Modifier.padding(vertical = 4.dp)) {
+                        Text("• ${msg.message}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                        Text("  ${msg.code} @ ${msg.path}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (msg.hint.isNotBlank()) {
+                            Text("  ${msg.hint}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+        if (preview.warnings.isNotEmpty()) {
+            YuyCard(Modifier.fillMaxWidth()) {
+                Text(tr("警告（不影响其余配置）", "Warnings"), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
+                Spacer(Modifier.height(4.dp))
+                preview.warnings.forEach { msg ->
+                    Column(Modifier.padding(vertical = 3.dp)) {
+                        Text("• ${msg.message}", style = MaterialTheme.typography.bodySmall)
+                        Text("  ${msg.code} @ ${msg.path}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        val json = preview.json
+        if (json != null) {
+            Text(
+                tr("配置长度 ${preview.rawLength} 字符（已脱敏）", "${preview.rawLength} chars (redacted)"),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
+                SelectionContainer {
+                    CodeText(json)
+                }
+            }
+        } else if (!preview.loading && preview.errors.isEmpty() && preview.kernelError == null) {
+            Text(tr("点击「重新生成」查看当前配置。", "Tap Regenerate to build the current config."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}

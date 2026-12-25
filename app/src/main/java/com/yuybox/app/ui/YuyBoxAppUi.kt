@@ -1,0 +1,477 @@
+package com.yuybox.app.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Article
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.List
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.yuybox.app.BuildConfig
+import com.yuybox.app.R
+import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.app.ui.screens.AboutScreen
+import com.yuybox.app.ui.screens.BackupScreen
+import com.yuybox.app.ui.screens.ConfigPreviewScreen
+import com.yuybox.app.ui.screens.ConnectionsScreen
+import com.yuybox.app.ui.screens.DashboardScreen
+import com.yuybox.app.ui.screens.DnsScreen
+import com.yuybox.app.ui.screens.LogsScreen
+import com.yuybox.app.ui.screens.ProfilesScreen
+import com.yuybox.app.ui.screens.RoutingScreen
+import com.yuybox.app.ui.screens.SettingsScreen
+import com.yuybox.app.ui.screens.SubscriptionsScreen
+import com.yuybox.app.ui.state.AppScreen
+import com.yuybox.app.ui.state.MainViewModel
+import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.YuyBoxTheme
+import com.yuybox.app.ui.theme.formatSpeed
+import com.yuybox.app.ui.theme.tr
+import kotlinx.coroutines.launch
+
+private data class DrawerEntry(val screen: AppScreen, val zh: String, val en: String, val icon: ImageVector)
+
+private val drawerEntries = listOf(
+    DrawerEntry(AppScreen.DASHBOARD, "主页", "Dashboard", Icons.Rounded.Home),
+    DrawerEntry(AppScreen.PROFILES, "节点", "Profiles", Icons.Rounded.List),
+    DrawerEntry(AppScreen.ROUTING, "路由与分应用", "Routing & Apps", Icons.Rounded.Tune),
+    DrawerEntry(AppScreen.DNS, "DNS", "DNS", Icons.Rounded.Dns),
+    DrawerEntry(AppScreen.SUBSCRIPTIONS, "订阅", "Subscriptions", Icons.Rounded.Cloud),
+    DrawerEntry(AppScreen.CONNECTIONS, "连接", "Connections", Icons.Rounded.SwapVert),
+    DrawerEntry(AppScreen.LOGS, "日志", "Logs", Icons.Rounded.Article),
+    DrawerEntry(AppScreen.BACKUP, "备份与同步", "Backup & Sync", Icons.Rounded.Share),
+    DrawerEntry(AppScreen.SETTINGS, "设置", "Settings", Icons.Rounded.Settings),
+    DrawerEntry(AppScreen.CONFIG_PREVIEW, "配置预览", "Config Preview", Icons.Rounded.Article),
+    DrawerEntry(AppScreen.ABOUT, "关于", "About", Icons.Rounded.Info),
+)
+
+@Composable
+private fun screenTitle(screen: AppScreen): String = when (screen) {
+    AppScreen.DASHBOARD -> tr("YUY-Box", "YUY-Box")
+    AppScreen.PROFILES -> tr("节点", "Profiles")
+    AppScreen.ROUTING -> tr("路由与分应用", "Routing & Apps")
+    AppScreen.DNS -> tr("DNS", "DNS")
+    AppScreen.SUBSCRIPTIONS -> tr("订阅", "Subscriptions")
+    AppScreen.CONNECTIONS -> tr("连接", "Connections")
+    AppScreen.LOGS -> tr("日志", "Logs")
+    AppScreen.BACKUP -> tr("备份与同步", "Backup & Sync")
+    AppScreen.SETTINGS -> tr("设置", "Settings")
+    AppScreen.CONFIG_PREVIEW -> tr("配置预览", "Config Preview")
+    AppScreen.ABOUT -> tr("关于", "About")
+}
+
+@Composable
+fun YuyBoxAppUi(viewModel: MainViewModel) {
+    val ui by viewModel.ui.collectAsStateWithLifecycle()
+    val vpnLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        viewModel.onVpnPermissionResult(result.resultCode == android.app.Activity.RESULT_OK)
+    }
+    LaunchedEffect(Unit) {
+        viewModel.vpnConsentRequests.collect { intent -> vpnLauncher.launch(intent) }
+    }
+    YuyBoxTheme(ui.settings) {
+        when {
+            !ui.settingsLoaded -> LoadingSplash()
+            ui.locked -> LockScreen(ui, viewModel)
+            else -> MainScaffold(ui, viewModel)
+        }
+    }
+}
+
+@Composable
+private fun LoadingSplash() {
+    Box(
+        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator()
+            Spacer(Modifier.height(12.dp))
+            Text("YUY-Box", style = MaterialTheme.typography.titleMedium)
+        }
+    }
+}
+
+@Composable
+private fun LockScreen(ui: UiState, viewModel: MainViewModel) {
+    var pin by remember { mutableStateOf("") }
+    val bg = Brush.verticalGradient(
+        listOf(MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.surfaceContainerLow),
+    )
+    Box(
+        modifier = Modifier.fillMaxSize().background(bg).navigationBarsPadding().padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(76.dp)) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(36.dp))
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            Text(tr("YUY-Box 已锁定", "YUY-Box is locked"), style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                tr("输入应用锁 PIN 继续", "Enter your app lock PIN to continue"),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(20.dp))
+            OutlinedTextField(
+                value = pin,
+                onValueChange = { pin = it.filter { ch -> ch.isDigit() }.take(12) },
+                label = { Text(tr("PIN", "PIN")) },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                shape = MaterialTheme.shapes.medium,
+                isError = ui.lockError != null,
+                supportingText = ui.lockError?.let { { Text(it) } },
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = { viewModel.unlock(pin) }, enabled = pin.length >= 4, modifier = Modifier.fillMaxWidth()) {
+                Text(tr("解锁", "Unlock"))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(ui.actionError) {
+        ui.actionError?.let {
+            snackbarHostState.showSnackbar(it, withDismissAction = true, duration = SnackbarDuration.Long)
+            viewModel.dismissActionError()
+        }
+    }
+    LaunchedEffect(ui.actionMessage) {
+        ui.actionMessage?.let {
+            snackbarHostState.showSnackbar(it, duration = SnackbarDuration.Short)
+            viewModel.clearActionMessage()
+        }
+    }
+    val background = Brush.verticalGradient(
+        listOf(
+            MaterialTheme.colorScheme.background,
+            MaterialTheme.colorScheme.surfaceContainerLow,
+            MaterialTheme.colorScheme.background,
+        ),
+    )
+    Box(Modifier.fillMaxSize().background(background)) {
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            gesturesEnabled = drawerState.isOpen,
+            drawerContent = {
+                ModalDrawerSheet(
+                    modifier = Modifier.width(300.dp),
+                    drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
+                    drawerContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp)) {
+                        Spacer(Modifier.height(20.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp)) {
+                            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(44.dp)) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                                }
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column {
+                                Text("YUY-Box", style = MaterialTheme.typography.titleLarge)
+                                Text(
+                                    "v${BuildConfig.VERSION_NAME} · sing-box ${BuildConfig.LIBBOX_VERSION}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        drawerEntries.forEach { entry ->
+                            NavigationDrawerItem(
+                                label = { Text(tr(entry.zh, entry.en), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                selected = ui.selectedScreen == entry.screen,
+                                onClick = {
+                                    viewModel.selectScreen(entry.screen)
+                                    scope.launch { drawerState.close() }
+                                },
+                                icon = { Icon(entry.icon, contentDescription = null) },
+                                colors = NavigationDrawerItemDefaults.colors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                                ),
+                                modifier = Modifier.padding(vertical = 1.dp),
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        if (ui.settings.appLockEnabled) {
+                            NavigationDrawerItem(
+                                label = { Text(tr("立即锁定", "Lock now")) },
+                                selected = false,
+                                onClick = {
+                                    scope.launch { drawerState.close() }
+                                    viewModel.lockNow()
+                                },
+                                icon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                            )
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            tr("GPL-3.0 开源 · 内核 sing-box 1.14.11", "GPL-3.0 · core sing-box 1.14.11"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            },
+        ) {
+            Scaffold(
+                containerColor = Color.Transparent,
+                topBar = {
+                    CenterAlignedTopAppBar(
+                        title = {
+                            Text(screenTitle(ui.selectedScreen), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(Icons.Rounded.Menu, contentDescription = tr("打开菜单", "Open menu"))
+                            }
+                        },
+                        actions = {
+                            if (ui.settings.appLockEnabled) {
+                                IconButton(onClick = { viewModel.lockNow() }) {
+                                    Icon(Icons.Rounded.Lock, contentDescription = tr("锁定应用", "Lock app"))
+                                }
+                            }
+                        },
+                        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
+                            scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                        ),
+                    )
+                },
+                bottomBar = { ConnectionBar(ui, viewModel) },
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+            ) { padding ->
+                Box(Modifier.fillMaxSize().padding(padding)) {
+                    when (ui.selectedScreen) {
+                        AppScreen.DASHBOARD -> DashboardScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.PROFILES -> ProfilesScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.ROUTING -> RoutingScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.DNS -> DnsScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.SUBSCRIPTIONS -> SubscriptionsScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.CONNECTIONS -> ConnectionsScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.LOGS -> LogsScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.BACKUP -> BackupScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.SETTINGS -> SettingsScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.CONFIG_PREVIEW -> ConfigPreviewScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.ABOUT -> AboutScreen(ui, viewModel, Modifier.fillMaxSize())
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
+    val status = ui.serviceStatus
+    val connected = status == ConnectionStatus.STARTED
+    val starting = status == ConnectionStatus.STARTING || ui.busy
+    val scheme = MaterialTheme.colorScheme
+    val statusColor by animateColorAsState(
+        targetValue = when (status) {
+            ConnectionStatus.STARTED -> Color(0xFF2E9E5B)
+            ConnectionStatus.STARTING -> Color(0xFFD99A00)
+            ConnectionStatus.FAILED -> scheme.error
+            else -> scheme.outline
+        },
+        label = "statusColor",
+    )
+    val pulse by rememberInfiniteTransition(label = "connectPulse").animateFloat(
+        initialValue = 0.92f,
+        targetValue = 1.06f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "pulse",
+    )
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        color = scheme.surface.copy(alpha = 0.88f),
+        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.3f)),
+        tonalElevation = 4.dp,
+        shadowElevation = 8.dp,
+    ) {
+        Column(Modifier.navigationBarsPadding()) {
+            if (starting) {
+                LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .scale(if (starting) pulse else 1f)
+                        .background(statusColor.copy(alpha = 0.16f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(Modifier.size(10.dp).background(statusColor, CircleShape))
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = when (status) {
+                            ConnectionStatus.STARTED -> tr("已连接", "Connected")
+                            ConnectionStatus.STARTING -> tr("正在启动…", "Starting…")
+                            ConnectionStatus.STOPPING -> tr("正在停止…", "Stopping…")
+                            ConnectionStatus.FAILED -> tr("启动失败", "Failed")
+                            ConnectionStatus.STOPPED -> tr("未连接", "Disconnected")
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = when {
+                            connected || status == ConnectionStatus.STARTING ->
+                                ui.connectedProfileName.ifBlank { tr("当前节点", "Current profile") }
+                            status == ConnectionStatus.FAILED -> ui.serviceError ?: tr("查看错误详情", "See error")
+                            else -> tr("点击右侧按钮连接", "Tap the button to connect")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (connected) {
+                        Text(
+                            text = "↑ ${formatSpeed(ui.traffic.uplinkBps)}  ↓ ${formatSpeed(ui.traffic.downlinkBps)}  ·  ${tr("会话", "Session")} ${formatSpeed(ui.traffic.uploadTotal + ui.traffic.downloadTotal)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                ConnectedButton(
+                    connected = connected,
+                    starting = starting,
+                    busy = ui.busy,
+                    onClick = {
+                        if (connected || status == ConnectionStatus.STARTING) viewModel.disconnect() else viewModel.connect()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectedButton(connected: Boolean, starting: Boolean, busy: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val scale by animateFloatAsState(if (starting) 1.04f else 1f, label = "buttonScale")
+    Surface(
+        onClick = onClick,
+        enabled = !busy || connected || starting,
+        modifier = Modifier.size(56.dp).scale(scale),
+        shape = CircleShape,
+        color = if (connected) scheme.primary else if (starting) scheme.tertiaryContainer else scheme.primaryContainer,
+        contentColor = if (connected) scheme.onPrimary else if (starting) scheme.onTertiaryContainer else scheme.onPrimaryContainer,
+        tonalElevation = 3.dp,
+        shadowElevation = 4.dp,
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            if (starting && !connected) {
+                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.5.dp, color = scheme.onTertiaryContainer)
+            } else {
+                Icon(
+                    Icons.Rounded.PowerSettingsNew,
+                    contentDescription = if (connected) tr("断开连接", "Disconnect") else tr("连接", "Connect"),
+                    modifier = Modifier.size(26.dp),
+                )
+            }
+        }
+    }
+}

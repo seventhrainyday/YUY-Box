@@ -1,0 +1,89 @@
+package com.yuybox.app.system
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import com.yuybox.app.MainActivity
+import com.yuybox.app.R
+import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.app.service.ServiceState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+class YuyTileService : TileService() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onStartListening() {
+        super.onStartListening()
+        mainHandler.post { updateTile() }
+    }
+
+    override fun onClick() {
+        super.onClick()
+        val app = applicationContext as YuyBoxApp
+        scope.launch {
+            val result = runCatching { BackgroundControl.toggle(app) }.getOrNull()
+            if (result == ToggleResult.NEEDS_UI || result == ToggleResult.FAILED) {
+                mainHandler.post { openApp() }
+            }
+            delay(400)
+            mainHandler.post { updateTile() }
+        }
+    }
+
+    private fun updateTile() {
+        val tile = qsTile ?: return
+        val status = ServiceState.status.value
+        tile.state = when (status) {
+            ConnectionStatus.STARTED -> Tile.STATE_ACTIVE
+            ConnectionStatus.STARTING, ConnectionStatus.STOPPING -> Tile.STATE_UNAVAILABLE
+            else -> Tile.STATE_INACTIVE
+        }
+        tile.label = "YUY-Box"
+        tile.icon = Icon.createWithResource(this, R.drawable.ic_tile)
+        tile.subtitle = when (status) {
+            ConnectionStatus.STARTED -> ServiceState.connectedProfileName.value.ifBlank { "已连接" }
+            ConnectionStatus.STARTING -> "启动中"
+            ConnectionStatus.FAILED -> "启动失败"
+            else -> "未连接"
+        }
+        tile.updateTile()
+    }
+
+    private fun openApp() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(MainActivity.EXTRA_OPEN_SCREEN, "profiles")
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pending = PendingIntent.getActivity(
+                    this,
+                    0,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                startActivityAndCollapse(pending)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(intent)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+}

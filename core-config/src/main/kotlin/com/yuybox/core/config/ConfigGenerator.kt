@@ -1,0 +1,1653 @@
+package com.yuybox.core.config
+
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.DnsDetour
+import com.yuybox.core.model.DnsProtocol
+import com.yuybox.core.model.DnsRuleType
+import com.yuybox.core.model.DnsServerConfig
+import com.yuybox.core.model.DnsTarget
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.IpStrategy
+import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.PrettyJson
+import com.yuybox.core.model.ProxyGroup
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteMode
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleSetKind
+import com.yuybox.core.model.RuleSets
+import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.ServiceMode
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import java.io.File
+import java.net.InetAddress
+
+/**
+ * sing-box 1.14.11 配置生成器。
+ *
+ * 设计要点：
+ * - 生成前校验，错误可定位（path 精确到字段），错误信息里不出现任何凭据值；
+ * - 出站/端点 tag 全局唯一，规则引用不存在的出站会在生成阶段拦截（MISSING_OUTBOUND）；
+ * - GLOBAL / DIRECT 模式下不输出自定义路由规则（界面会明确提示规则不生效）；
+ * - 规则集只引用本地已缓存文件，未下载的规则集对应规则被跳过并产生警告；
+ * - 纯 JVM 实现，可在单元测试与 Android 后台线程中调用。
+ */
+object ConfigGenerator {
+    fun generate(request: ConfigRequest): ConfigResult = Generator(request).build()
+
+    fun validate(request: ConfigRequest): List<ConfigMessage> = when (val result = generate(request)) {
+        is ConfigResult.Failure -> result.errors
+        is ConfigResult.Success -> emptyList()
+    }
+}
+
+private class Generator(private val request: ConfigRequest) {
+    private val settings: AppSettings = request.settings
+    private val profiles: List<ProxyProfile> = request.profiles
+    private val groups: List<ProxyGroup> = request.groups
+    private val rules: List<RouteRule> = request.rules
+
+    private val errors = LinkedHashMap<String, ConfigMessage>()
+    private val warnings = LinkedHashMap<String, ConfigMessage>()
+    private val usedRuleSets = LinkedHashMap<String, RuleSetFile>()
+
+    private val profileIndexById = HashMap<String, Int>()
+    private val groupIndexById = HashMap<String, Int>()
+    private val firstGroupIdByName = HashMap<String, Int>()
+
+    private data class BuiltProfile(
+        val profile: ProxyProfile,
+        val tag: String,
+        val isEndpoint: Boolean,
+        val detourTargetId: String?,
+    )
+
+    private data class BuiltGroup(
+        val group: ProxyGroup,
+        val tag: String,
+        val type: String,
+        val memberTags: List<String>,
+        val defaultTag: String?,
+    )
+
+    private val generatedProfiles = LinkedHashMap<String, BuiltProfile>()
+    private val failedProfiles = LinkedHashMap<String, ConfigMessage>()
+    private val generatedGroups = LinkedHashMap<String, BuiltGroup>()
+    private var selected: ProxyProfile? = null
+    private var selectedIndex: Int = -1
+    private var finalTag: String = ""
+    private var finalGroupId: String? = null
+
+    private val routeMode: RouteMode get() = settings.routeMode
+    private val isRuleMode: Boolean get() = routeMode == RouteMode.RULE
+    private val isDirectMode: Boolean get() = routeMode == RouteMode.DIRECT
+    private val ipv6Enabled: Boolean get() = settings.ipv6Mode != Ipv6Mode.DISABLED
+
+    // ------------------------------------------------------------------ 基础工具
+    private fun addError(code: String, path: String, message: String, hint: String = "") {
+        val key = "$code|$path|$message"
+        errors.putIfAbsent(key, ConfigMessage(code, path, message, hint))
+    }
+
+    private fun addWarning(code: String, path: String, message: String, hint: String = "") {
+        val key = "$code|$path|$message"
+        warnings.putIfAbsent(key, ConfigMessage(code, path, message, hint))
+    }
+
+    private fun profilePath(index: Int): String = "profiles[$index]"
+
+    private fun profilePathById(id: String): String {
+        val index = profileIndexById[id]
+        return if (index != null) "profiles[$index]" else "profiles[id=$id]"
+    }
+
+    private fun groupPath(index: Int): String = "groups[$index]"
+
+    private fun profileTag(id: String): String =
+        "p_" + id.filter { it.isLetterOrDigit() || it == '_' }
+
+    private fun groupTag(id: String): String =
+        "g_" + id.filter { it.isLetterOrDigit() || it == '_' }
+
+    private fun splitValues(raw: String): List<String> =
+        raw.split(',', '\n', '\r').map { it.trim() }.filter { it.isNotEmpty() }
+
+    // ------------------------------------------------------------------ 入口
+    fun build(): ConfigResult {
+        indexEntities()
+        validateSettings()
+        resolveSelection()
+
+        val hardReferencedIds = LinkedHashSet<String>()
+        selected?.let { if (!isDirectMode) hardReferencedIds += it.id }
+        if (isRuleMode) {
+            for (rule in rules) {
+                if (!rule.enabled) continue
+                if (OutboundRefs.isProfile(rule.outbound)) hardReferencedIds += OutboundRefs.profileId(rule.outbound)
+            }
+        }
+
+        validateAllProfiles(hardReferencedIds)
+        resolveDetours(hardReferencedIds)
+        buildGeneratedProfiles(hardReferencedIds)
+        resolveFinalTag()
+        buildGroups()
+        val routeRules = if (isRuleMode) buildRouteRules() else emptyList()
+        // 先生成规则 JSON：这一步会登记路由规则用到的规则集（与 DNS 规则共用 usedRuleSets）。
+        val ruleJsons = buildRuleJsons(routeRules)
+        val dns = buildDns()
+        val inbounds = buildInbounds()
+        val outbounds = buildOutbounds(routeRules)
+        val ruleSetFiles = usedRuleSets.values.sortedBy { it.tag }
+
+        if (errors.isNotEmpty()) {
+            return ConfigResult.Failure(errors.values.toList())
+        }
+        if (finalTag.isBlank()) {
+            return ConfigResult.Failure(
+                listOf(
+                    ConfigMessage(
+                        "NO_ACTIVE_PROFILE",
+                        "selectedProfileId",
+                        "没有可用的选中节点，无法确定默认出站",
+                        "请先选择一个可用节点，或把路由模式切换为「直连」",
+                    ),
+                ),
+            )
+        }
+        val root = buildJsonObject {
+            put("log", buildJsonObject {
+                put("level", settings.logLevel.wire)
+                put("timestamp", true)
+            })
+            put("dns", dns)
+            put("inbounds", inbounds)
+            put("outbounds", outbounds)
+            val endpoints = buildEndpoints()
+            if (endpoints.isNotEmpty()) put("endpoints", endpoints)
+            put("route", buildRoute(ruleJsons, ruleSetFiles))
+            val experimental = buildExperimental()
+            if (experimental != null) put("experimental", experimental)
+        }
+        val json = PrettyJson.encodeToString(JsonElement.serializer(), root)
+        return ConfigResult.Success(
+            json = json,
+            warnings = warnings.values.toList(),
+            profileTags = generatedProfiles.mapValues { it.value.tag },
+            groupTags = generatedGroups.mapValues { it.value.tag },
+            finalTag = finalTag,
+            ruleSetFiles = ruleSetFiles,
+        )
+    }
+
+    private fun indexEntities() {
+        for ((index, profile) in profiles.withIndex()) {
+            if (profile.id.isBlank()) {
+                addError("MISSING_FIELD", profilePath(index) + ".id", "节点缺少 id", "重新创建或导入该节点")
+            } else if (profileIndexById.containsKey(profile.id)) {
+                addError(
+                    "DUPLICATE_TAG",
+                    profilePath(index) + ".id",
+                    "节点 id 重复，无法生成唯一出站标签（节点「${safeName(profile)}」）",
+                    "删除或重新导入重复的节点",
+                )
+            } else {
+                profileIndexById[profile.id] = index
+            }
+        }
+        for ((index, group) in groups.withIndex()) {
+            if (group.id.isBlank()) {
+                addError("MISSING_FIELD", groupPath(index) + ".id", "分组缺少 id")
+            } else if (groupIndexById.containsKey(group.id)) {
+                addError("DUPLICATE_TAG", groupPath(index) + ".id", "分组 id 重复（分组「${safeName(group.name)}」）")
+            } else {
+                groupIndexById[group.id] = index
+            }
+        }
+    }
+
+    private fun safeName(profile: ProxyProfile): String = safeName(profile.name.ifBlank { profile.id })
+
+    private fun safeName(name: String): String = name.take(40).replace('\n', ' ')
+
+    private fun validateSettings() {
+        if (settings.tunMtu !in 1280..65535) {
+            addError("INVALID_MTU", "settings.tunMtu", "MTU 必须在 1280 到 65535 之间（当前 ${settings.tunMtu}）", "在 TUN 设置里改回常用值 9000 或 1500")
+        }
+        if (settings.localMixedEnabled && settings.localSocksPort !in 1..65535) {
+            addError("INVALID_PORT_SETTING", "settings.localSocksPort", "本地代理端口必须在 1 到 65535 之间", "在设置里改一个未占用的端口")
+        }
+        if (settings.serviceMode == ServiceMode.PROXY_ONLY && !settings.localMixedEnabled) {
+            addError("NO_INBOUND", "settings", "仅代理模式必须启用本地 SOCKS/HTTP 入站，否则没有任何流量入口", "开启本地入站或改用 VPN 模式")
+        }
+        if (settings.lanShareEnabled && (settings.lanUsername.isBlank() || settings.lanPassword.isBlank())) {
+            addWarning(
+                "LAN_NO_AUTH",
+                "settings.lanShareEnabled",
+                "局域网共享已开启但未设置用户名和密码，局域网内任何设备都能使用此代理",
+                "设置用户名和密码，或关闭局域网共享",
+            )
+        }
+    }
+
+    private fun resolveSelection() {
+        val selectedId = request.selectedProfileId
+        if (isDirectMode) {
+            selected = selectedId?.let { id -> profileIndexById[id]?.let { profiles[it] } }
+            selectedIndex = selected?.let { profileIndexById[it.id] } ?: -1
+            return
+        }
+        if (selectedId.isNullOrBlank()) {
+            addError("NO_ACTIVE_PROFILE", "selectedProfileId", "尚未选择节点", "在节点列表点击一个节点，或把路由模式切换为「直连」")
+            return
+        }
+        val index = profileIndexById[selectedId]
+        if (index == null) {
+            addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点不存在（可能已被删除）", "重新选择一个节点")
+            return
+        }
+        val profile = profiles[index]
+        selected = profile
+        selectedIndex = index
+        if (!profile.enabled) {
+            addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点「${safeName(profile)}」已被禁用", "启用该节点或选择其他节点")
+        }
+    }
+
+    // ------------------------------------------------------------------ 节点校验
+    private fun validateAllProfiles(hardReferencedIds: Set<String>) {
+        for ((index, profile) in profiles.withIndex()) {
+            if (!profile.enabled) continue
+            val errs = validateProfile(profile, index)
+            if (errs.isEmpty()) continue
+            if (profile.id in hardReferencedIds || profile.id == selected?.id) {
+                errs.forEach { addError(it.code, it.path, it.message, it.hint) }
+                failedProfiles[profile.id] = errs.first()
+            } else {
+                failedProfiles[profile.id] = errs.first()
+                addWarning(
+                    "PROFILE_SKIPPED",
+                    profilePath(index),
+                    "节点「${safeName(profile)}」配置不完整或不受支持，已跳过：${errs.first().message}",
+                    "修正该节点（${errs.first().path}）或禁用它",
+                )
+            }
+        }
+    }
+
+    private fun validateProfile(profile: ProxyProfile, index: Int): List<ConfigMessage> {
+        val path = profilePath(index)
+        val out = ArrayList<ConfigMessage>()
+        fun err(code: String, field: String, message: String, hint: String = "") {
+            out += ConfigMessage(code, "$path.$field", message, hint)
+        }
+        val type = profile.type.lowercase()
+        if (type == Protocols.TSUBASA) {
+            err("UNSUPPORTED_PROTOCOL", "type", "tsubasa endpoint 为预留扩展，尚未从私有分支移植实现", "该节点会保留但无法用于连接")
+            return out
+        }
+        if (type !in Protocols.profileTypes) {
+            err("UNSUPPORTED_PROTOCOL", "type", "不支持的协议类型「${safeName(profile.type)}」", "支持的协议：${Protocols.profileTypes.joinToString()}")
+            return out
+        }
+        if (profile.server.isBlank()) err("MISSING_FIELD", "server", "缺少服务器地址", "填写域名或 IP")
+        if (profile.port !in 1..65535) err("INVALID_PORT", "port", "端口必须在 1 到 65535 之间", "检查链接或手动填写端口")
+
+        fun require(key: String, label: String) {
+            if (profile.field(key).isBlank()) err("MISSING_FIELD", "fields.$key", "缺少$label", "重新导入该节点或补全必填字段")
+        }
+        when (type) {
+            Protocols.SHADOWSOCKS -> {
+                require(FieldKeys.METHOD, "加密方式 (method)")
+                require(FieldKeys.PASSWORD, "密码")
+            }
+            Protocols.VMESS -> {
+                require(FieldKeys.UUID, "UUID")
+                val security = profile.field(FieldKeys.SECURITY)
+                if (security.isNotBlank() && security.lowercase() !in VMESS_SECURITY) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.SECURITY}", "VMess 加密方式不受支持", "可用值：auto、none、zero、aes-128-gcm、chacha20-poly1305、aes-128-cfb")
+                }
+            }
+            Protocols.VLESS -> {
+                require(FieldKeys.UUID, "UUID")
+                val flow = profile.field(FieldKeys.FLOW)
+                if (flow.isNotBlank() && flow != "xtls-rprx-vision") {
+                    err("INVALID_FIELD", "fields.${FieldKeys.FLOW}", "VLESS flow 不受支持", "仅支持 xtls-rprx-vision（或留空）")
+                }
+            }
+            Protocols.TROJAN -> require(FieldKeys.PASSWORD, "密码")
+            Protocols.HYSTERIA -> {
+                if (profile.field(FieldKeys.PASSWORD).isBlank() && profile.field(FieldKeys.AUTH).isBlank()) {
+                    err("MISSING_FIELD", "fields.${FieldKeys.PASSWORD}", "缺少认证密码 (auth/auth_str)")
+                }
+                validateServerPorts(profile, path, out)
+            }
+            Protocols.HYSTERIA2 -> {
+                require(FieldKeys.PASSWORD, "密码")
+                if (profile.field(FieldKeys.OBFS).isNotBlank() && profile.field(FieldKeys.OBFS_PASSWORD).isBlank()) {
+                    err("MISSING_FIELD", "fields.${FieldKeys.OBFS_PASSWORD}", "启用了 obfs 但缺少 obfs 密码")
+                }
+                validateServerPorts(profile, path, out)
+            }
+            Protocols.TUIC -> {
+                require(FieldKeys.UUID, "UUID")
+                require(FieldKeys.PASSWORD, "密码")
+            }
+            Protocols.WIREGUARD -> {
+                require(FieldKeys.PRIVATE_KEY, "WireGuard 私钥")
+                require(FieldKeys.PEER_PUBLIC_KEY, "对端公钥")
+                val addresses = splitValues(profile.field(FieldKeys.LOCAL_ADDRESS))
+                if (addresses.isEmpty()) {
+                    err("MISSING_FIELD", "fields.${FieldKeys.LOCAL_ADDRESS}", "缺少本地地址 (address)")
+                } else if (addresses.any { !isValidCidr(it) }) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.LOCAL_ADDRESS}", "本地地址必须是合法 CIDR（例如 10.0.0.2/32）")
+                }
+                val mtu = profile.field(FieldKeys.MTU)
+                if (mtu.isNotBlank() && (mtu.toIntOrNull()?.let { it in 576..65535 } != true)) {
+                    err("INVALID_MTU", "fields.${FieldKeys.MTU}", "WireGuard MTU 必须在 576 到 65535 之间")
+                }
+                val reserved = splitValues(profile.field(FieldKeys.RESERVED))
+                if (reserved.isNotEmpty() && reserved.any { (it.toIntOrNull() ?: -1) !in 0..255 }) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.RESERVED}", "reserved 必须是 0 到 255 的整数，用逗号分隔")
+                }
+            }
+            Protocols.ANYTLS -> require(FieldKeys.PASSWORD, "密码")
+            Protocols.NAIVE -> {
+                require(FieldKeys.USERNAME, "用户名")
+                require(FieldKeys.PASSWORD, "密码")
+            }
+            Protocols.SSH -> {
+                require(FieldKeys.USERNAME, "SSH 用户名")
+                if (profile.field(FieldKeys.PASSWORD).isBlank() && profile.field(FieldKeys.SSH_PRIVATE_KEY).isBlank()) {
+                    err("MISSING_FIELD", "fields.${FieldKeys.PASSWORD}", "SSH 需要密码或私钥")
+                }
+            }
+            Protocols.HTTP -> {
+                val headers = profile.field(FieldKeys.EXTRA_HEADERS)
+                if (headers.isNotBlank()) {
+                    for (line in headers.lines()) {
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty()) continue
+                        if (!trimmed.contains(':')) {
+                            err("INVALID_FIELD", "fields.${FieldKeys.EXTRA_HEADERS}", "extraHeaders 每行必须是 Header: value 格式")
+                            break
+                        }
+                    }
+                }
+            }
+            Protocols.SOCKS -> Unit
+        }
+
+        if (type in V2RAY_TRANSPORT_PROTOCOLS) {
+            val network = normalizeNetwork(profile.field(FieldKeys.NETWORK))
+            when {
+                network in V2RAY_NETWORKS -> Unit
+                network == "xhttp" || network == "splithttp" ->
+                    err(
+                        "UNSUPPORTED_TRANSPORT",
+                        "fields.${FieldKeys.NETWORK}",
+                        "sing-box 1.14.11 不支持 XHTTP 传输，该节点无法用于连接",
+                        "改用支持 XHTTP 的客户端，或等待内核升级后再连接；节点已保留",
+                    )
+                network.isNotBlank() ->
+                    err(
+                        "UNSUPPORTED_TRANSPORT",
+                        "fields.${FieldKeys.NETWORK}",
+                        "不支持的传输方式「${safeName(profile.field(FieldKeys.NETWORK))}」",
+                        "sing-box 1.14.11 支持 tcp/ws/grpc/http/httpupgrade/quic；XHTTP 不支持",
+                    )
+            }
+            if (normalizeMux(profile.field(FieldKeys.MUX)) == INVALID_MUX) {
+                err("INVALID_FIELD", "fields.${FieldKeys.MUX}", "多路复用协议不受支持", "可用值：smux、yamux、h2mux，留空或 none 关闭")
+            }
+        }
+        if (type == Protocols.SHADOWSOCKS && normalizeMux(profile.field(FieldKeys.MUX)) == INVALID_MUX) {
+            err("INVALID_FIELD", "fields.${FieldKeys.MUX}", "多路复用协议不受支持", "可用值：smux、yamux、h2mux")
+        }
+
+        val reality = profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true)
+        if (reality && profile.field(FieldKeys.PUBLIC_KEY).isBlank()) {
+            err("MISSING_FIELD", "fields.${FieldKeys.PUBLIC_KEY}", "Reality 需要公钥 (publicKey)", "重新导入链接或补全公钥")
+        }
+        if (profile.fieldBool(FieldKeys.UDP_OVER_TCP)) {
+            val version = profile.field(FieldKeys.UDP_OVER_TCP_VERSION)
+            if (version.isNotBlank() && version.toIntOrNull() !in 1..2) {
+                err("INVALID_FIELD", "fields.${FieldKeys.UDP_OVER_TCP_VERSION}", "UDP over TCP 版本只能是 1 或 2")
+            }
+        }
+        return out
+    }
+
+    private fun validateServerPorts(profile: ProxyProfile, path: String, out: MutableList<ConfigMessage>) {
+        val raw = profile.field(FieldKeys.SERVER_PORTS)
+        if (raw.isBlank()) return
+        if (parseServerPorts(raw) == null) {
+            out += ConfigMessage(
+                "INVALID_PORT",
+                "$path.fields.${FieldKeys.SERVER_PORTS}",
+                "端口跳跃列表格式错误",
+                "示例：443 或 20000-30000（逗号分隔多个）",
+            )
+        }
+    }
+
+    /** 把 `443,20000-30000` 规范化为 sing-box 的 `443:443` / `20000:30000`。 */
+    private fun parseServerPorts(raw: String): List<String>? {
+        val tokens = splitValues(raw)
+        if (tokens.isEmpty()) return null
+        val result = ArrayList<String>(tokens.size)
+        for (token in tokens) {
+            val parts = when {
+                token.contains('-') -> token.split('-', limit = 2)
+                token.contains(':') -> token.split(':', limit = 2)
+                else -> listOf(token, token)
+            }
+            if (parts.size != 2) return null
+            val start = parts[0].trim().toIntOrNull() ?: return null
+            val end = parts[1].trim().toIntOrNull() ?: return null
+            if (start !in 1..65535 || end !in 1..65535 || start > end) return null
+            result += "$start:$end"
+        }
+        return result
+    }
+
+    // ------------------------------------------------------------------ 链式代理
+    private fun resolveDetours(hardReferencedIds: Set<String>) {
+        val candidates = LinkedHashMap<String, ProxyProfile>()
+        for ((index, profile) in profiles.withIndex()) {
+            if (!profile.enabled || failedProfiles.containsKey(profile.id)) continue
+            candidates[profile.id] = profile
+        }
+        val memo = HashMap<String, ConfigMessage?>()
+        val resolving = LinkedHashSet<String>()
+
+        fun failPath(profile: ProxyProfile, field: String): String = profilePathById(profile.id) + "." + field
+
+        fun resolve(id: String): ConfigMessage? {
+            if (memo.containsKey(id)) return memo[id]
+            val profile = candidates[id] ?: return null
+            val detourId = profile.detourProfileId
+            if (detourId.isNullOrBlank()) {
+                memo[id] = null
+                return null
+            }
+            if (detourId == id || id in resolving) {
+                val message = ConfigMessage(
+                    "DETOUR_CYCLE",
+                    failPath(profile, "detourProfileId"),
+                    "链式代理形成了环：节点「${safeName(profile)}」的上级代理指向了自己或下游节点",
+                    "修改链式代理设置，确保节点之间不成环",
+                )
+                memo[id] = message
+                return message
+            }
+            resolving += id
+            val result: ConfigMessage? = when {
+                detourId !in candidates -> ConfigMessage(
+                    "MISSING_DETOUR",
+                    failPath(profile, "detourProfileId"),
+                    "链式代理指向的节点不存在、已禁用或自身配置无效",
+                    "修正或移除该节点的链式代理设置",
+                )
+                else -> resolve(detourId)?.let { child ->
+                    if (child.code == "DETOUR_CYCLE") child else ConfigMessage(
+                        "MISSING_DETOUR",
+                        failPath(profile, "detourProfileId"),
+                        "链式代理指向的节点无法生成配置：${child.message}",
+                        "修正链式代理路径",
+                    )
+                }
+            }
+            resolving -= id
+            memo[id] = result
+            return result
+        }
+
+        val detourFailed = LinkedHashMap<String, ConfigMessage>()
+        for (profile in candidates.values) {
+            val failure = resolve(profile.id) ?: continue
+            detourFailed[profile.id] = failure
+            failedProfiles[profile.id] = failure
+            if (profile.id in hardReferencedIds || profile.id == selected?.id) {
+                addError(failure.code, failure.path, failure.message, failure.hint)
+            } else {
+                addWarning(
+                    "MISSING_DETOUR",
+                    failure.path,
+                    "节点「${safeName(profile)}」已跳过：${failure.message}",
+                    "修正或移除链式代理设置",
+                )
+            }
+        }
+    }
+
+    private fun buildGeneratedProfiles(hardReferencedIds: Set<String>) {
+        val seenTags = HashMap<String, String>()
+        for ((index, profile) in profiles.withIndex()) {
+            if (!profile.enabled || failedProfiles.containsKey(profile.id)) continue
+            val tag = profileTag(profile.id)
+            val existing = seenTags.put(tag, profile.id)
+            if (existing != null) {
+                addError(
+                    "DUPLICATE_TAG",
+                    profilePath(index),
+                    "出站标签冲突（节点「${safeName(profile)}」与另一节点的 id 规范化后相同）",
+                    "删除其中一个节点或重新导入以生成新 id",
+                )
+                failedProfiles[profile.id] = ConfigMessage("DUPLICATE_TAG", profilePath(index), "出站标签冲突")
+                continue
+            }
+            if (tag in RESERVED_TAGS) {
+                addError("DUPLICATE_TAG", profilePath(index), "节点标签与内置标签冲突", "重新创建该节点")
+                failedProfiles[profile.id] = ConfigMessage("DUPLICATE_TAG", profilePath(index), "标签冲突")
+                continue
+            }
+            generatedProfiles[profile.id] = BuiltProfile(
+                profile = profile,
+                tag = tag,
+                isEndpoint = Protocols.isEndpoint(profile.type.lowercase()),
+                detourTargetId = profile.detourProfileId?.takeIf { it.isNotBlank() },
+            )
+        }
+        // detour 目标必须在最终生成集合内；目标被跳过/无效时当前节点也不能生成。
+        val detourFailed = ArrayList<String>()
+        for ((id, built) in generatedProfiles) {
+            val target = built.detourTargetId ?: continue
+            if (target == id || target !in generatedProfiles || failedProfiles.containsKey(target)) {
+                failedProfiles[id] = ConfigMessage(
+                    "MISSING_DETOUR",
+                    profilePathById(id) + ".detourProfileId",
+                    "链式代理目标不可用",
+                    "修正或移除链式代理设置",
+                )
+                detourFailed += id
+            }
+        }
+        for (id in detourFailed) {
+            val message = failedProfiles.getValue(id)
+            if (id == selected?.id || id in hardReferencedIds) {
+                addError(message.code, message.path, message.message, message.hint)
+            } else {
+                val name = profiles.firstOrNull { it.id == id }?.name ?: id
+                addWarning(
+                    "PROFILE_SKIPPED",
+                    message.path,
+                    "节点「${safeName(name)}」已跳过：${message.message}",
+                    "修正或移除链式代理设置",
+                )
+            }
+        }
+        generatedProfiles.keys.removeAll(failedProfiles.keys)
+    }
+
+    // ------------------------------------------------------------------ 最终出站
+    private fun resolveFinalTag() {
+        if (isDirectMode) {
+            finalTag = "direct"
+            return
+        }
+        val sel = selected ?: return
+        if (!generatedProfiles.containsKey(sel.id)) return
+        val group = sel.groupId?.let { gid -> groupIndexById[gid]?.let { groups[it] } }
+        if (group == null && sel.groupId != null) {
+            addWarning(
+                "MISSING_GROUP_FALLBACK",
+                profilePath(selectedIndex) + ".groupId",
+                "选中节点所属的分组不存在，已按未分组节点处理",
+            )
+        }
+        if (group != null && group.type != GroupType.FOLDER) {
+            finalGroupId = group.id
+            finalTag = groupTag(group.id)
+        } else {
+            finalTag = generatedProfiles.getValue(sel.id).tag
+        }
+    }
+
+    private fun buildGroups() {
+        val referencedGroupIds = HashSet<String>()
+        if (isRuleMode) {
+            for (rule in rules) {
+                if (rule.enabled && OutboundRefs.isGroup(rule.outbound)) {
+                    referencedGroupIds += OutboundRefs.groupId(rule.outbound)
+                }
+            }
+        }
+        for ((index, group) in groups.withIndex()) {
+            if (group.type == GroupType.FOLDER) continue
+            val members = profiles.withIndex()
+                .filter { (_, p) -> p.enabled && p.groupId == group.id && generatedProfiles.containsKey(p.id) }
+                .map { it.value }
+                .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
+            val memberTags = members.map { generatedProfiles.getValue(it.id).tag }.distinct()
+            val tag = groupTag(group.id)
+            if (memberTags.isEmpty()) {
+                if (group.id in referencedGroupIds || group.id == finalGroupId) {
+                    addError(
+                        "EMPTY_GROUP",
+                        groupPath(index),
+                        "分组「${safeName(group.name)}」没有可用的节点，但被规则或当前选中项引用",
+                        "向分组添加可用节点，或把规则/选中项改到其他出站",
+                    )
+                } else {
+                    addWarning("EMPTY_GROUP_SKIPPED", groupPath(index), "分组「${safeName(group.name)}」没有可用节点，已跳过")
+                }
+                continue
+            }
+            if (tag in RESERVED_TAGS || generatedProfiles.values.any { it.tag == tag }) {
+                addError("DUPLICATE_TAG", groupPath(index), "分组标签与已有出站冲突", "重新创建该分组")
+                continue
+            }
+            if (generatedGroups.values.any { it.tag == tag }) {
+                addError("DUPLICATE_TAG", groupPath(index), "两个分组规范化后的标签相同，无法同时作为出站", "重新创建其中一个分组")
+                continue
+            }
+            val type = if (group.type == GroupType.SELECTOR) "selector" else "urltest"
+            val defaultTag = if (group.type == GroupType.SELECTOR) {
+                selected?.takeIf { it.groupId == group.id }?.let { generatedProfiles[it.id]?.tag }
+                    ?: memberTags.first()
+            } else {
+                null
+            }
+            generatedGroups[group.id] = BuiltGroup(group, tag, type, memberTags, defaultTag)
+        }
+    }
+
+    // ------------------------------------------------------------------ 路由规则
+    private sealed interface RuleAction {
+        data class Route(val outboundTag: String) : RuleAction
+        data object Reject : RuleAction
+        data object HijackDns : RuleAction
+    }
+
+    private fun resolveRuleAction(ref: String, path: String): RuleAction? {
+        val r = ref.trim()
+        return when {
+            r == OutboundRefs.DIRECT -> RuleAction.Route("direct")
+            r == OutboundRefs.BLOCK -> RuleAction.Reject
+            r == OutboundRefs.DNS -> RuleAction.HijackDns
+            r == OutboundRefs.PROXY -> {
+                if (finalTag.isBlank()) {
+                    addError("MISSING_OUTBOUND", "$path.outbound", "规则指向当前节点，但当前没有可用节点", "选择一个节点，或把规则出站改为直连/具体节点")
+                    null
+                } else {
+                    RuleAction.Route(finalTag)
+                }
+            }
+            OutboundRefs.isProfile(r) -> {
+                val id = OutboundRefs.profileId(r)
+                val built = generatedProfiles[id]
+                if (built != null) {
+                    RuleAction.Route(built.tag)
+                } else {
+                    val known = profiles.firstOrNull { it.id == id }
+                    val reason = when {
+                        known == null -> "规则引用的节点不存在"
+                        !known.enabled -> "规则引用的节点「${safeName(known)}」已被禁用"
+                        else -> "规则引用的节点「${safeName(known)}」无法生成配置（请检查该节点）"
+                    }
+                    addError("MISSING_OUTBOUND", "$path.outbound", reason, "把规则指向一个可用节点/分组，或删除该规则")
+                    null
+                }
+            }
+            OutboundRefs.isGroup(r) -> {
+                val id = OutboundRefs.groupId(r)
+                val group = groups.firstOrNull { it.id == id }
+                when {
+                    group == null -> {
+                        addError("MISSING_OUTBOUND", "$path.outbound", "规则引用的分组不存在", "重新选择规则出站")
+                        null
+                    }
+                    group.type == GroupType.FOLDER -> {
+                        addError(
+                            "GROUP_NOT_OUTBOUND",
+                            "$path.outbound",
+                            "分组「${safeName(group.name)}」是普通文件夹，不能作为规则出站",
+                            "把该分组类型改为「选择组」或「自动测速组」，或让规则指向具体节点",
+                        )
+                        null
+                    }
+                    else -> {
+                        val built = generatedGroups[id]
+                        if (built == null) {
+                            addError(
+                                "MISSING_OUTBOUND",
+                                "$path.outbound",
+                                "规则引用的分组「${safeName(group.name)}」没有可用成员",
+                                "向该分组添加可用节点",
+                            )
+                            null
+                        } else {
+                            RuleAction.Route(built.tag)
+                        }
+                    }
+                }
+            }
+            else -> {
+                addError(
+                    "MISSING_OUTBOUND",
+                    "$path.outbound",
+                    "规则引用了未知的出站",
+                    "可选：direct、block、proxy、dns、profile:<节点>、group:<分组>",
+                )
+                null
+            }
+        }
+    }
+
+    private fun buildRouteRules(): List<RouteRule> {
+        return rules.filter { it.enabled }.sortedWith(compareBy({ it.sortOrder }))
+    }
+
+    private fun conditionFor(rule: RouteRule, path: String, values: List<String>): JsonObject? {
+        fun list(key: String): JsonObject = buildJsonObject {
+            putJsonArray(key) { values.forEach { add(JsonPrimitive(it)) } }
+        }
+        return when (rule.type) {
+            RuleType.DOMAIN -> list("domain")
+            RuleType.DOMAIN_SUFFIX -> list("domain_suffix")
+            RuleType.DOMAIN_KEYWORD -> list("domain_keyword")
+            RuleType.DOMAIN_REGEX -> {
+                for (value in values) {
+                    if (runCatching { Regex(value) }.isFailure) {
+                        addError("INVALID_RULE", "$path.value", "域名正则表达式非法", "检查正则括号与转义")
+                        return null
+                    }
+                }
+                list("domain_regex")
+            }
+            RuleType.IP_CIDR -> {
+                for (value in values) {
+                    if (!isValidCidrOrIp(value)) {
+                        addError("INVALID_RULE", "$path.value", "IP CIDR 格式非法", "示例：192.168.1.0/24 或 2001:db8::/32")
+                        return null
+                    }
+                }
+                list("ip_cidr")
+            }
+            RuleType.PORT -> buildPortCondition(values, path)
+            RuleType.PROTOCOL -> {
+                val allowed = values.map { it.lowercase() }
+                val bad = allowed.filter { it !in SNIFF_PROTOCOLS }
+                if (bad.isNotEmpty()) {
+                    addError(
+                        "INVALID_RULE",
+                        "$path.value",
+                        "协议规则值不受支持",
+                        "可用值：${SNIFF_PROTOCOLS.joinToString()}",
+                    )
+                    return null
+                }
+                buildJsonObject { putJsonArray("protocol") { allowed.forEach { add(JsonPrimitive(it)) } } }
+            }
+            RuleType.INBOUND -> list("inbound")
+            RuleType.PACKAGE -> list("package_name")
+            RuleType.UID -> {
+                val ids = ArrayList<Int>()
+                for (value in values) {
+                    val uid = value.toLongOrNull()
+                    if (uid == null || uid !in 0..Int.MAX_VALUE.toLong()) {
+                        addError("INVALID_RULE", "$path.value", "UID 必须是 0 到 2147483647 的整数")
+                        return null
+                    }
+                    ids += uid.toInt()
+                }
+                buildJsonObject { putJsonArray("user_id") { ids.forEach { add(JsonPrimitive(it)) } } }
+            }
+            RuleType.GEOSITE, RuleType.GEOIP -> {
+                val kind = if (rule.type == RuleType.GEOSITE) RuleSetKind.GEOSITE else RuleSetKind.GEOIP
+                val tags = ArrayList<String>()
+                for (name in values) {
+                    val definition = RuleSets.definition(kind, name)
+                    if (definition == null) {
+                        addError(
+                            "INVALID_RULE",
+                            "$path.value",
+                            "规则集名称非法（只允许字母、数字与 !@._-）",
+                            "示例：cn、geolocation-!cn、gfw、category-ads-all",
+                        )
+                        continue
+                    }
+                    if (definition.tag in request.availableRuleSets) {
+                        usedRuleSets.putIfAbsent(definition.tag, RuleSetFile(definition.tag, definition.fileName, definition.url))
+                        tags += definition.tag
+                    } else {
+                        addWarning(
+                            "RULESET_MISSING",
+                            "$path.value",
+                            "规则集 ${definition.tag} 尚未缓存，对应规则本次不生效（不会影响其他规则）",
+                            "连接前会自动尝试下载；也可在「规则集」页面手动更新",
+                        )
+                    }
+                }
+                if (tags.isEmpty()) return null
+                buildJsonObject { putJsonArray("rule_set") { tags.distinct().forEach { add(JsonPrimitive(it)) } } }
+            }
+        }
+    }
+
+    private fun buildPortCondition(values: List<String>, path: String): JsonObject? {
+        val ports = ArrayList<Int>()
+        val ranges = ArrayList<String>()
+        for (value in values) {
+            val token = value.trim()
+            if (token.isEmpty()) continue
+            val rangeSep = token.indexOfFirst { it == '-' || it == ':' }
+            if (rangeSep > 0) {
+                val start = token.substring(0, rangeSep).trim().toIntOrNull()
+                val end = token.substring(rangeSep + 1).trim().toIntOrNull()
+                if (start == null || end == null || start !in 1..65535 || end !in 1..65535 || start > end) {
+                    addError("INVALID_RULE", "$path.value", "端口范围格式非法", "示例：80,443,8000-9000")
+                    return null
+                }
+                ranges += "$start:$end"
+            } else {
+                val port = token.toIntOrNull()
+                if (port == null || port !in 0..65535) {
+                    addError("INVALID_RULE", "$path.value", "端口必须是 0 到 65535 的整数", "示例：80,443,8000-9000")
+                    return null
+                }
+                ports += port
+            }
+        }
+        if (ports.isEmpty() && ranges.isEmpty()) {
+            addError("INVALID_RULE", "$path.value", "端口规则为空")
+            return null
+        }
+        return when {
+            ports.isNotEmpty() && ranges.isEmpty() -> buildJsonObject {
+                putJsonArray("port") { ports.forEach { add(JsonPrimitive(it)) } }
+            }
+            ports.isEmpty() -> buildJsonObject {
+                putJsonArray("port_range") { ranges.forEach { add(JsonPrimitive(it)) } }
+            }
+            else -> buildJsonObject {
+                put("type", "logical")
+                put("mode", "or")
+                putJsonArray("rules") {
+                    add(buildJsonObject {
+                        putJsonArray("port") { ports.forEach { add(JsonPrimitive(it)) } }
+                    })
+                    add(buildJsonObject {
+                        putJsonArray("port_range") { ranges.forEach { add(JsonPrimitive(it)) } }
+                    })
+                }
+            }
+        }
+    }
+
+    private fun actionObject(action: RuleAction): JsonObject = buildJsonObject {
+        when (action) {
+            is RuleAction.Route -> {
+                put("action", "route")
+                put("outbound", action.outboundTag)
+            }
+            RuleAction.Reject -> put("action", "reject")
+            RuleAction.HijackDns -> put("action", "hijack-dns")
+        }
+    }
+
+    // 先生成路由规则 JSON 数组（同时登记规则集引用与相关校验）
+    private fun buildRuleJsons(routeRules: List<RouteRule>): List<JsonObject> {
+        val jsonRules = ArrayList<JsonObject>()
+        if (isRuleMode) {
+            for ((ruleIndex, rule) in routeRules.withIndex()) {
+                val path = "rules[$ruleIndex]"
+                val values = splitValues(rule.value)
+                if (values.isEmpty()) {
+                    addError("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
+                    continue
+                }
+                val action = resolveRuleAction(rule.outbound, path) ?: continue
+                val condition = conditionFor(rule, path, values) ?: continue
+                val inverted = LinkedHashMap<String, JsonElement>(condition)
+                if (rule.invert) inverted["invert"] = JsonPrimitive(true)
+                for ((key, value) in actionObject(action)) inverted[key] = value
+                jsonRules += JsonObject(inverted)
+            }
+            if (settings.bypassLan) {
+                jsonRules += buildJsonObject {
+                    put("ip_is_private", true)
+                    put("action", "route")
+                    put("outbound", "direct")
+                }
+            }
+            if (settings.bypassCn) {
+                for ((kind, name) in listOf(RuleSetKind.GEOSITE to "cn", RuleSetKind.GEOIP to "cn")) {
+                    val definition = RuleSets.definition(kind, name) ?: continue
+                    if (definition.tag in request.availableRuleSets) {
+                        usedRuleSets.putIfAbsent(definition.tag, RuleSetFile(definition.tag, definition.fileName, definition.url))
+                        jsonRules += buildJsonObject {
+                            putJsonArray("rule_set") { add(JsonPrimitive(definition.tag)) }
+                            put("action", "route")
+                            put("outbound", "direct")
+                        }
+                    } else {
+                        addWarning(
+                            "RULESET_MISSING",
+                            "settings.bypassCn",
+                            "规则集 ${definition.tag} 尚未缓存，绕过大陆规则本次不完整（不会影响其他规则）",
+                            "连接前会自动尝试下载；也可在「规则集」页面手动更新",
+                        )
+                    }
+                }
+            }
+        }
+        return jsonRules
+    }
+
+    private fun buildRoute(jsonRules: List<JsonObject>, ruleSetFiles: List<RuleSetFile>): JsonObject {
+        val ruleSetJson = buildJsonArray {
+            for (file in ruleSetFiles) {
+                add(buildJsonObject {
+                    put("tag", file.tag)
+                    put("type", "local")
+                    put("format", "binary")
+                    put("path", File(request.ruleSetDir, file.fileName).path)
+                })
+            }
+        }
+        val resolverTarget = when {
+            isDirectMode -> "dns-direct"
+            settings.dns.resolveProxyDomainsVia == DnsTarget.REMOTE -> "dns-remote"
+            else -> "dns-direct"
+        }
+        return buildJsonObject {
+            putJsonArray("rules") { jsonRules.forEach { add(it) } }
+            if (ruleSetJson.isNotEmpty()) put("rule_set", ruleSetJson)
+            put("final", if (isDirectMode) "direct" else finalTag)
+            put("auto_detect_interface", true)
+            if (request.platform.isAndroid) put("find_process", true)
+            put("default_domain_resolver", resolverTarget)
+        }
+    }
+
+    // ------------------------------------------------------------------ DNS
+    private fun buildDns(): JsonObject {
+        val dns = settings.dns
+        val dnsRules = ArrayList<JsonObject>()
+        val servers = ArrayList<JsonObject>()
+
+        if (isDirectMode) {
+            val directServer = dnsServerJson("dns-direct", dns.direct, "dns.direct", forceDirect = true)
+            if (directServer != null) servers += directServer
+            if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
+                dnsRules += buildJsonObject {
+                    putJsonArray("query_type") { add(JsonPrimitive("AAAA")) }
+                    put("action", "predefined")
+                    put("rcode", "NOERROR")
+                }
+            }
+            return buildJsonObject {
+                putJsonArray("servers") { servers.forEach { add(it) } }
+                putJsonArray("rules") { dnsRules.forEach { add(it) } }
+                put("final", "dns-direct")
+                put("strategy", "ipv4_only")
+                if (!dns.cache) put("disable_cache", true)
+            }
+        }
+
+        val remoteServer = dnsServerJson("dns-remote", dns.remote, "dns.remote", forceDirect = false)
+        if (remoteServer != null) servers += remoteServer
+        val directServer = dnsServerJson("dns-direct", dns.direct, "dns.direct", forceDirect = false)
+        if (directServer != null) servers += directServer
+        val fakeIpEnabled = dns.fakeIp
+        if (fakeIpEnabled) {
+            servers += buildJsonObject {
+                put("type", "fakeip")
+                put("tag", "dns-fakeip")
+                put("inet4_range", "198.18.0.0/15")
+                if (ipv6Enabled) put("inet6_range", "fc00::/18")
+            }
+        }
+        if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
+            dnsRules += buildJsonObject {
+                putJsonArray("query_type") { add(JsonPrimitive("AAAA")) }
+                put("action", "predefined")
+                put("rcode", "NOERROR")
+            }
+        }
+        // 用户 DNS 规则（按 sortOrder 排序，path 使用原列表下标便于定位）
+        val sortedDnsRules = dns.rules.withIndex()
+            .filter { it.value.enabled }
+            .sortedWith(compareBy({ it.value.sortOrder }, { it.index }))
+        for ((originalIndex, rule) in sortedDnsRules) {
+            val path = "dns.rules[$originalIndex]"
+            val values = splitValues(rule.value)
+            if (values.isEmpty()) {
+                addError("INVALID_RULE", "$path.value", "DNS 规则值为空", "填写域名或规则集名称")
+                continue
+            }
+            val condition = when (rule.type) {
+                DnsRuleType.DOMAIN -> buildJsonObject { putJsonArray("domain") { values.forEach { add(JsonPrimitive(it)) } } }
+                DnsRuleType.DOMAIN_SUFFIX -> buildJsonObject { putJsonArray("domain_suffix") { values.forEach { add(JsonPrimitive(it)) } } }
+                DnsRuleType.DOMAIN_KEYWORD -> buildJsonObject { putJsonArray("domain_keyword") { values.forEach { add(JsonPrimitive(it)) } } }
+                DnsRuleType.GEOSITE -> {
+                    val tags = ArrayList<String>()
+                    for (name in values) {
+                        val definition = RuleSets.definition(RuleSetKind.GEOSITE, name)
+                        if (definition == null) {
+                            addError("INVALID_RULE", "$path.value", "规则集名称非法（只允许字母、数字与 !@._-）")
+                            continue
+                        }
+                        if (definition.tag in request.availableRuleSets) {
+                            usedRuleSets.putIfAbsent(definition.tag, RuleSetFile(definition.tag, definition.fileName, definition.url))
+                            tags += definition.tag
+                        } else {
+                            addWarning(
+                                "RULESET_MISSING",
+                                "$path.value",
+                                "规则集 ${definition.tag} 尚未缓存，对应 DNS 规则本次不生效",
+                                "连接前会自动尝试下载",
+                            )
+                        }
+                    }
+                    if (tags.isEmpty()) continue
+                    buildJsonObject { putJsonArray("rule_set") { tags.distinct().forEach { add(JsonPrimitive(it)) } } }
+                }
+            }
+            val json = LinkedHashMap<String, JsonElement>(condition)
+            when (rule.target) {
+                DnsTarget.REMOTE -> {
+                    json["action"] = JsonPrimitive("route")
+                    json["server"] = JsonPrimitive("dns-remote")
+                }
+                DnsTarget.DIRECT -> {
+                    json["action"] = JsonPrimitive("route")
+                    json["server"] = JsonPrimitive("dns-direct")
+                }
+                DnsTarget.REJECT -> json["action"] = JsonPrimitive("reject")
+            }
+            dnsRules += JsonObject(json)
+        }
+        if (fakeIpEnabled) {
+            dnsRules += buildJsonObject {
+                putJsonArray("query_type") {
+                    add(JsonPrimitive("A"))
+                    if (ipv6Enabled) add(JsonPrimitive("AAAA"))
+                }
+                put("action", "route")
+                put("server", "dns-fakeip")
+            }
+        }
+        val finalServer = when (dns.finalTarget) {
+            DnsTarget.REMOTE -> "dns-remote"
+            DnsTarget.DIRECT -> "dns-direct"
+            DnsTarget.REJECT -> {
+                dnsRules += buildJsonObject { put("action", "reject") }
+                "dns-direct"
+            }
+        }
+        val strategy = if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
+            "ipv4_only"
+        } else {
+            when (dns.strategy) {
+                IpStrategy.PREFER_IPV4 -> "prefer_ipv4"
+                IpStrategy.PREFER_IPV6 -> "prefer_ipv6"
+                IpStrategy.IPV4_ONLY -> "ipv4_only"
+                IpStrategy.IPV6_ONLY -> "ipv6_only"
+            }
+        }
+        return buildJsonObject {
+            putJsonArray("servers") { servers.forEach { add(it) } }
+            putJsonArray("rules") { dnsRules.forEach { add(it) } }
+            put("final", finalServer)
+            put("strategy", strategy)
+            if (!dns.cache) put("disable_cache", true)
+        }
+    }
+
+    private fun dnsServerJson(
+        tag: String,
+        config: DnsServerConfig,
+        path: String,
+        forceDirect: Boolean,
+    ): JsonObject? {
+        val host = config.host.trim().removePrefix("[").removeSuffix("]")
+        if (host.isBlank()) {
+            addError("MISSING_FIELD", "$path.host", "DNS 服务器地址不能为空", "填写 IP 地址（如 1.1.1.1）或域名")
+            return null
+        }
+        if (config.port !in 0..65535) {
+            addError("INVALID_PORT", "$path.port", "DNS 端口必须在 1 到 65535 之间", "留空使用默认端口")
+            return null
+        }
+        val defaultPort = when (config.protocol) {
+            DnsProtocol.UDP, DnsProtocol.TCP -> 53
+            DnsProtocol.TLS, DnsProtocol.QUIC, DnsProtocol.HTTPS -> 443
+        }
+        val port = if (config.port == 0) defaultPort else config.port
+        val type = when (config.protocol) {
+            DnsProtocol.UDP -> "udp"
+            DnsProtocol.TCP -> "tcp"
+            DnsProtocol.TLS -> "tls"
+            DnsProtocol.QUIC -> "quic"
+            DnsProtocol.HTTPS -> "https"
+        }
+        val detour = if (forceDirect || isDirectMode || config.detour == DnsDetour.DIRECT) {
+            null
+        } else {
+            finalTag.takeIf { it.isNotBlank() && it != "direct" }
+        }
+        return buildJsonObject {
+            put("type", type)
+            put("tag", tag)
+            put("server", host)
+            put("server_port", port)
+            if (config.protocol == DnsProtocol.HTTPS) {
+                put("path", config.path.ifBlank { "/dns-query" })
+            }
+            if (config.protocol != DnsProtocol.UDP && config.protocol != DnsProtocol.TCP) {
+                putJsonObject("tls") {
+                    put("enabled", true)
+                    val serverName = config.serverName.ifBlank { if (isIpLiteral(host)) "" else host }
+                    if (serverName.isNotBlank()) put("server_name", serverName)
+                    if (config.insecure) put("insecure", true)
+                }
+            }
+            if (detour != null) put("detour", detour)
+        }
+    }
+
+    // ------------------------------------------------------------------ 入站
+    private fun buildInbounds(): JsonArray {
+        val inbounds = ArrayList<JsonObject>()
+        if (settings.serviceMode == ServiceMode.VPN) {
+            inbounds += buildJsonObject {
+                put("type", "tun")
+                put("tag", "tun-in")
+                putJsonArray("address") {
+                    add(JsonPrimitive("172.19.0.1/30"))
+                    if (ipv6Enabled) add(JsonPrimitive("fdfe:dcba:9876::1/126"))
+                }
+                put("mtu", settings.tunMtu)
+                put("auto_route", true)
+                put("stack", settings.tunStack.wire)
+                if (settings.sniffEnabled) put("sniff", true)
+                if (settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
+                    putJsonArray("route_exclude_address") {
+                        add(JsonPrimitive("fc00::/7"))
+                        add(JsonPrimitive("fe80::/10"))
+                    }
+                }
+            }
+        }
+        if (settings.localMixedEnabled) {
+            inbounds += buildJsonObject {
+                put("type", "mixed")
+                put("tag", "mixed-in")
+                put("listen", if (settings.lanShareEnabled) "0.0.0.0" else "127.0.0.1")
+                put("listen_port", settings.localSocksPort)
+                put("set_system_proxy", false)
+                if (settings.lanShareEnabled && settings.lanUsername.isNotBlank() && settings.lanPassword.isNotBlank()) {
+                    putJsonArray("users") {
+                        add(buildJsonObject {
+                            put("username", settings.lanUsername)
+                            put("password", settings.lanPassword)
+                        })
+                    }
+                }
+            }
+        }
+        return buildJsonArray { inbounds.forEach { add(it) } }
+    }
+
+    // ------------------------------------------------------------------ 出站
+    private fun buildOutbounds(routeRules: List<RouteRule>): JsonArray {
+        val list = ArrayList<JsonObject>()
+        list += buildJsonObject {
+            put("type", "direct")
+            put("tag", "direct")
+        }
+        list += buildJsonObject {
+            put("type", "block")
+            put("tag", "block")
+        }
+        for (built in generatedProfiles.values) {
+            if (built.isEndpoint) continue
+            list += buildOutbound(built)
+        }
+        for (built in generatedGroups.values) {
+            list += buildGroupOutbound(built)
+        }
+        // 内部自动测速组：供 UI 触发全量 URL 测速并回传每个出站延迟
+        val allTags = generatedProfiles.values.map { it.tag }
+        if (allTags.isNotEmpty()) {
+            list += buildJsonObject {
+                put("type", "urltest")
+                put("tag", AUTO_TEST_GROUP_TAG)
+                putJsonArray("outbounds") { allTags.forEach { add(JsonPrimitive(it)) } }
+                put("url", settings.testUrl.ifBlank { DEFAULT_TEST_URL })
+                put("interval", "10m")
+                put("tolerance", 50)
+            }
+        }
+        return buildJsonArray { list.forEach { add(it) } }
+    }
+
+    private fun buildEndpoints(): JsonArray {
+        val list = ArrayList<JsonObject>()
+        for (built in generatedProfiles.values) {
+            if (!built.isEndpoint) continue
+            list += buildOutbound(built)
+        }
+        return buildJsonArray { list.forEach { add(it) } }
+    }
+
+    private fun buildGroupOutbound(built: BuiltGroup): JsonObject = buildJsonObject {
+        put("type", built.type)
+        put("tag", built.tag)
+        putJsonArray("outbounds") { built.memberTags.forEach { add(JsonPrimitive(it)) } }
+        if (built.type == "selector") {
+            built.defaultTag?.let { put("default", it) }
+        } else {
+            put("url", built.group.testUrl.ifBlank { settings.testUrl.ifBlank { DEFAULT_TEST_URL } })
+            put("interval", "${built.group.testIntervalSeconds.coerceAtLeast(10)}s")
+            put("tolerance", built.group.toleranceMs.coerceAtLeast(0))
+        }
+    }
+
+    private fun buildOutbound(built: BuiltProfile): JsonObject {
+        val profile = built.profile
+        val type = profile.type.lowercase()
+        val detourTag = built.detourTargetId?.let { generatedProfiles[it]?.tag }
+        val host = profile.server.trim().removePrefix("[").removeSuffix("]")
+        val commonDetour: (kotlinx.serialization.json.JsonObjectBuilder) -> Unit = { builder ->
+            if (detourTag != null) builder.put("detour", detourTag)
+        }
+        val serverPorts: List<String>? = if (type == Protocols.HYSTERIA || type == Protocols.HYSTERIA2) {
+            profile.field(FieldKeys.SERVER_PORTS).takeIf { it.isNotBlank() }?.let { parseServerPorts(it) }
+        } else {
+            null
+        }
+        return buildJsonObject {
+            put("tag", built.tag)
+            if (type == Protocols.WIREGUARD) {
+                put("type", "wireguard")
+                val addresses = splitValues(profile.field(FieldKeys.LOCAL_ADDRESS))
+                putJsonArray("address") { addresses.forEach { add(JsonPrimitive(it)) } }
+                put("private_key", profile.field(FieldKeys.PRIVATE_KEY))
+                put("mtu", profile.field(FieldKeys.MTU).toIntOrNull()?.takeIf { it in 576..65535 } ?: 1420)
+                putJsonArray("peers") {
+                    add(buildJsonObject {
+                        put("address", host)
+                        put("port", profile.port)
+                        put("public_key", profile.field(FieldKeys.PEER_PUBLIC_KEY))
+                        val psk = profile.field(FieldKeys.PRE_SHARED_KEY)
+                        if (psk.isNotBlank()) put("pre_shared_key", psk)
+                        putJsonArray("allowed_ips") {
+                            add(JsonPrimitive("0.0.0.0/0"))
+                            add(JsonPrimitive("::/0"))
+                        }
+                        val keepalive = profile.field(FieldKeys.PERSISTENT_KEEPALIVE).toIntOrNull()
+                        if (keepalive != null && keepalive > 0) put("persistent_keepalive_interval", keepalive)
+                        val reserved = splitValues(profile.field(FieldKeys.RESERVED)).mapNotNull { it.toIntOrNull() }
+                        if (reserved.isNotEmpty()) {
+                            putJsonArray("reserved") { reserved.forEach { add(JsonPrimitive(it)) } }
+                        }
+                    })
+                }
+                commonDetour(this)
+                return@buildJsonObject
+            }
+            put("type", type)
+            put("server", host)
+            if (serverPorts == null) put("server_port", profile.port)
+            commonDetour(this)
+            when (type) {
+                Protocols.SHADOWSOCKS -> {
+                    put("method", profile.field(FieldKeys.METHOD))
+                    put("password", profile.field(FieldKeys.PASSWORD))
+                    if (profile.field(FieldKeys.PLUGIN).isNotBlank()) {
+                        put("plugin", profile.field(FieldKeys.PLUGIN))
+                        if (profile.field(FieldKeys.PLUGIN_OPTS).isNotBlank()) put("plugin_opts", profile.field(FieldKeys.PLUGIN_OPTS))
+                    }
+                    udpOverTcp(profile)?.let { put("udp_over_tcp", it) }
+                    multiplex(profile)?.let { put("multiplex", it) }
+                }
+                Protocols.VMESS -> {
+                    put("uuid", profile.field(FieldKeys.UUID))
+                    put("security", profile.field(FieldKeys.SECURITY).ifBlank { "auto" })
+                    profile.field(FieldKeys.ALTER_ID).toIntOrNull()?.takeIf { it > 0 }?.let { put("alter_id", it) }
+                    val tls = buildTlsObject(profile, path = "profiles[${profileIndexById[profile.id] ?: -1}]", enabled = v2rayTlsEnabled(profile))
+                    if (tls != null) put("tls", tls)
+                    v2rayTransport(profile)?.let { put("transport", it) }
+                    multiplex(profile)?.let { put("multiplex", it) }
+                    if (profile.field(FieldKeys.PACKET_ENCODING).isNotBlank()) put("packet_encoding", profile.field(FieldKeys.PACKET_ENCODING))
+                }
+                Protocols.VLESS -> {
+                    put("uuid", profile.field(FieldKeys.UUID))
+                    if (profile.field(FieldKeys.FLOW).isNotBlank()) put("flow", profile.field(FieldKeys.FLOW))
+                    val tls = buildTlsObject(profile, path = "profiles[${profileIndexById[profile.id] ?: -1}]", enabled = v2rayTlsEnabled(profile))
+                    if (tls != null) put("tls", tls)
+                    v2rayTransport(profile)?.let { put("transport", it) }
+                    multiplex(profile)?.let { put("multiplex", it) }
+                    if (profile.field(FieldKeys.PACKET_ENCODING).isNotBlank()) put("packet_encoding", profile.field(FieldKeys.PACKET_ENCODING))
+                }
+                Protocols.TROJAN -> {
+                    put("password", profile.field(FieldKeys.PASSWORD))
+                    val tlsEnabled = profile.field(FieldKeys.TLS).trim().lowercase() != "false"
+                    if (tlsEnabled) {
+                        buildTlsObject(profile, path = "profiles[${profileIndexById[profile.id] ?: -1}]", enabled = true)?.let { put("tls", it) }
+                    }
+                    v2rayTransport(profile)?.let { put("transport", it) }
+                    multiplex(profile)?.let { put("multiplex", it) }
+                }
+                Protocols.HYSTERIA -> {
+                    if (serverPorts != null) {
+                        putJsonArray("server_ports") { serverPorts.forEach { add(JsonPrimitive(it)) } }
+                        if (profile.field(FieldKeys.HOP_INTERVAL).isNotBlank()) put("hop_interval", profile.field(FieldKeys.HOP_INTERVAL))
+                    }
+                    val password = profile.field(FieldKeys.PASSWORD)
+                    val auth = profile.field(FieldKeys.AUTH)
+                    put("auth_str", password.ifBlank { auth })
+                    put("up_mbps", profile.field(FieldKeys.UP_MBPS).toIntOrNull()?.takeIf { it > 0 } ?: 100)
+                    put("down_mbps", profile.field(FieldKeys.DOWN_MBPS).toIntOrNull()?.takeIf { it > 0 } ?: 100)
+                    if (profile.field(FieldKeys.OBFS).isNotBlank()) put("obfs", profile.field(FieldKeys.OBFS))
+                    buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
+                }
+                Protocols.HYSTERIA2 -> {
+                    if (serverPorts != null) {
+                        putJsonArray("server_ports") { serverPorts.forEach { add(JsonPrimitive(it)) } }
+                        if (profile.field(FieldKeys.HOP_INTERVAL).isNotBlank()) put("hop_interval", profile.field(FieldKeys.HOP_INTERVAL))
+                    }
+                    put("password", profile.field(FieldKeys.PASSWORD))
+                    profile.field(FieldKeys.UP_MBPS).toIntOrNull()?.takeIf { it > 0 }?.let { put("up_mbps", it) }
+                    profile.field(FieldKeys.DOWN_MBPS).toIntOrNull()?.takeIf { it > 0 }?.let { put("down_mbps", it) }
+                    if (profile.field(FieldKeys.OBFS).isNotBlank()) {
+                        putJsonObject("obfs") {
+                            put("type", "salamander")
+                            put("password", profile.field(FieldKeys.OBFS_PASSWORD))
+                        }
+                    }
+                    buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
+                }
+                Protocols.TUIC -> {
+                    put("uuid", profile.field(FieldKeys.UUID))
+                    put("password", profile.field(FieldKeys.PASSWORD))
+                    if (profile.field(FieldKeys.CONGESTION_CONTROL).isNotBlank()) put("congestion_control", profile.field(FieldKeys.CONGESTION_CONTROL))
+                    if (profile.field(FieldKeys.UDP_RELAY_MODE).isNotBlank()) put("udp_relay_mode", profile.field(FieldKeys.UDP_RELAY_MODE))
+                    if (profile.fieldBool(FieldKeys.ZERO_RTT)) put("zero_rtt_handshake", true)
+                    buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
+                }
+                Protocols.ANYTLS -> {
+                    put("password", profile.field(FieldKeys.PASSWORD))
+                    buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
+                }
+                Protocols.NAIVE -> {
+                    put("username", profile.field(FieldKeys.USERNAME))
+                    put("password", profile.field(FieldKeys.PASSWORD))
+                    if (profile.fieldBool(FieldKeys.QUIC)) {
+                        put("quic", true)
+                        if (profile.field(FieldKeys.QUIC_CONGESTION_CONTROL).isNotBlank()) {
+                            put("quic_congestion_control", profile.field(FieldKeys.QUIC_CONGESTION_CONTROL))
+                        }
+                    }
+                    buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
+                }
+                Protocols.SSH -> {
+                    put("user", profile.field(FieldKeys.USERNAME))
+                    profile.field(FieldKeys.PASSWORD).takeIf { it.isNotBlank() }?.let { put("password", it) }
+                    profile.field(FieldKeys.SSH_PRIVATE_KEY).takeIf { it.isNotBlank() }?.let { key ->
+                        putJsonArray("private_key") { add(JsonPrimitive(key)) }
+                        profile.field(FieldKeys.SSH_PRIVATE_KEY_PASSPHRASE).takeIf { it.isNotBlank() }?.let { put("private_key_passphrase", it) }
+                    }
+                    profile.field(FieldKeys.HOST_KEY).takeIf { it.isNotBlank() }?.let { key ->
+                        putJsonArray("host_key") { add(JsonPrimitive(key)) }
+                    }
+                }
+                Protocols.SOCKS -> {
+                    val version = profile.field(FieldKeys.SOCKS_VERSION).ifBlank { "5" }
+                    put("version", version)
+                    profile.field(FieldKeys.USERNAME).takeIf { it.isNotBlank() }?.let { put("username", it) }
+                    profile.field(FieldKeys.PASSWORD).takeIf { it.isNotBlank() }?.let { put("password", it) }
+                    udpOverTcp(profile)?.let { put("udp_over_tcp", it) }
+                }
+                Protocols.HTTP -> {
+                    profile.field(FieldKeys.USERNAME).takeIf { it.isNotBlank() }?.let { put("username", it) }
+                    profile.field(FieldKeys.PASSWORD).takeIf { it.isNotBlank() }?.let { put("password", it) }
+                    if (profile.fieldBool(FieldKeys.TLS)) {
+                        buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
+                    }
+                    if (profile.field(FieldKeys.PATH).isNotBlank()) put("path", profile.field(FieldKeys.PATH))
+                    val headers = parseHeaderLines(profile.field(FieldKeys.EXTRA_HEADERS))
+                    if (headers.isNotEmpty()) {
+                        putJsonObject("headers") { headers.forEach { (k, v) -> put(k, v) } }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun v2rayTlsEnabled(profile: ProxyProfile): Boolean {
+        val security = profile.field(FieldKeys.SECURITY).lowercase()
+        return profile.fieldBool(FieldKeys.TLS) || security == "tls" || security == "reality" || profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
+    }
+
+    private fun buildTlsObject(profile: ProxyProfile, path: String, enabled: Boolean): JsonObject? {
+        if (!enabled) return null
+        val reality = profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true) ||
+            profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
+        var fingerprint = profile.field(FieldKeys.FINGERPRINT)
+        if (reality && fingerprint.isBlank()) fingerprint = "chrome"
+        val serverName = profile.field(FieldKeys.SNI).ifBlank {
+            if (isIpLiteral(profile.server)) "" else profile.server.trim().removePrefix("[").removeSuffix("]")
+        }
+        val alpn = splitValues(profile.field(FieldKeys.ALPN))
+        return buildJsonObject {
+            put("enabled", true)
+            if (serverName.isNotBlank()) put("server_name", serverName)
+            if (profile.fieldBool(FieldKeys.INSECURE) || profile.fieldBool(FieldKeys.ALLOW_INSECURE)) put("insecure", true)
+            if (alpn.isNotEmpty()) putJsonArray("alpn") { alpn.forEach { add(JsonPrimitive(it)) } }
+            if (fingerprint.isNotBlank()) {
+                putJsonObject("utls") {
+                    put("enabled", true)
+                    put("fingerprint", fingerprint)
+                }
+            }
+            if (reality) {
+                val publicKey = profile.field(FieldKeys.PUBLIC_KEY)
+                if (publicKey.isNotBlank()) {
+                    putJsonObject("reality") {
+                        put("enabled", true)
+                        put("public_key", publicKey)
+                        val shortId = profile.field(FieldKeys.SHORT_ID)
+                        if (shortId.isNotBlank()) put("short_id", shortId)
+                    }
+                }
+            }
+            val ech = profile.field(FieldKeys.ECH_CONFIG)
+            if (ech.isNotBlank()) {
+                putJsonObject("ech") {
+                    put("enabled", true)
+                    putJsonArray("config") { echPemLines(ech).forEach { add(JsonPrimitive(it)) } }
+                    val queryName = profile.field(FieldKeys.ECH_QUERY_SERVER_NAME)
+                    if (queryName.isNotBlank()) put("query_server_name", queryName)
+                }
+            }
+        }
+    }
+
+    /** sing-box 1.14.11 的 ECH config 必须是 PEM 行数组；裸 base64 会被包装成 ECH CONFIGS PEM。 */
+    private fun echPemLines(value: String): List<String> {
+        if (value.contains("-----BEGIN")) {
+            return value.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        }
+        val body = value.filterNot { it.isWhitespace() }
+        val lines = ArrayList<String>()
+        lines += "-----BEGIN ECH CONFIGS-----"
+        body.chunked(64).forEach { lines += it }
+        lines += "-----END ECH CONFIGS-----"
+        return lines
+    }
+
+    private fun v2rayTransport(profile: ProxyProfile): JsonObject? {
+        val network = normalizeNetwork(profile.field(FieldKeys.NETWORK))
+        val host = profile.field(FieldKeys.HOST)
+        val path = profile.field(FieldKeys.PATH).ifBlank { "/" }
+        return when (network) {
+            "", "tcp", "raw" -> null
+            "ws", "websocket" -> buildJsonObject {
+                put("type", "ws")
+                put("path", path)
+                if (host.isNotBlank()) {
+                    putJsonObject("headers") { put("Host", host) }
+                }
+            }
+            "grpc", "gun" -> buildJsonObject {
+                put("type", "grpc")
+                put("service_name", profile.field(FieldKeys.SERVICE_NAME))
+            }
+            "httpupgrade" -> buildJsonObject {
+                put("type", "httpupgrade")
+                put("path", path)
+                if (host.isNotBlank()) put("host", host)
+            }
+            "http", "h2" -> buildJsonObject {
+                put("type", "http")
+                put("method", "GET")
+                put("path", path)
+                if (host.isNotBlank()) putJsonArray("host") { add(JsonPrimitive(host)) }
+            }
+            "quic" -> buildJsonObject { put("type", "quic") }
+            else -> null
+        }
+    }
+
+    private fun normalizeNetwork(raw: String): String {
+        return when (raw.trim().lowercase()) {
+            "", "tcp", "raw" -> if (raw.isBlank()) "" else "tcp"
+            "ws", "websocket" -> "ws"
+            "grpc", "gun" -> "grpc"
+            "http", "h2" -> "http"
+            "httpupgrade" -> "httpupgrade"
+            "quic" -> "quic"
+            "xhttp", "splithttp" -> "xhttp"
+            else -> raw.trim().lowercase()
+        }
+    }
+
+    private fun normalizeMux(raw: String): String? {
+        val value = raw.trim().lowercase()
+        return when (value) {
+            "", "none", "off", "false", "0" -> null
+            "true", "1" -> "smux"
+            "smux", "yamux", "h2mux" -> value
+            else -> INVALID_MUX
+        }
+    }
+
+    private fun multiplex(profile: ProxyProfile): JsonObject? {
+        val protocol = normalizeMux(profile.field(FieldKeys.MUX)) ?: return null
+        if (protocol == INVALID_MUX) return null
+        return buildJsonObject {
+            put("enabled", true)
+            put("protocol", protocol)
+            profile.field(FieldKeys.MUX_MAX_STREAMS).toIntOrNull()?.takeIf { it > 0 }?.let { put("max_streams", it) }
+            profile.field(FieldKeys.MUX_MIN_STREAMS).toIntOrNull()?.takeIf { it > 0 }?.let { put("min_streams", it) }
+            if (profile.fieldBool(FieldKeys.MUX_PADDING)) put("padding", true)
+        }
+    }
+
+    private fun udpOverTcp(profile: ProxyProfile): JsonObject? {
+        if (!profile.fieldBool(FieldKeys.UDP_OVER_TCP)) return null
+        val version = profile.field(FieldKeys.UDP_OVER_TCP_VERSION).toIntOrNull()?.takeIf { it in 1..2 } ?: 1
+        return buildJsonObject {
+            put("enabled", true)
+            put("version", version)
+        }
+    }
+
+    private fun parseHeaderLines(raw: String): Map<String, String> {
+        if (raw.isBlank()) return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        for (line in raw.lines()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val idx = trimmed.indexOf(':')
+            if (idx <= 0) continue
+            result[trimmed.substring(0, idx).trim()] = trimmed.substring(idx + 1).trim()
+        }
+        return result
+    }
+
+    private fun buildExperimental(): JsonObject? {
+        val dns = settings.dns
+        val fakeIpActive = dns.fakeIp && !isDirectMode
+        if (!dns.cache && !fakeIpActive) return null
+        val cachePath = if (request.workingDir.isBlank()) "cache.db" else File(request.workingDir, "cache.db").path
+        return buildJsonObject {
+            putJsonObject("cache_file") {
+                put("enabled", true)
+                put("path", cachePath)
+                put("store_fakeip", fakeIpActive)
+                put("store_dns", dns.cache)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 各类合法性校验
+    private fun isValidCidrOrIp(value: String): Boolean {
+        val v = value.trim()
+        val slash = v.indexOf('/')
+        if (slash < 0) return ipFamily(v) != null
+        if (v.indexOf('/', slash + 1) >= 0) return false
+        val address = v.substring(0, slash)
+        val prefix = v.substring(slash + 1).toIntOrNull() ?: return false
+        return when (ipFamily(address)) {
+            4 -> prefix in 0..32
+            6 -> prefix in 0..128
+            else -> false
+        }
+    }
+
+    private fun isValidCidr(value: String): Boolean = value.trim().contains('/') && isValidCidrOrIp(value)
+
+    private fun isIpLiteral(value: String): Boolean {
+        val v = value.trim().removePrefix("[").removeSuffix("]")
+        return ipFamily(v) != null
+    }
+
+    private fun ipFamily(address: String): Int? {
+        val addr = address.trim()
+        if (addr.isEmpty() || addr.contains('%')) return null
+        if (IPV4_REGEX.matches(addr)) {
+            val parts = addr.split('.')
+            if (parts.size == 4 && parts.all { (it.toIntOrNull() ?: 256) in 0..255 }) return 4
+            return null
+        }
+        if (!addr.contains(':') || !IPV6_CHARS_REGEX.matches(addr)) return null
+        if (addr.count { it == ':' } > 7 && !addr.contains("::")) return null
+        if (addr.split("::").size > 2) return null
+        return try {
+            val bytes = InetAddress.getByName(addr).address
+            if (bytes.size == 16) 6 else if (bytes.size == 4) 4 else null
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    companion object {
+        private const val AUTO_TEST_GROUP_TAG = "yuy_auto"
+        private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
+        private const val INVALID_MUX = "__invalid__"
+        private val RESERVED_TAGS = setOf("direct", "block", "dns", AUTO_TEST_GROUP_TAG)
+        private val V2RAY_TRANSPORT_PROTOCOLS = setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)
+        private val V2RAY_NETWORKS = setOf("", "tcp", "ws", "grpc", "http", "httpupgrade", "quic")
+        private val VMESS_SECURITY = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb")
+        private val SNIFF_PROTOCOLS = setOf("tls", "http", "quic", "dns", "stun", "bittorrent", "dtls", "ssh", "rdp", "ntp")
+        private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+        private val IPV6_CHARS_REGEX = Regex("""^[0-9a-fA-F:.]+$""")
+    }
+}

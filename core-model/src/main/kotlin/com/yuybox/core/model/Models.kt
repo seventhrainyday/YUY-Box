@@ -1,0 +1,287 @@
+package com.yuybox.core.model
+
+import kotlinx.serialization.Serializable
+
+/** 单个代理节点。敏感字段统一放在 [fields]，便于加密、脱敏与备份。 */
+@Serializable
+data class ProxyProfile(
+    val id: String,
+    val type: String,
+    val name: String = "",
+    val server: String = "",
+    val port: Int = 0,
+    val fields: Map<String, String> = emptyMap(),
+    /** 组织分组（FOLDER / SELECTOR / URL_TEST），null 表示未分组。 */
+    val groupId: String? = null,
+    val subscriptionId: String? = null,
+    val source: ProfileSource = ProfileSource.MANUAL,
+    /** 链式代理：先经由此节点（profile id）出站，再连当前节点。 */
+    val detourProfileId: String? = null,
+    val tags: List<String> = emptyList(),
+    val enabled: Boolean = true,
+    val sortOrder: Int = 0,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    /** 解析阶段发现但不支持的特性（保留节点并显示，不允许静默丢弃）。 */
+    val unsupportedReason: String? = null,
+) {
+    fun field(key: String, default: String = ""): String = fields[key] ?: default
+    fun fieldInt(key: String, default: Int = 0): Int = fields[key]?.trim()?.toIntOrNull() ?: default
+    fun fieldBool(key: String, default: Boolean = false): Boolean =
+        when (fields[key]?.trim()?.lowercase()) {
+            "true", "1", "yes", "on" -> true
+            "false", "0", "no", "off" -> false
+            else -> default
+        }
+
+    /** 节点是否被 URL 测速、批量测试等操作视为可用。 */
+    val usable: Boolean
+        get() = enabled && unsupportedReason == null && Protocols.isConnectable(type) &&
+            type != Protocols.TSUBASA && server.isNotBlank() && port in 1..65535
+
+    val endpoint: String
+        get() = "$server:$port"
+}
+
+@Serializable
+enum class ProfileSource { MANUAL, SUBSCRIPTION }
+
+@Serializable
+enum class GroupType { FOLDER, SELECTOR, URL_TEST }
+
+@Serializable
+data class ProxyGroup(
+    val id: String,
+    val name: String,
+    val type: GroupType = GroupType.FOLDER,
+    val testUrl: String = "",
+    val testIntervalSeconds: Int = 180,
+    val toleranceMs: Int = 50,
+    val sortOrder: Int = 0,
+    val createdAt: Long = 0L,
+)
+
+@Serializable
+data class SubscriptionInfo(
+    val upload: Long = 0L,
+    val download: Long = 0L,
+    val total: Long = 0L,
+    val expireEpochSeconds: Long = 0L,
+) {
+    val used: Long get() = (upload + download).coerceAtLeast(0L)
+    val remaining: Long get() = if (total > 0L) (total - used).coerceAtLeast(0L) else 0L
+    val hasQuota: Boolean get() = total > 0L
+    val hasExpire: Boolean get() = expireEpochSeconds > 0L
+}
+
+@Serializable
+data class Subscription(
+    val id: String,
+    val name: String,
+    val url: String,
+    val enabled: Boolean = true,
+    val autoUpdate: Boolean = true,
+    val intervalHours: Int = 24,
+    val lastUpdatedAt: Long = 0L,
+    val lastAttemptAt: Long = 0L,
+    val lastError: String? = null,
+    val info: SubscriptionInfo? = null,
+    val etag: String? = null,
+    val lastModified: String? = null,
+    val format: String? = null,
+    val createdAt: Long = 0L,
+)
+
+@Serializable
+enum class RuleType {
+    DOMAIN,
+    DOMAIN_SUFFIX,
+    DOMAIN_KEYWORD,
+    DOMAIN_REGEX,
+    IP_CIDR,
+    PORT,
+    PROTOCOL,
+    INBOUND,
+    GEOSITE,
+    GEOIP,
+    PACKAGE,
+    UID,
+}
+
+/**
+ * 路由规则（连接层按应用指定出站）。
+ * 注意：这和 VPN 分应用（决定哪些 App 的流量进入隧道）是两套独立设置。
+ */
+@Serializable
+data class RouteRule(
+    val id: String,
+    val type: RuleType,
+    /** 多个值可用英文逗号或换行分隔。 */
+    val value: String,
+    val outbound: String = OutboundRefs.PROXY,
+    val enabled: Boolean = true,
+    val invert: Boolean = false,
+    val sortOrder: Int = 0,
+)
+
+@Serializable
+enum class DnsProtocol { UDP, TCP, TLS, QUIC, HTTPS }
+
+@Serializable
+enum class DnsDetour { DIRECT, PROXY }
+
+@Serializable
+enum class IpStrategy { PREFER_IPV4, PREFER_IPV6, IPV4_ONLY, IPV6_ONLY }
+
+@Serializable
+enum class DnsTarget { REMOTE, DIRECT, REJECT }
+
+@Serializable
+data class DnsServerConfig(
+    val protocol: DnsProtocol = DnsProtocol.HTTPS,
+    /** IP 或域名（域名会通过 default_domain_resolver 解析）。 */
+    val host: String = "1.1.1.1",
+    val port: Int = 443,
+    val path: String = "/dns-query",
+    val detour: DnsDetour = DnsDetour.PROXY,
+    /** DoH/DoT/DoQ 的 TLS 服务器名，留空时使用 host（当 host 为域名）。 */
+    val serverName: String = "",
+    val insecure: Boolean = false,
+)
+
+@Serializable
+enum class DnsRuleType { DOMAIN, DOMAIN_SUFFIX, DOMAIN_KEYWORD, GEOSITE }
+
+@Serializable
+data class DnsRule(
+    val id: String,
+    val type: DnsRuleType = DnsRuleType.DOMAIN_SUFFIX,
+    val value: String,
+    val target: DnsTarget = DnsTarget.DIRECT,
+    val enabled: Boolean = true,
+    val sortOrder: Int = 0,
+)
+
+@Serializable
+data class DnsSettings(
+    val remote: DnsServerConfig = DnsServerConfig(
+        protocol = DnsProtocol.HTTPS,
+        host = "1.1.1.1",
+        port = 443,
+        path = "/dns-query",
+        detour = DnsDetour.PROXY,
+    ),
+    val direct: DnsServerConfig = DnsServerConfig(
+        protocol = DnsProtocol.UDP,
+        host = "223.5.5.5",
+        port = 53,
+        path = "",
+        detour = DnsDetour.DIRECT,
+    ),
+    val fakeIp: Boolean = false,
+    val cache: Boolean = true,
+    val strategy: IpStrategy = IpStrategy.PREFER_IPV4,
+    val finalTarget: DnsTarget = DnsTarget.REMOTE,
+    val rules: List<DnsRule> = emptyList(),
+    /** 解析代理服务器域名时使用的 DNS（direct 或 remote）。 */
+    val resolveProxyDomainsVia: DnsTarget = DnsTarget.DIRECT,
+)
+
+@Serializable
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+@Serializable
+enum class LogLevel(val wire: String) {
+    DEBUG("debug"),
+    INFO("info"),
+    WARN("warn"),
+    ERROR("error"),
+}
+
+@Serializable
+enum class ServiceMode { VPN, PROXY_ONLY }
+
+/** 路由模式。GLOBAL / DIRECT 下自定义规则不生效，界面必须明确提示。 */
+@Serializable
+enum class RouteMode { GLOBAL, RULE, DIRECT }
+
+@Serializable
+enum class TunStack(val wire: String) {
+    SYSTEM("system"),
+    GVISOR("gvisor"),
+    MIXED("mixed"),
+}
+
+@Serializable
+enum class Ipv6Mode {
+    /** TUN 分配 IPv6 地址并路由全部 IPv6 流量。 */
+    ENABLED,
+    /** TUN 不分配 IPv6 地址、不路由 IPv6。 */
+    DISABLED,
+    /** TUN 分配 IPv6 地址并代理公网 IPv6，但局域网 IPv6 段（fc00::/7、fe80::/10）绕过隧道。 */
+    PROXY_ONLY,
+}
+
+@Serializable
+enum class PerAppVpnMode {
+    /** 仅勾选的应用进入 VPN（Android addAllowedApplication）。 */
+    ALLOWLIST,
+    /** 勾选的应用绕过 VPN（Android addDisallowedApplication）。 */
+    DENYLIST,
+}
+
+@Serializable
+data class AppSettings(
+    // 外观与语言
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val dynamicColor: Boolean = true,
+    val language: String = "system", // system / zh / en
+    // 日志
+    val logLevel: LogLevel = LogLevel.INFO,
+    val logMaxLines: Int = 2000,
+    // 连接
+    val selectedProfileId: String? = null,
+    val serviceMode: ServiceMode = ServiceMode.VPN,
+    val routeMode: RouteMode = RouteMode.RULE,
+    val bypassLan: Boolean = true,
+    val bypassCn: Boolean = false,
+    val allowBypass: Boolean = false,
+    val autoConnectOnBoot: Boolean = false,
+    val autoReconnect: Boolean = true,
+    // TUN / 入站
+    val tunStack: TunStack = TunStack.MIXED,
+    val tunMtu: Int = 9000,
+    val ipv6Mode: Ipv6Mode = Ipv6Mode.ENABLED,
+    val sniffEnabled: Boolean = true,
+    val localMixedEnabled: Boolean = true,
+    val localSocksPort: Int = 2080,
+    val lanShareEnabled: Boolean = false,
+    val lanUsername: String = "",
+    val lanPassword: String = "",
+    // 按应用 VPN（与路由规则里的按应用出站是两回事）
+    val perAppVpnEnabled: Boolean = false,
+    val perAppVpnMode: PerAppVpnMode = PerAppVpnMode.DENYLIST,
+    val perAppVpnPackages: List<String> = emptyList(),
+    // DNS
+    val dns: DnsSettings = DnsSettings(),
+    // 测速
+    val testUrl: String = "https://www.gstatic.com/generate_204",
+    val testTimeoutMs: Int = 5000,
+    val testConcurrency: Int = 8,
+    // 订阅
+    val subscriptionAutoUpdate: Boolean = true,
+    val subscriptionIntervalHours: Int = 24,
+    // WebDAV
+    val webDavUrl: String = "",
+    val webDavUsername: String = "",
+    val webDavPassword: String = "",
+    val webDavPath: String = "/YUY-Box/backup.json",
+    // 安全
+    val appLockEnabled: Boolean = false,
+    val appLockPinHash: String = "",
+    val appLockPinSalt: String = "",
+    val secureScreen: Boolean = false,
+    // 其他
+    val notificationEnabled: Boolean = true,
+    val updateCheckEnabled: Boolean = true,
+)

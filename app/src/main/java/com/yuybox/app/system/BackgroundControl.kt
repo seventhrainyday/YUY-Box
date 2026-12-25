@@ -1,0 +1,39 @@
+package com.yuybox.app.system
+
+import android.net.VpnService
+import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.service.ConnectionManager
+import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.app.service.ServiceState
+import com.yuybox.core.model.ServiceMode
+
+/**
+ * 磁贴/小部件/开机自启使用的无界面开关。
+ * 需要 VPN 授权而当前未授权时返回 NEEDS_UI，由调用方打开主界面请求授权。
+ */
+enum class ToggleResult { STARTED, STOPPED, NEEDS_UI, FAILED }
+
+object BackgroundControl {
+    suspend fun toggle(app: YuyBoxApp): ToggleResult {
+        val status = ServiceState.status.value
+        if (status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING) {
+            ConnectionManager.stopService(app)
+            return ToggleResult.STOPPED
+        }
+        val settings = app.settingsRepository.current()
+        if (settings.selectedProfileId.isNullOrBlank()) return ToggleResult.NEEDS_UI
+        if (settings.serviceMode == ServiceMode.VPN && VpnService.prepare(app) != null) {
+            return ToggleResult.NEEDS_UI
+        }
+        return when (val outcome = ConnectionManager.build(app)) {
+            is ConnectionManager.BuildOutcome.Success -> {
+                ConnectionManager.startService(app, outcome)
+                ToggleResult.STARTED
+            }
+            is ConnectionManager.BuildOutcome.Failure -> {
+                ServiceState.error.value = outcome.errors.joinToString("\n") { it.message }
+                ToggleResult.FAILED
+            }
+        }
+    }
+}

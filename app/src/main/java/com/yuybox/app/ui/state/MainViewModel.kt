@@ -1,0 +1,1516 @@
+package com.yuybox.app.ui.state
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.net.VpnService
+import android.os.Build
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.yuybox.app.BuildConfig
+import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.data.LatencyRecord
+import com.yuybox.app.data.RepoSnapshot
+import com.yuybox.app.security.PinHasher
+import com.yuybox.app.service.BoxCommands
+import com.yuybox.app.service.ConnectionManager
+import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.app.service.ConnectionView
+import com.yuybox.app.service.DelayInfo
+import com.yuybox.app.service.ExitIpInfo
+import com.yuybox.app.service.GroupView
+import com.yuybox.app.service.LogLine
+import com.yuybox.app.service.OutboundTraffic
+import com.yuybox.app.service.ServiceState
+import com.yuybox.app.service.TrafficStats
+import com.yuybox.app.sub.SubscriptionUpdateResult
+import com.yuybox.app.sub.SubscriptionScheduler
+import com.yuybox.app.test.ExitIpChecker
+import com.yuybox.app.test.TcpTester
+import com.yuybox.app.util.UpdateChecker
+import com.yuybox.core.backup.BackupCodec
+import com.yuybox.core.backup.BackupException
+import com.yuybox.core.backup.BackupPayload
+import com.yuybox.core.backup.RestoreDiff
+import com.yuybox.core.backup.WebDavClient
+import com.yuybox.core.backup.WebDavConfig
+import com.yuybox.core.backup.WebDavException
+import com.yuybox.core.config.ConfigGenerator
+import com.yuybox.core.config.ConfigMessage
+import com.yuybox.core.config.ConfigPlatform
+import com.yuybox.core.config.ConfigRedactor
+import com.yuybox.core.config.ConfigRequest
+import com.yuybox.core.config.ConfigResult
+import com.yuybox.core.config.LogRedactor
+import com.yuybox.core.link.LinkBuilder
+import com.yuybox.core.link.SubscriptionParser
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.DnsRule
+import com.yuybox.core.model.DnsRuleType
+import com.yuybox.core.model.DnsSettings
+import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.KERNEL_VERSION
+import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.PerAppVpnMode
+import com.yuybox.core.model.ProfileSource
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyGroup
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteMode
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.ServiceMode
+import com.yuybox.core.model.Subscription
+import io.nekohasekai.libbox.Libbox
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+
+enum class AppScreen {
+    DASHBOARD, PROFILES, ROUTING, DNS, SUBSCRIPTIONS, CONNECTIONS, LOGS, BACKUP, SETTINGS, ABOUT, CONFIG_PREVIEW,
+}
+
+data class ImportIssue(val line: Int, val message: String, val field: String?)
+
+data class ImportReport(
+    val title: String,
+    val added: Int,
+    val errors: List<ImportIssue> = emptyList(),
+    val format: String = "",
+    val detail: String = "",
+)
+
+data class TestProgress(val label: String, val done: Int, val total: Int)
+
+data class ConfigPreviewState(
+    val loading: Boolean = false,
+    val json: String? = null,
+    val errors: List<ConfigMessage> = emptyList(),
+    val warnings: List<ConfigMessage> = emptyList(),
+    val kernelError: String? = null,
+    val rawLength: Int = 0,
+)
+
+data class RestorePreviewState(
+    val diff: RestoreDiff,
+    val incoming: BackupPayload,
+)
+
+data class UpdateState(
+    val checking: Boolean = false,
+    val newer: Boolean? = null,
+    val latestVersion: String = "",
+    val url: String = "",
+    val notes: String = "",
+    val error: String? = null,
+)
+
+data class InstalledApp(val label: String, val packageName: String)
+
+data class BackupExport(
+    val text: String,
+    val suggestedName: String,
+    val encrypted: Boolean,
+)
+
+data class AboutInfo(
+    val appVersion: String,
+    val versionCode: Int,
+    val expectedKernel: String,
+    val reportedKernel: String,
+    val libboxInitError: String?,
+    val androidSdk: Int,
+    val device: String,
+    val updateRepo: String,
+    val fallbackCipher: Boolean,
+)
+
+data class UiState(
+    val settingsLoaded: Boolean = false,
+    val settings: AppSettings = AppSettings(),
+    val profiles: List<ProxyProfile> = emptyList(),
+    val groups: List<ProxyGroup> = emptyList(),
+    val rules: List<RouteRule> = emptyList(),
+    val subscriptions: List<Subscription> = emptyList(),
+    val latencies: Map<String, LatencyRecord> = emptyMap(),
+    val serviceStatus: ConnectionStatus = ConnectionStatus.STOPPED,
+    val serviceError: String? = null,
+    val serviceWarnings: List<String> = emptyList(),
+    val traffic: TrafficStats = TrafficStats(),
+    val logs: List<LogLine> = emptyList(),
+    val connections: List<ConnectionView> = emptyList(),
+    val outboundDelays: Map<String, DelayInfo> = emptyMap(),
+    val groupsState: Map<String, GroupView> = emptyMap(),
+    val outboundTraffic: Map<String, OutboundTraffic> = emptyMap(),
+    val exitIp: ExitIpInfo? = null,
+    val exitIpError: String? = null,
+    val exitIpChecking: Boolean = false,
+    val profileTags: Map<String, String> = emptyMap(),
+    val tagProfiles: Map<String, String> = emptyMap(),
+    val connectedProfileName: String = "",
+    val connectedServiceMode: String = "VPN",
+    val startedAt: Long = 0L,
+    val locked: Boolean = false,
+    val lockError: String? = null,
+    val busy: Boolean = false,
+    val actionError: String? = null,
+    val actionMessage: String? = null,
+    val configErrors: List<ConfigMessage> = emptyList(),
+    val configWarnings: List<ConfigMessage> = emptyList(),
+    val selectedScreen: AppScreen = AppScreen.DASHBOARD,
+    val importReport: ImportReport? = null,
+    val testProgress: TestProgress? = null,
+    val configPreview: ConfigPreviewState = ConfigPreviewState(),
+    val restorePreview: RestorePreviewState? = null,
+    val backupBusy: Boolean = false,
+    val ruleSetsBusy: Boolean = false,
+    val updateState: UpdateState = UpdateState(),
+    val about: AboutInfo? = null,
+)
+
+/**
+ * 应用唯一 ViewModel：持有仓库/服务状态的组合视图，并把所有用户操作编排为可测试的意图。
+ * UI 只读取 [ui] 并调用本类方法，不直接触碰数据库、libbox 或网络安全逻辑。
+ */
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val app: YuyBoxApp get() = getApplication()
+    private val settingsRepository get() = app.settingsRepository
+    private val repository get() = app.repository
+
+    private val _ui = MutableStateFlow(UiState())
+    val ui = _ui.asStateFlow()
+
+    private val connectionMutex = Mutex()
+    private var connectionJob: Job? = null
+    private var pendingOutcome: ConnectionManager.BuildOutcome.Success? = null
+    private var userWantsConnected = false
+    private var unlockedInSession = false
+    private var testJob: Job? = null
+    private val processedDelays = LinkedHashSet<String>()
+    private var lastScheduledAuto: Boolean? = null
+    private var lastScheduledInterval: Int? = null
+
+    private val _vpnConsent = Channel<Intent>(Channel.BUFFERED)
+    val vpnConsentRequests: Flow<Intent> = _vpnConsent.receiveAsFlow()
+
+    private val _backupExports = Channel<BackupExport>(Channel.BUFFERED)
+    val backupExports: Flow<BackupExport> = _backupExports.receiveAsFlow()
+
+    init {
+        _ui.update {
+            it.copy(
+                about = AboutInfo(
+                    appVersion = BuildConfig.VERSION_NAME,
+                    versionCode = BuildConfig.VERSION_CODE,
+                    expectedKernel = KERNEL_VERSION,
+                    reportedKernel = app.libboxReportedVersion,
+                    libboxInitError = app.libboxInitError,
+                    androidSdk = Build.VERSION.SDK_INT,
+                    device = "${Build.MANUFACTURER} ${Build.MODEL}",
+                    updateRepo = BuildConfig.UPDATE_REPO,
+                    fallbackCipher = app.cipher.usingFallbackKey,
+                ),
+            )
+        }
+        collectData()
+        collectServiceState()
+        collectSettings()
+        collectDelayResults()
+    }
+
+    private fun collectData() {
+        viewModelScope.launch {
+            repository.profiles.collect { list -> _ui.update { it.copy(profiles = list) } }
+        }
+        viewModelScope.launch {
+            repository.groups.collect { list -> _ui.update { it.copy(groups = list) } }
+        }
+        viewModelScope.launch {
+            repository.rules.collect { list -> _ui.update { it.copy(rules = list) } }
+        }
+        viewModelScope.launch {
+            repository.subscriptions.collect { list -> _ui.update { it.copy(subscriptions = list) } }
+        }
+        viewModelScope.launch {
+            repository.latencies.collect { map -> _ui.update { it.copy(latencies = map) } }
+        }
+    }
+
+    private fun collectServiceState() {
+        viewModelScope.launch {
+            ServiceState.status.collect { status ->
+                _ui.update { it.copy(serviceStatus = status) }
+                if (status == ConnectionStatus.FAILED || status == ConnectionStatus.STOPPED) {
+                    userWantsConnected = false
+                }
+            }
+        }
+        viewModelScope.launch {
+            ServiceState.error.collect { e -> _ui.update { it.copy(serviceError = e) } }
+        }
+        viewModelScope.launch {
+            ServiceState.warnings.collect { w -> _ui.update { it.copy(serviceWarnings = w) } }
+        }
+        viewModelScope.launch {
+            ServiceState.traffic.collect { t -> _ui.update { it.copy(traffic = t) } }
+        }
+        viewModelScope.launch {
+            ServiceState.logs.collect { l -> _ui.update { it.copy(logs = l) } }
+        }
+        viewModelScope.launch {
+            ServiceState.connections.collect { c -> _ui.update { it.copy(connections = c.values.sortedByDescending { conn -> conn.createdAt }) } }
+        }
+        viewModelScope.launch {
+            ServiceState.outboundDelays.collect { d -> _ui.update { it.copy(outboundDelays = d) } }
+        }
+        viewModelScope.launch {
+            ServiceState.groups.collect { g -> _ui.update { it.copy(groupsState = g) } }
+        }
+        viewModelScope.launch {
+            ServiceState.outboundTraffic.collect { t -> _ui.update { it.copy(outboundTraffic = t) } }
+        }
+        viewModelScope.launch {
+            ServiceState.exitIp.collect { e -> _ui.update { it.copy(exitIp = e) } }
+        }
+        viewModelScope.launch {
+            ServiceState.profileTags.collect { t -> _ui.update { it.copy(profileTags = t) } }
+        }
+        viewModelScope.launch {
+            ServiceState.tagProfiles.collect { t -> _ui.update { it.copy(tagProfiles = t) } }
+        }
+        viewModelScope.launch {
+            ServiceState.connectedProfileName.collect { n -> _ui.update { it.copy(connectedProfileName = n) } }
+        }
+        viewModelScope.launch {
+            ServiceState.startedAt.collect { t -> _ui.update { it.copy(startedAt = t) } }
+        }
+        viewModelScope.launch {
+            ServiceState.serviceMode.collect { m -> _ui.update { it.copy(connectedServiceMode = m.name) } }
+        }
+    }
+
+    private fun collectSettings() {
+        viewModelScope.launch {
+            settingsRepository.settings.collect { s ->
+                val first = !_ui.value.settingsLoaded
+                val enabled = s.appLockEnabled
+                _ui.update { state ->
+                    state.copy(
+                        settingsLoaded = true,
+                        settings = s,
+                        locked = when {
+                            first -> enabled
+                            !enabled -> false
+                            else -> state.locked
+                        },
+                    )
+                }
+                if (first && !enabled) unlockedInSession = true
+                scheduleWorkersIfNeeded(s)
+            }
+        }
+    }
+
+    private fun scheduleWorkersIfNeeded(s: AppSettings) {
+        val interval = s.subscriptionIntervalHours.coerceAtLeast(1)
+        if (lastScheduledAuto == s.subscriptionAutoUpdate && lastScheduledInterval == interval) return
+        lastScheduledAuto = s.subscriptionAutoUpdate
+        lastScheduledInterval = interval
+        if (s.subscriptionAutoUpdate) {
+            SubscriptionScheduler.ensureScheduled(app, interval)
+        } else {
+            SubscriptionScheduler.cancelSubscriptionUpdates(app)
+        }
+    }
+
+    private fun collectDelayResults() {
+        viewModelScope.launch {
+            ServiceState.outboundDelays.collect { map ->
+                val tagToProfile = ServiceState.tagProfiles.value
+                for ((tag, info) in map) {
+                    val profileId = tagToProfile[tag] ?: continue
+                    val key = "$tag:${info.timeSeconds}:${info.delayMs}"
+                    if (processedDelays.add(key)) {
+                        repository.recordUrlLatency(profileId, info.delayMs.takeIf { it > 0 })
+                    }
+                }
+                if (processedDelays.size > 4000) processedDelays.clear()
+            }
+        }
+    }
+
+    // ======================= 导航/提示 =======================
+    fun selectScreen(screen: AppScreen) {
+        _ui.update { it.copy(selectedScreen = screen) }
+    }
+
+    fun dismissActionError() {
+        _ui.update { it.copy(actionError = null) }
+    }
+
+    fun clearActionMessage() {
+        _ui.update { it.copy(actionMessage = null) }
+    }
+
+    fun clearImportReport() {
+        _ui.update { it.copy(importReport = null) }
+    }
+
+    fun clearConfigErrors() {
+        _ui.update { it.copy(configErrors = emptyList(), configWarnings = emptyList()) }
+    }
+
+    private fun fail(message: String) {
+        _ui.update { it.copy(actionError = message, busy = false) }
+    }
+
+    private fun note(message: String) {
+        _ui.update { it.copy(actionMessage = message) }
+    }
+
+    /** 供 UI 在本地 I/O（如保存文件）完成后反馈结果。 */
+    fun reportUiMessage(message: String) = note(message)
+
+    fun reportUiError(message: String) = fail(message)
+
+    private fun summarize(errors: List<ConfigMessage>): String {
+        val first = errors.firstOrNull() ?: return "配置校验失败"
+        return first.message + if (first.hint.isNotBlank()) "（${first.hint}）" else ""
+    }
+
+    // ======================= 连接 =======================
+    fun connect() {
+        if (ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING) return
+        connectionJob?.cancel()
+        userWantsConnected = true
+        connectionJob = viewModelScope.launch {
+            connectionMutex.withLock {
+                _ui.update { it.copy(busy = true, actionError = null, configErrors = emptyList()) }
+                val outcome = ConnectionManager.build(app)
+                if (!userWantsConnected) {
+                    _ui.update { it.copy(busy = false) }
+                    return@withLock
+                }
+                when (outcome) {
+                    is ConnectionManager.BuildOutcome.Failure -> {
+                        userWantsConnected = false
+                        _ui.update {
+                            it.copy(
+                                busy = false,
+                                configErrors = outcome.errors,
+                                actionError = summarize(outcome.errors),
+                            )
+                        }
+                    }
+                    is ConnectionManager.BuildOutcome.Success -> {
+                        _ui.update { it.copy(configWarnings = outcome.warnings) }
+                        val consent = if (outcome.settings.serviceMode == ServiceMode.VPN) VpnService.prepare(app) else null
+                        if (consent != null) {
+                            pendingOutcome = outcome
+                            _vpnConsent.trySend(consent)
+                        } else {
+                            ConnectionManager.startService(app, outcome)
+                            _ui.update { it.copy(busy = false) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun onVpnPermissionResult(granted: Boolean) {
+        val outcome = pendingOutcome
+        pendingOutcome = null
+        if (granted && outcome != null) {
+            ConnectionManager.startService(app, outcome)
+            _ui.update { it.copy(busy = false) }
+        } else {
+            userWantsConnected = false
+            _ui.update {
+                it.copy(
+                    busy = false,
+                    actionError = "未授予 VPN 权限，无法建立隧道。可以重试，或在设置中改用「仅代理」模式。",
+                )
+            }
+        }
+    }
+
+    fun disconnect() {
+        userWantsConnected = false
+        connectionJob?.cancel()
+        pendingOutcome = null
+        ConnectionManager.stopService(app)
+        _ui.update { it.copy(busy = false) }
+    }
+
+    /** 配置/设置变更后热重载：先校验；校验失败时旧连接/旧配置保持不动。 */
+    fun reloadIfConnected() {
+        val status = ServiceState.status.value
+        if (status != ConnectionStatus.STARTED && status != ConnectionStatus.STARTING) return
+        viewModelScope.launch {
+            connectionMutex.withLock {
+                val current = ServiceState.status.value
+                if (current != ConnectionStatus.STARTED && current != ConnectionStatus.STARTING) return@withLock
+                when (val outcome = ConnectionManager.build(app)) {
+                    is ConnectionManager.BuildOutcome.Failure -> {
+                        _ui.update {
+                            it.copy(
+                                configErrors = outcome.errors,
+                                configWarnings = emptyList(),
+                                actionError = "配置未生效，当前连接保持不变：${summarize(outcome.errors)}",
+                            )
+                        }
+                    }
+                    is ConnectionManager.BuildOutcome.Success -> {
+                        val latest = ServiceState.status.value
+                        if (latest != ConnectionStatus.STARTED && latest != ConnectionStatus.STARTING) return@withLock
+                        ConnectionManager.startService(app, outcome, reload = true)
+                        _ui.update { it.copy(configWarnings = outcome.warnings) }
+                    }
+                }
+            }
+        }
+    }
+
+    // ======================= 节点 =======================
+    fun selectProfile(id: String) {
+        viewModelScope.launch {
+            settingsRepository.update { it.copy(selectedProfileId = id) }
+            reloadIfConnected()
+        }
+    }
+
+    /**
+     * 保存节点。id 为空（或列表中不存在）视为新增；新增节点排在最前并返回其 id。
+     * 编辑不会改变来源/订阅归属与排序位置。
+     */
+    fun saveProfile(profile: ProxyProfile) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val snapshot = repository.snapshotProfiles()
+            val existing = snapshot.firstOrNull { it.id == profile.id && it.id.isNotBlank() }
+            val cleanName = profile.name.trim().ifBlank { profile.server.trim().ifBlank { "未命名节点" } }
+            val server = profile.server.trim()
+            if (existing == null) {
+                val id = UUID.randomUUID().toString()
+                val created = profile.copy(
+                    id = id,
+                    name = cleanName,
+                    server = server,
+                    source = ProfileSource.MANUAL,
+                    subscriptionId = null,
+                    sortOrder = repository.nextTopSortOrder(1),
+                    createdAt = now,
+                    updatedAt = now,
+                )
+                repository.saveProfile(created)
+                if (_ui.value.settings.selectedProfileId == null) {
+                    settingsRepository.update { it.copy(selectedProfileId = id) }
+                }
+                note("节点已添加")
+            } else {
+                repository.saveProfile(
+                    profile.copy(
+                        name = cleanName,
+                        server = server,
+                        sortOrder = existing.sortOrder,
+                        createdAt = existing.createdAt,
+                        source = existing.source,
+                        subscriptionId = existing.subscriptionId,
+                        updatedAt = now,
+                    ),
+                )
+                note("节点已保存")
+            }
+            reloadIfConnected()
+        }
+    }
+
+    fun setProfileEnabled(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setProfileEnabled(id, enabled)
+            reloadIfConnected()
+        }
+    }
+
+    fun deleteProfiles(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val selected = _ui.value.settings.selectedProfileId
+            val wasConnected = ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING
+            repository.deleteProfiles(ids)
+            if (selected != null && selected in ids) {
+                if (wasConnected) {
+                    ConnectionManager.stopService(app)
+                    note("当前节点已删除，连接已断开")
+                }
+            } else {
+                reloadIfConnected()
+            }
+        }
+    }
+
+    fun cloneProfile(id: String) {
+        viewModelScope.launch {
+            val clone = repository.cloneProfile(id)
+            if (clone == null) fail("节点不存在，无法克隆") else note("已创建副本")
+        }
+    }
+
+    fun dedupeProfiles() {
+        viewModelScope.launch {
+            val removed = repository.dedupeProfiles()
+            note(if (removed == 0) "没有发现重复节点" else "已删除 $removed 个重复节点")
+            reloadIfConnected()
+        }
+    }
+
+    fun renameProfiles(ids: Set<String>, find: String, replace: String, prefix: String, suffix: String) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val changed = repository.renameProfiles(ids, find, replace, prefix, suffix)
+            note(if (changed == 0) "没有节点的名称发生变化" else "已重命名 $changed 个节点")
+            reloadIfConnected()
+        }
+    }
+
+    /** 拖拽排序：必须传完整的节点 id 顺序（过滤/搜索状态下不要直接调用，避免顺序被截断）。 */
+    fun reorderProfiles(orderedIds: List<String>) {
+        viewModelScope.launch {
+            repository.reorderProfiles(orderedIds)
+            reloadIfConnected()
+        }
+    }
+
+    fun linkFor(profile: ProxyProfile): String? = LinkBuilder.toLink(profile)
+
+    // ======================= 分组 =======================
+    fun saveGroup(group: ProxyGroup) {
+        viewModelScope.launch {
+            val snapshot = repository.snapshotGroups()
+            val existing = snapshot.firstOrNull { it.id == group.id && it.id.isNotBlank() }
+            val toSave = if (existing == null) {
+                val now = System.currentTimeMillis()
+                group.copy(
+                    id = UUID.randomUUID().toString(),
+                    name = group.name.trim().ifBlank { "未命名分组" },
+                    sortOrder = (snapshot.maxOfOrNull { it.sortOrder } ?: -1) + 1,
+                    createdAt = now,
+                )
+            } else {
+                group.copy(
+                    name = group.name.trim().ifBlank { existing.name },
+                    sortOrder = existing.sortOrder,
+                    createdAt = existing.createdAt,
+                )
+            }
+            repository.saveGroup(toSave)
+            note("分组已保存")
+            reloadIfConnected()
+        }
+    }
+
+    fun deleteGroup(id: String) {
+        viewModelScope.launch {
+            repository.deleteGroup(id)
+            note("分组已删除；组内节点已移到未分组，相关规则改为指向当前节点")
+            reloadIfConnected()
+        }
+    }
+
+    // ======================= 路由规则 =======================
+    fun saveRule(rule: RouteRule) {
+        viewModelScope.launch {
+            val all = repository.snapshotRules()
+            val existing = all.firstOrNull { it.id == rule.id && it.id.isNotBlank() }
+            val toSave = if (existing == null) {
+                rule.copy(
+                    id = UUID.randomUUID().toString(),
+                    sortOrder = (all.maxOfOrNull { it.sortOrder } ?: -1) + 1,
+                    value = rule.value.trim(),
+                )
+            } else {
+                rule.copy(sortOrder = existing.sortOrder, value = rule.value.trim())
+            }
+            repository.saveRule(toSave)
+            note("规则已保存")
+            reloadIfConnected()
+        }
+    }
+
+    fun deleteRule(id: String) {
+        viewModelScope.launch {
+            repository.deleteRules(setOf(id))
+            reloadIfConnected()
+        }
+    }
+
+    fun setRuleEnabled(rule: RouteRule, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.saveRule(rule.copy(enabled = enabled))
+            reloadIfConnected()
+        }
+    }
+
+    fun moveRule(id: String, up: Boolean) {
+        viewModelScope.launch {
+            val ordered = repository.snapshotRules().sortedWith(compareBy({ it.sortOrder }, { it.id })).toMutableList()
+            val index = ordered.indexOfFirst { it.id == id }
+            if (index < 0) return@launch
+            val target = if (up) index - 1 else index + 1
+            if (target !in ordered.indices) return@launch
+            val item = ordered.removeAt(index)
+            ordered.add(target, item)
+            repository.reorderRules(ordered.map { it.id })
+            reloadIfConnected()
+        }
+    }
+
+    // ======================= DNS =======================
+    fun updateDns(transform: (DnsSettings) -> DnsSettings) {
+        updateSettings { it.copy(dns = transform(it.dns)) }
+    }
+
+    fun saveDnsRule(rule: DnsRule) {
+        updateDns { dns ->
+            val list = dns.rules.toMutableList()
+            val existing = list.firstOrNull { it.id == rule.id && it.id.isNotBlank() }
+            if (existing == null) {
+                list += rule.copy(
+                    id = UUID.randomUUID().toString(),
+                    value = rule.value.trim(),
+                    sortOrder = (list.maxOfOrNull { it.sortOrder } ?: -1) + 1,
+                )
+            } else {
+                val idx = list.indexOfFirst { it.id == rule.id }
+                list[idx] = rule.copy(sortOrder = existing.sortOrder, value = rule.value.trim())
+            }
+            dns.copy(rules = list)
+        }
+    }
+
+    fun deleteDnsRule(id: String) {
+        updateDns { dns -> dns.copy(rules = dns.rules.filterNot { it.id == id }) }
+    }
+
+    fun moveDnsRule(id: String, up: Boolean) {
+        updateDns { dns ->
+            val sorted = dns.rules.sortedWith(compareBy({ it.sortOrder }, { it.id })).toMutableList()
+            val index = sorted.indexOfFirst { it.id == id }
+            if (index < 0) return@updateDns dns
+            val target = if (up) index - 1 else index + 1
+            if (target !in sorted.indices) return@updateDns dns
+            val item = sorted.removeAt(index)
+            sorted.add(target, item)
+            val reordered = sorted.mapIndexed { i, rule -> rule.copy(sortOrder = i) }
+            dns.copy(rules = reordered)
+        }
+    }
+
+    // ======================= 设置 =======================
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        viewModelScope.launch {
+            val before = settingsRepository.current()
+            val after = transform(before)
+            settingsRepository.update { after }
+            if (before.subscriptionAutoUpdate != after.subscriptionAutoUpdate ||
+                before.subscriptionIntervalHours != after.subscriptionIntervalHours
+            ) {
+                scheduleWorkersIfNeeded(after)
+            }
+            if (affectsKernel(before, after)) reloadIfConnected()
+        }
+    }
+
+    private fun affectsKernel(a: AppSettings, b: AppSettings): Boolean {
+        return a.serviceMode != b.serviceMode ||
+            a.routeMode != b.routeMode ||
+            a.bypassLan != b.bypassLan ||
+            a.bypassCn != b.bypassCn ||
+            a.selectedProfileId != b.selectedProfileId ||
+            a.tunStack != b.tunStack ||
+            a.tunMtu != b.tunMtu ||
+            a.ipv6Mode != b.ipv6Mode ||
+            a.sniffEnabled != b.sniffEnabled ||
+            a.localMixedEnabled != b.localMixedEnabled ||
+            a.localSocksPort != b.localSocksPort ||
+            a.lanShareEnabled != b.lanShareEnabled ||
+            a.lanUsername != b.lanUsername ||
+            a.lanPassword != b.lanPassword ||
+            a.perAppVpnEnabled != b.perAppVpnEnabled ||
+            a.perAppVpnMode != b.perAppVpnMode ||
+            a.perAppVpnPackages != b.perAppVpnPackages ||
+            a.allowBypass != b.allowBypass ||
+            a.dns != b.dns ||
+            a.logLevel != b.logLevel
+    }
+
+    fun setWebDavSettings(url: String, username: String, password: String, path: String) {
+        updateSettings {
+            it.copy(
+                webDavUrl = url.trim(),
+                webDavUsername = username.trim(),
+                webDavPassword = password,
+                webDavPath = path.trim().ifBlank { "/YUY-Box/backup.json" },
+            )
+        }
+    }
+
+    // ======================= 应用锁 =======================
+    fun unlock(pin: String) {
+        val s = _ui.value.settings
+        if (!s.appLockEnabled) {
+            unlockedInSession = true
+            _ui.update { it.copy(locked = false, lockError = null) }
+            return
+        }
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.Default) { PinHasher.verify(pin, s.appLockPinSalt, s.appLockPinHash) }
+            if (ok) {
+                unlockedInSession = true
+                _ui.update { it.copy(locked = false, lockError = null) }
+            } else {
+                _ui.update { it.copy(lockError = "PIN 不正确") }
+            }
+        }
+    }
+
+    fun lockNow() {
+        if (!_ui.value.settings.appLockEnabled) return
+        unlockedInSession = false
+        _ui.update { it.copy(locked = true, lockError = null) }
+    }
+
+    fun setAppLock(enabled: Boolean, pin: String?) {
+        viewModelScope.launch {
+            if (enabled) {
+                if (pin.isNullOrBlank() || pin.length < 4) {
+                    fail("PIN 至少需要 4 位")
+                    return@launch
+                }
+                val salt = PinHasher.newSalt()
+                val hash = withContext(Dispatchers.Default) { PinHasher.hash(pin, salt) }
+                settingsRepository.update {
+                    it.copy(appLockEnabled = true, appLockPinSalt = salt, appLockPinHash = hash)
+                }
+                unlockedInSession = true
+                _ui.update { it.copy(locked = false, lockError = null) }
+                note("应用锁已开启")
+            } else {
+                val current = _ui.value.settings
+                if (current.appLockEnabled) {
+                    val ok = pin != null && withContext(Dispatchers.Default) {
+                        PinHasher.verify(pin, current.appLockPinSalt, current.appLockPinHash)
+                    }
+                    if (!ok) {
+                        fail("当前 PIN 不正确，应用锁保持开启")
+                        return@launch
+                    }
+                }
+                settingsRepository.update {
+                    it.copy(appLockEnabled = false, appLockPinSalt = "", appLockPinHash = "")
+                }
+                unlockedInSession = true
+                _ui.update { it.copy(locked = false) }
+                note("应用锁已关闭")
+            }
+        }
+    }
+
+    // ======================= 导入 =======================
+    fun importText(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty()) {
+            fail("剪贴板或文件内容为空")
+            return
+        }
+        viewModelScope.launch {
+            val singleLine = !text.contains('\n')
+            val looksLikeSubUrl = singleLine && (text.startsWith("http://") || text.startsWith("https://")) &&
+                !text.substringAfter("://").substringBefore('/').contains('@')
+            if (looksLikeSubUrl) {
+                addSubscription("", text)
+                return@launch
+            }
+            val result = withContext(Dispatchers.Default) { runCatching { SubscriptionParser.parse(text) }.getOrNull() }
+            if (result == null) {
+                fail("导入内容无法解析")
+                return@launch
+            }
+            val issues = result.errors.map { ImportIssue(it.line, it.message, it.field) }
+            if (result.profiles.isEmpty()) {
+                _ui.update {
+                    it.copy(
+                        importReport = ImportReport(
+                            title = "导入失败",
+                            added = 0,
+                            errors = issues,
+                            format = result.format,
+                            detail = "没有解析出可用节点；请根据下方行号与原因修正后重试。",
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val imported = result.profiles.map { it.copy(source = ProfileSource.MANUAL, subscriptionId = null) }
+            repository.insertProfiles(imported)
+            if (_ui.value.settings.selectedProfileId == null) {
+                settingsRepository.update { it.copy(selectedProfileId = imported.first().id) }
+            }
+            _ui.update {
+                it.copy(
+                    importReport = ImportReport(
+                        title = if (issues.isEmpty()) "导入完成" else "部分导入完成",
+                        added = imported.size,
+                        errors = issues,
+                        format = result.format,
+                        detail = if (issues.isEmpty()) "" else "有 ${issues.size} 行解析失败，已保留其余 ${imported.size} 个节点（不会静默丢弃）。",
+                    ),
+                )
+            }
+            reloadIfConnected()
+        }
+    }
+
+    fun importFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(8192)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (out.size() + read > MAX_IMPORT_BYTES) throw IllegalArgumentException("文件超过 5MB 限制")
+                            out.write(buffer, 0, read)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    } ?: throw IllegalArgumentException("无法打开文件")
+                }
+            }
+            text.fold(
+                onSuccess = { importText(it) },
+                onFailure = { fail("读取导入文件失败：${it.message ?: it.javaClass.simpleName}") },
+            )
+        }
+    }
+
+    // ======================= 订阅 =======================
+    fun addSubscription(name: String, url: String) {
+        val trimmed = url.trim()
+        if (!(trimmed.startsWith("http://") || trimmed.startsWith("https://"))) {
+            fail("订阅地址必须以 http:// 或 https:// 开头")
+            return
+        }
+        viewModelScope.launch {
+            _ui.update { it.copy(busy = true) }
+            val sub = app.subscriptionManager.newSubscription(name, trimmed)
+            repository.saveSubscription(sub)
+            val result = app.subscriptionManager.update(sub.id)
+            _ui.update {
+                it.copy(
+                    busy = false,
+                    importReport = when (result) {
+                        is SubscriptionUpdateResult.Updated -> ImportReport(
+                            title = "订阅已更新",
+                            added = result.count,
+                            errors = result.warnings.map { e -> ImportIssue(e.line, e.message, e.field) },
+                            format = result.format,
+                            detail = if (result.warnings.isEmpty()) "" else "有 ${result.warnings.size} 条解析失败，其余节点已导入。",
+                        )
+                        SubscriptionUpdateResult.NotModified -> ImportReport("订阅未变化", 0, detail = "服务器返回 304，未修改本地节点。")
+                        is SubscriptionUpdateResult.Failed -> ImportReport("订阅更新失败", 0, detail = result.message)
+                    },
+                )
+            }
+            reloadIfConnected()
+        }
+    }
+
+    fun updateSubscription(id: String) {
+        viewModelScope.launch {
+            when (val result = app.subscriptionManager.update(id)) {
+                is SubscriptionUpdateResult.Updated -> {
+                    _ui.update {
+                        it.copy(
+                            importReport = ImportReport(
+                                title = "订阅已更新",
+                                added = result.count,
+                                errors = result.warnings.map { e -> ImportIssue(e.line, e.message, e.field) },
+                                format = result.format,
+                            ),
+                        )
+                    }
+                    reloadIfConnected()
+                }
+                SubscriptionUpdateResult.NotModified -> note("订阅未变化（304），旧节点保留")
+                is SubscriptionUpdateResult.Failed -> fail(result.message)
+            }
+        }
+    }
+
+    fun updateAllSubscriptions() {
+        viewModelScope.launch {
+            _ui.update { it.copy(busy = true) }
+            val (ok, failed) = app.subscriptionManager.updateAll(autoOnly = false)
+            _ui.update { it.copy(busy = false) }
+            note("订阅更新完成：成功 $ok，失败 $failed（失败的订阅保留旧节点）")
+            reloadIfConnected()
+        }
+    }
+
+    fun setSubscriptionEnabled(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val sub = repository.snapshotSubscriptions().firstOrNull { it.id == id } ?: return@launch
+            repository.updateSubscription(sub.copy(enabled = enabled))
+        }
+    }
+
+    fun setSubscriptionAutoUpdate(id: String, auto: Boolean) {
+        viewModelScope.launch {
+            val sub = repository.snapshotSubscriptions().firstOrNull { it.id == id } ?: return@launch
+            repository.updateSubscription(sub.copy(autoUpdate = auto))
+        }
+    }
+
+    fun saveSubscription(subscription: Subscription) {
+        viewModelScope.launch {
+            repository.updateSubscription(
+                subscription.copy(name = subscription.name.trim().ifBlank { subscription.name }, url = subscription.url.trim()),
+            )
+            note("订阅已保存")
+        }
+    }
+
+    fun deleteSubscription(id: String) {
+        viewModelScope.launch {
+            val affected = repository.snapshotProfiles().filter { it.subscriptionId == id }.map { it.id }.toSet()
+            val selected = _ui.value.settings.selectedProfileId
+            val wasConnected = ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING
+            repository.deleteSubscription(id)
+            if (selected != null && selected in affected && wasConnected) {
+                ConnectionManager.stopService(app)
+                note("当前订阅已删除并断开连接")
+            } else {
+                reloadIfConnected()
+            }
+        }
+    }
+
+    // ======================= 规则集 =======================
+    fun refreshRuleSets() {
+        viewModelScope.launch {
+            _ui.update { it.copy(ruleSetsBusy = true) }
+            try {
+                val summary = withContext(Dispatchers.IO) { app.ruleSetUpdater.refreshCached() }
+                val settings = settingsRepository.current()
+                val rules = repository.snapshotRules()
+                val needed = ConnectionManager.neededRuleSetTags(settings, rules)
+                val failedMissing = withContext(Dispatchers.IO) { app.ruleSetUpdater.ensureAvailable(needed) }
+                val totalFailed = summary.failed + failedMissing.distinct().size
+                note(
+                    "规则集更新完成：成功 ${summary.updated + (needed.size - failedMissing.size - summary.updated).coerceAtLeast(0)}，" +
+                        "失败 $totalFailed（失败的规则集继续使用旧缓存；尚无缓存的会跳过对应规则）",
+                )
+                reloadIfConnected()
+            } catch (t: Throwable) {
+                fail("规则集更新失败：${t.message ?: t.javaClass.simpleName}")
+            } finally {
+                _ui.update { it.copy(ruleSetsBusy = false) }
+            }
+        }
+    }
+
+    fun cachedRuleSetTags(): Set<String> = app.ruleSetUpdater.cachedTags()
+
+    // ======================= 测速 =======================
+    fun testTcp(profileId: String) {
+        val profile = _ui.value.profiles.firstOrNull { it.id == profileId } ?: return
+        viewModelScope.launch {
+            val ms = TcpTester.test(profile.server, profile.port, _ui.value.settings.testTimeoutMs)
+            repository.recordTcpLatency(profileId, ms)
+            note(
+                if (ms == null) "「${profile.name}」TCP 测速失败（超时或不可达）"
+                else "「${profile.name}」TCP ${ms}ms",
+            )
+        }
+    }
+
+    fun testBatchTcp(ids: List<String>) {
+        val profiles = _ui.value.profiles.filter { it.id in ids && it.usable }
+        if (profiles.isEmpty()) {
+            fail("没有可测速的节点")
+            return
+        }
+        testJob?.cancel()
+        testJob = viewModelScope.launch {
+            val timeout = _ui.value.settings.testTimeoutMs.coerceIn(500, 30_000)
+            val concurrency = _ui.value.settings.testConcurrency.coerceIn(1, 64)
+            val semaphore = Semaphore(concurrency)
+            val done = AtomicInteger(0)
+            _ui.update { it.copy(testProgress = TestProgress("TCP 测速", 0, profiles.size)) }
+            var okCount = 0
+            coroutineScope {
+                for (profile in profiles) {
+                    launch(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            val ms = TcpTester.test(profile.server, profile.port, timeout)
+                            repository.recordTcpLatency(profile.id, ms)
+                            if (ms != null) synchronized(this@MainViewModel) { okCount++ }
+                            val current = done.incrementAndGet()
+                            _ui.update { it.copy(testProgress = TestProgress("TCP 测速", current, profiles.size)) }
+                        }
+                    }
+                }
+            }
+            _ui.update { it.copy(testProgress = null) }
+            note("TCP 测速完成：${synchronized(this@MainViewModel) { okCount }}/${profiles.size} 成功")
+        }
+    }
+
+    fun testUrl(profileId: String) {
+        if (ServiceState.status.value != ConnectionStatus.STARTED) {
+            fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+            return
+        }
+        val tag = ServiceState.profileTags.value[profileId]
+        if (tag == null) {
+            fail("该节点当前没有参与生成的配置，无法 URL 测速")
+            return
+        }
+        val error = BoxCommands.urlTest(tag)
+        if (error != null) fail("URL 测速触发失败：${LogRedactor.redact(error)}") else note("已触发 URL 测速，结果稍后显示")
+    }
+
+    fun testUrlAll(ids: List<String>) {
+        if (ServiceState.status.value != ConnectionStatus.STARTED) {
+            fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+            return
+        }
+        val tags = ids.mapNotNull { ServiceState.profileTags.value[it] }
+        if (tags.isEmpty()) {
+            fail("没有可 URL 测速的节点")
+            return
+        }
+        var errors = 0
+        for (tag in tags) {
+            if (BoxCommands.urlTest(tag) != null) errors++
+        }
+        if (errors > 0) fail("已触发 ${tags.size - errors} 个节点 URL 测速，$errors 个触发失败") else note("已触发 ${tags.size} 个节点 URL 测速（不影响现有连接）")
+    }
+
+    fun cancelTests() {
+        testJob?.cancel()
+        testJob = null
+        _ui.update { it.copy(testProgress = null) }
+    }
+
+    // ======================= 出口检测 =======================
+    fun checkExitIp() {
+        if (_ui.value.exitIpChecking) return
+        _ui.update { it.copy(exitIpChecking = true, exitIpError = null) }
+        viewModelScope.launch {
+            val result = runCatching { app.exitIpChecker.check() }
+            result.fold(
+                onSuccess = { info ->
+                    ServiceState.exitIp.value = info
+                    _ui.update { it.copy(exitIpChecking = false, exitIpError = null) }
+                },
+                onFailure = { t ->
+                    _ui.update { it.copy(exitIpChecking = false, exitIpError = "出口检测失败：${t.message ?: t.javaClass.simpleName}") }
+                },
+            )
+        }
+    }
+
+    // ======================= 日志 =======================
+    fun clearLogs() {
+        BoxCommands.clearLogs()
+    }
+
+    fun closeConnection(id: String) {
+        val error = BoxCommands.closeConnection(id)
+        if (error != null) fail("关闭连接失败：${LogRedactor.redact(error)}")
+    }
+
+    fun closeAllConnections() {
+        val error = BoxCommands.closeAllConnections()
+        if (error != null) fail("关闭全部连接失败：${LogRedactor.redact(error)}")
+    }
+
+    fun buildLogExportText(): String {
+        val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+        val header = buildString {
+            appendLine("YUY-Box ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine("sing-box ${app.libboxReportedVersion.ifBlank { KERNEL_VERSION }}")
+            appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL}, Android SDK ${Build.VERSION.SDK_INT}")
+            appendLine("exportedAt: ${sdf.format(Date())}")
+            appendLine("note: credentials, UUIDs, subscription links and tokens are redacted automatically.")
+            appendLine("---")
+        }
+        val body = _ui.value.logs.joinToString("\n") { line ->
+            "${sdf.format(Date(line.time))} [${line.levelName}] ${line.message}"
+        }
+        return LogRedactor.redact(header + body)
+    }
+
+    // ======================= 配置预览 =======================
+    fun generatePreview() {
+        viewModelScope.launch {
+            _ui.update { it.copy(configPreview = ConfigPreviewState(loading = true)) }
+            val state = withContext(Dispatchers.Default) {
+                val request = ConfigRequest(
+                    profiles = repository.snapshotProfiles(),
+                    groups = repository.snapshotGroups(),
+                    rules = repository.snapshotRules(),
+                    selectedProfileId = settingsRepository.current().selectedProfileId,
+                    settings = settingsRepository.current(),
+                    ruleSetDir = app.ruleSetUpdater.directoryPath(),
+                    availableRuleSets = app.ruleSetUpdater.cachedTags(),
+                    workingDir = app.filesDir.absolutePath,
+                    platform = ConfigPlatform(isAndroid = true, tunAvailable = true),
+                )
+                when (val result = ConfigGenerator.generate(request)) {
+                    is ConfigResult.Failure -> ConfigPreviewState(errors = result.errors)
+                    is ConfigResult.Success -> {
+                        val kernelError = runCatching { Libbox.checkConfig(result.json) }.exceptionOrNull()
+                            ?.let { ConnectionManager.humanizeKernelError(it.message ?: it.javaClass.simpleName) }
+                        ConfigPreviewState(
+                            json = ConfigRedactor.redactJson(result.json),
+                            warnings = result.warnings,
+                            kernelError = kernelError,
+                            rawLength = result.json.length,
+                        )
+                    }
+                }
+            }
+            _ui.update { it.copy(configPreview = state) }
+        }
+    }
+
+    // ======================= 备份与恢复 =======================
+    private suspend fun currentPayload(): BackupPayload {
+        val snapshot = repository.snapshot()
+        return BackupPayload(
+            appVersion = BuildConfig.VERSION_NAME,
+            kernelVersion = KERNEL_VERSION,
+            createdAt = System.currentTimeMillis(),
+            device = "${Build.MANUFACTURER} ${Build.MODEL}",
+            profiles = snapshot.profiles,
+            groups = snapshot.groups,
+            rules = snapshot.rules,
+            subscriptions = snapshot.subscriptions,
+            settings = settingsRepository.current(),
+        )
+    }
+
+    /** 生成本地备份；结果通过 [backupExports] 事件交给 UI 保存或分享。 */
+    fun requestExport(password: String?) {
+        viewModelScope.launch {
+            _ui.update { it.copy(backupBusy = true) }
+            try {
+                val payload = currentPayload()
+                val pw = password?.takeIf { it.isNotEmpty() }
+                val text = withContext(Dispatchers.Default) { BackupCodec.encode(payload, pw?.toCharArray()) }
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+                _backupExports.send(
+                    BackupExport(
+                        text = text,
+                        suggestedName = "yuybox-backup-$stamp.json",
+                        encrypted = pw != null,
+                    ),
+                )
+            } catch (t: Throwable) {
+                fail("生成备份失败：${describeBackupError(t)}")
+            } finally {
+                _ui.update { it.copy(backupBusy = false) }
+            }
+        }
+    }
+
+    fun previewRestore(text: String, password: String?, sourceLabel: String = "") {
+        viewModelScope.launch {
+            _ui.update { it.copy(backupBusy = true) }
+            try {
+                val incoming = withContext(Dispatchers.Default) {
+                    BackupCodec.decode(text, password?.takeIf { it.isNotEmpty() }?.toCharArray())
+                }
+                val current = currentPayload()
+                val diff = withContext(Dispatchers.Default) { BackupCodec.preview(current, incoming) }
+                _ui.update { it.copy(restorePreview = RestorePreviewState(diff, incoming)) }
+                if (sourceLabel.isNotBlank()) note("已读取$sourceLabel，请确认差异后决定是否恢复")
+            } catch (t: Throwable) {
+                fail("读取备份失败：${describeBackupError(t)}")
+            } finally {
+                _ui.update { it.copy(backupBusy = false) }
+            }
+        }
+    }
+
+    fun cancelRestore() {
+        _ui.update { it.copy(restorePreview = null) }
+    }
+
+    fun applyRestore() {
+        val preview = _ui.value.restorePreview ?: return
+        viewModelScope.launch {
+            _ui.update { it.copy(backupBusy = true) }
+            val incoming = preview.incoming
+            try {
+                withContext(Dispatchers.IO) {
+                    repository.restoreAll(
+                        RepoSnapshot(
+                            profiles = incoming.profiles,
+                            groups = incoming.groups,
+                            rules = incoming.rules,
+                            subscriptions = incoming.subscriptions,
+                        ),
+                    )
+                    settingsRepository.update { incoming.settings }
+                }
+                _ui.update { it.copy(restorePreview = null, backupBusy = false, locked = false) }
+                unlockedInSession = true
+                _ui.value.settings.let { scheduleWorkersIfNeeded(it) }
+                note("备份已恢复：${incoming.profiles.size} 个节点、${incoming.groups.size} 个分组、${incoming.rules.size} 条规则")
+                reloadIfConnected()
+            } catch (t: Throwable) {
+                _ui.update { it.copy(backupBusy = false) }
+                fail("恢复失败，旧数据保持不变：${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun describeBackupError(t: Throwable): String = when (t) {
+        is BackupException -> when (t.code) {
+            "BAD_PASSWORD_OR_TAMPERED" -> "备份口令错误，或备份文件已被篡改"
+            "PASSWORD_REQUIRED" -> "该备份已加密，需要输入备份口令"
+            "INVALID_BACKUP" -> "备份文件格式无效或不完整"
+            "BACKUP_TOO_LARGE" -> "备份文件过大（上限约 50 MB）"
+            "INVALID_ENVELOPE" -> "加密信封格式损坏"
+            else -> t.message ?: t.code
+        }
+        else -> t.message ?: t.javaClass.simpleName
+    }
+
+    // ======================= WebDAV =======================
+    private suspend fun webDavClient(): WebDavClient {
+        val s = settingsRepository.current()
+        if (s.webDavUrl.isBlank()) throw WebDavException("INVALID_BASE_URL", "尚未配置 WebDAV 地址")
+        return WebDavClient(WebDavConfig(s.webDavUrl, s.webDavUsername, s.webDavPassword, s.webDavPath))
+    }
+
+    fun testWebDav() {
+        viewModelScope.launch {
+            _ui.update { it.copy(backupBusy = true) }
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val client = webDavClient()
+                    client.testConnection()
+                }
+                _ui.update { it.copy(backupBusy = false) }
+                if (result.ok) note("WebDAV 连接成功（HTTP ${result.httpCode}）")
+                else fail("WebDAV 连接失败：${result.message}")
+            } catch (t: Throwable) {
+                _ui.update { it.copy(backupBusy = false) }
+                fail("WebDAV 连接失败：${webDavError(t)}")
+            }
+        }
+    }
+
+    fun webDavUpload(password: String?) {
+        viewModelScope.launch {
+            _ui.update { it.copy(backupBusy = true) }
+            try {
+                val settings = settingsRepository.current()
+                if (settings.webDavUrl.isBlank()) throw WebDavException("INVALID_BASE_URL", "尚未配置 WebDAV 地址")
+                val payload = currentPayload()
+                val pw = password?.takeIf { it.isNotEmpty() }
+                val text = withContext(Dispatchers.Default) { BackupCodec.encode(payload, pw?.toCharArray()) }
+                val result = withContext(Dispatchers.IO) {
+                    WebDavClient(WebDavConfig(settings.webDavUrl, settings.webDavUsername, settings.webDavPassword, settings.webDavPath)).upload(text)
+                }
+                _ui.update { it.copy(backupBusy = false) }
+                note("已上传到 WebDAV（HTTP ${result.httpCode}${if (pw == null) "，未加密：建议设置备份口令" else "，已加密"}）")
+            } catch (t: Throwable) {
+                _ui.update { it.copy(backupBusy = false) }
+                fail("WebDAV 上传失败：${webDavError(t)}")
+            }
+        }
+    }
+
+    fun webDavDownload(password: String?) {
+        viewModelScope.launch {
+            _ui.update { it.copy(backupBusy = true) }
+            try {
+                val client = webDavClient()
+                val download = withContext(Dispatchers.IO) { client.download() }
+                if (download == null) {
+                    _ui.update { it.copy(backupBusy = false) }
+                    note("远端还没有备份文件，请先上传")
+                    return@launch
+                }
+                val incoming = withContext(Dispatchers.Default) {
+                    BackupCodec.decode(download.content, password?.takeIf { it.isNotEmpty() }?.toCharArray())
+                }
+                val current = currentPayload()
+                val diff = withContext(Dispatchers.Default) { BackupCodec.preview(current, incoming) }
+                _ui.update { it.copy(backupBusy = false, restorePreview = RestorePreviewState(diff, incoming)) }
+            } catch (t: Throwable) {
+                _ui.update { it.copy(backupBusy = false) }
+                fail("WebDAV 下载失败：${webDavError(t)}")
+            }
+        }
+    }
+
+    private fun webDavError(t: Throwable): String = when (t) {
+        is WebDavException -> when (t.code) {
+            "AUTH_FAILED" -> "认证失败（401/403），请检查 WebDAV 用户名与密码"
+            "INVALID_BASE_URL" -> "WebDAV 地址无效，需要 http:// 或 https:// 开头的完整地址"
+            "INVALID_REMOTE_PATH" -> "备份路径无效"
+            "PRECONDITION_FAILED" -> "远端备份已被其他设备修改，请先下载最新备份再上传"
+            "MKCOL_FAILED" -> "无法创建远端目录"
+            "UPLOAD_FAILED", "DOWNLOAD_FAILED", "LIST_FAILED" -> t.message ?: t.code
+            "NETWORK_ERROR" -> "网络错误：${t.message ?: ""}"
+            else -> t.message ?: t.code
+        }
+        is BackupException -> describeBackupError(t)
+        else -> t.message ?: t.javaClass.simpleName
+    }
+
+    // ======================= 更新检查 =======================
+    fun checkForUpdates() {
+        _ui.update { it.copy(updateState = UpdateState(checking = true)) }
+        viewModelScope.launch {
+            val result = runCatching { UpdateChecker.check(BuildConfig.UPDATE_REPO, BuildConfig.VERSION_NAME) }
+            _ui.update { state ->
+                result.fold(
+                    onSuccess = { info ->
+                        state.copy(
+                            updateState = UpdateState(
+                                newer = info.newer,
+                                latestVersion = info.latestVersion,
+                                url = info.releaseUrl,
+                                notes = info.notes,
+                            ),
+                        )
+                    },
+                    onFailure = { t ->
+                        state.copy(updateState = UpdateState(error = t.message ?: "检查更新失败"))
+                    },
+                )
+            }
+        }
+    }
+
+    // ======================= 已安装应用（按应用代理/路由选择） =======================
+    suspend fun installedApps(): List<InstalledApp> = withContext(Dispatchers.IO) {
+        runCatching {
+            val pm = app.packageManager
+            pm.getInstalledApplications(0)
+                .map { info ->
+                    InstalledApp(
+                        label = runCatching { pm.getApplicationLabel(info).toString() }.getOrDefault(info.packageName),
+                        packageName = info.packageName,
+                    )
+                }
+                .filter { it.packageName != app.packageName }
+                .distinctBy { it.packageName }
+                .sortedBy { it.label.lowercase() }
+        }.getOrDefault(emptyList())
+    }
+
+    // ======================= 深链接 / 启动意图 =======================
+    fun handleIntent(uriString: String?, openScreen: String?, autoConnect: Boolean) {
+        openScreen?.let { mapScreenName(it) }?.let { selectScreen(it) }
+        if (!uriString.isNullOrBlank()) {
+            val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+            if (uri != null) handleDeepLink(uri)
+        }
+        if (autoConnect) connect()
+    }
+
+    private fun mapScreenName(name: String): AppScreen? = when (name.lowercase()) {
+        "dashboard", "home" -> AppScreen.DASHBOARD
+        "profiles", "nodes" -> AppScreen.PROFILES
+        "routing", "rules" -> AppScreen.ROUTING
+        "dns" -> AppScreen.DNS
+        "subscriptions", "subscription" -> AppScreen.SUBSCRIPTIONS
+        "connections" -> AppScreen.CONNECTIONS
+        "logs", "log" -> AppScreen.LOGS
+        "backup" -> AppScreen.BACKUP
+        "settings" -> AppScreen.SETTINGS
+        "about" -> AppScreen.ABOUT
+        "config", "preview" -> AppScreen.CONFIG_PREVIEW
+        else -> null
+    }
+
+    private fun handleDeepLink(uri: Uri) {
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "yuybox" && scheme != "yuy-box") return
+        val host = uri.host?.lowercase().orEmpty()
+        when (host) {
+            "toggle" -> {
+                val s = ServiceState.status.value
+                if (s == ConnectionStatus.STARTED || s == ConnectionStatus.STARTING) disconnect() else connect()
+            }
+            "on", "connect", "start" -> connect()
+            "off", "disconnect", "stop" -> disconnect()
+            "import", "add" -> {
+                selectScreen(AppScreen.PROFILES)
+                val url = uri.getQueryParameter("url")
+                val text = uri.getQueryParameter("text")
+                when {
+                    !url.isNullOrBlank() -> importText(url)
+                    !text.isNullOrBlank() -> importText(text)
+                }
+            }
+            "subscription", "subscribe" -> {
+                selectScreen(AppScreen.SUBSCRIPTIONS)
+                uri.getQueryParameter("url")?.takeIf { it.isNotBlank() }?.let { addSubscription("", it) }
+            }
+            "logs" -> selectScreen(AppScreen.LOGS)
+            "settings" -> selectScreen(AppScreen.SETTINGS)
+            "profiles" -> selectScreen(AppScreen.PROFILES)
+            "routing" -> selectScreen(AppScreen.ROUTING)
+            "dns" -> selectScreen(AppScreen.DNS)
+            "backup" -> selectScreen(AppScreen.BACKUP)
+            "about" -> selectScreen(AppScreen.ABOUT)
+            "config" -> {
+                selectScreen(AppScreen.CONFIG_PREVIEW)
+                generatePreview()
+            }
+            "screen" -> mapScreenName(uri.getQueryParameter("name").orEmpty())?.let { selectScreen(it) }
+            "profile" -> {
+                val id = uri.getQueryParameter("id")
+                if (!id.isNullOrBlank()) {
+                    selectProfile(id)
+                    selectScreen(AppScreen.PROFILES)
+                }
+            }
+            else -> selectScreen(AppScreen.PROFILES)
+        }
+    }
+
+    companion object {
+        private const val MAX_IMPORT_BYTES = 5 * 1024 * 1024
+    }
+}

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_tile"
+        android:shortcutId="toggle"
+        android:shortcutLongLabel="@string/shortcut_connect"
+        android:shortcutShortLabel="@string/shortcut_connect">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="yuybox://toggle"
+            android:targetClass="com.yuybox.app.MainActivity"
+            android:targetPackage="com.yuybox.app" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_tile"
+        android:shortcutId="import"
+        android:shortcutLongLabel="@string/shortcut_import"
+        android:shortcutShortLabel="@string/shortcut_import">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="yuybox://import"
+            android:targetClass="com.yuybox.app.MainActivity"
+            android:targetPackage="com.yuybox.app" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_tile"
+        android:shortcutId="logs"
+        android:shortcutLongLabel="@string/shortcut_logs"
+        android:shortcutShortLabel="@string/shortcut_logs">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="yuybox://logs"
+            android:targetClass="com.yuybox.app.MainActivity"
+            android:targetPackage="com.yuybox.app" />
+    </shortcut>
+</shortcuts>

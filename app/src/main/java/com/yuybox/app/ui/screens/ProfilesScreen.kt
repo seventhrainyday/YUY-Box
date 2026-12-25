@@ -1,0 +1,1373 @@
+package com.yuybox.app.ui.screens
+
+import android.content.ClipboardManager
+import android.graphics.Bitmap
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import com.yuybox.app.ui.components.BannerTone
+import com.yuybox.app.ui.components.DropdownField
+import com.yuybox.app.ui.components.EmptyState
+import com.yuybox.app.ui.components.InfoBanner
+import com.yuybox.app.ui.components.LabeledField
+import com.yuybox.app.ui.components.LatencyBadge
+import com.yuybox.app.ui.components.PillText
+import com.yuybox.app.ui.components.SwitchRow
+import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.ui.state.ImportReport
+import com.yuybox.app.ui.state.MainViewModel
+import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.tr
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.ProfileSource
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyGroup
+import com.yuybox.core.model.ProxyProfile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+private enum class ProfileSort { MANUAL, NAME, LATENCY, PROTOCOL }
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val linkUnavailableMsg = tr("该节点无法生成分享链接", "This profile cannot be exported as a link")
+    val linkCopiedMsg = tr("链接已复制到剪贴板（含凭据，请勿公开分享）", "Link copied (contains credentials)")
+    val clipboardEmptyMsg = tr("剪贴板为空", "Clipboard is empty")
+    val scanPromptMsg = tr("请对准二维码", "Align the QR code")
+    var query by remember { mutableStateOf("") }
+    var filterGroup by remember { mutableStateOf<String?>(null) }
+    var sortMode by remember { mutableStateOf(ProfileSort.MANUAL) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selection by remember { mutableStateOf(setOf<String>()) }
+    var importSheet by remember { mutableStateOf(false) }
+    var editorOpen by remember { mutableStateOf(false) }
+    var editingProfile by remember { mutableStateOf<ProxyProfile?>(null) }
+    var qrProfile by remember { mutableStateOf<ProxyProfile?>(null) }
+    var groupManagerOpen by remember { mutableStateOf(false) }
+    var batchRenameOpen by remember { mutableStateOf(false) }
+    var deleteConfirm by remember { mutableStateOf<Set<String>?>(null) }
+    var manageMenu by remember { mutableStateOf(false) }
+    var addSubOpen by remember { mutableStateOf(false) }
+
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        result.contents?.takeIf { it.isNotBlank() }?.let { viewModel.importText(it) }
+    }
+    val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { viewModel.importFromUri(it) }
+    }
+
+    LaunchedEffect(ui.profiles) {
+        val ids = ui.profiles.map { it.id }.toSet()
+        if (selection.any { it !in ids }) selection = selection.intersect(ids)
+        if (selectionMode && ids.isEmpty()) selectionMode = false
+    }
+
+    val filtered by produceState(
+        initialValue = ui.profiles,
+        ui.profiles, query, filterGroup, sortMode, ui.latencies,
+    ) {
+        delay(220)
+        value = withContext(Dispatchers.Default) {
+            val q = query.trim().lowercase()
+            val base = ui.profiles.asSequence()
+                .filter { profile ->
+                    when {
+                        filterGroup == null -> true
+                        filterGroup == UNGROUPED -> profile.groupId == null
+                        else -> profile.groupId == filterGroup
+                    }
+                }
+                .filter { profile ->
+                    q.isEmpty() ||
+                        profile.name.lowercase().contains(q) ||
+                        profile.server.lowercase().contains(q) ||
+                        Protocols.displayName(profile.type).lowercase().contains(q) ||
+                        profile.tags.any { it.lowercase().contains(q) }
+                }
+                .toList()
+            when (sortMode) {
+                ProfileSort.MANUAL -> base
+                ProfileSort.NAME -> base.sortedWith(compareBy({ it.name.lowercase() }, { it.id }))
+                ProfileSort.PROTOCOL -> base.sortedWith(compareBy({ it.type }, { it.name.lowercase() }))
+                ProfileSort.LATENCY -> base.sortedWith(
+                    compareBy(
+                        {
+                            val rec = ui.latencies[it.id]
+                            rec?.urlMs?.takeIf { v -> v > 0 } ?: rec?.tcpMs?.takeIf { v -> v > 0 } ?: Int.MAX_VALUE
+                        },
+                        { it.name.lowercase() },
+                    ),
+                )
+            }
+        }
+    }
+
+    fun toggleSelection(id: String) {
+        selection = if (id in selection) selection - id else selection + id
+    }
+
+    Box(modifier) {
+        Column(Modifier.fillMaxSize()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item(key = "all") {
+                    FilterChip(
+                        selected = filterGroup == null,
+                        onClick = { filterGroup = null },
+                        label = { Text(tr("全部", "All")) },
+                    )
+                }
+                if (ui.profiles.any { it.groupId == null }) {
+                    item(key = "ungrouped") {
+                        FilterChip(
+                            selected = filterGroup == UNGROUPED,
+                            onClick = { filterGroup = UNGROUPED },
+                            label = { Text(tr("未分组", "Ungrouped")) },
+                        )
+                    }
+                }
+                items(ui.groups, key = { "group-${it.id}" }) { group ->
+                    FilterChip(
+                        selected = filterGroup == group.id,
+                        onClick = { filterGroup = group.id },
+                        label = { Text(group.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                placeholder = { Text(tr("搜索名称、服务器、协议或标签", "Search name, server, protocol or tag")) },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, contentDescription = tr("清空搜索", "Clear search")) }
+                    }
+                },
+                singleLine = true,
+                shape = MaterialTheme.shapes.medium,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DropdownField(
+                    label = tr("排序", "Sort"),
+                    value = sortMode.name,
+                    options = listOf(
+                        ProfileSort.MANUAL.name to tr("手动顺序", "Manual"),
+                        ProfileSort.LATENCY.name to tr("延迟从低到高", "Latency"),
+                        ProfileSort.NAME.name to tr("名称", "Name"),
+                        ProfileSort.PROTOCOL.name to tr("协议", "Protocol"),
+                    ),
+                    onSelect = { sortMode = ProfileSort.valueOf(it) },
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Box {
+                    OutlinedButton(onClick = { manageMenu = true }) {
+                        Icon(Icons.Rounded.MoreVert, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(tr("管理", "Manage"))
+                    }
+                    DropdownMenu(expanded = manageMenu, onDismissRequest = { manageMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(tr("多选", "Multi-select")) },
+                            onClick = {
+                                manageMenu = false
+                                selectionMode = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("分组管理", "Groups")) },
+                            onClick = {
+                                manageMenu = false
+                                groupManagerOpen = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("节点去重", "Remove duplicates")) },
+                            onClick = {
+                                manageMenu = false
+                                viewModel.dedupeProfiles()
+                            },
+                        )
+                    }
+                }
+            }
+            if (selectionMode) {
+                YuyCard(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    selected = selection.isNotEmpty(),
+                ) {
+                    Text(
+                        tr("已选 ${selection.size} / ${filtered.size}", "${selection.size} / ${filtered.size} selected"),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(onClick = { selection = if (selection.size == filtered.size) emptySet() else filtered.map { it.id }.toSet() }) {
+                            Text(if (selection.size == filtered.size && filtered.isNotEmpty()) tr("取消全选", "Clear") else tr("全选", "Select all"))
+                        }
+                        OutlinedButton(onClick = { viewModel.testBatchTcp(selection.toList()) }, enabled = selection.isNotEmpty()) {
+                            Text(tr("TCP 测速", "TCP test"))
+                        }
+                        OutlinedButton(onClick = { viewModel.testUrlAll(selection.toList()) }, enabled = selection.isNotEmpty() && ui.serviceStatus == com.yuybox.app.service.ConnectionStatus.STARTED) {
+                            Text(tr("URL 测速", "URL test"))
+                        }
+                        OutlinedButton(onClick = { batchRenameOpen = true }, enabled = selection.isNotEmpty()) {
+                            Text(tr("重命名", "Rename"))
+                        }
+                        OutlinedButton(onClick = { deleteConfirm = selection }, enabled = selection.isNotEmpty()) {
+                            Text(tr("删除", "Delete"))
+                        }
+                        OutlinedButton(onClick = {
+                            selectionMode = false
+                            selection = emptySet()
+                        }) {
+                            Text(tr("完成", "Done"))
+                        }
+                    }
+                }
+            }
+            if (ui.testProgress != null) {
+                val p = ui.testProgress
+                InfoBanner(
+                    "${p.label} ${p.done}/${p.total}",
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    tone = BannerTone.INFO,
+                )
+            }
+            if (filtered.isEmpty()) {
+                EmptyState(
+                    title = if (ui.profiles.isEmpty()) tr("还没有节点", "No profiles yet") else tr("没有匹配的节点", "No matching profiles"),
+                    subtitle = if (ui.profiles.isEmpty()) {
+                        tr("点右下角 + 从剪贴板、文件、二维码或订阅导入；也可以手动添加。", "Tap + to import from clipboard, file, QR or subscription, or add manually.")
+                    } else {
+                        tr("试试清空搜索或切换分组筛选。", "Try clearing the search or switching the group filter.")
+                    },
+                    icon = Icons.Rounded.Search,
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(filtered, key = { it.id }) { profile ->
+                        ProfileCard(
+                            profile = profile,
+                            ui = ui,
+                            isActive = ui.settings.selectedProfileId == profile.id,
+                            inSelection = profile.id in selection,
+                            selectionMode = selectionMode,
+                            onClick = {
+                                if (selectionMode) toggleSelection(profile.id) else viewModel.selectProfile(profile.id)
+                            },
+                            onLongClick = {
+                                selectionMode = true
+                                toggleSelection(profile.id)
+                            },
+                            onEdit = {
+                                editingProfile = profile
+                                editorOpen = true
+                            },
+                            onClone = { viewModel.cloneProfile(profile.id) },
+                            onQr = { qrProfile = profile },
+                            onCopyLink = {
+                                val link = viewModel.linkFor(profile)
+                                if (link == null) {
+                                    Toast.makeText(context, linkUnavailableMsg, Toast.LENGTH_SHORT).show()
+                                } else {
+                                    context.getSystemService(ClipboardManager::class.java)
+                                        ?.setPrimaryClip(android.content.ClipData.newPlainText("profile", link))
+                                    Toast.makeText(context, linkCopiedMsg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onDelete = { deleteConfirm = setOf(profile.id) },
+                            onToggleEnabled = { viewModel.setProfileEnabled(profile.id, !profile.enabled) },
+                            onTcpTest = { viewModel.testTcp(profile.id) },
+                            onUrlTest = { viewModel.testUrl(profile.id) },
+                        )
+                    }
+                }
+            }
+        }
+        FloatingActionButton(
+            onClick = { importSheet = true },
+            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        ) {
+            Icon(Icons.Rounded.Add, contentDescription = tr("导入或添加节点", "Import or add profiles"))
+        }
+    }
+
+    if (importSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { importSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+                Text(tr("导入 / 添加", "Import / Add"), style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(10.dp))
+                InfoBanner(
+                    tr(
+                        "链接、Clash YAML、sing-box JSON、base64 订阅都能识别；解析失败会逐行提示，不会静默丢节点。",
+                        "Links, Clash YAML, sing-box JSON and base64 subscriptions are supported; parse failures are reported per line.",
+                    ),
+                    tone = BannerTone.INFO,
+                )
+                Spacer(Modifier.height(12.dp))
+                ImportAction(tr("从剪贴板导入", "From clipboard"), tr("节点链接、订阅内容或订阅地址", "Links, subscription content or URL")) {
+                    importSheet = false
+                    val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                    val text = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(context)?.toString().orEmpty() else ""
+                    if (text.isBlank()) {
+                        Toast.makeText(context, clipboardEmptyMsg, Toast.LENGTH_SHORT).show()
+                    } else {
+                        viewModel.importText(text)
+                    }
+                }
+                ImportAction(tr("手动添加节点", "Add manually"), tr("逐项填写协议、地址与传输参数", "Fill protocol, server and transport fields")) {
+                    importSheet = false
+                    editingProfile = ProxyProfile(id = "", type = Protocols.VLESS, name = "", fields = mapOf(FieldKeys.NETWORK to "tcp"))
+                    editorOpen = true
+                }
+                ImportAction(tr("扫描二维码", "Scan QR code"), tr("支持节点链接与订阅链接二维码", "Node links and subscription QR codes")) {
+                    importSheet = false
+                    val options = ScanOptions()
+                        .setPrompt(scanPromptMsg)
+                        .setBeepEnabled(false)
+                        .setOrientationLocked(false)
+                    scanLauncher.launch(options)
+                }
+                ImportAction(tr("从文件导入", "Import from file"), tr("文本/JSON/YAML 配置文件（≤5MB）", "Text/JSON/YAML config (≤5MB)")) {
+                    importSheet = false
+                    fileLauncher.launch(arrayOf("*/*"))
+                }
+                ImportAction(tr("添加订阅", "Add subscription"), tr("HTTP(S) 订阅地址，稍后在「订阅」页管理", "HTTP(S) subscription URL, managed in Subscriptions")) {
+                    importSheet = false
+                    addSubOpen = true
+                }
+            }
+        }
+    }
+
+    if (editorOpen) {
+        ProfileEditorSheet(
+            initial = editingProfile ?: ProxyProfile(id = "", type = Protocols.VLESS, name = ""),
+            ui = ui,
+            onDismiss = { editorOpen = false },
+            onSave = { updated ->
+                viewModel.saveProfile(updated)
+                editorOpen = false
+            },
+        )
+    }
+
+    qrProfile?.let { profile ->
+        QrDialog(profile = profile, link = viewModel.linkFor(profile), onDismiss = { qrProfile = null })
+    }
+
+    if (groupManagerOpen) {
+        GroupManagerSheet(
+            groups = ui.groups.sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() })),
+            onDismiss = { groupManagerOpen = false },
+            onSave = { viewModel.saveGroup(it) },
+            onDelete = { viewModel.deleteGroup(it) },
+        )
+    }
+
+    if (batchRenameOpen) {
+        BatchRenameDialog(
+            count = selection.size,
+            onDismiss = { batchRenameOpen = false },
+            onApply = { find, replace, prefix, suffix ->
+                viewModel.renameProfiles(selection, find, replace, prefix, suffix)
+                batchRenameOpen = false
+                selectionMode = false
+                selection = emptySet()
+            },
+        )
+    }
+
+    deleteConfirm?.let { ids ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirm = null },
+            title = { Text(tr("删除节点", "Delete profiles")) },
+            text = {
+                Text(
+                    tr(
+                        "确定删除选中的 ${ids.size} 个节点吗？此操作不可撤销（可通过备份恢复）。",
+                        "Delete ${ids.size} selected profile(s)? This cannot be undone (restore from backup if needed).",
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteConfirm = null
+                    viewModel.deleteProfiles(ids)
+                    selection = selection - ids
+                    selectionMode = false
+                }) { Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { deleteConfirm = null }) { Text(tr("取消", "Cancel")) } },
+        )
+    }
+
+    if (addSubOpen) {
+        SubscriptionAddDialog(
+            onDismiss = { addSubOpen = false },
+            onAdd = { name, url ->
+                addSubOpen = false
+                viewModel.addSubscription(name, url)
+            },
+        )
+    }
+
+    ui.importReport?.let { report ->
+        ImportReportDialog(report = report, onDismiss = { viewModel.clearImportReport() })
+    }
+}
+
+private const val UNGROUPED = "__ungrouped__"
+
+@Composable
+private fun ImportAction(title: String, subtitle: String, onClick: () -> Unit) {
+    YuyCard(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        onClick = onClick,
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        Text(title, style = MaterialTheme.typography.titleSmall)
+        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+@Composable
+private fun ProfileCard(
+    profile: ProxyProfile,
+    ui: UiState,
+    isActive: Boolean,
+    inSelection: Boolean,
+    selectionMode: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onEdit: () -> Unit,
+    onClone: () -> Unit,
+    onQr: () -> Unit,
+    onCopyLink: () -> Unit,
+    onDelete: () -> Unit,
+    onToggleEnabled: () -> Unit,
+    onTcpTest: () -> Unit,
+    onUrlTest: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val record = ui.latencies[profile.id]
+    val liveDelay = ui.profileTags[profile.id]?.let { ui.outboundDelays[it]?.delayMs }?.takeIf { it > 0 }
+    val delay = liveDelay ?: record?.urlMs ?: record?.tcpMs
+    val initial = Protocols.displayName(profile.type).take(1).uppercase()
+    YuyCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        selected = isActive || inSelection,
+        contentPadding = PaddingValues(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (selectionMode) {
+                Checkbox(checked = inSelection, onCheckedChange = null, modifier = Modifier.size(36.dp))
+                Spacer(Modifier.width(2.dp))
+            }
+            Box(
+                modifier = Modifier.size(42.dp).padding(0.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                androidx.compose.material3.Surface(
+                    shape = CircleShape,
+                    color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            initial,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        profile.name.ifBlank { profile.server.ifBlank { tr("未命名节点", "Unnamed") } },
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (isActive) {
+                        Spacer(Modifier.width(6.dp))
+                        PillText(tr("当前", "Active"), container = MaterialTheme.colorScheme.primary, content = MaterialTheme.colorScheme.onPrimary)
+                    }
+                }
+                Text(
+                    "${Protocols.displayName(profile.type)} · ${profile.endpoint}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (profile.unsupportedReason != null || !profile.enabled || profile.detourProfileId != null || profile.tags.isNotEmpty() || profile.source == ProfileSource.SUBSCRIPTION) {
+                    Spacer(Modifier.height(4.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (!profile.enabled) PillText(tr("已禁用", "Disabled"))
+                        if (profile.source == ProfileSource.SUBSCRIPTION) PillText(tr("订阅", "Subscription"))
+                        if (profile.detourProfileId != null) PillText(tr("链式", "Chain"))
+                        if (profile.unsupportedReason != null) {
+                            PillText(tr("不支持", "Unsupported"), container = MaterialTheme.colorScheme.errorContainer, content = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                        profile.tags.take(5).forEach { tag -> PillText("#$tag") }
+                    }
+                }
+                val unsupported = profile.unsupportedReason
+                if (unsupported != null) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(unsupported, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Spacer(Modifier.width(6.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                LatencyBadge(delay)
+                Row {
+                    IconButton(onClick = onTcpTest, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Rounded.Speed, contentDescription = tr("TCP 测速", "TCP test"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Box {
+                        IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = tr("更多操作", "More actions"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(text = { Text(tr("设为当前节点", "Set active")) }, onClick = {
+                                menuOpen = false
+                                onClick()
+                            })
+                            DropdownMenuItem(text = { Text(tr("编辑", "Edit")) }, onClick = {
+                                menuOpen = false
+                                onEdit()
+                            })
+                            DropdownMenuItem(text = { Text(tr("克隆", "Clone")) }, onClick = {
+                                menuOpen = false
+                                onClone()
+                            })
+                            DropdownMenuItem(text = { Text(tr("二维码 / 分享", "QR code / Share")) }, onClick = {
+                                menuOpen = false
+                                onQr()
+                            })
+                            DropdownMenuItem(text = { Text(tr("复制链接", "Copy link")) }, onClick = {
+                                menuOpen = false
+                                onCopyLink()
+                            })
+                            DropdownMenuItem(text = { Text(tr("URL 测速", "URL test")) }, onClick = {
+                                menuOpen = false
+                                onUrlTest()
+                            })
+                            DropdownMenuItem(text = { Text(tr("TCP 测速", "TCP test")) }, onClick = {
+                                menuOpen = false
+                                onTcpTest()
+                            })
+                            DropdownMenuItem(text = { Text(if (profile.enabled) tr("禁用", "Disable") else tr("启用", "Enable")) }, onClick = {
+                                menuOpen = false
+                                onToggleEnabled()
+                            })
+                            DropdownMenuItem(text = { Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error) }, onClick = {
+                                menuOpen = false
+                                onDelete()
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportReportDialog(report: ImportReport, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(report.title) },
+        text = {
+            Column {
+                if (report.added > 0) {
+                    Text(tr("成功导入 ${report.added} 个节点", "${report.added} profile(s) imported"), style = MaterialTheme.typography.bodyMedium)
+                }
+                if (report.format.isNotBlank()) {
+                    Text("格式：${report.format}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (report.detail.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(report.detail, style = MaterialTheme.typography.bodySmall)
+                }
+                if (report.errors.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(tr("解析错误（${report.errors.size}）", "Parse errors (${report.errors.size})"), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.error)
+                    Column(
+                        modifier = Modifier.heightIn(max = 260.dp).horizontalScroll(rememberScrollState()).verticalScroll(rememberScrollState()),
+                    ) {
+                        report.errors.forEach { issue ->
+                            Text(
+                                buildString {
+                                    append(tr("第 ", "Line "))
+                                    append(issue.line)
+                                    append(tr(" 行", ""))
+                                    if (!issue.field.isNullOrBlank()) append(" [${issue.field}]")
+                                    append("：")
+                                    append(issue.message)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(tr("知道了", "OK")) } },
+    )
+}
+
+@Composable
+private fun QrDialog(profile: ProxyProfile, link: String?, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val copiedMsg = tr("链接已复制", "Link copied")
+    val shareTitle = tr("分享节点", "Share profile")
+    Dialog(onDismissRequest = onDismiss) {
+        YuyCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(20.dp)) {
+            Text(profile.name.ifBlank { tr("节点二维码", "Profile QR") }, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(12.dp))
+            if (link == null) {
+                InfoBanner(tr("该协议暂时无法生成分享链接。", "This protocol cannot be exported as a share link yet."), tone = BannerTone.WARN)
+            } else {
+                val bitmap = remember(link) { generateQrBitmap(link) }
+                if (bitmap != null) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        androidx.compose.foundation.Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = tr("节点二维码", "Profile QR code"),
+                            modifier = Modifier.size(260.dp),
+                        )
+                    }
+                } else {
+                    InfoBanner(tr("二维码生成失败", "Failed to generate QR code"), tone = BannerTone.ERROR)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    tr("二维码包含节点凭据，请只分享给可信的人。", "The QR code contains credentials; share only with people you trust."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(android.content.ClipData.newPlainText("profile", link))
+                            Toast.makeText(context, copiedMsg, Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(tr("复制链接", "Copy")) }
+                    Button(
+                        onClick = {
+                            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(android.content.Intent.EXTRA_TEXT, link)
+                            }
+                            runCatching { context.startActivity(android.content.Intent.createChooser(intent, shareTitle)) }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(tr("分享", "Share")) }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text(tr("关闭", "Close")) }
+        }
+    }
+}
+
+private fun generateQrBitmap(content: String): Bitmap? {
+    return runCatching {
+        val size = 512
+        val hints = mapOf(EncodeHintType.MARGIN to 1, EncodeHintType.CHARACTER_SET to "UTF-8")
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size, hints)
+        val pixels = IntArray(size * size)
+        val black = android.graphics.Color.BLACK
+        val white = android.graphics.Color.WHITE
+        for (y in 0 until size) {
+            val offset = y * size
+            for (x in 0 until size) {
+                pixels[offset + x] = if (matrix[x, y]) black else white
+            }
+        }
+        Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).apply { setPixels(pixels, 0, size, 0, 0, size, size) }
+    }.getOrNull()
+}
+
+@Composable
+private fun BatchRenameDialog(count: Int, onDismiss: () -> Unit, onApply: (String, String, String, String) -> Unit) {
+    var find by remember { mutableStateOf("") }
+    var replace by remember { mutableStateOf("") }
+    var prefix by remember { mutableStateOf("") }
+    var suffix by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("批量重命名 $count 个节点", "Rename $count profiles")) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                LabeledField(find, { find = it }, tr("查找（可留空）", "Find (optional)"))
+                Spacer(Modifier.height(8.dp))
+                LabeledField(replace, { replace = it }, tr("替换为", "Replace with"))
+                Spacer(Modifier.height(8.dp))
+                LabeledField(prefix, { prefix = it }, tr("添加前缀", "Add prefix"))
+                Spacer(Modifier.height(8.dp))
+                LabeledField(suffix, { suffix = it }, tr("添加后缀", "Add suffix"))
+            }
+        },
+        confirmButton = { TextButton(onClick = { onApply(find, replace, prefix, suffix) }) { Text(tr("应用", "Apply")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
+    )
+}
+
+@Composable
+private fun SubscriptionAddDialog(onDismiss: () -> Unit, onAdd: (String, String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("添加订阅", "Add subscription")) },
+        text = {
+            Column {
+                LabeledField(name, { name = it }, tr("名称（可留空自动取域名）", "Name (optional)"))
+                Spacer(Modifier.height(8.dp))
+                LabeledField(url, { url = it }, "URL", hint = "https://example.com/sub", keyboardType = KeyboardType.Uri)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    tr("订阅节点会单独保存，更新不会覆盖手动节点。", "Subscription profiles are stored separately; updates never touch manual profiles."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onAdd(name, url) }, enabled = url.isNotBlank()) { Text(tr("添加并更新", "Add & update")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GroupManagerSheet(
+    groups: List<ProxyGroup>,
+    onDismiss: () -> Unit,
+    onSave: (ProxyGroup) -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    var editing by remember { mutableStateOf<ProxyGroup?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("分组管理", "Groups"), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                Button(onClick = {
+                    editing = ProxyGroup(id = "", name = "")
+                    creating = true
+                }) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(tr("新建", "New"))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            InfoBanner(
+                tr(
+                    "文件夹仅用于整理；「选择组」和「自动测速组」会生成 sing-box 分组出站，可被规则引用或作为最终出站。",
+                    "Folder groups only organize profiles; Selector and URLTest groups become sing-box outbounds usable in rules and as the final outbound.",
+                ),
+                tone = BannerTone.INFO,
+            )
+            Spacer(Modifier.height(8.dp))
+            if (groups.isEmpty()) {
+                EmptyState(tr("还没有分组", "No groups yet"), icon = Icons.Rounded.Add)
+            } else {
+                LazyColumn(Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(groups, key = { it.id }) { group ->
+                        YuyCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(group.name, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        when (group.type) {
+                                            GroupType.FOLDER -> tr("文件夹", "Folder")
+                                            GroupType.SELECTOR -> tr("选择组", "Selector")
+                                            GroupType.URL_TEST -> tr("自动测速组", "URLTest")
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                IconButton(onClick = {
+                                    editing = group
+                                    creating = false
+                                }) { Icon(Icons.Rounded.Edit, contentDescription = tr("编辑分组", "Edit group")) }
+                                IconButton(onClick = { onDelete(group.id) }) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = tr("删除分组", "Delete group"), tint = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Text(
+                tr("删除分组不会删除节点：组内节点移到未分组；指向该分组的规则改为「当前节点」。", "Deleting a group keeps its profiles and re-points affected rules to the active profile."),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+    }
+    editing?.let { group ->
+        GroupEditorDialog(
+            initial = group,
+            isNew = creating,
+            onDismiss = { editing = null },
+            onSave = {
+                editing = null
+                onSave(it)
+            },
+        )
+    }
+}
+
+@Composable
+private fun GroupEditorDialog(initial: ProxyGroup, isNew: Boolean, onDismiss: () -> Unit, onSave: (ProxyGroup) -> Unit) {
+    var name by remember { mutableStateOf(initial.name) }
+    var type by remember { mutableStateOf(initial.type) }
+    var testUrl by remember { mutableStateOf(initial.testUrl) }
+    var intervalText by remember { mutableStateOf(initial.testIntervalSeconds.toString()) }
+    var toleranceText by remember { mutableStateOf(initial.toleranceMs.toString()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val nameRequiredMsg = tr("请填写分组名称", "Group name is required")
+    val intervalMsg = tr("测速间隔必须是不小于 10 的整数（秒）", "Interval must be an integer ≥ 10 seconds")
+    val toleranceMsg = tr("容差必须是非负整数", "Tolerance must be a non-negative integer")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isNew) tr("新建分组", "New group") else tr("编辑分组", "Edit group")) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                LabeledField(name, { name = it }, tr("分组名称", "Group name"))
+                Spacer(Modifier.height(8.dp))
+                DropdownField(
+                    label = tr("类型", "Type"),
+                    value = type.name,
+                    options = listOf(
+                        GroupType.FOLDER.name to tr("文件夹（仅整理，不作为出站）", "Folder (organize only)"),
+                        GroupType.SELECTOR.name to tr("选择组（手动选择成员）", "Selector"),
+                        GroupType.URL_TEST.name to tr("自动测速组（选延迟最低）", "URLTest (lowest latency)"),
+                    ),
+                    onSelect = { type = GroupType.valueOf(it) },
+                )
+                if (type == GroupType.URL_TEST) {
+                    Spacer(Modifier.height(8.dp))
+                    LabeledField(testUrl, { testUrl = it }, tr("测速 URL（留空用全局设置）", "Test URL (optional)"), keyboardType = KeyboardType.Uri)
+                    Spacer(Modifier.height(8.dp))
+                    LabeledField(intervalText, { intervalText = it }, tr("测速间隔（秒）", "Interval (seconds)"), keyboardType = KeyboardType.Number)
+                    Spacer(Modifier.height(8.dp))
+                    LabeledField(toleranceText, { toleranceText = it }, tr("容差（毫秒）", "Tolerance (ms)"), keyboardType = KeyboardType.Number)
+                }
+                error?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (name.isBlank()) {
+                    error = nameRequiredMsg
+                    return@TextButton
+                }
+                val interval = intervalText.trim().toIntOrNull()
+                val tolerance = toleranceText.trim().toIntOrNull()
+                if (interval == null || interval < 10) {
+                    error = intervalMsg
+                    return@TextButton
+                }
+                if (tolerance == null || tolerance < 0) {
+                    error = toleranceMsg
+                    return@TextButton
+                }
+                onSave(initial.copy(name = name.trim(), type = type, testUrl = testUrl.trim(), testIntervalSeconds = interval, toleranceMs = tolerance))
+            }) { Text(tr("保存", "Save")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProfileEditorSheet(
+    initial: ProxyProfile,
+    ui: UiState,
+    onDismiss: () -> Unit,
+    onSave: (ProxyProfile) -> Unit,
+) {
+    var draft by remember(initial) { mutableStateOf(initial) }
+    var portText by remember(initial) { mutableStateOf(if (initial.port > 0) initial.port.toString() else "") }
+    var tagsText by remember(initial) { mutableStateOf(initial.tags.joinToString(", ")) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val isNew = initial.id.isBlank()
+    val serverRequiredMsg = tr("请填写服务器地址", "Server is required")
+    val portInvalidMsg = tr("端口必须是 1 到 65535 的整数", "Port must be 1..65535")
+    fun setField(key: String, value: String) {
+        draft = draft.copy(fields = draft.fields + (key to value))
+    }
+    fun boolField(key: String, defaultValue: Boolean = false): Boolean = draft.fieldBool(key, defaultValue)
+    fun setBool(key: String, value: Boolean, removeWhenFalse: Boolean = false) {
+        draft = draft.copy(
+            fields = if (!value && removeWhenFalse) draft.fields - key else draft.fields + (key to value.toString()),
+        )
+    }
+    val protocolOptions = remember(initial.type) {
+        (Protocols.profileTypes + listOfNotNull(initial.type.takeIf { it.isNotBlank() && it !in Protocols.profileTypes }))
+            .map { it to Protocols.displayName(it) }
+    }
+    val ungroupedLabel = tr("未分组", "Ungrouped")
+    val noDetourLabel = tr("无（不链式）", "None")
+    val groupOptions = remember(ui.groups, ungroupedLabel) {
+        listOf("" to ungroupedLabel) + ui.groups.sortedBy { it.sortOrder }.map { it.id to it.name }
+    }
+    val detourOptions = remember(ui.profiles, initial.id, noDetourLabel) {
+        listOf("" to noDetourLabel) + ui.profiles.filter { it.id != initial.id }.map { it.id to it.name }
+    }
+
+    @Composable
+    fun EditorField(label: String, key: String, hint: String? = null, keyboardType: KeyboardType = KeyboardType.Text, supporting: String? = null, singleLine: Boolean = true) {
+        LabeledField(
+            value = draft.field(key),
+            onValueChange = { setField(key, it) },
+            label = label,
+            hint = hint,
+            keyboardType = keyboardType,
+            supportingText = supporting,
+            singleLine = singleLine,
+        )
+        Spacer(Modifier.height(8.dp))
+    }
+
+    @Composable
+    fun EditorNetworkAndTls(showReality: Boolean, tlsDefault: Boolean) {
+        DropdownField(
+            label = tr("传输方式", "Transport"),
+            value = draft.field(FieldKeys.NETWORK).ifBlank { "tcp" }.let { if (it == "") "tcp" else it },
+            options = listOf(
+                "tcp" to tr("TCP（原始）", "TCP (raw)"),
+                "ws" to "WebSocket",
+                "grpc" to "gRPC",
+                "httpupgrade" to "HTTPUpgrade",
+                "http" to "HTTP/2",
+                "quic" to "QUIC",
+            ),
+            onSelect = { setField(FieldKeys.NETWORK, it) },
+        )
+        Spacer(Modifier.height(8.dp))
+        EditorField(tr("Host / SNI 覆盖（传输用）", "Host (transport)"), FieldKeys.HOST, hint = "example.com")
+        EditorField(tr("路径 path", "Path"), FieldKeys.PATH, hint = "/")
+        EditorField(tr("gRPC serviceName", "gRPC serviceName"), FieldKeys.SERVICE_NAME, hint = "service")
+        SwitchRow(
+            title = tr("启用 TLS", "Enable TLS"),
+            checked = draft.fieldBool(FieldKeys.TLS, tlsDefault),
+            onCheckedChange = { setBool(FieldKeys.TLS, it) },
+        )
+        LabeledField(
+            value = draft.field(FieldKeys.SNI),
+            onValueChange = { setField(FieldKeys.SNI, it) },
+            label = tr("TLS SNI", "TLS SNI"),
+            hint = "example.com",
+        )
+        Spacer(Modifier.height(8.dp))
+        DropdownField(
+            label = tr("uTLS 指纹", "uTLS fingerprint"),
+            value = draft.field(FieldKeys.FINGERPRINT),
+            options = listOf(
+                "" to tr("不使用", "None"),
+                "chrome" to "Chrome",
+                "firefox" to "Firefox",
+                "safari" to "Safari",
+                "edge" to "Edge",
+                "ios" to "iOS",
+                "android" to "Android",
+                "random" to "Random",
+            ),
+            onSelect = { setField(FieldKeys.FINGERPRINT, it) },
+        )
+        Spacer(Modifier.height(8.dp))
+        SwitchRow(
+            title = tr("跳过证书验证（不安全）", "Allow insecure TLS"),
+            subtitle = tr("仅在你信任该服务器证书时开启", "Only when you trust the server certificate"),
+            checked = draft.fieldBool(FieldKeys.INSECURE) || draft.fieldBool(FieldKeys.ALLOW_INSECURE),
+            onCheckedChange = { setBool(FieldKeys.INSECURE, it) },
+        )
+        if (showReality) {
+            SwitchRow(
+                title = "Reality",
+                subtitle = tr("需要公钥与 shortId，通常搭配 uTLS 指纹", "Needs public key and short ID, usually with uTLS"),
+                checked = draft.fieldBool(FieldKeys.REALITY) || draft.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true),
+                onCheckedChange = { enabled ->
+                    draft = draft.copy(
+                        fields = draft.fields + mapOf(
+                            FieldKeys.REALITY to enabled.toString(),
+                            FieldKeys.TLS to (enabled || draft.fieldBool(FieldKeys.TLS)).toString(),
+                            FieldKeys.SECURITY to if (enabled) "reality" else if (draft.fieldBool(FieldKeys.TLS)) "tls" else "",
+                        ),
+                    )
+                    if (enabled && draft.field(FieldKeys.FINGERPRINT).isBlank()) setField(FieldKeys.FINGERPRINT, "chrome")
+                },
+            )
+            EditorField(tr("Reality 公钥 publicKey", "Reality public key"), FieldKeys.PUBLIC_KEY)
+            EditorField(tr("Reality shortId", "Reality short ID"), FieldKeys.SHORT_ID)
+        }
+        EditorField(tr("ECH 配置（PEM 或 base64，可留空）", "ECH config (PEM or base64, optional)"), FieldKeys.ECH_CONFIG, supporting = tr("裸 base64 会自动包装成 ECH CONFIGS PEM", "Raw base64 is wrapped into ECH CONFIGS PEM"))
+        EditorField(tr("ALPN（逗号分隔，可留空）", "ALPN (comma separated)"), FieldKeys.ALPN, hint = "h2,http/1.1")
+        DropdownField(
+            label = tr("多路复用 mux", "Multiplex"),
+            value = draft.field(FieldKeys.MUX),
+            options = listOf(
+                "" to tr("关闭", "Off"),
+                "smux" to "smux",
+                "yamux" to "yamux",
+                "h2mux" to "h2mux",
+            ),
+            onSelect = { setField(FieldKeys.MUX, it) },
+        )
+        Spacer(Modifier.height(8.dp))
+        EditorField(tr("mux 最大流数（可留空）", "mux max streams"), FieldKeys.MUX_MAX_STREAMS, keyboardType = KeyboardType.Number)
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(Modifier.fillMaxWidth().imePadding().navigationBarsPadding()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(if (isNew) tr("添加节点", "Add profile") else tr("编辑节点", "Edit profile"), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) }
+                Spacer(Modifier.width(4.dp))
+                Button(onClick = {
+                    val port = portText.trim().toIntOrNull()
+                    if (draft.server.isBlank()) {
+                        error = serverRequiredMsg
+                        return@Button
+                    }
+                    if (port == null || port !in 1..65535) {
+                        error = portInvalidMsg
+                        return@Button
+                    }
+                    val tags = tagsText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                    onSave(
+                        draft.copy(
+                            port = port,
+                            server = draft.server.trim(),
+                            name = draft.name.trim(),
+                            tags = tags,
+                            groupId = draft.groupId?.takeIf { it.isNotBlank() },
+                            detourProfileId = draft.detourProfileId?.takeIf { it.isNotBlank() },
+                        ),
+                    )
+                }) { Text(tr("保存", "Save")) }
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
+            ) {
+                if (!draft.unsupportedReason.isNullOrBlank()) {
+                    InfoBanner(draft.unsupportedReason!!, tone = BannerTone.WARN)
+                    Spacer(Modifier.height(8.dp))
+                }
+                DropdownField(
+                    label = tr("协议", "Protocol"),
+                    value = draft.type,
+                    options = protocolOptions,
+                    onSelect = { selected ->
+                        draft = draft.copy(type = selected)
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+                LabeledField(
+                    value = draft.name,
+                    onValueChange = { draft = draft.copy(name = it, fields = draft.fields - "name") },
+                    label = tr("节点名称", "Profile name"),
+                    hint = tr("留空自动使用域名", "Defaults to server"),
+                )
+                Spacer(Modifier.height(8.dp))
+                LabeledField(
+                    value = draft.server,
+                    onValueChange = { draft = draft.copy(server = it, fields = draft.fields - "name") },
+                    label = tr("服务器地址", "Server"),
+                    hint = "example.com 或 198.51.100.10",
+                    keyboardType = KeyboardType.Uri,
+                )
+                Spacer(Modifier.height(8.dp))
+                LabeledField(
+                    value = portText,
+                    onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                    label = tr("端口", "Port"),
+                    keyboardType = KeyboardType.Number,
+                )
+                Spacer(Modifier.height(8.dp))
+                DropdownField(
+                    label = tr("分组", "Group"),
+                    value = draft.groupId.orEmpty(),
+                    options = groupOptions,
+                    onSelect = { draft = draft.copy(groupId = it.ifBlank { null }) },
+                )
+                Spacer(Modifier.height(8.dp))
+                DropdownField(
+                    label = tr("链式代理（先经由）", "Chain via (dialer proxy)"),
+                    value = draft.detourProfileId.orEmpty(),
+                    options = detourOptions,
+                    onSelect = { draft = draft.copy(detourProfileId = it.ifBlank { null }) },
+                )
+                Spacer(Modifier.height(8.dp))
+                LabeledField(tagsText, { tagsText = it }, tr("标签（逗号分隔）", "Tags (comma separated)"))
+                Spacer(Modifier.height(8.dp))
+                SwitchRow(
+                    title = tr("启用该节点", "Enable this profile"),
+                    checked = draft.enabled,
+                    onCheckedChange = { draft = draft.copy(enabled = it) },
+                )
+                Spacer(Modifier.height(4.dp))
+                val protocol = draft.type.lowercase()
+                when (protocol) {
+                    Protocols.SHADOWSOCKS -> {
+                        EditorField(tr("加密方式 method", "Method"), FieldKeys.METHOD, hint = "aes-256-gcm / 2022-blake3-aes-128-gcm")
+                        EditorField(tr("密码 password", "Password"), FieldKeys.PASSWORD)
+                        EditorField(tr("插件 plugin（可留空）", "Plugin (optional)"), FieldKeys.PLUGIN, hint = "obfs-local")
+                        EditorField(tr("插件参数 plugin_opts", "Plugin options"), FieldKeys.PLUGIN_OPTS)
+                        SwitchRow(tr("UDP over TCP", "UDP over TCP"), checked = boolField(FieldKeys.UDP_OVER_TCP), onCheckedChange = { setBool(FieldKeys.UDP_OVER_TCP, it) })
+                        DropdownField(tr("mux", "Multiplex"), draft.field(FieldKeys.MUX), listOf("" to tr("关闭", "Off"), "smux" to "smux", "yamux" to "yamux", "h2mux" to "h2mux"), { setField(FieldKeys.MUX, it) })
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    Protocols.VMESS -> {
+                        EditorField("UUID", FieldKeys.UUID)
+                        EditorField("alterId", FieldKeys.ALTER_ID, keyboardType = KeyboardType.Number)
+                        DropdownField(tr("VMess 加密", "VMess security"), draft.field(FieldKeys.SECURITY).ifBlank { "auto" }, listOf("auto" to "auto", "none" to "none", "zero" to "zero", "aes-128-gcm" to "aes-128-gcm", "chacha20-poly1305" to "chacha20-poly1305", "aes-128-cfb" to "aes-128-cfb"), { setField(FieldKeys.SECURITY, it) })
+                        Spacer(Modifier.height(8.dp))
+                        EditorNetworkAndTls(showReality = false, tlsDefault = false)
+                        EditorField(tr("packetEncoding（可留空）", "packetEncoding"), FieldKeys.PACKET_ENCODING, hint = "xudp")
+                    }
+                    Protocols.VLESS -> {
+                        EditorField("UUID", FieldKeys.UUID)
+                        EditorField(tr("flow（仅 Vision：xtls-rprx-vision）", "flow"), FieldKeys.FLOW, hint = "xtls-rprx-vision")
+                        EditorNetworkAndTls(showReality = true, tlsDefault = false)
+                        EditorField(tr("packetEncoding（可留空）", "packetEncoding"), FieldKeys.PACKET_ENCODING)
+                    }
+                    Protocols.TROJAN -> {
+                        EditorField(tr("密码 password", "Password"), FieldKeys.PASSWORD)
+                        EditorNetworkAndTls(showReality = true, tlsDefault = true)
+                    }
+                    Protocols.HYSTERIA -> {
+                        EditorField(tr("认证密码 auth", "Auth"), FieldKeys.PASSWORD)
+                        EditorField(tr("上行 Mbps", "Up Mbps"), FieldKeys.UP_MBPS, keyboardType = KeyboardType.Number)
+                        EditorField(tr("下行 Mbps", "Down Mbps"), FieldKeys.DOWN_MBPS, keyboardType = KeyboardType.Number)
+                        EditorField("obfs", FieldKeys.OBFS)
+                        EditorField("SNI", FieldKeys.SNI)
+                        EditorField(tr("端口跳跃（如 20000-30000）", "Server ports"), FieldKeys.SERVER_PORTS)
+                        EditorField("hopInterval", FieldKeys.HOP_INTERVAL, hint = "30s")
+                        EditorField("ALPN", FieldKeys.ALPN)
+                        SwitchRow(tr("跳过证书验证", "Allow insecure"), checked = boolField(FieldKeys.INSECURE), onCheckedChange = { setBool(FieldKeys.INSECURE, it) })
+                    }
+                    Protocols.HYSTERIA2 -> {
+                        EditorField(tr("密码 password", "Password"), FieldKeys.PASSWORD)
+                        EditorField("obfs", FieldKeys.OBFS, hint = "salamander")
+                        EditorField(tr("obfs 密码", "obfs password"), FieldKeys.OBFS_PASSWORD)
+                        EditorField(tr("上行 Mbps", "Up Mbps"), FieldKeys.UP_MBPS, keyboardType = KeyboardType.Number)
+                        EditorField(tr("下行 Mbps", "Down Mbps"), FieldKeys.DOWN_MBPS, keyboardType = KeyboardType.Number)
+                        EditorField("SNI", FieldKeys.SNI)
+                        EditorField(tr("端口跳跃（如 20000-30000）", "Server ports"), FieldKeys.SERVER_PORTS)
+                        EditorField("hopInterval", FieldKeys.HOP_INTERVAL, hint = "30s")
+                        EditorField("ALPN", FieldKeys.ALPN)
+                        SwitchRow(tr("跳过证书验证", "Allow insecure"), checked = boolField(FieldKeys.INSECURE), onCheckedChange = { setBool(FieldKeys.INSECURE, it) })
+                    }
+                    Protocols.TUIC -> {
+                        EditorField("UUID", FieldKeys.UUID)
+                        EditorField(tr("密码 password", "Password"), FieldKeys.PASSWORD)
+                        DropdownField(tr("拥塞控制", "Congestion control"), draft.field(FieldKeys.CONGESTION_CONTROL).ifBlank { "bbr" }, listOf("bbr" to "bbr", "cubic" to "cubic", "new_reno" to "new_reno"), { setField(FieldKeys.CONGESTION_CONTROL, it) })
+                        Spacer(Modifier.height(8.dp))
+                        DropdownField(tr("UDP 转发模式", "UDP relay mode"), draft.field(FieldKeys.UDP_RELAY_MODE).ifBlank { "native" }, listOf("native" to "native", "quic" to "quic"), { setField(FieldKeys.UDP_RELAY_MODE, it) })
+                        Spacer(Modifier.height(8.dp))
+                        SwitchRow("0-RTT", checked = boolField(FieldKeys.ZERO_RTT), onCheckedChange = { setBool(FieldKeys.ZERO_RTT, it) })
+                        EditorField("SNI", FieldKeys.SNI)
+                        EditorField("ALPN", FieldKeys.ALPN)
+                        SwitchRow(tr("跳过证书验证", "Allow insecure"), checked = boolField(FieldKeys.INSECURE), onCheckedChange = { setBool(FieldKeys.INSECURE, it) })
+                    }
+                    Protocols.ANYTLS -> {
+                        EditorField(tr("密码 password", "Password"), FieldKeys.PASSWORD)
+                        EditorField("SNI", FieldKeys.SNI)
+                        EditorField("ALPN", FieldKeys.ALPN)
+                        SwitchRow(tr("跳过证书验证", "Allow insecure"), checked = boolField(FieldKeys.INSECURE), onCheckedChange = { setBool(FieldKeys.INSECURE, it) })
+                    }
+                    Protocols.NAIVE -> {
+                        EditorField(tr("用户名 username", "Username"), FieldKeys.USERNAME)
+                        EditorField(tr("密码 password", "Password"), FieldKeys.PASSWORD)
+                        SwitchRow("QUIC", checked = boolField(FieldKeys.QUIC), onCheckedChange = { setBool(FieldKeys.QUIC, it) })
+                        EditorField("SNI", FieldKeys.SNI)
+                        SwitchRow(tr("跳过证书验证", "Allow insecure"), checked = boolField(FieldKeys.INSECURE), onCheckedChange = { setBool(FieldKeys.INSECURE, it) })
+                    }
+                    Protocols.WIREGUARD -> {
+                        EditorField(tr("私钥 privateKey", "Private key"), FieldKeys.PRIVATE_KEY)
+                        EditorField(tr("对端公钥 peerPublicKey", "Peer public key"), FieldKeys.PEER_PUBLIC_KEY)
+                        EditorField("preSharedKey", FieldKeys.PRE_SHARED_KEY)
+                        EditorField(tr("本地地址（CIDR，逗号分隔）", "Local address (CIDR)"), FieldKeys.LOCAL_ADDRESS, hint = "10.0.0.2/32")
+                        EditorField("MTU（默认 1420）", FieldKeys.MTU, keyboardType = KeyboardType.Number)
+                        EditorField("reserved（0-255，逗号分隔）", FieldKeys.RESERVED)
+                        EditorField(tr("保活秒数（可留空）", "Persistent keepalive"), FieldKeys.PERSISTENT_KEEPALIVE, keyboardType = KeyboardType.Number)
+                        Text(
+                            tr("WireGuard 以 endpoint 形式生成；端口使用上方「端口」字段作为对端端口。", "WireGuard is generated as an endpoint; the port above is the peer port."),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    Protocols.SSH -> {
+                        EditorField(tr("用户名 user", "User"), FieldKeys.USERNAME)
+                        EditorField(tr("密码（与私钥二选一）", "Password (or private key)"), FieldKeys.PASSWORD)
+                        EditorField(tr("私钥 PEM", "Private key PEM"), FieldKeys.SSH_PRIVATE_KEY, singleLine = false)
+                        EditorField(tr("私钥口令（可留空）", "Private key passphrase"), FieldKeys.SSH_PRIVATE_KEY_PASSPHRASE)
+                        EditorField(tr("hostKey（可留空）", "hostKey"), FieldKeys.HOST_KEY)
+                    }
+                    Protocols.SOCKS -> {
+                        DropdownField(tr("SOCKS 版本", "Version"), draft.field(FieldKeys.SOCKS_VERSION).ifBlank { "5" }, listOf("5" to "5", "4a" to "4a", "4" to "4"), { setField(FieldKeys.SOCKS_VERSION, it) })
+                        Spacer(Modifier.height(8.dp))
+                        EditorField(tr("用户名（可留空）", "Username"), FieldKeys.USERNAME)
+                        EditorField(tr("密码（可留空）", "Password"), FieldKeys.PASSWORD)
+                        SwitchRow("UDP over TCP", checked = boolField(FieldKeys.UDP_OVER_TCP), onCheckedChange = { setBool(FieldKeys.UDP_OVER_TCP, it) })
+                    }
+                    Protocols.HTTP -> {
+                        EditorField(tr("用户名（可留空）", "Username"), FieldKeys.USERNAME)
+                        EditorField(tr("密码（可留空）", "Password"), FieldKeys.PASSWORD)
+                        SwitchRow(tr("启用 TLS", "Enable TLS"), checked = boolField(FieldKeys.TLS), onCheckedChange = { setBool(FieldKeys.TLS, it) })
+                        EditorField("SNI", FieldKeys.SNI)
+                        SwitchRow(tr("跳过证书验证", "Allow insecure"), checked = boolField(FieldKeys.INSECURE), onCheckedChange = { setBool(FieldKeys.INSECURE, it) })
+                        EditorField(tr("HTTP 路径（可留空）", "Path"), FieldKeys.PATH)
+                        EditorField(tr("额外请求头（每行 Key: Value）", "Extra headers (Key: Value per line)"), FieldKeys.EXTRA_HEADERS, singleLine = false)
+                    }
+                    else -> {
+                        InfoBanner(tr("该协议暂无专用编辑表单，可在下方以 JSON 片段或通过链接重新导入。", "No dedicated form for this protocol yet."), tone = BannerTone.WARN)
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+                error?.let {
+                    InfoBanner(it, tone = BannerTone.ERROR)
+                    Spacer(Modifier.height(8.dp))
+                }
+                Text(
+                    tr("保存后会按当前设置重新生成配置；若正在连接且新配置校验失败，旧连接会保持不动并提示原因。", "Saving regenerates the config; if validation fails while connected, the old connection stays active and an error is shown."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}

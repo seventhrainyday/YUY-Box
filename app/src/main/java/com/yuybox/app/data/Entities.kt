@@ -1,0 +1,52 @@
+package com.yuybox.app.data
+
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+@Entity(
+    tableName = "profiles",
+    indices = [Index("groupId"), Index("subscriptionId"), Index("sortOrder")],
+)
+data class ProfileEntity(
+    @PrimaryKey val id: String,
+    val payload: String,
+    val name: String,
+    val type: String,
+    val sortOrder: Int,
+    val groupId: String?,
+    val subscriptionId: String?,
+    val updatedAt: Long,
+)
+
+@Entity(tableName = "groups")
+data class GroupEntity(
+    @PrimaryKey val id: String,
+    val payload: String,
+    val name: String,
+    val sortOrder: Int,
+)
+
+@Entity(tableName = "rules")
+data class RuleEntity(
+    @PrimaryKey val id: String,
+    val payload: String,
+    val sortOrder: Int,
+)
+
+@Entity(tableName = "subscriptions")
+data class SubscriptionEntity(
+    @PrimaryKey val id: String,
+    val payload: String,
+    val name: String,
+    val lastUpdatedAt: Long,
+)
+
+@Entity(tableName = "latency")
+data class LatencyEntity(
+    @PrimaryKey val profileId: String,
+    val tcpMs: Int?,
+    val urlMs: Int?,
+    val testedAt: Long,
+    val historyCsv: String?,
+)

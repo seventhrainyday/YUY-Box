@@ -1,0 +1,208 @@
+package com.yuybox.app.service
+
+import com.yuybox.core.model.ServiceMode
+import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.ArrayDeque
+
+enum class ConnectionStatus { STOPPED, STARTING, STARTED, STOPPING, FAILED }
+
+data class TrafficStats(
+    val uplinkBps: Long = 0L,
+    val downlinkBps: Long = 0L,
+    val uploadTotal: Long = 0L,
+    val downloadTotal: Long = 0L,
+    val connectionsIn: Int = 0,
+    val connectionsOut: Int = 0,
+    val memory: Long = 0L,
+    val goroutines: Int = 0,
+    val available: Boolean = false,
+)
+
+data class LogLine(
+    val time: Long,
+    val level: Int,
+    val levelName: String,
+    val message: String,
+)
+
+data class ConnectionView(
+    val id: String,
+    val network: String,
+    val source: String,
+    val destination: String,
+    val displayDestination: String,
+    val domain: String,
+    val protocol: String,
+    val inbound: String,
+    val outbound: String,
+    val outboundType: String,
+    val rule: String,
+    val chain: List<String>,
+    val userId: Int,
+    val packageName: String,
+    val uplink: Long,
+    val downlink: Long,
+    val uploadTotal: Long,
+    val downloadTotal: Long,
+    val createdAt: Long,
+    val closedAt: Long,
+)
+
+data class DelayInfo(
+    val tag: String,
+    val type: String,
+    val delayMs: Int,
+    val timeSeconds: Long,
+)
+
+data class OutboundTraffic(
+    val outboundTag: String,
+    val uplinkTotal: Long = 0L,
+    val downlinkTotal: Long = 0L,
+)
+
+data class GroupView(
+    val tag: String,
+    val type: String,
+    val selectedTag: String,
+    val selectable: Boolean,
+)
+
+data class ExitIpInfo(
+    val ip: String,
+    val country: String = "",
+    val region: String = "",
+    val city: String = "",
+    val isp: String = "",
+    val checkedAt: Long = 0L,
+)
+
+/**
+ * 进程内共享的运行时状态。Activity 与前台服务同进程，UI 直接收集这些 StateFlow；
+ * 进程被杀后由系统重建 UI，服务仍在时重新绑定即可（STATUS 为 STARTED）。
+ */
+object ServiceState {
+    const val MAX_LOG_LINES = 2000
+
+    val status = MutableStateFlow(ConnectionStatus.STOPPED)
+    val error = MutableStateFlow<String?>(null)
+    val warnings = MutableStateFlow<List<String>>(emptyList())
+    val serviceMode = MutableStateFlow(ServiceMode.VPN)
+    val connectedProfileName = MutableStateFlow("")
+    val startedAt = MutableStateFlow(0L)
+    val traffic = MutableStateFlow(TrafficStats())
+    val logs = MutableStateFlow<List<LogLine>>(emptyList())
+    val connections = MutableStateFlow<Map<String, ConnectionView>>(emptyMap())
+    val outboundDelays = MutableStateFlow<Map<String, DelayInfo>>(emptyMap())
+    val groups = MutableStateFlow<Map<String, GroupView>>(emptyMap())
+    val outboundTraffic = MutableStateFlow<Map<String, OutboundTraffic>>(emptyMap())
+    val exitIp = MutableStateFlow<ExitIpInfo?>(null)
+    /** profileId -> tag（由生成配置时记录，用于把内核 tag 映射回节点）。 */
+    val profileTags = MutableStateFlow<Map<String, String>>(emptyMap())
+    val tagProfiles = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    private val logLock = Any()
+    private val logBuffer = ArrayDeque<LogLine>()
+    @Volatile
+    private var maxLogLines: Int = MAX_LOG_LINES
+    @Volatile
+    private var logLevelThreshold: Int = LEVEL_INFO
+
+    fun configureLogs(maxLines: Int, level: Int) {
+        synchronized(logLock) {
+            maxLogLines = maxLines.coerceIn(100, 10_000)
+            logLevelThreshold = level
+            while (logBuffer.size > maxLogLines) logBuffer.removeFirst()
+            logs.value = logBuffer.toList()
+        }
+    }
+
+    fun appendLogs(entries: List<LogLine>) {
+        if (entries.isEmpty()) return
+        synchronized(logLock) {
+            for (entry in entries) {
+                // sing-box 级别：0 panic .. 6 trace；阈值越小越严格。
+                if (entry.level <= logLevelThreshold) {
+                    logBuffer.addLast(entry)
+                    if (logBuffer.size > maxLogLines) logBuffer.removeFirst()
+                }
+            }
+            logs.value = logBuffer.toList()
+        }
+    }
+
+    fun clearLogs() {
+        synchronized(logLock) {
+            logBuffer.clear()
+            logs.value = emptyList()
+        }
+    }
+
+    fun resetSession() {
+        connections.value = emptyMap()
+        outboundDelays.value = emptyMap()
+        groups.value = emptyMap()
+        outboundTraffic.value = emptyMap()
+        traffic.value = TrafficStats()
+        startedAt.value = 0L
+        exitIp.value = null
+    }
+
+    fun onStatusMessage(
+        uplink: Long,
+        downlink: Long,
+        uploadTotal: Long,
+        downloadTotal: Long,
+        connectionsIn: Int,
+        connectionsOut: Int,
+        memory: Long,
+        goroutines: Int,
+        trafficAvailable: Boolean,
+    ) {
+        traffic.value = TrafficStats(
+            uplinkBps = uplink,
+            downlinkBps = downlink,
+            uploadTotal = uploadTotal,
+            downloadTotal = downloadTotal,
+            connectionsIn = connectionsIn,
+            connectionsOut = connectionsOut,
+            memory = memory,
+            goroutines = goroutines,
+            available = trafficAvailable,
+        )
+    }
+
+    fun onOutboundTraffic(tag: String, uplinkTotal: Long, downlinkTotal: Long) {
+        if (tag.isEmpty()) return
+        outboundTraffic.update { current ->
+            val old = current[tag] ?: OutboundTraffic(tag)
+            current + (tag to old.copy(
+                uplinkTotal = maxOf(old.uplinkTotal, uplinkTotal),
+                downlinkTotal = maxOf(old.downlinkTotal, downlinkTotal),
+            ))
+        }
+    }
+
+    const val LEVEL_PANIC = 0
+    const val LEVEL_FATAL = 1
+    const val LEVEL_ERROR = 2
+    const val LEVEL_WARN = 3
+    const val LEVEL_INFO = 4
+    const val LEVEL_DEBUG = 5
+    const val LEVEL_TRACE = 6
+
+    fun levelName(level: Int): String = when (level) {
+        0 -> "panic"
+        1 -> "fatal"
+        2 -> "error"
+        3 -> "warn"
+        4 -> "info"
+        5 -> "debug"
+        6 -> "trace"
+        else -> "unknown"
+    }
+}
+
+private inline fun <T> MutableStateFlow<T>.update(transform: (T) -> T) {
+    value = transform(value)
+}

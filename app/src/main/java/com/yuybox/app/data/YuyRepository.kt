@@ -1,0 +1,465 @@
+package com.yuybox.app.data
+
+import android.util.Log
+import androidx.room.withTransaction
+import com.yuybox.core.model.AppJson
+import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.ProxyGroup
+import com.yuybox.core.model.ProfileSource
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.Subscription
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import java.util.UUID
+
+data class LatencyRecord(
+    val profileId: String,
+    val tcpMs: Int?,
+    val urlMs: Int?,
+    val testedAt: Long,
+    /** 最近若干次延迟（毫秒），用于延迟历史小图。 */
+    val history: List<Int> = emptyList(),
+)
+
+data class RepoSnapshot(
+    val profiles: List<ProxyProfile> = emptyList(),
+    val groups: List<ProxyGroup> = emptyList(),
+    val rules: List<RouteRule> = emptyList(),
+    val subscriptions: List<Subscription> = emptyList(),
+)
+
+/**
+ * 节点/分组/规则/订阅/延迟的统一仓库。Room 只负责存储与响应式查询；
+ * payload 字段加密保存，明文列只作排序与快速索引。
+ */
+class YuyRepository(
+    private val db: AppDatabase,
+    private val cipher: SecretCipher,
+    private val settingsRepository: SettingsRepository,
+) {
+    private val profileDao = db.profileDao()
+    private val groupDao = db.groupDao()
+    private val ruleDao = db.ruleDao()
+    private val subscriptionDao = db.subscriptionDao()
+    private val latencyDao = db.latencyDao()
+
+    // ---------- 解密读取 ----------
+    private fun decodeProfile(entity: ProfileEntity): ProxyProfile {
+        return try {
+            AppJson.decodeFromString(ProxyProfile.serializer(), cipher.decrypt(entity.payload))
+        } catch (t: Throwable) {
+            Log.w(TAG, "profile ${entity.id} unreadable: ${t.javaClass.simpleName}")
+            ProxyProfile(
+                id = entity.id,
+                type = entity.type,
+                name = entity.name,
+                enabled = false,
+                unsupportedReason = "本地数据无法解密（密钥可能已变更），该节点已禁用",
+            )
+        }
+    }
+
+    private fun decodeGroup(entity: GroupEntity): ProxyGroup {
+        return try {
+            AppJson.decodeFromString(ProxyGroup.serializer(), cipher.decrypt(entity.payload))
+        } catch (t: Throwable) {
+            ProxyGroup(id = entity.id, name = entity.name, type = GroupType.FOLDER)
+        }
+    }
+
+    private fun decodeSubscription(entity: SubscriptionEntity): Subscription {
+        return try {
+            AppJson.decodeFromString(Subscription.serializer(), cipher.decrypt(entity.payload))
+        } catch (t: Throwable) {
+            Subscription(id = entity.id, name = entity.name, url = "", lastError = "本地数据无法解密")
+        }
+    }
+
+    private fun decodeRule(entity: RuleEntity): RouteRule? {
+        return try {
+            AppJson.decodeFromString(RouteRule.serializer(), entity.payload)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun decodeLatency(entity: LatencyEntity): LatencyRecord =
+        LatencyRecord(
+            profileId = entity.profileId,
+            tcpMs = entity.tcpMs,
+            urlMs = entity.urlMs,
+            testedAt = entity.testedAt,
+            history = entity.historyCsv?.split(',')?.mapNotNull { it.trim().toIntOrNull() }.orEmpty(),
+        )
+
+    // ---------- 加密写入 ----------
+    private fun profileEntity(profile: ProxyProfile): ProfileEntity {
+        val payload = AppJson.encodeToString(ProxyProfile.serializer(), profile)
+        return ProfileEntity(
+            id = profile.id,
+            payload = cipher.encrypt(payload),
+            name = profile.name,
+            type = profile.type,
+            sortOrder = profile.sortOrder,
+            groupId = profile.groupId,
+            subscriptionId = profile.subscriptionId,
+            updatedAt = System.currentTimeMillis(),
+        )
+    }
+
+    private fun groupEntity(group: ProxyGroup): GroupEntity =
+        GroupEntity(
+            id = group.id,
+            payload = cipher.encrypt(AppJson.encodeToString(ProxyGroup.serializer(), group)),
+            name = group.name,
+            sortOrder = group.sortOrder,
+        )
+
+    private fun subscriptionEntity(subscription: Subscription): SubscriptionEntity =
+        SubscriptionEntity(
+            id = subscription.id,
+            payload = cipher.encrypt(AppJson.encodeToString(Subscription.serializer(), subscription)),
+            name = subscription.name,
+            lastUpdatedAt = subscription.lastUpdatedAt,
+        )
+
+    private fun ruleEntity(rule: RouteRule): RuleEntity =
+        RuleEntity(
+            id = rule.id,
+            payload = AppJson.encodeToString(RouteRule.serializer(), rule),
+            sortOrder = rule.sortOrder,
+        )
+
+    // ---------- 响应式数据 ----------
+    val profiles: Flow<List<ProxyProfile>> =
+        profileDao.observeAll().map { list -> list.map(::decodeProfile) }.flowOn(Dispatchers.Default)
+
+    val groups: Flow<List<ProxyGroup>> =
+        groupDao.observeAll().map { list -> list.map(::decodeGroup) }.flowOn(Dispatchers.Default)
+
+    val rules: Flow<List<RouteRule>> =
+        ruleDao.observeAll().map { list -> list.mapNotNull(::decodeRule) }.flowOn(Dispatchers.Default)
+
+    val subscriptions: Flow<List<Subscription>> =
+        subscriptionDao.observeAll().map { list -> list.map(::decodeSubscription) }.flowOn(Dispatchers.Default)
+
+    val latencies: Flow<Map<String, LatencyRecord>> =
+        latencyDao.observeAll().map { list -> list.associate { it.profileId to decodeLatency(it) } }
+            .flowOn(Dispatchers.Default)
+
+    // ---------- 快照读取（配置生成/备份/服务） ----------
+    suspend fun snapshotProfiles(): List<ProxyProfile> = profileDao.getAll().map(::decodeProfile)
+    suspend fun snapshotGroups(): List<ProxyGroup> = groupDao.getAll().map(::decodeGroup)
+    suspend fun snapshotRules(): List<RouteRule> = ruleDao.getAll().mapNotNull(::decodeRule)
+    suspend fun snapshotSubscriptions(): List<Subscription> =
+        subscriptionDao.getAll().map(::decodeSubscription)
+
+    suspend fun snapshot(): RepoSnapshot = RepoSnapshot(
+        profiles = snapshotProfiles(),
+        groups = snapshotGroups(),
+        rules = snapshotRules(),
+        subscriptions = snapshotSubscriptions(),
+    )
+
+    /**
+     * 恢复备份：单事务清空并写入节点/分组/规则/订阅与延迟缓存。
+     * 调用方（ViewModel）在事务成功后写入设置；任何一步失败都会抛出，旧数据在事务回滚后保留。
+     */
+    suspend fun restoreAll(snapshot: RepoSnapshot, now: Long = System.currentTimeMillis()) {
+        db.withTransaction {
+            profileDao.clearAll()
+            groupDao.clearAll()
+            ruleDao.clearAll()
+            subscriptionDao.clearAll()
+            latencyDao.clearAll()
+            if (snapshot.profiles.isNotEmpty()) {
+                profileDao.upsertAll(snapshot.profiles.map { profileEntity(it.copy(updatedAt = now)) })
+            }
+            if (snapshot.groups.isNotEmpty()) {
+                groupDao.upsertAll(snapshot.groups.map { groupEntity(it) })
+            }
+            if (snapshot.rules.isNotEmpty()) {
+                ruleDao.upsertAll(snapshot.rules.map { ruleEntity(it) })
+            }
+            if (snapshot.subscriptions.isNotEmpty()) {
+                subscriptionDao.upsertAll(snapshot.subscriptions.map { subscriptionEntity(it) })
+            }
+        }
+    }
+
+    // ---------- 节点 ----------
+    suspend fun nextTopSortOrder(count: Int): Int {
+        val min = profileDao.minSortOrder()
+        return if (min == null) 0 else min - count
+    }
+
+    /** 批量导入：按传入顺序排在列表顶部。 */
+    suspend fun insertProfiles(profiles: List<ProxyProfile>, now: Long = System.currentTimeMillis()) {
+        if (profiles.isEmpty()) return
+        var order = nextTopSortOrder(profiles.size)
+        val entities = profiles.map { profile ->
+            val stamped = profile.copy(
+                id = profile.id.ifBlank { UUID.randomUUID().toString() },
+                sortOrder = order++,
+                createdAt = if (profile.createdAt == 0L) now else profile.createdAt,
+                updatedAt = now,
+            )
+            profileEntity(stamped)
+        }
+        profileDao.upsertAll(entities)
+    }
+
+    suspend fun saveProfile(profile: ProxyProfile, now: Long = System.currentTimeMillis()) {
+        val stamped = profile.copy(
+            id = profile.id.ifBlank { UUID.randomUUID().toString() },
+            createdAt = if (profile.createdAt == 0L) now else profile.createdAt,
+            updatedAt = now,
+        )
+        profileDao.upsert(profileEntity(stamped))
+    }
+
+    suspend fun setProfileEnabled(id: String, enabled: Boolean) {
+        val existing = profileDao.getAll().firstOrNull { it.id == id } ?: return
+        val decoded = decodeProfile(existing).copy(enabled = enabled, updatedAt = System.currentTimeMillis())
+        profileDao.upsert(profileEntity(decoded))
+    }
+
+    suspend fun cloneProfile(id: String): ProxyProfile? {
+        val existing = profileDao.getAll().firstOrNull { it.id == id } ?: return null
+        val decoded = decodeProfile(existing)
+        val clone = decoded.copy(
+            id = UUID.randomUUID().toString(),
+            name = decoded.name + " (copy)",
+            source = ProfileSource.MANUAL,
+            subscriptionId = null,
+            sortOrder = nextTopSortOrder(1),
+            createdAt = System.currentTimeMillis(),
+            updatedAt = System.currentTimeMillis(),
+        )
+        profileDao.upsert(profileEntity(clone))
+        return clone
+    }
+
+    suspend fun deleteProfiles(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val idList = ids.toList()
+        db.withTransaction {
+            profileDao.deleteByIds(idList)
+            latencyDao.deleteByIds(idList)
+        }
+        clearSelectedIfDeleted(ids)
+        clearDetoursIfDeleted(ids)
+    }
+
+    private suspend fun clearSelectedIfDeleted(deleted: Set<String>) {
+        settingsRepository.update { settings ->
+            if (settings.selectedProfileId in deleted) settings.copy(selectedProfileId = null) else settings
+        }
+    }
+
+    private suspend fun clearDetoursIfDeleted(deleted: Set<String>) {
+        val all = snapshotProfiles()
+        val affected = all.filter { it.detourProfileId in deleted }
+        if (affected.isEmpty()) return
+        profileDao.upsertAll(affected.map { profileEntity(it.copy(detourProfileId = null)) })
+    }
+
+    /** 持久化排序：按传入的 id 顺序重写 sortOrder。 */
+    suspend fun reorderProfiles(orderedIds: List<String>) {
+        val entities = profileDao.getAll().associateBy { it.id }
+        orderedIds.forEachIndexed { index, id ->
+            val entity = entities[id] ?: return@forEachIndexed
+            val decoded = decodeProfile(entity).copy(sortOrder = index)
+            profileDao.upsert(profileEntity(decoded))
+        }
+    }
+
+    /** 按连接参数去重（忽略名称/标签/排序/id），保留每组第一个，返回删除数量。 */
+    suspend fun dedupeProfiles(): Int {
+        val profiles = snapshotProfiles().sortedWith(compareBy({ it.sortOrder }, { it.createdAt }))
+        val seen = HashSet<String>()
+        val duplicates = ArrayList<String>()
+        for (profile in profiles) {
+            val key = buildString {
+                append(profile.type).append('\u0001')
+                append(profile.server.lowercase()).append('\u0001')
+                append(profile.port).append('\u0001')
+                profile.fields.toSortedMap().forEach { (k, v) -> append(k).append('=').append(v).append('\u0002') }
+                append(profile.detourProfileId ?: "").append('\u0001').append(profile.groupId ?: "")
+            }
+            if (!seen.add(key)) duplicates += profile.id
+        }
+        if (duplicates.isNotEmpty()) {
+            db.withTransaction {
+                profileDao.deleteByIds(duplicates)
+                latencyDao.deleteByIds(duplicates)
+            }
+            clearSelectedIfDeleted(duplicates.toSet())
+        }
+        return duplicates.size
+    }
+
+    /** 批量重命名：可选查找替换 + 前后缀；返回修改的节点数。 */
+    suspend fun renameProfiles(
+        ids: Set<String>,
+        find: String = "",
+        replace: String = "",
+        prefix: String = "",
+        suffix: String = "",
+        now: Long = System.currentTimeMillis(),
+    ): Int {
+        if (ids.isEmpty()) return 0
+        val targets = snapshotProfiles().filter { it.id in ids }
+        var changed = 0
+        val updated = targets.mapNotNull { profile ->
+            var newName = profile.name
+            if (find.isNotEmpty()) newName = newName.replace(find, replace)
+            newName = prefix + newName + suffix
+            if (newName == profile.name) return@mapNotNull null
+            changed++
+            profile.copy(name = newName, updatedAt = now)
+        }
+        if (updated.isNotEmpty()) profileDao.upsertAll(updated.map(::profileEntity))
+        return changed
+    }
+
+    // ---------- 分组 ----------
+    suspend fun saveGroup(group: ProxyGroup, now: Long = System.currentTimeMillis()) {
+        val stamped = group.copy(
+            id = group.id.ifBlank { UUID.randomUUID().toString() },
+            createdAt = if (group.createdAt == 0L) now else group.createdAt,
+        )
+        groupDao.upsert(groupEntity(stamped))
+    }
+
+    suspend fun deleteGroup(groupId: String) {
+        val groupProfiles = snapshotProfiles().filter { it.groupId == groupId }
+        db.withTransaction {
+            groupDao.deleteByIds(listOf(groupId))
+            if (groupProfiles.isNotEmpty()) {
+                profileDao.upsertAll(groupProfiles.map { profileEntity(it.copy(groupId = null)) })
+            }
+            val rules = ruleDao.getAll()
+            val affected = rules.mapNotNull { entity ->
+                val rule = decodeRule(entity) ?: return@mapNotNull null
+                if (rule.outbound == OutboundRefs.group(groupId)) rule.copy(outbound = OutboundRefs.PROXY) else null
+            }
+            if (affected.isNotEmpty()) ruleDao.upsertAll(affected.map(::ruleEntity))
+        }
+    }
+
+    // ---------- 规则 ----------
+    suspend fun saveRule(rule: RouteRule) {
+        ruleDao.upsert(ruleEntity(rule))
+    }
+
+    suspend fun deleteRules(ids: Set<String>) {
+        if (ids.isNotEmpty()) ruleDao.deleteByIds(ids.toList())
+    }
+
+    suspend fun reorderRules(orderedIds: List<String>) {
+        orderedIds.forEachIndexed { index, id -> ruleDao.updateSortOrder(id, index) }
+    }
+
+    // ---------- 订阅 ----------
+    suspend fun saveSubscription(subscription: Subscription) {
+        subscriptionDao.upsert(subscriptionEntity(subscription))
+    }
+
+    suspend fun updateSubscription(subscription: Subscription) {
+        subscriptionDao.upsert(subscriptionEntity(subscription))
+    }
+
+    /**
+     * 用新解析出的节点列表替换某个订阅的节点（事务）：只删除该订阅名下节点，
+     * 绝不触碰手动节点或其他订阅；失败时事务回滚，旧节点保留。
+     */
+    suspend fun replaceSubscriptionProfiles(
+        subscriptionId: String,
+        profiles: List<ProxyProfile>,
+        now: Long = System.currentTimeMillis(),
+    ) {
+        db.withTransaction {
+            profileDao.deleteBySubscription(subscriptionId)
+            val entities = profiles.mapIndexed { index, profile ->
+                profileEntity(
+                    profile.copy(
+                        id = deterministicSubscriptionProfileId(subscriptionId, profile),
+                        subscriptionId = subscriptionId,
+                        source = ProfileSource.SUBSCRIPTION,
+                        sortOrder = index,
+                        createdAt = if (profile.createdAt == 0L) now else profile.createdAt,
+                        updatedAt = now,
+                    ),
+                )
+            }
+            if (entities.isNotEmpty()) profileDao.upsertAll(entities)
+        }
+    }
+
+    /** 订阅节点 id 由订阅 + 连接要素确定，更新后 id 稳定，便于保留当前选中节点。 */
+    fun deterministicSubscriptionProfileId(subscriptionId: String, profile: ProxyProfile): String {
+        val secret = profile.fields["uuid"] ?: profile.fields["password"] ?: profile.fields["username"] ?: ""
+        val raw = "sub\u0001$subscriptionId\u0001${profile.type}\u0001${profile.server.lowercase()}\u0001${profile.port}\u0001$secret"
+        return "s-" + UUID.nameUUIDFromBytes(raw.toByteArray(Charsets.UTF_8)).toString()
+    }
+
+    suspend fun deleteSubscription(subscriptionId: String) {
+        val affectedIds = snapshotProfiles()
+            .filter { it.subscriptionId == subscriptionId }
+            .map { it.id }
+            .toSet()
+        db.withTransaction {
+            profileDao.deleteBySubscription(subscriptionId)
+            subscriptionDao.deleteById(subscriptionId)
+        }
+        latencyDao.deleteOrphans()
+        if (affectedIds.isNotEmpty()) clearSelectedIfDeleted(affectedIds)
+    }
+
+    // ---------- 延迟 ----------
+    suspend fun recordTcpLatency(profileId: String, ms: Int?, now: Long = System.currentTimeMillis()) {
+        val existing = latencyDao.get(profileId)
+        val history = (existing?.let(::decodeLatency)?.history.orEmpty() + listOfNotNull(ms)).takeLast(HISTORY_SIZE)
+        latencyDao.upsert(
+            LatencyEntity(
+                profileId = profileId,
+                tcpMs = ms,
+                urlMs = existing?.urlMs,
+                testedAt = now,
+                historyCsv = history.joinToString(","),
+            ),
+        )
+    }
+
+    suspend fun recordUrlLatency(profileId: String, ms: Int?, now: Long = System.currentTimeMillis()) {
+        val existing = latencyDao.get(profileId)
+        val history = (existing?.let(::decodeLatency)?.history.orEmpty() + listOfNotNull(ms)).takeLast(HISTORY_SIZE)
+        latencyDao.upsert(
+            LatencyEntity(
+                profileId = profileId,
+                tcpMs = existing?.tcpMs,
+                urlMs = ms,
+                testedAt = now,
+                historyCsv = history.joinToString(","),
+            ),
+        )
+    }
+
+    suspend fun clearLatencies(ids: Set<String>?) {
+        if (ids == null) {
+            latencyDao.deleteOrphans()
+        } else if (ids.isNotEmpty()) {
+            latencyDao.deleteByIds(ids.toList())
+        }
+    }
+
+    companion object {
+        private const val TAG = "YuyRepository"
+        private const val HISTORY_SIZE = 20
+    }
+}

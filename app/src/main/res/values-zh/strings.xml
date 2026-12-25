@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YUY-Box</string>
+    <string name="shortcut_connect">开关代理</string>
+    <string name="shortcut_import">导入节点</string>
+    <string name="shortcut_logs">查看日志</string>
+</resources>

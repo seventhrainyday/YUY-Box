@@ -1,0 +1,340 @@
+package com.yuybox.app.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.yuybox.app.ui.components.BannerTone
+import com.yuybox.app.ui.components.EmptyState
+import com.yuybox.app.ui.components.InfoBanner
+import com.yuybox.app.ui.components.LabeledField
+import com.yuybox.app.ui.components.SwitchRow
+import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.ui.state.MainViewModel
+import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.formatBytes
+import com.yuybox.app.ui.theme.formatDateTime
+import com.yuybox.app.ui.theme.maskUrl
+import com.yuybox.app.ui.theme.tr
+import com.yuybox.core.model.Subscription
+import java.util.Locale
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SubscriptionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+    var addOpen by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<Subscription?>(null) }
+    var deleteTarget by remember { mutableStateOf<Subscription?>(null) }
+    val subscriptionCounts = remember(ui.profiles) {
+        ui.profiles.groupingBy { it.subscriptionId ?: "" }.eachCount()
+    }
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "intro") {
+            InfoBanner(
+                tr(
+                    "订阅节点单独存放，定时/手动更新只替换该订阅自己的节点，绝不影响手动添加的节点；更新失败（网络错误、404、解析失败）时旧节点原样保留。",
+                    "Subscription profiles are isolated. Updates only replace that subscription's profiles and never touch manual profiles. Failures keep old profiles.",
+                ),
+                tone = BannerTone.INFO,
+            )
+        }
+        item(key = "actions") {
+            Column {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Button(onClick = { addOpen = true }, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(tr("添加订阅", "Add subscription"))
+                    }
+                    OutlinedButton(onClick = { viewModel.updateAllSubscriptions() }, modifier = Modifier.weight(1f), enabled = !ui.busy) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(tr("全部更新", "Update all"))
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)) {
+                    SwitchRow(
+                        title = tr("定时自动更新", "Schedule automatic updates"),
+                        subtitle = tr(
+                            "每 ${ui.settings.subscriptionIntervalHours} 小时检查一次（在设置中调整间隔）；仅更新启用了自动更新的订阅。",
+                            "Every ${ui.settings.subscriptionIntervalHours} hours (change in Settings); only auto-update subscriptions are refreshed.",
+                        ),
+                        checked = ui.settings.subscriptionAutoUpdate,
+                        onCheckedChange = { viewModel.updateSettings { s -> s.copy(subscriptionAutoUpdate = it) } },
+                    )
+                }
+            }
+        }
+        if (ui.subscriptions.isEmpty()) {
+            item(key = "empty") {
+                EmptyState(
+                    title = tr("还没有订阅", "No subscriptions yet"),
+                    subtitle = tr("支持 base64、Clash YAML、sing-box JSON 与纯链接列表，格式自动识别。", "Base64, Clash YAML, sing-box JSON and plain link lists are auto-detected."),
+                    icon = Icons.Rounded.Add,
+                )
+            }
+        }
+        items(ui.subscriptions, key = { it.id }) { sub ->
+            SubscriptionCard(
+                subscription = sub,
+                nodeCount = subscriptionCounts[sub.id] ?: 0,
+                onUpdate = { viewModel.updateSubscription(sub.id) },
+                onEdit = { editing = sub },
+                onDelete = { deleteTarget = sub },
+                onToggleEnabled = { checked -> viewModel.setSubscriptionEnabled(sub.id, checked) },
+                onToggleAuto = { checked -> viewModel.setSubscriptionAutoUpdate(sub.id, checked) },
+            )
+        }
+    }
+    if (addOpen) {
+        SubAddDialog(
+            onDismiss = { addOpen = false },
+            onAdd = { name, url ->
+                addOpen = false
+                viewModel.addSubscription(name, url)
+            },
+        )
+    }
+    editing?.let { sub ->
+        SubEditDialog(
+            subscription = sub,
+            onDismiss = { editing = null },
+            onSave = { updated ->
+                editing = null
+                viewModel.saveSubscription(updated)
+            },
+        )
+    }
+    deleteTarget?.let { sub ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text(tr("删除订阅", "Delete subscription")) },
+            text = {
+                Text(
+                    tr(
+                        "删除订阅「${sub.name}」会同时删除它名下的 ${subscriptionCounts[sub.id] ?: 0} 个订阅节点；手动节点不受影响。",
+                        "Deleting \"${sub.name}\" also removes its ${subscriptionCounts[sub.id] ?: 0} profiles; manual profiles are untouched.",
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteTarget = null
+                    viewModel.deleteSubscription(sub.id)
+                }) { Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text(tr("取消", "Cancel")) } },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SubscriptionCard(
+    subscription: Subscription,
+    nodeCount: Int,
+    onUpdate: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+    onToggleAuto: (Boolean) -> Unit,
+) {
+    YuyCard(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(subscription.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(maskUrl(subscription.url), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton(onClick = onEdit) { Icon(Icons.Rounded.Edit, contentDescription = tr("编辑订阅", "Edit subscription")) }
+            IconButton(onClick = onDelete) { Icon(Icons.Rounded.Delete, contentDescription = tr("删除订阅", "Delete subscription"), tint = MaterialTheme.colorScheme.error) }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("$nodeCount 个节点", "$nodeCount profiles"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            if (subscription.format != null) {
+                Text("格式 ${subscription.format}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        val info = subscription.info
+        if (info != null) {
+            Spacer(Modifier.height(8.dp))
+            if (info.hasQuota) {
+                val fraction = (info.used.toFloat() / info.total.toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth(), color = if (fraction > 0.9f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr(
+                        "已用 ${formatBytes(info.used)} / 总量 ${formatBytes(info.total)} · 剩余 ${formatBytes(info.remaining)}",
+                        "Used ${formatBytes(info.used)} / ${formatBytes(info.total)} · ${formatBytes(info.remaining)} left",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else if (info.used > 0) {
+                Text(tr("已用 ${formatBytes(info.used)}", "Used ${formatBytes(info.used)}"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (info.hasExpire) {
+                val expireMillis = info.expireEpochSeconds * 1000L
+                val expired = expireMillis < System.currentTimeMillis()
+                Text(
+                    tr("到期时间：${formatDateTime(expireMillis)}", "Expires: ${formatDateTime(expireMillis)}") + if (expired) tr("（已过期）", " (expired)") else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (expired) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            tr("上次更新：", "Last updated: ") + formatDateTime(subscription.lastUpdatedAt) +
+                if (subscription.lastAttemptAt > 0) "  ·  " + tr("上次尝试：", "Last attempt: ") + formatDateTime(subscription.lastAttemptAt) else "",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        val lastError = subscription.lastError
+        if (!lastError.isNullOrBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                lastError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                SwitchRow(tr("启用", "Enabled"), checked = subscription.enabled, onCheckedChange = onToggleEnabled)
+                SwitchRow(tr("自动更新", "Auto update"), checked = subscription.autoUpdate, onCheckedChange = onToggleAuto)
+            }
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Button(onClick = onUpdate, enabled = subscription.enabled) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(tr("立即更新", "Update now"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubAddDialog(onDismiss: () -> Unit, onAdd: (String, String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val invalidUrlMsg = tr("请输入 http:// 或 https:// 开头的订阅地址", "URL must start with http:// or https://")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("添加订阅", "Add subscription")) },
+        text = {
+            Column {
+                LabeledField(name, { name = it }, tr("名称（可留空）", "Name (optional)"))
+                Spacer(Modifier.height(8.dp))
+                LabeledField(url, { url = it }, "URL", hint = "https://example.com/sub", keyboardType = KeyboardType.Uri)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    tr("添加后会立刻拉取一次；失败会保留订阅并显示错误原因。", "The subscription is fetched immediately; failures are shown on the card."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                error?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val trimmed = url.trim()
+                if (!(trimmed.startsWith("http://") || trimmed.startsWith("https://"))) {
+                    error = invalidUrlMsg
+                    return@TextButton
+                }
+                onAdd(name, trimmed)
+            }) { Text(tr("添加并更新", "Add & update")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
+    )
+}
+
+@Composable
+private fun SubEditDialog(subscription: Subscription, onDismiss: () -> Unit, onSave: (Subscription) -> Unit) {
+    var name by remember { mutableStateOf(subscription.name) }
+    var url by remember { mutableStateOf(subscription.url) }
+    var interval by remember { mutableStateOf(subscription.intervalHours.toString()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val invalidUrlMsg = tr("订阅地址必须以 http:// 或 https:// 开头", "URL must start with http:// or https://")
+    val invalidIntervalMsg = tr("更新间隔必须是不小于 1 的整数小时", "Interval must be ≥ 1 hour")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("编辑订阅", "Edit subscription")) },
+        text = {
+            Column {
+                LabeledField(name, { name = it }, tr("名称", "Name"))
+                Spacer(Modifier.height(8.dp))
+                LabeledField(url, { url = it }, "URL", keyboardType = KeyboardType.Uri)
+                Spacer(Modifier.height(8.dp))
+                LabeledField(interval, { interval = it.filter { ch -> ch.isDigit() }.take(3) }, tr("更新间隔（小时，仅记录）", "Interval (hours)"), keyboardType = KeyboardType.Number)
+                error?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val trimmedUrl = url.trim()
+                if (!(trimmedUrl.startsWith("http://") || trimmedUrl.startsWith("https://"))) {
+                    error = invalidUrlMsg
+                    return@TextButton
+                }
+                val hours = interval.toIntOrNull()
+                if (hours == null || hours < 1) {
+                    error = invalidIntervalMsg
+                    return@TextButton
+                }
+                onSave(subscription.copy(name = name.trim().ifBlank { subscription.name }, url = trimmedUrl, intervalHours = hours))
+            }) { Text(tr("保存", "Save")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
+    )
+}
