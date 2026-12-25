@@ -1,0 +1,139 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 for Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Install OpenJDK 17 for sing-box libbox build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openjdk-17-jdk-headless
+          echo "JAVA17_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platforms, build-tools and NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;28.0.13004108"
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+
+      - name: Install gomobile / gobind
+        run: |
+          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
+          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build sing-box v1.14.11 libbox AAR (arm64-v8a, armeabi-v7a, x86_64)
+        env:
+          JAVA_HOME: ${{ env.JAVA17_HOME }}
+        run: |
+          set -euo pipefail
+          export PATH="$JAVA_HOME/bin:$PATH"
+          git clone --depth 1 --branch v1.14.11 https://github.com/SagerNet/sing-box.git "$RUNNER_TEMP/sing-box"
+          mkdir -p "$GITHUB_WORKSPACE/app/libs"
+          cd "$RUNNER_TEMP/sing-box"
+          gomobile bind \
+            -o "$GITHUB_WORKSPACE/app/libs/libbox.aar" \
+            -target android/arm64,android/arm,android/amd64 \
+            -androidapi 24 \
+            -javapkg=io.nekohasekai \
+            -libname=box \
+            -trimpath \
+            -buildvcs=false \
+            -ldflags '-X github.com/sagernet/sing-box/constant.Version=1.14.11 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=' \
+            -tags 'with_gvisor,with_quic,with_wireguard,with_utls,with_naive_outbound,with_clash_api,with_usbip,with_openvpn,with_openconnect,http2legacy,badlinkname,tfogo_checklinkname0,with_tailscale,ts_omit_logtail,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird' \
+            ./experimental/libbox
+          ls -lh "$GITHUB_WORKSPACE/app/libs/libbox.aar"
+
+      - name: Prepare local.properties
+        run: echo "sdk.dir=${ANDROID_HOME}" > local.properties
+
+      - name: Unit tests (core-link, core-config, core-backup, app)
+        run: ./gradlew --no-daemon :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
+
+      - name: Build APKs (signed release when signing secrets exist, otherwise debug)
+        id: build
+        env:
+          YUYBOX_KEYSTORE_BASE64: ${{ secrets.YUYBOX_KEYSTORE_BASE64 }}
+          YUYBOX_KEYSTORE_PASSWORD: ${{ secrets.YUYBOX_KEYSTORE_PASSWORD }}
+          YUYBOX_KEY_ALIAS: ${{ secrets.YUYBOX_KEY_ALIAS }}
+          YUYBOX_KEY_PASSWORD: ${{ secrets.YUYBOX_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${YUYBOX_KEYSTORE_BASE64:-}" ]; then
+            echo "Signing secrets present: building signed release APKs."
+            printf '%s' "$YUYBOX_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export YUYBOX_KEYSTORE="$RUNNER_TEMP/release.jks"
+            export YUYBOX_KEYSTORE_PASSWORD YUYBOX_KEY_ALIAS YUYBOX_KEY_PASSWORD
+            ./gradlew --no-daemon :app:assembleRelease
+            echo "build_type=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "Signing secrets absent: building debug APKs (not for release)."
+            ./gradlew --no-daemon :app:assembleDebug
+            echo "build_type=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify release APK signatures
+        if: steps.build.outputs.build_type == 'release'
+        run: |
+          set -euo pipefail
+          for apk in app/build/outputs/apk/release/*.apk; do
+            echo "=== $apk"
+            "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$apk"
+            unzip -l "$apk" | grep -o 'lib/[^/]*/libbox.so' | sort -u
+          done
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yuybox-apks-${{ github.sha }}-${{ steps.build.outputs.build_type }}
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach signed APKs to GitHub Release (for v* tags)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.build.outputs.build_type == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            gh release upload "${{ github.ref_name }}" app/build/outputs/apk/release/*.apk --clobber
+          else
+            gh release create "${{ github.ref_name }}" --generate-notes app/build/outputs/apk/release/*.apk
+          fi
