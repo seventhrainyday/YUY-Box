@@ -1,0 +1,973 @@
+package com.yuybox.core.config
+
+import com.yuybox.core.model.AppJson
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.DnsDetour
+import com.yuybox.core.model.DnsProtocol
+import com.yuybox.core.model.DnsRule
+import com.yuybox.core.model.DnsRuleType
+import com.yuybox.core.model.DnsServerConfig
+import com.yuybox.core.model.DnsSettings
+import com.yuybox.core.model.DnsTarget
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.IpStrategy
+import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.ProfileSource
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyGroup
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteMode
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.ServiceMode
+import com.yuybox.core.model.TunStack
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Base64
+
+/**
+ * 所有夹具只使用保留域名（example.com / *.example.com）与假凭据，不包含任何真实节点。
+ */
+class ConfigGeneratorTest {
+    private val fakeUuid = "11111111-2222-3333-4444-555555555555"
+    private val fakePassword = "test-password"
+    private val fakeKey1 = Base64.getEncoder().encodeToString("0123456789abcdef0123456789abcdef".toByteArray())
+    private val fakeKey2 = Base64.getEncoder().encodeToString("fedcba9876543210fedcba9876543210".toByteArray())
+    /** X25519 公钥：32 字节的 raw URL-safe base64（43 字符、无填充），与 sing-box Reality 要求一致。 */
+    private val fakeRealityKey = Base64.getUrlEncoder().withoutPadding().encodeToString("0123456789abcdef0123456789abcdef".toByteArray())
+
+    private fun p(
+        id: String,
+        type: String,
+        server: String = "example.com",
+        port: Int = 443,
+        fields: Map<String, String> = emptyMap(),
+        name: String = "node-$id",
+        groupId: String? = null,
+        detour: String? = null,
+        enabled: Boolean = true,
+        sortOrder: Int = 0,
+    ) = ProxyProfile(
+        id = id,
+        type = type,
+        name = name,
+        server = server,
+        port = port,
+        fields = fields,
+        groupId = groupId,
+        detourProfileId = detour,
+        enabled = enabled,
+        sortOrder = sortOrder,
+        source = ProfileSource.MANUAL,
+    )
+
+    private fun vlessReality(id: String = "vless-1", groupId: String? = "grp-select", sortOrder: Int = 1) = p(
+        id = id,
+        type = Protocols.VLESS,
+        port = 443,
+        fields = mapOf(
+            FieldKeys.UUID to fakeUuid,
+            FieldKeys.NETWORK to "ws",
+            FieldKeys.PATH to "/ws",
+            FieldKeys.HOST to "cdn.example.com",
+            FieldKeys.SNI to "www.example.com",
+            FieldKeys.FINGERPRINT to "chrome",
+            FieldKeys.REALITY to "true",
+            FieldKeys.PUBLIC_KEY to fakeRealityKey,
+            FieldKeys.SHORT_ID to "0123abcd",
+            FieldKeys.SECURITY to "reality",
+            FieldKeys.TLS to "true",
+            FieldKeys.MUX to "h2mux",
+            FieldKeys.MUX_MAX_STREAMS to "8",
+        ),
+        name = "Reality WS",
+        groupId = groupId,
+        sortOrder = sortOrder,
+    )
+
+    private fun ss(id: String = "ss-1", groupId: String? = "grp-select", sortOrder: Int = 2) = p(
+        id = id,
+        type = Protocols.SHADOWSOCKS,
+        port = 8388,
+        fields = mapOf(
+            FieldKeys.METHOD to "2022-blake3-aes-128-gcm",
+            // 2022 系列要求 base64 编码的 16/32 字节预共享密钥；这是测试用假密钥
+            FieldKeys.PASSWORD to Base64.getEncoder().encodeToString("0123456789abcdef".toByteArray()),
+            FieldKeys.MUX to "smux",
+        ),
+        name = "SS2022",
+        groupId = groupId,
+        sortOrder = sortOrder,
+    )
+
+    private fun trojan(id: String = "trojan-1") = p(
+        id = id,
+        type = Protocols.TROJAN,
+        port = 443,
+        fields = mapOf(
+            FieldKeys.PASSWORD to fakePassword,
+            FieldKeys.SNI to "trojan.example.com",
+            FieldKeys.NETWORK to "grpc",
+            FieldKeys.SERVICE_NAME to "svc",
+            FieldKeys.TLS to "true",
+        ),
+        name = "Trojan gRPC",
+    )
+
+    private fun rule(
+        id: String,
+        type: RuleType,
+        value: String,
+        outbound: String = OutboundRefs.PROXY,
+        sortOrder: Int = 0,
+        enabled: Boolean = true,
+        invert: Boolean = false,
+    ) = RouteRule(id = id, type = type, value = value, outbound = outbound, enabled = enabled, sortOrder = sortOrder, invert = invert)
+
+    private fun baseSettings(routeMode: RouteMode = RouteMode.RULE) = AppSettings(
+        routeMode = routeMode,
+        bypassLan = true,
+        bypassCn = false,
+        serviceMode = ServiceMode.VPN,
+        ipv6Mode = Ipv6Mode.ENABLED,
+        sniffEnabled = true,
+        localMixedEnabled = true,
+        localSocksPort = 2080,
+        tunMtu = 9000,
+        tunStack = TunStack.MIXED,
+        dns = DnsSettings(
+            remote = DnsServerConfig(protocol = DnsProtocol.HTTPS, host = "1.1.1.1", port = 443, path = "/dns-query", detour = DnsDetour.PROXY),
+            direct = DnsServerConfig(protocol = DnsProtocol.UDP, host = "223.5.5.5", port = 53, path = "", detour = DnsDetour.DIRECT),
+        ),
+    )
+
+    private fun req(
+        profiles: List<ProxyProfile>,
+        groups: List<ProxyGroup> = emptyList(),
+        rules: List<RouteRule> = emptyList(),
+        selected: String? = profiles.firstOrNull()?.id,
+        settings: AppSettings = baseSettings(),
+        availableRuleSets: Set<String> = emptySet(),
+    ) = ConfigRequest(
+        profiles = profiles,
+        groups = groups,
+        rules = rules,
+        selectedProfileId = selected,
+        settings = settings,
+        ruleSetDir = "/data/user/0/com.yuybox.app/files/rulesets",
+        availableRuleSets = availableRuleSets,
+        workingDir = "/data/user/0/com.yuybox.app/files",
+    )
+
+    private fun success(request: ConfigRequest): ConfigResult.Success =
+        when (val result = ConfigGenerator.generate(request)) {
+            is ConfigResult.Success -> result
+            is ConfigResult.Failure -> fail("expected success, got: ${result.errors.joinToString { "${it.code}@${it.path}: ${it.message}" }}") as Nothing
+        }
+
+    private fun failure(request: ConfigRequest): List<ConfigMessage> =
+        when (val result = ConfigGenerator.generate(request)) {
+            is ConfigResult.Failure -> result.errors
+            is ConfigResult.Success -> fail("expected failure, but got success") as Nothing
+        }
+
+    private fun parse(result: ConfigResult.Success): JsonObject = AppJson.parseToJsonElement(result.json).jsonObject
+
+    private fun codes(errors: List<ConfigMessage>): List<String> = errors.map { it.code }
+
+    // ------------------------------------------------------------ golden 场景
+    private fun scenarioRealityRule(): ConfigRequest {
+        val profiles = listOf(
+            vlessReality(),
+            ss(),
+            trojan(),
+            p("vmess-1", Protocols.VMESS, port = 443, fields = mapOf(FieldKeys.UUID to fakeUuid, FieldKeys.TLS to "true", FieldKeys.SNI to "vm.example.com"), name = "VMess TLS"),
+        )
+        val groups = listOf(
+            ProxyGroup(id = "grp-select", name = "主力选择组", type = GroupType.SELECTOR, sortOrder = 0),
+            ProxyGroup(id = "grp-folder", name = "备用文件夹", type = GroupType.FOLDER, sortOrder = 1),
+        )
+        val rules = listOf(
+            rule("r-port", RuleType.PORT, "80,443,8000-9000", OutboundRefs.BLOCK, sortOrder = 40),
+            rule("r-domain", RuleType.DOMAIN_SUFFIX, "example.com", OutboundRefs.PROXY, sortOrder = 10),
+            rule("r-ip", RuleType.IP_CIDR, "198.51.100.0/24, 203.0.113.0/24", OutboundRefs.DIRECT, sortOrder = 20),
+            rule("r-pkg", RuleType.PACKAGE, "com.example.app", OutboundRefs.profile("trojan-1"), sortOrder = 30),
+            rule("r-geo", RuleType.GEOSITE, "cn", OutboundRefs.DIRECT, sortOrder = 50),
+            rule("r-kw", RuleType.DOMAIN_KEYWORD, "ads", OutboundRefs.profile("ss-1"), sortOrder = 60),
+            rule("r-proto", RuleType.PROTOCOL, "quic", OutboundRefs.BLOCK, sortOrder = 70),
+            rule("r-disabled", RuleType.UID, "10123", OutboundRefs.DIRECT, sortOrder = 80, enabled = false),
+        )
+        return req(
+            profiles = profiles,
+            groups = groups,
+            rules = rules,
+            selected = "vless-1",
+            settings = baseSettings().copy(bypassLan = true, bypassCn = true),
+            availableRuleSets = setOf("geosite-cn", "geoip-cn"),
+        )
+    }
+
+    private fun scenarioMultiProtocol(): ConfigRequest {
+        val profiles = listOf(
+            p("ss", Protocols.SHADOWSOCKS, port = 8388, fields = mapOf(
+                FieldKeys.METHOD to "aes-256-gcm",
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.PLUGIN to "obfs-local",
+                FieldKeys.PLUGIN_OPTS to "obfs=http;obfs-host=example.com",
+                FieldKeys.UDP_OVER_TCP to "true",
+                FieldKeys.UDP_OVER_TCP_VERSION to "2",
+            ), name = "SS", groupId = "grp-folder", sortOrder = 1),
+            p("vmess", Protocols.VMESS, port = 443, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.ALTER_ID to "0",
+                FieldKeys.SECURITY to "auto",
+                FieldKeys.NETWORK to "ws",
+                FieldKeys.PATH to "/vmess",
+                FieldKeys.HOST to "vm.example.com",
+                FieldKeys.TLS to "true",
+                FieldKeys.SNI to "vm.example.com",
+                FieldKeys.FINGERPRINT to "firefox",
+                FieldKeys.MUX to "smux",
+                FieldKeys.PACKET_ENCODING to "xudp",
+            ), name = "VMess WS", groupId = "grp-auto", sortOrder = 2),
+            p("vless", Protocols.VLESS, port = 443, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.FLOW to "xtls-rprx-vision",
+                FieldKeys.TLS to "true",
+                FieldKeys.SNI to "vless.example.com",
+                FieldKeys.ALPN to "h2,http/1.1",
+                FieldKeys.FINGERPRINT to "safari",
+            ), name = "VLESS Vision", sortOrder = 3),
+            p("trojan", Protocols.TROJAN, port = 443, fields = mapOf(
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.SNI to "trojan.example.com",
+                FieldKeys.TLS to "true",
+                FieldKeys.NETWORK to "httpupgrade",
+                FieldKeys.PATH to "/tj",
+                FieldKeys.HOST to "tj.example.com",
+            ), name = "Trojan HTTPUpgrade", groupId = "grp-select2", sortOrder = 4),
+            p("hy1", Protocols.HYSTERIA, port = 443, fields = mapOf(
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.UP_MBPS to "100",
+                FieldKeys.DOWN_MBPS to "200",
+                FieldKeys.OBFS to "xplus",
+                FieldKeys.SNI to "hy.example.com",
+            ), name = "Hysteria1", sortOrder = 5),
+            p("hy2", Protocols.HYSTERIA2, port = 443, fields = mapOf(
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.OBFS to "salamander",
+                FieldKeys.OBFS_PASSWORD to fakePassword,
+                FieldKeys.UP_MBPS to "50",
+                FieldKeys.DOWN_MBPS to "100",
+                FieldKeys.SNI to "hy2.example.com",
+                FieldKeys.SERVER_PORTS to "443,20000-30000",
+                FieldKeys.HOP_INTERVAL to "30s",
+                FieldKeys.ALPN to "h3",
+            ), name = "Hysteria2", sortOrder = 6),
+            p("tuic", Protocols.TUIC, port = 443, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.CONGESTION_CONTROL to "bbr",
+                FieldKeys.UDP_RELAY_MODE to "native",
+                FieldKeys.ZERO_RTT to "true",
+                FieldKeys.SNI to "tuic.example.com",
+                FieldKeys.ALPN to "h3",
+            ), name = "TUIC", sortOrder = 7),
+            p("anytls", Protocols.ANYTLS, port = 443, fields = mapOf(
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.SNI to "any.example.com",
+                FieldKeys.FINGERPRINT to "chrome",
+                FieldKeys.ALPN to "h2,http/1.1",
+            ), name = "AnyTLS", groupId = "grp-select2", sortOrder = 8),
+            p("naive", Protocols.NAIVE, port = 443, fields = mapOf(
+                FieldKeys.USERNAME to "tester",
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.QUIC to "true",
+                FieldKeys.SNI to "naive.example.com",
+            ), name = "Naive", sortOrder = 9),
+            p("ssh", Protocols.SSH, port = 22, fields = mapOf(
+                FieldKeys.USERNAME to "tester",
+                FieldKeys.PASSWORD to fakePassword,
+            ), name = "SSH", sortOrder = 10),
+            p("socks", Protocols.SOCKS, port = 1080, fields = mapOf(
+                FieldKeys.SOCKS_VERSION to "5",
+                FieldKeys.USERNAME to "tester",
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.UDP_OVER_TCP to "true",
+            ), name = "SOCKS5", sortOrder = 11),
+            p("http", Protocols.HTTP, port = 8443, fields = mapOf(
+                FieldKeys.USERNAME to "tester",
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.TLS to "true",
+                FieldKeys.SNI to "http.example.com",
+                FieldKeys.PATH to "/proxy",
+                FieldKeys.EXTRA_HEADERS to "X-Test: 1",
+            ), name = "HTTP", sortOrder = 12),
+            p("wg", Protocols.WIREGUARD, server = "203.0.113.9", port = 51820, fields = mapOf(
+                FieldKeys.PRIVATE_KEY to fakeKey1,
+                FieldKeys.PEER_PUBLIC_KEY to fakeKey2,
+                FieldKeys.LOCAL_ADDRESS to "172.16.0.2/32, fd00::2/128",
+                FieldKeys.MTU to "1420",
+                FieldKeys.RESERVED to "1,2,3",
+                FieldKeys.PERSISTENT_KEEPALIVE to "25",
+            ), name = "WireGuard", sortOrder = 13),
+        )
+        val groups = listOf(
+            ProxyGroup(id = "grp-auto", name = "自动测速", type = GroupType.URL_TEST, sortOrder = 0, testUrl = "https://example.com/generate_204", testIntervalSeconds = 120, toleranceMs = 30),
+            ProxyGroup(id = "grp-select2", name = "手动选择", type = GroupType.SELECTOR, sortOrder = 1),
+            ProxyGroup(id = "grp-folder", name = "文件夹", type = GroupType.FOLDER, sortOrder = 2),
+        )
+        val rules = listOf(
+            rule("r-group", RuleType.DOMAIN_SUFFIX, "example.org", OutboundRefs.group("grp-select2"), sortOrder = 1),
+            rule("r-node", RuleType.DOMAIN, "only.example.com", OutboundRefs.profile("hy2"), sortOrder = 2),
+            rule("r-dns", RuleType.DOMAIN_KEYWORD, "dns-only", OutboundRefs.DNS, sortOrder = 3),
+            rule("r-invert", RuleType.IP_CIDR, "192.0.2.0/24", OutboundRefs.DIRECT, sortOrder = 4, invert = true),
+        )
+        val settings = baseSettings().copy(
+            bypassLan = false,
+            bypassCn = false,
+            ipv6Mode = Ipv6Mode.DISABLED,
+            dns = DnsSettings(
+                remote = DnsServerConfig(DnsProtocol.HTTPS, "1.1.1.1", 443, "/dns-query", DnsDetour.PROXY),
+                direct = DnsServerConfig(DnsProtocol.UDP, "223.5.5.5", 53, "", DnsDetour.DIRECT),
+                fakeIp = true,
+                cache = true,
+                strategy = IpStrategy.IPV4_ONLY,
+                finalTarget = DnsTarget.REMOTE,
+                resolveProxyDomainsVia = DnsTarget.REMOTE,
+            ),
+        )
+        return req(profiles = profiles, groups = groups, rules = rules, selected = "vmess", settings = settings)
+    }
+
+    private fun scenarioGlobalWireguard(): ConfigRequest {
+        val wg = p("wg-global", Protocols.WIREGUARD, server = "203.0.113.9", port = 51820, fields = mapOf(
+            FieldKeys.PRIVATE_KEY to fakeKey1,
+            FieldKeys.PEER_PUBLIC_KEY to fakeKey2,
+            FieldKeys.LOCAL_ADDRESS to "172.16.0.2/32",
+        ), name = "WG Global")
+        val disabled = p("ss-off", Protocols.SHADOWSOCKS, fields = mapOf(FieldKeys.METHOD to "aes-256-gcm", FieldKeys.PASSWORD to fakePassword), name = "Disabled", enabled = false)
+        val settings = baseSettings(RouteMode.GLOBAL).copy(
+            bypassLan = true,
+            bypassCn = true,
+            dns = baseSettings().dns.copy(fakeIp = true),
+        )
+        val rules = listOf(
+            rule("g1", RuleType.DOMAIN_SUFFIX, "example.com", OutboundRefs.PROXY, sortOrder = 1),
+            rule("g2", RuleType.PACKAGE, "com.example.app", OutboundRefs.DIRECT, sortOrder = 2),
+        )
+        return req(profiles = listOf(wg, disabled), rules = rules, selected = "wg-global", settings = settings)
+    }
+
+    private fun scenarioDirectProxyOnly(): ConfigRequest {
+        val settings = baseSettings(RouteMode.DIRECT).copy(
+            serviceMode = ServiceMode.PROXY_ONLY,
+            localMixedEnabled = true,
+            localSocksPort = 1080,
+            lanShareEnabled = true,
+            lanUsername = "tester",
+            lanPassword = fakePassword,
+            ipv6Mode = Ipv6Mode.DISABLED,
+            dns = baseSettings().dns.copy(fakeIp = true),
+        )
+        return req(profiles = emptyList(), rules = emptyList(), selected = null, settings = settings)
+    }
+
+    private fun assertGolden(name: String, result: ConfigResult.Success) {
+        val path = Path.of("src/test/resources/golden/$name.json")
+        if (System.getenv("YUYBOX_UPDATE_GOLDEN") == "1") {
+            Files.createDirectories(path.parent)
+            Files.writeString(path, result.json)
+        }
+        val expected = Files.readString(path)
+        assertEquals("golden mismatch for $name (run with YUYBOX_UPDATE_GOLDEN=1 only after reviewing schema)", expected, result.json)
+    }
+
+    @Test
+    fun goldenRealityRuleMode() {
+        assertGolden("vless-reality-rule", success(scenarioRealityRule()))
+    }
+
+    @Test
+    fun goldenMultiProtocol() {
+        assertGolden("multi-protocol", success(scenarioMultiProtocol()))
+    }
+
+    @Test
+    fun goldenGlobalWireguard() {
+        assertGolden("global-wireguard", success(scenarioGlobalWireguard()))
+    }
+
+    @Test
+    fun goldenDirectProxyOnly() {
+        assertGolden("direct-proxy-only", success(scenarioDirectProxyOnly()))
+    }
+
+    // ------------------------------------------------------------ 语义测试
+    @Test
+    fun realityRuleModeStructure() {
+        val result = success(scenarioRealityRule())
+        assertEquals("g_grpselect", result.finalTag)
+        assertEquals("p_vless1", result.profileTags["vless-1"])
+        assertEquals("g_grpselect", result.groupTags["grp-select"])
+        assertFalse(result.groupTags.containsKey("grp-folder"))
+        assertEquals(listOf("geoip-cn", "geosite-cn"), result.ruleSetFiles.map { it.tag })
+        val root = parse(result)
+        val outbounds = root["outbounds"]!!.jsonArray
+        assertEquals("direct", outbounds[0].jsonObject["tag"]!!.jsonPrimitive.content)
+        assertEquals("block", outbounds[1].jsonObject["tag"]!!.jsonPrimitive.content)
+        val selector = outbounds.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "g_grpselect" }.jsonObject
+        assertEquals("selector", selector["type"]!!.jsonPrimitive.content)
+        assertEquals("p_vless1", selector["default"]!!.jsonPrimitive.content)
+        assertEquals(listOf("p_vless1", "p_ss1"), selector["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content })
+        val vless = outbounds.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "p_vless1" }.jsonObject
+        val tls = vless["tls"]!!.jsonObject
+        assertTrue(tls["enabled"]!!.jsonPrimitive.boolean)
+        assertEquals("chrome", tls["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content)
+        assertEquals(fakeRealityKey, tls["reality"]!!.jsonObject["public_key"]!!.jsonPrimitive.content)
+        assertEquals("ws", vless["transport"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("h2mux", vless["multiplex"]!!.jsonObject["protocol"]!!.jsonPrimitive.content)
+        val route = root["route"]!!.jsonObject
+        assertEquals("g_grpselect", route["final"]!!.jsonPrimitive.content)
+        assertTrue(route["find_process"]!!.jsonPrimitive.boolean)
+        assertEquals("dns-direct", route["default_domain_resolver"]!!.jsonPrimitive.content)
+        val rules = route["rules"]!!.jsonArray
+        // 顺序：sniff（非终结动作）→ r-domain(10) r-ip(20) r-pkg(30) r-port(40) r-geo(50) r-kw(60) r-proto(70) → bypassLan → bypassCn×2
+        assertEquals(11, rules.size)
+        assertEquals("sniff", rules[0].jsonObject["action"]!!.jsonPrimitive.content)
+        assertEquals("example.com", rules[1].jsonObject["domain_suffix"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("g_grpselect", rules[1].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals("direct", rules[2].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals(listOf("com.example.app"), rules[3].jsonObject["package_name"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("p_trojan1", rules[3].jsonObject["outbound"]!!.jsonPrimitive.content)
+        // 混合端口 -> logical or
+        assertEquals("logical", rules[4].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("reject", rules[4].jsonObject["action"]!!.jsonPrimitive.content)
+        assertEquals(listOf("geosite-cn"), rules[5].jsonObject["rule_set"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("reject", rules[7].jsonObject["action"]!!.jsonPrimitive.content)
+        assertTrue(rules[8].jsonObject["ip_is_private"]!!.jsonPrimitive.boolean)
+        assertEquals("direct", rules[8].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals("geosite-cn", rules[9].jsonObject["rule_set"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("geoip-cn", rules[10].jsonObject["rule_set"]!!.jsonArray[0].jsonPrimitive.content)
+        val ruleSets = route["rule_set"]!!.jsonArray
+        assertEquals(2, ruleSets.size)
+        assertEquals("local", ruleSets[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("binary", ruleSets[0].jsonObject["format"]!!.jsonPrimitive.content)
+        assertTrue(ruleSets[0].jsonObject["path"]!!.jsonPrimitive.content.endsWith("/rulesets/geoip-cn.srs"))
+        val dns = root["dns"]!!.jsonObject
+        assertEquals("https", dns["servers"]!!.jsonArray[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("g_grpselect", dns["servers"]!!.jsonArray[0].jsonObject["detour"]!!.jsonPrimitive.content)
+        assertEquals("dns-remote", dns["final"]!!.jsonPrimitive.content)
+        val tun = root["inbounds"]!!.jsonArray.first { it.jsonObject["type"]!!.jsonPrimitive.content == "tun" }.jsonObject
+        assertEquals("172.19.0.1/30", tun["address"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("fdfe:dcba:9876::1/126", tun["address"]!!.jsonArray[1].jsonPrimitive.content)
+        assertEquals("mixed", tun["stack"]!!.jsonPrimitive.content)
+        assertEquals(9000, tun["mtu"]!!.jsonPrimitive.content.toInt())
+        assertEquals(2080, root["inbounds"]!!.jsonArray.first { it.jsonObject["type"]!!.jsonPrimitive.content == "mixed" }.jsonObject["listen_port"]!!.jsonPrimitive.content.toInt())
+        val mixed = root["inbounds"]!!.jsonArray.first { it.jsonObject["type"]!!.jsonPrimitive.content == "mixed" }.jsonObject
+        assertEquals("127.0.0.1", mixed["listen"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun multiProtocolStructure() {
+        val result = success(scenarioMultiProtocol())
+        assertEquals("g_grpauto", result.finalTag)
+        val root = parse(result)
+        val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
+        val endpoints = root["endpoints"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(1, endpoints.size)
+        assertEquals("wireguard", endpoints[0]["type"]!!.jsonPrimitive.content)
+        assertEquals("p_wg", endpoints[0]["tag"]!!.jsonPrimitive.content)
+        assertTrue(outbounds.none { it["type"]?.jsonPrimitive?.content == "wireguard" })
+        assertEquals(1420, endpoints[0]["mtu"]!!.jsonPrimitive.content.toInt())
+        assertEquals(listOf("172.16.0.2/32", "fd00::2/128"), endpoints[0]["address"]!!.jsonArray.map { it.jsonPrimitive.content })
+        val peer = endpoints[0]["peers"]!!.jsonArray[0].jsonObject
+        assertEquals("203.0.113.9", peer["address"]!!.jsonPrimitive.content)
+        assertEquals(51820, peer["port"]!!.jsonPrimitive.content.toInt())
+        assertEquals(listOf(1, 2, 3), peer["reserved"]!!.jsonArray.map { it.jsonPrimitive.content.toInt() })
+        val byTag = outbounds.associateBy { it["tag"]!!.jsonPrimitive.content }
+        val ss = byTag.getValue("p_ss")
+        assertEquals("obfs-local", ss["plugin"]!!.jsonPrimitive.content)
+        assertEquals("obfs=http;obfs-host=example.com", ss["plugin_opts"]!!.jsonPrimitive.content)
+        assertEquals(2, ss["udp_over_tcp"]!!.jsonObject["version"]!!.jsonPrimitive.content.toInt())
+        val vmess = byTag.getValue("p_vmess")
+        assertEquals("xudp", vmess["packet_encoding"]!!.jsonPrimitive.content)
+        assertEquals("ws", vmess["transport"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("vm.example.com", vmess["transport"]!!.jsonObject["headers"]!!.jsonObject["Host"]!!.jsonPrimitive.content)
+        assertEquals("smux", vmess["multiplex"]!!.jsonObject["protocol"]!!.jsonPrimitive.content)
+        val vless = byTag.getValue("p_vless")
+        assertEquals("xtls-rprx-vision", vless["flow"]!!.jsonPrimitive.content)
+        assertEquals(listOf("h2", "http/1.1"), vless["tls"]!!.jsonObject["alpn"]!!.jsonArray.map { it.jsonPrimitive.content })
+        val trojan = byTag.getValue("p_trojan")
+        assertEquals("httpupgrade", trojan["transport"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("tj.example.com", trojan["transport"]!!.jsonObject["host"]!!.jsonPrimitive.content)
+        val hy2 = byTag.getValue("p_hy2")
+        assertEquals(listOf("443:443", "20000:30000"), hy2["server_ports"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertNull(hy2["server_port"])
+        assertEquals("salamander", hy2["obfs"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("30s", hy2["hop_interval"]!!.jsonPrimitive.content)
+        val naive = byTag.getValue("p_naive")
+        assertTrue(naive["quic"]!!.jsonPrimitive.boolean)
+        assertEquals("naive.example.com", naive["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content)
+        val http = byTag.getValue("p_http")
+        assertEquals("X-Test", http["headers"]!!.jsonObject.keys.first())
+        val soc = byTag.getValue("p_socks")
+        assertEquals("5", soc["version"]!!.jsonPrimitive.content)
+        assertTrue(soc["udp_over_tcp"]!!.jsonObject["enabled"]!!.jsonPrimitive.boolean)
+        val selector = byTag.getValue("g_grpselect2")
+        assertEquals("selector", selector["type"]!!.jsonPrimitive.content)
+        assertEquals("p_trojan", selector["default"]!!.jsonPrimitive.content)
+        val auto = byTag.getValue("g_grpauto")
+        assertEquals("urltest", auto["type"]!!.jsonPrimitive.content)
+        assertEquals("https://example.com/generate_204", auto["url"]!!.jsonPrimitive.content)
+        assertEquals("120s", auto["interval"]!!.jsonPrimitive.content)
+        assertEquals(30, auto["tolerance"]!!.jsonPrimitive.content.toInt())
+        assertEquals(listOf("p_vmess"), auto["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content })
+        // 路由
+        val route = root["route"]!!.jsonObject
+        assertEquals("g_grpauto", route["final"]!!.jsonPrimitive.content)
+        assertEquals("dns-remote", route["default_domain_resolver"]!!.jsonPrimitive.content)
+        val rules = route["rules"]!!.jsonArray
+        assertEquals(5, rules.size)
+        assertEquals("sniff", rules[0].jsonObject["action"]!!.jsonPrimitive.content)
+        assertEquals("g_grpselect2", rules[1].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals("hijack-dns", rules[3].jsonObject["action"]!!.jsonPrimitive.content)
+        assertTrue(rules[4].jsonObject["invert"]!!.jsonPrimitive.boolean)
+        // DNS：IPv6 关闭 -> AAAA 屏蔽 + ipv4_only + 无 inet6_range
+        val dns = root["dns"]!!.jsonObject
+        assertEquals("ipv4_only", dns["strategy"]!!.jsonPrimitive.content)
+        assertEquals("dns-remote", dns["final"]!!.jsonPrimitive.content)
+        val dnsRules = dns["rules"]!!.jsonArray
+        assertEquals("AAAA", dnsRules[0].jsonObject["query_type"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("predefined", dnsRules[0].jsonObject["action"]!!.jsonPrimitive.content)
+        assertEquals("NOERROR", dnsRules[0].jsonObject["rcode"]!!.jsonPrimitive.content)
+        val fake = dns["servers"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "dns-fakeip" }.jsonObject
+        assertEquals("fakeip", fake["type"]!!.jsonPrimitive.content)
+        assertEquals("198.18.0.0/15", fake["inet4_range"]!!.jsonPrimitive.content)
+        assertNull(fake["inet6_range"])
+        assertEquals("dns-fakeip", dnsRules.last().jsonObject["server"]!!.jsonPrimitive.content)
+        val tun = root["inbounds"]!!.jsonArray.first { it.jsonObject["type"]!!.jsonPrimitive.content == "tun" }.jsonObject
+        assertEquals(listOf("172.19.0.1/30"), tun["address"]!!.jsonArray.map { it.jsonPrimitive.content })
+        val yuyAuto = byTag.getValue("yuy_auto")
+        assertEquals("urltest", yuyAuto["type"]!!.jsonPrimitive.content)
+        assertTrue(yuyAuto["outbounds"]!!.jsonArray.size >= 13)
+        assertTrue(root.containsKey("experimental"))
+    }
+
+    @Test
+    fun globalModeOmitsRulesAndUsesEndpointAsFinal() {
+        val result = success(scenarioGlobalWireguard())
+        assertEquals("p_wgglobal", result.finalTag)
+        val root = parse(result)
+        val route = root["route"]!!.jsonObject
+        // GLOBAL：只有非路由性的 sniff 动作，没有任何用户规则/内置绕过规则
+        assertTrue(route["rules"]!!.jsonArray.all { it.jsonObject["action"]?.jsonPrimitive?.content == "sniff" })
+        assertEquals(1, route["rules"]!!.jsonArray.size)
+        assertNull(route["rule_set"])
+        assertEquals("p_wgglobal", route["final"]!!.jsonPrimitive.content)
+        assertEquals(1, root["endpoints"]!!.jsonArray.size)
+        val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(outbounds.none { it["tag"]?.jsonPrimitive?.content == "p_ssoff" })
+        val auto = outbounds.first { it["tag"]?.jsonPrimitive?.content == "yuy_auto" }.jsonObject
+        assertEquals(listOf("p_wgglobal"), auto["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content })
+        // GLOBAL 仍使用 DNS fakeip（非 DIRECT）
+        assertTrue(root["dns"]!!.jsonObject["servers"]!!.jsonArray.any { it.jsonObject["type"]?.jsonPrimitive?.content == "fakeip" })
+    }
+
+    @Test
+    fun directProxyOnlyOmitsRulesAndProxyDns() {
+        val result = success(scenarioDirectProxyOnly())
+        assertEquals("direct", result.finalTag)
+        assertTrue(result.profileTags.isEmpty())
+        assertTrue(result.groupTags.isEmpty())
+        val root = parse(result)
+        assertEquals(1, root["inbounds"]!!.jsonArray.size)
+        val mixed = root["inbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("mixed", mixed["type"]!!.jsonPrimitive.content)
+        assertEquals("0.0.0.0", mixed["listen"]!!.jsonPrimitive.content)
+        assertEquals(1080, mixed["listen_port"]!!.jsonPrimitive.content.toInt())
+        assertEquals("tester", mixed["users"]!!.jsonArray[0].jsonObject["username"]!!.jsonPrimitive.content)
+        assertNull(root["outbounds"]!!.jsonArray.firstOrNull { it.jsonObject["tag"]?.jsonPrimitive?.content == "yuy_auto" })
+        val route = root["route"]!!.jsonObject
+        assertEquals("direct", route["final"]!!.jsonPrimitive.content)
+        assertTrue(route["rules"]!!.jsonArray.isEmpty())
+        val dns = root["dns"]!!.jsonObject
+        assertEquals(1, dns["servers"]!!.jsonArray.size)
+        assertEquals("dns-direct", dns["final"]!!.jsonPrimitive.content)
+        assertEquals("ipv4_only", dns["strategy"]!!.jsonPrimitive.content)
+        assertEquals("AAAA", dns["rules"]!!.jsonArray[0].jsonObject["query_type"]!!.jsonArray[0].jsonPrimitive.content)
+    }
+
+    // ------------------------------------------------------------ 校验/错误
+    @Test
+    fun missingSelectedProfile() {
+        val errs = failure(req(profiles = listOf(ss(groupId = null)), selected = null))
+        assertTrue(codes(errs).contains("NO_ACTIVE_PROFILE"))
+    }
+
+    @Test
+    fun selectedProfileMissingOrDisabled() {
+        val missing = failure(req(profiles = listOf(ss()), selected = "nope"))
+        assertTrue(codes(missing).contains("NO_ACTIVE_PROFILE"))
+        val disabled = failure(req(profiles = listOf(ss().copy(enabled = false)), selected = "ss-1"))
+        assertTrue(codes(disabled).contains("NO_ACTIVE_PROFILE"))
+    }
+
+    @Test
+    fun ruleReferencingMissingOutboundIsRejected() {
+        val errs = failure(
+            req(
+                profiles = listOf(ss(groupId = null)),
+                rules = listOf(rule("r1", RuleType.DOMAIN, "example.com", OutboundRefs.profile("missing-id"))),
+            ),
+        )
+        assertTrue(codes(errs).contains("MISSING_OUTBOUND"))
+        val msg = errs.first { it.code == "MISSING_OUTBOUND" }
+        assertEquals("rules[0].outbound", msg.path)
+        assertTrue(msg.message.contains("不存在"))
+    }
+
+    @Test
+    fun ruleReferencingDisabledProfileIsRejected() {
+        val off = ss(id = "ss-off")
+        val on = ss(id = "ss-on", groupId = null)
+        val errs = failure(req(profiles = listOf(on, off.copy(enabled = false)), selected = "ss-on", rules = listOf(rule("r1", RuleType.DOMAIN, "example.com", OutboundRefs.profile("ss-off")))))
+        assertTrue(codes(errs).contains("MISSING_OUTBOUND"))
+        assertTrue(errs.any { it.message.contains("禁用") })
+    }
+
+    @Test
+    fun folderGroupCannotBeRuleOutbound() {
+        val folder = ProxyGroup(id = "grp-f", name = "Folder", type = GroupType.FOLDER)
+        val errs = failure(
+            req(
+                profiles = listOf(ss(groupId = null)),
+                groups = listOf(folder),
+                rules = listOf(rule("r1", RuleType.DOMAIN, "example.com", OutboundRefs.group("grp-f"))),
+            ),
+        )
+        assertTrue(codes(errs).contains("GROUP_NOT_OUTBOUND"))
+    }
+
+    @Test
+    fun duplicateProfileIdRejected() {
+        val a = ss(id = "dup", groupId = null)
+        val errs = failure(req(profiles = listOf(a, a.copy(name = "dup2")), selected = "dup"))
+        assertTrue(codes(errs).contains("DUPLICATE_TAG"))
+    }
+
+    @Test
+    fun detourCycleRejected() {
+        val a = ss(id = "a", groupId = null).copy(detourProfileId = "b")
+        val b = ss(id = "b", groupId = null).copy(detourProfileId = "a")
+        val errs = failure(req(profiles = listOf(a, b), selected = "a"))
+        assertTrue(codes(errs).contains("DETOUR_CYCLE"))
+    }
+
+    @Test
+    fun missingDetourTargetRejected() {
+        val a = ss(id = "a", groupId = null).copy(detourProfileId = "ghost")
+        val errs = failure(req(profiles = listOf(a), selected = "a"))
+        assertTrue(codes(errs).contains("MISSING_DETOUR"))
+    }
+
+    @Test
+    fun validDetourIsEmittedAsOutboundDetour() {
+        val exit = trojan()
+        val front = ss(id = "front", groupId = null).copy(detourProfileId = "trojan-1")
+        val result = success(req(profiles = listOf(exit, front), selected = "front"))
+        val outbounds = parse(result)["outbounds"]!!.jsonArray.map { it.jsonObject }
+        val frontOut = outbounds.first { it["tag"]?.jsonPrimitive?.content == "p_front" }
+        assertEquals("p_trojan1", frontOut["detour"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun unsupportedXhttpIsRejectedOnlyWhenUsed() {
+        val xhttp = p("xhttp-1", Protocols.VLESS, fields = mapOf(
+            FieldKeys.UUID to fakeUuid,
+            FieldKeys.NETWORK to "xhttp",
+            FieldKeys.PATH to "/x",
+            FieldKeys.HOST to "x.example.com",
+            FieldKeys.TLS to "true",
+        ), name = "XHTTP", groupId = null)
+        val errs = failure(req(profiles = listOf(xhttp), selected = "xhttp-1"))
+        assertTrue(codes(errs).contains("UNSUPPORTED_TRANSPORT"))
+        assertTrue(errs.any { it.message.contains("XHTTP") })
+        // 未选中的 XHTTP 节点不拖垮其他节点：跳过并产生警告
+        val good = ss(id = "good", groupId = null)
+        val result = success(req(profiles = listOf(good, xhttp), selected = "good"))
+        assertTrue(result.warnings.any { it.code == "PROFILE_SKIPPED" })
+        assertFalse(result.profileTags.containsKey("xhttp-1"))
+    }
+
+    @Test
+    fun tsubasaReservedIsRejected() {
+        val t = p("tsubasa-1", Protocols.TSUBASA, fields = emptyMap(), groupId = null)
+        val errs = failure(req(profiles = listOf(t), selected = "tsubasa-1"))
+        assertTrue(codes(errs).contains("UNSUPPORTED_PROTOCOL"))
+        assertTrue(errs.any { it.message.contains("tsubasa") })
+    }
+
+    @Test
+    fun missingRequiredFieldsAreReportedWithoutLeakingSecrets() {
+        val noUuid = vlessReality(groupId = null).copy(fields = mapOf(FieldKeys.PASSWORD to "super-secret-value-123"))
+        val errs = failure(req(profiles = listOf(noUuid), selected = "vless-1"))
+        assertTrue(codes(errs).contains("MISSING_FIELD"))
+        assertTrue(errs.any { it.path.endsWith("fields.uuid") })
+        // 任何错误信息/路径都不得出现凭据原值
+        assertTrue(errs.none { it.message.contains("super-secret-value-123") || it.path.contains("super-secret-value-123") || it.hint.contains("super-secret-value-123") })
+    }
+
+    @Test
+    fun invalidPortAndMtu() {
+        val badPort = ss(groupId = null).copy(port = 70000)
+        assertTrue(codes(failure(req(profiles = listOf(badPort), selected = "ss-1"))).contains("INVALID_PORT"))
+        val badMtu = baseSettings().copy(tunMtu = 500)
+        assertTrue(codes(failure(req(profiles = listOf(ss(groupId = null)), settings = badMtu))).contains("INVALID_MTU"))
+    }
+
+    @Test
+    fun invalidRuleValues() {
+        val cidr = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.IP_CIDR, "999.1.2.0/24"))))
+        assertTrue(codes(cidr).contains("INVALID_RULE"))
+        val port = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.PORT, "1-70000"))))
+        assertTrue(codes(port).contains("INVALID_RULE"))
+        val uid = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.UID, "not-a-number"))))
+        assertTrue(codes(uid).contains("INVALID_RULE"))
+        val proto = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.PROTOCOL, "made-up"))))
+        assertTrue(codes(proto).contains("INVALID_RULE"))
+        val regex = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.DOMAIN_REGEX, "(unclosed"))))
+        assertTrue(codes(regex).contains("INVALID_RULE"))
+        val empty = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.DOMAIN, "  "))))
+        assertTrue(codes(empty).contains("INVALID_RULE"))
+        val badGeosite = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.GEOSITE, "../evil"))))
+        assertTrue(codes(badGeosite).contains("INVALID_RULE"))
+    }
+
+    @Test
+    fun missingRuleSetIsSkippedWithWarning() {
+        val result = success(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.GEOSITE, "gfw", OutboundRefs.DIRECT)), availableRuleSets = emptySet()))
+        assertTrue(result.warnings.any { it.code == "RULESET_MISSING" })
+        val route = parse(result)["route"]!!.jsonObject
+        // 缺失规则集的规则被跳过；bypassLan 仍然生效（它是内置规则）
+        assertTrue(route["rules"]!!.jsonArray.none { it.jsonObject.containsKey("rule_set") })
+        assertNull(route["rule_set"])
+    }
+
+    @Test
+    fun nonSelectedInvalidProfileIsSkippedWithWarning() {
+        val good = ss(id = "good", groupId = null)
+        val bad = vlessReality(id = "bad", groupId = null).copy(port = 0)
+        val result = success(req(profiles = listOf(good, bad), selected = "good"))
+        assertTrue(result.warnings.any { it.code == "PROFILE_SKIPPED" })
+        assertEquals(setOf("good"), result.profileTags.keys)
+    }
+
+    @Test
+    fun policyOnlyInProxyModeRequiresInbound() {
+        val settings = baseSettings().copy(serviceMode = ServiceMode.PROXY_ONLY, localMixedEnabled = false)
+        val errs = failure(req(profiles = listOf(ss(groupId = null)), settings = settings))
+        assertTrue(codes(errs).contains("NO_INBOUND"))
+    }
+
+    @Test
+    fun emptyReferencedGroupIsRejectedButUnusedEmptyGroupSkipped() {
+        val empty = ProxyGroup(id = "g-empty", name = "Empty", type = GroupType.SELECTOR)
+        val unused = success(req(profiles = listOf(ss(groupId = null)), groups = listOf(empty)))
+        assertTrue(unused.warnings.any { it.code == "EMPTY_GROUP_SKIPPED" })
+        val referenced = failure(req(profiles = listOf(ss(groupId = null)), groups = listOf(empty), rules = listOf(rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.group("g-empty")))))
+        assertTrue(codes(referenced).contains("MISSING_OUTBOUND") || codes(referenced).contains("EMPTY_GROUP"))
+    }
+
+    @Test
+    fun selectorGroupAndUrlTestSemantics() {
+        val a = ss(id = "a", groupId = "sel", sortOrder = 2)
+        val b = trojan().copy(id = "b", groupId = "sel", sortOrder = 1)
+        val sel = ProxyGroup(id = "sel", name = "Sel", type = GroupType.SELECTOR)
+        val result = success(req(profiles = listOf(a, b), groups = listOf(sel), selected = "a"))
+        assertEquals("g_sel", result.finalTag)
+        val selector = parse(result)["outbounds"]!!.jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "g_sel" }
+        assertEquals(listOf("p_b", "p_a"), selector["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("p_a", selector["default"]!!.jsonPrimitive.content)
+        // URLTest 组作为 final，default 不输出
+        val ut = ProxyGroup(id = "ut", name = "UT", type = GroupType.URL_TEST, testIntervalSeconds = 60, toleranceMs = 10)
+        val a2 = ss(id = "a2", groupId = "ut", sortOrder = 1)
+        val b2 = trojan().copy(id = "b2", groupId = "ut", sortOrder = 2)
+        val r2 = success(req(profiles = listOf(a2, b2), groups = listOf(ut), selected = "a2"))
+        assertEquals("g_ut", r2.finalTag)
+        val utOut = parse(r2)["outbounds"]!!.jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "g_ut" }
+        assertEquals("urltest", utOut["type"]!!.jsonPrimitive.content)
+        assertNull(utOut["default"])
+    }
+
+    @Test
+    fun echConfigIsWrappedAsPemLines() {
+        val echBase64 = Base64.getEncoder().encodeToString("fake-ech-config-material-for-test-only".toByteArray())
+        val vless = p("ech-1", Protocols.VLESS, fields = mapOf(
+            FieldKeys.UUID to fakeUuid,
+            FieldKeys.TLS to "true",
+            FieldKeys.SNI to "example.com",
+            FieldKeys.ECH_CONFIG to echBase64,
+            FieldKeys.ECH_QUERY_SERVER_NAME to "cloudflare-ech.com",
+        ), groupId = null)
+        val result = success(req(profiles = listOf(vless), selected = "ech-1"))
+        val outbound = parse(result)["outbounds"]!!.jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_ech1" }
+        val ech = outbound["tls"]!!.jsonObject["ech"]!!.jsonObject
+        assertTrue(ech["enabled"]!!.jsonPrimitive.boolean)
+        val lines = ech["config"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertEquals("-----BEGIN ECH CONFIGS-----", lines.first())
+        assertEquals("-----END ECH CONFIGS-----", lines.last())
+        assertEquals(echBase64.take(64), lines[1])
+        assertEquals("cloudflare-ech.com", ech["query_server_name"]!!.jsonPrimitive.content)
+        // 已经是 PEM 则原样按行输出
+        val pem = vless.copy(fields = vless.fields + (FieldKeys.ECH_CONFIG to "-----BEGIN ECH CONFIGS-----\nAAAA\n-----END ECH CONFIGS-----"))
+        val out2 = parse(success(req(profiles = listOf(pem), selected = "ech-1")))["outbounds"]!!.jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_ech1" }
+        assertEquals(listOf("-----BEGIN ECH CONFIGS-----", "AAAA", "-----END ECH CONFIGS-----"), out2["tls"]!!.jsonObject["ech"]!!.jsonObject["config"]!!.jsonArray.map { it.jsonPrimitive.content })
+    }
+
+    @Test
+    fun dnsRulesOrderAndTargets() {
+        val settings = baseSettings().copy(
+            dns = baseSettings().dns.copy(
+                rules = listOf(
+                    DnsRule(id = "d2", type = DnsRuleType.DOMAIN_SUFFIX, value = "example.cn", target = DnsTarget.DIRECT, sortOrder = 2),
+                    DnsRule(id = "d1", type = DnsRuleType.DOMAIN, value = "only.example.com", target = DnsTarget.REMOTE, sortOrder = 1),
+                    DnsRule(id = "d3", type = DnsRuleType.DOMAIN_KEYWORD, value = "blocked", target = DnsTarget.REJECT, sortOrder = 3),
+                    DnsRule(id = "d4", type = DnsRuleType.GEOSITE, value = "cn", target = DnsTarget.DIRECT, sortOrder = 4),
+                    DnsRule(id = "d5", type = DnsRuleType.DOMAIN_SUFFIX, value = "off.example.com", target = DnsTarget.REJECT, sortOrder = 0, enabled = false),
+                ),
+                finalTarget = DnsTarget.REJECT,
+            ),
+        )
+        val result = success(req(profiles = listOf(ss(groupId = null)), settings = settings, availableRuleSets = setOf("geosite-cn")))
+        val dns = parse(result)["dns"]!!.jsonObject
+        val rules = dns["rules"]!!.jsonArray.map { it.jsonObject }
+        assertEquals("only.example.com", rules[0]["domain"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("dns-remote", rules[0]["server"]!!.jsonPrimitive.content)
+        assertEquals("example.cn", rules[1]["domain_suffix"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("dns-direct", rules[1]["server"]!!.jsonPrimitive.content)
+        assertEquals("reject", rules[2]["action"]!!.jsonPrimitive.content)
+        assertEquals("geosite-cn", rules[3]["rule_set"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("reject", rules[4]["action"]!!.jsonPrimitive.content)
+        assertEquals("dns-direct", dns["final"]!!.jsonPrimitive.content)
+        assertEquals(listOf("geosite-cn"), result.ruleSetFiles.map { it.tag })
+    }
+
+    @Test
+    fun ipv6ProxyOnlyExcludesLocalV6AndAllowsV6Dns() {
+        val settings = baseSettings().copy(ipv6Mode = Ipv6Mode.PROXY_ONLY)
+        val root = parse(success(req(profiles = listOf(ss(groupId = null)), settings = settings)))
+        val tun = root["inbounds"]!!.jsonArray.first { it.jsonObject["type"]?.jsonPrimitive?.content == "tun" }.jsonObject
+        assertEquals(listOf("fc00::/7", "fe80::/10"), tun["route_exclude_address"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertTrue(tun["address"]!!.jsonArray.any { it.jsonPrimitive.content == "fdfe:dcba:9876::1/126" })
+        assertTrue(root["dns"]!!.jsonObject["rules"]!!.jsonArray.none { it.jsonObject["query_type"]?.jsonArray?.firstOrNull()?.jsonPrimitive?.content == "AAAA" })
+    }
+
+    @Test
+    fun hysteriaV1AndHysteria2BandwidthAndAuth() {
+        val hy1 = p("hy1", Protocols.HYSTERIA, fields = mapOf(FieldKeys.PASSWORD to fakePassword, FieldKeys.OBFS to "xplus", FieldKeys.SNI to "hy.example.com"), groupId = null)
+        val root = parse(success(req(profiles = listOf(hy1), selected = "hy1")))
+        val ob = root["outbounds"]!!.jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_hy1" }
+        assertEquals(fakePassword, ob["auth_str"]!!.jsonPrimitive.content)
+        assertEquals(100, ob["up_mbps"]!!.jsonPrimitive.content.toInt())
+        assertEquals(100, ob["down_mbps"]!!.jsonPrimitive.content.toInt())
+        assertEquals("xplus", ob["obfs"]!!.jsonPrimitive.content)
+        assertTrue(ob["tls"]!!.jsonObject["enabled"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun wireguardAcceptsDetour() {
+        val front = ss(id = "front", groupId = null)
+        val wg = p("wg", Protocols.WIREGUARD, server = "203.0.113.9", port = 51820, fields = mapOf(
+            FieldKeys.PRIVATE_KEY to fakeKey1,
+            FieldKeys.PEER_PUBLIC_KEY to fakeKey2,
+            FieldKeys.LOCAL_ADDRESS to "172.16.0.2/32",
+        ), groupId = null, detour = "front")
+        val result = success(req(profiles = listOf(front, wg), selected = "wg"))
+        val endpoint = parse(result)["endpoints"]!!.jsonArray[0].jsonObject
+        assertEquals("p_front", endpoint["detour"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun directModeSkipsNoActiveProfileAndIgnoresRules() {
+        val settings = baseSettings(RouteMode.DIRECT).copy(selectedProfileId = null)
+        val result = success(req(profiles = emptyList(), rules = listOf(rule("bad", RuleType.DOMAIN, "example.com", OutboundRefs.profile("missing"))), selected = null, settings = settings))
+        assertEquals("direct", result.finalTag)
+        assertTrue(parse(result)["route"]!!.jsonObject["rules"]!!.jsonArray.isEmpty())
+    }
+
+    @Test
+    fun profileTagsAreDeterministicAndUnique() {
+        val list = listOf(
+            ss(id = "abc-123", groupId = null),
+            trojan().copy(id = "def_456", groupId = null, detourProfileId = null),
+        )
+        val result = success(req(profiles = list, selected = "abc-123"))
+        assertEquals(mapOf("abc-123" to "p_abc123", "def_456" to "p_def_456"), result.profileTags)
+        assertEquals(2, result.profileTags.values.toSet().size)
+    }
+
+    @Test
+    fun validateReturnsErrors() {
+        val errors = ConfigGenerator.validate(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.profile("nope")))))
+        assertTrue(errors.any { it.code == "MISSING_OUTBOUND" })
+        assertTrue(ConfigGenerator.validate(req(profiles = listOf(ss(groupId = null)))).isEmpty())
+    }
+
+    // ------------------------------------------------------------ 性能目标
+    @Test
+    fun thousandProfilesAndRulesUnder500Ms() {
+        val profiles = (0 until 1000).map { i ->
+            p("p-$i", Protocols.SHADOWSOCKS, server = "node$i.example.com", port = 8000 + (i % 1000), fields = mapOf(
+                FieldKeys.METHOD to "aes-256-gcm",
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.MUX to "smux",
+            ), name = "Node $i", sortOrder = i)
+        }
+        val groups = (0 until 10).map { g -> ProxyGroup(id = "g-$g", name = "Group $g", type = if (g % 2 == 0) GroupType.SELECTOR else GroupType.URL_TEST, sortOrder = g) }
+        val profilesWithGroups = profiles.mapIndexed { i, prof -> prof.copy(groupId = "g-${i % 10}") }
+        val rules = (0 until 200).map { i ->
+            rule("r-$i", if (i % 3 == 0) RuleType.DOMAIN_SUFFIX else if (i % 3 == 1) RuleType.IP_CIDR else RuleType.PORT,
+                when (i % 3) {
+                    0 -> "domain$i.example.com"
+                    1 -> "198.51.${i % 256}.0/24"
+                    else -> "${1000 + i}"
+                },
+                OutboundRefs.profile("p-${i % 1000}"),
+                sortOrder = i,
+            )
+        }
+        val request = req(profiles = profilesWithGroups, groups = groups, rules = rules, selected = "p-0")
+        // 预热（JIT）
+        val warm = ConfigGenerator.generate(request)
+        assertTrue(warm is ConfigResult.Success)
+        var best = Long.MAX_VALUE
+        repeat(4) {
+            val start = System.nanoTime()
+            val result = ConfigGenerator.generate(request)
+            val elapsed = (System.nanoTime() - start) / 1_000_000
+            assertTrue(result is ConfigResult.Success)
+            if (elapsed < best) best = elapsed
+        }
+        println("[perf] generate 1000 profiles + 200 rules + 10 groups: best=${best}ms")
+        assertTrue("config generation took ${best}ms, target < 500ms", best < 500)
+        val success = success(request)
+        assertEquals(202, parse(success)["route"]!!.jsonObject["rules"]!!.jsonArray.size) // 200 user rules + sniff + bypassLan
+    }
+}

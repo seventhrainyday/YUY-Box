@@ -901,6 +901,10 @@ private class Generator(private val request: ConfigRequest) {
     // 先生成路由规则 JSON 数组（同时登记规则集引用与相关校验）
     private fun buildRuleJsons(routeRules: List<RouteRule>): List<JsonObject> {
         val jsonRules = ArrayList<JsonObject>()
+        // sniff 是非终结动作：放在最前面，对连接做协议/域名嗅探后继续匹配后续规则。
+        if (settings.sniffEnabled && !isDirectMode) {
+            jsonRules += buildJsonObject { put("action", "sniff") }
+        }
         if (isRuleMode) {
             for ((ruleIndex, rule) in routeRules.withIndex()) {
                 val path = "rules[$ruleIndex]"
@@ -1174,7 +1178,8 @@ private class Generator(private val request: ConfigRequest) {
                 put("mtu", settings.tunMtu)
                 put("auto_route", true)
                 put("stack", settings.tunStack.wire)
-                if (settings.sniffEnabled) put("sniff", true)
+                // 注意：sing-box 1.13 起移除了 TUN 入站的 legacy sniff 字段，改为路由里的
+                // {"action":"sniff"}（在 buildRuleJsons 中作为首条规则生成）。
                 if (settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
                     putJsonArray("route_exclude_address") {
                         add(JsonPrimitive("fc00::/7"))

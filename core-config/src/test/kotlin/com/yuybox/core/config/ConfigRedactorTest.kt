@@ -1,0 +1,117 @@
+package com.yuybox.core.config
+
+import com.yuybox.core.model.AppJson
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConfigRedactorTest {
+    private val secretPassword = "super-secret-password-123"
+    private val secretUuid = "11111111-2222-3333-4444-555555555555"
+    private val secretKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+    private val publicKeyValue = "cHVibGljLWtleS1mb3ItdGVzdC1vbmx5LTAxMjM="
+
+    @Test
+    fun redactJsonMasksCredentialsButKeepsStructure() {
+        val json = """
+            {
+              "outbounds": [
+                {
+                  "type": "vless",
+                  "tag": "p_test",
+                  "server": "example.com",
+                  "server_port": 443,
+                  "uuid": "$secretUuid",
+                  "flow": "xtls-rprx-vision",
+                  "tls": {
+                    "enabled": true,
+                    "server_name": "example.com",
+                    "reality": {"enabled": true, "public_key": "$publicKeyValue", "short_id": "0123abcd"}
+                  }
+                },
+                {"type": "wireguard", "private_key": "$secretKey", "peers": [{"public_key": "$publicKeyValue", "pre_shared_key": "$secretKey"}]},
+                {"type": "trojan", "password": "$secretPassword"},
+                {"type": "http", "headers": {"Authorization": "Bearer abcdef", "X-Test": "visible"}}
+              ],
+              "dns": {"servers": [{"type": "https", "server": "1.1.1.1", "tls": {"enabled": true}}]}
+            }
+        """.trimIndent()
+        val redacted = ConfigRedactor.redactJson(json)
+        // 凭据与 UUID 全部消失
+        assertFalse(redacted.contains(secretPassword))
+        assertFalse(redacted.contains(secretUuid))
+        assertFalse(redacted.contains(secretKey))
+        assertFalse(redacted.contains("Bearer abcdef"))
+        // 结构与非敏感字段保留
+        val parsed = AppJson.parseToJsonElement(redacted).jsonObject
+        val outbounds = parsed["outbounds"]!!.let { it as kotlinx.serialization.json.JsonArray }.map { it.jsonObject }
+        assertTrue(outbounds[0]["server"]!!.jsonPrimitive.content == "example.com")
+        assertTrue(outbounds[0]["uuid"]!!.jsonPrimitive.content == "***")
+        assertTrue(outbounds[0]["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content == "example.com")
+        assertTrue(outbounds[0]["tls"]!!.jsonObject["reality"]!!.jsonObject["public_key"]!!.jsonPrimitive.content == publicKeyValue)
+        // public_key / short_id 不属于密钥（可保留用于排错），但私钥/预共享密钥必须打码
+        assertTrue(outbounds[1]["private_key"]!!.jsonPrimitive.content == "***")
+        assertTrue(outbounds[1]["peers"]!!.let { it as kotlinx.serialization.json.JsonArray }[0].jsonObject["pre_shared_key"]!!.jsonPrimitive.content == "***")
+        assertTrue(outbounds[2]["password"]!!.jsonPrimitive.content == "***")
+        val headers = outbounds[3]["headers"]!!.jsonObject
+        assertTrue(headers["Authorization"]!!.jsonPrimitive.content == "***")
+        assertTrue(headers["X-Test"]!!.jsonPrimitive.content == "visible")
+    }
+
+    @Test
+    fun redactJsonFallsBackToTextRulesForInvalidJson() {
+        val redacted = ConfigRedactor.redactJson("not json password=$secretPassword")
+        assertFalse(redacted.contains(secretPassword))
+        assertTrue(redacted.contains("password=***"))
+    }
+
+    @Test
+    fun redactTextCoversUuidLinksTokensAndBlobs() {
+        val longBlob = "A".repeat(80)
+        val text = buildString {
+            appendLine("uuid=$secretUuid")
+            appendLine("bare $secretUuid")
+            appendLine("password=$secretPassword")
+            appendLine("token=abc123")
+            appendLine("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig")
+            appendLine("vmess://$longBlob")
+            appendLine("https://example.com/sub?token=$secretPassword")
+            appendLine("plugin_opts=a=b;c=d")
+            appendLine("normal message with server 198.51.100.10 and name node-1")
+        }
+        val redacted = ConfigRedactor.redactText(text)
+        assertFalse(redacted.contains(secretUuid))
+        assertFalse(redacted.contains(secretPassword))
+        assertFalse(redacted.contains("abc123"))
+        assertFalse(redacted.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertFalse(redacted.contains(longBlob))
+        assertTrue(redacted.contains("bare [REDACTED-UUID]"))
+        assertTrue(redacted.contains("vmess://[REDACTED]"))
+        assertTrue(redacted.contains("https://[REDACTED]"))
+        assertTrue(redacted.contains("198.51.100.10"))
+        assertTrue(redacted.contains("node-1"))
+        // 幂等：再次脱敏不破坏已打码结果中的非敏感部分
+        val again = ConfigRedactor.redactText(redacted)
+        assertFalse(again.contains(secretPassword))
+        assertFalse(again.contains(secretUuid))
+    }
+
+    @Test
+    fun logRedactorDelegatesAndRedactsSubscriptionLinks() {
+        val line = "2026-01-01 INFO load subscription: vless://$secretUuid@example.com:443?security=reality#$secretPassword and ss://abc"
+        val redacted = LogRedactor.redact(line)
+        assertFalse(redacted.contains(secretUuid))
+        assertFalse(redacted.contains(secretPassword))
+        assertTrue(redacted.contains("vless://[REDACTED]"))
+        assertTrue(redacted.contains("ss://[REDACTED]"))
+    }
+
+    @Test
+    fun redactTextRedactsAuthStringsInKeyValueForm() {
+        val text = "auth_str=$secretPassword auth=$secretPassword password=$secretPassword"
+        val redacted = ConfigRedactor.redactText(text)
+        assertFalse(redacted.contains(secretPassword))
+    }
+}

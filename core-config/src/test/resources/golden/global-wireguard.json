@@ -1,0 +1,126 @@
+{
+    "log": {
+        "level": "info",
+        "timestamp": true
+    },
+    "dns": {
+        "servers": [
+            {
+                "type": "https",
+                "tag": "dns-remote",
+                "server": "1.1.1.1",
+                "server_port": 443,
+                "path": "/dns-query",
+                "tls": {
+                    "enabled": true
+                },
+                "detour": "p_wgglobal"
+            },
+            {
+                "type": "udp",
+                "tag": "dns-direct",
+                "server": "223.5.5.5",
+                "server_port": 53
+            },
+            {
+                "type": "fakeip",
+                "tag": "dns-fakeip",
+                "inet4_range": "198.18.0.0/15",
+                "inet6_range": "fc00::/18"
+            }
+        ],
+        "rules": [
+            {
+                "query_type": [
+                    "A",
+                    "AAAA"
+                ],
+                "action": "route",
+                "server": "dns-fakeip"
+            }
+        ],
+        "final": "dns-remote",
+        "strategy": "prefer_ipv4"
+    },
+    "inbounds": [
+        {
+            "type": "tun",
+            "tag": "tun-in",
+            "address": [
+                "172.19.0.1/30",
+                "fdfe:dcba:9876::1/126"
+            ],
+            "mtu": 9000,
+            "auto_route": true,
+            "stack": "mixed"
+        },
+        {
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": 2080,
+            "set_system_proxy": false
+        }
+    ],
+    "outbounds": [
+        {
+            "type": "direct",
+            "tag": "direct"
+        },
+        {
+            "type": "block",
+            "tag": "block"
+        },
+        {
+            "type": "urltest",
+            "tag": "yuy_auto",
+            "outbounds": [
+                "p_wgglobal"
+            ],
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "10m",
+            "tolerance": 50
+        }
+    ],
+    "endpoints": [
+        {
+            "tag": "p_wgglobal",
+            "type": "wireguard",
+            "address": [
+                "172.16.0.2/32"
+            ],
+            "private_key": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            "mtu": 1420,
+            "peers": [
+                {
+                    "address": "203.0.113.9",
+                    "port": 51820,
+                    "public_key": "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
+                    "allowed_ips": [
+                        "0.0.0.0/0",
+                        "::/0"
+                    ]
+                }
+            ]
+        }
+    ],
+    "route": {
+        "rules": [
+            {
+                "action": "sniff"
+            }
+        ],
+        "final": "p_wgglobal",
+        "auto_detect_interface": true,
+        "find_process": true,
+        "default_domain_resolver": "dns-direct"
+    },
+    "experimental": {
+        "cache_file": {
+            "enabled": true,
+            "path": "/data/user/0/com.yuybox.app/files/cache.db",
+            "store_fakeip": true,
+            "store_dns": true
+        }
+    }
+}

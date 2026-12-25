@@ -2,9 +2,6 @@ package com.yuybox.core.backup
 
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
-import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
-import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,7 +24,7 @@ import java.util.concurrent.TimeUnit
  */
 class WebDavClientTest {
 
-    private lateinit var server: MockWebServer
+    private lateinit var server: FakeWebDavServer
     private lateinit var http: OkHttpClient
 
     @Before
@@ -36,7 +33,7 @@ class WebDavClientTest {
         http = OkHttpClient.Builder()
             .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
             .build()
-        server = MockWebServer()
+        server = FakeWebDavServer()
         server.start()
     }
 
@@ -50,7 +47,7 @@ class WebDavClientTest {
 
     @Test
     fun testConnectionSucceedsWithPropfindDepthZero() {
-        server.enqueue(MockResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d=\"DAV:\"/>"))
+        server.enqueue(FakeResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d=\"DAV:\"/>"))
 
         val result = client().testConnection()
 
@@ -66,8 +63,8 @@ class WebDavClientTest {
 
     @Test
     fun testConnectionMapsAuthFailures() {
-        server.enqueue(MockResponse().setResponseCode(401))
-        server.enqueue(MockResponse().setResponseCode(403))
+        server.enqueue(FakeResponse().setResponseCode(401))
+        server.enqueue(FakeResponse().setResponseCode(403))
 
         val unauthorized = client().testConnection()
         assertFalse(unauthorized.ok)
@@ -84,7 +81,7 @@ class WebDavClientTest {
 
     @Test
     fun testConnectionReportsMissingDirectoryFor404() {
-        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(FakeResponse().setResponseCode(404))
 
         val result = client().testConnection()
 
@@ -98,7 +95,7 @@ class WebDavClientTest {
 
     @Test
     fun testConnectionReportsUnexpectedHttpStatus() {
-        server.enqueue(MockResponse().setResponseCode(500))
+        server.enqueue(FakeResponse().setResponseCode(500))
 
         val result = client().testConnection()
 
@@ -110,7 +107,7 @@ class WebDavClientTest {
 
     @Test
     fun testConnectionDoesNotSendAuthWithoutUsername() {
-        server.enqueue(MockResponse().setResponseCode(200))
+        server.enqueue(FakeResponse().setResponseCode(200))
 
         val result = client(username = "", password = "").testConnection()
 
@@ -122,9 +119,9 @@ class WebDavClientTest {
     @Test
     fun uploadCreatesParentDirectoryAndPutsFile() {
         val content = """{"format":"yuybox-backup"}"""
-        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(FakeResponse().setResponseCode(201))
         server.enqueue(
-            MockResponse()
+            FakeResponse()
                 .setResponseCode(201)
                 .addHeader("ETag", "\"fake-etag-1\""),
         )
@@ -152,10 +149,10 @@ class WebDavClientTest {
 
     @Test
     fun uploadCreatesNestedDirectoriesAndIgnoresExisting405() {
-        server.enqueue(MockResponse().setResponseCode(405))
-        server.enqueue(MockResponse().setResponseCode(201))
-        server.enqueue(MockResponse().setResponseCode(405))
-        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(FakeResponse().setResponseCode(405))
+        server.enqueue(FakeResponse().setResponseCode(201))
+        server.enqueue(FakeResponse().setResponseCode(405))
+        server.enqueue(FakeResponse().setResponseCode(201))
 
         val result = client(remotePath = "/a/b/c/backup.json").upload("{}")
 
@@ -179,8 +176,8 @@ class WebDavClientTest {
 
     @Test
     fun uploadPercentEncodesRemotePathSegments() {
-        server.enqueue(MockResponse().setResponseCode(201))
-        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(FakeResponse().setResponseCode(201))
+        server.enqueue(FakeResponse().setResponseCode(201))
 
         val result = client(remotePath = "/备份 目录/back up.json").upload("{}")
 
@@ -199,8 +196,8 @@ class WebDavClientTest {
 
     @Test
     fun baseUrlWithoutTrailingSlashStillJoinsCleanly() {
-        server.enqueue(MockResponse().setResponseCode(201))
-        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(FakeResponse().setResponseCode(201))
+        server.enqueue(FakeResponse().setResponseCode(201))
         val noSlashClient = WebDavClient(
             WebDavConfig(
                 baseUrl = server.url("/remote.php/dav/files/tester").toString(),
@@ -218,7 +215,7 @@ class WebDavClientTest {
 
     @Test
     fun uploadMapsAuthenticationFailure() {
-        server.enqueue(MockResponse().setResponseCode(401))
+        server.enqueue(FakeResponse().setResponseCode(401))
 
         val error = assertThrows(WebDavException::class.java) {
             client(remotePath = "/backup.json").upload("{}")
@@ -231,7 +228,7 @@ class WebDavClientTest {
 
     @Test
     fun uploadThrowsMkcolFailedWhenDirectoryCreationFails() {
-        server.enqueue(MockResponse().setResponseCode(500))
+        server.enqueue(FakeResponse().setResponseCode(500))
 
         val error = assertThrows(WebDavException::class.java) {
             client(remotePath = "/newdir/backup.json").upload("{}")
@@ -245,7 +242,7 @@ class WebDavClientTest {
 
     @Test
     fun uploadMapsMkcolAuthenticationFailure() {
-        server.enqueue(MockResponse().setResponseCode(401))
+        server.enqueue(FakeResponse().setResponseCode(401))
 
         val error = assertThrows(WebDavException::class.java) {
             client(remotePath = "/newdir/backup.json").upload("{}")
@@ -259,7 +256,7 @@ class WebDavClientTest {
     @Test
     fun uploadSendsIfMatchAndPassesThroughNewEtag() {
         server.enqueue(
-            MockResponse()
+            FakeResponse()
                 .setResponseCode(204)
                 .addHeader("ETag", "\"new-etag\""),
         )
@@ -276,7 +273,7 @@ class WebDavClientTest {
 
     @Test
     fun uploadMapsPreconditionFailure() {
-        server.enqueue(MockResponse().setResponseCode(412))
+        server.enqueue(FakeResponse().setResponseCode(412))
 
         val error = assertThrows(WebDavException::class.java) {
             client(remotePath = "/backup.json").upload("{}", etag = "\"old-etag\"")
@@ -289,7 +286,7 @@ class WebDavClientTest {
 
     @Test
     fun uploadMapsServerFailure() {
-        server.enqueue(MockResponse().setResponseCode(500))
+        server.enqueue(FakeResponse().setResponseCode(500))
 
         val error = assertThrows(WebDavException::class.java) {
             client(remotePath = "/backup.json").upload("{}")
@@ -302,7 +299,7 @@ class WebDavClientTest {
 
     @Test
     fun uploadDoesNotSendAuthWithoutUsername() {
-        server.enqueue(MockResponse().setResponseCode(204))
+        server.enqueue(FakeResponse().setResponseCode(204))
 
         val result = client(username = "", password = "", remotePath = "/backup.json").upload("{}")
 
@@ -316,7 +313,7 @@ class WebDavClientTest {
     fun downloadReturnsContentAndMetadata() {
         val content = """{"format":"yuybox-backup","version":1}"""
         server.enqueue(
-            MockResponse()
+            FakeResponse()
                 .setResponseCode(200)
                 .setBody(content)
                 .addHeader("ETag", "\"remote-etag\"")
@@ -338,7 +335,7 @@ class WebDavClientTest {
 
     @Test
     fun downloadReturnsNullOn404() {
-        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(FakeResponse().setResponseCode(404))
 
         assertNull(client().download())
         assertEquals("GET", takeRequest().method)
@@ -346,13 +343,13 @@ class WebDavClientTest {
 
     @Test
     fun downloadMapsAuthenticationAndServerFailures() {
-        server.enqueue(MockResponse().setResponseCode(401))
+        server.enqueue(FakeResponse().setResponseCode(401))
         val authError = assertThrows(WebDavException::class.java) { client().download() }
         assertEquals("AUTH_FAILED", authError.code)
         assertEquals(401, authError.httpCode ?: -1)
         takeRequest()
 
-        server.enqueue(MockResponse().setResponseCode(500))
+        server.enqueue(FakeResponse().setResponseCode(500))
         val serverError = assertThrows(WebDavException::class.java) { client().download() }
         assertEquals("DOWNLOAD_FAILED", serverError.code)
         assertEquals(500, serverError.httpCode ?: -1)
@@ -382,7 +379,7 @@ class WebDavClientTest {
               </d:response>
             </d:multistatus>
         """.trimIndent()
-        server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
+        server.enqueue(FakeResponse().setResponseCode(207).setBody(xml))
 
         val entries = client().listBackups()
 
@@ -408,7 +405,7 @@ class WebDavClientTest {
 
     @Test
     fun listBackupsReturnsEmptyListOn404() {
-        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(FakeResponse().setResponseCode(404))
 
         assertTrue(client().listBackups().isEmpty())
         takeRequest()
@@ -486,9 +483,9 @@ class WebDavClientTest {
         http,
     )
 
-    private fun takeRequest(): RecordedRequest = server.takeRequest()
+    private fun takeRequest(): RecordedHttpRequest = server.takeRequest()
 
-    private fun assertBasicAuth(request: RecordedRequest) {
+    private fun assertBasicAuth(request: RecordedHttpRequest) {
         val expected = "Basic " + Base64.getEncoder()
             .encodeToString("tester:test-password".toByteArray(Charsets.UTF_8))
         assertEquals(expected, request.getHeader("Authorization"))

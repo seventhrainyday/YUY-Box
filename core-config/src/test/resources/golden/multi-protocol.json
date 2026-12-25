@@ -1,0 +1,399 @@
+{
+    "log": {
+        "level": "info",
+        "timestamp": true
+    },
+    "dns": {
+        "servers": [
+            {
+                "type": "https",
+                "tag": "dns-remote",
+                "server": "1.1.1.1",
+                "server_port": 443,
+                "path": "/dns-query",
+                "tls": {
+                    "enabled": true
+                },
+                "detour": "g_grpauto"
+            },
+            {
+                "type": "udp",
+                "tag": "dns-direct",
+                "server": "223.5.5.5",
+                "server_port": 53
+            },
+            {
+                "type": "fakeip",
+                "tag": "dns-fakeip",
+                "inet4_range": "198.18.0.0/15"
+            }
+        ],
+        "rules": [
+            {
+                "query_type": [
+                    "AAAA"
+                ],
+                "action": "predefined",
+                "rcode": "NOERROR"
+            },
+            {
+                "query_type": [
+                    "A"
+                ],
+                "action": "route",
+                "server": "dns-fakeip"
+            }
+        ],
+        "final": "dns-remote",
+        "strategy": "ipv4_only"
+    },
+    "inbounds": [
+        {
+            "type": "tun",
+            "tag": "tun-in",
+            "address": [
+                "172.19.0.1/30"
+            ],
+            "mtu": 9000,
+            "auto_route": true,
+            "stack": "mixed"
+        },
+        {
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": 2080,
+            "set_system_proxy": false
+        }
+    ],
+    "outbounds": [
+        {
+            "type": "direct",
+            "tag": "direct"
+        },
+        {
+            "type": "block",
+            "tag": "block"
+        },
+        {
+            "tag": "p_ss",
+            "type": "shadowsocks",
+            "server": "example.com",
+            "server_port": 8388,
+            "method": "aes-256-gcm",
+            "password": "test-password",
+            "plugin": "obfs-local",
+            "plugin_opts": "obfs=http;obfs-host=example.com",
+            "udp_over_tcp": {
+                "enabled": true,
+                "version": 2
+            }
+        },
+        {
+            "tag": "p_vmess",
+            "type": "vmess",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "security": "auto",
+            "tls": {
+                "enabled": true,
+                "server_name": "vm.example.com",
+                "utls": {
+                    "enabled": true,
+                    "fingerprint": "firefox"
+                }
+            },
+            "transport": {
+                "type": "ws",
+                "path": "/vmess",
+                "headers": {
+                    "Host": "vm.example.com"
+                }
+            },
+            "multiplex": {
+                "enabled": true,
+                "protocol": "smux"
+            },
+            "packet_encoding": "xudp"
+        },
+        {
+            "tag": "p_vless",
+            "type": "vless",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "flow": "xtls-rprx-vision",
+            "tls": {
+                "enabled": true,
+                "server_name": "vless.example.com",
+                "alpn": [
+                    "h2",
+                    "http/1.1"
+                ],
+                "utls": {
+                    "enabled": true,
+                    "fingerprint": "safari"
+                }
+            }
+        },
+        {
+            "tag": "p_trojan",
+            "type": "trojan",
+            "server": "example.com",
+            "server_port": 443,
+            "password": "test-password",
+            "tls": {
+                "enabled": true,
+                "server_name": "trojan.example.com"
+            },
+            "transport": {
+                "type": "httpupgrade",
+                "path": "/tj",
+                "host": "tj.example.com"
+            }
+        },
+        {
+            "tag": "p_hy1",
+            "type": "hysteria",
+            "server": "example.com",
+            "server_port": 443,
+            "auth_str": "test-password",
+            "up_mbps": 100,
+            "down_mbps": 200,
+            "obfs": "xplus",
+            "tls": {
+                "enabled": true,
+                "server_name": "hy.example.com"
+            }
+        },
+        {
+            "tag": "p_hy2",
+            "type": "hysteria2",
+            "server": "example.com",
+            "server_ports": [
+                "443:443",
+                "20000:30000"
+            ],
+            "hop_interval": "30s",
+            "password": "test-password",
+            "up_mbps": 50,
+            "down_mbps": 100,
+            "obfs": {
+                "type": "salamander",
+                "password": "test-password"
+            },
+            "tls": {
+                "enabled": true,
+                "server_name": "hy2.example.com",
+                "alpn": [
+                    "h3"
+                ]
+            }
+        },
+        {
+            "tag": "p_tuic",
+            "type": "tuic",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "password": "test-password",
+            "congestion_control": "bbr",
+            "udp_relay_mode": "native",
+            "zero_rtt_handshake": true,
+            "tls": {
+                "enabled": true,
+                "server_name": "tuic.example.com",
+                "alpn": [
+                    "h3"
+                ]
+            }
+        },
+        {
+            "tag": "p_anytls",
+            "type": "anytls",
+            "server": "example.com",
+            "server_port": 443,
+            "password": "test-password",
+            "tls": {
+                "enabled": true,
+                "server_name": "any.example.com",
+                "alpn": [
+                    "h2",
+                    "http/1.1"
+                ],
+                "utls": {
+                    "enabled": true,
+                    "fingerprint": "chrome"
+                }
+            }
+        },
+        {
+            "tag": "p_naive",
+            "type": "naive",
+            "server": "example.com",
+            "server_port": 443,
+            "username": "tester",
+            "password": "test-password",
+            "quic": true,
+            "tls": {
+                "enabled": true,
+                "server_name": "naive.example.com"
+            }
+        },
+        {
+            "tag": "p_ssh",
+            "type": "ssh",
+            "server": "example.com",
+            "server_port": 22,
+            "user": "tester",
+            "password": "test-password"
+        },
+        {
+            "tag": "p_socks",
+            "type": "socks",
+            "server": "example.com",
+            "server_port": 1080,
+            "version": "5",
+            "username": "tester",
+            "password": "test-password",
+            "udp_over_tcp": {
+                "enabled": true,
+                "version": 1
+            }
+        },
+        {
+            "tag": "p_http",
+            "type": "http",
+            "server": "example.com",
+            "server_port": 8443,
+            "username": "tester",
+            "password": "test-password",
+            "tls": {
+                "enabled": true,
+                "server_name": "http.example.com"
+            },
+            "path": "/proxy",
+            "headers": {
+                "X-Test": "1"
+            }
+        },
+        {
+            "type": "urltest",
+            "tag": "g_grpauto",
+            "outbounds": [
+                "p_vmess"
+            ],
+            "url": "https://example.com/generate_204",
+            "interval": "120s",
+            "tolerance": 30
+        },
+        {
+            "type": "selector",
+            "tag": "g_grpselect2",
+            "outbounds": [
+                "p_trojan",
+                "p_anytls"
+            ],
+            "default": "p_trojan"
+        },
+        {
+            "type": "urltest",
+            "tag": "yuy_auto",
+            "outbounds": [
+                "p_ss",
+                "p_vmess",
+                "p_vless",
+                "p_trojan",
+                "p_hy1",
+                "p_hy2",
+                "p_tuic",
+                "p_anytls",
+                "p_naive",
+                "p_ssh",
+                "p_socks",
+                "p_http",
+                "p_wg"
+            ],
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "10m",
+            "tolerance": 50
+        }
+    ],
+    "endpoints": [
+        {
+            "tag": "p_wg",
+            "type": "wireguard",
+            "address": [
+                "172.16.0.2/32",
+                "fd00::2/128"
+            ],
+            "private_key": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            "mtu": 1420,
+            "peers": [
+                {
+                    "address": "203.0.113.9",
+                    "port": 51820,
+                    "public_key": "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
+                    "allowed_ips": [
+                        "0.0.0.0/0",
+                        "::/0"
+                    ],
+                    "persistent_keepalive_interval": 25,
+                    "reserved": [
+                        1,
+                        2,
+                        3
+                    ]
+                }
+            ]
+        }
+    ],
+    "route": {
+        "rules": [
+            {
+                "action": "sniff"
+            },
+            {
+                "domain_suffix": [
+                    "example.org"
+                ],
+                "action": "route",
+                "outbound": "g_grpselect2"
+            },
+            {
+                "domain": [
+                    "only.example.com"
+                ],
+                "action": "route",
+                "outbound": "p_hy2"
+            },
+            {
+                "domain_keyword": [
+                    "dns-only"
+                ],
+                "action": "hijack-dns"
+            },
+            {
+                "ip_cidr": [
+                    "192.0.2.0/24"
+                ],
+                "invert": true,
+                "action": "route",
+                "outbound": "direct"
+            }
+        ],
+        "final": "g_grpauto",
+        "auto_detect_interface": true,
+        "find_process": true,
+        "default_domain_resolver": "dns-remote"
+    },
+    "experimental": {
+        "cache_file": {
+            "enabled": true,
+            "path": "/data/user/0/com.yuybox.app/files/cache.db",
+            "store_fakeip": true,
+            "store_dns": true
+        }
+    }
+}

@@ -1,0 +1,265 @@
+{
+    "log": {
+        "level": "info",
+        "timestamp": true
+    },
+    "dns": {
+        "servers": [
+            {
+                "type": "https",
+                "tag": "dns-remote",
+                "server": "1.1.1.1",
+                "server_port": 443,
+                "path": "/dns-query",
+                "tls": {
+                    "enabled": true
+                },
+                "detour": "g_grpselect"
+            },
+            {
+                "type": "udp",
+                "tag": "dns-direct",
+                "server": "223.5.5.5",
+                "server_port": 53
+            }
+        ],
+        "rules": [],
+        "final": "dns-remote",
+        "strategy": "prefer_ipv4"
+    },
+    "inbounds": [
+        {
+            "type": "tun",
+            "tag": "tun-in",
+            "address": [
+                "172.19.0.1/30",
+                "fdfe:dcba:9876::1/126"
+            ],
+            "mtu": 9000,
+            "auto_route": true,
+            "stack": "mixed"
+        },
+        {
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": 2080,
+            "set_system_proxy": false
+        }
+    ],
+    "outbounds": [
+        {
+            "type": "direct",
+            "tag": "direct"
+        },
+        {
+            "type": "block",
+            "tag": "block"
+        },
+        {
+            "tag": "p_vless1",
+            "type": "vless",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": {
+                "enabled": true,
+                "server_name": "www.example.com",
+                "utls": {
+                    "enabled": true,
+                    "fingerprint": "chrome"
+                },
+                "reality": {
+                    "enabled": true,
+                    "public_key": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
+                    "short_id": "0123abcd"
+                }
+            },
+            "transport": {
+                "type": "ws",
+                "path": "/ws",
+                "headers": {
+                    "Host": "cdn.example.com"
+                }
+            },
+            "multiplex": {
+                "enabled": true,
+                "protocol": "h2mux",
+                "max_streams": 8
+            }
+        },
+        {
+            "tag": "p_ss1",
+            "type": "shadowsocks",
+            "server": "example.com",
+            "server_port": 8388,
+            "method": "2022-blake3-aes-128-gcm",
+            "password": "MDEyMzQ1Njc4OWFiY2RlZg==",
+            "multiplex": {
+                "enabled": true,
+                "protocol": "smux"
+            }
+        },
+        {
+            "tag": "p_trojan1",
+            "type": "trojan",
+            "server": "example.com",
+            "server_port": 443,
+            "password": "test-password",
+            "tls": {
+                "enabled": true,
+                "server_name": "trojan.example.com"
+            },
+            "transport": {
+                "type": "grpc",
+                "service_name": "svc"
+            }
+        },
+        {
+            "tag": "p_vmess1",
+            "type": "vmess",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "security": "auto",
+            "tls": {
+                "enabled": true,
+                "server_name": "vm.example.com"
+            }
+        },
+        {
+            "type": "selector",
+            "tag": "g_grpselect",
+            "outbounds": [
+                "p_vless1",
+                "p_ss1"
+            ],
+            "default": "p_vless1"
+        },
+        {
+            "type": "urltest",
+            "tag": "yuy_auto",
+            "outbounds": [
+                "p_vless1",
+                "p_ss1",
+                "p_trojan1",
+                "p_vmess1"
+            ],
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "10m",
+            "tolerance": 50
+        }
+    ],
+    "route": {
+        "rules": [
+            {
+                "action": "sniff"
+            },
+            {
+                "domain_suffix": [
+                    "example.com"
+                ],
+                "action": "route",
+                "outbound": "g_grpselect"
+            },
+            {
+                "ip_cidr": [
+                    "198.51.100.0/24",
+                    "203.0.113.0/24"
+                ],
+                "action": "route",
+                "outbound": "direct"
+            },
+            {
+                "package_name": [
+                    "com.example.app"
+                ],
+                "action": "route",
+                "outbound": "p_trojan1"
+            },
+            {
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "port": [
+                            80,
+                            443
+                        ]
+                    },
+                    {
+                        "port_range": [
+                            "8000:9000"
+                        ]
+                    }
+                ],
+                "action": "reject"
+            },
+            {
+                "rule_set": [
+                    "geosite-cn"
+                ],
+                "action": "route",
+                "outbound": "direct"
+            },
+            {
+                "domain_keyword": [
+                    "ads"
+                ],
+                "action": "route",
+                "outbound": "p_ss1"
+            },
+            {
+                "protocol": [
+                    "quic"
+                ],
+                "action": "reject"
+            },
+            {
+                "ip_is_private": true,
+                "action": "route",
+                "outbound": "direct"
+            },
+            {
+                "rule_set": [
+                    "geosite-cn"
+                ],
+                "action": "route",
+                "outbound": "direct"
+            },
+            {
+                "rule_set": [
+                    "geoip-cn"
+                ],
+                "action": "route",
+                "outbound": "direct"
+            }
+        ],
+        "rule_set": [
+            {
+                "tag": "geoip-cn",
+                "type": "local",
+                "format": "binary",
+                "path": "/data/user/0/com.yuybox.app/files/rulesets/geoip-cn.srs"
+            },
+            {
+                "tag": "geosite-cn",
+                "type": "local",
+                "format": "binary",
+                "path": "/data/user/0/com.yuybox.app/files/rulesets/geosite-cn.srs"
+            }
+        ],
+        "final": "g_grpselect",
+        "auto_detect_interface": true,
+        "find_process": true,
+        "default_domain_resolver": "dns-direct"
+    },
+    "experimental": {
+        "cache_file": {
+            "enabled": true,
+            "path": "/data/user/0/com.yuybox.app/files/cache.db",
+            "store_fakeip": false,
+            "store_dns": true
+        }
+    }
+}
