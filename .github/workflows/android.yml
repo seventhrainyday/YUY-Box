@@ -49,6 +49,11 @@ jobs:
           test -n "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;28.0.13004108"
+          # The hosted runner image ships several NDKs and may point ANDROID_NDK_HOME at an older
+          # one. libcronet.a in sing-box v1.14.11 requires NDK 28; pin it explicitly for gomobile.
+          test -f "$SDK/ndk/28.0.13004108/source.properties"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
 
       - name: Set up Go 1.26
         uses: actions/setup-go@v5
