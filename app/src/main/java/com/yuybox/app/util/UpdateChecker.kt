@@ -56,7 +56,7 @@ object UpdateChecker {
         } catch (t: Throwable) {
             throw UpdateCheckException("更新服务返回了无法解析的数据")
         }
-        val current = parseVersion(currentVersion) ?: Version(0, 0, 0)
+        val current = parseVersion(currentVersion, allowSuffix = true) ?: Version(0, 0, 0)
         var best: Version? = null
         var bestTag = ""
         var bestUrl = ""
@@ -65,7 +65,8 @@ object UpdateChecker {
             val item = releases.optJSONObject(i) ?: continue
             if (item.optBoolean("draft", false) || item.optBoolean("prerelease", false)) continue
             val tag = item.optString("tag_name").trim()
-            val version = parseVersion(tag) ?: continue
+            // 远端标签带 -beta/-rc 等后缀时不是正式版本，直接跳过（只提示严格正式版本）。
+            val version = parseVersion(tag, allowSuffix = false) ?: continue
             if (best == null || version > best) {
                 best = version
                 bestTag = tag.removePrefix("v").removePrefix("V")
@@ -91,19 +92,25 @@ object UpdateChecker {
         }
     }
 
-    /** 解析 `v1.2.3` / `1.2.3-debug` / `1.2`；不合法返回 null。 */
-    private fun parseVersion(raw: String): Version? {
-        val cleaned = raw.trim().removePrefix("v").removePrefix("V").substringBefore('-').substringBefore('+')
-        val parts = cleaned.split('.')
+    /**
+     * 解析 `v1.2.3`（或带本地后缀的当前版本 `1.2.3-debug`）。
+     * [allowSuffix]=false 时，带 `-beta`/`-rc`/`+meta` 的标签视为非正式版本，返回 null。
+     */
+    private fun parseVersion(raw: String, allowSuffix: Boolean = false): Version? {
+        val trimmed = raw.trim().removePrefix("v").removePrefix("V")
+        if (trimmed.isEmpty()) return null
+        val core = trimmed.substringBefore('-').substringBefore('+')
+        if (!allowSuffix && core != trimmed) return null
+        val parts = core.split('.')
         if (parts.isEmpty() || parts.size > 3) return null
         val numbers = parts.map { it.toIntOrNull() ?: return null }
         return Version(numbers.getOrElse(0) { 0 }, numbers.getOrElse(1) { 0 }, numbers.getOrElse(2) { 0 })
     }
 
-    /** 仅当 remote 严格大于 current 时返回 true；用于避免任何降级提示。 */
+    /** 仅当 remote 是正式版本且严格大于 current 时返回 true；用于避免任何降级或预发布提示。 */
     fun isStrictlyNewer(remote: String, current: String): Boolean {
-        val r = parseVersion(remote) ?: return false
-        val c = parseVersion(current) ?: return true
+        val r = parseVersion(remote, allowSuffix = false) ?: return false
+        val c = parseVersion(current, allowSuffix = true) ?: return true
         return r > c
     }
 }

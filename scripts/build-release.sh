@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Build and verify signed release APKs (per-ABI). The signing keystore is never read from the repo.
+# Provide: YUYBOX_KEYSTORE (path), YUYBOX_KEYSTORE_PASSWORD, YUYBOX_KEY_ALIAS, YUYBOX_KEY_PASSWORD
+# or point YUYBOX_KEYSTORE_PROPERTIES to a private properties file with storePass/keyPass/keyAlias
+# and YUYBOX_KEYSTORE to the .jks path.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+if [ -n "${YUYBOX_KEYSTORE_PROPERTIES:-}" ]; then
+  export YUYBOX_KEYSTORE="${YUYBOX_KEYSTORE:?set YUYBOX_KEYSTORE to the .jks path}"
+  export YUYBOX_KEYSTORE_PASSWORD="$(grep '^storePass=' "$YUYBOX_KEYSTORE_PROPERTIES" | cut -d= -f2-)"
+  export YUYBOX_KEY_PASSWORD="$(grep '^keyPass=' "$YUYBOX_KEYSTORE_PROPERTIES" | cut -d= -f2-)"
+  export YUYBOX_KEY_ALIAS="$(grep '^keyAlias=' "$YUYBOX_KEYSTORE_PROPERTIES" | cut -d= -f2-)"
+fi
+: "${YUYBOX_KEYSTORE:?signing keystore not configured}"
+: "${YUYBOX_KEYSTORE_PASSWORD:?missing keystore password}"
+: "${YUYBOX_KEY_ALIAS:?missing key alias}"
+: "${YUYBOX_KEY_PASSWORD:?missing key password}"
+export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-arm64}"
+export ANDROID_HOME="${ANDROID_HOME:-/root/android-sdk}"
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export PATH="$JAVA_HOME/bin:$PATH"
+./gradlew --no-daemon clean :app:assembleRelease
+APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+OUT="$ROOT/app/build/outputs/apk/release"
+for apk in "$OUT"/*.apk; do
+  echo "=== verify $apk"
+  "$APKSIGNER" verify --verbose --print-certs "$apk" | grep -E 'Verifies|Verified using|Signer #1 certificate SHA-256'
+  echo "--- ABIs: $(unzip -l "$apk" | grep -o 'lib/[^/]*/lib[a-z]*\.so' | sort -u | tr '\n' ' ')"
+done
+echo "OK: signed APKs in $OUT. Next: cover-install each APK on a device holding the previous version and confirm data is preserved."

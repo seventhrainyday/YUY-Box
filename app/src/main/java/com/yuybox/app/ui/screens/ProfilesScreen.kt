@@ -1,6 +1,8 @@
 package com.yuybox.app.ui.screens
 
+import android.Manifest
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -74,6 +76,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.core.content.ContextCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -130,6 +133,20 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
 
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.takeIf { it.isNotBlank() }?.let { viewModel.importText(it) }
+    }
+    val scanOptions = remember(scanPromptMsg) {
+        ScanOptions()
+            .setPrompt(scanPromptMsg)
+            .setBeepEnabled(false)
+            .setOrientationLocked(false)
+    }
+    val cameraDeniedMsg = tr("需要相机权限才能扫码；可在系统设置中授予后重试", "Camera permission is required for QR scanning")
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            scanLauncher.launch(scanOptions)
+        } else {
+            Toast.makeText(context, cameraDeniedMsg, Toast.LENGTH_LONG).show()
+        }
     }
     val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { viewModel.importFromUri(it) }
@@ -422,11 +439,11 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 }
                 ImportAction(tr("扫描二维码", "Scan QR code"), tr("支持节点链接与订阅链接二维码", "Node links and subscription QR codes")) {
                     importSheet = false
-                    val options = ScanOptions()
-                        .setPrompt(scanPromptMsg)
-                        .setBeepEnabled(false)
-                        .setOrientationLocked(false)
-                    scanLauncher.launch(options)
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        scanLauncher.launch(scanOptions)
+                    } else {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
                 }
                 ImportAction(tr("从文件导入", "Import from file"), tr("文本/JSON/YAML 配置文件（≤5MB）", "Text/JSON/YAML config (≤5MB)")) {
                     importSheet = false

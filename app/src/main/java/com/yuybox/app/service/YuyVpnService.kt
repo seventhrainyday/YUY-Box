@@ -335,6 +335,8 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private suspend fun onSessionFailure(message: String) {
+        // 先置 stopping，避免 cleanup 里的 closeService/disconnect 回调把状态覆盖成 STOPPED 或触发重连。
+        stopping = true
         ServiceState.status.value = ConnectionStatus.FAILED
         ServiceState.error.value = message
         cleanupSession()

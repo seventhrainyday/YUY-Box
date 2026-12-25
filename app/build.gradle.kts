@@ -24,7 +24,7 @@ android {
         vectorDrawables.useSupportLibrary = true
         buildConfigField("String", "LIBBOX_VERSION", "\"1.14.11\"")
         // 检查更新只查询本项目仓库；仓库地址在发版前由发布负责人确认。
-        buildConfigField("String", "UPDATE_REPO", "\"yuybox/YUY-Box\"")
+        buildConfigField("String", "UPDATE_REPO", "\"seventhrainyday/YUY-Box\"")
     }
 
     signingConfigs {
@@ -89,7 +89,7 @@ android {
             isEnable = true
             reset()
             // 目前接入 arm64 libbox AAR；构建全 ABI 内核后改为含 armeabi-v7a / x86_64。
-            include("arm64-v8a")
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
             isUniversalApk = false
         }
     }
@@ -118,7 +118,7 @@ dependencies {
     implementation(project(":core-backup"))
 
     // sing-box 1.14.11 官方 libcore（gomobile AAR），见 app/libs/README.md 与 scripts/build-libbox.sh
-    implementation(files("libs/libbox-arm64.aar"))
+    implementation(files("libs/libbox.aar"))
 
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.appcompat:appcompat:1.8.0")
