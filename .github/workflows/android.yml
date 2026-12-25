@@ -36,13 +36,19 @@ jobs:
           sudo apt-get install -y -qq openjdk-17-jdk-headless
           echo "JAVA17_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android platforms, build-tools and NDK
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;28.0.13004108"
+          set -euo pipefail
+          # GitHub-hosted ubuntu runners ship with an Android SDK at /usr/local/lib/android/sdk.
+          # Do not use android-actions/setup-android@v3: it tries to install the removed "tools" package.
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort | tail -1)"
+          echo "Using sdkmanager: $SDKMANAGER"
+          test -n "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;28.0.13004108"
 
       - name: Set up Go 1.26
         uses: actions/setup-go@v5
