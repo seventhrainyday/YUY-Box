@@ -381,10 +381,10 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        color = scheme.surface.copy(alpha = 0.88f),
+        color = scheme.surface,
         border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.3f)),
-        tonalElevation = 4.dp,
-        shadowElevation = 8.dp,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
         Column(Modifier.navigationBarsPadding()) {
             if (starting) {
@@ -464,8 +464,8 @@ private fun ConnectedButton(connected: Boolean, starting: Boolean, busy: Boolean
         shape = CircleShape,
         color = if (connected) scheme.primary else if (starting) scheme.tertiaryContainer else scheme.primaryContainer,
         contentColor = if (connected) scheme.onPrimary else if (starting) scheme.onTertiaryContainer else scheme.onPrimaryContainer,
-        tonalElevation = 3.dp,
-        shadowElevation = 4.dp,
+        tonalElevation = 0.dp,
+        shadowElevation = 1.dp,
     ) {
         Box(contentAlignment = Alignment.Center) {
             if (starting && !connected) {

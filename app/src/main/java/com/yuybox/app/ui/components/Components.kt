@@ -56,7 +56,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yuybox.app.ui.theme.latencyColor
 
-/** 半透明毛玻璃卡片：高不透明度保证文字可读，只做轻微的通透与描边层次。 */
+/**
+ * 全 App 统一的单层卡片：一个 Surface 同时承担背景、圆角与 1dp 描边，不绘制投影。
+ *
+ * 设计约束（避免双层边框/灰带/直角浅色块）：
+ * - 不叠外层容器，也不在内容区放任何独立背景矩形；
+ * - 不设置 tonalElevation（它会让 Material3 在 Surface 内再叠一层带色调的表面，
+ *   在动态取色下与容器色不一致，看起来像内层面板/直角浅色块）；
+ * - 不绘制阴影（shadowElevation = 0），层次完全靠 1dp 低透明度描边与背景色差，
+ *   浅色主题四周不出现灰影/灰带；
+ * - selected 只换容器色与描边色，不改变描边宽度，避免选中/未选中卡片边框厚薄不一。
+ */
 @Composable
 fun YuyCard(
     modifier: Modifier = Modifier,
@@ -67,19 +77,22 @@ fun YuyCard(
 ) {
     val scheme = MaterialTheme.colorScheme
     val shape = MaterialTheme.shapes.large
-    val container = if (selected) scheme.primaryContainer.copy(alpha = 0.92f) else scheme.surfaceContainerHigh.copy(alpha = 0.88f)
+    val container = if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh
     val border = BorderStroke(
-        if (selected) 1.5.dp else 1.dp,
-        if (selected) scheme.primary.copy(alpha = 0.75f) else scheme.outlineVariant.copy(alpha = 0.35f),
+        1.dp,
+        if (selected) scheme.primary.copy(alpha = 0.55f) else scheme.outlineVariant.copy(alpha = 0.35f),
     )
     val base = if (onClick != null) modifier.clickable(onClick = onClick) else modifier
     Surface(
         modifier = base,
         shape = shape,
         color = container,
+        contentColor = if (selected) scheme.onPrimaryContainer else scheme.onSurface,
         border = border,
-        tonalElevation = if (selected) 1.dp else 2.dp,
-        shadowElevation = if (selected) 2.dp else 1.dp,
+        tonalElevation = 0.dp,
+        // 不绘制 Material 阴影：Surface 阴影在委派边界外画，会与 1dp 描边叠加成
+        // 一圈不均匀的灰带（底部更厚）。层次改由描边 + 容器色差承担。
+        shadowElevation = 0.dp,
     ) {
         Column(Modifier.padding(contentPadding), content = content)
     }

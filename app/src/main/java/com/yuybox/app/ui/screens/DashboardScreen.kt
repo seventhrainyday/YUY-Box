@@ -363,8 +363,8 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
                     record == null -> tr("还没有测速记录", "No tests yet")
                     latest == null -> tr("最近一次测速失败（超时或不可达）", "Last test failed (timeout/unreachable)")
                     else -> tr("最近 $latest ms", "Latest $latest ms") +
-                        (if (record.tcpMs != null) " · TCP ${record.tcpMs}ms" else "") +
-                        (if (record.urlMs != null) " · URL ${record.urlMs}ms" else "")
+                        (record.tcpMs?.let { " · TCP ${it}ms" } ?: "") +
+                        (record.urlMs?.let { " · URL ${it}ms" } ?: "")
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
