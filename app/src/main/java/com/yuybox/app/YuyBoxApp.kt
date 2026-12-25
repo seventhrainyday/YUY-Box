@@ -1,6 +1,7 @@
 package com.yuybox.app
 
 import android.app.Application
+import android.os.Build
 import android.util.Log
 import com.yuybox.app.data.AppDatabase
 import com.yuybox.app.data.SecretCipher
@@ -67,7 +68,8 @@ class YuyBoxApp : Application() {
                 basePath = filesDir.path
                 workingPath = filesDir.path
                 tempPath = cacheDir.path
-                fixAndroidStack = false
+                // 与官方 SFA 对齐：Android P(API 28)+ 启用栈修复（signal stack），避免部分机型上内核崩溃/异常退出。
+                fixAndroidStack = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                 commandServerListenPort = 0
                 commandServerSecret = ""
                 logMaxLines = 2000L
