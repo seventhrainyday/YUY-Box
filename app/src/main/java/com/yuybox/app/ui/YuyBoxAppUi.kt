@@ -358,6 +358,11 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
     val connected = status == ConnectionStatus.STARTED
     val starting = status == ConnectionStatus.STARTING || ui.busy
     val scheme = MaterialTheme.colorScheme
+    val currentLabel = when (ui.connectedProfileName) {
+        "direct" -> tr("直连模式", "Direct mode")
+        "block" -> tr("阻断", "Block")
+        else -> ui.connectedProfileName
+    }.ifBlank { tr("当前节点", "Current profile") }
     val statusColor by animateColorAsState(
         targetValue = when (status) {
             ConnectionStatus.STARTED -> Color(0xFF2E9E5B)
@@ -415,7 +420,7 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
                     Text(
                         text = when {
                             connected || status == ConnectionStatus.STARTING ->
-                                ui.connectedProfileName.ifBlank { tr("当前节点", "Current profile") }
+                                currentLabel
                             status == ConnectionStatus.FAILED -> ui.serviceError ?: tr("查看错误详情", "See error")
                             else -> tr("点击右侧按钮连接", "Tap the button to connect")
                         },

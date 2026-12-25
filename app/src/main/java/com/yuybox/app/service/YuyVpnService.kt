@@ -115,13 +115,13 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = notifyDefaultInterface(network)
+        override fun onAvailable(network: Network) = notifyBestDefaultInterface()
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
-            notifyDefaultInterface(network)
+            notifyBestDefaultInterface()
 
         override fun onLost(network: Network) {
-            val listener = interfaceListener ?: return
-            runCatching { listener.updateDefaultInterface("", -1, false, false) }
+            // 失去的可能是 VPN 自身或底层网络：重新挑选非 VPN 的底层网络并通知内核。
+            notifyBestDefaultInterface()
         }
     }
 
@@ -814,6 +814,9 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         for (network in networkInterfaces) {
             val link = runCatching { connectivity.getLinkProperties(network) }.getOrNull() ?: continue
             val caps = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull() ?: continue
+            // 不把自己建立的 VPN(TUN) 当作底层网络接口返回给内核，否则 auto_detect_interface
+            // 可能把出站套接字绑定回 TUN，造成流量回环、开启直连/代理后无网。
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
             val name = link.interfaceName ?: continue
             val javaInterface = javaInterfaces.firstOrNull { it.name == name } ?: continue
             val item = LibboxNetworkInterface()
@@ -854,9 +857,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         interfaceListener = listener
-        @Suppress("DEPRECATION")
-        val active = runCatching { connectivity.activeNetwork }.getOrNull()
-        if (active != null) notifyDefaultInterface(active) else notifyNoDefaultInterface()
+        notifyBestDefaultInterface()
     }
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
@@ -870,8 +871,27 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         runCatching { listener.updateDefaultInterface("", -1, false, false) }
     }
 
-    private fun notifyDefaultInterface(network: Network) {
+    /** 是否为可承载真实流量的底层（非 VPN）网络。 */
+    private fun isUnderlyingNetwork(network: Network?): Boolean {
+        if (network == null) return false
+        val caps = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull() ?: return false
+        return !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
+     * VPN 运行期间系统默认网络会变成 VPN 自身（tun0）。如果直接把 activeNetwork 交给内核，
+     * auto_detect_interface 会把出站绑定到自己的 TUN，流量回环导致「连上就没网」。
+     * 因此始终优先选择非 VPN 的 Wi-Fi/蜂窝/以太网底层网络。
+     */
+    private fun notifyBestDefaultInterface() {
         val listener = interfaceListener ?: return
+        val active = runCatching { connectivity.activeNetwork }.getOrNull()
+        val network = pickUnderlyingNetwork(active)
+        if (network == null) {
+            notifyNoDefaultInterface()
+            return
+        }
         val link = runCatching { connectivity.getLinkProperties(network) }.getOrNull() ?: return
         val caps = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull() ?: return
         val name = link.interfaceName ?: return
@@ -884,6 +904,17 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (changed) {
             runCatching { commandServer?.updateWIFIState() }
         }
+    }
+
+    private fun pickUnderlyingNetwork(preferred: Network?): Network? {
+        if (isUnderlyingNetwork(preferred)) return preferred
+        val all = runCatching { connectivity.allNetworks }.getOrDefault(emptyArray())
+        val candidates = all.filter { isUnderlyingNetwork(it) }
+        fun capsOf(network: Network) = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull()
+        return candidates.firstOrNull { capsOf(it)?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true }
+            ?: candidates.firstOrNull { capsOf(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+            ?: candidates.firstOrNull { capsOf(it)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true }
+            ?: candidates.firstOrNull()
     }
 
     override fun usePlatformShell(): Boolean = false
