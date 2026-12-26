@@ -175,8 +175,15 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ github.ref_name }}"
+          # download-artifact 保留上传时的相对目录（release/...），递归查找全部 APK。
+          mapfile -t APKS < <(find apks -type f -name '*.apk' | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::No APK files found under apks/"
+            exit 1
+          fi
+          printf 'Uploading: %s\n' "${APKS[@]}"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" apks/*.apk --repo "${{ github.repository }}" --clobber
+            gh release upload "$TAG" "${APKS[@]}" --repo "${{ github.repository }}" --clobber
           else
-            gh release create "$TAG" apks/*.apk --repo "${{ github.repository }}" --generate-notes
+            gh release create "$TAG" "${APKS[@]}" --repo "${{ github.repository }}" --generate-notes
           fi
