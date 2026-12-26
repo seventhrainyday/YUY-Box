@@ -74,7 +74,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             .mapNotNull { w -> Regex("^profiles\\[(\\d+)]$").find(w.path)?.groupValues?.get(1)?.toIntOrNull() }
             .mapNotNull { profiles.getOrNull(it)?.id }.toSet()
 
-        fun effectiveEngine(p: ProxyProfile): KernelEngine = p.engineOverride ?: settings.defaultEngine
+        fun effectiveEngine(p: ProxyProfile): KernelEngine = p.engineOverride ?: KernelEngine.MIHOMO
         fun usable(p: ProxyProfile, index: Int): Boolean =
             p.enabled && p.id !in skippedIds && index !in profiles.indices.filter { profiles[it].id in skippedIds } &&
                 effectiveEngine(p) == KernelEngine.MIHOMO && p.type.lowercase() in SUPPORTED

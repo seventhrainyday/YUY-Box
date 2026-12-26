@@ -116,7 +116,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             .toSet()
         val skippedIds = skippedIndices.mapNotNull { profiles.getOrNull(it)?.id }.toSet()
 
-        fun effectiveEngine(profile: ProxyProfile): KernelEngine = profile.engineOverride ?: settings.defaultEngine
+        fun effectiveEngine(profile: ProxyProfile): KernelEngine = profile.engineOverride ?: KernelEngine.XRAY
         fun usable(profile: ProxyProfile, index: Int): Boolean {
             if (!profile.enabled || profile.id in skippedIds || index in skippedIndices) return false
             if (effectiveEngine(profile) != KernelEngine.XRAY) return false
