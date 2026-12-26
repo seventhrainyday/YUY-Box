@@ -100,6 +100,11 @@
 
 ### B 线（line-b-engine）Engine 抽象 + SingBoxEngine
 - 状态：代码完成并合并 main（454a718；测试加固 22d7812），待 yuybox-dev 容器复测与真机复测。分支验证：`core-config:test`、`app:testDebugUnitTest` 通过（见 14cfd8f 提交前）。
+- 审计回归修复（③④，待容器复测）：
+  - ③ ACTION_START 热重载：服务已在运行（`currentEngine != null`）时 ACTION_START / SYSTEM_RESTART / ACTION_RELOAD 统一走 `reloadSessionLocked`（`SessionEntryPolicy.mode` 判定），同引擎 `engine.reload` 保留旧 TUN/旧会话、失败恢复旧配置；仅内核变化才拆建；同 hash 幂等仍在锁内跳过。`startSessionLocked` 增加锁内兜底：已有引擎时转热重载，绝不冷启动拆 TUN。
+  - ④ 失败回滚完整：进入 reload/切内核前捕获 `SessionRollbackSnapshot`（ActiveMeta + config + settings + hash + `SessionStateSnapshot` 的 engine/engineVersion/profileTags/tagProfiles/groupTags/chainHopTags/profileName）；成功才 `SessionRollback.applyMetaToState` 提交；失败时 `SessionRollback.restoreDisk` 写回旧 active meta/config（`ActiveSessionStore`，先 config 后 meta）并恢复 ServiceState/内存配置/hash；切内核失败重建旧引擎会话，重建失败则明确失败并 cleanup（`ServiceState.resetSessionMetadata`）。`ConnectionManager.startService` 不再在服务动作前提交会话元数据，`persistActive` 改用 `ActiveSessionStore.write`。
+  - 损坏 active 不再静默回退：`ActiveSessionStore.load()` 对 meta.json 缺失/解析失败/缺 finalTag/engine-format 不一致、配置缺失/为空返回 `ActiveLoadResult.Unavailable`；服务运行中时只报错保留现有连接，未运行时明确失败并拒绝启动（不再读 profile_name.txt 或 LEGACY 顶替）。
+  - 新增测试：`ActiveSessionStoreTest`、`SessionRollbackTest`，扩展 `ActiveMetaCompatTest`（validate）、`EngineSessionSwitchTest`（ACTION_START 热重载不拆 TUN、reload 失败恢复旧配置、切内核失败回滚磁盘/ServiceState/旧引擎会话）。
 - 契约（08115d4）：`app/engine/` 下 Engine/EngineHost/EngineHost 数据类/EngineEvent 统一事件流/EngineFactory+EngineRegistry；`YuyBoxApp` 按需注册并隔离各内核初始化失败（`SingBoxFactory` 接管 Libbox.setup 与 1.14.11 版本校验）。
 - 迁移（14cfd8f）：`SingBoxEngine` 承接 libbox 会话/命令/遥测/日志/流量/连接/延迟/TUN 回调，`YuyVpnService` 仅保留 VpnService/通知/EngineHost/会话编排；保留 epoch、300ms 防抖、同 hash 幂等、失败恢复旧配置、client 断开只重连遥测、pinned 日志、底层网络与非 VPN 优先、per-app 策略。`BoxCommands` 删除，改 `EngineCommands`（suspend）；`ServiceEventMapper` 事件→ServiceState；ActiveMeta 增 engine/format/version/groupTags/chainHopTags（旧文件缺省 SING_BOX）；哈希纳入 engine+format。
 - 运行时内核选择：`ConnectionManager` 走 `EngineSelection` + `EngineRegistry` + `EngineConfigs`，不可用内核明确失败不回退；切内核停旧引擎→closeTun→清非 pinned 日志/重置会话→建新引擎启动，保留会话总流量；配置预览按目标内核生成并用对应工厂校验。

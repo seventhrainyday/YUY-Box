@@ -1,0 +1,120 @@
+package com.yuybox.app.service
+
+import com.yuybox.core.config.ConfigFormat
+import com.yuybox.core.model.KernelEngine
+import java.io.File
+import java.nio.file.Files
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/** active 会话落盘/读取：损坏或缺失必须显式失败（不静默回退），写回旧 meta/config 即完成磁盘回滚。 */
+class ActiveSessionStoreTest {
+    private lateinit var dir: File
+    private lateinit var store: ActiveSessionStore
+
+    private val oldMeta = ActiveMeta(
+        profileTags = mapOf("p1" to "p_p1"),
+        tagProfiles = mapOf("p_p1" to "p1"),
+        groupTags = mapOf("g1" to "g_g1"),
+        chainHopTags = mapOf("chain1" to listOf("c_chain1_0", "c_chain1_1")),
+        finalTag = "p_p1",
+        profileName = "旧节点",
+        engine = KernelEngine.SING_BOX,
+        format = ConfigFormat.SING_BOX_JSON,
+        version = "1.14.11",
+    )
+    private val newMeta = ActiveMeta(
+        profileTags = mapOf("p2" to "p_p2"),
+        tagProfiles = mapOf("p_p2" to "p2"),
+        finalTag = "p_p2",
+        profileName = "新节点",
+        engine = KernelEngine.MIHOMO,
+        format = ConfigFormat.MIHOMO_YAML,
+        version = "1.19.0",
+    )
+
+    @Before
+    fun setUp() {
+        dir = Files.createTempDirectory("yuybox-active").toFile()
+        store = ActiveSessionStore(dir)
+    }
+
+    @After
+    fun tearDown() {
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun writesAndLoadsRoundTripWithFormatSpecificConfigFile() {
+        store.write(newMeta, "mixed-port: 7890\n")
+        assertTrue(File(dir, "config.yaml").isFile)
+        val load = store.load()
+        assertTrue(load is ActiveLoadResult.Ready)
+        load as ActiveLoadResult.Ready
+        assertEquals(newMeta, load.meta)
+        assertEquals("mixed-port: 7890\n", load.config)
+    }
+
+    @Test
+    fun missingMetaIsExplicitUnavailableNotSilentLegacyFallback() {
+        val load = store.load()
+        assertTrue(load is ActiveLoadResult.Unavailable)
+        val message = (load as ActiveLoadResult.Unavailable).message
+        assertTrue(message.contains("meta.json") && message.contains("缺失"))
+    }
+
+    @Test
+    fun corruptMetaJsonIsExplicitUnavailable() {
+        store.metaFile().writeText("{not-json")
+        val load = store.load()
+        assertTrue(load is ActiveLoadResult.Unavailable)
+        val message = (load as ActiveLoadResult.Unavailable).message
+        assertTrue(message.contains("meta.json") && message.contains("损坏"))
+    }
+
+    @Test
+    fun metaMissingFinalTagOrInconsistentEngineFormatIsUnavailable() {
+        store.metaFile().writeText("""{"engine":"SING_BOX","format":"SING_BOX_JSON"}""")
+        var load = store.load()
+        assertTrue(load is ActiveLoadResult.Unavailable)
+        assertTrue((load as ActiveLoadResult.Unavailable).message.contains("不完整或不自洽"))
+
+        // 只写 engine 没写 format：默认 format 与 engine 不自洽
+        store.metaFile().writeText("""{"finalTag":"p_x","engine":"XRAY"}""")
+        load = store.load()
+        assertTrue(load is ActiveLoadResult.Unavailable)
+        assertTrue((load as ActiveLoadResult.Unavailable).message.contains("不一致"))
+    }
+
+    @Test
+    fun missingOrEmptyConfigFileIsUnavailableWithExplicitMessage() {
+        store.write(newMeta, "mixed-port: 7890\n")
+        assertTrue(File(dir, "config.yaml").delete())
+        var load = store.load()
+        assertTrue(load is ActiveLoadResult.Unavailable)
+        assertTrue((load as ActiveLoadResult.Unavailable).message.contains("config.yaml"))
+
+        store.write(newMeta, "   \n")
+        load = store.load()
+        assertTrue(load is ActiveLoadResult.Unavailable)
+        assertTrue((load as ActiveLoadResult.Unavailable).message.contains("为空"))
+    }
+
+    @Test
+    fun writingOldMetaAndConfigAgainRollsBackDisk() {
+        store.write(oldMeta, """{"outbounds":[]}""")
+        store.write(newMeta, "mixed-port: 7890\n")
+        // 失败回滚：把旧 meta/config 写回（与 SessionRollback.restoreDisk 相同路径）
+        store.write(oldMeta, """{"outbounds":[]}""")
+        val load = store.load()
+        assertTrue(load is ActiveLoadResult.Ready)
+        load as ActiveLoadResult.Ready
+        assertEquals(oldMeta, load.meta)
+        assertEquals(KernelEngine.SING_BOX, load.meta.engine)
+        assertEquals("""{"outbounds":[]}""", load.config)
+        assertTrue(File(dir, "config.json").isFile)
+    }
+}

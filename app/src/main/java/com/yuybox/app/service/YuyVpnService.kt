@@ -36,11 +36,8 @@ import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.SocketOwner
 import com.yuybox.app.engine.TunRequest
 import com.yuybox.app.util.ConfigHash
-import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
-import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.AppSettings
-import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.PerAppVpnMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -179,16 +176,16 @@ class YuyVpnService : VpnService(), EngineHost {
             }
             ACTION_START -> {
                 startForegroundNow()
-                ioScope.launch { launchSession(reloadFirst = false, source = "ACTION_START") }
+                ioScope.launch { launchSession(source = "ACTION_START") }
             }
             ACTION_RELOAD -> {
                 startForegroundNow()
                 ioScope.launch { requestReload(source = "ACTION_RELOAD") }
             }
             null -> {
-                // 系统重建服务（START_STICKY）：有上次配置则尝试恢复连接。
+                // 系统重建服务（START_STICKY）：有上次配置则尝试恢复连接（已在运行则热重载）。
                 startForegroundNow()
-                ioScope.launch { launchSession(reloadFirst = false, source = "SYSTEM_RESTART") }
+                ioScope.launch { launchSession(source = "SYSTEM_RESTART") }
             }
             else -> {
                 // 未知 action 一律忽略，避免被外部/历史广播触发额外会话。
@@ -246,44 +243,42 @@ class YuyVpnService : VpnService(), EngineHost {
 
     // ===================== 会话编排 =====================
 
-    private suspend fun launchSession(reloadFirst: Boolean, source: String) {
+    private fun activeStore(): ActiveSessionStore = ActiveSessionStore(File(filesDir, ACTIVE_DIR))
+
+    /**
+     * 会话入口（ACTION_START / SYSTEM_RESTART）。
+     * 服务已在运行（currentEngine != null）时，即使 ACTION_START 也走热重载：
+     * 同引擎调用 engine.reload 保留旧 TUN/旧会话、失败恢复旧配置；只有内核变化才拆建，
+     * 且拆建失败回滚旧引擎会话。服务未运行才冷启动。同 hash 幂等由锁内 reload/start 判断。
+     */
+    private suspend fun launchSession(source: String) {
         val app = application as YuyBoxApp
         val settings = app.settingsRepository.current()
-        val decodedMeta = readActiveMeta()
-        val meta = decodedMeta ?: ActiveMeta.LEGACY
-        val config = readActiveConfig(meta.format)
-        if (config.isNullOrBlank()) {
-            onSessionFailure("没有可用的配置，请先在节点列表选择一个节点并连接。")
-            return
-        }
         ServiceState.configureLogs(settings.logMaxLines, ServiceState.thresholdFor(settings.logLevel))
         ServiceState.serviceMode.value = settings.serviceMode
-        applyMetaToState(meta)
-        if (decodedMeta == null) {
-            // 旧版本/损坏 meta：回退到旧 profile_name 文件。
-            ServiceState.connectedProfileName.value = readActiveFile(ACTIVE_PROFILE_NAME)?.trim().orEmpty()
-        }
-        currentSettings = settings
         stopping = false
-        if (reloadFirst) {
-            if (currentEngine != null) {
-                reloadSession(config, settings, meta, source = source)
-            } else {
-                startSession(config, settings, meta, source = source)
+        when (val load = activeStore().load()) {
+            is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
+            is ActiveLoadResult.Ready -> {
+                when (SessionEntryPolicy.mode(currentEngine != null)) {
+                    SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSession(load.config, settings, load.meta, source)
+                    SessionEntryPolicy.Mode.COLD_START -> startSession(load.config, settings, load.meta, source)
+                }
             }
-        } else {
-            startSession(config, settings, meta, source = source)
         }
     }
 
-    private fun applyMetaToState(meta: ActiveMeta) {
-        ServiceState.profileTags.value = meta.profileTags
-        ServiceState.tagProfiles.value = meta.tagProfiles
-        ServiceState.groupTags.value = meta.groupTags
-        ServiceState.chainHopTags.value = meta.chainHopTags
-        ServiceState.connectedProfileName.value = meta.profileName
-        ServiceState.engine.value = meta.engine
-        ServiceState.engineVersion.value = meta.version.ifBlank { EngineRegistry.version(meta.engine) }
+    /**
+     * active meta/config 缺失或损坏：明确报错并拒绝启动，绝不静默回退到旧 profile_name / 默认配置。
+     * 已在运行时只报错并保持现有连接不动（status 维持 STARTED，避免拆掉可用会话）。
+     */
+    private suspend fun handleActiveUnavailable(message: String) {
+        serviceLog(ServiceState.LEVEL_ERROR, message)
+        if (currentEngine != null) {
+            ServiceState.error.value = message
+        } else {
+            onSessionFailure(message)
+        }
     }
 
     /** 300ms 合并的 reload 入口：同一时间窗口内只执行最后一次请求（active 文件已在请求前写盘）。 */
@@ -296,11 +291,15 @@ class YuyVpnService : VpnService(), EngineHost {
             val src = pendingReloadSource
             val app = application as YuyBoxApp
             val settings = app.settingsRepository.current()
-            val meta = readActiveMeta() ?: ActiveMeta.LEGACY
-            val config = readActiveConfig(meta.format)
-            if (config.isNullOrBlank()) return@launch
-            applyMetaToState(meta)
-            reloadSession(config, settings, meta, source = src)
+            when (val load = activeStore().load()) {
+                is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
+                is ActiveLoadResult.Ready -> {
+                    when (SessionEntryPolicy.mode(currentEngine != null)) {
+                        SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSession(load.config, settings, load.meta, source = src)
+                        SessionEntryPolicy.Mode.COLD_START -> startSession(load.config, settings, load.meta, source = src)
+                    }
+                }
+            }
         }
     }
 
@@ -313,6 +312,11 @@ class YuyVpnService : VpnService(), EngineHost {
     /** 已持有 sessionMutex 时调用，避免 reloadSession 在锁内重入 startSession 造成死锁。 */
     private suspend fun startSessionLocked(config: String, settings: AppSettings, meta: ActiveMeta, source: String) {
         if (stopping) return
+        if (currentEngine != null) {
+            // 锁内兜底：已有运行引擎时绝不冷启动拆 TUN/旧会话，转热重载（已持锁，调用 Locked 版本不重入）。
+            reloadSessionLocked(config, settings, meta, source)
+            return
+        }
         // ACTION_START 幂等检查必须在 sessionMutex 锁内复查，避免并发 start/reload 竞态；hash 含 engine+format。
         val startHash = ConfigHash.of(meta.engine, meta.format, config)
         if (ServiceState.status.value == ConnectionStatus.STARTED && startHash == currentConfigHash) {
@@ -326,6 +330,8 @@ class YuyVpnService : VpnService(), EngineHost {
         try {
             startEngine(config, settings, meta, source)
             currentConfigHash = startHash
+            // 引擎启动成功后才提交会话元数据（engine/version/tags/profileName）。
+            SessionRollback.applyMetaToState(meta)
             ServiceState.status.value = ConnectionStatus.STARTED
             ServiceState.startedAt.value = System.currentTimeMillis()
             ServiceState.error.value = null
@@ -379,108 +385,150 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     private suspend fun reloadSession(newConfig: String, settings: AppSettings, meta: ActiveMeta, source: String) {
-        if (currentEngine == null) {
-            startSession(newConfig, settings, meta, source)
+        sessionMutex.withLock {
+            reloadSessionLocked(newConfig, settings, meta, source)
+        }
+    }
+
+    /**
+     * 已持有 sessionMutex 时的热重载/切内核入口。
+     * 进入前快照旧会话（ServiceState 元数据 + 内存配置 + hash），成功才提交；
+     * 失败时回滚磁盘 active（旧 meta/config）+ ServiceState + 运行配置，并尽力恢复旧引擎会话。
+     */
+    private suspend fun reloadSessionLocked(newConfig: String, settings: AppSettings, meta: ActiveMeta, source: String) {
+        if (stopping) return
+        val engine = currentEngine
+        if (engine == null) {
+            // 已在锁内：直接调用 Locked 版本，绝不能重入 startSession（会死锁）。
+            startSessionLocked(newConfig, settings, meta, source)
             return
         }
-        sessionMutex.withLock {
-            if (stopping) return
-            val oldConfig = currentConfig
-            val oldMeta = currentMeta
-            val oldSettings = currentSettings
-            val engine = currentEngine
-            if (engine == null) {
-                // 已在锁内：直接调用 Locked 版本，绝不能重入 startSession（会死锁）。
-                startSessionLocked(newConfig, settings, meta, source)
-                return
+        val oldConfig = currentConfig
+        val oldMeta = currentMeta
+        val oldSettings = currentSettings
+        val hash = ConfigHash.of(meta.engine, meta.format, newConfig)
+        // 同 hash 幂等：currentConfigHash 只在成功启动/重载后记录、失败/清理时清空，
+        // 因此「引擎在运行且 hash 相同」即可跳过（ACTION_START 在 ConnectionManager 先置 STARTING 的情况下也该跳过）。
+        if (hash == currentConfigHash) {
+            serviceLog(ServiceState.LEVEL_DEBUG, "reload skipped: config hash unchanged (source=$source)")
+            if (ServiceState.status.value != ConnectionStatus.STARTED) {
+                ServiceState.status.value = ConnectionStatus.STARTED
+                notifyStatusNow()
             }
-            val hash = ConfigHash.of(meta.engine, meta.format, newConfig)
-            // 先判断 hash：此时 status 尚未改为 STARTING，才代表「当前确实已连接且配置相同」。
-            if (hash == currentConfigHash && ServiceState.status.value == ConnectionStatus.STARTED) {
-                serviceLog(ServiceState.LEVEL_DEBUG, "reload skipped: config hash unchanged (source=$source)")
-                return
-            }
-            ServiceState.status.value = ConnectionStatus.STARTING
-            currentSettings = settings
-            val engineChanged = oldMeta.engine != meta.engine
-            if (engineChanged) {
+            return
+        }
+        // 失败回滚快照：必须在任何状态变更之前捕获（ServiceState 元数据 / 内存配置 / 旧 hash）。
+        val rollback = SessionRollbackSnapshot(
+            meta = oldMeta,
+            config = oldConfig,
+            settings = oldSettings,
+            configHash = currentConfigHash,
+            state = SessionStateSnapshot.capture(),
+        )
+        ServiceState.status.value = ConnectionStatus.STARTING
+        currentSettings = settings
+        val engineChanged = oldMeta.engine != meta.engine
+        if (engineChanged) {
+            serviceLog(
+                ServiceState.LEVEL_INFO,
+                "engine switch: ${oldMeta.engine.wire} -> ${meta.engine.wire}: source=$source",
+            )
+            try {
+                // 运行中切内核：锁内停旧引擎 → closeTun → 清非 pinned 日志/重置会话状态 → 创建新引擎 → start。
+                stopEngineInternal()
+                EngineSwitchPolicy.prepareEngineSwitch(logSeqGate)
+                startEngine(newConfig, settings, meta, source)
+                SessionRollback.applyMetaToState(meta)
+                currentConfig = newConfig
+                currentMeta = meta
+                currentSettings = settings
+                currentConfigHash = hash
+                ServiceState.status.value = ConnectionStatus.STARTED
+                ServiceState.startedAt.value = System.currentTimeMillis()
+                ServiceState.error.value = null
+                notifyStatusNow()
                 serviceLog(
                     ServiceState.LEVEL_INFO,
-                    "engine switch: ${oldMeta.engine.wire} -> ${meta.engine.wire}: source=$source",
+                    "${EngineRegistry.displayName(meta.engine)} reload finished: source=$source, tunnel=(${tunnelNameNow()})",
                 )
-                try {
-                    // 运行中切内核：锁内停旧引擎 → closeTun → 清非 pinned 日志/重置会话状态 → 创建新引擎 → start。
+            } catch (t: Throwable) {
+                Log.e(TAG, "engine switch failed", t)
+                serviceLog(ServiceState.LEVEL_WARN, "engine switch failed: source=$source, reason=${t.javaClass.simpleName}")
+                val message = humanizeError(t)
+                // 1) 磁盘 active 回滚到旧 meta/config（进程重建/重试仍指向旧会话/旧内核）。
+                val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
+                // 2) 旧引擎已被停：重建旧引擎会话（新引擎若启动到一半先停掉并关 TUN）。
+                val restored = oldConfig.isNotBlank() && runCatching {
                     stopEngineInternal()
-                    EngineSwitchPolicy.prepareEngineSwitch(logSeqGate)
-                    startEngine(newConfig, settings, meta, source)
-                    currentConfig = newConfig
-                    currentConfigHash = hash
+                    startEngine(oldConfig, oldSettings, oldMeta, source = "restore")
+                }.isSuccess
+                if (restored) {
+                    SessionRollback.restoreState(rollback)
+                    currentConfig = oldConfig
+                    currentMeta = oldMeta
+                    currentSettings = oldSettings
+                    currentConfigHash = rollback.configHash
                     ServiceState.status.value = ConnectionStatus.STARTED
-                    ServiceState.startedAt.value = System.currentTimeMillis()
-                    ServiceState.error.value = null
-                    notifyStatusNow()
-                    serviceLog(
-                        ServiceState.LEVEL_INFO,
-                        "${EngineRegistry.displayName(meta.engine)} reload finished: source=$source, tunnel=(${tunnelNameNow()})",
-                    )
-                } catch (t: Throwable) {
-                    Log.e(TAG, "engine switch failed", t)
-                    serviceLog(ServiceState.LEVEL_WARN, "engine switch failed: source=$source, reason=${t.javaClass.simpleName}")
-                    val message = humanizeError(t)
-                    // 切内核失败时用旧引擎+旧配置重建，避免丢失已有连接。
-                    val restored = oldConfig.isNotBlank() && runCatching {
-                        stopEngineInternal()
-                        startEngine(oldConfig, oldSettings, oldMeta, source = "restore")
-                    }.isSuccess
-                    currentConfigHash = if (restored) ConfigHash.of(oldMeta.engine, oldMeta.format, oldConfig) else ""
-                    if (restored) {
-                        currentConfig = oldConfig
-                        currentSettings = oldSettings
-                        ServiceState.status.value = ConnectionStatus.STARTED
-                        ServiceState.error.value = "新内核启动失败，已恢复上一个内核与配置：$message"
-                        notifyStatusNow()
-                    } else {
-                        onSessionFailure("新配置启动失败，且旧配置无法恢复：$message")
+                    ServiceState.error.value = buildString {
+                        append("新内核启动失败，已恢复上一个内核与配置：$message")
+                        if (diskError != null) append("（$diskError）")
                     }
+                    notifyStatusNow()
+                } else {
+                    // 无法恢复：明确失败并清理，不留半状态；磁盘已回滚到旧会话。
+                    onSessionFailure(
+                        "新内核/配置启动失败，且旧配置无法恢复：$message" + (diskError?.let { "（$it）" } ?: ""),
+                    )
                 }
-            } else {
-                serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} reload: source=$source")
-                val oldSession = buildEngineSession(oldConfig, oldSettings, oldMeta)
-                val newSession = buildEngineSession(newConfig, settings, meta)
-                try {
-                    engine.reload(newSession)
-                    currentConfig = newConfig
-                    currentMeta = meta
-                    currentConfigHash = hash
+            }
+        } else {
+            serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} reload: source=$source")
+            val oldSession = buildEngineSession(oldConfig, oldSettings, oldMeta)
+            val newSession = buildEngineSession(newConfig, settings, meta)
+            try {
+                engine.reload(newSession)
+                SessionRollback.applyMetaToState(meta)
+                currentConfig = newConfig
+                currentMeta = meta
+                currentSettings = settings
+                currentConfigHash = hash
+                ServiceState.status.value = ConnectionStatus.STARTED
+                ServiceState.startedAt.value = System.currentTimeMillis()
+                ServiceState.error.value = null
+                notifyStatusNow()
+                serviceLog(
+                    ServiceState.LEVEL_INFO,
+                    "${EngineRegistry.displayName(meta.engine)} reload finished: source=$source, tunnel=(${tunnelNameNow()})",
+                )
+            } catch (t: Throwable) {
+                Log.e(TAG, "reload failed", t)
+                serviceLog(
+                    ServiceState.LEVEL_WARN,
+                    "${EngineRegistry.displayName(meta.engine)} reload failed: source=$source, reason=${t.javaClass.simpleName}",
+                )
+                val message = humanizeError(t)
+                // 1) 磁盘 active 回滚到旧 meta/config。
+                val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
+                // 2) 新配置失败时恢复旧配置，避免丢失已有连接（引擎保留旧 TUN/会话）。
+                val restored = oldConfig.isNotBlank() && runCatching { engine.reload(oldSession) }.isSuccess
+                if (restored) {
+                    SessionRollback.restoreState(rollback)
+                    currentConfig = oldConfig
+                    currentMeta = oldMeta
+                    currentSettings = oldSettings
+                    currentConfigHash = rollback.configHash
                     ServiceState.status.value = ConnectionStatus.STARTED
-                    ServiceState.startedAt.value = System.currentTimeMillis()
-                    ServiceState.error.value = null
-                    notifyStatusNow()
-                    serviceLog(
-                        ServiceState.LEVEL_INFO,
-                        "${EngineRegistry.displayName(meta.engine)} reload finished: source=$source, tunnel=(${tunnelNameNow()})",
-                    )
-                } catch (t: Throwable) {
-                    Log.e(TAG, "reload failed", t)
-                    serviceLog(
-                        ServiceState.LEVEL_WARN,
-                        "${EngineRegistry.displayName(meta.engine)} reload failed: source=$source, reason=${t.javaClass.simpleName}",
-                    )
-                    val message = humanizeError(t)
-                    // 新配置失败时恢复旧配置，避免丢失已有连接。
-                    val restored = oldConfig.isNotBlank() && runCatching { engine.reload(oldSession) }.isSuccess
-                    // 失败时清掉 hash（若恢复旧配置则记录旧配置 hash），确保同样的新配置可以重试。
-                    currentConfigHash = if (restored) ConfigHash.of(oldMeta.engine, oldMeta.format, oldConfig) else ""
-                    if (restored) {
-                        currentConfig = oldConfig
-                        currentMeta = oldMeta
-                        currentSettings = oldSettings
-                        ServiceState.status.value = ConnectionStatus.STARTED
-                        ServiceState.error.value = "新配置启动失败，已恢复上一个配置：$message"
-                        notifyStatusNow()
-                    } else {
-                        onSessionFailure("新配置启动失败，且旧配置无法恢复：$message")
+                    ServiceState.error.value = buildString {
+                        append("新配置启动失败，已恢复上一个配置：$message")
+                        if (diskError != null) append("（$diskError）")
                     }
+                    notifyStatusNow()
+                } else {
+                    // 失败时清空 hash，确保修复后同样的新配置可以重试；无法恢复则明确失败并清理。
+                    currentConfigHash = ""
+                    onSessionFailure(
+                        "新配置启动失败，且旧配置无法恢复：$message" + (diskError?.let { "（$it）" } ?: ""),
+                    )
                 }
             }
         }
@@ -519,6 +567,8 @@ class YuyVpnService : VpnService(), EngineHost {
         trafficTracker.reset()
         logSeqGate.reset()
         ServiceState.resetSession()
+        // 连接失败/停止后不留半状态：会话元数据清空，下一次成功启动再提交。
+        ServiceState.resetSessionMetadata()
     }
 
     private suspend fun onSessionFailure(message: String) {
@@ -546,25 +596,6 @@ class YuyVpnService : VpnService(), EngineHost {
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         foregroundStarted = false
         if (stopSelf) stopSelf()
-    }
-
-    private fun readActiveFile(name: String): String? {
-        return runCatching {
-            val file = File(File(filesDir, ACTIVE_DIR), name)
-            if (file.isFile) file.readText() else null
-        }.getOrNull()
-    }
-
-    /** 按 meta.format 读取 active 配置；旧安装/缺文件时回退到 config.json。 */
-    private fun readActiveConfig(format: ConfigFormat): String? {
-        val primary = readActiveFile(ActiveMeta.configFileName(format))
-        if (!primary.isNullOrBlank()) return primary
-        return readActiveFile(ACTIVE_CONFIG)
-    }
-
-    private fun readActiveMeta(): ActiveMeta? {
-        val raw = readActiveFile(ConnectionManager.ACTIVE_META) ?: return null
-        return runCatching { AppJson.decodeFromString(ActiveMeta.serializer(), raw) }.getOrNull()
     }
 
     // ===================== 引擎事件 → ServiceState =====================
@@ -954,7 +985,6 @@ class YuyVpnService : VpnService(), EngineHost {
         const val ACTION_STOP = "com.yuybox.app.action.STOP"
         const val ACTIVE_DIR = "active"
         const val ACTIVE_CONFIG = "config.json"
-        const val ACTIVE_PROFILE_NAME = "profile_name.txt"
         private const val FAILURE_NOTIFICATION_ID = YuyNotifications.NOTIFICATION_ID + 1
         private const val RELOAD_DEBOUNCE_MS = 300L
     }

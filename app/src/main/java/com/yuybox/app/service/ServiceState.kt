@@ -231,6 +231,17 @@ object ServiceState {
         startedAt.value = 0L
     }
 
+    /** 清空会话元数据（连接失败/停止后不留半状态；下一次成功启动再提交）。 */
+    fun resetSessionMetadata() {
+        profileTags.value = emptyMap()
+        tagProfiles.value = emptyMap()
+        groupTags.value = emptyMap()
+        chainHopTags.value = emptyMap()
+        connectedProfileName.value = ""
+        engine.value = KernelEngine.SING_BOX
+        engineVersion.value = ""
+    }
+
     /** 切换内核/重载时重置内核级状态（连接/延迟/分组/出站流量），保留会话总流量与计时。 */
     fun resetEngineSession() {
         connections.value = emptyMap()
