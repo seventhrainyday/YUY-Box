@@ -1,5 +1,7 @@
 package com.yuybox.app.engine.mihomo
 
+import androidx.annotation.Keep
+
 /**
  * Mihomo 内核 JNI 入口（自建 c-shared 库 `libmihomo.so`，不是 gomobile 绑定）。
  *
@@ -11,11 +13,13 @@ package com.yuybox.app.engine.mihomo
  * - [stop] 停止内核并释放监听/TUN；返回 null 表示成功，否则返回错误文本；
  * - [version] 返回构建时注入的版本号（v1.19.0）。
  */
+@Keep
 object MihomoNative {
     init {
         System.loadLibrary("mihomo")
     }
 
+    @Keep
     external fun start(
         configYaml: String,
         tunFd: Int,
@@ -24,8 +28,10 @@ object MihomoNative {
         secret: String,
     ): String?
 
+    @Keep
     external fun stop(): String?
 
+    @Keep
     external fun version(): String
 }
 

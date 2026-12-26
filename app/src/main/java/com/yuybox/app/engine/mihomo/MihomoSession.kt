@@ -7,6 +7,7 @@ import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.ServiceMode
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.security.SecureRandom
 
@@ -50,6 +51,22 @@ internal object MihomoSession {
         require(port in 1..65535) { "无效的 Clash API 端口：$port" }
         return MihomoControllerEndpoint(address = "127.0.0.1:$port", port = port, secret = newSecret(random))
     }
+
+    /**
+     * 查找承载指定 TUN 地址的系统接口名（Android 上通常是 tun0/tun1）。
+     * 只用于上报 TunRegistered 日志；找不到返回 null（不阻塞启动）。
+     */
+    fun findTunInterfaceName(expectedAddress: String = DEFAULT_IPV4_ADDRESS): String? = runCatching {
+        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+        for (iface in interfaces) {
+            if (!iface.isUp) continue
+            val matched = iface.interfaceAddresses.any { addr ->
+                addr.address?.hostAddress?.substringBefore('%') == expectedAddress
+            }
+            if (matched) return@runCatching iface.name
+        }
+        null
+    }.getOrNull()
 
     /**
      * 构造 TUN 请求；仅 VPN 模式返回非空（PROXY_ONLY 不建立 TUN，返回 null）。

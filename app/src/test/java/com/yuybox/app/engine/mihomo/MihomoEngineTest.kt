@@ -1,6 +1,5 @@
 package com.yuybox.app.engine.mihomo
 
-import com.sun.net.httpserver.HttpServer
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.DefaultInterfaceListener
 import com.yuybox.app.engine.EngineEvent
@@ -24,18 +23,16 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.Closeable
-import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * MihomoEngine 集成测试（纯 JVM）：用假 JNI 桥 + 假 EngineHost + 假 Clash API HTTP 服务，
- * 验证 start 的 TUN/随机 controller+secret、遥测事件映射（connections/traffic/groups/delays/logs）、
- * selectOutbound/urlTest/clearLogs、遥测断线不重启内核、reload 成功与失败恢复、stop 清理。
+ * MihomoEngine 集成测试（纯 JVM）：用假 JNI 桥 + 假 EngineHost + 假 Clash API（自写 ServerSocket HTTP，
+ * 不依赖 com.sun.net.httpserver），验证 start 的 TUN/随机 controller+secret、遥测事件映射
+ * （connections/traffic/groups/delays/logs）、selectOutbound/urlTest/clearLogs、
+ * 遥测断线不重启内核、reload 成功与失败恢复、stop 清理。
  */
 class MihomoEngineTest {
     private data class StartCall(
@@ -54,7 +51,7 @@ class MihomoEngineTest {
         var failNextStart = false
 
         @Volatile
-        var api: FakeClashApi? = null
+        var api: FakeHttpServer? = null
 
         override fun start(
             configYaml: String,
@@ -69,7 +66,10 @@ class MihomoEngineTest {
                 return "invalid mihomo config"
             }
             return try {
-                api = FakeClashApi(controllerAddr)
+                val port = controllerAddr.substringAfterLast(':').toInt()
+                val server = FakeHttpServer(port)
+                server.responder = { request -> clashRoute(request) }
+                api = server
                 null
             } catch (t: Throwable) {
                 "fake api bind failed: ${t.message}"
@@ -78,7 +78,7 @@ class MihomoEngineTest {
 
         override fun stop(): String? {
             stopCalls.incrementAndGet()
-            api?.close()
+            runCatching { api?.close() }
             api = null
             return null
         }
@@ -121,74 +121,44 @@ class MihomoEngineTest {
         override fun underlyingNetwork(): HostNetwork? = null
     }
 
-    private class FakeClashApi private constructor(
-        private val server: HttpServer,
-        private val executor: java.util.concurrent.ExecutorService,
-    ) : Closeable {
-        data class Recorded(val method: String, val uri: String, val auth: String?, val body: String)
-
-        val requests = CopyOnWriteArrayList<Recorded>()
-
-        companion object {
-            fun bind(controllerAddr: String): FakeClashApi {
-                val port = controllerAddr.substringAfterLast(':').toInt()
-                val executor = Executors.newCachedThreadPool()
-                val server = HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
-                val api = FakeClashApi(server, executor)
-                server.createContext("/") { exchange ->
-                    val body = exchange.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val recorded = Recorded(
-                        method = exchange.requestMethod,
-                        uri = exchange.requestURI.toString(),
-                        auth = exchange.requestHeaders.getFirst("Authorization"),
-                        body = body,
-                    )
-                    api.requests += recorded
-                    val (code, text) = api.respond(recorded)
-                    val bytes = text.toByteArray(Charsets.UTF_8)
-                    exchange.responseHeaders.add("Content-Type", "application/json")
-                    exchange.sendResponseHeaders(code, bytes.size.toLong())
-                    exchange.responseBody.use { it.write(bytes) }
-                }
-                server.executor = executor
-                server.start()
-                return api
-            }
-        }
-
-        private fun respond(request: Recorded): Pair<Int, String> {
-            val path = request.uri.substringBefore('?')
+    companion object {
+        private fun clashRoute(request: FakeHttpRequest): FakeHttpResponse {
+            val path = request.path.substringBefore('?')
             return when {
-                request.method == "GET" && path == "/version" -> 200 to "{\"version\":\"v1.19.0\",\"meta\":true}"
-                request.method == "GET" && path == "/traffic" -> 200 to "{\"up\":5,\"down\":6}\n"
-                request.method == "GET" && path == "/logs" -> 200 to "{\"type\":\"info\",\"payload\":\"hello-mihomo\"}\n"
-                request.method == "GET" && path == "/connections" ->
-                    200 to """
+                request.method == "GET" && path == "/version" ->
+                    FakeHttpResponse(200, "{\"version\":\"v1.19.0\",\"meta\":true}")
+                request.method == "GET" && path == "/traffic" ->
+                    FakeHttpResponse(200, "{\"up\":5,\"down\":6}\n")
+                request.method == "GET" && path == "/logs" ->
+                    FakeHttpResponse(200, "{\"type\":\"info\",\"payload\":\"hello-mihomo\"}\n")
+                request.method == "GET" && path == "/connections" -> FakeHttpResponse(
+                    200,
+                    """
                         {"uploadTotal":100,"downloadTotal":200,"memory":300,"connections":[{
                           "id":"c1","metadata":{"network":"tcp","type":"TUN","sourceIP":"172.19.0.2","sourcePort":"1111",
                             "destinationIP":"1.1.1.1","destinationPort":"443","host":"example.com","inboundName":"DEFAULT-TUN"},
                           "upload":10,"download":20,"start":"2026-12-27T04:00:00Z","chains":["p_exit"],"rule":"Match","rulePayload":""
                         }]}
-                    """.trimIndent()
-                request.method == "GET" && path == "/proxies" ->
-                    200 to """
+                    """.trimIndent(),
+                )
+                request.method == "GET" && path == "/proxies" -> FakeHttpResponse(
+                    200,
+                    """
                         {"proxies":{
                           "GLOBAL":{"type":"Selector","now":"p_exit","all":["p_exit","g_sel"],"history":[]},
                           "g_sel":{"type":"Selector","now":"p_exit","all":["p_exit"],"history":[]},
                           "p_exit":{"type":"Vless","history":[{"time":"2026-12-27T04:00:00Z","delay":88}]}
                         }}
-                    """.trimIndent()
-                request.method == "PUT" && path.startsWith("/proxies/") -> 200 to "{}"
-                request.method == "GET" && path.endsWith("/delay") && path.startsWith("/proxies/") -> 200 to "{\"delay\":42}"
-                request.method == "GET" && path.endsWith("/delay") && path.startsWith("/group/") -> 200 to "{\"p_a\":11}"
-                request.method == "DELETE" && path.startsWith("/connections") -> 200 to ""
-                else -> 404 to "{\"message\":\"not found\"}"
+                    """.trimIndent(),
+                )
+                request.method == "PUT" && path.startsWith("/proxies/") -> FakeHttpResponse(200, "{}")
+                request.method == "GET" && path.endsWith("/delay") && path.startsWith("/proxies/") ->
+                    FakeHttpResponse(200, "{\"delay\":42}")
+                request.method == "GET" && path.endsWith("/delay") && path.startsWith("/group/") ->
+                    FakeHttpResponse(200, "{\"p_a\":11}")
+                request.method == "DELETE" && path.startsWith("/connections") -> FakeHttpResponse(200, "")
+                else -> FakeHttpResponse(404, "{\"message\":\"not found\"}")
             }
-        }
-
-        override fun close() {
-            runCatching { server.stop(0) }
-            runCatching { executor.shutdownNow() }
         }
     }
 
@@ -255,7 +225,7 @@ class MihomoEngineTest {
 
             engine.selectOutbound("g_sel", "p_exit")
             val put = bridge.api!!.requests.last { it.method == "PUT" }
-            assertEquals("/proxies/g_sel", put.uri)
+            assertEquals("/proxies/g_sel", put.path)
             assertEquals("{\"name\":\"p_exit\"}", put.body)
 
             engine.urlTest("p_exit", "https://example.com/a?b=c", 2000)

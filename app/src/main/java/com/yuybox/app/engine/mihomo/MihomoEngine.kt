@@ -287,6 +287,7 @@ class MihomoEngine internal constructor(
         client = api
         awaitApiReady(api)
         emit(EngineEvent.LogsCleared)
+        MihomoSession.findTunInterfaceName()?.let { name -> emit(EngineEvent.TunRegistered(name)) }
         startTelemetry(api)
         emitPinned(
             EngineLogLevel.INFO,
