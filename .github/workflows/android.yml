@@ -76,7 +76,7 @@ jobs:
           path: app/libs/libbox.aar
           key: libbox-${{ hashFiles('scripts/build-libbox.sh') }}
 
-      - name: Build sing-box v1.14.11 libbox AAR (single build entry: scripts/build-libbox.sh)
+      - name: Build sing-box v1.14.11 libbox AAR (single entry scripts/build-libbox.sh)
         if: steps.libbox-cache.outputs.cache-hit != 'true'
         run: scripts/build-libbox.sh
 
@@ -105,8 +105,6 @@ jobs:
           YUYBOX_KEYSTORE_PASSWORD: ${{ secrets.YUYBOX_KEYSTORE_PASSWORD }}
           YUYBOX_KEY_ALIAS: ${{ secrets.YUYBOX_KEY_ALIAS }}
           YUYBOX_KEY_PASSWORD: ${{ secrets.YUYBOX_KEY_PASSWORD }}
-          YUYBOX_VERSION_NAME: ${{ env.YUYBOX_VERSION_NAME }}
-          YUYBOX_REQUIRE_RELEASE_SIGNING: ${{ env.YUYBOX_REQUIRE_RELEASE_SIGNING }}
         run: |
           set -euo pipefail
           if [ -n "${YUYBOX_KEYSTORE_BASE64:-}" ]; then

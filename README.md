@@ -226,6 +226,15 @@ Repository（StateFlow，后台线程）
 - 节点「日本大阪」（订阅节点）在规则模式下可连接。
 - 已知未在真机完成的项见 [已知限制](#已知限制)。
 
+## 发版检查清单
+
+每次发版（打 `v*` 标签）时请同步：
+1. 更新 `README.md` 功能/版本说明；
+2. 更新 `FEATURE_MATRIX.md` 的完成度与证据；
+3. 更新 `PROGRESS.md` 的当前状态与实测记录；
+4. 确认 CI 通过（单测 + lint + `scripts/build-libbox.sh` + 签名 Release）；
+5. 下载 Release APK 做覆盖安装验证（保留数据）。
+
 ## 已知限制
 
 - **XHTTP / SplitHTTP 传输**：sing-box 1.14.11 不支持。链接解析会保留节点并标注 `unsupportedReason`，生成配置时明确报错（不会伪装成其他传输）。
