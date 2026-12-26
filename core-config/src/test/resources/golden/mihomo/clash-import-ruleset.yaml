@@ -1,0 +1,89 @@
+mode: "rule"
+log-level: "info"
+ipv6: true
+mixed-port: 2080
+allow-lan: false
+bind-address: "127.0.0.1"
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: "redir-host"
+  nameserver:
+    - "https://1.1.1.1:443/dns-query#g_clashselect"
+  proxy-server-nameserver:
+    - "udp://223.5.5.5:53"
+  default-nameserver:
+    - "udp://223.5.5.5:53"
+proxies:
+  - name: "p_s613f43b14edf38debc3c32c4f1c3433f"
+    server: "198.51.100.21"
+    port: 443
+    type: "vless"
+    uuid: "11111111-2222-3333-4444-555555555555"
+    flow: "xtls-rprx-vision"
+    udp: true
+    tls: true
+    servername: "www.example.com"
+    client-fingerprint: "chrome"
+    reality-opts:
+      public-key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+      short-id: "0123abcd"
+  - name: "p_se87e360c47be3b0182366ffb1fa31ada"
+    server: "198.51.100.22"
+    port: 443
+    type: "trojan"
+    password: "test-password"
+    udp: true
+    tls: true
+    sni: "trojan.example.com"
+    network: "grpc"
+    grpc-opts:
+      grpc-service-name: "svc"
+  - name: "p_sa1f87796a7a237f68fc17be92b8ea670"
+    server: "198.51.100.23"
+    port: 8388
+    type: "ss"
+    cipher: "2022-blake3-aes-128-gcm"
+    password: "MDEyMzQ1Njc4OWFiY2RlZg=="
+    udp: true
+proxy-groups:
+  - name: "g_clashselect"
+    type: "select"
+    proxies:
+      - "p_s613f43b14edf38debc3c32c4f1c3433f"
+      - "p_se87e360c47be3b0182366ffb1fa31ada"
+      - "p_sa1f87796a7a237f68fc17be92b8ea670"
+rules:
+  - "IP-CIDR,0.0.0.0/8,DIRECT,no-resolve"
+  - "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+  - "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
+  - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
+  - "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"
+  - "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
+  - "IP-CIDR,192.0.0.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,192.0.2.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,192.88.99.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"
+  - "IP-CIDR,198.18.0.0/15,DIRECT,no-resolve"
+  - "IP-CIDR,198.51.100.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,203.0.113.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,224.0.0.0/3,DIRECT,no-resolve"
+  - "IP-CIDR6,::/127,DIRECT,no-resolve"
+  - "IP-CIDR6,fc00::/7,DIRECT,no-resolve"
+  - "IP-CIDR6,fe80::/10,DIRECT,no-resolve"
+  - "IP-CIDR6,ff00::/8,DIRECT,no-resolve"
+  - "DOMAIN-SUFFIX,example.com,g_clashselect"
+  - "GEOSITE,cn,DIRECT"
+  - "GEOIP,cn,DIRECT"
+  - "DOMAIN-KEYWORD,ads,REJECT"
+  - "IP-CIDR,198.51.100.0/24,DIRECT"
+  - "MATCH,g_clashselect"
+tun:
+  enable: true
+  stack: "mixed"
+  auto-route: false
+  auto-detect-interface: false
+  mtu: 9000
+  dns-hijack:
+    - "any:53"
+  file-descriptor: 0
