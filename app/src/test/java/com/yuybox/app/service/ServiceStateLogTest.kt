@@ -24,4 +24,19 @@ class ServiceStateLogTest {
         assertTrue(lines.all { it.id > 0L })
         assertTrue(lines[0].id < lines[1].id)
     }
+
+    @Test
+    fun forcedLifecycleLogsSurviveLevelThreshold() {
+        ServiceState.clearLogs()
+        // 只保留 warn 及以上级别（sing-box: 3=warn），info(4) 普通日志会被过滤。
+        ServiceState.configureLogs(maxLines = 100, level = ServiceState.LEVEL_WARN)
+        ServiceState.appendLogs(listOf(LogLine(time = 1L, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "kernel-info")))
+        ServiceState.appendLogs(
+            listOf(LogLine(time = 2L, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "reload requested: source=ACTION_RELOAD")),
+            force = true,
+        )
+        val lines = ServiceState.logs.value
+        assertEquals(1, lines.size)
+        assertTrue(lines[0].message.contains("reload requested"))
+    }
 }

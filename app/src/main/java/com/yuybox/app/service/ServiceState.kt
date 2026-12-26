@@ -121,12 +121,14 @@ object ServiceState {
 
     private val logSequence = java.util.concurrent.atomic.AtomicLong(0L)
 
-    fun appendLogs(entries: List<LogLine>) {
+    fun appendLogs(entries: List<LogLine>, force: Boolean = false) {
         if (entries.isEmpty()) return
         synchronized(logLock) {
             for (entry in entries) {
                 // sing-box 级别：0 panic .. 6 trace；阈值越小越严格。
-                if (entry.level <= logLevelThreshold) {
+                // force=true 用于服务生命周期日志（start/reload/tun/重连）：不受内核日志级别过滤，
+                // 否则用户把日志级别调高（如 warn）时导出日志会丢失这些关键事件。
+                if (force || entry.level <= logLevelThreshold) {
                     logBuffer.addLast(if (entry.id == 0L) entry.copy(id = logSequence.incrementAndGet()) else entry)
                     if (logBuffer.size > maxLogLines) logBuffer.removeFirst()
                 }

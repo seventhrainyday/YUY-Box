@@ -247,6 +247,8 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     message = redacted,
                 ),
             ),
+            // 生命周期日志强制保留，不随内核日志级别阈值被过滤。
+            force = true,
         )
     }
 
