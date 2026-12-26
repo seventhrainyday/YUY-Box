@@ -145,7 +145,7 @@ class LinkBuilderTest {
         assertEquals("example.com", reparsed.field(FieldKeys.SNI))
         assertEquals("true", reparsed.field(FieldKeys.INSECURE))
         assertEquals("20000-30000", reparsed.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30", reparsed.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30s", reparsed.field(FieldKeys.HOP_INTERVAL))
         assertEquals("Hysteria", reparsed.name)
     }
 
@@ -163,7 +163,7 @@ class LinkBuilderTest {
         assertEquals("10", reparsed.field(FieldKeys.UP_MBPS))
         assertEquals("100", reparsed.field(FieldKeys.DOWN_MBPS))
         assertEquals("443,1000-2000", reparsed.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30", reparsed.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30s", reparsed.field(FieldKeys.HOP_INTERVAL))
         assertEquals("h3", reparsed.field(FieldKeys.ALPN))
         assertEquals("chrome", reparsed.field(FieldKeys.FINGERPRINT))
         assertEquals("Hysteria2", reparsed.name)
@@ -282,5 +282,52 @@ class LinkBuilderTest {
         assertNull(LinkBuilder.toLink(ProxyProfile(id = "x", type = Protocols.DIRECT, server = "example.com", port = 443)))
         assertNull(LinkBuilder.toLink(ProxyProfile(id = "x", type = Protocols.TROJAN, server = "example.com", port = 443)))
         assertNull(LinkBuilder.toLink(ProxyProfile(id = "x", type = Protocols.TROJAN, server = "", port = 443)))
+    }
+
+    @Test
+    fun auditLinkBuilderExportsCertPin() {
+        val pin = java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 0x11.toByte() })
+        val vless = LinkSupport.newProfile(
+            type = Protocols.VLESS,
+            name = "V",
+            server = "example.com",
+            port = 443,
+            fields = mapOf(
+                FieldKeys.UUID to "11111111-2222-3333-4444-555555555555",
+                FieldKeys.SECURITY to "tls",
+                FieldKeys.CERT_PIN_SHA256 to pin,
+            ),
+        )
+        val link = LinkBuilder.toLink(vless)!!
+        assertTrue(link.contains("pinSHA256="))
+        val reparsed = LinkParser.parseLink(link) as LinkOutcome.Success
+        assertEquals(pin, reparsed.profile.field(FieldKeys.CERT_PIN_SHA256))
+
+        val hy2 = LinkSupport.newProfile(
+            type = Protocols.HYSTERIA2,
+            name = "H",
+            server = "example.com",
+            port = 443,
+            fields = mapOf(FieldKeys.PASSWORD to "test-password", FieldKeys.CERT_PIN_SHA256 to pin),
+        )
+        val hy2Link = LinkBuilder.toLink(hy2)!!
+        assertTrue(hy2Link.contains("pinSHA256="))
+        val hy2Parsed = LinkParser.parseLink(hy2Link) as LinkOutcome.Success
+        assertEquals(pin, hy2Parsed.profile.field(FieldKeys.CERT_PIN_SHA256))
+
+        val vmess = LinkSupport.newProfile(
+            type = Protocols.VMESS,
+            name = "M",
+            server = "example.com",
+            port = 443,
+            fields = mapOf(
+                FieldKeys.UUID to "11111111-2222-3333-4444-555555555555",
+                FieldKeys.TLS to "true",
+                FieldKeys.CERT_PIN_SHA256 to pin,
+            ),
+        )
+        val vmessLink = LinkBuilder.toLink(vmess)!!
+        val vmessParsed = LinkParser.parseLink(vmessLink) as LinkOutcome.Success
+        assertEquals(pin, vmessParsed.profile.field(FieldKeys.CERT_PIN_SHA256))
     }
 }

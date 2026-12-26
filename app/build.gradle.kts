@@ -11,6 +11,14 @@ plugins {
 val releaseKeystore = System.getenv("YUYBOX_KEYSTORE")?.let { File(it) }?.takeIf { it.isFile }
 // 版本号由 tag 注入（CI 设置 YUYBOX_VERSION_NAME，去掉前缀 v）；本地默认 1.0.0。
 val injectedVersionName = System.getenv("YUYBOX_VERSION_NAME")?.trim()?.removePrefix("v")?.takeIf { it.isNotBlank() }
+// versionCode 由版本号派生：major*10000 + minor*100 + patch（1.0.2 -> 10002），保证 tag 发版单调递增。
+fun deriveVersionCode(name: String): Int {
+    val parts = name.removePrefix("v").substringBefore('-').substringBefore('+').split('.')
+        .mapNotNull { it.trim().toIntOrNull() }
+    if (parts.isEmpty()) return 1
+    return parts.getOrElse(0) { 0 } * 10_000 + parts.getOrElse(1) { 0 } * 100 + parts.getOrElse(2) { 0 }
+}
+val effectiveVersionName = injectedVersionName ?: "1.0.0"
 // tag 发布构建必须使用正式签名；未配置签名时直接失败，而不是产出 debug 签名的 release 包。
 // 仅在真正执行 Release 打包任务时检查：同一 tag 构建里的单测/lint 步骤此时还未解密签名，
 // 不能因为它们配置工程就抛错。
@@ -30,8 +38,8 @@ android {
         applicationId = "com.yuybox.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = injectedVersionName ?: "1.0.0"
+        versionCode = deriveVersionCode(effectiveVersionName)
+        versionName = effectiveVersionName
         vectorDrawables.useSupportLibrary = true
         buildConfigField("String", "LIBBOX_VERSION", "\"1.14.11\"")
         // 检查更新只查询本项目仓库；仓库地址在发版前由发布负责人确认。

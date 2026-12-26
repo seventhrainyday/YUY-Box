@@ -90,6 +90,9 @@ object LinkBuilder {
                 put("packetEncoding", JsonPrimitive(profile.field(FieldKeys.PACKET_ENCODING)))
             }
             if (profile.fieldBool(FieldKeys.INSECURE)) put("insecure", JsonPrimitive("true"))
+            if (profile.field(FieldKeys.CERT_PIN_SHA256).isNotBlank()) {
+                put("pcs", JsonPrimitive(profile.field(FieldKeys.CERT_PIN_SHA256)))
+            }
             if (reality) {
                 put("pbk", JsonPrimitive(profile.field(FieldKeys.PUBLIC_KEY)))
                 if (profile.field(FieldKeys.SHORT_ID).isNotBlank()) {
@@ -107,7 +110,7 @@ object LinkBuilder {
         val reality = profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY) == "reality"
         val tls = profile.fieldBool(FieldKeys.TLS) || reality || profile.field(FieldKeys.SECURITY) == "tls"
         val params = ArrayList<Pair<String, String>>()
-        params.add("encryption" to "none")
+        params.add("encryption" to profile.field(FieldKeys.ENCRYPTION, "none").ifBlank { "none" })
         params.add("flow" to profile.field(FieldKeys.FLOW))
         params.add("security" to if (reality) "reality" else if (tls) "tls" else "none")
         if (reality) {
@@ -132,6 +135,7 @@ object LinkBuilder {
         params.add("muxMinStreams" to profile.field(FieldKeys.MUX_MIN_STREAMS))
         params.add("muxPadding" to profile.field(FieldKeys.MUX_PADDING))
         if (profile.fieldBool(FieldKeys.INSECURE)) params.add("allowInsecure" to "1")
+        params.add("pinSHA256" to profile.field(FieldKeys.CERT_PIN_SHA256))
         val base = "vless://${UrlCodec.percentEncode(uuid)}@$authority"
         return assemble(base, buildQuery(params), fragment(profile.name))
     }
@@ -169,6 +173,7 @@ object LinkBuilder {
         params.add("mode" to profile.field(FieldKeys.MODE))
         params.add("headerType" to profile.field(FieldKeys.HEADER_TYPE))
         if (profile.fieldBool(FieldKeys.INSECURE)) params.add("allowInsecure" to "1")
+        params.add("pinSHA256" to profile.field(FieldKeys.CERT_PIN_SHA256))
         val base = "trojan://${UrlCodec.percentEncode(password)}@$authority"
         return assemble(base, buildQuery(params), fragment(profile.name))
     }
@@ -189,6 +194,7 @@ object LinkBuilder {
         params.add("mport" to profile.field(FieldKeys.SERVER_PORTS))
         params.add("hopInterval" to profile.field(FieldKeys.HOP_INTERVAL))
         if (profile.fieldBool(FieldKeys.INSECURE)) params.add("insecure" to "1")
+        params.add("pinSHA256" to profile.field(FieldKeys.CERT_PIN_SHA256))
         return assemble("hysteria://$authority", buildQuery(params), fragment(profile.name))
     }
 
@@ -206,6 +212,7 @@ object LinkBuilder {
         params.add("alpn" to profile.field(FieldKeys.ALPN))
         params.add("fp" to profile.field(FieldKeys.FINGERPRINT))
         if (profile.fieldBool(FieldKeys.INSECURE)) params.add("insecure" to "1")
+        params.add("pinSHA256" to profile.field(FieldKeys.CERT_PIN_SHA256))
         val base = "hysteria2://${UrlCodec.percentEncode(password)}@$authority"
         return assemble(base, buildQuery(params), fragment(profile.name))
     }

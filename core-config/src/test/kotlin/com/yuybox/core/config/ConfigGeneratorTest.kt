@@ -548,16 +548,16 @@ class ConfigGeneratorTest {
         assertEquals("g_grpauto", route["final"]!!.jsonPrimitive.content)
         assertEquals("dns-remote", route["default_domain_resolver"]!!.jsonPrimitive.content)
         val rules = route["rules"]!!.jsonArray
-        // sniff + 无条件 hijack-dns + 4 条用户规则 + FakeIP 豁免 = 7
+        // sniff + 无条件 hijack-dns + FakeIP 豁免（在用户规则之前） + 4 条用户规则 = 7
         assertEquals(7, rules.size)
         assertEquals("sniff", rules[0].jsonObject["action"]!!.jsonPrimitive.content)
         assertEquals("hijack-dns", rules[1].jsonObject["action"]!!.jsonPrimitive.content)
-        assertEquals("g_grpselect2", rules[2].jsonObject["outbound"]!!.jsonPrimitive.content)
-        assertEquals("hijack-dns", rules[4].jsonObject["action"]!!.jsonPrimitive.content)
-        assertTrue(rules[5].jsonObject["invert"]!!.jsonPrimitive.boolean)
-        val fakeRule = rules[6].jsonObject
+        val fakeRule = rules[2].jsonObject
         assertEquals("198.18.0.0/15", fakeRule["ip_cidr"]!!.jsonArray[0].jsonPrimitive.content)
         assertEquals("g_grpauto", fakeRule["outbound"]!!.jsonPrimitive.content)
+        assertEquals("g_grpselect2", rules[3].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals("hijack-dns", rules[5].jsonObject["action"]!!.jsonPrimitive.content)
+        assertTrue(rules[6].jsonObject["invert"]!!.jsonPrimitive.boolean)
         // DNS：IPv6 关闭 -> AAAA 屏蔽 + ipv4_only + 无 inet6_range
         val dns = root["dns"]!!.jsonObject
         assertEquals("ipv4_only", dns["strategy"]!!.jsonPrimitive.content)
@@ -1134,4 +1134,5 @@ class ConfigGeneratorTest {
         val ep = parse(wres)["endpoints"]!!.jsonArray[0].jsonObject
         assertEquals(listOf("172.16.0.2/32", "fd00::2/128"), ep["address"]!!.jsonArray.map { it.jsonPrimitive.content })
     }
+
 }

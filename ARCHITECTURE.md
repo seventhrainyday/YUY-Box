@@ -13,7 +13,7 @@
 | `:core-config` | `com.yuybox.core.config` | sing-box 1.14 配置生成、生成期校验、错误定位、脱敏、日志脱敏 | `core-config/**` |
 | `:core-backup` | `com.yuybox.core.backup` | 备份包模型、本地备份加解密、恢复差异、WebDAV 客户端 | `core-backup/**` |
 | `:app` | `com.yuybox.app` | Android 应用：Room/DataStore、libbox 服务、VpnService、WorkManager、Compose UI、系统集成 | 按子包划分（见下） |
-| `scripts/`、`docs/` | — | 可复现构建脚本、示例、发布与安全文档 | 文档负责人 |
+| `scripts/` | — | 可复现构建脚本 | 文档负责人 |
 
 `:app` 内部包：
 

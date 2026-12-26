@@ -5,6 +5,7 @@ import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -282,7 +283,7 @@ class LinkParserTest {
         assertEquals("example.com", profile.field(FieldKeys.SNI))
         assertEquals("true", profile.field(FieldKeys.INSECURE))
         assertEquals("20000-30000", profile.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30", profile.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30s", profile.field(FieldKeys.HOP_INTERVAL))
     }
 
     @Test
@@ -307,7 +308,7 @@ class LinkParserTest {
         assertEquals("10", profile.field(FieldKeys.UP_MBPS))
         assertEquals("100", profile.field(FieldKeys.DOWN_MBPS))
         assertEquals("443,1000-2000", profile.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30", profile.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30s", profile.field(FieldKeys.HOP_INTERVAL))
         assertEquals("h3", profile.field(FieldKeys.ALPN))
     }
 
@@ -663,5 +664,50 @@ class LinkParserTest {
         val profile = (LinkParser.parseLink("vmess://$encoded", 1) as LinkOutcome.Success).profile
         assertEquals(pin, profile.field(FieldKeys.CERT_PIN_SHA256))
         assertEquals("chrome", profile.field(FieldKeys.FINGERPRINT))
+    }
+
+    @Test
+    fun auditHopIntervalPreservesUnits() {
+        assertEquals("30s", LinkSupport.normalizeHopInterval("30"))
+        assertEquals("30s", LinkSupport.normalizeHopInterval("30s"))
+        assertEquals("30s", LinkSupport.normalizeHopInterval(" 30 S "))
+        assertEquals("500ms", LinkSupport.normalizeHopInterval("500ms"))
+        assertEquals("2m", LinkSupport.normalizeHopInterval("2m"))
+        assertEquals("1h", LinkSupport.normalizeHopInterval("1h"))
+        assertEquals("1.5s", LinkSupport.normalizeHopInterval("1.50s"))
+        assertNull(LinkSupport.normalizeHopInterval("abc"))
+        assertNull(LinkSupport.normalizeHopInterval(""))
+    }
+
+    @Test
+    fun auditHeaderTypeHttpAndVlessEncryptionMarkedUnsupported() {
+        val vless = success(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443" +
+                "?security=tls&type=tcp&headerType=http&encryption=mlkem768x25519plus#V",
+        )
+        assertEquals("http", vless.field(FieldKeys.HEADER_TYPE))
+        assertNotNull(vless.unsupportedReason)
+        assertTrue(vless.unsupportedReason!!.contains("headerType=http"))
+        assertTrue(vless.unsupportedReason!!.contains("encryption=mlkem768x25519plus"))
+        assertEquals("mlkem768x25519plus", vless.field(FieldKeys.ENCRYPTION))
+
+        val plain = success("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&encryption=none#V")
+        assertNull(plain.unsupportedReason)
+    }
+
+    @Test
+    fun auditCertPinHexAndColonConvertedToBase64() {
+        val hex = "a".repeat(64)
+        val expected = java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 0xaa.toByte() })
+        val fromHex = success(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&pinSHA256=$hex#V",
+        )
+        assertEquals(expected, fromHex.field(FieldKeys.CERT_PIN_SHA256))
+
+        val colon = "aa:" + "AA:".repeat(30) + "AA"
+        val fromColon = success(
+            "trojan://test-password@example.com:443?security=tls&pinSHA256=${java.net.URLEncoder.encode(colon, "UTF-8")}#T",
+        )
+        assertEquals(expected, fromColon.field(FieldKeys.CERT_PIN_SHA256))
     }
 }

@@ -524,7 +524,12 @@ object SubscriptionParser {
             tlsEnabled -> "tls"
             else -> "none"
         }
-        val unsupported = applySingboxTransport(obj, fields, "VLESS")
+        var unsupported = applySingboxTransport(obj, fields, "VLESS")
+        val encryption = obj.text("encryption")?.trim().orEmpty()
+        if (encryption.isNotEmpty() && !encryption.equals("none", ignoreCase = true)) {
+            fields[FieldKeys.ENCRYPTION] = encryption
+            unsupported = appendReason(unsupported, "VLESS encryption=$encryption 不受 sing-box 1.14.11 支持，节点已保留但无法连接")
+        }
         return LinkSupport.newProfile(Protocols.VLESS, name, server, port, fields, unsupported)
     }
 
@@ -903,6 +908,11 @@ object SubscriptionParser {
                     else -> "none"
                 }
                 unsupported = applyClashTransport(map, fields, "VLESS")
+                val encryption = map.text("encryption").trim()
+                if (encryption.isNotEmpty() && !encryption.equals("none", ignoreCase = true)) {
+                    fields[FieldKeys.ENCRYPTION] = encryption
+                    unsupported = appendReason(unsupported, "VLESS encryption=$encryption 不受 sing-box 1.14.11 支持，节点已保留但无法连接")
+                }
                 Protocols.VLESS
             }
 

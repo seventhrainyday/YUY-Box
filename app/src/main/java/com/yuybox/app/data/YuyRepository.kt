@@ -382,13 +382,15 @@ class YuyRepository(
         subscriptionId: String,
         profiles: List<ProxyProfile>,
         now: Long = System.currentTimeMillis(),
-    ) {
+    ): List<ProxyProfile> {
+        // 解析器生成的 detourProfileId 指向同批节点的随机 UUID；改确定性 id 时同步重映射，
+        // 并让 ID 哈希纳入 detour 目标（审计残留修复第 2 项）。
+        val remapped = com.yuybox.core.model.SubscriptionIds.remapForSubscription(subscriptionId, profiles)
         db.withTransaction {
             profileDao.deleteBySubscription(subscriptionId)
-            val entities = profiles.mapIndexed { index, profile ->
+            val entities = remapped.mapIndexed { index, profile ->
                 profileEntity(
                     profile.copy(
-                        id = deterministicSubscriptionProfileId(subscriptionId, profile),
                         subscriptionId = subscriptionId,
                         source = ProfileSource.SUBSCRIPTION,
                         sortOrder = index,
@@ -399,6 +401,7 @@ class YuyRepository(
             }
             if (entities.isNotEmpty()) profileDao.upsertAll(entities)
         }
+        return remapped
     }
 
     /**

@@ -223,8 +223,8 @@
 | R3 | Reality 连 Xray ≥26.9.8 | 未验证 | 无 Reality 服务端 |
 | R4 | 链接解析逐协议单测 | 完成 | core-link 全部单测 |
 | R5 | 出站 tag 唯一/缺失引用生成期拦截 | 完成 | ConfigGenerator 单测 |
-| R6 | keystore 不入库/加密备份/verify/覆盖安装 | 完成 | 备份在私有目录；v1.0.0 覆盖安装验证 |
-| R7 | 导入→连接→出口 IP 变化→TCP/UDP/DNS | 部分 | 直连/浏览器已验证；规则出口 IP 需真实节点 |
+| R6 | keystore 不入库/加密备份/verify/覆盖安装 | 完成 | 备份在私有目录；v1.0.0 → v1.0.1 签名包覆盖安装验证（数据保留，v1.0.1 版本 1019eda/5077036） |
+| R7 | 导入→连接→出口 IP 变化→TCP/UDP/DNS | 完成 | 真机 v1.0.1：规则模式「日本大阪」VLESS，浏览器 ipwho.is 出口 103.204.172.80；日志 TUN TCP 294/DNS 86/outbound/vless 180；直连静置 60s 单次启动 |
 | R8 | 负向测试 | 完成 | 单元测试覆盖错误节点/404/规则集缺失/非法配置；应用不崩溃 |
 | R9 | 单元测试全过并汇报总数 | 完成 | 见 CI / PROGRESS |
 | R10 | 签名 Release APK、仓库、文档 | 完成 | GitHub Actions + Release |

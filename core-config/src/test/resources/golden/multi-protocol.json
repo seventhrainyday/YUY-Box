@@ -359,6 +359,14 @@
                 "action": "hijack-dns"
             },
             {
+                "ip_cidr": [
+                    "198.18.0.0/15",
+                    "fc00::/18"
+                ],
+                "action": "route",
+                "outbound": "g_grpauto"
+            },
+            {
                 "domain_suffix": [
                     "example.org"
                 ],
@@ -385,14 +393,6 @@
                 "invert": true,
                 "action": "route",
                 "outbound": "direct"
-            },
-            {
-                "ip_cidr": [
-                    "198.18.0.0/15",
-                    "fc00::/18"
-                ],
-                "action": "route",
-                "outbound": "g_grpauto"
             }
         ],
         "final": "g_grpauto",

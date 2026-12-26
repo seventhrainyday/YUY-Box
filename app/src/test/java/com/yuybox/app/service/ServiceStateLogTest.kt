@@ -1,5 +1,6 @@
 package com.yuybox.app.service
 
+import com.yuybox.core.model.LogLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -73,5 +74,51 @@ class ServiceStateLogTest {
         // 用户手动清空：全部清除
         ServiceState.clearLogs()
         assertTrue(ServiceState.logs.value.isEmpty())
+    }
+
+    @Test
+    fun timestampsAreStrictlyIncreasingWithinAndAcrossBatches() {
+        ServiceState.clearLogs()
+        ServiceState.configureLogs(maxLines = 100, level = ServiceState.LEVEL_TRACE)
+        val same = 1700000000000L
+        ServiceState.appendLogs(
+            listOf(
+                LogLine(time = same, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "a"),
+                LogLine(time = same, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "b"),
+                LogLine(time = same, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "c"),
+            ),
+        )
+        ServiceState.appendLogs(listOf(LogLine(time = same - 100, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "d")))
+        val times = ServiceState.logs.value.map { it.time }
+        assertEquals(listOf("a", "b", "c", "d"), ServiceState.logs.value.map { it.message })
+        assertTrue(times.zipWithNext().all { (a, b) -> b > a })
+    }
+
+    @Test
+    fun pinnedLinesHaveUpperBound() {
+        ServiceState.clearLogs()
+        ServiceState.configureLogs(maxLines = 2000, level = ServiceState.LEVEL_TRACE)
+        repeat(ServiceState.MAX_PINNED_LINES + 50) { index ->
+            ServiceState.appendLogs(
+                listOf(LogLine(time = 1L, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "lifecycle-$index")),
+                force = true,
+            )
+        }
+        val pinned = ServiceState.logs.value.filter { it.pinned }
+        assertEquals(ServiceState.MAX_PINNED_LINES, pinned.size)
+        assertEquals("lifecycle-50", pinned.first().message)
+        assertEquals("lifecycle-249", pinned.last().message)
+    }
+
+    @Test
+    fun applyLogLevelTakesEffectImmediately() {
+        ServiceState.clearLogs()
+        ServiceState.applyLogLevel(LogLevel.WARN, 100)
+        ServiceState.appendLogs(listOf(LogLine(time = 1L, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "info-hidden")))
+        assertTrue(ServiceState.logs.value.isEmpty())
+        ServiceState.applyLogLevel(LogLevel.DEBUG, 100)
+        ServiceState.appendLogs(listOf(LogLine(time = 2L, level = ServiceState.LEVEL_DEBUG, levelName = "DEBUG", message = "debug-visible")))
+        assertEquals(1, ServiceState.logs.value.size)
+        assertEquals("debug-visible", ServiceState.logs.value.single().message)
     }
 }

@@ -142,8 +142,8 @@ class SubscriptionManager(
             val before = repository.snapshotProfiles()
             val selectedId = settingsRepository.current().selectedProfileId
             val selectedBelongedToThisSub = before.any { it.id == selectedId && it.subscriptionId == sub.id }
-            repository.replaceSubscriptionProfiles(sub.id, outcome.profiles, now)
-            val newIds = outcome.profiles.map { repository.deterministicSubscriptionProfileId(sub.id, it) }
+            val remapped = repository.replaceSubscriptionProfiles(sub.id, outcome.profiles, now)
+            val newIds = remapped.map { it.id }
             if (selectedBelongedToThisSub && selectedId !in newIds) {
                 settingsRepository.update { it.copy(selectedProfileId = newIds.firstOrNull()) }
             }

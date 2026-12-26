@@ -30,6 +30,14 @@ fi
 export ANDROID_HOME="${ANDROID_HOME:?set ANDROID_HOME}"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export PATH="$JAVA_HOME/bin:$PATH"
+# 版本注入：优先 YUYBOX_VERSION_NAME，其次当前 git tag（v1.2.3 -> 1.2.3）；都没有则使用默认 1.0.0。
+if [ -z "${YUYBOX_VERSION_NAME:-}" ]; then
+  TAG="$(git describe --tags --exact-match 2>/dev/null || true)"
+  if [ -n "$TAG" ]; then
+    export YUYBOX_VERSION_NAME="${TAG#v}"
+  fi
+fi
+echo "YUYBOX_VERSION_NAME=${YUYBOX_VERSION_NAME:-<default 1.0.0>}"
 ./gradlew --no-daemon clean :app:assembleRelease
 APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
 OUT="$ROOT/app/build/outputs/apk/release"

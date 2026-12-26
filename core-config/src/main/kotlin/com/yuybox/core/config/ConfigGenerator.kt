@@ -933,6 +933,18 @@ private class Generator(private val request: ConfigRequest) {
             put("protocol", "dns")
             put("action", "hijack-dns")
         }
+        // FakeIP 段（198.18.0.0/15、fc00::/18）豁免必须放在用户规则之前（规则/全局模式都要）：
+        // 否则用户 IP/CIDR 或 ip_is_private 规则会先命中假 IP，导致域名分流失效。
+        if (!isDirectMode && settings.dns.fakeIp) {
+            jsonRules += buildJsonObject {
+                putJsonArray("ip_cidr") {
+                    add(JsonPrimitive("198.18.0.0/15"))
+                    add(JsonPrimitive("fc00::/18"))
+                }
+                put("action", "route")
+                put("outbound", finalTag.ifBlank { "direct" })
+            }
+        }
         if (isRuleMode) {
             for ((ruleIndex, rule) in routeRules.withIndex()) {
                 val path = "rules[$ruleIndex]"
@@ -947,18 +959,6 @@ private class Generator(private val request: ConfigRequest) {
                 if (rule.invert) inverted["invert"] = JsonPrimitive(true)
                 for ((key, value) in actionObject(action)) inverted[key] = value
                 jsonRules += JsonObject(inverted)
-            }
-        }
-        // FakeIP 段（198.18.0.0/15、fc00::/18）在 bypassLan 之前显式豁免（规则/全局模式都要）：
-        // 否则 ip_is_private 会命中假 IP（尤其 IPv6 fc00::/18 属于 ULA）并直连，导致域名分流失效。
-        if (!isDirectMode && settings.dns.fakeIp) {
-            jsonRules += buildJsonObject {
-                putJsonArray("ip_cidr") {
-                    add(JsonPrimitive("198.18.0.0/15"))
-                    add(JsonPrimitive("fc00::/18"))
-                }
-                put("action", "route")
-                put("outbound", finalTag.ifBlank { "direct" })
             }
         }
         // bypassLan 在全局/规则模式都生效（GLOBAL 下属于内置安全语义，不是用户规则）。

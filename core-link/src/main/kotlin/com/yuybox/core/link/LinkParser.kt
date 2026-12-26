@@ -456,7 +456,7 @@ object LinkParser {
         putField(fields, FieldKeys.MUX_MIN_STREAMS, queryValue(query, "muxMinStreams", "mux_min_streams"))
         putField(fields, FieldKeys.MUX_PADDING, queryValue(query, "muxPadding", "mux_padding"))
 
-        val unsupported = LinkSupport.applyTransportFields(
+        val transportUnsupported = LinkSupport.applyTransportFields(
             fields = fields,
             network = network,
             host = queryValue(query, "host"),
@@ -466,13 +466,22 @@ object LinkParser {
             headerType = queryValue(query, "headerType", "header_type", "header-type"),
             displayName = "VLESS",
         )
+        val encryption = queryValue(query, "encryption")?.trim().orEmpty()
+        val reasons = ArrayList<String>()
+        transportUnsupported?.let { reasons += it }
+        if (encryption.isNotEmpty() && !encryption.equals("none", ignoreCase = true)) {
+            fields[FieldKeys.ENCRYPTION] = encryption
+            reasons += "VLESS encryption=$encryption 不受 sing-box 1.14.11 支持，节点已保留但无法连接"
+        }
+        LinkSupport.normalizeCertPin(queryValue(query, "pinSHA256", "pin-sha256", "pin_sha256", "pinsha256", "pcs"))
+            ?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
         return LinkSupport.newProfile(
             type = Protocols.VLESS,
             name = pickName(null, link.fragment, link.server, link.port),
             server = link.server,
             port = link.port,
             fields = fields,
-            unsupportedReason = unsupported,
+            unsupportedReason = reasons.joinToString("；").ifBlank { null },
         )
     }
 
@@ -518,6 +527,8 @@ object LinkParser {
             headerType = queryValue(query, "headerType", "header_type", "header-type"),
             displayName = "Trojan",
         )
+        LinkSupport.normalizeCertPin(queryValue(query, "pinSHA256", "pin-sha256", "pin_sha256", "pinsha256", "pcs"))
+            ?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
         return LinkSupport.newProfile(
             type = Protocols.TROJAN,
             name = pickName(null, link.fragment, link.server, link.port),

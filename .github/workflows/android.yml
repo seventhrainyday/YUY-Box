@@ -123,15 +123,22 @@ jobs:
             echo "build_type=debug" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Assert tag version equals built VERSION_NAME
+      - name: Assert tag version equals built VERSION_NAME and VERSION_CODE
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           BUILD_CONFIG="$(find app/build/generated/source/buildConfig/release -name BuildConfig.java | head -1)"
           ACTUAL="$(sed -n 's/.*String VERSION_NAME = "\([^"]*\)".*/\1/p' "$BUILD_CONFIG")"
-          echo "tag version: ${TAG_VERSION} / VERSION_NAME: ${ACTUAL}"
+          ACTUAL_CODE="$(sed -n 's/.*int VERSION_CODE = \([0-9][0-9]*\);.*/\1/p' "$BUILD_CONFIG")"
+          IFS=. read -r MAJOR MINOR PATCH <<< "${TAG_VERSION}"
+          EXPECTED_CODE="$((10#${MAJOR:-0} * 10000 + 10#${MINOR:-0} * 100 + 10#${PATCH:-0}))"
+          echo "tag version: ${TAG_VERSION} / VERSION_NAME: ${ACTUAL} / VERSION_CODE: ${ACTUAL_CODE} (expected ${EXPECTED_CODE})"
           if [ "$ACTUAL" != "${TAG_VERSION}" ]; then
             echo "::error::Tag ${TAG_VERSION} does not match built VERSION_NAME ${ACTUAL}"
+            exit 1
+          fi
+          if [ "$ACTUAL_CODE" != "${EXPECTED_CODE}" ]; then
+            echo "::error::VERSION_CODE ${ACTUAL_CODE} != derived ${EXPECTED_CODE} (major*10000+minor*100+patch)"
             exit 1
           fi
 

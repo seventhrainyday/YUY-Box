@@ -43,6 +43,7 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
@@ -50,6 +51,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
@@ -71,6 +73,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.yuybox.app.data.DeepLinkAction
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.R
 import com.yuybox.app.service.ConnectionStatus
@@ -89,6 +92,7 @@ import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.YuyBoxTheme
+import com.yuybox.app.ui.theme.formatBytes
 import com.yuybox.app.ui.theme.formatSpeed
 import com.yuybox.app.ui.theme.tr
 import kotlinx.coroutines.launch
@@ -139,7 +143,75 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
             ui.locked -> LockScreen(ui, viewModel)
             else -> MainScaffold(ui, viewModel)
         }
+        ui.pendingDeepLink?.let { action ->
+            DeepLinkConfirmDialog(
+                action = action,
+                locked = ui.locked || (ui.settings.appLockEnabled && !ui.settingsLoaded),
+                onConfirm = { viewModel.confirmDeepLink() },
+                onDismiss = { viewModel.cancelDeepLink() },
+            )
+        }
     }
+}
+
+/** 深链接确认弹窗：有副作用的链接必须由用户明确确认后才执行。 */
+@Composable
+private fun DeepLinkConfirmDialog(
+    action: DeepLinkAction,
+    locked: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val title = when (action.kind) {
+        DeepLinkAction.Kind.TOGGLE -> tr("确认切换连接状态？", "Confirm toggle connection?")
+        DeepLinkAction.Kind.ON -> tr("确认连接 VPN？", "Confirm connect VPN?")
+        DeepLinkAction.Kind.OFF -> tr("确认断开 VPN？", "Confirm disconnect VPN?")
+        DeepLinkAction.Kind.IMPORT -> tr("确认导入节点？", "Confirm import profiles?")
+        DeepLinkAction.Kind.SUBSCRIPTION -> tr("确认添加订阅？", "Confirm add subscription?")
+        DeepLinkAction.Kind.PROFILE -> tr("确认切换到该节点？", "Confirm switch profile?")
+        else -> tr("确认执行操作？", "Confirm action?")
+    }
+    val detail = when (action.kind) {
+        DeepLinkAction.Kind.IMPORT -> action.url ?: action.text ?: ""
+        DeepLinkAction.Kind.SUBSCRIPTION -> action.url ?: ""
+        DeepLinkAction.Kind.PROFILE -> action.profileId ?: ""
+        else -> ""
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column {
+                Text(
+                    tr(
+                        "外部链接请求执行以下操作。只有点击「确认」后才会执行；取消不会做任何改动。",
+                        "An external link requests this action. It runs only after you tap Confirm; Cancel changes nothing.",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (detail.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        detail.take(200),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (locked) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        tr("应用锁未解锁：解锁前不会执行该操作。", "App is locked: the action will not run until unlocked."),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm, enabled = !locked) { Text(tr("确认", "Confirm")) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
+    )
 }
 
 @Composable
@@ -421,7 +493,7 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
                     )
                     if (connected) {
                         Text(
-                            text = "↑ ${formatSpeed(traffic.uplinkBps)}  ↓ ${formatSpeed(traffic.downlinkBps)}  ·  ${tr("会话", "Session")} ${formatSpeed(traffic.uploadTotal + traffic.downloadTotal)}",
+                            text = "↑ ${formatSpeed(traffic.uplinkBps)}  ↓ ${formatSpeed(traffic.downlinkBps)}  ·  ${tr("会话", "Session")} ${formatBytes(traffic.uploadTotal + traffic.downloadTotal)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = scheme.onSurfaceVariant,
                             maxLines = 1,

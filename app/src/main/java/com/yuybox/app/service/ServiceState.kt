@@ -1,5 +1,6 @@
 package com.yuybox.app.service
 
+import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.ArrayDeque
@@ -87,6 +88,7 @@ data class ExitIpInfo(
  */
 object ServiceState {
     const val MAX_LOG_LINES = 2000
+    const val MAX_PINNED_LINES = 200
 
     val status = MutableStateFlow(ConnectionStatus.STOPPED)
     val error = MutableStateFlow<String?>(null)
@@ -107,18 +109,36 @@ object ServiceState {
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<LogLine>()
+    /** 最近一条已追加日志的时间戳，保证批内/跨批时间戳严格递增、顺序稳定。 */
+    private var lastLogTime: Long = 0L
     @Volatile
     private var maxLogLines: Int = MAX_LOG_LINES
     @Volatile
     private var logLevelThreshold: Int = LEVEL_INFO
+    /** 生命周期日志（pinned）数量上限，防止长期运行时只增不减。 */
+    private val maxPinnedLines: Int = MAX_PINNED_LINES
 
     fun configureLogs(maxLines: Int, level: Int) {
         synchronized(logLock) {
             maxLogLines = maxLines.coerceIn(100, 10_000)
             logLevelThreshold = level
-            while (logBuffer.size > maxLogLines) logBuffer.removeFirst()
+            enforceBoundsLocked()
             logs.value = logBuffer.toList()
         }
+    }
+
+    /** 日志级别配置到显示阈值的映射（服务与运行中设置变更共用）。 */
+    fun thresholdFor(level: LogLevel): Int = when (level.wire) {
+        "error" -> LEVEL_ERROR
+        "warn" -> LEVEL_WARN
+        "info" -> LEVEL_INFO
+        "debug" -> LEVEL_DEBUG
+        else -> LEVEL_INFO
+    }
+
+    /** 运行中修改日志级别时立即生效，无需 reload。 */
+    fun applyLogLevel(level: LogLevel, maxLines: Int) {
+        configureLogs(maxLines, thresholdFor(level))
     }
 
     private val logSequence = java.util.concurrent.atomic.AtomicLong(0L)
@@ -132,22 +152,14 @@ object ServiceState {
                 // 并且淘汰时优先保留，避免被大量内核日志挤出 2000 行缓冲（否则导出日志无法核对
                 // “started 只出现一次 / tun 名不变 / reload 次数”）。
                 if (force || entry.level <= logLevelThreshold) {
+                    // 批内/跨批时间戳严格递增：同一毫秒的多条日志按顺序 +1ms，保证排序稳定。
+                    val monotonicTime = if (entry.time <= lastLogTime) lastLogTime + 1 else entry.time
+                    lastLogTime = monotonicTime
                     val line = (if (entry.id == 0L) entry.copy(id = logSequence.incrementAndGet()) else entry)
+                        .copy(time = monotonicTime)
                         .let { if (force) it.copy(pinned = true) else it }
                     logBuffer.addLast(line)
-                    while (logBuffer.size > maxLogLines) {
-                        // 优先淘汰最早的非 pinned 行（java.util.ArrayDeque 没有 removeAt，用迭代器）。
-                        var removed = false
-                        val iterator = logBuffer.iterator()
-                        while (iterator.hasNext()) {
-                            if (!iterator.next().pinned) {
-                                iterator.remove()
-                                removed = true
-                                break
-                            }
-                        }
-                        if (!removed) logBuffer.removeFirst()
-                    }
+                    enforceBoundsLocked()
                 }
             }
             logs.value = logBuffer.toList()
@@ -168,8 +180,40 @@ object ServiceState {
                 logBuffer.addAll(kept)
             } else {
                 logBuffer.clear()
+                lastLogTime = 0L
             }
+            enforceBoundsLocked()
             logs.value = logBuffer.toList()
+        }
+    }
+
+    /** 淘汰策略：总行数上限 + pinned 上限；优先淘汰最旧非 pinned 行。 */
+    private fun enforceBoundsLocked() {
+        while (logBuffer.size > maxLogLines) {
+            var removed = false
+            val iterator = logBuffer.iterator()
+            while (iterator.hasNext()) {
+                if (!iterator.next().pinned) {
+                    iterator.remove()
+                    removed = true
+                    break
+                }
+            }
+            if (!removed) logBuffer.removeFirst()
+        }
+        var pinnedCount = logBuffer.count { it.pinned }
+        while (pinnedCount > maxPinnedLines) {
+            var removed = false
+            val iterator = logBuffer.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().pinned) {
+                    iterator.remove()
+                    removed = true
+                    pinnedCount -= 1
+                    break
+                }
+            }
+            if (!removed) break
         }
     }
 

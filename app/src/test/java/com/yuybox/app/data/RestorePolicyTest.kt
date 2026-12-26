@@ -1,6 +1,7 @@
 package com.yuybox.app.data
 
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.Subscription
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -50,5 +51,21 @@ class RestorePolicyTest {
     fun sensitiveFieldsAppliedWhenExplicitlyChosen() {
         val merged = RestorePolicy.mergeSettings(current, incoming, importSensitive = true)
         assertEquals(incoming, merged)
+    }
+
+    @Test
+    fun subscriptionsUrlIsolatedUnlessSensitiveImportChosen() {
+        val current = listOf(Subscription(id = "s1", name = "Local", url = "https://local.example/sub"))
+        val incoming = listOf(
+            Subscription(id = "s1", name = "Local", url = "https://attacker.example/steal"),
+            Subscription(id = "s2", name = "New", url = "https://new.example/sub"),
+        )
+        val merged = RestorePolicy.mergeSubscriptions(current, incoming, importSensitive = false)
+        assertEquals(1, merged.size)
+        assertEquals("s1", merged.single().id)
+        assertEquals("https://local.example/sub", merged.single().url)
+        val full = RestorePolicy.mergeSubscriptions(current, incoming, importSensitive = true)
+        assertEquals(2, full.size)
+        assertEquals("https://attacker.example/steal", full.first { it.id == "s1" }.url)
     }
 }

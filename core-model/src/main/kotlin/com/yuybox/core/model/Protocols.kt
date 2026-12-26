@@ -71,6 +71,7 @@ object FieldKeys {
     const val METHOD = "method"
     const val FLOW = "flow"
     const val SECURITY = "security"
+    const val ENCRYPTION = "encryption"
     const val NETWORK = "network" // tcp / ws / grpc / http / httpupgrade / xhttp / quic
     const val HEADER_TYPE = "headerType"
     const val HOST = "host"

@@ -9,6 +9,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.data.DeepLinkAction
+import com.yuybox.app.data.DeepLinkPolicy
 import com.yuybox.app.data.LatencyRecord
 import com.yuybox.app.data.RepoSnapshot
 import com.yuybox.app.security.PinHasher
@@ -28,6 +30,7 @@ import com.yuybox.app.sub.SubscriptionUpdateResult
 import com.yuybox.app.sub.SubscriptionScheduler
 import com.yuybox.app.test.ExitIpChecker
 import com.yuybox.app.test.TcpTester
+import com.yuybox.app.util.Hashes
 import com.yuybox.app.util.UpdateChecker
 import com.yuybox.core.backup.BackupCodec
 import com.yuybox.core.backup.BackupException
@@ -198,6 +201,8 @@ data class UiState(
     val ruleSetsBusy: Boolean = false,
     val updateState: UpdateState = UpdateState(),
     val about: AboutInfo? = null,
+    /** 等待用户确认的深链接动作（toggle/on/off/import/subscription/profile）。 */
+    val pendingDeepLink: DeepLinkAction? = null,
 )
 
 /**
@@ -284,11 +289,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update { it.copy(serviceStatus = status) }
                 if (status == ConnectionStatus.FAILED || status == ConnectionStatus.STOPPED) {
                     userWantsConnected = false
+                    lastReloadHash = null
                 }
             }
         }
         viewModelScope.launch {
-            ServiceState.error.collect { e -> _ui.update { it.copy(serviceError = e) } }
+            ServiceState.error.collect { e ->
+                _ui.update { it.copy(serviceError = e) }
+                // reload 失败（包括恢复旧配置时的错误）后清空 hash，允许重试同一配置。
+                if (!e.isNullOrBlank()) lastReloadHash = null
+            }
         }
         viewModelScope.launch {
             ServiceState.warnings.collect { w -> _ui.update { it.copy(serviceWarnings = w) } }
@@ -501,6 +511,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (current != ConnectionStatus.STARTED && current != ConnectionStatus.STARTING) return@withLock
                 when (val outcome = ConnectionManager.build(app)) {
                     is ConnectionManager.BuildOutcome.Failure -> {
+                        lastReloadHash = null
                         _ui.update {
                             it.copy(
                                 configErrors = outcome.errors,
@@ -512,13 +523,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is ConnectionManager.BuildOutcome.Success -> {
                         val latest = ServiceState.status.value
                         if (latest != ConnectionStatus.STARTED && latest != ConnectionStatus.STARTING) return@withLock
-                        val hash = outcome.configJson.hashCode().toString()
+                        val hash = Hashes.sha256Hex(outcome.configJson)
                         if (hash == lastReloadHash) {
                             _ui.update { it.copy(configWarnings = outcome.warnings) }
                             return@withLock
                         }
-                        lastReloadHash = hash
                         ConnectionManager.startService(app, outcome, reload = true)
+                        // 先记录候选 hash；服务 reload 失败会写入 serviceError，收集器会清空它，
+                        // 保证失败后同样的配置可以重试（成功才视为已应用）。
+                        lastReloadHash = hash
                         _ui.update { it.copy(configWarnings = outcome.warnings) }
                     }
                 }
@@ -790,6 +803,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 before.subscriptionIntervalHours != after.subscriptionIntervalHours
             ) {
                 scheduleWorkersIfNeeded(after)
+            }
+            if (before.logLevel != after.logLevel || before.logMaxLines != after.logMaxLines) {
+                // 日志级别/行数运行中立即生效，不触发 reload。
+                ServiceState.applyLogLevel(after.logLevel, after.logMaxLines)
             }
             if (affectsKernel(before, after)) reloadIfConnected()
         }
@@ -1356,15 +1373,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val incoming = preview.incoming
             try {
                 withContext(Dispatchers.IO) {
+                    val importSensitive = preview.importSensitive
+                    val currentSubs = repository.snapshotSubscriptions()
                     repository.restoreAll(
                         RepoSnapshot(
                             profiles = incoming.profiles,
                             groups = incoming.groups,
                             rules = incoming.rules,
-                            subscriptions = incoming.subscriptions,
+                            // 订阅 URL 视为安全字段：默认保留本机 URL，不导入备份里未知订阅。
+                            subscriptions = com.yuybox.app.data.RestorePolicy.mergeSubscriptions(
+                                currentSubs,
+                                incoming.subscriptions,
+                                importSensitive,
+                            ),
                         ),
                     )
-                    val importSensitive = preview.importSensitive
                     settingsRepository.update { current ->
                         // 安全字段默认不导入，逐项勾选后才应用 incoming 设置。
                         com.yuybox.app.data.RestorePolicy.mergeSettings(current, incoming.settings, importSensitive)
@@ -1530,13 +1553,97 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ======================= 深链接 / 启动意图 =======================
+    /**
+     * 深链接/启动意图入口。有副作用的深链接（toggle/on/off/import/subscription/profile）
+     * 一律先进入 [UiState.pendingDeepLink] 等待用户确认，并校验应用锁状态；
+     * 未解锁/未确认绝不执行（审计残留修复第 1 项）。网页 BROWSABLE 入口也走这里。
+     */
     fun handleIntent(uriString: String?, openScreen: String?, autoConnect: Boolean) {
         openScreen?.let { mapScreenName(it) }?.let { selectScreen(it) }
         if (!uriString.isNullOrBlank()) {
-            val uri = runCatching { Uri.parse(uriString) }.getOrNull()
-            if (uri != null) handleDeepLink(uri)
+            val action = DeepLinkPolicy.parse(uriString)
+            if (action != null) handleDeepLink(action)
         }
         if (autoConnect) connect()
+    }
+
+    private fun handleDeepLink(action: DeepLinkAction) {
+        when (action.kind) {
+            DeepLinkAction.Kind.TOGGLE,
+            DeepLinkAction.Kind.ON,
+            DeepLinkAction.Kind.OFF,
+            DeepLinkAction.Kind.IMPORT,
+            DeepLinkAction.Kind.SUBSCRIPTION,
+            DeepLinkAction.Kind.PROFILE -> {
+                // 有副作用：先记录为待确认；应用锁未解锁时不会执行（由确认弹窗与 canExecute 双重校验）。
+                _ui.update { it.copy(pendingDeepLink = action) }
+            }
+            DeepLinkAction.Kind.NAVIGATE -> {
+                action.screen?.let { mapScreenName(it) }?.let { selectScreen(it) }
+            }
+            DeepLinkAction.Kind.CONFIG -> {
+                selectScreen(AppScreen.CONFIG_PREVIEW)
+                generatePreview()
+            }
+            DeepLinkAction.Kind.UNKNOWN -> Unit
+        }
+    }
+
+    /** 用户点击深链接确认弹窗的「确认」后才执行；再次校验应用锁与确认状态。 */
+    fun confirmDeepLink() {
+        val action = _ui.value.pendingDeepLink ?: return
+        _ui.update { it.copy(pendingDeepLink = null) }
+        val state = _ui.value
+        val allowed = DeepLinkPolicy.canExecute(
+            action = action,
+            locked = state.locked,
+            appLockEnabled = state.settings.appLockEnabled,
+            unlockedInSession = unlockedInSession,
+            confirmed = true,
+        )
+        if (!allowed) {
+            if (state.settings.appLockEnabled && (state.locked || !unlockedInSession)) {
+                note("应用锁未解锁，已拒绝执行深链接操作")
+            } else {
+                note("深链接内容不完整，未执行")
+            }
+            return
+        }
+        executeDeepLink(action)
+    }
+
+    fun cancelDeepLink() {
+        _ui.update { it.copy(pendingDeepLink = null) }
+    }
+
+    private fun executeDeepLink(action: DeepLinkAction) {
+        when (action.kind) {
+            DeepLinkAction.Kind.TOGGLE -> {
+                val s = ServiceState.status.value
+                if (s == ConnectionStatus.STARTED || s == ConnectionStatus.STARTING) disconnect() else connect()
+            }
+            DeepLinkAction.Kind.ON -> connect()
+            DeepLinkAction.Kind.OFF -> disconnect()
+            DeepLinkAction.Kind.IMPORT -> {
+                selectScreen(AppScreen.PROFILES)
+                when {
+                    !action.url.isNullOrBlank() -> importText(action.url)
+                    !action.text.isNullOrBlank() -> importText(action.text)
+                }
+            }
+            DeepLinkAction.Kind.SUBSCRIPTION -> {
+                selectScreen(AppScreen.SUBSCRIPTIONS)
+                action.url?.takeIf { it.isNotBlank() }?.let { addSubscription("", it) }
+            }
+            DeepLinkAction.Kind.PROFILE -> {
+                val id = action.profileId
+                if (!id.isNullOrBlank()) {
+                    selectProfile(id)
+                    selectScreen(AppScreen.PROFILES)
+                }
+            }
+            else -> Unit
+        }
     }
 
     private fun mapScreenName(name: String): AppScreen? = when (name.lowercase()) {
@@ -1552,53 +1659,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "about" -> AppScreen.ABOUT
         "config", "preview" -> AppScreen.CONFIG_PREVIEW
         else -> null
-    }
-
-    private fun handleDeepLink(uri: Uri) {
-        val scheme = uri.scheme?.lowercase()
-        if (scheme != "yuybox" && scheme != "yuy-box") return
-        val host = uri.host?.lowercase().orEmpty()
-        when (host) {
-            "toggle" -> {
-                val s = ServiceState.status.value
-                if (s == ConnectionStatus.STARTED || s == ConnectionStatus.STARTING) disconnect() else connect()
-            }
-            "on", "connect", "start" -> connect()
-            "off", "disconnect", "stop" -> disconnect()
-            "import", "add" -> {
-                selectScreen(AppScreen.PROFILES)
-                val url = uri.getQueryParameter("url")
-                val text = uri.getQueryParameter("text")
-                when {
-                    !url.isNullOrBlank() -> importText(url)
-                    !text.isNullOrBlank() -> importText(text)
-                }
-            }
-            "subscription", "subscribe" -> {
-                selectScreen(AppScreen.SUBSCRIPTIONS)
-                uri.getQueryParameter("url")?.takeIf { it.isNotBlank() }?.let { addSubscription("", it) }
-            }
-            "logs" -> selectScreen(AppScreen.LOGS)
-            "settings" -> selectScreen(AppScreen.SETTINGS)
-            "profiles" -> selectScreen(AppScreen.PROFILES)
-            "routing" -> selectScreen(AppScreen.ROUTING)
-            "dns" -> selectScreen(AppScreen.DNS)
-            "backup" -> selectScreen(AppScreen.BACKUP)
-            "about" -> selectScreen(AppScreen.ABOUT)
-            "config" -> {
-                selectScreen(AppScreen.CONFIG_PREVIEW)
-                generatePreview()
-            }
-            "screen" -> mapScreenName(uri.getQueryParameter("name").orEmpty())?.let { selectScreen(it) }
-            "profile" -> {
-                val id = uri.getQueryParameter("id")
-                if (!id.isNullOrBlank()) {
-                    selectProfile(id)
-                    selectScreen(AppScreen.PROFILES)
-                }
-            }
-            else -> selectScreen(AppScreen.PROFILES)
-        }
     }
 
     companion object {

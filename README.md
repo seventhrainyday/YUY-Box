@@ -150,11 +150,10 @@ YUY-Box/
 │       ├── ui/              主题、组件、各功能页面、MainViewModel
 │       └── util/            更新检查
 ├── core-model/              共享数据模型（ProxyProfile、ProxyGroup、RouteRule、AppSettings…）
-├── core-link/               链接/订阅解析与生成（91 个单测）
-├── core-config/             sing-box 1.14 配置生成、校验、脱敏（41 个单测 + golden 配置）
-├── core-backup/             备份加密、差异预览、WebDAV 客户端（46 个单测）
+├── core-link/               链接/订阅解析与生成（102 个单测）
+├── core-config/             sing-box 1.14 配置生成、校验、脱敏（51 个单测 + golden 配置）
+├── core-backup/             备份加密、差异预览、WebDAV 客户端（47 个单测）
 ├── scripts/                 build-libbox.sh、build-release.sh
-├── docs/                    补充文档
 ├── ARCHITECTURE.md          模块划分、数据流、配置生成管线、接口契约
 ├── FEATURE_MATRIX.md        对照 NekoBox 的功能矩阵与状态
 ├── THIRD_PARTY_NOTICES.md   第三方声明
@@ -210,11 +209,11 @@ Repository（StateFlow，后台线程）
 
 | 模块 | 数量 | 覆盖 |
 |---|---|---|
-| core-link | 91 | 逐协议链接解析/生成、userinfo 冒号、URL 编码、IPv6、中文/空格节点名、错误定位、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo |
-| core-config | 41 | 4 组 golden 配置、全部错误码、GLOBAL/DIRECT 语义、DNS/FakeIP、按应用规则、WG endpoint、ECH、脱敏、1000 节点+200 规则性能 |
-| core-backup | 46 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
-| app | 15 | 更新检查版本比较、清单安全（receiver 非导出）、订阅 ID 全部 fields、恢复安全字段策略、日志 id/pinned |
-| **合计** | **209** | 全部通过 |
+| core-link | 102 | 逐协议链接解析/生成、userinfo 冒号、URL 编码、IPv6、中文/空格节点名、错误定位、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo |
+| core-config | 51 | 4 组 golden 配置、全部错误码、GLOBAL/DIRECT 语义、DNS/FakeIP、按应用规则、WG endpoint、ECH、脱敏、1000 节点+200 规则性能 |
+| core-backup | 47 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
+| app | 30 | 更新检查版本比较、清单安全（receiver 非导出）、订阅 ID 全部 fields、恢复安全字段策略、日志 id/pinned |
+| **合计** | **230** | 全部通过 |
 
 性能：`ConfigGenerator` 生成 1000 节点 + 200 规则 + 10 分组在本机实测最优 **18ms**（目标 < 500ms）。
 

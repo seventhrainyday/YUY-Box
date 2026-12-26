@@ -23,6 +23,7 @@ import com.yuybox.app.BuildConfig
 import com.yuybox.app.MainActivity
 import com.yuybox.app.R
 import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.util.Hashes
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.AppSettings
@@ -304,6 +305,8 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             commandClient = null
             BoxCommands.client = null
         }
+        // 重连前清空非 pinned 日志：新 CommandClient 会重放内核缓冲，避免导出日志重复。
+        ServiceState.clearLogs(keepPinned = true)
         runCatching { createCommandClient() }.onSuccess { client ->
             commandClient = client
             BoxCommands.client = client
@@ -322,7 +325,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             onSessionFailure("没有可用的配置，请先在节点列表选择一个节点并连接。")
             return
         }
-        ServiceState.configureLogs(settings.logMaxLines, logLevelThreshold(settings))
+        ServiceState.configureLogs(settings.logMaxLines, ServiceState.thresholdFor(settings.logLevel))
         ServiceState.serviceMode.value = settings.serviceMode
         val meta = readActiveMeta()
         if (meta != null) {
@@ -334,31 +337,18 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         currentSettings = settings
         stopping = false
-        val hash = sha256Hex(config)
         if (reloadFirst) {
             if (commandServer != null) {
-                if (hash == currentConfigHash && ServiceState.status.value == ConnectionStatus.STARTED) {
-                    serviceLog(ServiceState.LEVEL_DEBUG, "reload skipped: config hash unchanged (source=$source)")
-                    return
-                }
                 reloadSession(config, settings, source = source)
             } else {
                 startSession(config, settings, source = source)
             }
         } else {
-            // ACTION_START 幂等：已经 STARTED 且配置哈希相同则直接返回，不重建隧道。
-            if (ServiceState.status.value == ConnectionStatus.STARTED && hash == currentConfigHash) {
-                serviceLog(ServiceState.LEVEL_DEBUG, "start ignored: already started with same config (source=$source)")
-                return
-            }
             startSession(config, settings, source = source)
         }
     }
 
-    private fun sha256Hex(text: String): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
-    }
+    private fun sha256Hex(text: String): String = Hashes.sha256Hex(text)
 
     /** 300ms 合并的 reload 入口：同一时间窗口内只执行最后一次请求。 */
     private suspend fun requestReload(source: String) {
@@ -384,6 +374,12 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private suspend fun startSession(config: String, settings: AppSettings, source: String) {
         sessionMutex.withLock {
             if (stopping) return
+            // ACTION_START 幂等检查必须在 sessionMutex 锁内复查，避免并发 start/reload 竞态。
+            val startHash = sha256Hex(config)
+            if (ServiceState.status.value == ConnectionStatus.STARTED && startHash == currentConfigHash) {
+                serviceLog(ServiceState.LEVEL_DEBUG, "start ignored: already started with same config (source=$source)")
+                return
+            }
             ServiceState.status.value = ConnectionStatus.STARTING
             ServiceState.error.value = null
             currentConfig = config
@@ -394,7 +390,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 serviceLog(ServiceState.LEVEL_INFO, "sing-box started: source=$source")
                 // openTun() 会在这一步被内核回调；必须在后台线程执行。只有 ACTION_START / 系统重建等入口会走到这里。
                 server.startOrReloadService(config, OverrideOptions())
-                currentConfigHash = sha256Hex(config)
+                currentConfigHash = startHash
                 ServiceState.status.value = ConnectionStatus.STARTED
                 ServiceState.startedAt.value = System.currentTimeMillis()
                 ServiceState.error.value = null
@@ -445,6 +441,8 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 // 新配置失败时恢复旧配置，避免丢失已有连接。
                 val restored = oldConfig.isNotBlank() &&
                     runCatching { server.startOrReloadService(oldConfig, OverrideOptions()) }.isSuccess
+                // 失败时清掉 hash（若恢复旧配置则记录旧配置 hash），确保同样的新配置可以重试。
+                currentConfigHash = if (restored) sha256Hex(oldConfig) else ""
                 if (restored) {
                     ServiceState.status.value = ConnectionStatus.STARTED
                     ServiceState.error.value = "新配置启动失败，已恢复上一个配置：$message"
@@ -499,6 +497,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             runCatching { tunPfd?.close() }
             tunPfd = null
         }
+        currentConfigHash = ""
         ServiceState.resetSession()
     }
 
@@ -571,12 +570,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private fun logLevelThreshold(settings: AppSettings): Int = when (settings.logLevel.wire) {
-        "error" -> ServiceState.LEVEL_ERROR
-        "warn" -> ServiceState.LEVEL_WARN
-        "info" -> ServiceState.LEVEL_INFO
-        else -> ServiceState.LEVEL_DEBUG
-    }
+    private fun logLevelThreshold(settings: AppSettings): Int = ServiceState.thresholdFor(settings.logLevel)
 
     private fun humanizeError(t: Throwable): String {
         val raw = LogRedactor.redact(t.message ?: t.javaClass.simpleName)

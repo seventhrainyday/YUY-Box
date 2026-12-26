@@ -4,6 +4,7 @@ import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -520,7 +521,7 @@ class SubscriptionParserTest {
         assertEquals("100", hysteria.field(FieldKeys.DOWN_MBPS))
         assertEquals("xplus", hysteria.field(FieldKeys.OBFS))
         assertEquals("20000:30000", hysteria.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30", hysteria.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30s", hysteria.field(FieldKeys.HOP_INTERVAL))
         assertEquals("true", hysteria.field(FieldKeys.INSECURE))
 
         val hy2 = byName.getValue("hysteria2")
@@ -530,7 +531,7 @@ class SubscriptionParserTest {
         assertEquals("10", hy2.field(FieldKeys.UP_MBPS))
         assertEquals("100", hy2.field(FieldKeys.DOWN_MBPS))
         assertEquals("443:1000", hy2.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30", hy2.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30s", hy2.field(FieldKeys.HOP_INTERVAL))
         assertEquals("true", hy2.field(FieldKeys.INSECURE))
 
         val tuic = byName.getValue("tuic")
@@ -743,5 +744,60 @@ class SubscriptionParserTest {
         val sbByName = sb.profiles.associateBy { it.name }
         assertEquals(sbByName.getValue("front").id, sbByName.getValue("back").detourProfileId)
         assertTrue(sbByName.getValue("lost").unsupportedReason!!.contains("missing-tag"))
+    }
+
+    @Test
+    fun auditClashFingerprintHexConvertedToBase64SpkiPin() {
+        val yaml = """
+            proxies:
+              - name: pin
+                type: trojan
+                server: pin.example.com
+                port: 443
+                password: test-password
+                sni: pin.example.com
+                fingerprint: AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA
+        """.trimIndent()
+        val res = SubscriptionParser.parseClashYaml(yaml)
+        assertTrue(res.errors.isEmpty())
+        val pin = res.profiles.single().field(FieldKeys.CERT_PIN_SHA256)
+        val expected = java.util.Base64.getEncoder().encodeToString(ByteArray(32) { 0xaa.toByte() })
+        assertEquals(expected, pin)
+        // 不能再误写成 uTLS 指纹
+        assertTrue(res.profiles.single().field(FieldKeys.FINGERPRINT).isBlank())
+    }
+
+    @Test
+    fun auditChainSubscriptionRemapKeepsDetourTargetValid() {
+        val yaml = """
+            proxies:
+              - name: Front
+                type: socks5
+                server: front.example.com
+                port: 1080
+              - name: Back
+                type: ss
+                server: back.example.com
+                port: 8388
+                cipher: aes-256-gcm
+                password: test-password
+                dialer-proxy: Front
+        """.trimIndent()
+        val parsed = SubscriptionParser.parseClashYaml(yaml)
+        val frontOld = parsed.profiles.first { it.name == "Front" }
+        val backOld = parsed.profiles.first { it.name == "Back" }
+        assertEquals(frontOld.id, backOld.detourProfileId)
+
+        val remapped = com.yuybox.core.model.SubscriptionIds.remapForSubscription("sub-1", parsed.profiles)
+        val front = remapped.first { it.name == "Front" }
+        val back = remapped.first { it.name == "Back" }
+        assertEquals(front.id, back.detourProfileId)
+        assertNotEquals(frontOld.id, front.id)
+        assertNotEquals(backOld.id, back.id)
+        // 幂等：同一批节点重复重映射 id 不变
+        val again = com.yuybox.core.model.SubscriptionIds.remapForSubscription("sub-1", remapped)
+        assertEquals(front.id, again.first { it.name == "Front" }.id)
+        assertEquals(back.id, again.first { it.name == "Back" }.id)
+        assertEquals(front.id, again.first { it.name == "Back" }.detourProfileId)
     }
 }

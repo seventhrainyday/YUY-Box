@@ -2,6 +2,7 @@ package com.yuybox.core.link
 
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.ProxyProfile
+import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 
@@ -33,11 +34,30 @@ internal object LinkSupport {
         }
     }
 
-    /** 证书 pin（SHA-256）归一化：去掉注释/空白，去掉空白连字符/冒号，保留 base64 主体；空返回 null。 */
+    /**
+     * 证书 pin（SHA-256）归一化：
+     * - Clash 的 fingerprint 常为 64 位十六进制（可能带冒号/空格）；转换为 base64（SHA-256 SPKI pin）。
+     * - 已是 base64 的 pin 保留主体（去掉空白、可选 sha256/ 前缀）。
+     * - 支持逗号/分号/换行分隔的多个 pin；空返回 null。
+     */
     fun normalizeCertPin(raw: String?): String? {
         val v = raw?.trim().orEmpty()
         if (v.isEmpty()) return null
-        return v.replace(Regex("\\s+"), "").takeIf { it.isNotEmpty() }
+        val parts = v.split(',', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return null
+        return parts.joinToString(",") { normalizeSingleCertPin(it) }.takeIf { it.isNotEmpty() }
+    }
+
+    private fun normalizeSingleCertPin(raw: String): String {
+        var v = raw.trim().removeSurrounding("\"").removeSurrounding("'")
+        if (v.startsWith("sha256/", ignoreCase = true)) v = v.substring(7)
+        val compact = v.replace(Regex("\\s+"), "")
+        val hex = compact.replace(":", "")
+        if (hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            val bytes = ByteArray(32) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+            return Base64.getEncoder().encodeToString(bytes)
+        }
+        return compact
     }
 
     /** Hysteria 带宽字段归一化：接受 10 / 10mbps / 10 Mbps / 10M 等写法，输出纯数字（Mbps）。 */
@@ -50,16 +70,18 @@ internal object LinkSupport {
         return value
     }
 
-    /** hop interval 归一化：pure 数字按秒；10s/500ms/2m 规范化成纯数字秒（向下兼容）。 */
+    /**
+     * hop interval 归一化：保留单位（30s 不再剥成 30）；纯数字按秒补 s。
+     * sing-box 的 hop_interval 是 duration 字符串，写 "30" 会被当成非法值。
+     */
     fun normalizeHopInterval(raw: String?): String? {
-        val v = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val v = raw?.trim()?.lowercase(Locale.ROOT)?.replace(" ", "").orEmpty()
         if (v.isEmpty()) return null
-        return when {
-            v.endsWith("ms") -> ((v.dropLast(2).toDoubleOrNull() ?: return null) / 1000.0).let { if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString() }
-            v.endsWith("s") -> v.dropLast(1).toDoubleOrNull()?.let { if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString() }
-            v.endsWith("m") -> v.dropLast(1).toDoubleOrNull()?.times(60)?.let { if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString() }
-            else -> v.toLongOrNull()?.toString() ?: v
-        }
+        val match = Regex("^(\\d+(?:\\.\\d+)?)(ms|s|m|h)?$").matchEntire(v) ?: return null
+        val number = match.groupValues[1].let { if (it.contains('.')) it.trimEnd('0').trimEnd('.') else it }
+        if (number.isEmpty()) return null
+        val unit = match.groupValues[2].ifEmpty { "s" }
+        return number + unit
     }
 
     /** 不支持的传输返回清晰文案；支持时返回 null。 */
@@ -122,7 +144,12 @@ internal object LinkSupport {
         ) {
             fields[FieldKeys.HEADER_TYPE] = trimmedHeaderType
         }
-        return unsupportedReasonForNetwork(displayName, network)
+        val reasons = ArrayList<String>()
+        unsupportedReasonForNetwork(displayName, network)?.let { reasons += it }
+        if (trimmedHeaderType.equals("http", ignoreCase = true)) {
+            reasons += "TCP HTTP 伪装（headerType=http）不受 sing-box 1.14.11 支持，节点已保留但无法连接"
+        }
+        return reasons.joinToString("；").ifBlank { null }
     }
 
     /** 创建带新 UUID、当前时间戳的节点。 */
