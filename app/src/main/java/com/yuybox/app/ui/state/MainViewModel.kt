@@ -237,6 +237,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val processedDelays = LinkedHashSet<String>()
     private var lastScheduledAuto: Boolean? = null
     private var lastScheduledInterval: Int? = null
+    // 必须在 init 启动的 ServiceState 收集器之前初始化：init 中的 Main.immediate 协程会同步触发
+    // 状态收集 lambda（status STOPPED），若此处尚未初始化，`lastReloadHash = null` 会通过 setter
+    // 访问未初始化的 reloadHashes 导致启动 NPE（v1.0.2 闪退根因）。
+    private val reloadHashes = ReloadHashTracker()
 
     private val _vpnConsent = Channel<Intent>(Channel.BUFFERED)
     val vpnConsentRequests: Flow<Intent> = _vpnConsent.receiveAsFlow()
@@ -490,7 +494,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var reloadJob: Job? = null
-    private val reloadHashes = ReloadHashTracker()
     private var lastReloadHash: String?
         get() = reloadHashes.lastAppliedHash
         set(value) {
