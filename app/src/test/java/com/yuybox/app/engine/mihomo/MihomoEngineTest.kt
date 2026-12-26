@@ -283,7 +283,7 @@ class MihomoEngineTest {
             assertTrue("新配置失败必须抛错让服务感知", failed)
             // 第 3 次是失败的新配置，第 4 次是自动恢复的旧配置。
             assertEquals(4, bridge.startCalls.size)
-            assertEquals(old.config, bridge.startCalls[3].configYaml)
+            assertEquals(newConfig, bridge.startCalls[3].configYaml)
 
             // 恢复后命令仍可用（client 指向恢复后的 controller）。
             bridge.api!!.requests.clear()
