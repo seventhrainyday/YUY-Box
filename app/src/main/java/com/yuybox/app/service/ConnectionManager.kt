@@ -138,6 +138,7 @@ object ConnectionManager {
                 val selected = profiles.firstOrNull { it.id == settings.selectedProfileId }
                 val finalGroup = groups.firstOrNull { result.groupTags[it.id] == result.finalTag }
                 val profileName = when {
+                    selected == null && finalGroup != null && finalGroup.type == com.yuybox.core.model.GroupType.CHAIN -> finalGroup.name
                     finalGroup != null && selected?.groupId == finalGroup.id -> finalGroup.name
                     selected != null -> selected.name
                     else -> result.finalTag

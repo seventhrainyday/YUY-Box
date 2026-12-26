@@ -235,6 +235,7 @@ object ServiceState {
     fun resetEngineSession() {
         connections.value = emptyMap()
         outboundDelays.value = emptyMap()
+        chainHopTags.value = emptyMap()
         groups.value = emptyMap()
         outboundTraffic.value = emptyMap()
         exitIp.value = null

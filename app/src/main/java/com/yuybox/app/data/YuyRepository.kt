@@ -10,6 +10,7 @@ import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.SubscriptionRemap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
@@ -386,6 +387,9 @@ class YuyRepository(
         // 解析器生成的 detourProfileId 指向同批节点的随机 UUID；改确定性 id 时同步重映射，
         // 并让 ID 哈希纳入 detour 目标（审计残留修复第 2 项）。
         val remapped = com.yuybox.core.model.SubscriptionIds.remapForSubscription(subscriptionId, profiles)
+        val oldProfiles = snapshotProfiles().filter { it.subscriptionId == subscriptionId }
+        val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, remapped)
+        val oldIds = oldProfiles.map { it.id }.toSet()
         db.withTransaction {
             profileDao.deleteBySubscription(subscriptionId)
             val entities = remapped.mapIndexed { index, profile ->
@@ -400,6 +404,43 @@ class YuyRepository(
                 )
             }
             if (entities.isNotEmpty()) profileDao.upsertAll(entities)
+            if (idMap.isNotEmpty()) {
+                // 订阅刷新后保留 CHAIN 组跳引用、规则 profile:<old>、其他节点 detour 引用。
+                val allGroups = groupDao.getAll().map(::decodeGroup)
+                val remappedGroups = SubscriptionRemap.remapChainGroups(allGroups, idMap)
+                val changedGroups = remappedGroups.filterIndexed { index, group -> group != allGroups[index] }
+                if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
+
+                val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
+                val remappedRules = SubscriptionRemap.remapRules(allRules, idMap)
+                val changedRules = remappedRules.filterIndexed { index, rule -> rule != allRules[index] }
+                if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
+
+                val otherProfiles = profileDao.getAll()
+                    .filter { it.subscriptionId != subscriptionId }
+                    .map(::decodeProfile)
+                val remappedOthers = SubscriptionRemap.remapProfileDetours(otherProfiles, idMap)
+                val changedOthers = remappedOthers.filterIndexed { index, p -> p != otherProfiles[index] }
+                if (changedOthers.isNotEmpty()) profileDao.upsertAll(changedOthers.map(::profileEntity))
+            }
+        }
+        if (oldIds.isNotEmpty()) {
+            val settings = settingsRepository.current()
+            val selectedId = settings.selectedProfileId
+            // 选中项是 CHAIN 组 id 时保持不变（组 id 不随订阅刷新变化，即使恰好与旧节点 id 同名也优先按链组处理）。
+            val selectedIsChain = selectedId != null &&
+                snapshotGroups().any { it.id == selectedId && it.type == GroupType.CHAIN }
+            if (!selectedIsChain) {
+                val newSelected = SubscriptionRemap.remapSelected(
+                    selectedProfileId = selectedId,
+                    idMap = idMap,
+                    replacedOldIds = oldIds,
+                    fallbackId = remapped.firstOrNull()?.id,
+                )
+                if (newSelected != selectedId) {
+                    settingsRepository.update { it.copy(selectedProfileId = newSelected) }
+                }
+            }
         }
         return remapped
     }

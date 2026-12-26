@@ -139,14 +139,9 @@ class SubscriptionManager(
             return@withContext SubscriptionUpdateResult.NotModified
         }
         try {
-            val before = repository.snapshotProfiles()
-            val selectedId = settingsRepository.current().selectedProfileId
-            val selectedBelongedToThisSub = before.any { it.id == selectedId && it.subscriptionId == sub.id }
-            val remapped = repository.replaceSubscriptionProfiles(sub.id, outcome.profiles, now)
-            val newIds = remapped.map { it.id }
-            if (selectedBelongedToThisSub && selectedId !in newIds) {
-                settingsRepository.update { it.copy(selectedProfileId = newIds.firstOrNull()) }
-            }
+            // replaceSubscriptionProfiles 内部已把 CHAIN 组 members、规则 profile:<old>、选中节点
+            // 以及其他节点的 detour 引用重映射到新的确定性 id（selectedProfileId 为链组 id 时保持不变）。
+            repository.replaceSubscriptionProfiles(sub.id, outcome.profiles, now)
             val warning = if (outcome.errors.isEmpty()) {
                 null
             } else {
