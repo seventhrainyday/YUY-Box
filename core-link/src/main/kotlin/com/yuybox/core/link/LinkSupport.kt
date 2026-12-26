@@ -73,16 +73,10 @@ internal object LinkSupport {
     /**
      * hop interval 归一化：保留单位（30s 不再剥成 30）；纯数字按秒补 s。
      * sing-box 的 hop_interval 是 duration 字符串，写 "30" 会被当成非法值。
+     * 与 core-config 共用 core-model 的 [com.yuybox.core.model.normalizeHopInterval]。
      */
-    fun normalizeHopInterval(raw: String?): String? {
-        val v = raw?.trim()?.lowercase(Locale.ROOT)?.replace(" ", "").orEmpty()
-        if (v.isEmpty()) return null
-        val match = Regex("^(\\d+(?:\\.\\d+)?)(ms|s|m|h)?$").matchEntire(v) ?: return null
-        val number = match.groupValues[1].let { if (it.contains('.')) it.trimEnd('0').trimEnd('.') else it }
-        if (number.isEmpty()) return null
-        val unit = match.groupValues[2].ifEmpty { "s" }
-        return number + unit
-    }
+    fun normalizeHopInterval(raw: String?): String? =
+        com.yuybox.core.model.normalizeHopInterval(raw)
 
     /** 不支持的传输返回清晰文案；支持时返回 null。 */
     fun unsupportedReasonForNetwork(displayName: String, network: String): String? {
