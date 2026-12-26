@@ -64,6 +64,17 @@ class DeepLinkPolicyTest {
         // 无 payload 的 profile 不允许
         val badProfile = DeepLinkPolicy.parse("yuybox://profile")!!
         assertFalse(DeepLinkPolicy.canExecute(badProfile, locked = false, appLockEnabled = false, unlockedInSession = true, confirmed = true))
+        // 设置尚未加载时不允许执行（避免默认设置绕过应用锁）
+        assertFalse(
+            DeepLinkPolicy.canExecute(
+                action,
+                locked = false,
+                appLockEnabled = false,
+                unlockedInSession = true,
+                confirmed = true,
+                settingsLoaded = false,
+            ),
+        )
     }
 
     @Test

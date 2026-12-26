@@ -146,7 +146,7 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
         ui.pendingDeepLink?.let { action ->
             DeepLinkConfirmDialog(
                 action = action,
-                locked = ui.locked || (ui.settings.appLockEnabled && !ui.settingsLoaded),
+                locked = ui.locked || !ui.settingsLoaded,
                 onConfirm = { viewModel.confirmDeepLink() },
                 onDismiss = { viewModel.cancelDeepLink() },
             )

@@ -12,6 +12,7 @@ import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.data.DeepLinkAction
 import com.yuybox.app.data.DeepLinkPolicy
 import com.yuybox.app.data.LatencyRecord
+import com.yuybox.app.data.ReloadHashTracker
 import com.yuybox.app.data.RepoSnapshot
 import com.yuybox.app.security.PinHasher
 import com.yuybox.app.ui.theme.maskUrl
@@ -489,7 +490,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var reloadJob: Job? = null
-    private var lastReloadHash: String? = null
+    private val reloadHashes = ReloadHashTracker()
+    private var lastReloadHash: String?
+        get() = reloadHashes.lastAppliedHash
+        set(value) {
+            if (value == null) reloadHashes.clear() else reloadHashes.markApplied(value)
+        }
 
     /**
      * 配置/设置变更后热重载：300ms 合并去抖（同一时间窗口内只构建/重载最后一次），
@@ -1600,9 +1606,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appLockEnabled = state.settings.appLockEnabled,
             unlockedInSession = unlockedInSession,
             confirmed = true,
+            settingsLoaded = state.settingsLoaded,
         )
         if (!allowed) {
-            if (state.settings.appLockEnabled && (state.locked || !unlockedInSession)) {
+            if (!state.settingsLoaded) {
+                note("设置尚未加载完成，请稍后重试")
+            } else if (state.settings.appLockEnabled && (state.locked || !unlockedInSession)) {
                 note("应用锁未解锁，已拒绝执行深链接操作")
             } else {
                 note("深链接内容不完整，未执行")

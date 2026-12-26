@@ -88,8 +88,10 @@ object DeepLinkPolicy {
         appLockEnabled: Boolean,
         unlockedInSession: Boolean,
         confirmed: Boolean,
+        settingsLoaded: Boolean = true,
     ): Boolean {
         if (action == null) return false
+        if (!settingsLoaded) return false
         if (locked) return false
         if (appLockEnabled && !unlockedInSession) return false
         if (action.requiresConfirmation && !confirmed) return false
