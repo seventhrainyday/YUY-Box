@@ -99,7 +99,12 @@
 - 状态：进行中。
 
 ### B 线（line-b-engine）Engine 抽象 + SingBoxEngine
-- 状态：进行中。
+- 状态：代码完成并合并 main（454a718），待真机复测。
+- 契约（08115d4）：`app/engine/` 下 Engine/EngineHost/EngineHost 数据类/EngineEvent 统一事件流/EngineFactory+EngineRegistry；`YuyBoxApp` 按需注册并隔离各内核初始化失败（`SingBoxFactory` 接管 Libbox.setup 与 1.14.11 版本校验）。
+- 迁移（14cfd8f）：`SingBoxEngine` 承接 libbox 会话/命令/遥测/日志/流量/连接/延迟/TUN 回调，`YuyVpnService` 仅保留 VpnService/通知/EngineHost/会话编排；保留 epoch、300ms 防抖、同 hash 幂等、失败恢复旧配置、client 断开只重连遥测、pinned 日志、底层网络与非 VPN 优先、per-app 策略。`BoxCommands` 删除，改 `EngineCommands`（suspend）；`ServiceEventMapper` 事件→ServiceState；ActiveMeta 增 engine/format/version/groupTags/chainHopTags（旧文件缺省 SING_BOX）；哈希纳入 engine+format。
+- 运行时内核选择：`ConnectionManager` 走 `EngineSelection` + `EngineRegistry` + `EngineConfigs`，不可用内核明确失败不回退；切内核停旧引擎→closeTun→清非 pinned 日志/重置会话→建新引擎启动，保留会话总流量；配置预览按目标内核生成并用对应工厂校验。
+- UI：设置页默认内核选择（含可用性/版本/initError）、节点编辑内核覆盖、测速/选节点使用生成器 tag、链式逐跳测速接口 `testChain`（A 线接入）。
+- 验证：分支 `:core-config:test :app:testDebugUnitTest` 通过；main 合并后回归见下。真机数据面（直连静置 60s/规则模式/TUN/UDP/DNS/切内核）**未实测**，需有可用 APK 与真机后补。
 
 ### C 线（line-c-mihomo）Mihomo
 - 状态：进行中。
