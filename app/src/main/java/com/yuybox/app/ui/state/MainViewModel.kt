@@ -1567,13 +1567,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 一律先进入 [UiState.pendingDeepLink] 等待用户确认，并校验应用锁状态；
      * 未解锁/未确认绝不执行（审计残留修复第 1 项）。网页 BROWSABLE 入口也走这里。
      */
-    fun handleIntent(uriString: String?, openScreen: String?, autoConnect: Boolean) {
+    fun handleIntent(uriString: String?, openScreen: String?) {
         openScreen?.let { mapScreenName(it) }?.let { selectScreen(it) }
         if (!uriString.isNullOrBlank()) {
             val action = DeepLinkPolicy.parse(uriString)
             if (action != null) handleDeepLink(action)
         }
-        if (autoConnect) connect()
     }
 
     private fun handleDeepLink(action: DeepLinkAction) {

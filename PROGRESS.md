@@ -58,7 +58,7 @@
 
 ## 2026-12 三内核 + 链式代理增强（进行中，未完成）
 
-> 任务起点：HEAD d085e77（v1.0.3）。本轮仅完成架构摸底与依赖/源码可获取性确认，尚未合入任何三内核或链式 UI 代码。
+> 任务起点：HEAD d085e77（v1.0.3）。本轮完成架构摸底、依赖/源码可获取性确认，以及第 6 部分中的两项残留修复；三内核与链式增强主体尚未合入。
 
 ### 已确认的环境/现状
 - 仓库现有 `:app`、`:core-model`、`:core-link`、`:core-config`、`:core-backup`；sing-box 以 `app/libs/libbox.aar` + `YuyVpnService`（实现 PlatformInterface/CommandServerHandler）接入。
@@ -78,7 +78,7 @@
 - 第 3 部分 Mihomo AAR 构建/YAML 生成/TUN/Clash API/随机 secret 遥测：未开始；需先克隆钉版源码并验证 gomobile 构建（ClashMetaForAndroid core 集成方式）。
 - 第 4 部分 Xray AAR 构建/JSON 生成/XHTTP/REALITY/MLKEM/Vision/tun2socks/stats API：未开始；注意 Xray 无稳定 Android TUN，需 hev-socks5-tunnel 或等效方案并做 UDP 实测。
 - 第 5 部分三内核打包/ABI 分包/CI 三内核版本断言/版本展示：未开始。
-- 第 6 部分残留：auto_connect extra 守卫、reloadSession 死锁（v1.0.2 起已知风险，需重新审计 `YuyVpnService.reloadSession` 内 `startSession` 重入锁）、恢复预览披露订阅 URL、TUIC/AnyTLS pin、字段级 validateProfile、hop_interval 输出前归一化：部分（订阅 URL 已在 RestorePolicy 隔离但没有在恢复预览列出 URL 差异；其余待做）。
+- 第 6 部分残留：**已修** auto_connect extra 删除（MainActivity 不再读取任何 auto_connect 启动 extra）；**已修** reloadSession 锁内重入 startSession 的死锁（拆出 startSessionLocked）；**已做** v1.0.2 的订阅 URL 恢复隔离。**待做**：恢复预览明确列出订阅 URL 差异、TUIC/AnyTLS pin 补齐、字段级 validateProfile 兜底、hop_interval 输出前归一化。
 - 验收矩阵（三内核×三模式×IP/TCP/UDP/DNS、链式两跳、Xray 独有、Mihomo 独有、内核切换、分应用/FakeIP/绕过局域网、不支持组合报错、覆盖升级）全部未开始；不得用单测冒充。
 
 ### 续做顺序建议

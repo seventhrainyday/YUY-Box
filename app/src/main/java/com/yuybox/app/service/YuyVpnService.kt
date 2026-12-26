@@ -373,6 +373,13 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private suspend fun startSession(config: String, settings: AppSettings, source: String) {
         sessionMutex.withLock {
+            startSessionLocked(config, settings, source)
+        }
+    }
+
+    /** 已持有 sessionMutex 时调用，避免 reloadSession 在锁内重入 startSession 造成死锁。 */
+    private suspend fun startSessionLocked(config: String, settings: AppSettings, source: String) {
+        run {
             if (stopping) return
             // ACTION_START 幂等检查必须在 sessionMutex 锁内复查，避免并发 start/reload 竞态。
             val startHash = sha256Hex(config)
@@ -405,12 +412,17 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private suspend fun reloadSession(newConfig: String, settings: AppSettings, source: String) {
+        if (commandServer == null) {
+            startSession(newConfig, settings, source)
+            return
+        }
         sessionMutex.withLock {
             if (stopping) return
             val oldConfig = currentConfig
             val server = commandServer
             if (server == null) {
-                startSession(newConfig, settings, source)
+                // 已在锁内：直接调用 Locked 版本，绝不能重入 startSession（会死锁）。
+                startSessionLocked(newConfig, settings, source)
                 return
             }
             val hash = sha256Hex(newConfig)

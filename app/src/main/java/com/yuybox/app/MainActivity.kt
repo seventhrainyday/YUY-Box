@@ -45,16 +45,13 @@ class MainActivity : ComponentActivity() {
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
         val screen = intent.getStringExtra(EXTRA_OPEN_SCREEN)
-        val autoConnect = intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false)
         val data = intent.dataString
-        // 清除一次性 extra，防止后续 onNewIntent/重建重复触发自动连接。
-        intent.removeExtra(EXTRA_AUTO_CONNECT)
-        if (screen == null && data == null && !autoConnect) return
-        viewModel.handleIntent(data, screen, autoConnect)
+        if (screen == null && data == null) return
+        // 不读取任何 auto_connect 之类的启动 extra：外部 Intent 不能直接触发 VPN 连接。
+        viewModel.handleIntent(data, screen)
     }
 
     companion object {
         const val EXTRA_OPEN_SCREEN = "screen"
-        const val EXTRA_AUTO_CONNECT = "auto_connect"
     }
 }
