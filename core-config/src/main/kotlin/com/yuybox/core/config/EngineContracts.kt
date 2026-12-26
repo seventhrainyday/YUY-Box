@@ -68,17 +68,8 @@ object EngineSelection {
         }
         val profile = request.profiles.firstOrNull { it.id == selectedId }
         if (profile != null) return profile.engineOverride ?: settings.defaultEngine
-        // 选中项所属 CHAIN 组（例如旧数据里选中了成员节点）时，以链末跳为准。
-        val memberChain = chainsContaining(selectedId, request.groups)
-        if (memberChain != null) {
-            val last = memberChain.members.lastOrNull()?.let { id -> resolveLastHop(id, request.profiles, request.groups) }
-            return last?.engineOverride ?: settings.defaultEngine
-        }
         return settings.defaultEngine
     }
-
-    private fun chainsContaining(profileId: String, groups: List<ProxyGroup>): ProxyGroup? =
-        groups.firstOrNull { it.type == GroupType.CHAIN && profileId in it.members }
 
     private fun resolveLastHop(id: String, profiles: List<ProxyProfile>, groups: List<ProxyGroup>): ProxyProfile? {
         profiles.firstOrNull { it.id == id }?.let { return it }

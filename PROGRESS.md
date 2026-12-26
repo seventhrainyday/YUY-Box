@@ -87,3 +87,34 @@
 3. 链式组与 UI（主页/节点页入口、增删拖拽恢复、整链/逐跳测速、主页链路全貌）。
 4. 并行 Mihomo、Xray AAR 构建与配置生成器；每内核单独 golden + 生成前矩阵校验。
 5. 打包/CI/版本展示/事件流；最后逐项真机验收，未实测项如实列明。
+
+## 三内核 + 链式增强并行线进度（2026-12-27 起）
+
+> 接口契约已落地（commit 316aac1）：`KernelEngine`/`ProxyProfile.engineOverride`/`AppSettings.defaultEngine`、
+> `GroupType.CHAIN` + `ProxyGroup.members`、`EngineConfigResult`/`EngineConfigGenerator`/`EngineConfigs`/`EngineSelection`、
+> `EngineCapabilities` 桩。选中 CHAIN 组：`selectedProfileId` 可直接为链组 id。
+> 每条线在独立 worktree/分支开发，逐单元 commit+push；完成后由主线合并并在下方记录。
+
+### A 线（line-a-chain）链式构建器
+- 状态：进行中。
+
+### B 线（line-b-engine）Engine 抽象 + SingBoxEngine
+- 状态：进行中。
+
+### C 线（line-c-mihomo）Mihomo
+- 状态：进行中。
+
+### D 线（line-d-xray）Xray
+- 状态：进行中。
+
+### E 线（line-e-matrix）功能矩阵与生成前校验
+- 状态：进行中。
+
+### F 线（line-f-packaging）打包/CI
+- 状态：进行中。
+
+### G 线（line-g-tests）测试与验收
+- 状态：进行中。
+
+### H 线（line-h-residuals）残留收尾
+- 状态：进行中。
