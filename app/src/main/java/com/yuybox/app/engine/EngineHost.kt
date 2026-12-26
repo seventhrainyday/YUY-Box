@@ -32,6 +32,12 @@ data class TunRequest(
     val metered: Boolean = false,
     /** null 表示不限制应用（所有应用进入隧道）。 */
     val perApp: PerAppPolicy? = null,
+    /**
+     * 是否把本应用自身排除在 VPN 之外。sing-box 通过 PlatformInterface.protect 保护自身出站 socket，
+     * 保持 false；Mihomo/Xray 当前没有 JNI protect 回调，必须由宿主把自身包名加入 disallowed，
+     * 避免引擎出站流量回环进入 TUN。
+     */
+    val excludeSelf: Boolean = false,
 )
 
 /** 连接所属进程；[packages] 为 Android 包名列表（可能为空）。 */

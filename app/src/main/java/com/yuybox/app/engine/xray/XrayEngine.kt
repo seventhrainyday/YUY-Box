@@ -461,6 +461,8 @@ internal fun buildXrayTunRequest(settings: AppSettings): TunRequest {
         allowBypass = settings.allowBypass,
         metered = false,
         perApp = perApp,
+        // Xray JNI 当前没有 VpnService.protect 回调：宿主排除自身包名，避免出站回环。
+        excludeSelf = true,
     )
 }
 

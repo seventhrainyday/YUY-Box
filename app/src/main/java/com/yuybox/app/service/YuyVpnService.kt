@@ -735,7 +735,11 @@ class YuyVpnService : VpnService(), EngineHost {
                 request.ipv4ExcludeRoutes.forEach { builder.excludeRoute(it.toIpPrefix()) }
                 request.ipv6ExcludeRoutes.forEach { builder.excludeRoute(it.toIpPrefix()) }
             }
-            applyPerAppPolicy(builder, request.perApp)
+            applyPerAppPolicy(builder, request.perApp, request.excludeSelf)
+            if (request.excludeSelf) {
+                runCatching { builder.addDisallowedApplication(packageName) }
+                    .onFailure { Log.w(TAG, "addDisallowedApplication(self) failed: ${it.javaClass.simpleName}") }
+            }
         }
         val pfd = builder.establish()
             ?: throw IllegalStateException(
@@ -871,14 +875,15 @@ class YuyVpnService : VpnService(), EngineHost {
         return AutoCloseable { networkChangeListeners -= listener }
     }
 
-    private fun applyPerAppPolicy(builder: Builder, perApp: PerAppPolicy?) {
+    private fun applyPerAppPolicy(builder: Builder, perApp: PerAppPolicy?, excludeSelf: Boolean) {
         if (perApp == null) return
         val packages = perApp.packages.filter { it.isNotBlank() }
         if (packages.isEmpty()) return
         when (perApp.mode) {
             PerAppVpnMode.ALLOWLIST -> {
-                // 仅允许列表中的应用进入 VPN；自家应用必须包含（否则无法做出口检测/订阅更新走代理）。
-                (packages + packageName).distinct().forEach { pkg ->
+                // 仅允许列表中的应用进入 VPN；自家应用在 sing-box（PlatformInterface.protect）下
+                // 需要进入隧道以做出口检测/订阅更新，Mihomo/Xray 没有 protect 回调时必须排除自身防回环。
+                (if (excludeSelf) packages else packages + packageName).distinct().forEach { pkg ->
                     runCatching { builder.addAllowedApplication(pkg) }
                         .onFailure { Log.w(TAG, "addAllowedApplication($pkg) failed: ${it.javaClass.simpleName}") }
                 }
