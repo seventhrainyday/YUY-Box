@@ -55,3 +55,35 @@
 - 应用锁为 PIN（PBKDF2），非生物识别。
 - 规则集仅支持 `.srs` 二进制，不解析 Clash `.yaml` 规则集。
 - Redroid 模拟器未在本环境运行；真机验收为主。
+
+## 2026-12 三内核 + 链式代理增强（进行中，未完成）
+
+> 任务起点：HEAD d085e77（v1.0.3）。本轮仅完成架构摸底与依赖/源码可获取性确认，尚未合入任何三内核或链式 UI 代码。
+
+### 已确认的环境/现状
+- 仓库现有 `:app`、`:core-model`、`:core-link`、`:core-config`、`:core-backup`；sing-box 以 `app/libs/libbox.aar` + `YuyVpnService`（实现 PlatformInterface/CommandServerHandler）接入。
+- 现有 VM 统一事件流：`ServiceState.traffic/logs/connections/outboundDelays/...`，由 `MainViewModel` 暴露 `trafficFlow/logsFlow/connectionsFlow`。
+- 开发容器 `yuybox-dev`（Docker）JDK21/SDK37/NDK28/Go 仍可用；Mihomo 上游可访问（`https://github.com/MetaCubeX/mihomo.git` tag v1.19.0 可达），Xray 上游网络测试仅完成第一条，尚未验证构建。
+
+### 接口契约（待实现）
+- `Engine` 接口：`start/stop/reload/selectOutbound`、流量/连接/日志/延迟事件流；事件统一写 `ServiceState`，UI 不感知内核。
+- 节点级字段 `ProxyProfile.engineOverride`（跟随全局/sing-box/Xray/Mihomo）；设置 `AppSettings.defaultEngine`。
+- 链式组：`ProxyGroup` 增加 CHAIN 类型与有序 members（节点或组 id）；链是首跳→…→末跳，末跳为出口；生成配置时必须展开为显式出站链，任一跳失效/成环/重复均生成期报错。
+- 功能矩阵：按内核分列 protocol/transport/rule/fakeip/per-app/chain/urltest/dns，配置生成前逐节点/逐规则校验，不支持必须报错，禁止静默改语义或 fail-open。
+- 新内核配置器：`MihomoConfigGenerator`（YAML）、`XrayConfigGenerator`（JSON）；钉版构建脚本 `scripts/build-mihomo.sh`、`scripts/build-xray.sh`，产物校验/缓存/CI 断言。
+
+### 未开始/阻塞
+- 第 1 部分链式代理 UI/模型/生成器/测速/回归测试：未开始。
+- 第 2 部分 Engine 抽象与 Sing-box 迁移：未开始（需先抽接口再迁移，保证现有 231 单测+真机行为零回归）。
+- 第 3 部分 Mihomo AAR 构建/YAML 生成/TUN/Clash API/随机 secret 遥测：未开始；需先克隆钉版源码并验证 gomobile 构建（ClashMetaForAndroid core 集成方式）。
+- 第 4 部分 Xray AAR 构建/JSON 生成/XHTTP/REALITY/MLKEM/Vision/tun2socks/stats API：未开始；注意 Xray 无稳定 Android TUN，需 hev-socks5-tunnel 或等效方案并做 UDP 实测。
+- 第 5 部分三内核打包/ABI 分包/CI 三内核版本断言/版本展示：未开始。
+- 第 6 部分残留：auto_connect extra 守卫、reloadSession 死锁（v1.0.2 起已知风险，需重新审计 `YuyVpnService.reloadSession` 内 `startSession` 重入锁）、恢复预览披露订阅 URL、TUIC/AnyTLS pin、字段级 validateProfile、hop_interval 输出前归一化：部分（订阅 URL 已在 RestorePolicy 隔离但没有在恢复预览列出 URL 差异；其余待做）。
+- 验收矩阵（三内核×三模式×IP/TCP/UDP/DNS、链式两跳、Xray 独有、Mihomo 独有、内核切换、分应用/FakeIP/绕过局域网、不支持组合报错、覆盖升级）全部未开始；不得用单测冒充。
+
+### 续做顺序建议
+1. 先定 `Engine`/`ProxyProfile.engineOverride`/`AppSettings.defaultEngine`/`ProxyGroup.CHAIN` 契约并编译通过（不改现有行为）。
+2. 迁移 SingBoxEngine + 回归 231 单测 + 真机直连/规则模式复测。
+3. 链式组与 UI（主页/节点页入口、增删拖拽恢复、整链/逐跳测速、主页链路全貌）。
+4. 并行 Mihomo、Xray AAR 构建与配置生成器；每内核单独 golden + 生成前矩阵校验。
+5. 打包/CI/版本展示/事件流；最后逐项真机验收，未实测项如实列明。
