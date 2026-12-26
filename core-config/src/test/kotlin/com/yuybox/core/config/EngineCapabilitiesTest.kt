@@ -767,7 +767,8 @@ class EngineCapabilitiesTest {
 
         val fakeSettings = DnsSettings(strategy = IpStrategy.PREFER_IPV4)
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.dns(KernelEngine.SING_BOX, fakeSettings))
-        assertStatus(CapabilityStatus.PARTIAL, EngineCapabilities.dns(KernelEngine.MIHOMO, fakeSettings))
+        // Mihomo 双栈（ipv6: true + ipv6-timeout）可近似 PREFER_IPV4；严格 IPv4 优先不保证已在 detail 注明
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.dns(KernelEngine.MIHOMO, fakeSettings))
         assertStatus(CapabilityStatus.PARTIAL, EngineCapabilities.dns(KernelEngine.XRAY, fakeSettings))
     }
 
