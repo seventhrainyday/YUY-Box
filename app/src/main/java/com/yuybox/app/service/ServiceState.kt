@@ -1,5 +1,7 @@
 package com.yuybox.app.service
 
+import com.yuybox.app.BuildConfig
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -94,6 +96,10 @@ object ServiceState {
     val error = MutableStateFlow<String?>(null)
     val warnings = MutableStateFlow<List<String>>(emptyList())
     val serviceMode = MutableStateFlow(ServiceMode.VPN)
+    /** 当前运行内核（默认 sing-box）；由引擎层在启动/切换内核时写入，UI 与日志只读。 */
+    val engine = MutableStateFlow(KernelEngine.SING_BOX)
+    /** 当前内核报告/写入的版本；为空时按 [engine] 回退到构建期固定版本。 */
+    val engineVersion = MutableStateFlow("")
     val connectedProfileName = MutableStateFlow("")
     val startedAt = MutableStateFlow(0L)
     val traffic = MutableStateFlow(TrafficStats())
@@ -280,6 +286,23 @@ object ServiceState {
         6 -> "trace"
         else -> "unknown"
     }
+
+    /** 构建期固定的内核版本（BuildConfig 与 core-model 版本常量由 CI 断言一致）。 */
+    fun pinnedVersion(engine: KernelEngine): String = when (engine) {
+        KernelEngine.SING_BOX -> BuildConfig.LIBBOX_VERSION
+        KernelEngine.MIHOMO -> BuildConfig.MIHOMO_VERSION
+        KernelEngine.XRAY -> BuildConfig.XRAY_VERSION
+    }
+
+    /** 实际版本：优先引擎层写入的报告值，为空时回退到构建期固定版本。 */
+    fun versionFor(engine: KernelEngine, reported: String): String =
+        reported.ifBlank { pinnedVersion(engine) }
+
+    /** 日志导出头与服务启动行统一的引擎标识：`engine=<wire> version=<version>`。 */
+    fun engineTag(
+        engine: KernelEngine = ServiceState.engine.value,
+        reported: String = ServiceState.engineVersion.value,
+    ): String = "engine=${engine.wire} version=${versionFor(engine, reported)}"
 }
 
 private inline fun <T> MutableStateFlow<T>.update(transform: (T) -> T) {

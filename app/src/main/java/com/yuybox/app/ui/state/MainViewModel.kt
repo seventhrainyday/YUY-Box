@@ -56,6 +56,8 @@ import com.yuybox.core.model.DnsSettings
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KERNEL_VERSION
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.MIHOMO_VERSION
 import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.ProfileSource
@@ -67,6 +69,7 @@ import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.XRAY_VERSION
 import io.nekohasekai.libbox.Libbox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -156,6 +159,8 @@ data class AboutInfo(
     val appVersion: String,
     val versionCode: Int,
     val expectedKernel: String,
+    val expectedMihomo: String,
+    val expectedXray: String,
     val reportedKernel: String,
     val libboxInitError: String?,
     val androidSdk: Int,
@@ -255,6 +260,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     appVersion = BuildConfig.VERSION_NAME,
                     versionCode = BuildConfig.VERSION_CODE,
                     expectedKernel = KERNEL_VERSION,
+                    expectedMihomo = MIHOMO_VERSION,
+                    expectedXray = XRAY_VERSION,
                     reportedKernel = app.libboxReportedVersion,
                     libboxInitError = app.libboxInitError,
                     androidSdk = Build.VERSION.SDK_INT,
@@ -1240,8 +1247,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun buildLogExportText(): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+        val activeEngine = ServiceState.engine.value
+        val activeEngineVersion = ServiceState.engineVersion.value.ifBlank {
+            // 引擎层尚未写入时：sing-box 用 libbox 实际报告的版本，其余内核用构建期固定版本。
+            if (activeEngine == KernelEngine.SING_BOX) app.libboxReportedVersion else ""
+        }
         val header = buildString {
             appendLine("YUY-Box ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine(ServiceState.engineTag(activeEngine, activeEngineVersion))
             appendLine("sing-box ${app.libboxReportedVersion.ifBlank { KERNEL_VERSION }}")
             appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL}, Android SDK ${Build.VERSION.SDK_INT}")
             appendLine("exportedAt: ${sdf.format(Date())}")

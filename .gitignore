@@ -12,6 +12,8 @@ keystore.properties
 *.jks
 *.keystore
 app/libs/libbox*.aar
+app/libs/libmihomo*.aar
+app/libs/libxray*.aar
 !app/libs/README.md
 
 # build artifacts / local secrets

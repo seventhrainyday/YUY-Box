@@ -3,6 +3,12 @@ package com.yuybox.core.model
 /** sing-box 内核版本（写入关于页、启动日志与生成配置的注释性元数据）。 */
 const val KERNEL_VERSION: String = "1.14.11"
 
+/** Mihomo 内核版本（与 scripts/build-mihomo.sh 的 MIHOMO_TAG、BuildConfig.MIHOMO_VERSION 对齐，CI 断言）。 */
+const val MIHOMO_VERSION: String = "1.19.0"
+
+/** Xray 内核版本（与 scripts/build-xray.sh 的 XRAY_TAG、BuildConfig.XRAY_VERSION 对齐，CI 断言）。 */
+const val XRAY_VERSION: String = "26.9.30"
+
 /**
  * 支持的协议类型标识（与 sing-box outbound / endpoint 的 type 字段保持一致）。
  * 节点配置本身不包含 direct/block/dns，它们只作为路由出站引用出现。

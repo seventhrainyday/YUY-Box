@@ -394,7 +394,8 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             try {
                 ensureServerAndClient()
                 val server = checkNotNull(commandServer)
-                serviceLog(ServiceState.LEVEL_INFO, "sing-box started: source=$source")
+                // 启动行记录当前内核与版本（engine=<wire> version=<version>）；只在起始时写一次，不随 reload 重复刷。
+                serviceLog(ServiceState.LEVEL_INFO, "sing-box started: source=$source, ${ServiceState.engineTag()}")
                 // openTun() 会在这一步被内核回调；必须在后台线程执行。只有 ACTION_START / 系统重建等入口会走到这里。
                 server.startOrReloadService(config, OverrideOptions())
                 currentConfigHash = startHash

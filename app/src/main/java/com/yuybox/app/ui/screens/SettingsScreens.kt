@@ -55,6 +55,7 @@ import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.ThemeMode
@@ -67,6 +68,12 @@ private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> U
         Spacer(Modifier.height(6.dp))
         content()
     }
+}
+
+private fun kernelDisplayName(engine: KernelEngine): String = when (engine) {
+    KernelEngine.SING_BOX -> "sing-box"
+    KernelEngine.MIHOMO -> "Mihomo"
+    KernelEngine.XRAY -> "Xray"
 }
 
 @Composable
@@ -349,6 +356,23 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 )
             }
         }
+        item(key = "kernels") {
+            SettingsCard(tr("内核", "Kernels")) {
+                InfoRow(tr("默认内核", "Default core"), kernelDisplayName(ui.settings.defaultEngine))
+                InfoRow("sing-box", BuildConfig.LIBBOX_VERSION)
+                InfoRow("Mihomo", BuildConfig.MIHOMO_VERSION)
+                InfoRow("Xray", BuildConfig.XRAY_VERSION)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr(
+                        "节点/链路实际使用的内核由全局默认内核与节点级覆盖共同决定（节点覆盖优先）；上面三行是本 APK 内置的固定内核版本。",
+                        "A node/chain uses the core chosen by the global default plus the per-node override (override wins); the three versions above are the fixed cores bundled in this APK.",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         item(key = "update-entry") {
             OutlinedButton(onClick = { viewModel.selectScreen(AppScreen.ABOUT) }, modifier = Modifier.fillMaxWidth()) {
                 Text(tr("关于、内核版本与检查更新", "About, core version & updates"))
@@ -464,6 +488,9 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                     tr("sing-box 内核", "sing-box core"),
                     tr("预期 ${about?.expectedKernel ?: BuildConfig.LIBBOX_VERSION} · 实际报告 $reported", "expected ${about?.expectedKernel ?: BuildConfig.LIBBOX_VERSION} · reported $reported"),
                 )
+                InfoRow("Mihomo 内核", about?.expectedMihomo ?: BuildConfig.MIHOMO_VERSION)
+                InfoRow("Xray 内核", about?.expectedXray ?: BuildConfig.XRAY_VERSION)
+                InfoRow(tr("默认内核", "Default core"), kernelDisplayName(ui.settings.defaultEngine))
                 InfoRow(tr("设备", "Device"), "${about?.device ?: ""} · Android SDK ${about?.androidSdk ?: 0}")
                 val initError = about?.libboxInitError
                 if (!initError.isNullOrBlank()) {
