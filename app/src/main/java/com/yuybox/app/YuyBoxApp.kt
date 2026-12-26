@@ -55,12 +55,11 @@ class YuyBoxApp : Application() {
         ruleSetUpdater = RuleSetUpdater(filesDir)
         exitIpChecker = ExitIpChecker()
         YuyNotifications.createChannels(this)
-        // Xray 工厂只在运行时加载 libxray.so；AAR 缺失时 initialize 只记录 initError，不影响其他内核。
+        // 只注册工厂，不在 App 启动时加载任何内核原生库：libbox(gomobile)、libxray/libmihomo(c-shared)
+        // 各带独立 Go runtime，启动时同时加载会触发原生崩溃（1.0.4 安装后闪退即此原因）。
+        // 引擎在连接/预览/选择内核时由 EngineRegistry.ensureInitialized 按需初始化，失败只记录 initError。
         EngineRegistry.register(XrayFactory)
-        // Mihomo 工厂同样只在运行时加载 libmihomo.so；载库失败只记 initError。
         EngineRegistry.register(MihomoFactory)
-        // 内核工厂初始化：每个内核相互隔离，单个失败只记录 initError，不拖垮 App/其他内核。
-        EngineRegistry.initializeAll(this)
         SubscriptionScheduler.ensureScheduled(this, 24)
     }
 
