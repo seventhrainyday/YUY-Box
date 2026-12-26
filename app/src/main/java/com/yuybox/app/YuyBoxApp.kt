@@ -7,6 +7,7 @@ import com.yuybox.app.data.SettingsRepository
 import com.yuybox.app.data.YuyRepository
 import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.engine.singbox.SingBoxFactory
+import com.yuybox.app.engine.xray.XrayFactory
 import com.yuybox.app.service.YuyNotifications
 import com.yuybox.app.sub.RuleSetUpdater
 import com.yuybox.app.sub.SubscriptionManager
@@ -53,6 +54,8 @@ class YuyBoxApp : Application() {
         ruleSetUpdater = RuleSetUpdater(filesDir)
         exitIpChecker = ExitIpChecker()
         YuyNotifications.createChannels(this)
+        // Xray 工厂只在运行时加载 libxray.so；AAR 缺失时 initialize 只记录 initError，不影响其他内核。
+        EngineRegistry.register(XrayFactory)
         // 内核工厂初始化：每个内核相互隔离，单个失败只记录 initError，不拖垮 App/其他内核。
         EngineRegistry.initializeAll(this)
         SubscriptionScheduler.ensureScheduled(this, 24)
