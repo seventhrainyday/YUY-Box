@@ -6,6 +6,17 @@ import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 
+/** CHAIN 组合成出站 tag 的统一规则（三内核一致，便于逐跳测速）。 */
+object ChainTags {
+    private fun sanitize(id: String): String = id.filter { it.isLetterOrDigit() || it == '_' }
+
+    /** 第 [index] 跳（0 起）的出站 tag；末跳 tag 同时作为链组对外 tag。 */
+    fun hopTag(groupId: String, index: Int): String = "c_" + sanitize(groupId) + "_" + index
+
+    fun hopTags(groupId: String, hopCount: Int): List<String> =
+        (0 until hopCount).map { hopTag(groupId, it) }
+}
+
 /** 各内核配置的文本格式与落盘扩展名。 */
 enum class ConfigFormat(val wire: String, val extension: String) {
     SING_BOX_JSON("sing-box-json", "json"),
