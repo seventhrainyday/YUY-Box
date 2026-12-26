@@ -304,7 +304,7 @@ Repository（StateFlow，后台线程）
   - `libxray.aar` 37,992,987 bytes，SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三个 ABI 的 `libxray.so` 分别为 35,873,200 / 34,720,576 / 38,287,376 bytes。
 - **APK 构建（yuybox-dev 容器，非真机）**：
   - Debug 分包：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so`；
-  - **当前签名 Release 1.0.4 / versionCode 10004** 分包：arm64-v8a 56,003,829 bytes（SHA256 `fa389fb7c23132de107f5238164079bcf7d4031b493e7d5b9c5ccacc42f1e2bb`）、armeabi-v7a 56,830,111 bytes（SHA256 `e02e35e406cdb63f7e6c53f66a177df6ce4716be3bce4ccc71ff15193683a693`）、x86_64 59,985,622 bytes（SHA256 `57392f9e13d1f83596711e6d18aefeb433d4b6a641d935464642b98878567a35`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.4-arm64-v8a-release.apk`。
+  - **当前签名 Release 1.0.5 / versionCode 10005** 分包：arm64-v8a 56,003,725 bytes（SHA256 `3e6cd9f465ad04e4a350bc6f247cf124ca711193f8313e7b19aed849d7a76a8d`）、armeabi-v7a 56,830,007 bytes（SHA256 `f0352428ae17ba7d36c2302425ca7da193ccacd8627051b7d7c2332888d7fb01`）、x86_64 59,985,518 bytes（SHA256 `8e87056aef27eb15f0de4c6287e5488aafcb31103f9d39c468f0feb868ea3770`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.5-arm64-v8a-release.apk`。
   - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行。**
 - **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。
 - 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测 410、AAR/APK、官方解析、阻塞原因）。
