@@ -180,7 +180,15 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 Protocols.VMESS, Protocols.VLESS -> need(FieldKeys.UUID, "UUID")
                 Protocols.TROJAN, Protocols.HYSTERIA, Protocols.HYSTERIA2 -> need(FieldKeys.PASSWORD, "密码")
                 Protocols.TUIC -> { need(FieldKeys.UUID, "UUID"); need(FieldKeys.PASSWORD, "密码") }
-                Protocols.WIREGUARD -> { need(FieldKeys.PRIVATE_KEY, "私钥"); need(FieldKeys.PEER_PUBLIC_KEY, "对端公钥"); need(FieldKeys.LOCAL_ADDRESS, "本地地址") }
+                Protocols.WIREGUARD -> {
+                    need(FieldKeys.PRIVATE_KEY, "私钥"); need(FieldKeys.PEER_PUBLIC_KEY, "对端公钥"); need(FieldKeys.LOCAL_ADDRESS, "本地地址")
+                    val addrs = split(p.field(FieldKeys.LOCAL_ADDRESS))
+                    val v4 = addrs.filter { !it.contains(':') }
+                    val v6 = addrs.filter { it.contains(':') }
+                    if (v4.size > 1 || v6.size > 1) {
+                        fieldProblem(p, "INVALID_FIELD", FieldKeys.LOCAL_ADDRESS, "Mihomo WireGuard 只支持一个 IPv4 和一个 IPv6 本地地址，当前配置会留下悬空引用")
+                    }
+                }
                 Protocols.SOCKS -> {
                     val ver = p.field(FieldKeys.SOCKS_VERSION).trim()
                     if (ver.isNotBlank() && ver.lowercase() != "5") fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.SOCKS_VERSION, "Mihomo 只支持 SOCKS5")
@@ -610,6 +618,12 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 r == OutboundRefs.DIRECT -> "DIRECT"
                 r == OutboundRefs.BLOCK -> "REJECT"
                 r == OutboundRefs.DNS -> { err("UNSUPPORTED_RULE", "$path.outbound", "Mihomo 规则不能直接指向 DNS 出站", "改用 DNS 设置或其他出站"); null }
+                r == OutboundRefs.PROXY -> {
+                    if (finalTag.isBlank()) {
+                        err("NO_ACTIVE_PROFILE", "$path.outbound", "规则默认出站 proxy 没有可用的选中节点", "先选择可用节点或切到直连")
+                        null
+                    } else finalTag
+                }
                 OutboundRefs.isProfile(r) -> {
                     val id = OutboundRefs.profileId(r)
                     proxyTags[id] ?: run {

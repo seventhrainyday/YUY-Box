@@ -253,6 +253,27 @@ class MihomoEngineTest {
     }
 
     @Test
+    fun globalModeSelectsFinalOutboundOnStart() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(bridge = bridge, connectionsPollMs = 60_000, proxiesPollMs = 60_000, random = SecureRandom())
+        val workingDir = Files.createTempDirectory("mihomo-global-mode").toFile().absolutePath
+        val config = "mode: \"global\"\nrules:\n  - MATCH,p_exit\n"
+        try {
+            engine.start(sampleSession(workingDir, config), host)
+            val api = bridge.api
+            assertNotNull("Clash API 应已就绪", api)
+            val put = api!!.requests.firstOrNull { req ->
+                req.method == "PUT" && req.path == "/proxies/GLOBAL"
+            }
+            assertNotNull("GLOBAL 模式必须在启动后 PUT /proxies/GLOBAL 落地选中节点，实际请求=${api.requests.map { it.method + ' ' + it.path }}", put)
+            assertEquals("{\"name\":\"p_exit\"}", put!!.body)
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
+    @Test
     fun reloadRestartsAndRestoresOldSessionOnFailure() = runBlocking {
         val bridge = FakeBridge()
         val host = FakeHost()

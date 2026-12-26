@@ -769,6 +769,17 @@ object XrayConfigGenerator : EngineConfigGenerator {
             add()
             if (balancerTag != null) put("balancerTag", balancerTag) else if (outboundTag != null) put("outboundTag", outboundTag)
         }
+        // DNS 查询来源显式路由：Xray 的 DNS client 会把 nameserver.tag 写入 session.Inbound.Tag，
+        // 因此这里用 inboundTag=dns-remote/dns-direct 把 DNS 上游查询显式送进代理/直连，防止 remote DNS 直连泄漏。
+        val remoteDnsViaProxy = !isDirect && settings.dns.remote.detour == com.yuybox.core.model.DnsDetour.PROXY
+        val remoteRouteOutbound = if (remoteDnsViaProxy) finalTag else "direct"
+        routeRules += ruleObj({
+            putJsonArray("inboundTag") { add(JsonPrimitive("dns-remote")) }
+        }, outboundTag = if (remoteDnsViaProxy && finalIsBalancer) null else remoteRouteOutbound,
+            balancerTag = if (remoteDnsViaProxy && finalIsBalancer) finalTag else null)
+        routeRules += ruleObj({
+            putJsonArray("inboundTag") { add(JsonPrimitive("dns-direct")) }
+        }, outboundTag = "direct", balancerTag = null)
         // DNS 劫持：TUN/本地写入的 DNS 查询交给 Xray 内置 DNS（永不直连泄漏）
         routeRules += buildJsonObject {
             put("type", "field")
@@ -786,6 +797,12 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 r == OutboundRefs.DIRECT -> "direct" to false
                 r == OutboundRefs.BLOCK -> "block" to false
                 r == OutboundRefs.DNS -> "dns" to false
+                r == OutboundRefs.PROXY -> {
+                    if (finalTag.isBlank()) {
+                        err("NO_ACTIVE_PROFILE", "$path.outbound", "规则默认出站 proxy 没有可用的选中节点", "先选择可用节点或切到直连")
+                        null
+                    } else finalTag to finalIsBalancer
+                }
                 OutboundRefs.isProfile(r) -> {
                     val id = OutboundRefs.profileId(r)
                     val tag = profileTags[id]

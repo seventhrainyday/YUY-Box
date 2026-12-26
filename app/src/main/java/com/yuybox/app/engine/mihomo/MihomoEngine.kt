@@ -161,9 +161,22 @@ class MihomoEngine internal constructor(
         }
     }
 
+    /**
+     * 同内核 reload。
+     *
+     * 已知限制（明确标注，未冒充无感热重载）：Mihomo v1.19.0 的 cmfa 构建禁用 Clash API
+     * `/configs`、`/restart`，当前 JNI 只暴露 start/stop，因此 reload 只能 stop→start：
+     * 旧内核与 TUN 会短暂关闭，期间新连接可能失败（存在短暂直连窗口，不会把流量错误
+     * 转发给其他节点）。后续方案：在 mihomo-jni 增加 `reload()` 调用 `hub.Parse` 做
+     * 进程内热更新并复用同一 TUN fd；在实现前由服务层回滚/重试兜底，并在日志中提示。
+     */
     override suspend fun reload(session: EngineSession) {
         val old = this.session ?: throw IllegalStateException("Mihomo 引擎尚未启动")
         withContext(Dispatchers.IO) {
+            emitPinned(
+                EngineLogLevel.WARN,
+                "Mihomo reload 采用 stop→start（cmfa 构建禁用 Clash API 热重载），TUN 会短暂关闭；新连接请重试",
+            )
             stopKernelOnly()
             try {
                 this@MihomoEngine.session = session
@@ -286,6 +299,20 @@ class MihomoEngine internal constructor(
         val api = apiFactory(controller.baseUrl, controller.secret)
         client = api
         awaitApiReady(api)
+        // GLOBAL 模式下 Mihomo 实际出站由 GLOBAL 组的选中项决定（不是 YAML 里的第一个 proxy），
+        // 必须显式 PUT /proxies/GLOBAL {"name": finalTag}，否则“选中节点”不会生效。
+        if (isGlobalMode(newSession.config)) {
+            val finalTag = newSession.finalTag.trim()
+            if (finalTag.isEmpty()) {
+                throw IllegalStateException("Mihomo GLOBAL 模式缺少选中出站（finalTag 为空），拒绝启动")
+            }
+            try {
+                api.selectProxy("GLOBAL", finalTag)
+            } catch (t: Throwable) {
+                throw IllegalStateException("Mihomo GLOBAL 模式选择出站失败：$finalTag", t)
+            }
+            emitPinned(EngineLogLevel.INFO, "Mihomo GLOBAL 模式已落地选中出站：$finalTag")
+        }
         emit(EngineEvent.LogsCleared)
         MihomoSession.findTunInterfaceName()?.let { name -> emit(EngineEvent.TunRegistered(name)) }
         startTelemetry(api)
@@ -294,6 +321,9 @@ class MihomoEngine internal constructor(
             "mihomo kernel started: version=$version, controller=${controller.address}, tunFd=$fd",
         )
     }
+
+    private fun isGlobalMode(config: String): Boolean =
+        Regex("""(?m)^\s*mode\s*:\s*["']?global["']?\s*(?:#.*)?$""").containsMatchIn(config)
 
     private fun awaitApiReady(api: ClashApiClient) {
         val deadline = System.currentTimeMillis() + API_READY_TIMEOUT_MS

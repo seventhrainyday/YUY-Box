@@ -327,7 +327,7 @@ class EngineCapabilitiesTest {
     }
 
     @Test
-    fun certPinIsWarningOnMihomoAndXrayBecausePinKindDiffers() {
+    fun certPinIsUnsupportedOnMihomoAndXray() {
         val pinned = vless(
             "p", mapOf(
                 FieldKeys.TLS to "true",
@@ -336,14 +336,18 @@ class EngineCapabilitiesTest {
         )
         val req = request(listOf(pinned), selected = "p")
         val mh = EngineCapabilities.validate(req, KernelEngine.MIHOMO)
-        assertTrue(EngineCapabilities.errorsOf(mh).isEmpty())
-        assertTrue(hasWarning(mh, EngineCapabilities.CODE_PARTIAL_FEATURE, "profiles[0].fields.certPinSha256"))
+        assertTrue(hasError(mh, "UNSUPPORTED_FEATURE", "profiles[0].fields.certPinSha256"))
         val xr = EngineCapabilities.validate(req, KernelEngine.XRAY)
-        assertTrue(EngineCapabilities.errorsOf(xr).isEmpty())
-        assertTrue(hasWarning(xr, EngineCapabilities.CODE_PARTIAL_FEATURE, "profiles[0].fields.certPinSha256"))
+        assertTrue(hasError(xr, "UNSUPPORTED_FEATURE", "profiles[0].fields.certPinSha256"))
         val sb = EngineCapabilities.validate(req, KernelEngine.SING_BOX)
         assertTrue(EngineCapabilities.errorsOf(sb).isEmpty())
         assertTrue(EngineCapabilities.warningsOf(sb).none { it.path == "profiles[0].fields.certPinSha256" })
+    }
+
+    @Test
+    fun mihomoChainHopGroupIsUnsupportedToMatchGenerator() {
+        assertEquals(CapabilityStatus.UNSUPPORTED, EngineCapabilities.chainHopGroup(KernelEngine.MIHOMO).status)
+        assertEquals(CapabilityStatus.SUPPORTED, EngineCapabilities.chainHopGroup(KernelEngine.SING_BOX).status)
     }
 
     @Test

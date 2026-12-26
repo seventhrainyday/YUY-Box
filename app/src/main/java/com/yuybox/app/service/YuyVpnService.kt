@@ -735,10 +735,17 @@ class YuyVpnService : VpnService(), EngineHost {
                 request.ipv4ExcludeRoutes.forEach { builder.excludeRoute(it.toIpPrefix()) }
                 request.ipv6ExcludeRoutes.forEach { builder.excludeRoute(it.toIpPrefix()) }
             }
-            applyPerAppPolicy(builder, request.perApp, request.excludeSelf)
-            if (request.excludeSelf) {
-                runCatching { builder.addDisallowedApplication(packageName) }
-                    .onFailure { Log.w(TAG, "addDisallowedApplication(self) failed: ${it.javaClass.simpleName}") }
+            val selfPolicy = VpnTunPolicy.selfPolicy(request.perApp, request.excludeSelf)
+            applyPerAppPolicy(builder, request.perApp, selfPolicy)
+            // ALLOWLIST 下 allowed/disallowed 不能混用：自身不加入 allowed 即被排除，不能再调用 disallowed。
+            // 显式 disallow 失败必须中止 TUN 建立并记录错误，不能吞掉造成 Mihomo/Xray 出站回环。
+            VpnTunPolicy.applyExplicitDisallow(selfPolicy, packageName) { pkg ->
+                try {
+                    builder.addDisallowedApplication(pkg)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "addDisallowedApplication(self) failed; aborting TUN setup", t)
+                    throw t
+                }
             }
         }
         val pfd = builder.establish()
@@ -875,21 +882,22 @@ class YuyVpnService : VpnService(), EngineHost {
         return AutoCloseable { networkChangeListeners -= listener }
     }
 
-    private fun applyPerAppPolicy(builder: Builder, perApp: PerAppPolicy?, excludeSelf: Boolean) {
+    private fun applyPerAppPolicy(builder: Builder, perApp: PerAppPolicy?, selfPolicy: SelfVpnPolicy) {
         if (perApp == null) return
         val packages = perApp.packages.filter { it.isNotBlank() }
         if (packages.isEmpty()) return
         when (perApp.mode) {
             PerAppVpnMode.ALLOWLIST -> {
-                // 仅允许列表中的应用进入 VPN；自家应用在 sing-box（PlatformInterface.protect）下
-                // 需要进入隧道以做出口检测/订阅更新，Mihomo/Xray 没有 protect 回调时必须排除自身防回环。
-                (if (excludeSelf) packages else packages + packageName).distinct().forEach { pkg ->
+                // 仅允许列表中的应用进入 VPN。sing-box（自保护 protect）下自身也加入 allowed 以做出口检测；
+                // Mihomo/Xray（无 protect 回调）下自身不加入 allowed 即被排除，且不得再 mix disallowed。
+                val includeSelf = selfPolicy == SelfVpnPolicy.INCLUDED
+                (if (includeSelf) packages + packageName else packages).distinct().forEach { pkg ->
                     runCatching { builder.addAllowedApplication(pkg) }
                         .onFailure { Log.w(TAG, "addAllowedApplication($pkg) failed: ${it.javaClass.simpleName}") }
                 }
             }
             PerAppVpnMode.DENYLIST -> {
-                // 列表中的应用绕过 VPN；自家应用始终在 VPN 内。
+                // 列表中的应用绕过 VPN；自身归属由 openTun 中的 selfPolicy 统一处理（显式 disallow 失败即中止）。
                 packages.filter { it != packageName }.forEach { pkg ->
                     runCatching { builder.addDisallowedApplication(pkg) }
                         .onFailure { Log.w(TAG, "addDisallowedApplication($pkg) failed: ${it.javaClass.simpleName}") }

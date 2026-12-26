@@ -51,7 +51,7 @@
 | REALITY 后量子（X25519MLKEM768 / ML-DSA-65） | 🟡 曲线与 chrome_pq 指纹有；无 mldsa65Verify | ❌ | ✅（X25519MLKEM768 + mldsa65Verify） |
 | uTLS 指纹 | ✅ | ✅ | ✅ |
 | ECH | ✅ | ❌ | ✅ |
-| 证书 pin | ✅（SPKI SHA-256） | 🟡 `fingerprint` 是证书 SHA-256，不是 SPKI | 🟡 `pinnedPeerCertSha256` 是证书 DER SHA-256，不是 SPKI |
+| 证书 pin | ✅（SPKI SHA-256） | ❌ 节点模型是 SPKI pin，Mihomo 接受的是证书 DER SHA-256，无法安全转换；生成期报错 | ❌ 节点模型是 SPKI pin，Xray 接受的是 DER SHA-256，无法安全转换；生成期报错 |
 | VLESS Encryption | ❌ | ❌ | ✅ |
 | mux | ✅ smux/yamux/h2mux | ✅ smux/yamux/h2mux | 🟡 仅 mux.cool |
 | UDP over TCP | ✅（SS/SOCKS/Naive） | ✅（SS） | ❌ |
@@ -84,7 +84,7 @@
 | 路由规则 PACKAGE | ✅ | 🟡 PROCESS-NAME 近似 | ❌ |
 | 路由规则 UID | ✅ | ✅ | ❌ |
 | 链式（节点 detour） | ✅ detour | ✅ dialer-proxy | ✅ sockopt.dialerProxy（v26.9.30 移除 proxySettings） |
-| 链式跳引用代理组 | ✅ | ✅ | ❌（dialerProxy 只能单出站 tag） |
+| 链式跳引用代理组 | ✅ | ❌（生成器只接受节点跳） | ❌（dialerProxy 只能单出站 tag） |
 | selector 组 | ✅ | ✅ | 🟡 无 selector；final 取当前选中节点，规则不能引用动态 selector |
 | urltest 组 | ✅ | ✅ | 🟡 balancer + observatory 近似 |
 | TUN | ✅ | ✅ | ✅ v26.9.30 proxy/tun（Android 传 VpnService fd） |

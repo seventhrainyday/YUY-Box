@@ -181,8 +181,8 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.TRANSPORT, "feature.cert_pin", "证书 pin",
             ok("certificate_public_key_sha256（SPKI 哈希）", SB),
-            part("fingerprint 为证书 SHA-256，不是 SPKI；生成器需转换/确认", MH),
-            part("pinnedPeerCertSha256 为证书 DER SHA-256，不是 SPKI；生成器需转换/确认", XR),
+            no("节点模型的 certPinSha256 是 SPKI pin；Mihomo fingerprint 为证书 DER SHA-256，无法安全转换，生成器明确报不支持", MH),
+            no("节点模型的 certPinSha256 是 SPKI pin；Xray pinnedPeerCertSha256 为证书 DER SHA-256，无法安全转换，生成器明确报不支持", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.vless_encryption", "VLESS Encryption",
@@ -309,7 +309,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.FEATURE, "feature.chain_hop_group", "链式跳引用代理组",
             ok("detour 可指向 selector/urltest 出站", SB),
-            ok("dialer-proxy 可指向代理组（proxydialer.NewByName 查 tunnel.Proxies）", MH),
+            no("Mihomo 生成器当前只接受节点跳；组跳（selector/url-test/嵌套 CHAIN）生成期报 CHAIN_HOP_UNSUPPORTED，不静默展开", MH),
             no("dialerProxy 只能指向 single outbound tag，不能指向分组/balancer；需把组展开为具体节点", XR),
         ),
         row(

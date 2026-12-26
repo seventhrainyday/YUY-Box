@@ -264,9 +264,9 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                     }
                     Text(
                         if (ui.settings.perAppVpnMode == PerAppVpnMode.ALLOWLIST) {
-                            tr("白名单：只有勾选的应用进入 VPN（Android addAllowedApplication）。YUY-Box 自身始终包含，用于出口检测和订阅更新。", "Allowlist: only checked apps enter the VPN (addAllowedApplication). YUY-Box itself is always included.")
+                            tr("白名单：只有勾选的应用进入 VPN（addAllowedApplication）。YUY-Box 自身在 sing-box 下进入隧道（用于出口检测/订阅更新）；在 Mihomo/Xray 下不加入白名单即被排除，自身流量直连，应用内出口检测显示直连出口。", "Allowlist: only checked apps enter the VPN (addAllowedApplication). Under sing-box, YUY-Box itself enters the tunnel (exit check/subscription updates); under Mihomo/Xray it is excluded, its own traffic is direct, and the in-app exit check shows the direct exit.")
                         } else {
-                            tr("黑名单：勾选的应用绕过 VPN（Android addDisallowedApplication），其余应用进入 VPN。YUY-Box 自身始终留在 VPN 内。", "Denylist: checked apps bypass the VPN (addDisallowedApplication). YUY-Box itself always stays inside.")
+                            tr("黑名单：勾选的应用绕过 VPN（addDisallowedApplication），其余应用进入 VPN。YUY-Box 自身在 sing-box 下留在 VPN 内；在 Mihomo/Xray 下显式排除，自身流量直连，应用内出口检测显示直连出口。", "Denylist: checked apps bypass the VPN (addDisallowedApplication). Under sing-box YUY-Box itself stays in the VPN; under Mihomo/Xray it is explicitly excluded, its own traffic is direct, and the in-app exit check shows the direct exit.")
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -549,7 +549,7 @@ private fun AppPickerDialog(
                     }
                 }
                 Spacer(Modifier.height(4.dp))
-                Text(tr("YUY-Box 自身不在列表中：无论黑白名单，它都始终留在 VPN 内用于出口检测。", "YUY-Box itself is not listed; it always stays inside the VPN for exit checks."), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(tr("YUY-Box 自身不在列表中：sing-box 下留在 VPN 内；Mihomo/Xray 下自身流量直连，出口检测测到的是直连出口。", "YUY-Box itself is not listed: it stays inside the VPN under sing-box; under Mihomo/Xray its own traffic is direct and the exit check shows the direct exit."), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
         confirmButton = { TextButton(onClick = { onApply(selected.toList().sorted()) }) { Text(tr("确定（${selected.size}）", "Apply (${selected.size})")) } },

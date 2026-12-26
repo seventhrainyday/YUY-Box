@@ -6,7 +6,7 @@
 
 ## 1. 开发容器与版本
 
-- 容器：`yuybox-dev`（开发主机 209.205.228.226:50801 的 Docker 容器；1 vCPU / 1.5 GiB 可用内存 + swap）
+- 容器：`yuybox-dev`（开发主机上的 Docker 容器；1 vCPU / 1.5 GiB 可用内存 + swap）
 - JDK 21（Gradle）、Go 1.26.12 → Xray 构建自动拉取 Go 1.27.0、Android SDK 37.1 / build-tools 37.0.0、NDK 28.0.13004108
 - 内核钉版：sing-box v1.14.11、Mihomo v1.19.0（613becd8eac3bfe1f3584c186b78f77760263311）、Xray v26.9.30（b26a91de4f3294e26a0ad0a970b81a386a41f789）
 
