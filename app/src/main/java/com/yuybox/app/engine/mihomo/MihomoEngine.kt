@@ -352,7 +352,7 @@ class MihomoEngine internal constructor(
                     emitTraffic()
                 }
             } catch (t: Throwable) {
-                if (stopping) return
+                if (stopping || !currentCoroutineContext().isActive) return
                 warnTelemetry(t)
             }
             if (stopping) return
@@ -385,7 +385,7 @@ class MihomoEngine internal constructor(
                     )
                 }
             } catch (t: Throwable) {
-                if (stopping) return
+                if (stopping || !currentCoroutineContext().isActive) return
                 warnTelemetry(t)
             }
             if (stopping) return
@@ -417,7 +417,7 @@ class MihomoEngine internal constructor(
                 }
                 emitTraffic()
             } catch (t: Throwable) {
-                if (stopping) return
+                if (stopping || !currentCoroutineContext().isActive) return
                 warnTelemetry(t)
             }
             if (stopping) return
@@ -432,7 +432,7 @@ class MihomoEngine internal constructor(
                 if (snapshot.groups.isNotEmpty()) emit(EngineEvent.Groups(snapshot.groups))
                 if (snapshot.delays.isNotEmpty()) emit(EngineEvent.Delays(snapshot.delays))
             } catch (t: Throwable) {
-                if (stopping) return
+                if (stopping || !currentCoroutineContext().isActive) return
                 warnTelemetry(t)
             }
             if (stopping) return

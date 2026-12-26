@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -17,7 +18,6 @@ import java.net.URL
 import java.net.URLEncoder
 import java.time.Instant
 import java.time.OffsetDateTime
-import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 /** Clash API 返回非 2xx 时抛出；[body] 截断后仅用于日志/诊断，不含 secret。 */
@@ -57,7 +57,7 @@ internal class ClashApiClient(
     private val readTimeoutMs: Int = 10000,
 ) : AutoCloseable {
     private val openConnections: MutableSet<HttpURLConnection> =
-        Collections.newSetFromMap(ConcurrentHashMap<HttpURLConnection, Boolean>())
+        ConcurrentHashMap.newKeySet<HttpURLConnection>()
 
     @Volatile
     private var closed = false
