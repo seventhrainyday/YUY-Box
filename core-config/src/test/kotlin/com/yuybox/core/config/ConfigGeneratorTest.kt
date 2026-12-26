@@ -1378,4 +1378,76 @@ class ConfigGeneratorTest {
         assertTrue(settingsErrors.any { it.code == "INVALID_FIELD" && it.path == "settings.testUrl" })
     }
 
+    @Test
+    fun vmessSecurityTlsWithoutCipherFallsBackToAutoAndKeepsTls() {
+        // Clash 解析把 transport security 存进 fields.security=tls，且没有 cipher 字段。
+        val vmess = p("vmess-tls", Protocols.VMESS, port = 443, fields = mapOf(
+            FieldKeys.UUID to fakeUuid,
+            FieldKeys.SECURITY to "tls",
+            FieldKeys.SNI to "vm.example.com",
+        ), groupId = null)
+        val out = parse(success(req(profiles = listOf(vmess), selected = "vmess-tls")))["outbounds"]!!
+            .jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_vmesstls" }
+        assertEquals("auto", out["security"]!!.jsonPrimitive.content)
+        assertEquals("vm.example.com", out["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content)
+        assertTrue(out["tls"]!!.jsonObject["enabled"]!!.jsonPrimitive.boolean)
+
+        // security=reality 同样不是 cipher，按 auto 处理且不因 cipher 校验失败。
+        val reality = p("vmess-reality", Protocols.VMESS, port = 443, fields = mapOf(
+            FieldKeys.UUID to fakeUuid,
+            FieldKeys.SECURITY to "reality",
+            FieldKeys.TLS to "true",
+            FieldKeys.REALITY to "true",
+            FieldKeys.PUBLIC_KEY to fakeRealityKey,
+            FieldKeys.SNI to "www.example.com",
+        ), groupId = null)
+        val rOut = parse(success(req(profiles = listOf(reality), selected = "vmess-reality")))["outbounds"]!!
+            .jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_vmessreality" }
+        assertEquals("auto", rOut["security"]!!.jsonPrimitive.content)
+        assertTrue(rOut["tls"]!!.jsonObject["enabled"]!!.jsonPrimitive.boolean)
+
+        // 合法 cipher 字段仍然生效；显式 cipher 非法值仍必须报 INVALID_FIELD。
+        val withCipher = p("vmess-cipher", Protocols.VMESS, port = 443, fields = mapOf(
+            FieldKeys.UUID to fakeUuid,
+            "cipher" to "aes-128-gcm",
+            FieldKeys.SECURITY to "tls",
+        ), groupId = null)
+        val cOut = parse(success(req(profiles = listOf(withCipher), selected = "vmess-cipher")))["outbounds"]!!
+            .jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_vmesscipher" }
+        assertEquals("aes-128-gcm", cOut["security"]!!.jsonPrimitive.content)
+
+        val badCipher = p("vmess-bad-cipher", Protocols.VMESS, port = 443, fields = mapOf(
+            FieldKeys.UUID to fakeUuid,
+            "cipher" to "rot13",
+        ), groupId = null)
+        val badErrors = failure(req(profiles = listOf(badCipher), selected = "vmess-bad-cipher"))
+        assertTrue(badErrors.any { it.code == "INVALID_FIELD" && it.path == "profiles[0].fields.cipher" })
+    }
+
+    @Test
+    fun selectedProfileBelongingToChainGroupIsRejectedInsteadOfDanglingFinalTag() {
+        val chain = ProxyGroup(
+            id = "chain-1",
+            name = "链式组",
+            type = GroupType.CHAIN,
+            members = listOf("a", "b"),
+        )
+        val a = ss(id = "a", groupId = "chain-1")
+        val b = trojan().copy(id = "b", groupId = "chain-1")
+        val errors = failure(req(profiles = listOf(a, b), groups = listOf(chain), selected = "a"))
+        assertTrue(
+            "expected CHAIN_SELECTED_BY_MEMBER, got " + errors.joinToString { "${it.code}@${it.path}" },
+            errors.any {
+                it.code == "CHAIN_SELECTED_BY_MEMBER" &&
+                    it.path == "profiles[0].groupId" &&
+                    it.message.contains("链式分组")
+            },
+        )
+        // 不能静默成功，也不能把 final 落到节点自身出站。
+        assertTrue(
+            ConfigGenerator.generate(req(profiles = listOf(a, b), groups = listOf(chain), selected = "a"))
+                is ConfigResult.Failure,
+        )
+    }
+
 }

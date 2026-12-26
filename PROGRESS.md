@@ -125,11 +125,15 @@
 - 状态：分支 line-g-tests（179d348）已提交 golden 测试基础设施（`EngineGoldenTest` 等）、fixtures、验收计划 `ACCEPTANCE.md`/证据目录与 `scripts/validate-kernel-configs.sh`；未合入 main；依赖 C/D 生成器后生成 golden 并在容器验证。真机/Redroid 验收未做。
 
 ### H 线（line-h-residuals）残留收尾
-- 状态：单元 1-4 已合并 main；新增两个已知问题修复进行中（Clash VMess security:tls 无 cipher 被字段校验误杀；选中节点所在组为 CHAIN 时 finalTag 悬空/必须生成期报错）。
+- 状态：单元 1-4 与两项回归修复均已合并 main（9fffc4b 已在 yuybox-dev 容器通过 core-link/core-config/core-backup 测试）。
 - 单元 1（8e9c1b0）：恢复预览列出订阅 URL 旧→新差异（脱敏 scheme+host，默认不导入时标“保留旧值”，勾选敏感字段后标“替换/导入”）；core-backup 测试 50 项通过、app 编译通过。
 - 单元 2（eb4d598）：TUIC/AnyTLS 证书 pin 解析（pinSHA256/pcs/hex 转 base64 SPKI）与 LinkBuilder 导出；core-link 测试通过。
 - 单元 3+4（5de9b61）：validateProfile 字段级兜底（UUID、SS method/2022 密钥、VMess alterId、hysteria 带宽、hopInterval、TUIC 枚举/heartbeat、布尔/指纹/Reality/证书 pin/ECH/WireGuard/SSH/HTTP header、SOCKS 版本、URL_TEST 组与 settings.testUrl 校验，精确 path）；core-model 共享 normalizeHopInterval，Hysteria/Hysteria2 hop_interval 与 TUIC heartbeat 输出前归一化；表示必须提供 serverPorts 否则报错不静默丢弃。`core-link:test`、`core-config:test` 通过。
 - H 线完成；真机数据面未实测（本环境无可用节点/Redroid；结果以单测与日志为准，未冒充）。
+- 回归修复（9fffc4b）：
+  - Clash VMess `security: tls/reality` 且无 `cipher` 不再被字段校验误杀：`validateProfile` 只校验显式 `cipher` 字段，`security` 仅在为合法 VMess 加密方式时回退，`tls/reality/none` 不是 cipher；`buildOutbound` 抽出 `vmessCipher()` 与校验一致（无 cipher 输出 `security=auto`，TLS 仍开启），显式非法 `cipher` 仍报 `INVALID_FIELD`。
+  - 链式组 finalTag 悬空：选中节点 `groupId` 指向 `CHAIN` 组时 `resolveFinalTag` 生成期报 `CHAIN_SELECTED_BY_MEMBER`（path `profiles[<selectedIndex>].groupId`），不再把 `final` 设为不存在的 `g_<chainId>`，也不静默落到节点自身出站；正常链式激活仍走 `selectedProfileId=<链组 id>`。
+  - `ConfigGeneratorTest` 新增 `vmessSecurityTlsWithoutCipherFallsBackToAutoAndKeepsTls`、`selectedProfileBelongingToChainGroupIsRejectedInsteadOfDanglingFinalTag`。
 
 ### 构建纪律与环境（重启后必读）
 - 所有 Gradle/Go/gomobile 构建与测试**只在开发主机 yuybox-dev 容器执行**，手机 proot 本地禁止构建（手机只做编排、读写代码、git 提交推送）。
