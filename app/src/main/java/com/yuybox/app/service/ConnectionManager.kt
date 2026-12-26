@@ -13,7 +13,6 @@ import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineConfigResult
 import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.EngineSelection
-import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteRule
@@ -22,7 +21,6 @@ import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.encodeToString
 import java.io.File
 
 /**
@@ -163,7 +161,6 @@ object ConnectionManager {
     /** 将构建结果写入 active 目录：config.<ext>、meta.json（进程重建后恢复 tag 映射/内核/格式/版本）。 */
     fun persistActive(app: YuyBoxApp, outcome: BuildOutcome.Success) {
         val dir = activeDir(app)
-        writeAtomic(File(dir, ActiveMeta.configFileName(outcome.format)), outcome.configJson)
         val tagProfiles = outcome.profileTags.entries.associate { (profileId, tag) -> tag to profileId }
         val meta = ActiveMeta(
             profileTags = outcome.profileTags,
@@ -177,35 +174,15 @@ object ConnectionManager {
             format = outcome.format,
             version = outcome.version,
         )
-        writeAtomic(File(dir, ACTIVE_META), AppJson.encodeToString(ActiveMeta.serializer(), meta))
-    }
-
-    private fun writeAtomic(target: File, content: String) {
-        target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        tmp.writeText(content)
-        try {
-            java.nio.file.Files.move(
-                tmp.toPath(),
-                target.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (t: Throwable) {
-            java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        }
+        // 先写 config 再写 meta（meta 是提交点）；服务在 reload/切内核失败时会把这两个文件回滚到旧会话。
+        ActiveSessionStore(dir).write(meta, outcome.configJson)
     }
 
     /** 启动或热重载服务。initial=true 时先置 STARTING，让 UI 立即反馈。 */
     fun startService(app: YuyBoxApp, outcome: BuildOutcome.Success, reload: Boolean = false) {
         persistActive(app, outcome)
-        ServiceState.profileTags.value = outcome.profileTags
-        ServiceState.tagProfiles.value = outcome.profileTags.entries.associate { it.value to it.key }
-        ServiceState.groupTags.value = outcome.groupTags
-        ServiceState.chainHopTags.value = outcome.chainHopTags
-        ServiceState.engine.value = outcome.engine
-        ServiceState.engineVersion.value = outcome.version
-        ServiceState.connectedProfileName.value = outcome.profileName
+        // 会话元数据（engine/version/tags/profileName）由服务在引擎启动/热重载成功后才提交，
+        // 失败时由服务回滚到旧会话；这里只负责磁盘落盘与发动作。
         ServiceState.serviceMode.value = outcome.settings.serviceMode
         if (!reload) {
             ServiceState.status.value = ConnectionStatus.STARTING

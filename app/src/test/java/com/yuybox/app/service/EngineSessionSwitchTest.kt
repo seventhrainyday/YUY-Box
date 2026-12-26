@@ -21,6 +21,8 @@ import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.PerAppVpnMode
+import java.io.File
+import java.nio.file.Files
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -49,9 +51,15 @@ class EngineSessionSwitchTest {
         var startedSession: EngineSession? = null
         var stopped = false
         var reloadCount = 0
+        var failNextReload = false
+        var failStart = false
         private var host: EngineHost? = null
 
         override suspend fun start(session: EngineSession, host: EngineHost) {
+            if (failStart) {
+                failStart = false
+                throw IllegalStateException("start failed")
+            }
             startedSession = session
             this.host = host
             host.openTun(
@@ -68,6 +76,10 @@ class EngineSessionSwitchTest {
         }
 
         override suspend fun reload(session: EngineSession) {
+            if (failNextReload) {
+                failNextReload = false
+                throw IllegalStateException("bad config")
+            }
             reloadCount++
             startedSession = session
         }
@@ -137,12 +149,14 @@ class EngineSessionSwitchTest {
         ServiceState.clearLogs()
         ServiceState.configureLogs(maxLines = 500, level = ServiceState.LEVEL_TRACE)
         ServiceState.resetSession()
+        ServiceState.resetSessionMetadata()
     }
 
     @After
     fun tearDown() {
         ServiceState.clearLogs()
         ServiceState.resetSession()
+        ServiceState.resetSessionMetadata()
     }
 
     private suspend fun consume(engine: FakeEngine, count: Int): List<EngineEvent> =
@@ -150,6 +164,157 @@ class EngineSessionSwitchTest {
 
     private fun applyAll(events: List<EngineEvent>) {
         events.forEach { ServiceEventMapper.applyTelemetry(it, gate, tracker) }
+    }
+
+    private fun session(
+        engine: KernelEngine = KernelEngine.SING_BOX,
+        format: ConfigFormat = ConfigFormat.SING_BOX_JSON,
+        config: String = """{"outbounds":[]}""",
+    ): EngineSession = EngineSession(
+        engine = engine,
+        config = config,
+        format = format,
+        configPath = "/files/active/config.json",
+        workingDir = "/files",
+        settings = AppSettings(),
+        profileTags = mapOf("p1" to "p_p1"),
+        tagProfiles = mapOf("p_p1" to "p1"),
+        finalTag = "p_p1",
+        chainHopTags = mapOf("chain1" to listOf("c_chain1_0", "c_chain1_1")),
+        groupTags = mapOf("g1" to "g_g1"),
+    )
+
+    @Test
+    fun actionStartWithChangedConfigHotReloadsWithoutTearingDownTunAndRestoresOldOnFailure() = runBlocking {
+        // 服务已在运行：ACTION_START / ACTION_RELOAD 都必须走热重载（不 stop 旧引擎、不关闭/重建 TUN）
+        assertEquals(SessionEntryPolicy.Mode.HOT_RELOAD, SessionEntryPolicy.mode(hasRunningEngine = true))
+        assertEquals(SessionEntryPolicy.Mode.COLD_START, SessionEntryPolicy.mode(hasRunningEngine = false))
+        val host = FakeHost()
+        val engine = FakeEngine(KernelEngine.SING_BOX, ConfigFormat.SING_BOX_JSON)
+        val oldSession = session(config = """{"outbounds":[]}""")
+        engine.start(oldSession, host)
+        assertEquals(1, host.openCount)
+
+        // 配置变化：同引擎走 engine.reload（热重载），保留旧 TUN/旧会话
+        val changed = oldSession.copy(config = """{"outbounds":[{"type":"direct"}]}""")
+        engine.reload(changed)
+        assertEquals(1, engine.reloadCount)
+        assertFalse(engine.stopped)
+        assertTrue(host.active)
+        assertEquals(1, host.openCount)
+        assertEquals(changed, engine.startedSession)
+
+        // 新配置 reload 失败：旧会话/旧配置保持（服务侧随后用 engine.reload(oldSession) 恢复）
+        engine.failNextReload = true
+        val thrown = runCatching {
+            engine.reload(oldSession.copy(config = """{"bad":true}"""))
+        }.exceptionOrNull()
+        assertTrue(thrown is IllegalStateException)
+        assertEquals(changed, engine.startedSession)
+        assertEquals(1, engine.reloadCount)
+        assertFalse(engine.stopped)
+        assertEquals(1, host.openCount)
+
+        // 失败后恢复旧配置：再次热重载成功，TUN 仍未拆
+        engine.reload(changed)
+        assertEquals(2, engine.reloadCount)
+        assertEquals(changed, engine.startedSession)
+        assertFalse(engine.stopped)
+        assertTrue(host.active)
+        assertEquals(1, host.openCount)
+    }
+
+    @Test
+    fun failedEngineSwitchRestoresOldEngineSessionAndDiskAndServiceState() = runBlocking {
+        val host = FakeHost()
+        val oldSession = session()
+        val oldMeta = ActiveMeta(
+            profileTags = oldSession.profileTags,
+            tagProfiles = oldSession.tagProfiles,
+            groupTags = oldSession.groupTags,
+            chainHopTags = oldSession.chainHopTags,
+            finalTag = oldSession.finalTag,
+            profileName = "旧节点",
+            engine = KernelEngine.SING_BOX,
+            format = ConfigFormat.SING_BOX_JSON,
+            version = "1.14.11",
+        )
+        val newMeta = oldMeta.copy(
+            profileTags = mapOf("p2" to "p_p2"),
+            tagProfiles = mapOf("p_p2" to "p2"),
+            profileName = "新节点",
+            finalTag = "p_p2",
+            engine = KernelEngine.MIHOMO,
+            format = ConfigFormat.MIHOMO_YAML,
+            version = "1.19.0",
+        )
+        val dir = Files.createTempDirectory("yuybox-switch").toFile()
+        try {
+            val store = ActiveSessionStore(dir)
+            store.write(oldMeta, oldSession.config)
+            SessionRollback.applyMetaToState(oldMeta)
+            val snapshot = SessionRollbackSnapshot(
+                meta = oldMeta,
+                config = oldSession.config,
+                settings = oldSession.settings,
+                configHash = "old-hash",
+                state = SessionStateSnapshot.capture(),
+            )
+            // 旧引擎运行中
+            val oldEngine = FakeEngine(KernelEngine.SING_BOX, ConfigFormat.SING_BOX_JSON)
+            oldEngine.start(oldSession, host)
+            assertEquals(1, host.openCount)
+
+            // ConnectionManager 已把新 active 写盘（服务失败时需回滚）
+            store.write(newMeta, "mixed-port: 7890\n")
+
+            // 运行中切内核：先停旧引擎（关闭 TUN），新引擎启动失败
+            oldEngine.stop()
+            EngineSwitchPolicy.prepareEngineSwitch(gate)
+            val newEngine = FakeEngine(KernelEngine.MIHOMO, ConfigFormat.MIHOMO_YAML).apply { failStart = true }
+            val switchOk = runCatching {
+                newEngine.start(
+                    oldSession.copy(
+                        engine = KernelEngine.MIHOMO,
+                        format = ConfigFormat.MIHOMO_YAML,
+                        config = "mixed-port: 7890\n",
+                    ),
+                    host,
+                )
+            }.isSuccess
+            assertFalse(switchOk)
+            assertTrue(oldEngine.stopped)
+
+            // 服务 catch：回滚磁盘 active → 重建旧引擎会话 → 回滚 ServiceState
+            val diskError = SessionRollback.restoreDisk(store, snapshot)
+            assertTrue(diskError == null)
+            val restoredEngine = FakeEngine(KernelEngine.SING_BOX, ConfigFormat.SING_BOX_JSON)
+            restoredEngine.start(oldSession, host)
+            SessionRollback.restoreState(snapshot)
+
+            // 旧引擎会话恢复、TUN 顺序依然最多一个并发
+            assertEquals(2, host.openCount)
+            assertEquals(1, host.maxConcurrent)
+            assertTrue(host.active)
+            assertFalse(restoredEngine.stopped)
+            assertEquals(oldSession, restoredEngine.startedSession)
+            // 磁盘 active 与 ServiceState 回到旧内核/旧会话
+            val load = store.load()
+            assertTrue(load is ActiveLoadResult.Ready)
+            load as ActiveLoadResult.Ready
+            assertEquals(oldMeta, load.meta)
+            assertEquals(KernelEngine.SING_BOX, load.meta.engine)
+            assertEquals(oldSession.config, load.config)
+            assertEquals(KernelEngine.SING_BOX, ServiceState.engine.value)
+            assertEquals("1.14.11", ServiceState.engineVersion.value)
+            assertEquals("旧节点", ServiceState.connectedProfileName.value)
+            assertEquals(oldSession.profileTags, ServiceState.profileTags.value)
+            assertEquals(oldSession.tagProfiles, ServiceState.tagProfiles.value)
+            assertEquals(oldSession.groupTags, ServiceState.groupTags.value)
+            assertEquals(oldSession.chainHopTags, ServiceState.chainHopTags.value)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test
