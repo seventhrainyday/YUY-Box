@@ -240,7 +240,7 @@ Repository（StateFlow，后台线程）
         └── XrayConfigGenerator → JSON
                  │ 生成期校验：唯一 tag、引用存在、链式展开/环/重复/缺失、规则值、端口、MTU…
                  ▼
-     对应内核工厂 validateConfig 二次校验（libbox.checkConfig / Mihomo -t / Xray 配置检查）
+     对应内核工厂 validateConfig（sing-box 用 libbox.checkConfig；Mihomo/Xray 当前为轻量结构校验，完整语义由内核启动/官方二进制保证）
                  ▼
      Engine.start(session, EngineHost) → YuyVpnService（VpnService/EngineHost）
         ├── SingBoxEngine：libbox CommandServer/CommandClient（状态/流量/日志/连接/延迟）

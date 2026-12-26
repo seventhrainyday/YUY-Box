@@ -356,7 +356,7 @@
 | R6 | keystore 不入库/加密备份/verify/覆盖安装 | 完成 | 备份在私有目录；v1.0.0 → v1.0.1 签名包覆盖安装验证（数据保留，v1.0.1 版本 1019eda/5077036） |
 | R7 | 导入→连接→出口 IP 变化→TCP/UDP/DNS | 完成 | 真机 v1.0.1：规则模式「日本大阪」VLESS，浏览器 ipwho.is 出口 103.204.172.80；日志 TUN TCP 294/DNS 86/outbound/vless 180；直连静置 60s 单次启动 |
 | R8 | 负向测试 | 完成 | 单元测试覆盖错误节点/404/规则集缺失/非法配置；应用不崩溃 |
-| R9 | 单元测试全过并汇报总数 | 完成 | 见 CI / PROGRESS |
+| R9 | 单元测试全过并汇报总数 | 完成 | 2026-12-27 yuybox-dev 容器：core-link 104 + core-config 136 + core-backup 50 + app 120 = 410，0 failures/errors/skipped；见 `evidence/2026-12-27/build-and-validation.md`（以 CI 为准） |
 | R10 | 签名 Release APK、仓库、文档 | 完成 | GitHub Actions + Release |
 | R11 | 三内核 × 三模式 × IP/TCP/UDP/DNS 真机数据面 | 未实测 | `ACCEPTANCE.md` 3.1 共 36 项（SB/MH/XR × GL/RU/DI × IP/TCP/UDP/DNS）；当前无可用 APK 安装/真机自动化受限/容器无真实代理节点；已有单测/golden/配置解析不替代 |
 | R12 | 三内核两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集 | 未实测（真机） | `ACCEPTANCE.md` 3.2–3.4；生成器 + golden 已完成并在容器通过 `EngineGoldenTest`；真机服务端/节点缺失 |
@@ -384,4 +384,4 @@
 | S11 | 三内核版本展示与日志头（F 线） | 完成（代码+单测/脚本；真机未实测） | `BuildConfig.LIBBOX_VERSION/MIHOMO_VERSION/XRAY_VERSION`、`core-model` 常量；设置/关于页展示默认内核+三版本；日志 `engine=<wire> version=<version>`；`KernelVersionContractTest`、`assert-kernel-versions.sh`、CI 版本断言 |
 | S12 | 运行中切内核与失败回滚（B 线审计修复） | 完成（代码+单测；真机未实测） | 运行中 ACTION_START 恢复热重载、同引擎 `reload` 保留 TUN/旧会话；切内核/reload 失败以 `SessionRollbackSnapshot` 回滚内存与磁盘 active meta/config；`EngineSessionSwitchTest`、`SessionRollbackTest`、`ActiveSessionStoreTest`；真机切换未测 |
 | S13 | 打包/ABI 分包与 APK 校验 | 完成（构建/打包证据；新三内核包真机未实测） | 容器已构建三 ABI AAR（libbox 85,780,246 bytes 原有）；Debug 分包 APK：arm64 75,642,908 / armv7 76,731,702 / x86_64 80,458,117 bytes；签名 Release 1.0.3 分包 APK：arm64 56,001,241 / armv7 56,827,523 / x86_64 59,983,034 bytes，`apksigner verify` v2 通过（证书 SHA-256 `64181674…4b965b0`），每 APK 仅含对应 ABI 三内核 `.so`；arm64 包复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`（SHA256 `b6229f5f…22c8af`），但**未安装/未运行真机** |
-| S14 | G 线测试/验收资产 | 完成（文档/测试/脚本；真机取证未做） | `ACCEPTANCE.md`（全部真机数据面未实测）、`EngineFixtures`/`EngineGoldenTest`/`EngineSelectionTest`、`scripts/validate-kernel-configs.sh`（官方二进制解析校验，缺失 SKIP）、`scripts/acceptance/*`、`evidence/` 模板；开发容器官方解析结果：sing-box check 通过、xray `Configuration OK`（两个链式/XHTTP golden）、mihomo `test successful`（两个 YAML golden，含 GeoSite/MMDB）——均为**非真机**，报告待归档 |
+| S14 | G 线测试/验收资产 | 完成（文档/测试/脚本；真机取证未做） | `ACCEPTANCE.md`（全部真机数据面未实测）、`EngineFixtures`/`EngineGoldenTest`/`EngineSelectionTest`、`scripts/validate-kernel-configs.sh`（官方二进制解析校验，缺失 SKIP）、`scripts/acceptance/*`、`evidence/` 模板；开发容器 2026-12-27 全量单测 **410** 通过（core-link 104 / core-config 136 / core-backup 50 / app 120，0 skip）；官方解析：sing-box check（chain-two-hop.json）通过、xray `Configuration OK`（chain-two-hop.json、xhttp-vless-encryption.json）、mihomo `test is successful`（chain-two-hop.yaml、clash-import-ruleset.yaml，含 GeoSite/MMDB）——均为**非真机**；报告待归档；详见 `evidence/2026-12-27/build-and-validation.md` |

@@ -35,7 +35,7 @@
 ## 3. Xray 专有
 
 - [ ] XR-XHTTP：XHTTP 传输真实连通（IP/TCP/UDP/DNS）
-- [ ] XR-VLESSENC：VLESS Encryption（mlkem768x25519plus）真实连通（IP/TCP/UDP/DNS）
+- [ ] XR-VLESSENC：VLESS Encryption（如 `mlkem768x25519plus.native.0rtt.<base64url key>`）真实连通（IP/TCP/UDP/DNS）
 - [ ] XR-REALITY：VLESS REALITY（+Vision，适用时含 MLKEM 参数）真实连通（IP/TCP/UDP/DNS）
 
 ## 4. Mihomo 专有
