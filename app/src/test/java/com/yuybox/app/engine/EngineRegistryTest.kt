@@ -50,6 +50,7 @@ class EngineRegistryTest {
 
     @Test
     fun unregisteredEngineReportsExplicitUnavailableError() {
+        val previous = EngineRegistry.factory(KernelEngine.XRAY)
         try {
             EngineRegistry.unregisterForTest(KernelEngine.XRAY)
             val error = EngineRegistry.initError(KernelEngine.XRAY)
@@ -59,12 +60,13 @@ class EngineRegistryTest {
             val thrown = runCatching { EngineRegistry.create(KernelEngine.XRAY) }.exceptionOrNull()
             assertTrue(thrown is IllegalStateException)
         } finally {
-            EngineRegistry.unregisterForTest(KernelEngine.XRAY)
+            if (previous != null) EngineRegistry.register(previous) else EngineRegistry.unregisterForTest(KernelEngine.XRAY)
         }
     }
 
     @Test
     fun factoryInitErrorIsExposedAndBlocksCreateWithoutAffectingRegistryLookup() {
+        val previous = EngineRegistry.factory(KernelEngine.MIHOMO)
         val fake = FakeFactory(id = KernelEngine.MIHOMO, initError = "Mihomo 内核初始化失败：test", validateError = "yaml invalid")
         try {
             EngineRegistry.register(fake)
@@ -75,12 +77,13 @@ class EngineRegistryTest {
             val thrown = runCatching { EngineRegistry.create(KernelEngine.MIHOMO) }.exceptionOrNull()
             assertTrue(thrown is IllegalStateException)
         } finally {
-            EngineRegistry.unregisterForTest(KernelEngine.MIHOMO)
+            if (previous != null) EngineRegistry.register(previous) else EngineRegistry.unregisterForTest(KernelEngine.MIHOMO)
         }
     }
 
     @Test
     fun availableFactoryValidatesConfigThroughItsOwnImplementation() {
+        val previous = EngineRegistry.factory(KernelEngine.MIHOMO)
         val fake = FakeFactory(id = KernelEngine.MIHOMO, initError = null, validateError = null)
         try {
             EngineRegistry.register(fake)
@@ -88,7 +91,7 @@ class EngineRegistryTest {
             assertNull(EngineRegistry.validateConfig(KernelEngine.MIHOMO, "mixed-port: 7890"))
             assertEquals(KernelEngine.MIHOMO, EngineRegistry.create(KernelEngine.MIHOMO).id)
         } finally {
-            EngineRegistry.unregisterForTest(KernelEngine.MIHOMO)
+            if (previous != null) EngineRegistry.register(previous) else EngineRegistry.unregisterForTest(KernelEngine.MIHOMO)
         }
     }
 
