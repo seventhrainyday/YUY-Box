@@ -11,6 +11,7 @@ import android.net.ConnectivityManager
 import android.net.IpPrefix
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -104,18 +105,26 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     @Volatile
     private var interfaceListener: InterfaceUpdateListener? = null
     @Volatile
-    private var lastDefaultInterface: String = ""
+    private var lastDefaultInterfaceKey: String = ""
+    /** 通过 registerNetworkCallback(INTERNET & !VPN) 跟踪到的底层网络（按 Network hash 去重）。 */
+    private val trackedNetworks = java.util.concurrent.ConcurrentHashMap<Int, Network>()
+    private val validatedNetworkKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     @Volatile
     private var clientConnected = false
-    /**
-     * 主动调用 commandClient.disconnect() 前设为 true，其触发的 disconnected 回调直接忽略，
-     * 避免「关闭 client -> 回调 disconnected -> 自动重连」的自激循环。
-     */
+    /** 每次主动创建/替换 CommandClient 递增；disconnected 回调携带旧 epoch 时直接忽略（不靠布尔标志）。 */
+    private val clientEpoch = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile
-    private var intentionalClientDisconnect = false
-    /** 正在执行内核 reload（ACTION_RELOAD / serviceReload）时断开 client 属于预期行为，不重连。 */
+    private var currentConfigHash: String = ""
     @Volatile
-    private var reloadInProgress = false
+    private var reloadDebounceJob: Job? = null
+    @Volatile
+    private var pendingReloadConfig: String? = null
+    @Volatile
+    private var pendingReloadSettings: AppSettings? = null
+    @Volatile
+    private var pendingReloadSource: String = ""
+    @Volatile
+    private var lastReloadRequestedAt: Long = 0L
 
     private val connectivity: ConnectivityManager by lazy {
         getSystemService(ConnectivityManager::class.java)
@@ -125,12 +134,24 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = notifyBestDefaultInterface()
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+        override fun onAvailable(network: Network) {
+            trackedNetworks[network.hashCode()] = network
             notifyBestDefaultInterface()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            trackedNetworks[network.hashCode()] = network
+            if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                validatedNetworkKeys += network.hashCode()
+            } else {
+                validatedNetworkKeys -= network.hashCode()
+            }
+            notifyBestDefaultInterface()
+        }
 
         override fun onLost(network: Network) {
-            // 失去的可能是 VPN 自身或底层网络：重新挑选非 VPN 的底层网络并通知内核。
+            trackedNetworks.remove(network.hashCode())
+            validatedNetworkKeys -= network.hashCode()
             notifyBestDefaultInterface()
         }
     }
@@ -138,7 +159,12 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun onCreate() {
         super.onCreate()
         YuyNotifications.createChannels(this)
-        runCatching { connectivity.registerDefaultNetworkCallback(networkCallback) }
+        // 直接监听非 VPN 的 INTERNET 底层网络（而不是默认网络——VPN 下默认网络是 tun 自身）。
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        runCatching { connectivity.registerNetworkCallback(request, networkCallback) }
         ioScope.launch {
             combine(
                 ServiceState.status,
@@ -172,8 +198,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
             ACTION_RELOAD -> {
                 startForegroundNow()
-                serviceLog(ServiceState.LEVEL_INFO, "reload requested: source=ACTION_RELOAD")
-                ioScope.launch { launchSession(reloadFirst = true, source = "ACTION_RELOAD") }
+                ioScope.launch { requestReload(source = "ACTION_RELOAD") }
             }
             null -> {
                 // 系统重建服务（START_STICKY）：有上次配置则尝试恢复连接。
@@ -181,8 +206,9 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 ioScope.launch { launchSession(reloadFirst = false, source = "SYSTEM_RESTART") }
             }
             else -> {
-                startForegroundNow()
-                ioScope.launch { launchSession(reloadFirst = false, source = "ACTION_${intent?.action}") }
+                // 未知 action 一律忽略，避免被外部/历史广播触发额外会话。
+                serviceLog(ServiceState.LEVEL_WARN, "ignored unknown service action: ${intent?.action}")
+                return START_STICKY
             }
         }
         return START_STICKY
@@ -231,11 +257,59 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         else -> android.util.Log.INFO
     }
 
-    /** 主动断开 CommandClient：在此期间到来的 disconnected 回调会被忽略（不触发自动重连）。 */
-    private fun disconnectClientIntentionally(client: CommandClient?) {
-        if (client == null) return
-        intentionalClientDisconnect = true
-        runCatching { client.disconnect() }
+    /**
+     * 关闭旧的 CommandClient 并递增 epoch：旧 client 触发的 disconnected 回调因 epoch 不匹配被忽略。
+     * 返回新的 epoch。
+     */
+    private fun retireClient(client: CommandClient?) {
+        clientEpoch.incrementAndGet()
+        if (client != null) runCatching { client.disconnect() }
+    }
+
+    /** 新建并连接一个 CommandClient；每个 client 绑定独立的递增 epoch，旧 client 的回调会被忽略。 */
+    private suspend fun createCommandClient(): CommandClient {
+        val options = CommandClientOptions()
+        options.addCommand(Libbox.CommandStatus)
+        options.addCommand(Libbox.CommandGroup)
+        options.addCommand(Libbox.CommandLog)
+        options.addCommand(Libbox.CommandConnections)
+        options.addCommand(Libbox.CommandOutbounds)
+        options.setStatusInterval(STATUS_INTERVAL_NANOS)
+        val epoch = clientEpoch.incrementAndGet()
+        val client = Libbox.newCommandClient(ClientHandler(epoch), options)
+        try {
+            client.connect()
+        } catch (t: Throwable) {
+            runCatching { client.disconnect() }
+            throw t
+        }
+        return client
+    }
+
+    /**
+     * 重新建立 CommandClient（不触碰隧道/服务），由 sessionMutex 保护。
+     * reload 会断开旧 CommandClient：这里无条件新建 client 并以实际连接状态为准，
+     * 不再依赖布尔标志吞掉 disconnected。重连失败只降级遥测，隧道继续运行。
+     */
+    private suspend fun ensureClientConnected() {
+        if (commandServer == null) return
+        if (clientConnected && commandClient != null) return
+        val old = commandClient
+        clientConnected = false
+        if (old != null) {
+            clientEpoch.incrementAndGet()
+            runCatching { old.disconnect() }
+            commandClient = null
+            BoxCommands.client = null
+        }
+        runCatching { createCommandClient() }.onSuccess { client ->
+            commandClient = client
+            BoxCommands.client = client
+            clientConnected = true
+            serviceLog(ServiceState.LEVEL_INFO, "command client reconnected (telemetry only; tunnel untouched)")
+        }.onFailure {
+            serviceLog(ServiceState.LEVEL_WARN, "command client reconnect failed: telemetry degraded, tunnel kept")
+        }
     }
 
     private suspend fun launchSession(reloadFirst: Boolean, source: String) {
@@ -258,10 +332,50 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         currentSettings = settings
         stopping = false
-        if (reloadFirst && commandServer != null) {
-            reloadSession(config, settings, source = source)
+        val hash = sha256Hex(config)
+        if (reloadFirst) {
+            if (commandServer != null) {
+                if (hash == currentConfigHash && ServiceState.status.value == ConnectionStatus.STARTED) {
+                    serviceLog(ServiceState.LEVEL_DEBUG, "reload skipped: config hash unchanged (source=$source)")
+                    return
+                }
+                reloadSession(config, settings, source = source)
+            } else {
+                startSession(config, settings, source = source)
+            }
         } else {
+            // ACTION_START 幂等：已经 STARTED 且配置哈希相同则直接返回，不重建隧道。
+            if (ServiceState.status.value == ConnectionStatus.STARTED && hash == currentConfigHash) {
+                serviceLog(ServiceState.LEVEL_DEBUG, "start ignored: already started with same config (source=$source)")
+                return
+            }
             startSession(config, settings, source = source)
+        }
+    }
+
+    private fun sha256Hex(text: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    /** 300ms 合并的 reload 入口：同一时间窗口内只执行最后一次请求。 */
+    private suspend fun requestReload(source: String) {
+        serviceLog(ServiceState.LEVEL_INFO, "reload requested: source=$source")
+        val app = application as YuyBoxApp
+        val settings = app.settingsRepository.current()
+        val config = readActiveFile(ACTIVE_CONFIG)
+        if (config.isNullOrBlank()) return
+        pendingReloadConfig = config
+        pendingReloadSettings = settings
+        pendingReloadSource = source
+        reloadDebounceJob?.cancel()
+        reloadDebounceJob = ioScope.launch {
+            delay(RELOAD_DEBOUNCE_MS)
+            val cfg = pendingReloadConfig ?: return@launch
+            val st = pendingReloadSettings ?: settings
+            val src = pendingReloadSource
+            pendingReloadConfig = null
+            reloadSession(cfg, st, source = src)
         }
     }
 
@@ -278,6 +392,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 serviceLog(ServiceState.LEVEL_INFO, "sing-box started: source=$source")
                 // openTun() 会在这一步被内核回调；必须在后台线程执行。只有 ACTION_START / 系统重建等入口会走到这里。
                 server.startOrReloadService(config, OverrideOptions())
+                currentConfigHash = sha256Hex(config)
                 ServiceState.status.value = ConnectionStatus.STARTED
                 ServiceState.startedAt.value = System.currentTimeMillis()
                 ServiceState.error.value = null
@@ -300,17 +415,26 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 startSession(newConfig, settings, source)
                 return
             }
+            val hash = sha256Hex(newConfig)
+            // 先判断 hash：此时 status 尚未改为 STARTING，才代表「当前确实已连接且配置相同」。
+            if (hash == currentConfigHash && ServiceState.status.value == ConnectionStatus.STARTED) {
+                serviceLog(ServiceState.LEVEL_DEBUG, "reload skipped: config hash unchanged (source=$source)")
+                return
+            }
             ServiceState.status.value = ConnectionStatus.STARTING
             currentSettings = settings
-            reloadInProgress = true
             serviceLog(ServiceState.LEVEL_INFO, "sing-box reload: source=$source")
             try {
                 server.startOrReloadService(newConfig, OverrideOptions())
                 currentConfig = newConfig
+                currentConfigHash = hash
                 ServiceState.status.value = ConnectionStatus.STARTED
                 ServiceState.startedAt.value = System.currentTimeMillis()
                 ServiceState.error.value = null
                 notifyStatusNow()
+                // reload 会断开 CommandClient：无条件重连 client（只看连接状态，不靠布尔标志）。
+                clientConnected = false
+                ensureClientConnected()
                 serviceLog(ServiceState.LEVEL_INFO, "sing-box reload finished: source=$source, tunnel=(${tunnelNameNow()})")
             } catch (t: Throwable) {
                 Log.e(TAG, "reload failed", t)
@@ -327,7 +451,8 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     onSessionFailure("新配置启动失败，且旧配置无法恢复：$message")
                 }
             } finally {
-                reloadInProgress = false
+                // reload 完成后按真实连接状态校正 client（reload 失败恢复旧配置时也执行）。
+                ensureClientConnected()
             }
         }
     }
@@ -350,24 +475,10 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             BoxCommands.server = server
         }
         if (commandClient == null) {
-            val options = CommandClientOptions()
-            options.addCommand(Libbox.CommandStatus)
-            options.addCommand(Libbox.CommandGroup)
-            options.addCommand(Libbox.CommandLog)
-            options.addCommand(Libbox.CommandConnections)
-            options.addCommand(Libbox.CommandOutbounds)
-            options.setStatusInterval(STATUS_INTERVAL_NANOS)
-            val client = Libbox.newCommandClient(ClientHandler(), options)
-            try {
-                client.connect()
-            } catch (t: Throwable) {
-                runCatching { client.disconnect() }
-                throw t
-            }
+            val client = createCommandClient()
             commandClient = client
             BoxCommands.client = client
             clientConnected = true
-            intentionalClientDisconnect = false
         }
     }
 
@@ -376,7 +487,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         reconnectJob = null
         clientConnected = false
         runCatching { commandServer?.closeService() }
-        disconnectClientIntentionally(commandClient)
+        retireClient(commandClient)
         runCatching { commandServer?.close() }
         commandClient = null
         commandServer = null
@@ -490,7 +601,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun onDestroy() {
         stopping = true
         runCatching { connectivity.unregisterNetworkCallback(networkCallback) }
-        disconnectClientIntentionally(commandClient)
+        retireClient(commandClient)
         runCatching {
             commandServer?.closeService()
             commandServer?.close()
@@ -516,12 +627,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun serviceReload() {
         if (!stopping) {
-            serviceLog(ServiceState.LEVEL_INFO, "reload requested: source=serviceReload callback")
-            ioScope.launch {
-                val settings = (application as YuyBoxApp).settingsRepository.current()
-                val config = readActiveFile(ACTIVE_CONFIG)
-                if (!config.isNullOrBlank()) reloadSession(config, settings, source = "serviceReload")
-            }
+            ioScope.launch { requestReload(source = "serviceReload") }
         }
     }
 
@@ -543,8 +649,9 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     // ===================== CommandClientHandler =====================
 
-    private inner class ClientHandler : CommandClientHandler {
+    private inner class ClientHandler(private val epoch: Int) : CommandClientHandler {
         override fun connected() {
+            if (epoch != clientEpoch.get()) return
             clientConnected = true
             Log.i(TAG, "command client connected")
         }
@@ -552,12 +659,9 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         override fun disconnected(message: String) {
             val safeMessage = LogRedactor.redact(message)
             serviceLog(ServiceState.LEVEL_WARN, "command client disconnected: message=$safeMessage")
-            if (intentionalClientDisconnect) {
-                serviceLog(ServiceState.LEVEL_DEBUG, "command client disconnected ignored: intentional disconnect")
-                return
-            }
-            if (reloadInProgress) {
-                serviceLog(ServiceState.LEVEL_DEBUG, "command client disconnected ignored: reload in progress")
+            // 旧 client（被主动替换/重连）的回调因 epoch 不匹配直接忽略。
+            if (epoch != clientEpoch.get()) {
+                serviceLog(ServiceState.LEVEL_DEBUG, "command client disconnected ignored: stale epoch=$epoch")
                 return
             }
             if (stopping) return
@@ -716,36 +820,28 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         reconnectJob?.cancel()
         reconnectJob = ioScope.launch {
             serviceLog(ServiceState.LEVEL_INFO, "reconnect scheduled: source=disconnected, reason=${LogRedactor.redact(message).take(160)}")
-            ServiceState.status.value = ConnectionStatus.STARTING
-            ServiceState.error.value = "内核连接中断，正在自动重连：${LogRedactor.redact(message).take(160)}"
             var delayMs = 1000L
             repeat(MAX_RECONNECT_ATTEMPTS) {
                 delay(delayMs)
                 if (stopping) return@launch
-                val client = commandClient
-                if (client == null) {
-                    onSessionFailure("内核会话已丢失，请重新连接")
-                    return@launch
+                // 只在 sessionMutex 内重连 CommandClient，绝不调用 startOrReloadService，
+                // 也绝不把隧道状态改成失败/停止：重连失败只降级遥测。
+                val reconnected = sessionMutex.withLock {
+                    if (commandServer == null) return@withLock false
+                    ensureClientConnected()
+                    clientConnected
                 }
-                // 重连前先主动断开旧连接，并忽略这次 disconnect 触发的 disconnected 回调。
-                intentionalClientDisconnect = true
-                val reconnected = runCatching {
-                    runCatching { client.disconnect() }
-                    client.connect()
-                }.isSuccess
-                intentionalClientDisconnect = false
                 if (reconnected) {
-                    clientConnected = true
-                    ServiceState.status.value = ConnectionStatus.STARTED
-                    ServiceState.startedAt.value = System.currentTimeMillis()
                     ServiceState.error.value = null
                     notifyStatusNow()
-                    serviceLog(ServiceState.LEVEL_INFO, "command client reconnected (service not reloaded)")
+                    serviceLog(ServiceState.LEVEL_INFO, "command client reconnected (telemetry only; tunnel untouched)")
                     return@launch
                 }
                 delayMs = (delayMs * 2).coerceAtMost(MAX_RECONNECT_DELAY_MS)
             }
-            if (!stopping) onSessionFailure("自动重连失败，请检查网络后手动重新连接。")
+            if (!stopping) {
+                serviceLog(ServiceState.LEVEL_WARN, "command client reconnect failed; telemetry degraded, tunnel kept")
+            }
         }
     }
 
@@ -780,7 +876,11 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (options.getAutoRoute()) {
             val dnsServers = runCatching { options.getDNSServerAddress().toList() }.getOrDefault(emptyList())
             if (dnsServers.isNotEmpty() && !runCatching { options.getDNSMode()?.value == Libbox.DNSModeDisabled }.getOrDefault(false)) {
-                dnsServers.forEach { runCatching { builder.addDnsServer(it) } }
+                dnsServers.forEach { server ->
+                    runCatching { builder.addDnsServer(server) }.onFailure {
+                        Log.w(TAG, "addDnsServer($server) failed: ${it.javaClass.simpleName}")
+                    }
+                }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val route4 = options.getInet4RouteAddress().toList()
@@ -820,7 +920,28 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             runCatching { tunPfd?.close() }
             tunPfd = pfd
         }
+        // 告诉系统本 VPN 的底层网络（优先 VALIDATED），帮助系统路由/计量判断。
+        val underlying = runCatching { underlyingNetworks() }.getOrDefault(emptyList())
+        runCatching {
+            @Suppress("DEPRECATION")
+            setUnderlyingNetworks(if (underlying.isEmpty()) null else underlying.toTypedArray())
+        }.onFailure { Log.w(TAG, "setUnderlyingNetworks failed: ${it.javaClass.simpleName}") }
         return pfd.fd
+    }
+
+    /** 当前跟踪到的底层网络：VALIDATED 优先，其次以太网/Wi-Fi/蜂窝。 */
+    private fun underlyingNetworks(): List<Network> {
+        val all = trackedNetworks.values.toList()
+        if (all.isEmpty()) {
+            return runCatching { connectivity.allNetworks.toList() }.getOrDefault(emptyList())
+                .filter { isUnderlyingNetwork(it) }
+        }
+        fun isWifi(n: Network) = connectivity.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        fun isCell(n: Network) = connectivity.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+        fun isEth(n: Network) = connectivity.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        val validated = all.filter { it.hashCode() in validatedNetworkKeys }
+        val list = if (validated.isNotEmpty()) validated else all
+        return list.sortedWith(compareByDescending<Network> { isEth(it) }.thenByDescending { isWifi(it) }.thenByDescending { isCell(it) })
     }
 
     private fun applyPerAppPolicy(builder: Builder, settings: AppSettings) {
@@ -933,6 +1054,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         interfaceListener = listener
+        lastDefaultInterfaceKey = ""
         notifyBestDefaultInterface()
     }
 
@@ -962,8 +1084,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
      */
     private fun notifyBestDefaultInterface() {
         val listener = interfaceListener ?: return
-        val active = runCatching { connectivity.activeNetwork }.getOrNull()
-        val network = pickUnderlyingNetwork(active)
+        val network = pickUnderlyingNetwork()
         if (network == null) {
             notifyNoDefaultInterface()
             return
@@ -972,21 +1093,23 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val caps = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull() ?: return
         val name = link.interfaceName ?: return
         val index = runCatching { JavaNetworkInterface.getByName(name)?.index ?: -1 }.getOrDefault(-1)
+        val key = "$name:$index"
+        if (key == lastDefaultInterfaceKey) return
         val expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         val constrained = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
-        val changed = lastDefaultInterface.isNotEmpty() && lastDefaultInterface != name
-        lastDefaultInterface = name
+        lastDefaultInterfaceKey = key
         runCatching { listener.updateDefaultInterface(name, index, expensive, constrained) }
-        if (changed) {
-            runCatching { commandServer?.updateWIFIState() }
-        }
+        runCatching { commandServer?.updateWIFIState() }
     }
 
-    private fun pickUnderlyingNetwork(preferred: Network?): Network? {
-        if (isUnderlyingNetwork(preferred)) return preferred
-        val all = runCatching { connectivity.allNetworks }.getOrDefault(emptyArray())
-        val candidates = all.filter { isUnderlyingNetwork(it) }
+    private fun pickUnderlyingNetwork(): Network? {
+        val tracked = underlyingNetworks().filter { isUnderlyingNetwork(it) }
+        if (tracked.isNotEmpty()) return tracked.first()
+        // 回退：扫描全部网络（仅当网络回调尚未收到任何网络时）。
+        val all = runCatching { connectivity.allNetworks }.getOrDefault(emptyArray()).filter { isUnderlyingNetwork(it) }
         fun capsOf(network: Network) = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull()
+        val validated = all.filter { capsOf(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true }
+        val candidates = if (validated.isNotEmpty()) validated else all
         return candidates.firstOrNull { capsOf(it)?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true }
             ?: candidates.firstOrNull { capsOf(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
             ?: candidates.firstOrNull { capsOf(it)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true }
@@ -1029,6 +1152,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     // ===================== helpers =====================
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private fun RoutePrefix.toIpPrefix(): IpPrefix = IpPrefix(InetAddress.getByName(address()), prefix())
 
     private class StringListIterator(private val values: List<String>) : StringIterator {
@@ -1071,5 +1195,6 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val FAILURE_NOTIFICATION_ID = YuyNotifications.NOTIFICATION_ID + 1
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val MAX_RECONNECT_DELAY_MS = 15_000L
+        private const val RELOAD_DEBOUNCE_MS = 300L
     }
 }

@@ -1,5 +1,7 @@
 package com.yuybox.app.ui
 
+import com.yuybox.app.ui.icons.YuyIcons
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -28,20 +30,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Article
-import androidx.compose.material.icons.rounded.Cloud
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.List
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.SwapVert
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
@@ -108,17 +96,17 @@ import kotlinx.coroutines.launch
 private data class DrawerEntry(val screen: AppScreen, val zh: String, val en: String, val icon: ImageVector)
 
 private val drawerEntries = listOf(
-    DrawerEntry(AppScreen.DASHBOARD, "主页", "Dashboard", Icons.Rounded.Home),
-    DrawerEntry(AppScreen.PROFILES, "节点", "Profiles", Icons.Rounded.List),
-    DrawerEntry(AppScreen.ROUTING, "路由与分应用", "Routing & Apps", Icons.Rounded.Tune),
-    DrawerEntry(AppScreen.DNS, "DNS", "DNS", Icons.Rounded.Dns),
-    DrawerEntry(AppScreen.SUBSCRIPTIONS, "订阅", "Subscriptions", Icons.Rounded.Cloud),
-    DrawerEntry(AppScreen.CONNECTIONS, "连接", "Connections", Icons.Rounded.SwapVert),
-    DrawerEntry(AppScreen.LOGS, "日志", "Logs", Icons.Rounded.Article),
-    DrawerEntry(AppScreen.BACKUP, "备份与同步", "Backup & Sync", Icons.Rounded.Share),
-    DrawerEntry(AppScreen.SETTINGS, "设置", "Settings", Icons.Rounded.Settings),
-    DrawerEntry(AppScreen.CONFIG_PREVIEW, "配置预览", "Config Preview", Icons.Rounded.Article),
-    DrawerEntry(AppScreen.ABOUT, "关于", "About", Icons.Rounded.Info),
+    DrawerEntry(AppScreen.DASHBOARD, "主页", "Dashboard", YuyIcons.Home),
+    DrawerEntry(AppScreen.PROFILES, "节点", "Profiles", YuyIcons.List),
+    DrawerEntry(AppScreen.ROUTING, "路由与分应用", "Routing & Apps", YuyIcons.Tune),
+    DrawerEntry(AppScreen.DNS, "DNS", "DNS", YuyIcons.Dns),
+    DrawerEntry(AppScreen.SUBSCRIPTIONS, "订阅", "Subscriptions", YuyIcons.Cloud),
+    DrawerEntry(AppScreen.CONNECTIONS, "连接", "Connections", YuyIcons.SwapVert),
+    DrawerEntry(AppScreen.LOGS, "日志", "Logs", YuyIcons.Article),
+    DrawerEntry(AppScreen.BACKUP, "备份与同步", "Backup & Sync", YuyIcons.Share),
+    DrawerEntry(AppScreen.SETTINGS, "设置", "Settings", YuyIcons.Settings),
+    DrawerEntry(AppScreen.CONFIG_PREVIEW, "配置预览", "Config Preview", YuyIcons.Article),
+    DrawerEntry(AppScreen.ABOUT, "关于", "About", YuyIcons.Info),
 )
 
 @Composable
@@ -181,7 +169,7 @@ private fun LockScreen(ui: UiState, viewModel: MainViewModel) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(76.dp)) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(36.dp))
+                    Icon(YuyIcons.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(36.dp))
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -252,7 +240,7 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp)) {
                             Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(44.dp)) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                                    Icon(YuyIcons.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                                 }
                             }
                             Spacer(Modifier.width(12.dp))
@@ -290,7 +278,7 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
                                     scope.launch { drawerState.close() }
                                     viewModel.lockNow()
                                 },
-                                icon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                                icon = { Icon(YuyIcons.Lock, contentDescription = null) },
                             )
                         }
                         Spacer(Modifier.height(16.dp))
@@ -313,13 +301,13 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
                         },
                         navigationIcon = {
                             IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                Icon(Icons.Rounded.Menu, contentDescription = tr("打开菜单", "Open menu"))
+                                Icon(YuyIcons.Menu, contentDescription = tr("打开菜单", "Open menu"))
                             }
                         },
                         actions = {
                             if (ui.settings.appLockEnabled) {
                                 IconButton(onClick = { viewModel.lockNow() }) {
-                                    Icon(Icons.Rounded.Lock, contentDescription = tr("锁定应用", "Lock app"))
+                                    Icon(YuyIcons.Lock, contentDescription = tr("锁定应用", "Lock app"))
                                 }
                             }
                         },
@@ -358,6 +346,7 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
     val connected = status == ConnectionStatus.STARTED
     val starting = status == ConnectionStatus.STARTING || ui.busy
     val scheme = MaterialTheme.colorScheme
+    val traffic by viewModel.trafficFlow.collectAsStateWithLifecycle()
     val currentLabel = when (ui.connectedProfileName) {
         "direct" -> tr("直连模式", "Direct mode")
         "block" -> tr("阻断", "Block")
@@ -382,11 +371,12 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         color = scheme.surface,
-        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.3f)),
+        // 底栏只保留顶边分隔线（不再四周描边/投影）。
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
     ) {
         Column(Modifier.navigationBarsPadding()) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(scheme.outlineVariant.copy(alpha = 0.3f)))
             if (starting) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
             }
@@ -431,7 +421,7 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
                     )
                     if (connected) {
                         Text(
-                            text = "↑ ${formatSpeed(ui.traffic.uplinkBps)}  ↓ ${formatSpeed(ui.traffic.downlinkBps)}  ·  ${tr("会话", "Session")} ${formatSpeed(ui.traffic.uploadTotal + ui.traffic.downloadTotal)}",
+                            text = "↑ ${formatSpeed(traffic.uplinkBps)}  ↓ ${formatSpeed(traffic.downlinkBps)}  ·  ${tr("会话", "Session")} ${formatSpeed(traffic.uploadTotal + traffic.downloadTotal)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = scheme.onSurfaceVariant,
                             maxLines = 1,
@@ -472,7 +462,7 @@ private fun ConnectedButton(connected: Boolean, starting: Boolean, busy: Boolean
                 CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.5.dp, color = scheme.onTertiaryContainer)
             } else {
                 Icon(
-                    Icons.Rounded.PowerSettingsNew,
+                    YuyIcons.PowerSettingsNew,
                     contentDescription = if (connected) tr("断开连接", "Disconnect") else tr("连接", "Connect"),
                     modifier = Modifier.size(26.dp),
                 )

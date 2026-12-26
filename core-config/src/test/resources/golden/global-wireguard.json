@@ -108,6 +108,22 @@
         "rules": [
             {
                 "action": "sniff"
+            },
+            {
+                "action": "hijack-dns"
+            },
+            {
+                "ip_cidr": [
+                    "198.18.0.0/15",
+                    "fc00::/18"
+                ],
+                "action": "route",
+                "outbound": "p_wgglobal"
+            },
+            {
+                "ip_is_private": true,
+                "action": "route",
+                "outbound": "direct"
             }
         ],
         "final": "p_wgglobal",

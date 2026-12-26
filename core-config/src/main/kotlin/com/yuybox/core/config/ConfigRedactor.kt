@@ -16,7 +16,8 @@ import kotlinx.serialization.json.JsonPrimitive
  */
 object ConfigRedactor {
     private val SENSITIVE_KEYS = setOf(
-        "password", "passwd", "pass", "uuid", "private_key", "pre_shared_key",
+        "password", "passwd", "pass", "uuid", "private_key", "private_key_passphrase",
+        "pre_shared_key", "public_key", "peer_public_key",
         "auth", "auth_str", "token", "secret", "authorization", "proxy-authorization",
         "cookie", "set-cookie", "plugin_opts", "api_key", "apikey", "access_token",
         "refresh_token", "session", "session_id",
@@ -66,10 +67,20 @@ object ConfigRedactor {
         """(?i)\b(ss|ssr|vmess|vless|trojan|hysteria2?|hy2|tuic|anytls|wireguard|wg|socks5?|http|https|ssh|naive\+https|naive\+quic)://[^\s"'<>]+""",
     )
     private val JSON_KV_REGEX = Regex(
-        """(?i)("?(?:password|passwd|uuid|token|secret|private_key|pre_shared_key|authorization|cookie|auth_str|auth|plugin_opts)"?\s*[:=]\s*)"[^"]*""",
+        """(?i)("?(?:password|passwd|uuid|token|secret|private_key|private_key_passphrase|pre_shared_key|public_key|peer_public_key|authorization|cookie|auth_str|auth|plugin_opts)"?\s*[:=]\s*)"[^"]*""",
     )
     private val KV_REGEX = Regex(
-        """(?i)\b(password|passwd|token|uuid|secret|private_key|pre_shared_key|authorization|cookie|auth_str|auth|plugin_opts)=([^\s&;"']+)""",
+        """(?i)\b(password|passwd|token|uuid|secret|private_key|private_key_passphrase|pre_shared_key|public_key|peer_public_key|authorization|cookie|auth_str|auth|plugin_opts)=([^\s&;"']+)""",
+    )
+    // 冒号形式（HTTP 头/日志）：Authorization: Basic xxx、Cookie: a=b
+    private val COLON_KV_REGEX = Regex(
+        """(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*([^\r\n]+)""",
+    )
+    // Reality / WireGuard 裸密钥：单行 32/43/44 字符 base64（含 URL-safe）或 64 位 hex，
+    // 出现在 private_key/public_key/peer_public_key/private_key_passphrase 等键后面时由 KV 规则处理；
+    // 这里兜底独立出现的 WireGuard/Reality 风格密钥（43+ 字符 base64 且非普通长串）。
+    private val BARE_KEY_REGEX = Regex(
+        """(?i)\b(?:private[_ -]?key|public[_ -]?key|peer[_ -]?public[_ -]?key|pre[_ -]?shared[_ -]?key|reality[_ -]?(?:private|public)[_ -]?key|short[_ -]?id)\b\s*[:=]\s*([A-Za-z0-9+/=_-]{15,})""",
     )
     private val BEARER_REGEX = Regex("""(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+""")
     private val LONG_BLOB_REGEX = Regex("""[A-Za-z0-9+/=_-]{64,}""")
@@ -88,6 +99,8 @@ object ConfigRedactor {
             if (quoted) "$prefix\"***\"" else "$prefix***"
         }
         out = KV_REGEX.replace(out, "$1=***")
+        out = COLON_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}: ***" }
+        out = BARE_KEY_REGEX.replace(out) { m -> m.value.replace(m.groupValues[1], "***") }
         out = BEARER_REGEX.replace(out, "Bearer ***")
         out = LONG_BLOB_REGEX.replace(out, "[REDACTED-BLOB]")
         return out

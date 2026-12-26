@@ -9,6 +9,12 @@ plugins {
 }
 
 val releaseKeystore = System.getenv("YUYBOX_KEYSTORE")?.let { File(it) }?.takeIf { it.isFile }
+// 版本号由 tag 注入（CI 设置 YUYBOX_VERSION_NAME，去掉前缀 v）；本地默认 1.0.0。
+val injectedVersionName = System.getenv("YUYBOX_VERSION_NAME")?.trim()?.removePrefix("v")?.takeIf { it.isNotBlank() }
+// tag 发布构建必须使用正式签名；未配置签名时直接失败，而不是产出 debug 签名的 release 包。
+if (System.getenv("YUYBOX_REQUIRE_RELEASE_SIGNING") == "true" && releaseKeystore == null) {
+    throw GradleException("Release build requires signing: set YUYBOX_KEYSTORE and YUYBOX_KEYSTORE_PASSWORD / YUYBOX_KEY_ALIAS / YUYBOX_KEY_PASSWORD")
+}
 
 android {
     namespace = "com.yuybox.app"
@@ -20,7 +26,7 @@ android {
         minSdk = 26
         targetSdk = 37
         versionCode = 1
-        versionName = "1.0.0"
+        versionName = injectedVersionName ?: "1.0.0"
         vectorDrawables.useSupportLibrary = true
         buildConfigField("String", "LIBBOX_VERSION", "\"1.14.11\"")
         // 检查更新只查询本项目仓库；仓库地址在发版前由发布负责人确认。
@@ -95,8 +101,9 @@ android {
     }
 
     lint {
-        abortOnError = false
-        checkReleaseBuilds = false
+        abortOnError = true
+        checkReleaseBuilds = true
+        warningsAsErrors = false
     }
 }
 
@@ -121,22 +128,19 @@ dependencies {
     implementation(files("libs/libbox.aar"))
 
     implementation("androidx.core:core-ktx:1.19.1")
-    implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.activity:activity-compose:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
     implementation("androidx.lifecycle:lifecycle-process:2.11.1")
     implementation("androidx.lifecycle:lifecycle-service:2.11.1")
-    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 
     val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.foundation:foundation")
+    debugImplementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 

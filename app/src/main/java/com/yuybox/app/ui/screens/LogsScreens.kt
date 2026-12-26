@@ -1,5 +1,7 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.ui.icons.YuyIcons
+
 import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -14,13 +16,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -42,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.core.content.FileProvider
 import com.yuybox.app.ui.components.BannerTone
 import com.yuybox.app.ui.components.DropdownField
@@ -57,6 +54,7 @@ import com.yuybox.app.service.ConnectionView
 import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.ServiceState
 import com.yuybox.core.model.LogLevel
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.io.File
 
 private fun writeShareFile(context: android.content.Context, name: String, text: String, mime: String, chooserTitle: String) {
@@ -77,16 +75,24 @@ private fun writeShareFile(context: android.content.Context, name: String, text:
 @Composable
 fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val context = LocalContext.current
+    val allLogs by viewModel.logsFlow.collectAsStateWithLifecycle()
     var paused by remember { mutableStateOf(false) }
     var frozenLogs by remember { mutableStateOf<List<LogLine>>(emptyList()) }
     LaunchedEffect(paused) {
-        if (paused) frozenLogs = ui.logs
+        if (paused) frozenLogs = allLogs
     }
-    val logs = if (paused) frozenLogs else ui.logs
+    val logs = if (paused) frozenLogs else allLogs
     val listState = rememberLazyListState()
     val exportTitle = tr("导出日志", "Export logs")
+    // 只有当前已贴底时才跟随滚动；用户向上翻看历史日志时不抢滚动位置。
+    val atBottom by remember {
+        androidx.compose.runtime.derivedStateOf {
+            val info = listState.layoutInfo
+            info.totalItemsCount == 0 || info.visibleItemsInfo.lastOrNull()?.index == info.totalItemsCount - 1
+        }
+    }
     LaunchedEffect(logs.size, paused) {
-        if (!paused && logs.isNotEmpty()) {
+        if (!paused && logs.isNotEmpty() && atBottom) {
             runCatching { listState.scrollToItem(logs.lastIndex) }
         }
     }
@@ -106,16 +112,16 @@ fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modif
             IconButton(onClick = {
                 paused = !paused
             }) {
-                Icon(if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, contentDescription = if (paused) tr("继续显示", "Resume") else tr("暂停滚动", "Pause"))
+                Icon(if (paused) YuyIcons.PlayArrow else YuyIcons.Pause, contentDescription = if (paused) tr("继续显示", "Resume") else tr("暂停滚动", "Pause"))
             }
             IconButton(onClick = { viewModel.clearLogs() }) {
-                Icon(Icons.Rounded.Delete, contentDescription = tr("清空日志", "Clear logs"))
+                Icon(YuyIcons.Delete, contentDescription = tr("清空日志", "Clear logs"))
             }
             IconButton(onClick = {
                 val text = viewModel.buildLogExportText()
                 writeShareFile(context, "yuybox-logs-${System.currentTimeMillis()}.txt", text, "text/plain", exportTitle)
             }) {
-                Icon(Icons.Rounded.Share, contentDescription = tr("导出日志（自动脱敏）", "Export logs (redacted)"))
+                Icon(YuyIcons.Share, contentDescription = tr("导出日志（自动脱敏）", "Export logs (redacted)"))
             }
         }
         InfoBanner(
@@ -131,7 +137,7 @@ fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modif
             EmptyState(
                 title = tr("暂无日志", "No logs yet"),
                 subtitle = tr("连接后内核日志会实时显示在这里；也可调整日志级别获取更多细节。", "Core logs appear here after connecting; raise the level for more detail."),
-                icon = Icons.Rounded.Refresh,
+                icon = YuyIcons.Refresh,
             )
         } else {
             LazyColumn(
@@ -140,7 +146,7 @@ fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modif
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
-                itemsIndexed(logs, key = { index, line -> "${line.time}-$index" }) { _, line ->
+                itemsIndexed(logs, key = { index, line -> if (line.id != 0L) line.id else "row-$index" }) { _, line ->
                     LogRow(line)
                 }
             }
@@ -186,6 +192,8 @@ private fun LogRow(line: LogLine) {
 
 @Composable
 fun ConnectionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+    val connections by viewModel.connectionsFlow.collectAsStateWithLifecycle()
+    val traffic by viewModel.trafficFlow.collectAsStateWithLifecycle()
     val profileNameByTag = remember(ui.tagProfiles, ui.profiles) {
         ui.tagProfiles.mapValues { (_, id) -> ui.profiles.firstOrNull { it.id == id }?.name ?: id }
     }
@@ -195,14 +203,14 @@ fun ConnectionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier 
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
-                Text(tr("活动连接 ${ui.connections.size}", "${ui.connections.size} active connections"), style = MaterialTheme.typography.titleMedium)
+                Text(tr("活动连接 ${connections.size}", "${connections.size} active connections"), style = MaterialTheme.typography.titleMedium)
                 Text(
-                    tr("入站连接 ${ui.traffic.connectionsIn} · 出站连接 ${ui.traffic.connectionsOut}", "Inbound ${ui.traffic.connectionsIn} · Outbound ${ui.traffic.connectionsOut}"),
+                    tr("入站连接 ${traffic.connectionsIn} · 出站连接 ${traffic.connectionsOut}", "Inbound ${traffic.connectionsIn} · Outbound ${traffic.connectionsOut}"),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            OutlinedButton(onClick = { viewModel.closeAllConnections() }, enabled = ui.connections.isNotEmpty()) {
+            OutlinedButton(onClick = { viewModel.closeAllConnections() }, enabled = connections.isNotEmpty()) {
                 Text(tr("全部关闭", "Close all"))
             }
         }
@@ -213,11 +221,11 @@ fun ConnectionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier 
                 tone = BannerTone.INFO,
             )
         }
-        if (ui.connections.isEmpty()) {
+        if (connections.isEmpty()) {
             EmptyState(
                 title = tr("当前没有活动连接", "No active connections"),
                 subtitle = tr("连接并产生流量后，这里会显示目标、命中的规则与出站。", "Targets, matched rules and outbounds will appear here."),
-                icon = Icons.Rounded.Refresh,
+                icon = YuyIcons.Refresh,
             )
         } else {
             LazyColumn(
@@ -225,7 +233,7 @@ fun ConnectionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier 
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                itemsIndexed(ui.connections, key = { _, c -> c.id }) { _, connection ->
+                itemsIndexed(connections, key = { _, c -> c.id }) { _, connection ->
                     ConnectionCard(connection, profileNameByTag, onClose = { viewModel.closeConnection(connection.id) })
                 }
             }
@@ -253,7 +261,7 @@ private fun ConnectionCard(connection: ConnectionView, profileNameByTag: Map<Str
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            IconButton(onClick = onClose) { Icon(Icons.Rounded.Close, contentDescription = tr("关闭该连接", "Close connection")) }
+            IconButton(onClick = onClose) { Icon(YuyIcons.Close, contentDescription = tr("关闭该连接", "Close connection")) }
         }
         Spacer(Modifier.size(4.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {

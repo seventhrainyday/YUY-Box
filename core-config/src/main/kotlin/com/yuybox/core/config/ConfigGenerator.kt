@@ -232,11 +232,11 @@ private class Generator(private val request: ConfigRequest) {
             addError("NO_INBOUND", "settings", "仅代理模式必须启用本地 SOCKS/HTTP 入站，否则没有任何流量入口", "开启本地入站或改用 VPN 模式")
         }
         if (settings.lanShareEnabled && (settings.lanUsername.isBlank() || settings.lanPassword.isBlank())) {
-            addWarning(
+            addError(
                 "LAN_NO_AUTH",
                 "settings.lanShareEnabled",
-                "局域网共享已开启但未设置用户名和密码，局域网内任何设备都能使用此代理",
-                "设置用户名和密码，或关闭局域网共享",
+                "局域网共享已开启但未设置用户名和密码（拒绝明文无鉴权共享）",
+                "在设置里填写局域网用户名与密码，或关闭局域网共享",
             )
         }
     }
@@ -293,6 +293,13 @@ private class Generator(private val request: ConfigRequest) {
             out += ConfigMessage(code, "$path.$field", message, hint)
         }
         val type = profile.type.lowercase()
+        // 解析/导入阶段标记为不支持的特性（XHTTP、kcp、未知传输等）必须在这里拦截，
+        // 不能把 unsupportedReason 当装饰字段直接生成配置。
+        val unsupported = profile.unsupportedReason
+        if (!unsupported.isNullOrBlank()) {
+            err("UNSUPPORTED_FEATURE", "unsupportedReason", unsupported, "该节点已被标记为不支持，请改用兼容的协议/传输配置")
+            return out
+        }
         if (type == Protocols.TSUBASA) {
             err("UNSUPPORTED_PROTOCOL", "type", "tsubasa endpoint 为预留扩展，尚未从私有分支移植实现", "该节点会保留但无法用于连接")
             return out
@@ -314,9 +321,13 @@ private class Generator(private val request: ConfigRequest) {
             }
             Protocols.VMESS -> {
                 require(FieldKeys.UUID, "UUID")
+                val cipher = profile.field("cipher").ifBlank { profile.field(FieldKeys.SECURITY) }
+                if (cipher.isNotBlank() && cipher.lowercase() !in VMESS_SECURITY) {
+                    err("INVALID_FIELD", "fields.cipher", "VMess 加密方式不受支持", "可用值：auto、none、zero、aes-128-gcm、chacha20-poly1305、aes-128-cfb")
+                }
                 val security = profile.field(FieldKeys.SECURITY)
-                if (security.isNotBlank() && security.lowercase() !in VMESS_SECURITY) {
-                    err("INVALID_FIELD", "fields.${FieldKeys.SECURITY}", "VMess 加密方式不受支持", "可用值：auto、none、zero、aes-128-gcm、chacha20-poly1305、aes-128-cfb")
+                if (security.isNotBlank() && security.lowercase() !in VMESS_SECURITY && security.lowercase() !in setOf("tls", "none")) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.SECURITY}", "VMess 传输安全字段不支持", "可用值：tls / none / auto")
                 }
             }
             Protocols.VLESS -> {
@@ -350,8 +361,8 @@ private class Generator(private val request: ConfigRequest) {
                 val addresses = splitValues(profile.field(FieldKeys.LOCAL_ADDRESS))
                 if (addresses.isEmpty()) {
                     err("MISSING_FIELD", "fields.${FieldKeys.LOCAL_ADDRESS}", "缺少本地地址 (address)")
-                } else if (addresses.any { !isValidCidr(it) }) {
-                    err("INVALID_FIELD", "fields.${FieldKeys.LOCAL_ADDRESS}", "本地地址必须是合法 CIDR（例如 10.0.0.2/32）")
+                } else if (addresses.any { !isValidCidr(it) && !isIpLiteral(it) }) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.LOCAL_ADDRESS}", "本地地址必须是合法 CIDR 或 IP（例如 10.0.0.2/32、fd00::2/128）")
                 }
                 val mtu = profile.field(FieldKeys.MTU)
                 if (mtu.isNotBlank() && (mtu.toIntOrNull()?.let { it in 576..65535 } != true)) {
@@ -463,72 +474,111 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     // ------------------------------------------------------------------ 链式代理
+    /**
+     * 链式代理的传递有效性：用不动点迭代计算「最终能生成配置」的节点集合。
+     * 任何 detour 目标不在最终集合内（不存在/被禁用/自身校验失败/成环）都会让当前节点
+     * 从一个方向被剔除，直到集合稳定；不存在「悄悄回退直连」的路径。
+     */
+    private val cycleMembers = HashSet<String>()
+
     private fun resolveDetours(hardReferencedIds: Set<String>) {
+        cycleMembers.clear()
         val candidates = LinkedHashMap<String, ProxyProfile>()
-        for ((index, profile) in profiles.withIndex()) {
+        for (profile in profiles) {
             if (!profile.enabled || failedProfiles.containsKey(profile.id)) continue
+            if (profile.id in candidates) continue
             candidates[profile.id] = profile
         }
-        val memo = HashMap<String, ConfigMessage?>()
-        val resolving = LinkedHashSet<String>()
+        val valid = LinkedHashSet<String>(candidates.keys)
+
+        // 不动点：反复剔除 detour 目标不在 valid 中的节点，以及处于环中的节点，直到稳定。
+        var changed = true
+        while (changed) {
+            changed = false
+            val iterator = valid.iterator()
+            while (iterator.hasNext()) {
+                val id = iterator.next()
+                val target = candidates[id]?.detourProfileId?.takeIf { it.isNotBlank() } ?: continue
+                if (target !in valid || target == id) {
+                    iterator.remove()
+                    changed = true
+                }
+            }
+            // 环检测：在剩余集合内跑三色 DFS，把所有环上的节点剔除。
+            val cycleNodes = HashSet<String>()
+            val state = HashMap<String, Int>() // 0/absent 未访问，1 访问中，2 完成
+            fun walk(id: String) {
+                state[id] = 1
+                val next = candidates[id]?.detourProfileId?.takeIf { it.isNotBlank() }
+                if (next != null && next in valid && next != id) {
+                    when (state[next] ?: 0) {
+                        1 -> {
+                            var cur = id
+                            while (true) {
+                                cycleNodes += cur
+                                if (cur == next) break
+                                cur = candidates[cur]?.detourProfileId ?: break
+                            }
+                        }
+                        0 -> walk(next)
+                    }
+                }
+                state[id] = 2
+            }
+            for (id in valid) if ((state[id] ?: 0) == 0) walk(id)
+            if (cycleNodes.isNotEmpty()) {
+                valid.removeAll(cycleNodes)
+                // 记录环成员，后面错误文案可区分 DETOUR_CYCLE/MISSING_DETOUR。
+                cycleMembers.addAll(cycleNodes)
+                changed = true
+            }
+        }
 
         fun failPath(profile: ProxyProfile, field: String): String = profilePathById(profile.id) + "." + field
 
-        fun resolve(id: String): ConfigMessage? {
-            if (memo.containsKey(id)) return memo[id]
-            val profile = candidates[id] ?: return null
-            val detourId = profile.detourProfileId
-            if (detourId.isNullOrBlank()) {
-                memo[id] = null
-                return null
+        for ((id, profile) in candidates) {
+            if (id in valid) continue
+            val target = profile.detourProfileId?.takeIf { it.isNotBlank() }
+            val reason = when {
+                target == null -> "链式代理配置无效"
+                target == id -> "链式代理指向了自身"
+                target !in candidates -> "链式代理指向的节点不存在、已禁用或自身配置无效"
+                else -> "链式代理目标「${safeName(candidates[target]?.name ?: target)}」不可用（成环或传递失效）"
             }
-            if (detourId == id || id in resolving) {
-                val message = ConfigMessage(
-                    "DETOUR_CYCLE",
-                    failPath(profile, "detourProfileId"),
-                    "链式代理形成了环：节点「${safeName(profile)}」的上级代理指向了自己或下游节点",
-                    "修改链式代理设置，确保节点之间不成环",
-                )
-                memo[id] = message
-                return message
+            val code = if (target == id || id in cycleMembers || (target != null && isInCycle(profile, candidates, valid))) {
+                "DETOUR_CYCLE"
+            } else {
+                "MISSING_DETOUR"
             }
-            resolving += id
-            val result: ConfigMessage? = when {
-                detourId !in candidates -> ConfigMessage(
-                    "MISSING_DETOUR",
-                    failPath(profile, "detourProfileId"),
-                    "链式代理指向的节点不存在、已禁用或自身配置无效",
-                    "修正或移除该节点的链式代理设置",
-                )
-                else -> resolve(detourId)?.let { child ->
-                    if (child.code == "DETOUR_CYCLE") child else ConfigMessage(
-                        "MISSING_DETOUR",
-                        failPath(profile, "detourProfileId"),
-                        "链式代理指向的节点无法生成配置：${child.message}",
-                        "修正链式代理路径",
-                    )
-                }
-            }
-            resolving -= id
-            memo[id] = result
-            return result
-        }
-
-        val detourFailed = LinkedHashMap<String, ConfigMessage>()
-        for (profile in candidates.values) {
-            val failure = resolve(profile.id) ?: continue
-            detourFailed[profile.id] = failure
-            failedProfiles[profile.id] = failure
-            if (profile.id in hardReferencedIds || profile.id == selected?.id) {
+            val failure = ConfigMessage(
+                code,
+                failPath(profile, "detourProfileId"),
+                reason,
+                "修正或移除该节点的链式代理设置",
+            )
+            failedProfiles[id] = failure
+            if (id in hardReferencedIds || id == selected?.id) {
                 addError(failure.code, failure.path, failure.message, failure.hint)
             } else {
                 addWarning(
-                    "MISSING_DETOUR",
+                    "DETOUR_INVALID",
                     failure.path,
                     "节点「${safeName(profile)}」已跳过：${failure.message}",
                     "修正或移除链式代理设置",
                 )
             }
+        }
+    }
+
+    private fun isInCycle(start: ProxyProfile, candidates: Map<String, ProxyProfile>, valid: Set<String>): Boolean {
+        // 仅当沿 detour 链走一圈回到起点时才算环。
+        val seen = HashSet<String>()
+        var current = start
+        while (true) {
+            val nextId = current.detourProfileId?.takeIf { it.isNotBlank() } ?: return false
+            if (nextId == start.id) return true
+            if (!seen.add(nextId)) return false
+            current = candidates[nextId] ?: return false
         }
     }
 
@@ -559,34 +609,6 @@ private class Generator(private val request: ConfigRequest) {
                 isEndpoint = Protocols.isEndpoint(profile.type.lowercase()),
                 detourTargetId = profile.detourProfileId?.takeIf { it.isNotBlank() },
             )
-        }
-        // detour 目标必须在最终生成集合内；目标被跳过/无效时当前节点也不能生成。
-        val detourFailed = ArrayList<String>()
-        for ((id, built) in generatedProfiles) {
-            val target = built.detourTargetId ?: continue
-            if (target == id || target !in generatedProfiles || failedProfiles.containsKey(target)) {
-                failedProfiles[id] = ConfigMessage(
-                    "MISSING_DETOUR",
-                    profilePathById(id) + ".detourProfileId",
-                    "链式代理目标不可用",
-                    "修正或移除链式代理设置",
-                )
-                detourFailed += id
-            }
-        }
-        for (id in detourFailed) {
-            val message = failedProfiles.getValue(id)
-            if (id == selected?.id || id in hardReferencedIds) {
-                addError(message.code, message.path, message.message, message.hint)
-            } else {
-                val name = profiles.firstOrNull { it.id == id }?.name ?: id
-                addWarning(
-                    "PROFILE_SKIPPED",
-                    message.path,
-                    "节点「${safeName(name)}」已跳过：${message.message}",
-                    "修正或移除链式代理设置",
-                )
-            }
         }
         generatedProfiles.keys.removeAll(failedProfiles.keys)
     }
@@ -823,11 +845,11 @@ private class Generator(private val request: ConfigRequest) {
                         usedRuleSets.putIfAbsent(definition.tag, RuleSetFile(definition.tag, definition.fileName, definition.url))
                         tags += definition.tag
                     } else {
-                        addWarning(
+                        addError(
                             "RULESET_MISSING",
                             "$path.value",
-                            "规则集 ${definition.tag} 尚未缓存，对应规则本次不生效（不会影响其他规则）",
-                            "连接前会自动尝试下载；也可在「规则集」页面手动更新",
+                            "规则集 ${definition.tag} 尚未缓存，无法生成使用该规则集的规则",
+                            "先在「规则集」页面更新/下载该规则集，或删除这条规则",
                         )
                     }
                 }
@@ -905,6 +927,9 @@ private class Generator(private val request: ConfigRequest) {
         if (settings.sniffEnabled && !isDirectMode) {
             jsonRules += buildJsonObject { put("action", "sniff") }
         }
+        // 无条件插入 hijack-dns（sniff 之后、用户规则之前），三种模式都要，
+        // 确保 DNS 请求一定被内核 DNS 模块接管，不会漏到 direct/代理。
+        jsonRules += buildJsonObject { put("action", "hijack-dns") }
         if (isRuleMode) {
             for ((ruleIndex, rule) in routeRules.withIndex()) {
                 val path = "rules[$ruleIndex]"
@@ -920,13 +945,28 @@ private class Generator(private val request: ConfigRequest) {
                 for ((key, value) in actionObject(action)) inverted[key] = value
                 jsonRules += JsonObject(inverted)
             }
-            if (settings.bypassLan) {
-                jsonRules += buildJsonObject {
-                    put("ip_is_private", true)
-                    put("action", "route")
-                    put("outbound", "direct")
+        }
+        // FakeIP 段（198.18.0.0/15、fc00::/18）在 bypassLan 之前显式豁免（规则/全局模式都要）：
+        // 否则 ip_is_private 会命中假 IP（尤其 IPv6 fc00::/18 属于 ULA）并直连，导致域名分流失效。
+        if (!isDirectMode && settings.dns.fakeIp) {
+            jsonRules += buildJsonObject {
+                putJsonArray("ip_cidr") {
+                    add(JsonPrimitive("198.18.0.0/15"))
+                    add(JsonPrimitive("fc00::/18"))
                 }
+                put("action", "route")
+                put("outbound", finalTag.ifBlank { "direct" })
             }
+        }
+        // bypassLan 在全局/规则模式都生效（GLOBAL 下属于内置安全语义，不是用户规则）。
+        if (!isDirectMode && settings.bypassLan) {
+            jsonRules += buildJsonObject {
+                put("ip_is_private", true)
+                put("action", "route")
+                put("outbound", "direct")
+            }
+        }
+        if (isRuleMode) {
             if (settings.bypassCn) {
                 for ((kind, name) in listOf(RuleSetKind.GEOSITE to "cn", RuleSetKind.GEOIP to "cn")) {
                     val definition = RuleSets.definition(kind, name) ?: continue
@@ -938,11 +978,11 @@ private class Generator(private val request: ConfigRequest) {
                             put("outbound", "direct")
                         }
                     } else {
-                        addWarning(
+                        addError(
                             "RULESET_MISSING",
                             "settings.bypassCn",
-                            "规则集 ${definition.tag} 尚未缓存，绕过大陆规则本次不完整（不会影响其他规则）",
-                            "连接前会自动尝试下载；也可在「规则集」页面手动更新",
+                            "规则集 ${definition.tag} 尚未缓存，无法启用「绕过大陆」",
+                            "先在「规则集」页面更新/下载该规则集，或关闭「绕过大陆」",
                         )
                     }
                 }
@@ -997,7 +1037,7 @@ private class Generator(private val request: ConfigRequest) {
                 putJsonArray("servers") { servers.forEach { add(it) } }
                 putJsonArray("rules") { dnsRules.forEach { add(it) } }
                 put("final", "dns-direct")
-                put("strategy", "ipv4_only")
+                put("strategy", if (settings.ipv6Mode == Ipv6Mode.DISABLED) "ipv4_only" else "prefer_ipv4")
                 if (!dns.cache) put("disable_cache", true)
             }
         }
@@ -1049,11 +1089,11 @@ private class Generator(private val request: ConfigRequest) {
                             usedRuleSets.putIfAbsent(definition.tag, RuleSetFile(definition.tag, definition.fileName, definition.url))
                             tags += definition.tag
                         } else {
-                            addWarning(
+                            addError(
                                 "RULESET_MISSING",
                                 "$path.value",
-                                "规则集 ${definition.tag} 尚未缓存，对应 DNS 规则本次不生效",
-                                "连接前会自动尝试下载",
+                                "规则集 ${definition.tag} 尚未缓存，无法生成该 DNS 规则",
+                                "先在「规则集」页面更新/下载该规则集，或删除这条 DNS 规则",
                             )
                         }
                     }
@@ -1129,7 +1169,8 @@ private class Generator(private val request: ConfigRequest) {
         }
         val defaultPort = when (config.protocol) {
             DnsProtocol.UDP, DnsProtocol.TCP -> 53
-            DnsProtocol.TLS, DnsProtocol.QUIC, DnsProtocol.HTTPS -> 443
+            DnsProtocol.TLS, DnsProtocol.QUIC -> 853
+            DnsProtocol.HTTPS -> 443
         }
         val port = if (config.port == 0) defaultPort else config.port
         val type = when (config.protocol) {
@@ -1180,15 +1221,35 @@ private class Generator(private val request: ConfigRequest) {
                 put("stack", settings.tunStack.wire)
                 // 注意：sing-box 1.13 起移除了 TUN 入站的 legacy sniff 字段，改为路由里的
                 // {"action":"sniff"}（在 buildRuleJsons 中作为首条规则生成）。
+                val exclude = ArrayList<String>()
                 if (settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
-                    putJsonArray("route_exclude_address") {
-                        add(JsonPrimitive("fc00::/7"))
-                        add(JsonPrimitive("fe80::/10"))
-                    }
+                    exclude += "fc00::/7"
+                    exclude += "fe80::/10"
+                }
+                // FakeIP IPv6 段 fc00::/18 不能从 TUN 排除（否则域名分流失效）。
+                // 仅代理模式原本排除 fc00::/7；开启 FakeIP 时在排除列表里「挖掉」fc00::/18，
+                // 改为排除 fc00::/7 中除 fc00::/18 以外的其余前缀（下方补集），保证 FakeIP 走 TUN。
+                if (settings.dns.fakeIp && settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
+                    exclude.removeAll { it == "fc00::/7" }
+                    exclude += listOf(
+                        "fc00:4000::/18", "fc00:8000::/17", "fc01::/16", "fc02::/15", "fc04::/14",
+                        "fc08::/13", "fc10::/12", "fc20::/11", "fc40::/10", "fc80::/9", "fd00::/8",
+                    )
+                }
+                if (exclude.isNotEmpty()) {
+                    putJsonArray("route_exclude_address") { exclude.distinct().forEach { add(JsonPrimitive(it)) } }
                 }
             }
         }
         if (settings.localMixedEnabled) {
+            if (!settings.lanShareEnabled) {
+                addWarning(
+                    "LOCAL_MIXED_OPEN",
+                    "settings.localMixedEnabled",
+                    "本地 SOCKS/HTTP 入站在 127.0.0.1:${settings.localSocksPort} 开启（仅本机可访问，按需关闭）",
+                    "不需要本机入站时可在设置里关闭「本地入站」",
+                )
+            }
             inbounds += buildJsonObject {
                 put("type", "mixed")
                 put("tag", "mixed-in")
@@ -1228,7 +1289,7 @@ private class Generator(private val request: ConfigRequest) {
         }
         // 内部自动测速组：供 UI 触发全量 URL 测速并回传每个出站延迟
         val allTags = generatedProfiles.values.map { it.tag }
-        if (allTags.isNotEmpty()) {
+        if (allTags.isNotEmpty() && !isDirectMode) {
             list += buildJsonObject {
                 put("type", "urltest")
                 put("tag", AUTO_TEST_GROUP_TAG)
@@ -1280,7 +1341,7 @@ private class Generator(private val request: ConfigRequest) {
             put("tag", built.tag)
             if (type == Protocols.WIREGUARD) {
                 put("type", "wireguard")
-                val addresses = splitValues(profile.field(FieldKeys.LOCAL_ADDRESS))
+                val addresses = splitValues(profile.field(FieldKeys.LOCAL_ADDRESS)).map { normalizeCidr(it) }
                 putJsonArray("address") { addresses.forEach { add(JsonPrimitive(it)) } }
                 put("private_key", profile.field(FieldKeys.PRIVATE_KEY))
                 put("mtu", profile.field(FieldKeys.MTU).toIntOrNull()?.takeIf { it in 576..65535 } ?: 1420)
@@ -1323,7 +1384,9 @@ private class Generator(private val request: ConfigRequest) {
                 }
                 Protocols.VMESS -> {
                     put("uuid", profile.field(FieldKeys.UUID))
-                    put("security", profile.field(FieldKeys.SECURITY).ifBlank { "auto" })
+                    val vmessCipher = profile.field("cipher").ifBlank { profile.field(FieldKeys.SECURITY) }
+                        .lowercase().takeIf { it in VMESS_SECURITY } ?: "auto"
+                    put("security", vmessCipher)
                     profile.field(FieldKeys.ALTER_ID).toIntOrNull()?.takeIf { it > 0 }?.let { put("alter_id", it) }
                     val tls = buildTlsObject(profile, path = "profiles[${profileIndexById[profile.id] ?: -1}]", enabled = v2rayTlsEnabled(profile))
                     if (tls != null) put("tls", tls)
@@ -1376,6 +1439,7 @@ private class Generator(private val request: ConfigRequest) {
                             put("password", profile.field(FieldKeys.OBFS_PASSWORD))
                         }
                     }
+                    profile.field(FieldKeys.BBR_PROFILE).takeIf { it.isNotBlank() }?.let { put("bbr_profile", it) }
                     buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
                 }
                 Protocols.TUIC -> {
@@ -1384,22 +1448,29 @@ private class Generator(private val request: ConfigRequest) {
                     if (profile.field(FieldKeys.CONGESTION_CONTROL).isNotBlank()) put("congestion_control", profile.field(FieldKeys.CONGESTION_CONTROL))
                     if (profile.field(FieldKeys.UDP_RELAY_MODE).isNotBlank()) put("udp_relay_mode", profile.field(FieldKeys.UDP_RELAY_MODE))
                     if (profile.fieldBool(FieldKeys.ZERO_RTT)) put("zero_rtt_handshake", true)
+                    profile.field(FieldKeys.HEARTBEAT).takeIf { it.isNotBlank() }?.let { put("heartbeat", it) }
                     buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
                 }
                 Protocols.ANYTLS -> {
                     put("password", profile.field(FieldKeys.PASSWORD))
+                    profile.field(FieldKeys.IDLE_SESSION_TIMEOUT).takeIf { it.isNotBlank() }?.let { put("idle_session_timeout", it) }
+                    profile.field(FieldKeys.IDLE_SESSION_CHECK_INTERVAL).takeIf { it.isNotBlank() }?.let { put("idle_session_check_interval", it) }
+                    profile.field(FieldKeys.MIN_IDLE_SESSION).toIntOrNull()?.takeIf { it > 0 }?.let { put("min_idle_session", it) }
                     buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
                 }
                 Protocols.NAIVE -> {
                     put("username", profile.field(FieldKeys.USERNAME))
                     put("password", profile.field(FieldKeys.PASSWORD))
-                    if (profile.fieldBool(FieldKeys.QUIC)) {
+                    val quicOn = profile.fieldBool(FieldKeys.QUIC)
+                    if (quicOn) {
                         put("quic", true)
                         if (profile.field(FieldKeys.QUIC_CONGESTION_CONTROL).isNotBlank()) {
                             put("quic_congestion_control", profile.field(FieldKeys.QUIC_CONGESTION_CONTROL))
                         }
                     }
-                    buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
+                    // 三处统一：链接 naive+http = 明文；naive+https / naive+quic 或 TLS=true 才生成 tls。
+                    val tlsOn = profile.fieldBool(FieldKeys.TLS) || quicOn
+                    if (tlsOn) buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
                 }
                 Protocols.SSH -> {
                     put("user", profile.field(FieldKeys.USERNAME))
@@ -1411,6 +1482,7 @@ private class Generator(private val request: ConfigRequest) {
                     profile.field(FieldKeys.HOST_KEY).takeIf { it.isNotBlank() }?.let { key ->
                         putJsonArray("host_key") { add(JsonPrimitive(key)) }
                     }
+                    profile.field(FieldKeys.CLIENT_VERSION).takeIf { it.isNotBlank() }?.let { put("client_version", it) }
                 }
                 Protocols.SOCKS -> {
                     val version = profile.field(FieldKeys.SOCKS_VERSION).ifBlank { "5" }
@@ -1454,7 +1526,16 @@ private class Generator(private val request: ConfigRequest) {
             put("enabled", true)
             if (serverName.isNotBlank()) put("server_name", serverName)
             if (profile.fieldBool(FieldKeys.INSECURE) || profile.fieldBool(FieldKeys.ALLOW_INSECURE)) put("insecure", true)
+            if (profile.fieldBool("disableSni")) put("disable_sni", true)
             if (alpn.isNotEmpty()) putJsonArray("alpn") { alpn.forEach { add(JsonPrimitive(it)) } }
+            // 证书 pin 是 TLS 层证书校验，与 uTLS 指纹是两回事：certPinSha256 写入
+            // certificate_public_key_sha256，不能再被误写成 utls.fingerprint。
+            val certPin = profile.field(FieldKeys.CERT_PIN_SHA256).trim()
+            if (certPin.isNotBlank()) {
+                putJsonArray("certificate_public_key_sha256") {
+                    certPin.split(',', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(JsonPrimitive(it)) }
+                }
+            }
             if (fingerprint.isNotBlank()) {
                 putJsonObject("utls") {
                     put("enabled", true)
@@ -1618,6 +1699,14 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     private fun isValidCidr(value: String): Boolean = value.trim().contains('/') && isValidCidrOrIp(value)
+
+    /** 裸 IP 补全为 /32（IPv4）或 /128（IPv6），已有 CIDR 原样返回。 */
+    private fun normalizeCidr(value: String): String {
+        val v = value.trim()
+        if (v.contains('/')) return v
+        val family = ipFamily(v) ?: return v
+        return "$v/" + if (family == 4) "32" else "128"
+    }
 
     private fun isIpLiteral(value: String): Boolean {
         val v = value.trim().removePrefix("[").removeSuffix("]")

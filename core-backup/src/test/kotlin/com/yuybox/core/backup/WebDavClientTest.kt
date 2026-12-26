@@ -29,8 +29,17 @@ class WebDavClientTest {
 
     @Before
     fun setUp() {
-        // 不做 keep-alive 空闲连接；每个用例一个客户端，便于测试结束前释放。
+        // 测试服务器使用自签名证书（仅测试用假证书），客户端需信任它；连接池设为 0 以快速释放。
+        val trustAll = object : javax.net.ssl.X509TrustManager {
+            override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) = Unit
+            override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) = Unit
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+        }
+        val sslContext = javax.net.ssl.SSLContext.getInstance("TLS")
+        sslContext.init(null, arrayOf<javax.net.ssl.TrustManager>(trustAll), null)
         http = OkHttpClient.Builder()
+            .sslSocketFactory(sslContext.socketFactory, trustAll)
+            .hostnameVerifier { _, _ -> true }
             .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
             .build()
         server = FakeWebDavServer()
@@ -462,6 +471,24 @@ class WebDavClientTest {
             http,
         )
         assertNotNull(valid)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun plainHttpRefusesToSendBasicCredentials() {
+        val client = WebDavClient(
+            WebDavConfig(
+                baseUrl = "http://127.0.0.1:${server.port}/remote.php/dav/files/tester/",
+                username = "tester",
+                password = "test-password",
+            ),
+            http,
+        )
+        val result = client.testConnection()
+        assertFalse(result.ok)
+        assertEquals(0, result.httpCode)
+        assertTrue(result.message.startsWith("INSECURE_BASIC_AUTH"))
+        // 绝不能发出任何明文凭据请求
         assertEquals(0, server.requestCount)
     }
 

@@ -261,7 +261,12 @@ object LinkBuilder {
         params.add("sni" to profile.field(FieldKeys.SNI))
         params.add("alpn" to profile.field(FieldKeys.ALPN))
         if (profile.fieldBool(FieldKeys.INSECURE)) params.add("insecure" to "1")
-        val scheme = if (profile.fieldBool(FieldKeys.QUIC)) "naive+quic" else "naive+https"
+        // 与解析/配置生成统一：QUIC -> naive+quic；TLS 字段为 true -> naive+https；否则 naive+http（明文）。
+        val scheme = when {
+            profile.fieldBool(FieldKeys.QUIC) -> "naive+quic"
+            profile.fieldBool(FieldKeys.TLS) -> "naive+https"
+            else -> "naive+http"
+        }
         val userInfo = UrlCodec.percentEncode(username) + ":" + UrlCodec.percentEncode(password)
         val base = "$scheme://$userInfo@$authority"
         return assemble(base, buildQuery(params), fragment(profile.name))

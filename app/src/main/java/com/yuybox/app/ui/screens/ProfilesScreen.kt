@@ -1,5 +1,7 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.ui.icons.YuyIcons
+
 import android.Manifest
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
@@ -34,15 +36,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -237,10 +230,10 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 onValueChange = { query = it },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 placeholder = { Text(tr("搜索名称、服务器、协议或标签", "Search name, server, protocol or tag")) },
-                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                leadingIcon = { Icon(YuyIcons.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, contentDescription = tr("清空搜索", "Clear search")) }
+                        IconButton(onClick = { query = "" }) { Icon(YuyIcons.Close, contentDescription = tr("清空搜索", "Clear search")) }
                     }
                 },
                 singleLine = true,
@@ -265,7 +258,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 Spacer(Modifier.width(8.dp))
                 Box {
                     OutlinedButton(onClick = { manageMenu = true }) {
-                        Icon(Icons.Rounded.MoreVert, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(YuyIcons.MoreVert, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(tr("管理", "Manage"))
                     }
@@ -349,7 +342,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     } else {
                         tr("试试清空搜索或切换分组筛选。", "Try clearing the search or switching the group filter.")
                     },
-                    icon = Icons.Rounded.Search,
+                    icon = YuyIcons.Search,
                 )
             } else {
                 LazyColumn(
@@ -402,7 +395,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
             containerColor = MaterialTheme.colorScheme.primaryContainer,
             contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
         ) {
-            Icon(Icons.Rounded.Add, contentDescription = tr("导入或添加节点", "Import or add profiles"))
+            Icon(YuyIcons.Add, contentDescription = tr("导入或添加节点", "Import or add profiles"))
         }
     }
 
@@ -647,11 +640,11 @@ private fun ProfileCard(
                 LatencyBadge(delay)
                 Row {
                     IconButton(onClick = onTcpTest, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Rounded.Speed, contentDescription = tr("TCP 测速", "TCP test"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Icon(YuyIcons.Speed, contentDescription = tr("TCP 测速", "TCP test"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Box {
                         IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = tr("更多操作", "More actions"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Icon(YuyIcons.MoreVert, contentDescription = tr("更多操作", "More actions"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                             DropdownMenuItem(text = { Text(tr("设为当前节点", "Set active")) }, onClick = {
@@ -889,7 +882,7 @@ private fun GroupManagerSheet(
                     editing = ProxyGroup(id = "", name = "")
                     creating = true
                 }) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(YuyIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
                     Text(tr("新建", "New"))
                 }
@@ -904,7 +897,7 @@ private fun GroupManagerSheet(
             )
             Spacer(Modifier.height(8.dp))
             if (groups.isEmpty()) {
-                EmptyState(tr("还没有分组", "No groups yet"), icon = Icons.Rounded.Add)
+                EmptyState(tr("还没有分组", "No groups yet"), icon = YuyIcons.Add)
             } else {
                 LazyColumn(Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(groups, key = { it.id }) { group ->
@@ -925,9 +918,9 @@ private fun GroupManagerSheet(
                                 IconButton(onClick = {
                                     editing = group
                                     creating = false
-                                }) { Icon(Icons.Rounded.Edit, contentDescription = tr("编辑分组", "Edit group")) }
+                                }) { Icon(YuyIcons.Edit, contentDescription = tr("编辑分组", "Edit group")) }
                                 IconButton(onClick = { onDelete(group.id) }) {
-                                    Icon(Icons.Rounded.Delete, contentDescription = tr("删除分组", "Delete group"), tint = MaterialTheme.colorScheme.error)
+                                    Icon(YuyIcons.Delete, contentDescription = tr("删除分组", "Delete group"), tint = MaterialTheme.colorScheme.error)
                                 }
                             }
                         }

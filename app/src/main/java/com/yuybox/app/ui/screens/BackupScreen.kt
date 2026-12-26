@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -143,7 +144,7 @@ fun BackupScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mod
         }
         item(key = "password") {
             YuyCard(Modifier.fillMaxWidth()) {
-                Text(tr("备份口令（可选）", "Backup password (optional)"), style = MaterialTheme.typography.titleSmall)
+                Text(tr("备份口令（WebDAV 上传必填）", "Backup password (required for WebDAV upload)"), style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(4.dp))
                 LabeledField(
                     value = password,
@@ -155,7 +156,7 @@ fun BackupScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mod
                 Spacer(Modifier.height(4.dp))
                 if (password.isEmpty()) {
                     InfoBanner(
-                        tr("当前未设置口令：生成的备份文件是明文 JSON，包含节点凭据与订阅链接。分享或上传前请务必设置口令。", "No passphrase: the backup is plaintext JSON containing credentials. Set a passphrase before uploading/sharing."),
+                        tr("当前未设置口令：本地导出的备份文件是明文 JSON，包含节点凭据与订阅链接。WebDAV 上传必须设置口令（否则会被拒绝）。", "No passphrase: local backup is plaintext JSON with credentials. WebDAV upload requires a passphrase (refused otherwise)."),
                         tone = BannerTone.WARN,
                     )
                 } else {
@@ -218,9 +219,9 @@ fun BackupScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mod
                     ) { Text(tr("测试连接", "Test connection")) }
                     Button(
                         onClick = { viewModel.webDavUpload(password.takeIf { it.isNotEmpty() }) },
-                        enabled = !ui.backupBusy && ui.settings.webDavUrl.isNotBlank(),
+                        enabled = !ui.backupBusy && ui.settings.webDavUrl.isNotBlank() && password.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text(tr("上传备份到 WebDAV", "Upload backup to WebDAV")) }
+                    ) { Text(tr("上传备份到 WebDAV（已加密）", "Upload backup to WebDAV (encrypted)")) }
                     OutlinedButton(
                         onClick = { viewModel.webDavDownload(password.takeIf { it.isNotEmpty() }) },
                         enabled = !ui.backupBusy && ui.settings.webDavUrl.isNotBlank(),
@@ -228,10 +229,20 @@ fun BackupScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mod
                     ) { Text(tr("下载 WebDAV 备份并预览差异", "Download from WebDAV & preview")) }
                 }
                 Spacer(Modifier.height(6.dp))
+                if (viewModel.webDavIsPlainHttp()) {
+                    InfoBanner(
+                        tr(
+                            "WebDAV 地址是 http://（明文传输）：本应用不会在 http 上发送用户名/密码，请求会被拒绝。请改用 https:// 地址。",
+                            "WebDAV URL is http:// (plaintext): Basic credentials are never sent over http — requests are refused. Use an https:// URL.",
+                        ),
+                        tone = BannerTone.WARN,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
                 InfoBanner(
                     tr(
-                        "上传/下载都使用上方的备份口令（留空=明文）。WebDAV 密码保存在加密的本地设置中，不会写入日志或备份差异文本。先保存 WebDAV 设置再操作。",
-                        "Upload/download use the backup passphrase above (empty = plaintext). The WebDAV password is stored encrypted locally and never logged.",
+                        "上传使用上方备份口令强制加密；下载使用同一口令解密。WebDAV 密码保存在加密的本地设置中，不会写入日志或备份差异文本。",
+                        "Uploads are always encrypted with the passphrase above; downloads use the same passphrase. The WebDAV password is stored encrypted locally and never logged.",
                     ),
                     tone = BannerTone.INFO,
                 )
@@ -245,12 +256,13 @@ fun BackupScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mod
             preview = preview,
             onConfirm = { viewModel.applyRestore() },
             onDismiss = { viewModel.cancelRestore() },
+            onSensitiveToggle = { viewModel.setRestoreImportSensitive(it) },
         )
     }
 }
 
 @Composable
-private fun RestorePreviewDialog(preview: RestorePreviewState, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+private fun RestorePreviewDialog(preview: RestorePreviewState, onConfirm: () -> Unit, onDismiss: () -> Unit, onSensitiveToggle: (Boolean) -> Unit) {
     val diff = preview.diff
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -288,6 +300,17 @@ private fun RestorePreviewDialog(preview: RestorePreviewState, onConfirm: () -> 
                 if (diff.settingsChangedKeys.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     Text(tr("设置变更字段：", "Changed settings: ") + diff.settingsChangedKeys.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (preview.sensitiveChanges.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(tr("安全字段（默认不导入；勾选后才会覆盖本机设置）", "Security fields (not imported by default)"), style = MaterialTheme.typography.labelLarge)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = preview.importSensitive, onCheckedChange = onSensitiveToggle)
+                        Text(tr("导入备份中的安全字段", "Import security fields"), style = MaterialTheme.typography.bodySmall)
+                    }
+                    preview.sensitiveChanges.forEach { change ->
+                        Text("${change.label}: ${change.oldDisplay} → ${change.newDisplay}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(

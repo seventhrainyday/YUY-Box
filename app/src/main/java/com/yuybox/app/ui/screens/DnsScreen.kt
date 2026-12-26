@@ -1,5 +1,7 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.ui.icons.YuyIcons
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,12 +16,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -295,7 +291,7 @@ fun DnsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifi
                             draft = draft.copy(rules = list.mapIndexed { i, r -> r.copy(sortOrder = i) })
                             dirty = true
                         }
-                    }, modifier = Modifier.size(36.dp)) { Icon(Icons.Rounded.ArrowUpward, contentDescription = tr("上移", "Up")) }
+                    }, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowUpward, contentDescription = tr("上移", "Up")) }
                     IconButton(onClick = {
                         if (index < sortedRules.lastIndex) {
                             val list = sortedRules.toMutableList()
@@ -304,18 +300,18 @@ fun DnsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifi
                             draft = draft.copy(rules = list.mapIndexed { i, r -> r.copy(sortOrder = i) })
                             dirty = true
                         }
-                    }, modifier = Modifier.size(36.dp)) { Icon(Icons.Rounded.ArrowDownward, contentDescription = tr("下移", "Down")) }
-                    IconButton(onClick = { editingRule = rule }, modifier = Modifier.size(36.dp)) { Icon(Icons.Rounded.Edit, contentDescription = tr("编辑 DNS 规则", "Edit")) }
+                    }, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowDownward, contentDescription = tr("下移", "Down")) }
+                    IconButton(onClick = { editingRule = rule }, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Edit, contentDescription = tr("编辑 DNS 规则", "Edit")) }
                     IconButton(onClick = {
                         draft = draft.copy(rules = draft.rules.filterNot { it.id == rule.id })
                         dirty = true
-                    }, modifier = Modifier.size(36.dp)) { Icon(Icons.Rounded.Delete, contentDescription = tr("删除 DNS 规则", "Delete"), tint = MaterialTheme.colorScheme.error) }
+                    }, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Delete, contentDescription = tr("删除 DNS 规则", "Delete"), tint = MaterialTheme.colorScheme.error) }
                 }
             }
         }
         item(key = "rules-add") {
             OutlinedButton(onClick = { addRuleOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(YuyIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(tr("添加 DNS 规则", "Add DNS rule"))
             }

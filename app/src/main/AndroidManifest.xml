@@ -84,7 +84,8 @@
 
         <receiver
             android:name=".system.YuyWidgetProvider"
-            android:exported="true"
+            android:exported="false"
+            android:permission="android.permission.BIND_APPWIDGET"
             android:label="@string/app_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -94,10 +95,15 @@
                 android:resource="@xml/widget_info" />
         </receiver>
 
+        <!-- 小部件按钮专用的非导出接收器：只有本应用 PendingIntent 能触发 VPN 开关，防止第三方广播启停。 -->
+        <receiver
+            android:name=".system.WidgetToggleReceiver"
+            android:exported="false" />
+
         <receiver
             android:name=".system.BootReceiver"
             android:enabled="true"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>

@@ -145,7 +145,7 @@ class LinkBuilderTest {
         assertEquals("example.com", reparsed.field(FieldKeys.SNI))
         assertEquals("true", reparsed.field(FieldKeys.INSECURE))
         assertEquals("20000-30000", reparsed.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30s", reparsed.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30", reparsed.field(FieldKeys.HOP_INTERVAL))
         assertEquals("Hysteria", reparsed.name)
     }
 
@@ -163,7 +163,7 @@ class LinkBuilderTest {
         assertEquals("10", reparsed.field(FieldKeys.UP_MBPS))
         assertEquals("100", reparsed.field(FieldKeys.DOWN_MBPS))
         assertEquals("443,1000-2000", reparsed.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30s", reparsed.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30", reparsed.field(FieldKeys.HOP_INTERVAL))
         assertEquals("h3", reparsed.field(FieldKeys.ALPN))
         assertEquals("chrome", reparsed.field(FieldKeys.FINGERPRINT))
         assertEquals("Hysteria2", reparsed.name)

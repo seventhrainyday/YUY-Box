@@ -224,7 +224,7 @@ class SubscriptionParserTest {
         assertEquals(Protocols.SHADOWSOCKS, ss.type)
         assertEquals("aes-256-gcm", ss.field(FieldKeys.METHOD))
         assertEquals("test-password", ss.field(FieldKeys.PASSWORD))
-        assertEquals("obfs", ss.field(FieldKeys.PLUGIN))
+        assertEquals("obfs-local", ss.field(FieldKeys.PLUGIN))
         assertEquals("mode=tls;host=example.com", ss.field(FieldKeys.PLUGIN_OPTS))
 
         val vmess = byName.getValue("VMess WS")
@@ -520,7 +520,7 @@ class SubscriptionParserTest {
         assertEquals("100", hysteria.field(FieldKeys.DOWN_MBPS))
         assertEquals("xplus", hysteria.field(FieldKeys.OBFS))
         assertEquals("20000:30000", hysteria.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30s", hysteria.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30", hysteria.field(FieldKeys.HOP_INTERVAL))
         assertEquals("true", hysteria.field(FieldKeys.INSECURE))
 
         val hy2 = byName.getValue("hysteria2")
@@ -530,7 +530,7 @@ class SubscriptionParserTest {
         assertEquals("10", hy2.field(FieldKeys.UP_MBPS))
         assertEquals("100", hy2.field(FieldKeys.DOWN_MBPS))
         assertEquals("443:1000", hy2.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30s", hy2.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30", hy2.field(FieldKeys.HOP_INTERVAL))
         assertEquals("true", hy2.field(FieldKeys.INSECURE))
 
         val tuic = byName.getValue("tuic")
@@ -640,5 +640,108 @@ class SubscriptionParserTest {
         assertTrue(result.errors.isEmpty())
         assertTrue(result.profiles.all { it.source == ProfileSource.SUBSCRIPTION })
         assertNotNull(result.profiles[0].id)
+    }
+
+    // ------------------------------------------------------------ 审计回归（2026-12 全仓审计）
+    @Test
+    fun auditClashFingerprintIsCertPinAndClientFingerprintIsUtls() {
+        val yaml = """
+            proxies:
+              - name: PinNode
+                type: hysteria2
+                server: example.com
+                port: 443
+                password: test-password
+                fingerprint: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                client-fingerprint: chrome
+              - name: VmessNode
+                type: vmess
+                server: example.com
+                port: 443
+                uuid: $uuid
+                alterId: 0
+                cipher: aes-128-gcm
+                security: tls
+                tls: true
+                servername: example.com
+        """.trimIndent()
+        val result = SubscriptionParser.parseClashYaml(yaml)
+        assertTrue(result.errors.isEmpty())
+        val pin = result.profiles.first { it.name == "PinNode" }
+        assertEquals("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", pin.field(FieldKeys.CERT_PIN_SHA256))
+        assertEquals("chrome", pin.field(FieldKeys.FINGERPRINT))
+        val vmess = result.profiles.first { it.name == "VmessNode" }
+        assertEquals("aes-128-gcm", vmess.field("cipher"))
+        assertEquals("tls", vmess.field(FieldKeys.SECURITY))
+        assertEquals("true", vmess.field(FieldKeys.TLS))
+    }
+
+    @Test
+    fun auditSingboxCertPinEchArrayDisableSniAndSshKeyArray() {
+        val json = """
+            {"outbounds":[
+              {"type":"hysteria2","tag":"hy","server":"example.com","server_port":443,"password":"test-password",
+               "tls":{"enabled":true,"server_name":"example.com",
+                      "certificate_public_key_sha256":["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="],
+                      "disable_sni":true,
+                      "ech":{"enabled":true,"config":["-----BEGIN ECH CONFIGS-----","AAAA","-----END ECH CONFIGS-----"]}}},
+              {"type":"ssh","tag":"s","server":"example.com","server_port":22,"user":"tester",
+               "private_key":["line1","line2"],"host_key":["host1","host2"]}
+            ]}
+        """.trimIndent()
+        val result = SubscriptionParser.parseSingboxJson(json)
+        assertTrue(result.errors.isEmpty())
+        val hy = result.profiles.first { it.name == "hy" }
+        assertEquals("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hy.field(FieldKeys.CERT_PIN_SHA256))
+        assertEquals("true", hy.field("disableSni"))
+        assertEquals("-----BEGIN ECH CONFIGS-----\nAAAA\n-----END ECH CONFIGS-----", hy.field(FieldKeys.ECH_CONFIG))
+        val ssh = result.profiles.first { it.name == "s" }
+        assertEquals("line1\nline2", ssh.field(FieldKeys.SSH_PRIVATE_KEY))
+        assertEquals("host1\nhost2", ssh.field(FieldKeys.HOST_KEY))
+    }
+
+    @Test
+    fun auditDialerProxyAndDetourBackfillToProfileIds() {
+        val yaml = """
+            proxies:
+              - name: Front
+                type: socks5
+                server: front.example.com
+                port: 1080
+              - name: Back
+                type: ss
+                server: back.example.com
+                port: 8388
+                cipher: aes-256-gcm
+                password: test-password
+                dialer-proxy: Front
+              - name: BackMissing
+                type: ss
+                server: back2.example.com
+                port: 8388
+                cipher: aes-256-gcm
+                password: test-password
+                dialer-proxy: NoSuchNode
+        """.trimIndent()
+        val clash = SubscriptionParser.parseClashYaml(yaml)
+        assertTrue(clash.errors.isEmpty())
+        val byName = clash.profiles.associateBy { it.name }
+        assertEquals(byName.getValue("Front").id, byName.getValue("Back").detourProfileId)
+        assertTrue(byName.getValue("BackMissing").detourProfileId == null)
+        assertNotNull(byName.getValue("BackMissing").unsupportedReason)
+        assertTrue(byName.getValue("BackMissing").unsupportedReason!!.contains("NoSuchNode"))
+
+        val json = """
+            {"outbounds":[
+              {"type":"socks","tag":"front","server":"front.example.com","server_port":1080},
+              {"type":"trojan","tag":"back","server":"back.example.com","server_port":443,"password":"test-password","detour":"front"},
+              {"type":"trojan","tag":"lost","server":"lost.example.com","server_port":443,"password":"test-password","detour":"missing-tag"}
+            ]}
+        """.trimIndent()
+        val sb = SubscriptionParser.parseSingboxJson(json)
+        assertTrue(sb.errors.isEmpty())
+        val sbByName = sb.profiles.associateBy { it.name }
+        assertEquals(sbByName.getValue("front").id, sbByName.getValue("back").detourProfileId)
+        assertTrue(sbByName.getValue("lost").unsupportedReason!!.contains("missing-tag"))
     }
 }

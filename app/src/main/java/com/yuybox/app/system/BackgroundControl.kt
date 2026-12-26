@@ -2,6 +2,8 @@ package com.yuybox.app.system
 
 import android.net.VpnService
 import com.yuybox.app.YuyBoxApp
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.ServiceState
@@ -14,18 +16,21 @@ import com.yuybox.core.model.ServiceMode
 enum class ToggleResult { STARTED, STOPPED, NEEDS_UI, FAILED }
 
 object BackgroundControl {
-    suspend fun toggle(app: YuyBoxApp): ToggleResult {
+    /** 磁贴/小部件/开机自启并发触发时串行化，避免连点导致重复启停。 */
+    private val toggleMutex = Mutex()
+
+    suspend fun toggle(app: YuyBoxApp): ToggleResult = toggleMutex.withLock {
         val status = ServiceState.status.value
         if (status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING) {
             ConnectionManager.stopService(app)
-            return ToggleResult.STOPPED
+            return@withLock ToggleResult.STOPPED
         }
         val settings = app.settingsRepository.current()
-        if (settings.selectedProfileId.isNullOrBlank()) return ToggleResult.NEEDS_UI
+        if (settings.selectedProfileId.isNullOrBlank()) return@withLock ToggleResult.NEEDS_UI
         if (settings.serviceMode == ServiceMode.VPN && VpnService.prepare(app) != null) {
-            return ToggleResult.NEEDS_UI
+            return@withLock ToggleResult.NEEDS_UI
         }
-        return when (val outcome = ConnectionManager.build(app)) {
+        when (val outcome = ConnectionManager.build(app)) {
             is ConnectionManager.BuildOutcome.Success -> {
                 ConnectionManager.startService(app, outcome)
                 ToggleResult.STARTED

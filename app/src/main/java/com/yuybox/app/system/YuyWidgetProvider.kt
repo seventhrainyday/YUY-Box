@@ -25,33 +25,15 @@ class YuyWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == ACTION_WIDGET_TOGGLE) {
-            val pending = goAsync()
-            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                try {
-                    val app = context.applicationContext as YuyBoxApp
-                    val result = runCatching { BackgroundControl.toggle(app) }.getOrNull()
-                    if (result == ToggleResult.NEEDS_UI || result == ToggleResult.FAILED) {
-                        runCatching {
-                            context.startActivity(
-                                Intent(context, MainActivity::class.java)
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    .putExtra(MainActivity.EXTRA_OPEN_SCREEN, "profiles"),
-                            )
-                        }
-                    }
-                } finally {
-                    updateAll(context)
-                    pending.finish()
-                }
-            }
-            return
+        // 只处理系统的小部件更新广播；任何未知 action（包括旧版 toggle action）一律忽略，
+        // 真正的开关请求由非导出的 WidgetToggleReceiver 处理。
+        when (intent.action) {
+            AppWidgetManager.ACTION_APPWIDGET_UPDATE -> super.onReceive(context, intent)
+            else -> return
         }
-        super.onReceive(context, intent)
     }
 
     companion object {
-        const val ACTION_WIDGET_TOGGLE = "com.yuybox.app.action.WIDGET_TOGGLE"
 
         fun updateAll(context: Context) {
             runCatching {
@@ -86,7 +68,7 @@ class YuyWidgetProvider : AppWidgetProvider() {
                     else -> "连接"
                 },
             )
-            val toggleIntent = Intent(context, YuyWidgetProvider::class.java).setAction(ACTION_WIDGET_TOGGLE)
+            val toggleIntent = Intent(context, WidgetToggleReceiver::class.java).setAction(WidgetToggleReceiver.ACTION_TOGGLE)
             val togglePending = PendingIntent.getBroadcast(
                 context,
                 1,

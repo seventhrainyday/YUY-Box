@@ -148,11 +148,13 @@ fun YuyBoxTheme(settings: AppSettings, content: @Composable () -> Unit) {
 @Composable
 fun latencyColor(ms: Int?): Color {
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    // 浅色档位在卡片背景（#E3E9E5）上均达到 WCAG AA 4.5:1 以上对比度
+    // （审计第 16 项：原 #1F8A55/#B8860B/#7C8782 分别只有约 3.5/2.6/3.0）。
     return when {
-        ms == null || ms <= 0 -> if (dark) Color(0xFF9AA7A0) else Color(0xFF7C8782)
-        ms <= 150 -> if (dark) Color(0xFF7FDCA6) else Color(0xFF1F8A55)
-        ms <= 400 -> if (dark) Color(0xFFFFD166) else Color(0xFFB8860B)
-        else -> if (dark) Color(0xFFFF8F85) else Color(0xFFC62828)
+        ms == null || ms <= 0 -> if (dark) Color(0xFF9AA7A0) else Color(0xFF5B6762)
+        ms <= 150 -> if (dark) Color(0xFF7FDCA6) else Color(0xFF127043)
+        ms <= 400 -> if (dark) Color(0xFFFFD166) else Color(0xFF7A5A00)
+        else -> if (dark) Color(0xFFFF8F85) else Color(0xFFA61B1B)
     }
 }
 

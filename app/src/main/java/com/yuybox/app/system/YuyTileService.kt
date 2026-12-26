@@ -52,15 +52,18 @@ class YuyTileService : TileService() {
         }
         tile.label = "YUY-Box"
         tile.icon = Icon.createWithResource(this, R.drawable.ic_tile)
-        tile.subtitle = when (status) {
-            ConnectionStatus.STARTED -> ServiceState.connectedProfileName.value.ifBlank { "已连接" }
-            ConnectionStatus.STARTING -> "启动中"
-            ConnectionStatus.FAILED -> "启动失败"
-            else -> "未连接"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = when (status) {
+                ConnectionStatus.STARTED -> ServiceState.connectedProfileName.value.ifBlank { "已连接" }
+                ConnectionStatus.STARTING -> "启动中"
+                ConnectionStatus.FAILED -> "启动失败"
+                else -> "未连接"
+            }
         }
         tile.updateTile()
     }
 
+    @Suppress("DEPRECATION")
     private fun openApp() {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -76,10 +79,16 @@ class YuyTileService : TileService() {
                 )
                 startActivityAndCollapse(pending)
             } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(intent)
+                // API < 33 只有 Intent 重载；用 @SuppressLint 精确屏蔽该 lint 规则。
+                startActivityAndCollapseLegacy(intent)
             }
         }
+    }
+
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun startActivityAndCollapseLegacy(intent: Intent) {
+        @Suppress("DEPRECATION")
+        startActivityAndCollapse(intent)
     }
 
     override fun onDestroy() {

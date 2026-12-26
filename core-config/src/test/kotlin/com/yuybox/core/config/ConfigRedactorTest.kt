@@ -50,8 +50,10 @@ class ConfigRedactorTest {
         assertTrue(outbounds[0]["server"]!!.jsonPrimitive.content == "example.com")
         assertTrue(outbounds[0]["uuid"]!!.jsonPrimitive.content == "***")
         assertTrue(outbounds[0]["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content == "example.com")
-        assertTrue(outbounds[0]["tls"]!!.jsonObject["reality"]!!.jsonObject["public_key"]!!.jsonPrimitive.content == publicKeyValue)
-        // public_key / short_id 不属于密钥（可保留用于排错），但私钥/预共享密钥必须打码
+        // 按审计要求：Reality/WG 裸密钥（含 public_key）一律打码，宁可多打码。
+        assertTrue(outbounds[0]["tls"]!!.jsonObject["reality"]!!.jsonObject["public_key"]!!.jsonPrimitive.content == "***")
+        assertTrue(outbounds[1]["peers"]!!.let { it as kotlinx.serialization.json.JsonArray }[0].jsonObject["public_key"]!!.jsonPrimitive.content == "***")
+        // 私钥/预共享密钥必须打码；short_id 不是密钥可保留
         assertTrue(outbounds[1]["private_key"]!!.jsonPrimitive.content == "***")
         assertTrue(outbounds[1]["peers"]!!.let { it as kotlinx.serialization.json.JsonArray }[0].jsonObject["pre_shared_key"]!!.jsonPrimitive.content == "***")
         assertTrue(outbounds[2]["password"]!!.jsonPrimitive.content == "***")
@@ -113,5 +115,20 @@ class ConfigRedactorTest {
         val text = "auth_str=$secretPassword auth=$secretPassword password=$secretPassword"
         val redacted = ConfigRedactor.redactText(text)
         assertFalse(redacted.contains(secretPassword))
+    }
+
+    @Test
+    fun auditRedactsPassphraseColonHeadersAndBareKeys() {
+        val text = """
+            private_key_passphrase=super-passphrase
+            Authorization: Basic dXNlcjpwYXNz
+            Cookie: session=abc123; theme=dark
+            private_key: c2VjcmV0LWtleS1mb3ItdGVzdGluZy0xMjM0NTY3ODkw
+        """.trimIndent()
+        val out = ConfigRedactor.redactText(text)
+        assertFalse(out.contains("super-passphrase"))
+        assertFalse(out.contains("dXNlcjpwYXNz"))
+        assertFalse(out.contains("abc123"))
+        assertFalse(out.contains("c2VjcmV0LWtleS1mb3ItdGVzdGluZy0xMjM0NTY3ODkw"))
     }
 }

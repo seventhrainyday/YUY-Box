@@ -156,6 +156,9 @@
                 "action": "sniff"
             },
             {
+                "action": "hijack-dns"
+            },
+            {
                 "domain_suffix": [
                     "example.com"
                 ],

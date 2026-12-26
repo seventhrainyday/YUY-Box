@@ -1,5 +1,7 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.ui.icons.YuyIcons
+
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
@@ -18,10 +20,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -492,7 +490,7 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(6.dp))
                     } else {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(YuyIcons.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                     }
                     Text(if (update.checking) tr("检查中…", "Checking…") else tr("检查更新", "Check for updates"))
@@ -511,7 +509,7 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                                 "New version v${update.latestVersion} is available (current v${about?.appVersion ?: BuildConfig.VERSION_NAME}).",
                             ),
                             tone = BannerTone.OK,
-                            icon = Icons.Rounded.Check,
+                            icon = YuyIcons.Check,
                         )
                         if (update.notes.isNotBlank()) {
                             Spacer(Modifier.height(6.dp))
@@ -538,7 +536,7 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                                 "You are up to date (latest stable: v${update.latestVersion}).",
                             ),
                             tone = BannerTone.OK,
-                            icon = Icons.Rounded.Check,
+                            icon = YuyIcons.Check,
                         )
                     }
                     null -> Unit

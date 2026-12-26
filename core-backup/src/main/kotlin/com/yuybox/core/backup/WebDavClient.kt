@@ -108,7 +108,11 @@ class WebDavClient(
      * [WebDavResult.message] 中的错误码前缀表示。
      */
     fun testConnection(): WebDavResult {
-        val request = propfindRequest(urlFor(emptyList(), directory = true), depth = "0")
+        val request = try {
+            propfindRequest(urlFor(emptyList(), directory = true), depth = "0")
+        } catch (e: WebDavException) {
+            return WebDavResult(ok = false, httpCode = 0, message = "${e.code}: ${e.message}")
+        }
         return try {
             http.newCall(request).execute().use { response ->
                 val code = response.code
@@ -268,6 +272,13 @@ class WebDavClient(
     private fun Request.Builder.withAuth(): Request.Builder {
         // 只在有用户名时加 Basic Auth；密码/Authorization 值从不进入异常消息或日志。
         if (config.username.isNotEmpty()) {
+            // 拒绝在明文 http 上发送 Basic 凭据：凭据会以明文暴露给链路上的任何人。
+            if (baseUrl.scheme != "https") {
+                throw WebDavException(
+                    "INSECURE_BASIC_AUTH",
+                    "Refusing to send Basic credentials over plain HTTP; use an https:// WebDAV URL.",
+                )
+            }
             val pair = "${config.username}:${config.password}"
             val token = Base64.getEncoder().encodeToString(pair.toByteArray(Charsets.UTF_8))
             header("Authorization", "Basic $token")

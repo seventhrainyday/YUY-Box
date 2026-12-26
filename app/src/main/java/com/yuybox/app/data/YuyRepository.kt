@@ -401,12 +401,13 @@ class YuyRepository(
         }
     }
 
-    /** 订阅节点 id 由订阅 + 连接要素确定，更新后 id 稳定，便于保留当前选中节点。 */
-    fun deterministicSubscriptionProfileId(subscriptionId: String, profile: ProxyProfile): String {
-        val secret = profile.fields["uuid"] ?: profile.fields["password"] ?: profile.fields["username"] ?: ""
-        val raw = "sub\u0001$subscriptionId\u0001${profile.type}\u0001${profile.server.lowercase()}\u0001${profile.port}\u0001$secret"
-        return "s-" + UUID.nameUUIDFromBytes(raw.toByteArray(Charsets.UTF_8)).toString()
-    }
+    /**
+     * 订阅节点 id 由订阅 + 全部连接要素确定：同一节点（协议/服务器/端口/全部 fields 排序后）
+     * 更新后 id 稳定，便于保留当前选中节点；任何字段变化（含传输、TLS、SNI、证书 pin 等）
+     * 都会得到新 id，避免不同节点因只比较 uuid/password 而撞 id 互相覆盖。
+     */
+    fun deterministicSubscriptionProfileId(subscriptionId: String, profile: ProxyProfile): String =
+        com.yuybox.core.model.SubscriptionIds.profileId(subscriptionId, profile)
 
     suspend fun deleteSubscription(subscriptionId: String) {
         val affectedIds = snapshotProfiles()

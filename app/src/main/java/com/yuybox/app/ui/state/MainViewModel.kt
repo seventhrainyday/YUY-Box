@@ -12,6 +12,7 @@ import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.data.LatencyRecord
 import com.yuybox.app.data.RepoSnapshot
 import com.yuybox.app.security.PinHasher
+import com.yuybox.app.ui.theme.maskUrl
 import com.yuybox.app.service.BoxCommands
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ConnectionStatus
@@ -69,8 +70,12 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -112,6 +117,18 @@ data class ConfigPreviewState(
 data class RestorePreviewState(
     val diff: RestoreDiff,
     val incoming: BackupPayload,
+    /** 是否导入安全字段（应用锁/WebDAV/局域网共享/订阅 URL）；默认 false，逐项勾选后才覆盖。 */
+    val importSensitive: Boolean = false,
+    /** 安全字段预览：旧值 → 新值（已脱敏显示）。 */
+    val sensitiveChanges: List<SensitiveFieldChange> = emptyList(),
+)
+
+data class SensitiveFieldChange(
+    val key: String,
+    val label: String,
+    val oldDisplay: String,
+    val newDisplay: String,
+    val enabled: Boolean = false,
 )
 
 data class UpdateState(
@@ -154,9 +171,6 @@ data class UiState(
     val serviceStatus: ConnectionStatus = ConnectionStatus.STOPPED,
     val serviceError: String? = null,
     val serviceWarnings: List<String> = emptyList(),
-    val traffic: TrafficStats = TrafficStats(),
-    val logs: List<LogLine> = emptyList(),
-    val connections: List<ConnectionView> = emptyList(),
     val outboundDelays: Map<String, DelayInfo> = emptyMap(),
     val groupsState: Map<String, GroupView> = emptyMap(),
     val outboundTraffic: Map<String, OutboundTraffic> = emptyMap(),
@@ -197,6 +211,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _ui = MutableStateFlow(UiState())
     val ui = _ui.asStateFlow()
+
+    /**
+     * 高频状态（流量/日志/连接）独立暴露为 Flow，由需要它们的「叶子」Composable 直接收集；
+     * 不再进 UiState，避免每 500ms 流量刷新导致整个页面重组（审计第 16 项）。
+     */
+    val trafficFlow: StateFlow<TrafficStats> = ServiceState.traffic
+    val logsFlow: StateFlow<List<LogLine>> = ServiceState.logs
+    val connectionsFlow: StateFlow<List<ConnectionView>> = ServiceState.connections
+        .map { it.values.sortedByDescending { c -> c.createdAt } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val connectionMutex = Mutex()
     private var connectionJob: Job? = null
@@ -268,15 +292,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             ServiceState.warnings.collect { w -> _ui.update { it.copy(serviceWarnings = w) } }
-        }
-        viewModelScope.launch {
-            ServiceState.traffic.collect { t -> _ui.update { it.copy(traffic = t) } }
-        }
-        viewModelScope.launch {
-            ServiceState.logs.collect { l -> _ui.update { it.copy(logs = l) } }
-        }
-        viewModelScope.launch {
-            ServiceState.connections.collect { c -> _ui.update { it.copy(connections = c.values.sortedByDescending { conn -> conn.createdAt }) } }
         }
         viewModelScope.launch {
             ServiceState.outboundDelays.collect { d -> _ui.update { it.copy(outboundDelays = d) } }
@@ -454,6 +469,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        lastReloadHash = null
+        reloadJob?.cancel()
         userWantsConnected = false
         connectionJob?.cancel()
         pendingOutcome = null
@@ -461,11 +478,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(busy = false) }
     }
 
-    /** 配置/设置变更后热重载：先校验；校验失败时旧连接/旧配置保持不动。 */
+    private var reloadJob: Job? = null
+    private var lastReloadHash: String? = null
+
+    /**
+     * 配置/设置变更后热重载：300ms 合并去抖（同一时间窗口内只构建/重载最后一次），
+     * 配置 hash 与上次相同则跳过；校验失败时旧连接/旧配置保持不动。
+     */
     fun reloadIfConnected() {
         val status = ServiceState.status.value
         if (status != ConnectionStatus.STARTED && status != ConnectionStatus.STARTING) return
-        viewModelScope.launch {
+        reloadJob?.cancel()
+        reloadJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(RELOAD_DEBOUNCE_MS)
+            reloadNow()
+        }
+    }
+
+    private suspend fun reloadNow() {
             connectionMutex.withLock {
                 val current = ServiceState.status.value
                 if (current != ConnectionStatus.STARTED && current != ConnectionStatus.STARTING) return@withLock
@@ -482,18 +512,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is ConnectionManager.BuildOutcome.Success -> {
                         val latest = ServiceState.status.value
                         if (latest != ConnectionStatus.STARTED && latest != ConnectionStatus.STARTING) return@withLock
+                        val hash = outcome.configJson.hashCode().toString()
+                        if (hash == lastReloadHash) {
+                            _ui.update { it.copy(configWarnings = outcome.warnings) }
+                            return@withLock
+                        }
+                        lastReloadHash = hash
                         ConnectionManager.startService(app, outcome, reload = true)
                         _ui.update { it.copy(configWarnings = outcome.warnings) }
                     }
                 }
             }
-        }
     }
 
     // ======================= 节点 =======================
     fun selectProfile(id: String) {
         viewModelScope.launch {
+            val profiles = repository.snapshotProfiles()
+            val profile = profiles.firstOrNull { it.id == id }
             settingsRepository.update { it.copy(selectedProfileId = id) }
+            // 同组选节点：若运行中的该分组是选择组（selector），直接通过内核 selectOutbound 切换，
+            // 不重建隧道；其他情况才 reload。标签规则与 ConfigGenerator 保持一致。
+            val groupId = profile?.groupId
+            if (groupId != null && ServiceState.status.value == ConnectionStatus.STARTED) {
+                val group = repository.snapshotGroups().firstOrNull { it.id == groupId }
+                if (group != null && group.type != com.yuybox.core.model.GroupType.FOLDER) {
+                    val groupTag = "g_" + groupId.filter { it.isLetterOrDigit() || it == '_' }
+                    val profileTag = "p_" + id.filter { it.isLetterOrDigit() || it == '_' }
+                    val active = ServiceState.groups.value[groupTag]
+                    if (active != null && active.selectable) {
+                        val error = BoxCommands.selectOutbound(groupTag, profileTag)
+                        if (error == null) {
+                            note("已在分组内切换节点")
+                            return@launch
+                        }
+                    }
+                }
+            }
             reloadIfConnected()
         }
     }
@@ -759,8 +814,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             a.perAppVpnMode != b.perAppVpnMode ||
             a.perAppVpnPackages != b.perAppVpnPackages ||
             a.allowBypass != b.allowBypass ||
-            a.dns != b.dns ||
-            a.logLevel != b.logLevel
+            a.dns != b.dns
+            // logLevel 仅影响本地日志展示阈值，不触发 reload（审计第 13 项）。
     }
 
     fun setWebDavSettings(url: String, username: String, password: String, path: String) {
@@ -1167,7 +1222,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appendLine("note: credentials, UUIDs, subscription links and tokens are redacted automatically.")
             appendLine("---")
         }
-        val body = _ui.value.logs.joinToString("\n") { line ->
+        val body = logsFlow.value.joinToString("\n") { line ->
             "${sdf.format(Date(line.time))} [${line.levelName}] ${line.message}"
         }
         return LogRedactor.redact(header + body)
@@ -1256,7 +1311,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val current = currentPayload()
                 val diff = withContext(Dispatchers.Default) { BackupCodec.preview(current, incoming) }
-                _ui.update { it.copy(restorePreview = RestorePreviewState(diff, incoming)) }
+                val changes = sensitiveChanges(current.settings, incoming.settings)
+                _ui.update { it.copy(restorePreview = RestorePreviewState(diff, incoming, importSensitive = false, sensitiveChanges = changes)) }
                 if (sourceLabel.isNotBlank()) note("已读取$sourceLabel，请确认差异后决定是否恢复")
             } catch (t: Throwable) {
                 fail("读取备份失败：${describeBackupError(t)}")
@@ -1268,6 +1324,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelRestore() {
         _ui.update { it.copy(restorePreview = null) }
+    }
+
+    /** 切换恢复时是否导入安全字段（默认不导入，避免备份覆盖本机应用锁/WebDAV/局域网共享/订阅 URL）。 */
+    fun setRestoreImportSensitive(enabled: Boolean) {
+        _ui.update { state ->
+            val preview = state.restorePreview ?: return@update state
+            state.copy(restorePreview = preview.copy(importSensitive = enabled))
+        }
+    }
+
+    private fun sensitiveChanges(old: AppSettings, new: AppSettings): List<SensitiveFieldChange> {
+        fun mask(value: String): String = if (value.isBlank()) "（未设置）" else "••••••"
+        fun urlDisplay(value: String): String = if (value.isBlank()) "（未设置）" else maskUrl(value)
+        return listOf(
+            SensitiveFieldChange("appLockEnabled", "应用锁", old.appLockEnabled.toString(), new.appLockEnabled.toString()),
+            SensitiveFieldChange("appLockPin", "应用锁 PIN", mask(old.appLockPinHash), mask(new.appLockPinHash)),
+            SensitiveFieldChange("webDavUrl", "WebDAV 地址", urlDisplay(old.webDavUrl), urlDisplay(new.webDavUrl)),
+            SensitiveFieldChange("webDavUsername", "WebDAV 用户名", mask(old.webDavUsername), mask(new.webDavUsername)),
+            SensitiveFieldChange("webDavPassword", "WebDAV 密码", mask(old.webDavPassword), mask(new.webDavPassword)),
+            SensitiveFieldChange("lanShareEnabled", "局域网共享", old.lanShareEnabled.toString(), new.lanShareEnabled.toString()),
+            SensitiveFieldChange("lanUsername", "局域网用户名", mask(old.lanUsername), mask(new.lanUsername)),
+            SensitiveFieldChange("lanPassword", "局域网密码", mask(old.lanPassword), mask(new.lanPassword)),
+        )
     }
 
     fun applyRestore() {
@@ -1285,7 +1364,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             subscriptions = incoming.subscriptions,
                         ),
                     )
-                    settingsRepository.update { incoming.settings }
+                    val importSensitive = preview.importSensitive
+                    settingsRepository.update { current ->
+                        // 安全字段默认不导入，逐项勾选后才应用 incoming 设置。
+                        com.yuybox.app.data.RestorePolicy.mergeSettings(current, incoming.settings, importSensitive)
+                    }
                 }
                 _ui.update { it.copy(restorePreview = null, backupBusy = false, locked = false) }
                 unlockedInSession = true
@@ -1336,26 +1419,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** WebDAV 上传强制加密：必须提供备份口令，不再允许把明文凭据传上远端。 */
     fun webDavUpload(password: String?) {
+        val pw = password?.takeIf { it.isNotEmpty() }
+        if (pw == null) {
+            fail("WebDAV 上传必须设置备份口令（备份包含节点凭据与订阅链接，不能明文上传）")
+            return
+        }
         viewModelScope.launch {
             _ui.update { it.copy(backupBusy = true) }
             try {
                 val settings = settingsRepository.current()
                 if (settings.webDavUrl.isBlank()) throw WebDavException("INVALID_BASE_URL", "尚未配置 WebDAV 地址")
                 val payload = currentPayload()
-                val pw = password?.takeIf { it.isNotEmpty() }
-                val text = withContext(Dispatchers.Default) { BackupCodec.encode(payload, pw?.toCharArray()) }
+                val text = withContext(Dispatchers.Default) { BackupCodec.encode(payload, pw.toCharArray()) }
                 val result = withContext(Dispatchers.IO) {
                     WebDavClient(WebDavConfig(settings.webDavUrl, settings.webDavUsername, settings.webDavPassword, settings.webDavPath)).upload(text)
                 }
                 _ui.update { it.copy(backupBusy = false) }
-                note("已上传到 WebDAV（HTTP ${result.httpCode}${if (pw == null) "，未加密：建议设置备份口令" else "，已加密"}）")
+                note("已上传到 WebDAV（HTTP ${result.httpCode}，已加密）")
             } catch (t: Throwable) {
                 _ui.update { it.copy(backupBusy = false) }
                 fail("WebDAV 上传失败：${webDavError(t)}")
             }
         }
     }
+
+    /** 测试 WebDAV 连接；http:// 且设置了用户名时明确提示明文凭据风险（由 WebDavClient 拒绝发送 Basic）。 */
+    fun webDavIsPlainHttp(): Boolean = _ui.value.settings.webDavUrl.trim().startsWith("http://", ignoreCase = true)
 
     fun webDavDownload(password: String?) {
         viewModelScope.launch {
@@ -1512,5 +1603,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val MAX_IMPORT_BYTES = 5 * 1024 * 1024
+        private const val RELOAD_DEBOUNCE_MS = 300L
     }
 }

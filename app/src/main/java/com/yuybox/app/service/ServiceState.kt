@@ -23,6 +23,8 @@ data class LogLine(
     val level: Int,
     val levelName: String,
     val message: String,
+    /** 自增 id：用于 LazyColumn 稳定 key，不再用 time/index 拼接（同毫秒多行不会冲突）。 */
+    val id: Long = 0L,
 )
 
 data class ConnectionView(
@@ -117,13 +119,15 @@ object ServiceState {
         }
     }
 
+    private val logSequence = java.util.concurrent.atomic.AtomicLong(0L)
+
     fun appendLogs(entries: List<LogLine>) {
         if (entries.isEmpty()) return
         synchronized(logLock) {
             for (entry in entries) {
                 // sing-box 级别：0 panic .. 6 trace；阈值越小越严格。
                 if (entry.level <= logLevelThreshold) {
-                    logBuffer.addLast(entry)
+                    logBuffer.addLast(if (entry.id == 0L) entry.copy(id = logSequence.incrementAndGet()) else entry)
                     if (logBuffer.size > maxLogLines) logBuffer.removeFirst()
                 }
             }

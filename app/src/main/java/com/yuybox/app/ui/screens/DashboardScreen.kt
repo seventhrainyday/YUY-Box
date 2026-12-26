@@ -1,5 +1,7 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.ui.icons.YuyIcons
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -12,10 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -32,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.ui.components.EmptyState
 import com.yuybox.app.ui.components.InfoBanner
@@ -86,7 +85,7 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
             }
         }
         item(key = "hero") { StatusHeroCard(ui, viewModel, selected, profilesById) }
-        item(key = "traffic") { TrafficCards(ui) }
+        item(key = "traffic") { TrafficCards(viewModel) }
         item(key = "quick") { QuickToggles(ui, viewModel) }
         item(key = "chain") { ChainCard(ui, selected) }
         item(key = "latency") { LatencyCard(ui, viewModel, selected) }
@@ -174,7 +173,7 @@ private fun StatusHeroCard(
                         )
                     },
                     leadingIcon = if (ui.settings.routeMode == mode) {
-                        { androidx.compose.material3.Icon(Icons.Rounded.Check, contentDescription = null) }
+                        { androidx.compose.material3.Icon(YuyIcons.Check, contentDescription = null) }
                     } else {
                         null
                     },
@@ -229,11 +228,13 @@ private fun buildChainNames(selected: ProxyProfile, profilesById: Map<String, Pr
 }
 
 @Composable
-private fun TrafficCards(ui: UiState) {
+private fun TrafficCards(viewModel: MainViewModel) {
+    // 高频流量只在叶子组件收集，不触发整页重组。
+    val traffic by viewModel.trafficFlow.collectAsStateWithLifecycle()
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-        MetricCard(tr("上行", "Upload"), formatSpeed(ui.traffic.uplinkBps), Icons.Rounded.ArrowUpward, Modifier.weight(1f))
-        MetricCard(tr("下行", "Download"), formatSpeed(ui.traffic.downlinkBps), Icons.Rounded.ArrowDownward, Modifier.weight(1f))
-        MetricCard(tr("会话流量", "Session"), formatBytes(ui.traffic.uploadTotal + ui.traffic.downloadTotal), null, Modifier.weight(1f))
+        MetricCard(tr("上行", "Upload"), formatSpeed(traffic.uplinkBps), YuyIcons.ArrowUpward, Modifier.weight(1f))
+        MetricCard(tr("下行", "Download"), formatSpeed(traffic.downlinkBps), YuyIcons.ArrowDownward, Modifier.weight(1f))
+        MetricCard(tr("会话流量", "Session"), formatBytes(traffic.uploadTotal + traffic.downloadTotal), null, Modifier.weight(1f))
     }
 }
 

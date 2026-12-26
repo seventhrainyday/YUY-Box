@@ -16,8 +16,18 @@ fi
 : "${YUYBOX_KEYSTORE_PASSWORD:?missing keystore password}"
 : "${YUYBOX_KEY_ALIAS:?missing key alias}"
 : "${YUYBOX_KEY_PASSWORD:?missing key password}"
-export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-arm64}"
-export ANDROID_HOME="${ANDROID_HOME:-/root/android-sdk}"
+if [ -z "${JAVA_HOME:-}" ]; then
+  for candidate in "$HOME/.jdks"/*21* /usr/lib/jvm/*21*; do
+    if [ -x "$candidate/bin/java" ]; then JAVA_HOME="$candidate"; break; fi
+  done
+fi
+export JAVA_HOME="${JAVA_HOME:?set JAVA_HOME to JDK 21}"
+if [ -z "${ANDROID_HOME:-}" ]; then
+  for candidate in "$HOME/Android/Sdk" /usr/local/lib/android/sdk /opt/android-sdk; do
+    if [ -d "$candidate" ]; then ANDROID_HOME="$candidate"; break; fi
+  done
+fi
+export ANDROID_HOME="${ANDROID_HOME:?set ANDROID_HOME}"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export PATH="$JAVA_HOME/bin:$PATH"
 ./gradlew --no-daemon clean :app:assembleRelease

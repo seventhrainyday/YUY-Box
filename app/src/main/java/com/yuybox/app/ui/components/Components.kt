@@ -1,5 +1,7 @@
 package com.yuybox.app.ui.components
 
+import com.yuybox.app.ui.icons.YuyIcons
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -20,11 +22,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowDropDown
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -82,19 +79,35 @@ fun YuyCard(
         1.dp,
         if (selected) scheme.primary.copy(alpha = 0.55f) else scheme.outlineVariant.copy(alpha = 0.35f),
     )
-    val base = if (onClick != null) modifier.clickable(onClick = onClick) else modifier
-    Surface(
-        modifier = base,
-        shape = shape,
-        color = container,
-        contentColor = if (selected) scheme.onPrimaryContainer else scheme.onSurface,
-        border = border,
-        tonalElevation = 0.dp,
-        // 不绘制 Material 阴影：Surface 阴影在委派边界外画，会与 1dp 描边叠加成
-        // 一圈不均匀的灰带（底部更厚）。层次改由描边 + 容器色差承担。
-        shadowElevation = 0.dp,
-    ) {
-        Column(Modifier.padding(contentPadding), content = content)
+    val contentColor = if (selected) scheme.onPrimaryContainer else scheme.onSurface
+    if (onClick != null) {
+        // 使用 Surface 自带的 onClick 重载：Material3 会把涟漪裁剪在 shape 内，避免溢出圆角。
+        Surface(
+            onClick = onClick,
+            modifier = modifier,
+            shape = shape,
+            color = container,
+            contentColor = contentColor,
+            border = border,
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+        ) {
+            Column(Modifier.padding(contentPadding), content = content)
+        }
+    } else {
+        Surface(
+            modifier = modifier,
+            shape = shape,
+            color = container,
+            contentColor = contentColor,
+            border = border,
+            tonalElevation = 0.dp,
+            // 不绘制 Material 阴影：Surface 阴影在委派边界外画，会与 1dp 描边叠加成
+            // 一圈不均匀的灰带（底部更厚）。层次改由描边 + 容器色差承担。
+            shadowElevation = 0.dp,
+        ) {
+            Column(Modifier.padding(contentPadding), content = content)
+        }
     }
 }
 
@@ -196,7 +209,7 @@ fun DropdownField(
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                Icon(Icons.Rounded.ArrowDropDown, contentDescription = null)
+                Icon(YuyIcons.ArrowDropDown, contentDescription = null)
             }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 options.forEach { (optionValue, optionLabel) ->
@@ -207,7 +220,7 @@ fun DropdownField(
                             onSelect(optionValue)
                         },
                         trailingIcon = {
-                            if (optionValue == value) Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            if (optionValue == value) Icon(YuyIcons.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         },
                     )
                 }
@@ -271,10 +284,10 @@ enum class BannerTone { INFO, WARN, ERROR, OK }
 fun InfoBanner(text: String, modifier: Modifier = Modifier, tone: BannerTone = BannerTone.INFO, icon: ImageVector? = null) {
     val scheme = MaterialTheme.colorScheme
     val (bg, fg, defaultIcon) = when (tone) {
-        BannerTone.INFO -> Triple(scheme.secondaryContainer.copy(alpha = 0.8f), scheme.onSecondaryContainer, Icons.Rounded.Info)
-        BannerTone.WARN -> Triple(scheme.tertiaryContainer.copy(alpha = 0.85f), scheme.onTertiaryContainer, Icons.Rounded.Warning)
-        BannerTone.ERROR -> Triple(scheme.errorContainer.copy(alpha = 0.85f), scheme.onErrorContainer, Icons.Rounded.Warning)
-        BannerTone.OK -> Triple(scheme.primaryContainer.copy(alpha = 0.8f), scheme.onPrimaryContainer, Icons.Rounded.Check)
+        BannerTone.INFO -> Triple(scheme.secondaryContainer.copy(alpha = 0.8f), scheme.onSecondaryContainer, YuyIcons.Info)
+        BannerTone.WARN -> Triple(scheme.tertiaryContainer.copy(alpha = 0.85f), scheme.onTertiaryContainer, YuyIcons.Warning)
+        BannerTone.ERROR -> Triple(scheme.errorContainer.copy(alpha = 0.85f), scheme.onErrorContainer, YuyIcons.Warning)
+        BannerTone.OK -> Triple(scheme.primaryContainer.copy(alpha = 0.8f), scheme.onPrimaryContainer, YuyIcons.Check)
     }
     Surface(modifier = modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = bg) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.Top) {
@@ -286,7 +299,7 @@ fun InfoBanner(text: String, modifier: Modifier = Modifier, tone: BannerTone = B
 }
 
 @Composable
-fun EmptyState(title: String, subtitle: String? = null, modifier: Modifier = Modifier, icon: ImageVector = Icons.Rounded.Info) {
+fun EmptyState(title: String, subtitle: String? = null, modifier: Modifier = Modifier, icon: ImageVector = YuyIcons.Info) {
     Column(
         modifier = modifier.fillMaxWidth().padding(vertical = 36.dp, horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

@@ -232,6 +232,26 @@ object SubscriptionParser {
                 )
             }
         }
+        // dialer-proxy 引用回填：按 Clash proxy 名称解析为节点 id；目标不存在时标记不支持。
+        val idByName = LinkedHashMap<String, String>()
+        profiles.forEach { idByName.putIfAbsent(it.name, it.id) }
+        val dialerByProfileName = LinkedHashMap<String, String>()
+        for (item in proxies) {
+            val map = item as? Map<Any?, Any?> ?: continue
+            val name = map.text("name")
+            val targetName = map.text("dialer-proxy").ifBlank { map.text("dialerProxy") }
+            if (name.isNotBlank() && targetName.isNotBlank()) dialerByProfileName[name] = targetName
+        }
+        for (i in profiles.indices) {
+            val item = profiles[i]
+            val targetName = dialerByProfileName[item.name] ?: continue
+            val targetId = idByName[targetName]
+            profiles[i] = if (targetId != null && targetId != item.id) {
+                item.copy(detourProfileId = targetId)
+            } else {
+                item.copy(unsupportedReason = appendReason(item.unsupportedReason, "Clash dialer-proxy 指向不存在的节点「$targetName」"))
+            }
+        }
         return ParseResult(profiles, errors)
     }
 
@@ -284,8 +304,31 @@ object SubscriptionParser {
             line += 1
             parseSingboxEntry(element, line, "endpoints", true, profiles, errors)
         }
+        // detour 引用回填：sing-box 的 detour 是 tag 引用；目标不存在/被跳过时标记 unsupportedReason。
+        val tagToId = LinkedHashMap<String, String>()
+        profiles.forEach { tagToId.putIfAbsent(it.name, it.id) }
+        val detourByTag = LinkedHashMap<String, String>()
+        for (element in outbounds + endpoints) {
+            val obj = element as? JsonObject ?: continue
+            val tag = obj.text("tag") ?: continue
+            val detour = obj.text("detour")?.takeIf { it.isNotBlank() } ?: continue
+            detourByTag[tag] = detour
+        }
+        for (i in profiles.indices) {
+            val item = profiles[i]
+            val detourTag = detourByTag[item.name] ?: continue
+            val targetId = tagToId[detourTag]
+            profiles[i] = if (targetId != null && targetId != item.id) {
+                item.copy(detourProfileId = targetId)
+            } else {
+                item.copy(unsupportedReason = appendReason(item.unsupportedReason, "sing-box detour 指向不存在的节点「$detourTag」"))
+            }
+        }
         return ParseResult(profiles, errors)
     }
+
+    private fun appendReason(existing: String?, message: String): String =
+        if (existing.isNullOrBlank()) message else "$existing；$message"
 
     // ---------------------------------------------------------------- sing-box JSON
 
@@ -392,11 +435,20 @@ object SubscriptionParser {
                 }
             }
         }
+        val certPins = tls.textList("certificate_public_key_sha256")
+        if (certPins.isNotEmpty()) {
+            LinkSupport.normalizeCertPin(certPins.joinToString(","))?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
+        }
+        tls.text("certificate_public_key_sha256")?.takeIf { it.isNotBlank() }?.let { raw ->
+            LinkSupport.normalizeCertPin(raw)?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
+        }
+        // disable-sni 保留（sing-box 字段）。
+        if (parseBoolish(tls.text("disable_sni")) == true) fields["disableSni"] = "true"
         val ech = tls.obj("ech")
         if (ech != null) {
             val echEnabled = parseBoolish(ech.text("enabled")) ?: true
             if (echEnabled) {
-                val config = ech.textList("config").joinToString(",").takeIf { it.isNotBlank() }
+                val config = ech.textList("config").joinToString("\n").takeIf { it.isNotBlank() }
                 if (config != null) fields[FieldKeys.ECH_CONFIG] = config
                 ech.text("query_server_name")?.takeIf { it.isNotBlank() }?.let {
                     fields[FieldKeys.ECH_QUERY_SERVER_NAME] = it
@@ -500,7 +552,7 @@ object SubscriptionParser {
         obj.text("down_mbps")?.takeIf { it.isNotBlank() }?.let { fields[FieldKeys.DOWN_MBPS] = it }
         val serverPorts = obj.textList("server_ports").joinToString(",").takeIf { it.isNotBlank() }
         if (serverPorts != null) fields[FieldKeys.SERVER_PORTS] = serverPorts
-        obj.text("hop_interval")?.takeIf { it.isNotBlank() }?.let { fields[FieldKeys.HOP_INTERVAL] = it }
+        LinkSupport.normalizeHopInterval(obj.text("hop_interval"))?.let { fields[FieldKeys.HOP_INTERVAL] = it }
         applySingboxTls(obj, fields)
         fields[FieldKeys.TLS] = "true"
         return LinkSupport.newProfile(Protocols.HYSTERIA, name, server, port, fields)
@@ -525,7 +577,7 @@ object SubscriptionParser {
         obj.text("down_mbps")?.takeIf { it.isNotBlank() }?.let { fields[FieldKeys.DOWN_MBPS] = it }
         val serverPorts = obj.textList("server_ports").joinToString(",").takeIf { it.isNotBlank() }
         if (serverPorts != null) fields[FieldKeys.SERVER_PORTS] = serverPorts
-        obj.text("hop_interval")?.takeIf { it.isNotBlank() }?.let { fields[FieldKeys.HOP_INTERVAL] = it }
+        LinkSupport.normalizeHopInterval(obj.text("hop_interval"))?.let { fields[FieldKeys.HOP_INTERVAL] = it }
         applySingboxTls(obj, fields)
         fields[FieldKeys.TLS] = "true"
         return LinkSupport.newProfile(Protocols.HYSTERIA2, name, server, port, fields)
@@ -580,7 +632,8 @@ object SubscriptionParser {
         }
         fields[FieldKeys.QUIC] = quicOn.toString()
         val tlsEnabled = applySingboxTls(obj, fields)
-        fields[FieldKeys.TLS] = if (tlsEnabled || quicOn) "true" else "false"
+        // Naive 在 sing-box 中是 TLS 协议（always tls）；quic 也要求 TLS。统一写 true。
+        fields[FieldKeys.TLS] = if (tlsEnabled || quicOn) "true" else "true"
         return LinkSupport.newProfile(Protocols.NAIVE, name, server, port, fields)
     }
 
@@ -590,7 +643,14 @@ object SubscriptionParser {
             ?: obj.text("username")?.takeIf { it.isNotBlank() }
             ?: throw LinkParseException("sing-box ssh 缺少 user", FieldKeys.USERNAME)
         val password = obj.text("password") ?: ""
-        val privateKey = obj.text("private_key") ?: ""
+        val privateKey = run {
+            val el = obj["private_key"]
+            when (el) {
+                is JsonArray -> el.mapNotNull { (it as? JsonPrimitive)?.content }.joinToString("\n")
+                is JsonPrimitive -> el.content
+                else -> ""
+            }
+        }
         if (password.isEmpty() && privateKey.isEmpty()) {
             throw LinkParseException("sing-box ssh 缺少 password/private_key", FieldKeys.PASSWORD)
         }
@@ -601,7 +661,15 @@ object SubscriptionParser {
         obj.text("private_key_passphrase")?.takeIf { it.isNotBlank() }?.let {
             fields[FieldKeys.SSH_PRIVATE_KEY_PASSPHRASE] = it
         }
-        obj.text("host_key")?.takeIf { it.isNotBlank() }?.let { fields[FieldKeys.HOST_KEY] = it }
+        val hostKey = run {
+            val el = obj["host_key"]
+            when (el) {
+                is JsonArray -> el.mapNotNull { (it as? JsonPrimitive)?.content }.joinToString("\n")
+                is JsonPrimitive -> el.content
+                else -> ""
+            }
+        }
+        if (hostKey.isNotBlank()) fields[FieldKeys.HOST_KEY] = hostKey
         return LinkSupport.newProfile(Protocols.SSH, name, server, port, fields)
     }
 
@@ -768,7 +836,7 @@ object SubscriptionParser {
                 if (password.isEmpty()) throw LinkParseException("Clash ss 缺少 password", FieldKeys.PASSWORD)
                 fields[FieldKeys.METHOD] = method
                 fields[FieldKeys.PASSWORD] = password
-                map.text("plugin").takeIf { it.isNotBlank() }?.let { fields[FieldKeys.PLUGIN] = it }
+                val clashPlugin = map.text("plugin").trim()
                 val pluginOpts = when (val value = map["plugin-opts"]) {
                     null -> map.text("plugin_opts")
                     is String -> value
@@ -781,7 +849,14 @@ object SubscriptionParser {
                         }
                     }
                     else -> scalarText(value)
+                }.trim()
+                // Clash 的 obfs 插件在 sing-box 里名称为 obfs-local；选项是 mode=...;host=...
+                val pluginName = when (clashPlugin.lowercase(Locale.ROOT)) {
+                    "obfs", "obfs-local", "simple-obfs" -> "obfs-local"
+                    else -> clashPlugin
                 }
+                if (pluginName.isNotBlank()) fields[FieldKeys.PLUGIN] = pluginName
+                else if (pluginOpts.contains("mode=", ignoreCase = true)) fields[FieldKeys.PLUGIN] = "obfs-local"
                 if (pluginOpts.isNotBlank()) fields[FieldKeys.PLUGIN_OPTS] = pluginOpts
                 Protocols.SHADOWSOCKS
             }
@@ -790,7 +865,22 @@ object SubscriptionParser {
                 val uuid = LinkSupport.requireUuid(map.text("uuid"), "Clash VMess")
                 fields[FieldKeys.UUID] = uuid
                 fields[FieldKeys.ALTER_ID] = (map.int("alterId") ?: map.int("alter-id") ?: 0).toString()
-                fields[FieldKeys.SECURITY] = map.text("cipher").ifBlank { map.text("security") }.ifBlank { "auto" }
+                // cipher（VMess 加密）与 security（传输安全 tls/none）要分开保留。
+                val cipher = map.text("cipher").trim()
+                val securityValue = map.text("security").trim()
+                if (cipher.isNotEmpty()) fields["cipher"] = cipher
+                if (securityValue.isNotEmpty()) {
+                    if (securityValue.equals("tls", true) || securityValue.equals("reality", true)) {
+                        fields[FieldKeys.TLS] = "true"
+                    }
+                    fields[FieldKeys.SECURITY] = securityValue
+                } else {
+                    fields[FieldKeys.SECURITY] = cipher.ifEmpty { "auto" }
+                }
+                if (securityValue.equals("tls", true)) {
+                    // 让后续 applyClashTls 默认开启 TLS
+                    if (!map.containsKey("tls")) { /* TLS 已在上面标记 */ }
+                }
                 map.text("packet-encoding").takeIf { it.isNotBlank() }?.let {
                     fields[FieldKeys.PACKET_ENCODING] = it
                 }
@@ -837,16 +927,14 @@ object SubscriptionParser {
                 applyClashTls(map, fields, "hysteria", defaultTls = true, forceTls = true)
                 map.text("obfs").takeIf { it.isNotBlank() }?.let { fields[FieldKeys.OBFS] = it }
                 map.text("obfs-password").takeIf { it.isNotBlank() }?.let { fields[FieldKeys.OBFS_PASSWORD] = it }
-                map.text("up").ifBlank { map.text("upmbps") }.takeIf { it.isNotBlank() }?.let {
-                    fields[FieldKeys.UP_MBPS] = it
-                }
-                map.text("down").ifBlank { map.text("downmbps") }.takeIf { it.isNotBlank() }?.let {
-                    fields[FieldKeys.DOWN_MBPS] = it
-                }
+                LinkSupport.normalizeBandwidth(map.text("up").ifBlank { map.text("upmbps") })
+                    ?.let { fields[FieldKeys.UP_MBPS] = it }
+                LinkSupport.normalizeBandwidth(map.text("down").ifBlank { map.text("downmbps") })
+                    ?.let { fields[FieldKeys.DOWN_MBPS] = it }
                 map.text("ports").ifBlank { map.text("mport") }.takeIf { it.isNotBlank() }?.let {
                     fields[FieldKeys.SERVER_PORTS] = it
                 }
-                map.text("hop-interval").takeIf { it.isNotBlank() }?.let { fields[FieldKeys.HOP_INTERVAL] = it }
+                LinkSupport.normalizeHopInterval(map.text("hop-interval"))?.let { fields[FieldKeys.HOP_INTERVAL] = it }
                 Protocols.HYSTERIA
             }
 
@@ -861,16 +949,14 @@ object SubscriptionParser {
                 map.text("obfs-password").takeIf { it.isNotBlank() }?.let {
                     fields[FieldKeys.OBFS_PASSWORD] = it
                 }
-                map.text("up").ifBlank { map.text("upmbps") }.takeIf { it.isNotBlank() }?.let {
-                    fields[FieldKeys.UP_MBPS] = it
-                }
-                map.text("down").ifBlank { map.text("downmbps") }.takeIf { it.isNotBlank() }?.let {
-                    fields[FieldKeys.DOWN_MBPS] = it
-                }
+                LinkSupport.normalizeBandwidth(map.text("up").ifBlank { map.text("upmbps") })
+                    ?.let { fields[FieldKeys.UP_MBPS] = it }
+                LinkSupport.normalizeBandwidth(map.text("down").ifBlank { map.text("downmbps") })
+                    ?.let { fields[FieldKeys.DOWN_MBPS] = it }
                 map.text("ports").ifBlank { map.text("mport") }.takeIf { it.isNotBlank() }?.let {
                     fields[FieldKeys.SERVER_PORTS] = it
                 }
-                map.text("hop-interval").takeIf { it.isNotBlank() }?.let { fields[FieldKeys.HOP_INTERVAL] = it }
+                LinkSupport.normalizeHopInterval(map.text("hop-interval"))?.let { fields[FieldKeys.HOP_INTERVAL] = it }
                 Protocols.HYSTERIA2
             }
 
@@ -971,9 +1057,27 @@ object SubscriptionParser {
             fields[FieldKeys.SNI] = it
         }
         if (map.bool("skip-cert-verify") == true) fields[FieldKeys.INSECURE] = "true"
-        map.text("client-fingerprint").ifBlank { map.text("fingerprint") }.takeIf { it.isNotBlank() }?.let {
-            fields[FieldKeys.FINGERPRINT] = it
+        // Clash 的 fingerprint 是证书 pin（SHA-256），不是 uTLS 指纹；uTLS 用 client-fingerprint。
+        val clientFp = map.text("client-fingerprint").takeIf { it.isNotBlank() }
+        if (clientFp != null) {
+            fields[FieldKeys.FINGERPRINT] = clientFp
+        } else {
+            // 某些配置把 uTLS 指纹写在 fingerprint 字段（chrome/firefox/random 等已知值）
+            val fp = map.text("fingerprint").takeIf { it.isNotBlank() }
+            if (fp != null && fp.lowercase(Locale.ROOT) in setOf("chrome", "firefox", "safari", "ios", "android", "edge", "random", "randomized")) {
+                fields[FieldKeys.FINGERPRINT] = fp
+            }
         }
+        map.text("fingerprint").takeIf { it.isNotBlank() }?.let { raw ->
+            val pin = LinkSupport.normalizeCertPin(raw)
+            if (pin != null && raw.lowercase(Locale.ROOT) !in setOf("chrome", "firefox", "safari", "ios", "android", "edge", "random", "randomized")) {
+                fields[FieldKeys.CERT_PIN_SHA256] = pin
+            }
+        }
+        map.text("pinSHA256").takeIf { it.isNotBlank() }?.let { raw ->
+            LinkSupport.normalizeCertPin(raw)?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
+        }
+        if (map.bool("disable-sni") == true) fields["disableSni"] = "true"
         scalarText(map["alpn"]).takeIf { it.isNotBlank() }?.let { fields[FieldKeys.ALPN] = it }
         val ech = map["ech-opts"] as? Map<Any?, Any?>
         if (ech != null && ech.bool("enabled") != false) {

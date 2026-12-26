@@ -378,6 +378,9 @@ object LinkParser {
         )
         putField(fields, FieldKeys.ALPN, obj.joinedValue("alpn"))
         putField(fields, FieldKeys.FINGERPRINT, obj.stringValue("fp") ?: obj.stringValue("fingerprint"))
+        // Xray 分享链接的 pcs（pinSHA256）是证书 pin，不能映射成 uTLS 指纹。
+        LinkSupport.normalizeCertPin(obj.stringValue("pcs") ?: obj.stringValue("pinSHA256"))
+            ?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
         putField(
             fields,
             FieldKeys.PACKET_ENCODING,
@@ -565,11 +568,10 @@ object LinkParser {
             FieldKeys.SERVER_PORTS,
             queryValue(query, "mport", "ports", "serverPorts", "server_ports"),
         )
-        putField(
-            fields,
-            FieldKeys.HOP_INTERVAL,
-            queryValue(query, "hopInterval", "hop_interval", "hop-interval"),
-        )
+        LinkSupport.normalizeHopInterval(queryValue(query, "hopInterval", "hop_interval", "hop-interval"))
+            ?.let { fields[FieldKeys.HOP_INTERVAL] = it }
+        LinkSupport.normalizeCertPin(queryValue(query, "pinSHA256", "pin-sha256", "pin_sha256", "pinsha256"))
+            ?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
         return LinkSupport.newProfile(
             type = Protocols.HYSTERIA,
             name = pickName(null, link.fragment, link.server, link.port),
@@ -604,13 +606,13 @@ object LinkParser {
             FieldKeys.SERVER_PORTS,
             queryValue(query, "mport", "ports", "serverPorts", "server_ports"),
         )
-        putField(
-            fields,
-            FieldKeys.HOP_INTERVAL,
-            queryValue(query, "hopInterval", "hop_interval", "hop-interval"),
-        )
+        LinkSupport.normalizeHopInterval(queryValue(query, "hopInterval", "hop_interval", "hop-interval"))
+            ?.let { fields[FieldKeys.HOP_INTERVAL] = it }
         putField(fields, FieldKeys.ALPN, queryValue(query, "alpn"))
         putField(fields, FieldKeys.FINGERPRINT, queryValue(query, "fp", "fingerprint"))
+        // Hysteria2 的 pinSHA256 是证书 pin，不是 uTLS 指纹，必须写入独立字段。
+        LinkSupport.normalizeCertPin(queryValue(query, "pinSHA256", "pin-sha256", "pin_sha256", "pinsha256"))
+            ?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
         return LinkSupport.newProfile(
             type = Protocols.HYSTERIA2,
             name = pickName(null, link.fragment, link.server, link.port),
@@ -743,7 +745,8 @@ object LinkParser {
         fields[FieldKeys.USERNAME] = username
         fields[FieldKeys.PASSWORD] = password
         fields[FieldKeys.QUIC] = quic.toString()
-        fields[FieldKeys.TLS] = (!cleartext).toString()
+        // 三处统一：naive+http 明文（TLS=false）；naive+https / naive+quic 走 TLS。
+        fields[FieldKeys.TLS] = (quic || !cleartext).toString()
         putField(fields, FieldKeys.SNI, queryValue(query, "sni", "peer", "serverName"))
         applyInsecure(fields, query)
         putField(fields, FieldKeys.ALPN, queryValue(query, "alpn"))

@@ -1,5 +1,7 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.ui.icons.YuyIcons
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -14,11 +16,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -80,12 +77,12 @@ fun SubscriptionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifie
             Column {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Button(onClick = { addOpen = true }, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(YuyIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(tr("添加订阅", "Add subscription"))
                     }
                     OutlinedButton(onClick = { viewModel.updateAllSubscriptions() }, modifier = Modifier.weight(1f), enabled = !ui.busy) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(YuyIcons.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(tr("全部更新", "Update all"))
                     }
@@ -109,7 +106,7 @@ fun SubscriptionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifie
                 EmptyState(
                     title = tr("还没有订阅", "No subscriptions yet"),
                     subtitle = tr("支持 base64、Clash YAML、sing-box JSON 与纯链接列表，格式自动识别。", "Base64, Clash YAML, sing-box JSON and plain link lists are auto-detected."),
-                    icon = Icons.Rounded.Add,
+                    icon = YuyIcons.Add,
                 )
             }
         }
@@ -184,8 +181,8 @@ private fun SubscriptionCard(
                 Text(subscription.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(maskUrl(subscription.url), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            IconButton(onClick = onEdit) { Icon(Icons.Rounded.Edit, contentDescription = tr("编辑订阅", "Edit subscription")) }
-            IconButton(onClick = onDelete) { Icon(Icons.Rounded.Delete, contentDescription = tr("删除订阅", "Delete subscription"), tint = MaterialTheme.colorScheme.error) }
+            IconButton(onClick = onEdit) { Icon(YuyIcons.Edit, contentDescription = tr("编辑订阅", "Edit subscription")) }
+            IconButton(onClick = onDelete) { Icon(YuyIcons.Delete, contentDescription = tr("删除订阅", "Delete subscription"), tint = MaterialTheme.colorScheme.error) }
         }
         Spacer(Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -248,7 +245,7 @@ private fun SubscriptionCard(
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Button(onClick = onUpdate, enabled = subscription.enabled) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(YuyIcons.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
                 Text(tr("立即更新", "Update now"))
             }

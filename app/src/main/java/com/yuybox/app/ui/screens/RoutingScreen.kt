@@ -1,5 +1,7 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.ui.icons.YuyIcons
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -15,13 +17,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -226,7 +221,7 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         }
         item(key = "add-rule") {
             OutlinedButton(onClick = { addRuleOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(YuyIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(tr("添加路由规则", "Add routing rule"))
             }
@@ -388,10 +383,10 @@ private fun RuleCard(
             Switch(checked = rule.enabled, onCheckedChange = onToggle)
         }
         Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onUp, modifier = Modifier.size(36.dp)) { Icon(Icons.Rounded.ArrowUpward, contentDescription = tr("上移", "Move up")) }
-            IconButton(onClick = onDown, modifier = Modifier.size(36.dp)) { Icon(Icons.Rounded.ArrowDownward, contentDescription = tr("下移", "Move down")) }
-            IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) { Icon(Icons.Rounded.Edit, contentDescription = tr("编辑规则", "Edit rule")) }
-            IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) { Icon(Icons.Rounded.Delete, contentDescription = tr("删除规则", "Delete rule"), tint = MaterialTheme.colorScheme.error) }
+            IconButton(onClick = onUp, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowUpward, contentDescription = tr("上移", "Move up")) }
+            IconButton(onClick = onDown, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowDownward, contentDescription = tr("下移", "Move down")) }
+            IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Edit, contentDescription = tr("编辑规则", "Edit rule")) }
+            IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Delete, contentDescription = tr("删除规则", "Delete rule"), tint = MaterialTheme.colorScheme.error) }
         }
     }
 }
@@ -515,7 +510,7 @@ private fun AppPickerDialog(
                     value = query,
                     onValueChange = { query = it },
                     placeholder = { Text(tr("搜索应用名或包名", "Search app or package")) },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    leadingIcon = { Icon(YuyIcons.Search, contentDescription = null) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.medium,

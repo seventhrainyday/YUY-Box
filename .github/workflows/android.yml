@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: android-ci-${{ github.ref }}
@@ -19,6 +19,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      build_type: ${{ steps.build.outputs.build_type }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,7 +41,7 @@ jobs:
       - name: Install Android platforms, build-tools and NDK
         run: |
           set -euo pipefail
-          # GitHub-hosted ubuntu runners ship with an Android SDK at /usr/local/lib/android/sdk.
+          # GitHub-hosted ubuntu runners ship an Android SDK at /usr/local/lib/android/sdk.
           # Do not use android-actions/setup-android@v3: it tries to install the removed "tools" package.
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
@@ -49,8 +51,8 @@ jobs:
           test -n "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;28.0.13004108"
-          # The hosted runner image ships several NDKs and may point ANDROID_NDK_HOME at an older
-          # one. libcronet.a in sing-box v1.14.11 requires NDK 28; pin it explicitly for gomobile.
+          # Pin NDK 28: the hosted runner may point ANDROID_NDK_HOME at an older NDK, while
+          # libcronet.a in sing-box v1.14.11 requires NDK 28.
           test -f "$SDK/ndk/28.0.13004108/source.properties"
           echo "ANDROID_NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
           echo "NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
@@ -67,27 +69,25 @@ jobs:
           go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-      - name: Build sing-box v1.14.11 libbox AAR (arm64-v8a, armeabi-v7a, x86_64)
-        env:
-          JAVA_HOME: ${{ env.JAVA17_HOME }}
+      - name: Cache libbox.aar
+        id: libbox-cache
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libbox.aar
+          key: libbox-${{ hashFiles('scripts/build-libbox.sh') }}
+
+      - name: Build sing-box v1.14.11 libbox AAR (single build entry: scripts/build-libbox.sh)
+        if: steps.libbox-cache.outputs.cache-hit != 'true'
+        run: scripts/build-libbox.sh
+
+      - name: Resolve version and signing flags from tag
         run: |
-          set -euo pipefail
-          export PATH="$JAVA_HOME/bin:$PATH"
-          git clone --depth 1 --branch v1.14.11 https://github.com/SagerNet/sing-box.git "$RUNNER_TEMP/sing-box"
-          mkdir -p "$GITHUB_WORKSPACE/app/libs"
-          cd "$RUNNER_TEMP/sing-box"
-          gomobile bind \
-            -o "$GITHUB_WORKSPACE/app/libs/libbox.aar" \
-            -target android/arm64,android/arm,android/amd64 \
-            -androidapi 24 \
-            -javapkg=io.nekohasekai \
-            -libname=box \
-            -trimpath \
-            -buildvcs=false \
-            -ldflags '-X github.com/sagernet/sing-box/constant.Version=1.14.11 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=' \
-            -tags 'with_gvisor,with_quic,with_wireguard,with_utls,with_naive_outbound,with_clash_api,with_usbip,with_openvpn,with_openconnect,http2legacy,badlinkname,tfogo_checklinkname0,with_tailscale,ts_omit_logtail,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird' \
-            ./experimental/libbox
-          ls -lh "$GITHUB_WORKSPACE/app/libs/libbox.aar"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            echo "YUYBOX_VERSION_NAME=$VERSION" >> "$GITHUB_ENV"
+            echo "YUYBOX_REQUIRE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "TAG_VERSION=$VERSION" >> "$GITHUB_ENV"
+          fi
 
       - name: Prepare local.properties
         run: echo "sdk.dir=${ANDROID_HOME}" > local.properties
@@ -95,13 +95,18 @@ jobs:
       - name: Unit tests (core-link, core-config, core-backup, app)
         run: ./gradlew --no-daemon :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 
-      - name: Build APKs (signed release when signing secrets exist, otherwise debug)
+      - name: Lint (Debug)
+        run: ./gradlew --no-daemon :app:lintDebug
+
+      - name: Build APKs (signed release when signing secrets exist; tags require signing)
         id: build
         env:
           YUYBOX_KEYSTORE_BASE64: ${{ secrets.YUYBOX_KEYSTORE_BASE64 }}
           YUYBOX_KEYSTORE_PASSWORD: ${{ secrets.YUYBOX_KEYSTORE_PASSWORD }}
           YUYBOX_KEY_ALIAS: ${{ secrets.YUYBOX_KEY_ALIAS }}
           YUYBOX_KEY_PASSWORD: ${{ secrets.YUYBOX_KEY_PASSWORD }}
+          YUYBOX_VERSION_NAME: ${{ env.YUYBOX_VERSION_NAME }}
+          YUYBOX_REQUIRE_RELEASE_SIGNING: ${{ env.YUYBOX_REQUIRE_RELEASE_SIGNING }}
         run: |
           set -euo pipefail
           if [ -n "${YUYBOX_KEYSTORE_BASE64:-}" ]; then
@@ -111,10 +116,25 @@ jobs:
             export YUYBOX_KEYSTORE_PASSWORD YUYBOX_KEY_ALIAS YUYBOX_KEY_PASSWORD
             ./gradlew --no-daemon :app:assembleRelease
             echo "build_type=release" >> "$GITHUB_OUTPUT"
+          elif [ "${YUYBOX_REQUIRE_RELEASE_SIGNING:-}" = "true" ]; then
+            echo "::error::Tag builds require signing secrets (YUYBOX_KEYSTORE_BASE64 etc.); refusing to build an unsigned release."
+            exit 1
           else
             echo "Signing secrets absent: building debug APKs (not for release)."
             ./gradlew --no-daemon :app:assembleDebug
             echo "build_type=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Assert tag version equals built VERSION_NAME
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          BUILD_CONFIG="$(find app/build/generated/source/buildConfig/release -name BuildConfig.java | head -1)"
+          ACTUAL="$(sed -n 's/.*String VERSION_NAME = "\([^"]*\)".*/\1/p' "$BUILD_CONFIG")"
+          echo "tag version: ${TAG_VERSION} / VERSION_NAME: ${ACTUAL}"
+          if [ "$ACTUAL" != "${TAG_VERSION}" ]; then
+            echo "::error::Tag ${TAG_VERSION} does not match built VERSION_NAME ${ACTUAL}"
+            exit 1
           fi
 
       - name: Verify release APK signatures
@@ -137,14 +157,28 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Attach signed APKs to GitHub Release (for v* tags)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.build.outputs.build_type == 'release'
+  release:
+    name: Attach signed APKs to GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build.outputs.build_type == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: yuybox-apks-${{ github.sha }}-release
+          path: apks
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release upload "${{ github.ref_name }}" app/build/outputs/apk/release/*.apk --clobber
+          TAG="${{ github.ref_name }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" apks/*.apk --repo "${{ github.repository }}" --clobber
           else
-            gh release create "${{ github.ref_name }}" --generate-notes app/build/outputs/apk/release/*.apk
+            gh release create "$TAG" apks/*.apk --repo "${{ github.repository }}" --generate-notes
           fi

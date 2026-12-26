@@ -282,7 +282,7 @@ class LinkParserTest {
         assertEquals("example.com", profile.field(FieldKeys.SNI))
         assertEquals("true", profile.field(FieldKeys.INSECURE))
         assertEquals("20000-30000", profile.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30s", profile.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30", profile.field(FieldKeys.HOP_INTERVAL))
     }
 
     @Test
@@ -307,7 +307,7 @@ class LinkParserTest {
         assertEquals("10", profile.field(FieldKeys.UP_MBPS))
         assertEquals("100", profile.field(FieldKeys.DOWN_MBPS))
         assertEquals("443,1000-2000", profile.field(FieldKeys.SERVER_PORTS))
-        assertEquals("30s", profile.field(FieldKeys.HOP_INTERVAL))
+        assertEquals("30", profile.field(FieldKeys.HOP_INTERVAL))
         assertEquals("h3", profile.field(FieldKeys.ALPN))
     }
 
@@ -644,5 +644,24 @@ class LinkParserTest {
         val result = LinkParser.parseLines("")
         assertTrue(result.profiles.isEmpty())
         assertTrue(result.errors.isEmpty())
+    }
+
+    @Test
+    fun auditHysteria2PinSha256IsCertPinNotUtlsFingerprint() {
+        val pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val outcome = LinkParser.parseLink("hysteria2://test-password@example.com:443?pinSHA256=$pin&fp=chrome#hy2", 1)
+        val profile = (outcome as LinkOutcome.Success).profile
+        assertEquals(pin, profile.field(FieldKeys.CERT_PIN_SHA256))
+        assertEquals("chrome", profile.field(FieldKeys.FINGERPRINT))
+    }
+
+    @Test
+    fun auditXrayVmessPcsIsCertPin() {
+        val pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val vmessJson = """{"v":"2","ps":"vm","add":"example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"auto","net":"tcp","type":"none","host":"","path":"","tls":"tls","sni":"example.com","pcs":"$pin","fp":"chrome"}"""
+        val encoded = java.util.Base64.getEncoder().encodeToString(vmessJson.toByteArray(Charsets.UTF_8))
+        val profile = (LinkParser.parseLink("vmess://$encoded", 1) as LinkOutcome.Success).profile
+        assertEquals(pin, profile.field(FieldKeys.CERT_PIN_SHA256))
+        assertEquals("chrome", profile.field(FieldKeys.FINGERPRINT))
     }
 }

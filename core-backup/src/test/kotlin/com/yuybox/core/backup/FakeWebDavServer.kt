@@ -1,9 +1,13 @@
 package com.yuybox.core.backup
 
 import com.sun.net.httpserver.HttpExchange
-import com.sun.net.httpserver.HttpServer
+import com.sun.net.httpserver.HttpsConfigurator
+import com.sun.net.httpserver.HttpsServer
 import okhttp3.HttpUrl
 import java.net.InetSocketAddress
+import java.security.KeyStore
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -55,7 +59,7 @@ class RecordedHttpRequest(
 }
 
 class FakeWebDavServer {
-    private val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    private val server: HttpsServer = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     private val queuedResponses = LinkedBlockingQueue<FakeResponse>()
     private val recordedRequests = LinkedBlockingQueue<RecordedHttpRequest>()
     private val count = AtomicInteger(0)
@@ -65,7 +69,21 @@ class FakeWebDavServer {
 
     val requestCount: Int get() = count.get()
 
+    val port: Int get() = server.address.port
+
     init {
+        // 测试服务器使用自签名证书（webdav-test.p12，仅测试用假证书），以 https 运行；
+        // WebDavClient 对 http:// 上的用户名/密码拒绝发送（避免明文泄露），因此测试必须走 https。
+        val keyStore = KeyStore.getInstance("PKCS12")
+        javaClass.classLoader.getResourceAsStream("webdav-test.p12").use { input ->
+            requireNotNull(input) { "missing test keystore webdav-test.p12" }
+            keyStore.load(input, "changeit".toCharArray())
+        }
+        val keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        keyManagerFactory.init(keyStore, "changeit".toCharArray())
+        val sslContext = SSLContext.getInstance("TLS")
+        sslContext.init(keyManagerFactory.keyManagers, null, null)
+        server.httpsConfigurator = HttpsConfigurator(sslContext)
         server.createContext("/") { exchange -> handle(exchange) }
         server.executor = executor
         server.start()
@@ -79,7 +97,7 @@ class FakeWebDavServer {
     }
 
     fun url(path: String): HttpUrl = HttpUrl.Builder()
-        .scheme("http")
+        .scheme("https")
         .host("127.0.0.1")
         .port(server.address.port)
         .encodedPath(path)

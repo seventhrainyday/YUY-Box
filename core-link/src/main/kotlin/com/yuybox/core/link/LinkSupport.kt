@@ -33,6 +33,35 @@ internal object LinkSupport {
         }
     }
 
+    /** 证书 pin（SHA-256）归一化：去掉注释/空白，去掉空白连字符/冒号，保留 base64 主体；空返回 null。 */
+    fun normalizeCertPin(raw: String?): String? {
+        val v = raw?.trim().orEmpty()
+        if (v.isEmpty()) return null
+        return v.replace(Regex("\\s+"), "").takeIf { it.isNotEmpty() }
+    }
+
+    /** Hysteria 带宽字段归一化：接受 10 / 10mbps / 10 Mbps / 10M 等写法，输出纯数字（Mbps）。 */
+    fun normalizeBandwidth(raw: String?): String? {
+        val v = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (v.isEmpty()) return null
+        val cleaned = v.removeSuffix("mbps").removeSuffix("m").trim()
+        val number = cleaned.toDoubleOrNull() ?: return if (cleaned.matches(Regex("\\d+"))) cleaned else null
+        val value = if (number == number.toLong().toDouble()) number.toLong().toString() else number.toString()
+        return value
+    }
+
+    /** hop interval 归一化：pure 数字按秒；10s/500ms/2m 规范化成纯数字秒（向下兼容）。 */
+    fun normalizeHopInterval(raw: String?): String? {
+        val v = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (v.isEmpty()) return null
+        return when {
+            v.endsWith("ms") -> ((v.dropLast(2).toDoubleOrNull() ?: return null) / 1000.0).let { if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString() }
+            v.endsWith("s") -> v.dropLast(1).toDoubleOrNull()?.let { if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString() }
+            v.endsWith("m") -> v.dropLast(1).toDoubleOrNull()?.times(60)?.let { if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString() }
+            else -> v.toLongOrNull()?.toString() ?: v
+        }
+    }
+
     /** 不支持的传输返回清晰文案；支持时返回 null。 */
     fun unsupportedReasonForNetwork(displayName: String, network: String): String? {
         if (network.isEmpty() || network in supportedNetworks) return null

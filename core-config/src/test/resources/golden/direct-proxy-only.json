@@ -50,7 +50,11 @@
         }
     ],
     "route": {
-        "rules": [],
+        "rules": [
+            {
+                "action": "hijack-dns"
+            }
+        ],
         "final": "direct",
         "auto_detect_interface": true,
         "find_process": true,

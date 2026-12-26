@@ -81,6 +81,7 @@ object FieldKeys {
     const val SNI = "sni"
     const val ALPN = "alpn"
     const val FINGERPRINT = "fingerprint"
+    const val CERT_PIN_SHA256 = "certPinSha256"
     const val INSECURE = "insecure"
     const val ALLOW_INSECURE = "allowInsecure"
     const val REALITY = "reality"
