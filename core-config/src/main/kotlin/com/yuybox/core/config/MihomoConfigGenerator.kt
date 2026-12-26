@@ -204,7 +204,10 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             if (type != Protocols.HYSTERIA && type != Protocols.HYSTERIA2 && p.field(FieldKeys.HOP_INTERVAL).isNotBlank()) {
                 fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.HOP_INTERVAL, "只有 Hysteria/Hysteria2 支持 hop interval")
             }
-            if (p.field(FieldKeys.UDP_OVER_TCP).let { MihomoFormats.parseBoolish(it) == true } && type != Protocols.SHADOWSOCKS) {
+            // udpOverTcp 可能是全局字段/解析默认值；只有明确启用（true/1/yes/on）且协议不支持时才报错，
+            // 避免把非 SS 节点上默认写入的 "false" 当作启用。
+            val udpOverTcpOn = p.field(FieldKeys.UDP_OVER_TCP).trim().lowercase().let { it == "true" || it == "1" || it == "yes" || it == "on" }
+            if (udpOverTcpOn && type != Protocols.SHADOWSOCKS) {
                 fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.UDP_OVER_TCP, "Mihomo 仅 Shadowsocks 出站支持 UDP over TCP")
             }
             if (type == Protocols.HYSTERIA || type == Protocols.HYSTERIA2) {
@@ -374,7 +377,8 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                         }
                         if (opts.isNotEmpty()) m["plugin-opts"] = opts
                     }
-                    if (f(FieldKeys.UDP_OVER_TCP).let { MihomoFormats.parseBoolish(it) == true }) {
+                    val udpOverTcpOn = f(FieldKeys.UDP_OVER_TCP).trim().lowercase().let { it == "true" || it == "1" || it == "yes" || it == "on" }
+                    if (udpOverTcpOn) {
                         m["udp-over-tcp"] = true
                         f(FieldKeys.UDP_OVER_TCP_VERSION).toIntOrNull()?.let { m["udp-over-tcp-version"] = it }
                     }
