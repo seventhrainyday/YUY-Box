@@ -488,14 +488,19 @@ private class Generator(private val request: ConfigRequest) {
             Protocols.VMESS -> {
                 require(FieldKeys.UUID, "UUID")
                 checkUuidLabel("VMess")
-                val cipher = profile.field("cipher").ifBlank { profile.field(FieldKeys.SECURITY) }
-                if (cipher.isNotBlank() && cipher.lowercase() !in VMESS_SECURITY) {
+                // cipher（VMess 加密）与 security（传输安全 tls/reality/none）是不同字段：
+                // Clash 解析会把 security=tls 存进 fields.security。只有显式 cipher 字段非法才报错；
+                // 无 cipher 时，security 仅在是合法 VMess 加密方式时才作为 cipher 回退，tls/reality 按 auto。
+                val explicitCipher = profile.field("cipher").trim()
+                if (explicitCipher.isNotEmpty() && explicitCipher.lowercase() !in VMESS_SECURITY) {
                     err("INVALID_FIELD", "fields.cipher", "VMess 加密方式不受支持", "可用值：auto、none、zero、aes-128-gcm、chacha20-poly1305、aes-128-cfb")
                 }
-                val security = profile.field(FieldKeys.SECURITY)
-                if (security.isNotBlank() && security.lowercase() !in VMESS_SECURITY && security.lowercase() !in setOf("tls", "none")) {
-                    err("INVALID_FIELD", "fields.${FieldKeys.SECURITY}", "VMess 传输安全字段不支持", "可用值：tls / none / auto")
-                }
+        val security = profile.field(FieldKeys.SECURITY).trim()
+        val securityLower = security.lowercase()
+        // security 是传输安全（tls/reality/none）或遗留的 VMess cipher 值；两者都允许。
+        if (securityLower.isNotEmpty() && securityLower !in VMESS_SECURITY && securityLower !in VMESS_TRANSPORT_SECURITY) {
+            err("INVALID_FIELD", "fields.${FieldKeys.SECURITY}", "VMess 传输安全字段不支持", "可用值：tls / none / reality / auto")
+        }
                 val alterId = profile.field(FieldKeys.ALTER_ID).trim()
                 if (alterId.isNotEmpty() && (alterId.toIntOrNull()?.let { it in 0..65535 } != true)) {
                     err("INVALID_FIELD", "fields.${FieldKeys.ALTER_ID}", "VMess alterId 必须是 0 到 65535 的整数", "通常填 0")
@@ -845,6 +850,17 @@ private class Generator(private val request: ConfigRequest) {
             )
         }
         if (group != null && group.type != GroupType.FOLDER) {
+            if (group.type == GroupType.CHAIN) {
+                // CHAIN 组由链式构建器展开；节点通过 groupId 归属链式组不会被 buildGroups 生成出站，
+                // 若把 finalTag 设为 g_<chainId> 会得到“Success 但 route.final 指向不存在出站”。
+                addError(
+                    "CHAIN_SELECTED_BY_MEMBER",
+                    profilePath(selectedIndex) + ".groupId",
+                    "选中节点「${safeName(sel)}」归属链式分组「${safeName(group.name)}」，节点不能通过分组归属激活链式组",
+                    "把该节点移出链式分组，并直接选中链式分组本身（selectedProfileId=链式分组 id）",
+                )
+                return
+            }
             finalGroupId = group.id
             finalTag = groupTag(group.id)
         } else {
@@ -1612,9 +1628,7 @@ private class Generator(private val request: ConfigRequest) {
                 }
                 Protocols.VMESS -> {
                     put("uuid", profile.field(FieldKeys.UUID))
-                    val vmessCipher = profile.field("cipher").ifBlank { profile.field(FieldKeys.SECURITY) }
-                        .lowercase().takeIf { it in VMESS_SECURITY } ?: "auto"
-                    put("security", vmessCipher)
+                    put("security", vmessCipher(profile))
                     profile.field(FieldKeys.ALTER_ID).toIntOrNull()?.takeIf { it > 0 }?.let { put("alter_id", it) }
                     val tls = buildTlsObject(profile, path = "profiles[${profileIndexById[profile.id] ?: -1}]", enabled = v2rayTlsEnabled(profile))
                     if (tls != null) put("tls", tls)
@@ -1742,6 +1756,21 @@ private class Generator(private val request: ConfigRequest) {
     private fun v2rayTlsEnabled(profile: ProxyProfile): Boolean {
         val security = profile.field(FieldKeys.SECURITY).lowercase()
         return profile.fieldBool(FieldKeys.TLS) || security == "tls" || security == "reality" || profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
+    }
+
+    /**
+     * VMess 加密方式（sing-box 出站 `security`）：
+     * - 显式 `cipher` 字段优先；
+     * - 没有 cipher 时，`fields.security` 只有在是合法 VMess 加密方式时才作为回退；
+     * - `security=tls/reality/none` 是传输安全，不是 cipher，按 `auto` 处理。
+     */
+    private fun vmessCipher(profile: ProxyProfile): String {
+        val explicitCipher = profile.field("cipher").trim().lowercase()
+        if (explicitCipher.isNotEmpty()) {
+            return explicitCipher.takeIf { it in VMESS_SECURITY } ?: "auto"
+        }
+        val security = profile.field(FieldKeys.SECURITY).trim().lowercase()
+        return security.takeIf { it in VMESS_SECURITY } ?: "auto"
     }
 
     /** 生成时是否会真正输出该协议的 TLS 对象；用于拦截“设置了证书 pin 但 TLS 未启用而被静默丢弃”。 */
@@ -2052,6 +2081,7 @@ private class Generator(private val request: ConfigRequest) {
         private val V2RAY_TRANSPORT_PROTOCOLS = setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)
         private val V2RAY_NETWORKS = setOf("", "tcp", "ws", "grpc", "http", "httpupgrade", "quic")
         private val VMESS_SECURITY = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb")
+        private val VMESS_TRANSPORT_SECURITY = setOf("tls", "reality")
         private val UUID_REGEX =
             Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
         private val SHORT_ID_REGEX = Regex("^[0-9a-fA-F]{1,16}$")
