@@ -1,0 +1,490 @@
+package com.yuybox.app.engine.xray
+
+import com.yuybox.app.engine.Cidr
+import com.yuybox.app.engine.Engine
+import com.yuybox.app.engine.EngineEvent
+import com.yuybox.app.engine.EngineHost
+import com.yuybox.app.engine.EngineLog
+import com.yuybox.app.engine.EngineLogLevel
+import com.yuybox.app.engine.EngineSession
+import com.yuybox.app.engine.EngineTraffic
+import com.yuybox.app.engine.PerAppPolicy
+import com.yuybox.app.engine.TunRequest
+import com.yuybox.core.config.ConfigFormat
+import com.yuybox.core.config.LogRedactor
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.ServiceMode
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/** 引擎层可读错误（不支持的操作/启动失败），服务层按 Throwable 统一处理。 */
+class EngineException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+/**
+ * JNI 调用的可替换 seam：生产用 [JniXrayBridge]（libxray），JVM 单测用 fake。
+ * 方法语义与 [XrayNative] 完全一致。
+ */
+interface XrayBridge {
+    fun start(configJson: String, tunFd: Int, homeDir: String): String?
+    fun stop(): String?
+    fun version(): String
+    fun queryStats(): String
+}
+
+private object JniXrayBridge : XrayBridge {
+    override fun start(configJson: String, tunFd: Int, homeDir: String): String? =
+        XrayNative.start(configJson, tunFd, homeDir)
+
+    override fun stop(): String? = XrayNative.stop()
+
+    override fun version(): String = XrayNative.version()
+
+    override fun queryStats(): String = XrayNative.queryStats()
+}
+
+/**
+ * Xray 引擎（Xray-core v26.9.30）。
+ *
+ * 与 sing-box 的差异：
+ * - Xray 无 CommandServer/CommandClient，没有分组选择、连接列表、内核 URL 测速；
+ *   这些操作明确抛 [EngineException]，绝不伪造成功或假数据；
+ * - 日志由配置里的 log.error 文件输出，JNI 不回调 Kotlin；本引擎只发少量生命周期日志；
+ * - 流量统计靠周期 [XrayBridge.queryStats]（依赖配置里的 stats/policy），
+ *   轮询失败只降级遥测，不停止/重启内核，也不发 [EngineEvent.Failed]；
+ * - 同引擎 reload 采用 JNI stop + start：保留 host 与已有 TUN fd（仅在需要在无 TUN 与
+ *   VPN 模式之间切换时才 openTun/closeTun），失败抛错由服务层 reload(旧配置) 恢复。
+ */
+class XrayEngine(
+    private val bridge: XrayBridge = JniXrayBridge,
+    private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : Engine {
+    override val id: KernelEngine = KernelEngine.XRAY
+    override val format: ConfigFormat = ConfigFormat.XRAY_JSON
+
+    override val version: String by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        runCatching { bridge.version() }.getOrNull()
+            ?.let { normalizeXrayVersion(it) }
+            ?.takeIf { it.isNotEmpty() }
+            ?: XRAY_DEFAULT_VERSION
+    }
+
+    private val eventChannel = Channel<EngineEvent>(Channel.UNLIMITED)
+    override val events: Flow<EngineEvent> = eventChannel.receiveAsFlow()
+
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val logSeq = AtomicLong(0L)
+    private val pollMutex = Mutex()
+    private val statsAccumulator = XrayStatsAccumulator()
+
+    @Volatile
+    private var host: EngineHost? = null
+
+    @Volatile
+    private var session: EngineSession? = null
+
+    @Volatile
+    private var tunFd: Int = NO_TUN_FD
+
+    @Volatile
+    private var running = false
+
+    @Volatile
+    private var stopping = false
+
+    @Volatile
+    private var nativeRunning = false
+
+    @Volatile
+    private var statsConfigured = false
+
+    @Volatile
+    private var statsWarned = false
+
+    @Volatile
+    private var lastTotals = XrayStatsTotals()
+
+    @Volatile
+    private var pollJob: Job? = null
+
+    private fun emit(event: EngineEvent) {
+        eventChannel.trySend(event)
+    }
+
+    private fun emitPinnedLog(level: EngineLogLevel, message: String) {
+        emit(
+            EngineEvent.Logs(
+                listOf(
+                    EngineLog(
+                        level = level,
+                        message = LogRedactor.redact(message),
+                        seq = logSeq.incrementAndGet(),
+                        time = System.currentTimeMillis(),
+                        pinned = true,
+                    ),
+                ),
+            ),
+        )
+    }
+
+    // ===================== Engine =====================
+
+    override suspend fun start(session: EngineSession, host: EngineHost) {
+        if (this.host != null || running || nativeRunning) {
+            throw EngineException("Xray 内核已在运行，不能重复 start")
+        }
+        stopping = false
+        var fd = NO_TUN_FD
+        var opened = false
+        try {
+            withContext(ioDispatcher) {
+                if (session.settings.serviceMode == ServiceMode.VPN) {
+                    fd = host.openTun(buildXrayTunRequest(session.settings))
+                    opened = true
+                }
+                emitPinnedLog(
+                    EngineLogLevel.INFO,
+                    "Xray 内核启动中（${if (opened) "TUN fd=$fd" else "无 TUN，仅本地代理"}，home=${session.workingDir}）",
+                )
+                val error = bridge.start(session.config, fd, session.workingDir)
+                if (error != null) throw EngineException("Xray 内核启动失败：$error")
+                this@XrayEngine.host = host
+                this@XrayEngine.session = session
+                tunFd = fd
+                nativeRunning = true
+                running = true
+                statsConfigured = StatsParser.hasStatsConfiguration(session.config)
+                statsAccumulator.reset()
+                lastTotals = XrayStatsTotals()
+                statsWarned = false
+                if (!statsConfigured) {
+                    emitPinnedLog(
+                        EngineLogLevel.WARN,
+                        "Xray 配置缺少 stats/policy.system.statsOutboundUplink+statsOutboundDownlink，流量遥测不可用",
+                    )
+                }
+                emitPinnedLog(
+                    EngineLogLevel.INFO,
+                    "Xray $version 内核已启动（${if (opened) "TUN fd=$fd" else "未启用 TUN"}；" +
+                        "不支持出站切换/内核测速/连接列表，相关操作会明确提示不可用）",
+                )
+                // 立即采样一次基线，随后按 pollIntervalMs 周期查询。
+                pollStatsOnce()
+                startPollLoop()
+            }
+        } catch (t: Throwable) {
+            if (opened) runCatching { host.closeTun() }
+            this.host = null
+            this.session = null
+            tunFd = NO_TUN_FD
+            running = false
+            nativeRunning = false
+            statsConfigured = false
+            emitPinnedLog(EngineLogLevel.ERROR, startFailureMessage(t))
+            throw t
+        }
+    }
+
+    override suspend fun reload(session: EngineSession) {
+        val attachedHost = host ?: throw IllegalStateException("Xray 内核尚未启动")
+        if (stopping) throw IllegalStateException("Xray 内核正在停止，无法重载")
+        pollJob?.cancelAndJoin()
+        pollJob = null
+        withContext(ioDispatcher) {
+            if (nativeRunning) {
+                val stopError = runCatching { bridge.stop() }.getOrNull()
+                nativeRunning = false
+                if (stopError != null) {
+                    emitPinnedLog(EngineLogLevel.WARN, "Xray 旧内核停止返回错误（继续加载新配置）：$stopError")
+                }
+            }
+            running = false
+            var fd = tunFd
+            try {
+                if (session.settings.serviceMode == ServiceMode.VPN) {
+                    if (fd < 0) {
+                        fd = attachedHost.openTun(buildXrayTunRequest(session.settings))
+                        tunFd = fd
+                    }
+                } else if (fd >= 0) {
+                    runCatching { attachedHost.closeTun() }
+                    fd = NO_TUN_FD
+                    tunFd = NO_TUN_FD
+                }
+                emitPinnedLog(
+                    EngineLogLevel.INFO,
+                    "Xray 配置重新加载中（${if (fd >= 0) "复用 TUN fd=$fd" else "无 TUN"}，home=${session.workingDir}）",
+                )
+                val error = bridge.start(session.config, fd, session.workingDir)
+                if (error != null) throw EngineException("Xray 配置重载失败：$error")
+                this@XrayEngine.session = session
+                this@XrayEngine.host = attachedHost
+                nativeRunning = true
+                running = true
+                statsConfigured = StatsParser.hasStatsConfiguration(session.config)
+                statsAccumulator.reset()
+                lastTotals = XrayStatsTotals()
+                statsWarned = false
+                if (!statsConfigured) {
+                    emitPinnedLog(
+                        EngineLogLevel.WARN,
+                        "Xray 配置缺少 stats/policy.system.statsOutboundUplink+statsOutboundDownlink，流量遥测不可用",
+                    )
+                }
+                emitPinnedLog(
+                    EngineLogLevel.INFO,
+                    "Xray 配置已重新加载（home=${session.workingDir}）",
+                )
+                pollStatsOnce()
+                startPollLoop()
+            } catch (t: Throwable) {
+                // 保留 host/tunFd 供服务层 reload(oldSession) 恢复；JNI 当前未运行。
+                running = false
+                nativeRunning = false
+                emitPinnedLog(EngineLogLevel.ERROR, reloadFailureMessage(t))
+                throw t
+            }
+        }
+    }
+
+    override suspend fun stop() {
+        stopping = true
+        running = false
+        pollJob?.cancelAndJoin()
+        pollJob = null
+        val wasAttached = host != null || nativeRunning
+        if (nativeRunning) {
+            val stopError = withContext(ioDispatcher) {
+                runCatching { bridge.stop() }.getOrNull()
+            }
+            nativeRunning = false
+            if (stopError != null) {
+                emitPinnedLog(EngineLogLevel.WARN, "Xray 内核停止返回错误：$stopError")
+            }
+        }
+        val h = host
+        host = null
+        session = null
+        tunFd = NO_TUN_FD
+        statsConfigured = false
+        runCatching { h?.closeTun() }
+        if (wasAttached) emitPinnedLog(EngineLogLevel.INFO, "Xray 内核已停止")
+        scope.cancel()
+        eventChannel.close()
+    }
+
+    override suspend fun selectOutbound(groupTag: String, outboundTag: String) {
+        throw EngineException(
+            "Xray 不支持运行时切换出站（selectOutbound：$groupTag -> $outboundTag）；" +
+                "Xray 没有 CommandServer，请切换节点/分组后重载配置",
+        )
+    }
+
+    override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {
+        throw EngineException(
+            "Xray 不支持内核内延迟测速（urlTest：$targetTag）；Xray 没有 URL 测速 API，请使用应用层测速",
+        )
+    }
+
+    override suspend fun closeConnection(id: String) {
+        throw EngineException(
+            "Xray 不支持按连接关闭（closeConnection：$id）；Xray 没有连接列表 API",
+        )
+    }
+
+    override suspend fun closeConnections() {
+        throw EngineException("Xray 不支持连接列表/批量关闭（closeConnections）；Xray 没有连接列表 API")
+    }
+
+    override suspend fun clearLogs() {
+        emit(EngineEvent.LogsCleared)
+    }
+
+    // ===================== 遥测 =====================
+
+    private fun startPollLoop() {
+        pollJob?.cancel()
+        pollJob = scope.launch {
+            while (isActive) {
+                delay(pollIntervalMs.coerceAtLeast(1L))
+                pollStatsOnce()
+            }
+        }
+    }
+
+    /**
+     * 查询一次 stats 并发出 Traffic / OutboundTraffic。生产由轮询 job 调用；
+     * 单测可显式调用以控制采样时刻。任何异常都只降级遥测，不重试重启内核、不发 Failed。
+     */
+    internal suspend fun pollStatsOnce() {
+        if (!running || stopping) return
+        pollMutex.withLock {
+            if (!running || stopping) return
+            val raw: String? = try {
+                withContext(ioDispatcher) { bridge.queryStats() }
+            } catch (t: Throwable) {
+                handleStatsFailure("查询失败：${errorText(t)}")
+                return
+            }
+            if (!running || stopping) return
+            val stats = StatsParser.parseOrNull(raw)
+            if (stats == null) {
+                handleStatsFailure("统计返回内容不是有效 JSON 对象")
+                return
+            }
+            statsWarned = false
+            val totals = StatsParser.total(stats)
+            val rates = statsAccumulator.next(totals.uplink, totals.downlink, clock())
+            lastTotals = totals
+            emit(
+                EngineEvent.Traffic(
+                    EngineTraffic(
+                        uplinkBps = rates.uplinkBps,
+                        downlinkBps = rates.downlinkBps,
+                        uploadTotal = totals.uplink,
+                        downloadTotal = totals.downlink,
+                        available = statsConfigured,
+                    ),
+                ),
+            )
+            val currentSession = session
+            for ((rawTag, entry) in stats) {
+                emit(
+                    EngineEvent.OutboundTraffic(
+                        tag = XrayTagMapper.resolve(rawTag, currentSession),
+                        uplinkTotal = entry.uplink,
+                        downloadTotal = entry.downlink,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun handleStatsFailure(reason: String) {
+        if (statsWarned) return
+        statsWarned = true
+        emitPinnedLog(
+            EngineLogLevel.WARN,
+            "Xray 流量统计暂不可用：$reason（仅遥测降级，内核保持运行）",
+        )
+        val totals = lastTotals
+        emit(
+            EngineEvent.Traffic(
+                EngineTraffic(
+                    uploadTotal = totals.uplink,
+                    downloadTotal = totals.downlink,
+                    available = false,
+                ),
+            ),
+        )
+    }
+
+    // ===================== helpers =====================
+
+    private fun errorText(t: Throwable): String =
+        LogRedactor.redact(t.message ?: t.javaClass.simpleName)
+
+    private fun startFailureMessage(t: Throwable): String = when (t) {
+        is EngineException -> t.message ?: "Xray 内核启动失败"
+        else -> "Xray 内核启动失败：${errorText(t)}"
+    }
+
+    private fun reloadFailureMessage(t: Throwable): String = when (t) {
+        is EngineException -> t.message ?: "Xray 配置重载失败"
+        else -> "Xray 配置重载失败：${errorText(t)}"
+    }
+
+    companion object {
+        const val DEFAULT_POLL_INTERVAL_MS: Long = 1000L
+        private const val NO_TUN_FD = -1
+    }
+}
+
+/**
+ * 构造 TUN 请求：地址/MTU/IPv6/分应用绕过策略与 sing-box 生成器保持一致。
+ * DNS 只取 settings.dns 中 remote/direct 的 IP 字面量（域名不是合法的 addDnsServer 参数）；
+ * IPv6 DNS 在 ipv6Mode=DISABLED 时不下发给系统。
+ */
+internal fun buildXrayTunRequest(settings: AppSettings): TunRequest {
+    val ipv4 = listOf(Cidr("172.19.0.1", 30))
+    val ipv6 = if (settings.ipv6Mode != Ipv6Mode.DISABLED) {
+        listOf(Cidr("fdfe:dcba:9876::1", 126))
+    } else {
+        emptyList()
+    }
+    val dnsServers = buildList {
+        fun addHost(host: String) {
+            val ip = ipLiteralOrNull(host) ?: return
+            if (ip.contains(':') && settings.ipv6Mode == Ipv6Mode.DISABLED) return
+            if (ip !in this) add(ip)
+        }
+        addHost(settings.dns.remote.host)
+        addHost(settings.dns.direct.host)
+    }
+    val ipv6Exclude = if (settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
+        listOf(Cidr("fc00::", 7), Cidr("fe80::", 10))
+    } else {
+        emptyList()
+    }
+    val packages = settings.perAppVpnPackages.map { it.trim() }.filter { it.isNotEmpty() }
+    val perApp = if (settings.perAppVpnEnabled && packages.isNotEmpty()) {
+        PerAppPolicy(settings.perAppVpnMode, packages)
+    } else {
+        null
+    }
+    return TunRequest(
+        sessionName = "YUY-Box",
+        mtu = settings.tunMtu.coerceIn(1280, 65535),
+        ipv4Addresses = ipv4,
+        ipv6Addresses = ipv6,
+        dnsServers = dnsServers,
+        addDnsServers = dnsServers.isNotEmpty(),
+        autoRoute = true,
+        ipv4Routes = emptyList(),
+        ipv6Routes = emptyList(),
+        ipv4ExcludeRoutes = emptyList(),
+        ipv6ExcludeRoutes = ipv6Exclude,
+        allowBypass = settings.allowBypass,
+        metered = false,
+        perApp = perApp,
+    )
+}
+
+private fun ipLiteralOrNull(raw: String): String? {
+    val text = raw.trim().removePrefix("[").removeSuffix("]")
+    if (text.isEmpty()) return null
+    if (text.contains(':')) {
+        val colonCount = text.count { it == ':' }
+        if (colonCount < 2) return null
+        val valid = text.all { ch ->
+            ch.isDigit() || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.'
+        }
+        return if (valid) text else null
+    }
+    val parts = text.split('.')
+    if (parts.size != 4) return null
+    for (part in parts) {
+        if (part.isEmpty() || part.length > 3) return null
+        val value = part.toIntOrNull() ?: return null
+        if (value !in 0..255) return null
+    }
+    return text
+}
