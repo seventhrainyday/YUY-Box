@@ -1,0 +1,43 @@
+# 仅用于测试：假地址（198.51.100.0/24）、假凭据，不含任何真实节点。
+# 模拟一个完整的 Clash 订阅：当前 core-link 导入 proxies；proxy-groups/rules 由应用侧重建。
+proxies:
+  - name: "Clash VLESS Reality"
+    type: vless
+    server: 198.51.100.21
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    flow: xtls-rprx-vision
+    servername: www.example.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
+      short-id: "0123abcd"
+    network: tcp
+  - name: "Clash Trojan gRPC"
+    type: trojan
+    server: 198.51.100.22
+    port: 443
+    password: test-password
+    sni: trojan.example.com
+    network: grpc
+    grpc-opts:
+      grpc-service-name: svc
+  - name: "Clash SS2022"
+    type: ss
+    server: 198.51.100.23
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "MDEyMzQ1Njc4OWFiY2RlZg=="
+    udp: true
+proxy-groups:
+  - name: "Clash Select"
+    type: select
+    proxies:
+      - Clash VLESS Reality
+      - Clash Trojan gRPC
+      - Clash SS2022
+rules:
+  - DOMAIN-SUFFIX,example.com,Clash Select
+  - GEOSITE,cn,DIRECT
+  - MATCH,Clash Select

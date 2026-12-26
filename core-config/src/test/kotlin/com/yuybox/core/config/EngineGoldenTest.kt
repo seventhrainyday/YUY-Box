@@ -1,0 +1,312 @@
+package com.yuybox.core.config
+
+import com.yuybox.core.model.AppJson
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.Protocols
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.nio.file.Files
+import java.nio.file.Path
+
+/**
+ * 三内核 golden 测试（G 线）。
+ *
+ * 覆盖：
+ * - sing-box：复用既有 `golden/vless-reality-rule.json`（EngineConfigs 与旧 ConfigGenerator 必须逐字节一致）；
+ *   两跳链式新 golden 待 A 线合并后用 `YUYBOX_UPDATE_GOLDEN=1` 生成；
+ * - Mihomo：两跳链式（dialer-proxy）+ Clash 订阅导入(proxies)与规则集分流，文本断言 + golden；
+ * - Xray：两跳链式（proxySettings/dialerProxy）+ XHTTP/VLESS Encryption/REALITY/Vision，JSON 结构断言 + golden。
+ *
+ * 环境变量：
+ * - `YUYBOX_UPDATE_GOLDEN=1`：写出/覆盖 golden（与 ConfigGeneratorTest 一致）；写完后必须人工复核 diff 再提交；
+ * - `YUYBOX_DUMP_KERNEL_CONFIGS=1`：把成功生成的示例配置写到
+ *   `core-config/build/kernel-config-samples/<engine>/<name>.<ext>`，供
+ *   `scripts/validate-kernel-configs.sh` 用官方二进制做解析校验；
+ * - `YUYBOX_STRICT_ENGINE_TESTS=1`：把“生成器/链式尚未合并”的待定跳过改为失败（CI 全量合并后应打开）。
+ *
+ * 当前 C/D/A 生成器尚未合并到本分支时，相关用例会以 JUnit assumption 形式标记为 skipped（不是 passed）；
+ * 任何真实生成失败（非 ENGINE_NOT_CONFIGURED / 链式未接入）都会直接失败。
+ */
+class EngineGoldenTest {
+    private val strict: Boolean = System.getenv("YUYBOX_STRICT_ENGINE_TESTS") == "1"
+
+    private fun parseJson(content: String): JsonObject = AppJson.parseToJsonElement(content).jsonObject
+
+    private fun pending(reason: String): Nothing {
+        if (strict) fail("严格模式：$reason")
+        assumeTrue(reason, false)
+        // assumeTrue(false) 已抛出 AssumptionViolatedException；下面仅为满足编译器对返回类型的要求。
+        throw AssertionError(reason)
+    }
+
+    private fun generateSuccess(
+        request: ConfigRequest,
+        engine: KernelEngine,
+        allowPendingChain: Boolean = false,
+    ): EngineConfigResult.Success {
+        val result = EngineConfigs.generate(request, engine)
+        if (result is EngineConfigResult.Failure) {
+            val codes = result.errors.map { it.code }.toSet()
+            val detail = result.errors.joinToString { "${it.code}@${it.path}: ${it.message}" }
+            if ("ENGINE_NOT_CONFIGURED" in codes) {
+                pending("$engine 生成器尚未接入（ENGINE_NOT_CONFIGURED），跳过 golden/结构断言：$detail")
+            }
+            if (allowPendingChain && codes.any { it == "CHAIN_NOT_READY" || it == "CHAIN_EMPTY" || it == "NO_ACTIVE_PROFILE" }) {
+                pending("$engine 链式代理展开尚未接入（${codes.joinToString()}），等待 A 线合并后再生成 golden：$detail")
+            }
+            fail("$engine 配置生成失败：$detail")
+        }
+        return result as EngineConfigResult.Success
+    }
+
+    private fun assertCommon(result: EngineConfigResult.Success, engine: KernelEngine, format: ConfigFormat) {
+        assertEquals(engine, result.engine)
+        assertEquals(format, result.format)
+        assertTrue("配置内容为空", result.content.isNotBlank())
+    }
+
+    private fun goldenPath(engineDir: String, name: String, extension: String): Path {
+        val base = Path.of("src/test/resources/golden")
+        return if (engineDir.isEmpty()) base.resolve("$name.$extension") else base.resolve(engineDir).resolve("$name.$extension")
+    }
+
+    /**
+     * 与既有 ConfigGeneratorTest.assertGolden 一致：只有显式设置 YUYBOX_UPDATE_GOLDEN=1 才会写入。
+     * 缺少 golden 时给出明确生成命令，绝不自动创建（避免 CI 里悄悄把变化当成通过）。
+     */
+    private fun assertGolden(engineDir: String, name: String, extension: String, content: String) {
+        val path = goldenPath(engineDir, name, extension)
+        if (System.getenv("YUYBOX_UPDATE_GOLDEN") == "1") {
+            Files.createDirectories(path.parent)
+            Files.writeString(path, content)
+        }
+        if (!Files.exists(path)) {
+            fail(
+                "缺少 golden：$path。请先合入对应生成器，然后运行 " +
+                    "`YUYBOX_UPDATE_GOLDEN=1 ./gradlew :core-config:test --tests '*EngineGoldenTest*'`，" +
+                    "人工复核生成内容后提交 golden 文件。",
+            )
+        }
+        assertEquals(
+            "golden mismatch for ${if (engineDir.isEmpty()) name else "$engineDir/$name"}：" +
+                "核对内核配置语义后再用 YUYBOX_UPDATE_GOLDEN=1 更新并人工复核 diff",
+            Files.readString(path),
+            content,
+        )
+    }
+
+    private fun dumpSample(engineDir: String, name: String, extension: String, content: String) {
+        if (System.getenv("YUYBOX_DUMP_KERNEL_CONFIGS") != "1") return
+        val path = Path.of("build/kernel-config-samples", engineDir, "$name.$extension")
+        Files.createDirectories(path.parent)
+        Files.writeString(path, content)
+    }
+
+    private fun assertYamlBasics(content: String, requireProxyGroups: Boolean) {
+        assertTrue("Mihomo YAML 缺少顶层 proxies 段:\n$content", content.contains("proxies:"))
+        if (requireProxyGroups) {
+            assertTrue("Mihomo YAML 缺少顶层 proxy-groups 段:\n$content", content.contains("proxy-groups:"))
+        }
+        assertTrue("Mihomo YAML 缺少顶层 rules 段:\n$content", content.contains("rules:"))
+    }
+
+    // ------------------------------------------------------------ sing-box
+
+    @Test
+    fun goldenSingboxReusesLegacyGolden() {
+        val result = generateSuccess(EngineFixtures.legacyRealityRuleScenario(), KernelEngine.SING_BOX)
+        assertCommon(result, KernelEngine.SING_BOX, ConfigFormat.SING_BOX_JSON)
+        assertEquals("g_grpselect", result.finalTag)
+        assertTrue("普通节点场景不应产生 chainHopTags", result.chainHopTags.isEmpty())
+        // 与现有 ConfigGeneratorTest 共用同一份 golden：新旧入口输出必须完全一致。
+        assertGolden("", "vless-reality-rule", "json", result.content)
+        dumpSample("singbox", "vless-reality-rule", "json", result.content)
+    }
+
+    @Test
+    fun goldenSingboxChainTwoHop() {
+        val result = generateSuccess(EngineFixtures.chainScenario(), KernelEngine.SING_BOX, allowPendingChain = true)
+        assertCommon(result, KernelEngine.SING_BOX, ConfigFormat.SING_BOX_JSON)
+        val hopTags = ChainTags.hopTags("chain-main", 2)
+        assertEquals(hopTags, result.chainHopTags["chain-main"])
+        assertEquals(hopTags.last(), result.finalTag)
+        assertEquals("c_chainmain_0", hopTags[0])
+        assertEquals("c_chainmain_1", hopTags[1])
+
+        val root = parseJson(result.content)
+        val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
+        val byTag = outbounds.associateBy { it["tag"]!!.jsonPrimitive.content }
+        val firstHop = byTag.getValue(hopTags[0])
+        val exitHop = byTag.getValue(hopTags[1])
+        // sing-box 语义：末跳出站通过 detour 先连首跳；首跳没有 detour。
+        assertNull("首跳不应带 detour", firstHop["detour"])
+        assertEquals("末跳应以首跳为 detour", hopTags[0], exitHop["detour"]!!.jsonPrimitive.content)
+        assertEquals("trojan", exitHop["type"]!!.jsonPrimitive.content)
+        assertEquals("198.51.100.11", exitHop["server"]!!.jsonPrimitive.content)
+
+        val route = root["route"]!!.jsonObject
+        assertEquals(hopTags.last(), route["final"]!!.jsonPrimitive.content)
+        val ruleTargets = route["rules"]!!.jsonArray.map { it.jsonObject }.filter { rule ->
+            rule["domain_suffix"]?.jsonArray?.any { it.jsonPrimitive.content == "example.com" } == true
+        }
+        assertTrue("规则引用 group:chain-main 应指向末跳 tag", ruleTargets.any { it["outbound"]?.jsonPrimitive?.content == hopTags.last() })
+
+        assertGolden("singbox", "chain-two-hop", "json", result.content)
+        dumpSample("singbox", "chain-two-hop", "json", result.content)
+    }
+
+    // ------------------------------------------------------------ Mihomo
+
+    @Test
+    fun goldenMihomoChainTwoHop() {
+        val result = generateSuccess(EngineFixtures.chainScenario(), KernelEngine.MIHOMO, allowPendingChain = true)
+        assertCommon(result, KernelEngine.MIHOMO, ConfigFormat.MIHOMO_YAML)
+        val hopTags = ChainTags.hopTags("chain-main", 2)
+        assertEquals(hopTags, result.chainHopTags["chain-main"])
+        assertEquals(hopTags.last(), result.finalTag)
+        assertYamlBasics(result.content, requireProxyGroups = false)
+        assertTrue("Mihomo 配置应包含首跳出站 tag ${hopTags[0]}\n${result.content}", result.content.contains(hopTags[0]))
+        assertTrue("Mihomo 配置应包含末跳出站 tag ${hopTags[1]}\n${result.content}", result.content.contains(hopTags[1]))
+        // Mihomo 链式：末跳 proxy 通过 dialer-proxy 指向前一跳（YAML 文本容错，允许引号）。
+        val dialerPattern = Regex("""dialer-proxy\s*:\s*['"]?${Regex.escape(hopTags[0])}['"]?""")
+        assertTrue(
+            "Mihomo 链式应以 dialer-proxy 指向首跳 ${hopTags[0]}，实际配置：\n${result.content}",
+            dialerPattern.containsMatchIn(result.content),
+        )
+        assertGolden("mihomo", "chain-two-hop", "yaml", result.content)
+        dumpSample("mihomo", "chain-two-hop", "yaml", result.content)
+    }
+
+    @Test
+    fun goldenMihomoClashImportAndRuleSetSplit() {
+        val request = EngineFixtures.mihomoClashImportScenario()
+        val result = generateSuccess(request, KernelEngine.MIHOMO)
+        assertCommon(result, KernelEngine.MIHOMO, ConfigFormat.MIHOMO_YAML)
+        assertEquals("Clash 订阅 3 个 proxies 都应生成出站", request.profiles.size, result.profileTags.size)
+        assertYamlBasics(result.content, requireProxyGroups = true)
+        for (profile in request.profiles) {
+            val tag = result.profileTags[profile.id]
+            assertNotNull("导入节点 ${profile.name} 缺少 profileTags 映射", tag)
+            assertTrue(
+                "Mihomo 配置缺少导入节点 ${profile.name}（tag=$tag）",
+                result.content.contains(tag!!),
+            )
+        }
+        // 规则集分流：配置里应出现规则集引用/规则提供者；若矩阵最终判定不支持，应由能力校验明确拒绝而不是静默降级。
+        val hasRuleSet = result.content.contains("geosite-cn") ||
+            result.content.contains("geoip-cn") ||
+            result.content.contains("rule-providers") ||
+            result.content.contains("GEOSITE") ||
+            result.content.contains("GEOIP")
+        assertTrue("Mihomo 规则集分流应显式出现在配置中（规则集/provider/GEOSITE），实际：\n${result.content}", hasRuleSet)
+        assertTrue("Mihomo rules 应以 MATCH 兜底", result.content.contains("MATCH"))
+        assertGolden("mihomo", "clash-import-ruleset", "yaml", result.content)
+        dumpSample("mihomo", "clash-import-ruleset", "yaml", result.content)
+    }
+
+    // ------------------------------------------------------------ Xray
+
+    @Test
+    fun goldenXrayChainTwoHop() {
+        val result = generateSuccess(EngineFixtures.chainScenario(), KernelEngine.XRAY, allowPendingChain = true)
+        assertCommon(result, KernelEngine.XRAY, ConfigFormat.XRAY_JSON)
+        val hopTags = ChainTags.hopTags("chain-main", 2)
+        assertEquals(hopTags, result.chainHopTags["chain-main"])
+        assertEquals(hopTags.last(), result.finalTag)
+
+        val root = parseJson(result.content)
+        assertNotNull("Xray 配置缺少 inbound", root["inbounds"])
+        val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
+        val tags = outbounds.mapNotNull { it["tag"]?.jsonPrimitive?.content }
+        assertTrue("Xray outbounds 缺少首跳 ${hopTags[0]}：$tags", tags.contains(hopTags[0]))
+        assertTrue("Xray outbounds 缺少末跳 ${hopTags[1]}：$tags", tags.contains(hopTags[1]))
+        val exitOutbound = outbounds.first { it["tag"]?.jsonPrimitive?.content == hopTags[1] }
+        // Xray 链式：proxySettings.tag（D 线计划）或 streamSettings.sockopt.dialerProxy 指向首跳。
+        val dialerTag = exitOutbound["proxySettings"]?.jsonObject?.get("tag")?.jsonPrimitive?.content
+            ?: exitOutbound["streamSettings"]?.jsonObject?.get("sockopt")?.jsonObject?.get("dialerProxy")?.jsonPrimitive?.content
+        assertEquals("Xray 末跳出站应通过 proxySettings/dialerProxy 指向首跳", hopTags[0], dialerTag)
+        assertTrue("Xray 配置应包含最终出站 tag ${hopTags.last()}", result.content.contains("\"${hopTags.last()}\""))
+
+        assertGolden("xray", "chain-two-hop", "json", result.content)
+        dumpSample("xray", "chain-two-hop", "json", result.content)
+    }
+
+    @Test
+    fun goldenXrayXhttpVlessEncryptionRealityVision() {
+        val request = EngineFixtures.xrayAdvancedScenario()
+        val result = generateSuccess(request, KernelEngine.XRAY)
+        assertCommon(result, KernelEngine.XRAY, ConfigFormat.XRAY_JSON)
+        assertEquals(2, result.profileTags.size)
+        val root = parseJson(result.content)
+        val outboundTags = root["outbounds"]!!.jsonArray.mapNotNull { it.jsonObject["tag"]?.jsonPrimitive?.content }
+        for (profile in request.profiles) {
+            val tag = result.profileTags[profile.id]
+            assertNotNull("节点 ${profile.name} 缺少 profileTags 映射", tag)
+            assertTrue("Xray outbounds 缺少节点 ${profile.name}（tag=$tag）：$outboundTags", outboundTags.contains(tag!!))
+        }
+        assertTrue("Xray 配置应保留 XHTTP transport", result.content.contains("xhttp"))
+        assertTrue("Xray 配置应保留 VLESS Encryption 参数", result.content.contains(EngineFixtures.FAKE_VLESS_ENCRYPTION))
+        assertTrue("Xray 配置应保留 Reality 设置", result.content.contains("reality"))
+        assertTrue("Xray 配置应保留 Vision flow", result.content.contains("xtls-rprx-vision"))
+        assertGolden("xray", "xhttp-vless-encryption", "json", result.content)
+        dumpSample("xray", "xhttp-vless-encryption", "json", result.content)
+    }
+
+    // ------------------------------------------------------------ 不支持组合：必须明确失败，不能静默生成
+
+    private fun assertRejected(engine: KernelEngine) {
+        val tsubasa = EngineFixtures.profile(
+            id = "tsubasa-1",
+            type = Protocols.TSUBASA,
+            fields = emptyMap(),
+            name = "Tsubasa",
+        )
+        val request = EngineFixtures.request(listOf(tsubasa), selected = "tsubasa-1")
+        val result = EngineConfigs.generate(request, engine)
+        if (result is EngineConfigResult.Failure && result.errors.any { it.code == "ENGINE_NOT_CONFIGURED" }) {
+            pending("$engine 生成器尚未接入（ENGINE_NOT_CONFIGURED），跳过不支持组合断言")
+        }
+        assertTrue(
+            "$engine 应明确拒绝 tsubasa 预留协议，不能成功生成或静默回退：" +
+                when (result) {
+                    is EngineConfigResult.Success -> "success(finalTag=${result.finalTag})"
+                    is EngineConfigResult.Failure -> result.errors.joinToString { "${it.code}@${it.path}" }
+                },
+            result is EngineConfigResult.Failure,
+        )
+        val failure = result as EngineConfigResult.Failure
+        assertTrue("$engine 拒绝时必须给出可读错误", failure.errors.isNotEmpty())
+        assertTrue(
+            "$engine 错误必须带 code/path/message",
+            failure.errors.all { it.code.isNotBlank() && it.path.isNotBlank() && it.message.isNotBlank() },
+        )
+    }
+
+    @Test
+    fun singBoxRejectsReservedTsubasa() = assertRejected(KernelEngine.SING_BOX)
+
+    @Test
+    fun mihomoRejectsReservedTsubasa() = assertRejected(KernelEngine.MIHOMO)
+
+    @Test
+    fun xrayRejectsReservedTsubasa() = assertRejected(KernelEngine.XRAY)
+
+    @Test
+    fun generatorsExposeContractFormats() {
+        assertEquals(ConfigFormat.SING_BOX_JSON, EngineConfigs.generator(KernelEngine.SING_BOX).format)
+        assertEquals(ConfigFormat.MIHOMO_YAML, EngineConfigs.generator(KernelEngine.MIHOMO).format)
+        assertEquals(ConfigFormat.XRAY_JSON, EngineConfigs.generator(KernelEngine.XRAY).format)
+        assertEquals(KernelEngine.SING_BOX, EngineConfigs.generator(KernelEngine.SING_BOX).engine)
+        assertEquals(KernelEngine.MIHOMO, EngineConfigs.generator(KernelEngine.MIHOMO).engine)
+        assertEquals(KernelEngine.XRAY, EngineConfigs.generator(KernelEngine.XRAY).engine)
+    }
+}
