@@ -9,6 +9,16 @@
 - 任何脚本缺少工具/文件时输出 `SKIP` 并说明原因，不伪造字段、不把 SKIP 写成 PASS；
 - 日志、配置预览、截图入库或外发前必须脱敏（凭据、真实节点地址、订阅 URL、设备标识）。
 
+## 当前状态（2026-12-27，供执行者核对）
+
+- 代码/单测/golden、三 ABI AAR 与 Debug/Release APK 构建已在 yuybox-dev 容器完成；
+  开发容器已执行官方二进制解析：`sing-box check` 通过、`xray run -test` 对链式与 XHTTP golden 均 `Configuration OK`、
+  `mihomo -t` 对链式与 Clash 导入 golden 均 `test successful`（含 GeoSite/MMDB）。**这些都不是真机验收证据。**
+- **真机数据面尚未执行**：`ACCEPTANCE.md` 3.1–3.9 全部真机条目保持 `未实测`。阻塞原因见 `ACCEPTANCE.md` 第 5 节：
+  手机无障碍“DSH 手机操控”未开启、`mcp__phone__android_shell` disabled、`mcp__phone__open` 被停止，无法自动安装/操作 APK；
+  无 Redroid；开发容器无真实代理服务端（含 XHTTP/VLESS Encryption/REALITY 与两跳链式服务端）。
+- `evidence/` 目前没有真机证据；官方二进制解析报告也尚未归档。不要把构建/单测/解析结果写进 `ACCEPTANCE.md` 的“通过”。
+
 ## 脚本
 
 ### 1. `apk-inventory.sh` — APK 事实清单
@@ -34,6 +44,13 @@ scripts/acceptance/log-evidence-summary.sh evidence/<run-id>/*.txt \
 ### 3. `evidence-template.md` — 单项证据记录模板
 
 每个验收项复制一份，填 `run-id/设备/APK/commit/步骤/实际结果/证据文件/状态/限制`。没有原始证据的项保持 `未实测`。
+
+### 4. 配置外部解析与构建证据（补充，不判定真机通过）
+
+- 官方二进制解析：`SINGBOX_BIN=… MIHOMO_BIN=… XRAY_BIN=… scripts/validate-kernel-configs.sh --golden \
+  --report evidence/<run-id>/kernel-config-validate.txt`
+  （缺失二进制会 SKIP 且退出码非 0；当前开发容器结果见上，报告待归档）；
+- APK 事实清单用 `apk-inventory.sh`；AAR/APK 体积、SHA-256、签名/ABI 证据见 `ACCEPTANCE.md` 1.1 与构建日志。
 
 ## 证据目录约定
 
@@ -66,4 +83,4 @@ evidence/<run-id>/
 ## 与主线协作
 
 本线（G）只提供文档、测试与脚本；真机取证、APK 安装、官方二进制下载与运行由主线执行。
-`scripts/validate-kernel-configs.sh` 的用法和退出码见脚本头部注释与 `ACCEPTANCE.md` 第 7 节。
+`scripts/validate-kernel-configs.sh` 的用法和退出码见脚本头部注释与 `ACCEPTANCE.md` 第 6 节。

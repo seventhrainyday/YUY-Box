@@ -296,9 +296,16 @@ Repository（StateFlow，后台线程）
 - **已生成并提交的三内核 golden**：`core-config/src/test/resources/golden/{singbox/chain-two-hop.json, mihomo/chain-two-hop.yaml, mihomo/clash-import-ruleset.yaml, xray/chain-two-hop.json, xray/xhttp-vless-encryption.json}`；旧 sing-box golden 仍由 `ConfigGeneratorTest` 覆盖，`EngineGoldenTest.goldenSingboxReusesLegacyGolden` 验证 `EngineConfigs` 新旧入口输出逐字节一致。`EngineGoldenTest` 在容器内通过（C/D/A 生成器合并后已无待生成项）。
 - **生成器**：`MihomoConfigGenerator`（YAML，链式 `dialer-proxy`、规则映射、DNS/FakeIP/TUN 占位）与 `XrayConfigGenerator`（JSON，XHTTP/VLESS Encryption/REALITY、`sockopt.dialerProxy`、原生 TUN `tun-in`）已合并；`EngineCapabilities` 矩阵校验（38 单测）已合并。
 - **官方二进制配置解析校验（`scripts/validate-kernel-configs.sh`）**：脚本已提供（`sing-box check -c` / `mihomo -t -f` / `xray run -test -c`，缺失二进制明确 SKIP 且退出码非 0）。
-  **当前环境未实际下载并运行三内核官方二进制校验，不能写成“校验通过”**；需要在有网络/二进制的环境执行并补 `evidence/<run-id>/kernel-config-validate.txt`。
-- **AAR 构建**：`scripts/build-mihomo.sh` 与 `scripts/build-xray.sh` 已在 yuybox-dev 容器成功构建 **arm64-v8a** 产物（Mihomo `libmihomo.aar` 13MB，内 `libmihomo.so` 38.1MiB；Xray `libxray.aar` 12MB，内 `libxray.so` 35M；SHA-256 见构建日志）；**三 ABI 全量构建以 CI 为准（进行中/未提供完整产物证据）**。AAR 属构建证据，不是真机验收。
-- **单元测试/配置解析 ≠ 真机验收**：以上仅证明实现与配置可生成/解析，不证明三内核在真机上可连通。
+  **开发容器已执行**（非真机）：`sing-box check` 通过；`xray run -test` 对 `xray/chain-two-hop.json` 与 `xray/xhttp-vless-encryption.json` 均 `Configuration OK`（Xray 26.9.30 b26a91d）；`mihomo -t` 对 `mihomo/chain-two-hop.yaml` 与 `mihomo/clash-import-ruleset.yaml` 均 `test successful`（v1.19.0，含 GeoSite/MMDB）。**这只能证明配置可被官方二进制解析，不是连通性/真机通过**；脚本报告文件尚待归档到 `evidence/<run-id>/kernel-config-validate.txt`。
+- **AAR 构建（yuybox-dev 容器，三 ABI 全部成功）**：
+  - `libbox.aar` 85,780,246 bytes（arm64-v8a / armeabi-v7a / x86_64，原有）；
+  - `libmihomo.aar` 41,172,660 bytes，SHA256 `f214f2ed3a16501a5b88e7bfcd9604fd7ce17f29a9645838ea2f8f404e8a07a1`；三个 ABI 的 `libmihomo.so` 分别为 39,999,688 / 37,486,068 / 42,734,152 bytes；
+  - `libxray.aar` 37,992,987 bytes，SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三个 ABI 的 `libxray.so` 分别为 35,873,200 / 34,720,576 / 38,287,376 bytes。
+- **APK 构建（yuybox-dev 容器，非真机）**：
+  - Debug 分包：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so`；
+  - 签名 Release 分包（`YUYBOX_VERSION_NAME=1.0.3`，release keystore）：arm64-v8a 56,001,241 bytes、armeabi-v7a 56,827,523 bytes、x86_64 59,983,034 bytes；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`（SHA256 `b6229f5faffc276ee24e8911e3461aa078350ee299a446b43c5c1b189a22c8af`）。
+  - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行。**
+- **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。
 
 ### 真机验证（历史：Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 sing-box）
 
@@ -309,7 +316,7 @@ Repository（StateFlow，后台线程）
 - FakeIP 开启后日志出现 `route(dns-fakeip)`、`198.18.0.2`、`found fakeip domain: ...`。
 - 第三方 App 广播与 detour 失效真机验证未完成（工具/环境限制），仅有清单与配置生成单测覆盖，详见 `PROGRESS.md`。
 - **以上均为三内核改造之前的 sing-box 历史证据，不适用于三内核/链式新数据面。**
-- **三内核与链式增强的真机数据面尚未执行**：三内核 × 三模式 × IP/TCP/UDP/DNS、两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集、运行中切内核、三内核分应用/FakeIP/绕过局域网、新包覆盖安装、三内核版本展示/日志头等，见 [ACCEPTANCE.md](ACCEPTANCE.md)（当前全部“未实测”）。阻塞原因：无可用 APK 安装（新三 ABI AAR/APK 尚未完成并安装）、真机自动化受限（手机 MCP 曾被拒）、容器无可用真实代理节点/服务端（含 Xray XHTTP/Encryption/Reality 服务端、两跳链式第二节点）、Redroid 未运行。
+- **三内核与链式增强的真机数据面尚未执行**：三内核 × 三模式 × IP/TCP/UDP/DNS、两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集、运行中切内核、三内核分应用/FakeIP/绕过局域网、新包覆盖安装、三内核版本展示/日志头等，见 [ACCEPTANCE.md](ACCEPTANCE.md)（当前全部“未实测”）。阻塞原因：手机无障碍“DSH 手机操控”未开启、`mcp__phone__android_shell` disabled、`mcp__phone__open` 被停止，无法自动安装/操作新 APK；无 Redroid；开发容器无真实代理服务端（尤其 XHTTP/VLESS Encryption/REALITY 与两跳链式服务端）。arm64 Release APK 已复制到手机 `/sdcard/Download/DSH-Go/`，但尚未安装/执行真机数据面。
 
 ## 发版检查清单
 
@@ -333,7 +340,7 @@ Repository（StateFlow，后台线程）
 - **应用锁** 为 PIN（PBKDF2）而非生物识别。
 - **按内核能力差异**：Xray 无原生 selector（生成时固定为当前选中成员）、URLTest 用 balancer+observatory 近似、无连接列表/连接级出站信息（stats 只有流量计数）、不支持 PACKAGE/UID/invert/TUIC/AnyTLS/Naive/SSH/Hysteria1；Mihomo 无 PROTOCOL 规则、无 XHTTP/ECH/AnyTLS/Naive、`.srs` 规则集；sing-box 无 XHTTP/VLESS Encryption/REALITY 后量子。完整差异见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md) 三内核能力矩阵与 `core-config/src/test/resources/engine-capability-matrix.md`。
 - **三内核真实数据面未验证**：Mihomo/Xray 引擎与配置生成、链式展开、会话切换/回滚目前只有容器内单测/配置解析/golden 证据；**真机上的 TUN/出口 IP/TCP/UDP/DNS、Xray 原生 TUN 的 UDP、Mihomo Clash API 遥测、切换内核流量连续性均未实测**。
-- **Xray/Mihomo 构建状态**：容器已成功构建 arm64-v8a 的 `libmihomo.aar`/`libxray.aar`；三 ABI 全量构建尚在进行/以 CI 断言为准，仓库不存 AAR。
+- **Xray/Mihomo 构建状态**：三 ABI 的 `libmihomo.aar`/`libxray.aar` 已在 yuybox-dev 容器全部构建成功（体积/SHA-256 见上）；仓库不存 AAR；Debug/签名 Release 分包 APK 已构建并验签，但真机未安装验证。
 - 原生库 `libbox.aar` / `libmihomo.aar` / `libxray.aar` 需在构建前由脚本从钉版源码生成（CI 分别缓存并重新编译），仓库不存二进制，不接受来源不明的预编译包。
 - **Xray 原生 TUN 已取代 tun2socks**：Xray 通过原生 `tun` inbound + `xray.tun.fd` 接线；tun2socks 不再使用。
 - **Mihomo 自身流量回环**：当前由宿主 `excludeSelf`（VpnService `addDisallowedApplication` 自身包名）避免，原生 protect 回调未实现，真机待验证。

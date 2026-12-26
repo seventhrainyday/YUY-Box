@@ -15,8 +15,9 @@
 >
 > ✅ 支持（生成器已实现等价配置映射）｜🟡 部分/近似（有限制，矩阵给 warning 或字段级校验）｜❌ 不支持（生成期明确报错，禁止静默丢弃/改语义/回退直连）。
 > **以下「支持」均指代码/生成器/单测/配置 golden 层面；三内核真机数据面全部未实测，不得当作通过。**
-> 生成前校验：每个生成器先调用 `EngineCapabilities.validate(request, engine)`；带 `ERROR_` 前缀的消息阻断生成并返回 Failure，
-> 未引用节点产生 `PROFILE_SKIPPED` warning；被选中/链跳/规则引用的不支持项必须是 error。当前矩阵校验有 38 个单测。
+> 生成前校验：Mihomo/Xray 生成器先调用 `EngineCapabilities.validate(request, engine)`；带 `ERROR_` 前缀的消息阻断生成并返回 Failure，
+> 未引用节点产生 `PROFILE_SKIPPED` warning；被选中/链跳/规则引用的不支持项必须是 error。sing-box 生成器仍沿用既有 `validateProfile`/字段校验
+> （保持旧行为零回归；矩阵代码已提供 38 个单测）。以上均不代表真机通过。
 
 ### 1. 协议（出站）
 
@@ -372,15 +373,15 @@
 |---|---|---|---|
 | S1 | Engine 抽象 + 三内核注册/工厂 | 完成（代码+单测；真机未实测） | `Engine`/`EngineSession`/`EngineHost`/`EngineEvent`/`EngineFactory`/`EngineRegistry`；`SingBoxFactory`/`MihomoFactory`/`XrayFactory` 注册；单内核初始化失败隔离；`EngineRegistryTest`、`EngineTrafficAndLogTest` 通过 |
 | S2 | 默认内核 + 节点级 `engineOverride` | 完成（代码+单测；真机未实测） | `AppSettings.defaultEngine`、`ProxyProfile.engineOverride`；`EngineSelection`/`EngineConfigs` 路由；`EngineSelectionTest`；UI 设置页/节点编辑入口 |
-| S3 | 三内核配置生成器（统一入口） | 完成（代码+单测/配置解析；真机未实测） | `EngineConfigs.generate(request, engine)` → `SingBoxConfigGenerator`(JSON)/`MihomoConfigGenerator`(YAML)/`XrayConfigGenerator`(JSON)；`EngineConfigResult.Success/Failure`、`format`、`profileTags/groupTags/finalTag/chainHopTags` 统一；生成器先跑 `EngineCapabilities.validate` |
-| S4 | 功能矩阵与生成前校验（E 线） | 完成（代码+38 单测；真机未实测） | `EngineCapabilities`/`EngineCapabilityMatrix`/`EngineValidator`；`EngineCapabilitiesTest` 38 个；error/warning 约定；文档 `core-config/src/test/resources/engine-capability-matrix.md`；生成器合并后 `core-config:test` 通过 |
+| S3 | 三内核配置生成器（统一入口） | 完成（代码+单测/配置解析；真机未实测） | `EngineConfigs.generate(request, engine)` → `SingBoxConfigGenerator`(JSON)/`MihomoConfigGenerator`(YAML)/`XrayConfigGenerator`(JSON)；`EngineConfigResult.Success/Failure`、`format`、`profileTags/groupTags/finalTag/chainHopTags` 统一；Mihomo/Xray 生成器先跑 `EngineCapabilities.validate`，sing-box 保留既有 `validateProfile` 字段校验 |
+| S4 | 功能矩阵与生成前校验（E 线） | 完成（代码+38 单测；真机未实测） | `EngineCapabilities`/`EngineCapabilityMatrix`/`EngineValidator`；`EngineCapabilitiesTest` 38 个；error/warning 约定；文档 `core-config/src/test/resources/engine-capability-matrix.md`；Mihomo/Xray 生成器已接入；sing-box 保留既有校验；`core-config:test` 通过 |
 | S5 | 链式构建器与订阅重映射（A 线） | 完成（代码+单测；真机未实测） | `ChainBuilderScreen`、`ChainDraft`、主页链路全貌、整链/逐跳测速；订阅刷新在落库事务内重映射 CHAIN members/规则/选中项；`ChainConfigGeneratorTest`、`ChainSubscriptionRefreshTest`、`ChainUiLogicTest` |
 | S6 | Mihomo YAML 生成器（C 线） | 完成（代码+单测/golden；真机未实测） | `MihomoConfigGenerator`：协议映射/链式 `dialer-proxy`/select+url-test/规则映射/DNS/FakeIP/TUN 占位；拒绝 AnyTLS/Naive/XHTTP 等；golden `mihomo/chain-two-hop.yaml`、`mihomo/clash-import-ruleset.yaml` 已生成并通过 `EngineGoldenTest` |
 | S7 | Xray JSON 生成器（D 线） | 完成（代码+单测/golden；真机未实测） | `XrayConfigGenerator`：VLESS（flow/encryption/xhttp/ws/grpc/httpupgrade/kcp/reality+tls）、VMess/Trojan/SS/SOCKS/HTTP/WireGuard/Hysteria2；链式 `streamSettings.sockopt.dialerProxy`；规则/DNS/FakeDNS/TUN `tun-in`+mixed+stats；不支持字段显式报错；golden `xray/chain-two-hop.json`、`xray/xhttp-vless-encryption.json` |
-| S8 | Mihomo 引擎与自建 JNI AAR | 完成（代码+单测；arm64 构建通过，真机未实测） | `scripts/build-mihomo.sh` + `mihomo-jni/`（自建 JNI c-shared，规避与 `libbox.aar` 的 `go/Seq` 重复类）；`MihomoNative`/`MihomoEngine`/`MihomoSession`（随机端口+64hex secret）/`ClashApiClient`（仅 127.0.0.1+Bearer）；`MihomoEngineTest` 等通过；容器 arm64 AAR 13MB（so 38.1MiB），三 ABI 待全量/CI；真机未实测 |
-| S9 | Xray 引擎与自建 JNI AAR | 完成（代码+单测；arm64 构建通过，真机未实测） | `scripts/build-xray.sh` + `xray-jni/`（自建 JNI c-shared + JNI C shim，Go 1.27 GOTOOLCHAIN=auto）；原生 TUN fd 经 `xray.tun.fd`，无 tun2socks；`XrayEngine`/`XrayNative`/`StatsParser`/`XrayFactory`；不支持 selectOutbound/urlTest/connections 明确抛错；容器 arm64 AAR 12MB（so 35M），三 ABI 待全量/CI；真机未实测 |
+| S8 | Mihomo 引擎与自建 JNI AAR | 完成（代码+单测；三 ABI AAR 构建通过，真机未实测） | `scripts/build-mihomo.sh` + `mihomo-jni/`（自建 JNI c-shared，规避与 `libbox.aar` 的 `go/Seq` 重复类）；`MihomoNative`/`MihomoEngine`/`MihomoSession`（随机端口+64hex secret）/`ClashApiClient`（仅 127.0.0.1+Bearer）；`MihomoEngineTest` 等通过；容器三 ABI `libmihomo.aar` 41,172,660 bytes（SHA256 `f214f2ed…e8a07a1`；三 ABI `libmihomo.so` 39,999,688/37,486,068/42,734,152 bytes）；真机未实测 |
+| S9 | Xray 引擎与自建 JNI AAR | 完成（代码+单测；三 ABI AAR 构建通过，真机未实测） | `scripts/build-xray.sh` + `xray-jni/`（自建 JNI c-shared + JNI C shim，Go 1.27 GOTOOLCHAIN=auto）；原生 TUN fd 经 `xray.tun.fd`，无 tun2socks；`XrayEngine`/`XrayNative`/`StatsParser`/`XrayFactory`；不支持 selectOutbound/urlTest/connections 明确抛错；容器三 ABI `libxray.aar` 37,992,987 bytes（SHA256 `257ec2c9…1f20e`；三 ABI `libxray.so` 35,873,200/34,720,576/38,287,376 bytes）；真机未实测 |
 | S10 | 三内核构建脚本与 AAR 纪律 | 完成（脚本/CI 已合并；构建证据部分） | `scripts/build-libbox.sh`（sing-box gomobile）、`build-mihomo.sh`、`build-xray.sh` 唯一入口，钉版校验、禁止预编译二进制混入；`scripts/assert-kernel-versions.sh`、`assert-kernel-aars.sh`、`verify-apk-abis.sh`；CI 三内核分别缓存/构建，失败即红 |
 | S11 | 三内核版本展示与日志头（F 线） | 完成（代码+单测/脚本；真机未实测） | `BuildConfig.LIBBOX_VERSION/MIHOMO_VERSION/XRAY_VERSION`、`core-model` 常量；设置/关于页展示默认内核+三版本；日志 `engine=<wire> version=<version>`；`KernelVersionContractTest`、`assert-kernel-versions.sh`、CI 版本断言 |
 | S12 | 运行中切内核与失败回滚（B 线审计修复） | 完成（代码+单测；真机未实测） | 运行中 ACTION_START 恢复热重载、同引擎 `reload` 保留 TUN/旧会话；切内核/reload 失败以 `SessionRollbackSnapshot` 回滚内存与磁盘 active meta/config；`EngineSessionSwitchTest`、`SessionRollbackTest`、`ActiveSessionStoreTest`；真机切换未测 |
-| S13 | 打包/ABI 分包与 APK 校验 | 完成（脚本/CI；新三内核包真机未实测） | CI 断言三 AAR 均含三 ABI `.so`；APK 每 ABI 仅含对应三内核 `.so`，`verify-apk-abis.sh` 验签+ABI+体积；三 ABI 全量构建进行中/以 CI 为准；APK 未在真机安装 |
-| S14 | G 线测试/验收资产 | 完成（文档/测试/脚本；真机取证未做） | `ACCEPTANCE.md`（全部数据面未实测）、`EngineFixtures`/`EngineGoldenTest`/`EngineSelectionTest`、`scripts/validate-kernel-configs.sh`（官方二进制解析校验，缺失 SKIP）、`scripts/acceptance/*`、`evidence/` 模板 |
+| S13 | 打包/ABI 分包与 APK 校验 | 完成（构建/打包证据；新三内核包真机未实测） | 容器已构建三 ABI AAR（libbox 85,780,246 bytes 原有）；Debug 分包 APK：arm64 75,642,908 / armv7 76,731,702 / x86_64 80,458,117 bytes；签名 Release 1.0.3 分包 APK：arm64 56,001,241 / armv7 56,827,523 / x86_64 59,983,034 bytes，`apksigner verify` v2 通过（证书 SHA-256 `64181674…4b965b0`），每 APK 仅含对应 ABI 三内核 `.so`；arm64 包复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`（SHA256 `b6229f5f…22c8af`），但**未安装/未运行真机** |
+| S14 | G 线测试/验收资产 | 完成（文档/测试/脚本；真机取证未做） | `ACCEPTANCE.md`（全部真机数据面未实测）、`EngineFixtures`/`EngineGoldenTest`/`EngineSelectionTest`、`scripts/validate-kernel-configs.sh`（官方二进制解析校验，缺失 SKIP）、`scripts/acceptance/*`、`evidence/` 模板；开发容器官方解析结果：sing-box check 通过、xray `Configuration OK`（两个链式/XHTTP golden）、mihomo `test successful`（两个 YAML golden，含 GeoSite/MMDB）——均为**非真机**，报告待归档 |
