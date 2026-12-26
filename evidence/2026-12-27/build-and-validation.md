@@ -99,3 +99,10 @@
 5. **版本递增再出包**：默认版本 1.0.3→1.0.4；Release 1.0.4 rebuilt（versionCode 10004），体积/哈希见第 4 节。
 6. **其他生成器/文档**：Mihomo WG 多 IPv4/IPv6 本地地址生成期报 `INVALID_FIELD@profiles[i].fields.localAddress`（回归 `mihomoWireGuardWithMultipleAddressesFailsAtGenerationInsteadOfDangling`）；Mihomo reload 为 stop→start（cmfa 禁用 Clash API 热重载），在 `MihomoEngine.reload` KDoc、启动/重载 pinned WARN 与 README/PROGRESS 明确标注短暂直连窗口及 JNI hub.Parse hot reload 方案；Xray remote DNS 增加 `inboundTag=dns-remote`→final/balancer（remote detour=PROXY）与 `dns-direct`→direct 显式路由（回归 `xrayRemoteDnsIsExplicitlyRoutedThroughFinalOutbound`，golden 更新并经 Xray 26.9.30 `run -test` Configuration OK）；矩阵与 FEATURE_MATRIX 将 Mihomo/Xray 证书 pin 改为不支持、Mihomo 链式组跳改为不支持并与生成器一致（测试同步，`EngineCapabilitiesTest`）。
 - 最终全量单测（yuybox-dev 容器）：core-link 104 + core-config 142 + core-backup 50 + app 125 = **421，0 失败/错误/skip**；官方配置解析复测通过。
+
+
+## 9. 1.0.4 启动闪退修复与 1.0.5 包（构建证据，真机未验证）
+
+- 1.0.4 真机安装后闪退（用户反馈）；代码定位为 `YuyBoxApp.onCreate` 的 `EngineRegistry.initializeAll` 在三内核进程启动时同时加载 libbox/libxray/libmihomo 三个 Go runtime，改为仅注册工厂、按需 `ensureInitialized`（commit f40f909）。
+- 版本 1.0.5 / versionCode 10005；容器全量单测 421 通过，`:app:assembleRelease` 成功；Release 1.0.5：arm64-v8a 56,003,725 bytes（SHA256 `3e6cd9f465ad04e4a350bc6f247cf124ca711193f8313e7b19aed849d7a76a8d`）、armeabi-v7a 56,830,007 bytes（SHA256 `f0352428ae17ba7d36c2302425ca7da193ccacd8627051b7d7c2332888d7fb01`）、x86_64 59,985,518 bytes（SHA256 `8e87056aef27eb15f0de4c6287e5488aafcb31103f9d39c468f0feb868ea3770`）；apksigner v2 通过；arm64 包复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.5-arm64-v8a-release.apk`。
+- 真机启动验证仍未完成（手机操控无障碍未开/android_shell disabled），不能标记“真机已修复”；若仍闪退需 logcat/tombstone，或将内核原生库隔离到独立进程再验证。

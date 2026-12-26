@@ -182,3 +182,13 @@
 - 全量单测：core-link 104 + core-config 142 + core-backup 50 + app 125 = **421，0 失败/0 错误/0 skip**（审计前 410，新增 11 个回归用例）。
 - 官方二进制配置解析复测：sing-box `check` 通过；Xray 26.9.30 `run -test` 对更新后的 chain-two-hop.json 与 xhttp-vless-encryption.json 均 `Configuration OK`；Mihomo v1.19.0 `-t` 对 chain-two-hop.yaml `test is successful`。
 - 真机/Redroid 数据面仍未实测（手机无障碍未开、android_shell disabled、phone open 被取消、无 Redroid、无真实代理服务端），验收矩阵保持“未实测”。
+
+
+## 2026-12-27 1.0.4 安装后闪退修复（1.0.5）
+
+- 反馈：1.0.4 签名包安装后启动即闪退（打不开）。
+- 定位：`YuyBoxApp.onCreate` 原先调用 `EngineRegistry.initializeAll(this)`，会在进程启动时依次初始化三个内核工厂并加载 `libbox.so`（gomobile）+ `libxray.so`/`libmihomo.so`（自建 c-shared Go runtime）；三个独立 Go runtime 在同一进程启动阶段同时加载触发原生崩溃。命令行/单测无法覆盖 Android 进程启动，因此此前未暴露。
+- 修复（commit f40f909）：`YuyBoxApp.onCreate` 只注册 `SingBoxFactory`/`XrayFactory`/`MihomoFactory`，不再调用 `initializeAll`；各引擎原生库改为按需加载——在连接/配置预览/切换内核时由 `EngineRegistry.ensureInitialized(engine, context)` 初始化，失败仍只记录 `initError` 不拖垮 App。默认 sing-box 路径、设置页版本展示（回退常量）与预览/连接校验保持原有接口。
+- 版本：默认 versionName 1.0.4 → **1.0.5**（versionCode **10005**）。
+- 容器验证（yuybox-dev）：全量单测通过（core-link 104 / core-config 142 / core-backup 50 / app 125 = 421）；`:app:assembleRelease` 成功，签名 1.0.5 APK：arm64-v8a 56,003,725 bytes（SHA256 `3e6cd9f465ad04e4a350bc6f247cf124ca711193f8313e7b19aed849d7a76a8d`）、armeabi-v7a 56,830,007 bytes（`f0352428…fb01`）、x86_64 59,985,518 bytes（`8e87056a…3770`）；apksigner v2 验签通过；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.5-arm64-v8a-release.apk`。
+- 未实测声明：启动修复需用户在真机覆盖安装 1.0.5 后验证；当前手机无障碍“DSH 手机操控”仍未开启、`android_shell` disabled、`mcp__phone__open` 被停止，无法自动安装/启动验证。若 1.0.5 仍崩溃，需要提供 logcat/tombstone 或开启手机操控权限后再定位（可能需进一步把内核原生库隔离到独立进程）；不能把“代码已改为按需加载”写成真机已通过。审计项 1-6 的代码/单测/构建证据见上一节；真机数据面继续未实测。
