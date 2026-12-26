@@ -16,11 +16,22 @@
 - 单元测试（开发容器内 `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 通过）：core-link 96、core-config 51、core-backup 47、app 15，共 **209** 全部通过；Android lint 通过。
 - GitHub Actions（v1.0.1 标签）：`build`（libbox 源码构建/缓存 → 单测 → lint → 签名 Release → 版本断言 → apksigner verify）与 `release`（挂载三个 ABI APK 到 Release）均成功。
 - 真机（Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 签名包覆盖安装、数据保留）：
-  - 直连模式静置 60 秒：导出日志 `sing-box started` 仅 1 次、`started at tun0` 仅 1 次、无 reload、无 tun1；226 条 TUN inbound、383 条进程命中；Quetta 加载 example.com 正常。
-  - 规则模式走「日本大阪」VLESS：浏览器 ipwho.is 返回出口 `103.204.172.80`；日志 TUN TCP 294、DNS 86、outbound/vless 180、outbound/direct 126、进程命中 555。
-  - 改设置（路由模式切换）触发 reload：隧道未重建、计时与流量连续；生命周期日志 pinned 保留。
+  - 直连模式静置 60 秒（最终版日志 `/sdcard/yuybox-logs-1798292212253.txt`，21:34:13–21:36:52）：
+    - `sing-box started: source=ACTION_START` 仅 1 次；`tun interface registered: tun0`、`tunnel started: tun=tun0`；
+    - `sing-box reload` / `reload requested` 0 次；tun1 0 次；
+    - 508 条 `inbound/tun[tun-in]: inbound connection`、799 条 `router: found package name`、473 条 `outbound/direct`；
+    - Quetta 加载 example.com 正常。
+  - 切到规则模式（`/sdcard/yuybox-logs-1798293123400.txt`）：
+    - `reload requested: source=ACTION_RELOAD` 1 次；`sing-box reload: source=ACTION_RELOAD`；
+    - `tun interface registered: tun1`、`sing-box reload finished: source=ACTION_RELOAD, tunnel=(tun1)`；
+    - 会话计时与流量连续（reload 后继续增长），无失败恢复；
+    - 430 条 TUN inbound、691 条进程命中、68 条 `outbound/vless`、362 条 `outbound/direct`。
+  - 规则模式走「日本大阪」VLESS：浏览器 `ipwho.is` 返回出口 `103.204.172.80`（此前一版日志：TUN TCP 294、DNS 86、outbound/vless 180、进程命中 555）。
   - FakeIP 开启：日志 `route(dns-fakeip)`、`198.18.0.2`、`found fakeip domain: stun.hitv.com`。
-- 待补充实测：第三方 App 广播开关 VPN 的真机拒绝验证（已有 `ManifestSecurityTest` 单测）；链式代理 detour 失效报错的真机验证（已有 `auditTransitiveDetourFailurePropagatesNotFallbackToDirect` 单测与订阅回填单测）。
+  - 启动时内核 `clearLogs` 回调不再清掉 pinned 生命周期行（本次修复），用户手动清空仍清全部。
+- 未能在真机完成（如实记录，不用单测冒充实测）：
+  - 第三方 App 广播开关 VPN：`android_shell` 工具在本会话被禁用，proot 环境无法执行 `/system/bin/am`（linker 限制），无本地终端 App；仅由 `ManifestSecurityTest`（receiver exported=false）与清单检查覆盖。
+  - 链式代理 detour 失效报错：仅由 `ConfigGeneratorTest.auditTransitiveDetourFailurePropagatesNotFallbackToDirect`、`auditUnsupportedReasonProfileIsRejectedAtGeneration` 与订阅回填单测覆盖，未在真机 UI 构造 detour 失效节点。
 
 ## 已知未完成 / 降级
 

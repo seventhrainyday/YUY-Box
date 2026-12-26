@@ -221,10 +221,11 @@ Repository（StateFlow，后台线程）
 ### 真机验证（Xiaomi 24031PN0DC / Android SDK 37）
 
 - 覆盖安装签名 Release APK（v1.0.0 → v1.0.1，数据保留）。
-- 直连模式静置 60 秒（v1.0.1）：导出日志 `sing-box started` 仅 1 次、`started at tun0` 仅 1 次、无 reload / 无 tun1；226 条 TUN inbound、383 条进程命中；浏览器打开 example.com 正常。
-- 规则模式走「日本大阪」VLESS：浏览器 `ipwho.is` 返回出口 `103.204.172.80`；日志有 294 条 TUN TCP inbound、86 条 TUN DNS、180 条 `outbound/vless`、555 条进程命中。
-- 改设置（路由模式切换）触发 reload：隧道未重建、计时与流量连续。
+- 直连模式静置 60 秒（v1.0.1，导出日志 21:34:13–21:36:52）：`sing-box started: source=ACTION_START` 仅 1 次、`tun interface registered: tun0`、`tunnel started: tun=tun0`、无 reload、无 tun1；508 条 TUN inbound、799 条进程命中；浏览器打开 example.com 正常。
+- 规则模式走「日本大阪」VLESS：浏览器 `ipwho.is` 返回出口 `103.204.172.80`；日志 430 条 TUN inbound、691 条进程命中、68 条 `outbound/vless`、362 条 `outbound/direct`。
+- 切模式触发 reload：日志 `reload requested: source=ACTION_RELOAD`、`sing-box reload finished: source=ACTION_RELOAD, tunnel=(tun1)`，隧道保持、计时与流量连续。
 - FakeIP 开启后日志出现 `route(dns-fakeip)`、`198.18.0.2`、`found fakeip domain: ...`。
+- 第三方 App 广播与 detour 失效真机验证未完成（工具/环境限制），仅有清单与配置生成单测覆盖，详见 `PROGRESS.md`。
 - 已知未在真机完成的项见 [已知限制](#已知限制)。
 
 ## 发版检查清单
