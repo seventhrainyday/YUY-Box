@@ -44,7 +44,7 @@
 | B7 | 扫码导入 | 完成 | zxing + 相机权限 |
 | B8 | 剪贴板导入 | 完成 | Import sheet |
 | B9 | 文件导入 | 完成 | SAF |
-| B10 | 深链接导入 | 完成 | `yuybox://import?url=…` |
+| B10 | 深链接导入 | 完成 | `yuybox://import?url=…`；有副作用链接必须确认且校验应用锁（v1.0.2） |
 
 ## C. 订阅
 
@@ -55,7 +55,7 @@
 | C3 | 更新失败保留旧节点 | 完成 | replaceSubscriptionProfiles 事务 |
 | C4 | subscription-userinfo 流量/到期 | 完成 | SubscriptionsScreen |
 | C5 | 订阅节点与手动节点隔离 | 完成 | source + subscriptionId |
-| C6 | 订阅去重 ID 纳入全部 fields（审计 9） | 完成 | `SubscriptionIdsTest` |
+| C6 | 订阅去重 ID 纳入全部 fields 与 detour，落库重映射 detour（v1.0.2） | 完成 | `SubscriptionIdsTest`、`ChainSubscriptionConfigTest` |
 
 ## D. 测速
 
@@ -77,7 +77,7 @@
 | E4 | 按应用（包名/UID）规则 | 完成 | 真机日志确认 `found package name` |
 | E5 | 规则排序/启停/任意出站或分组 | 完成 | RoutingScreen |
 | E6 | 规则集下载/缓存/失败保留旧缓存 | 完成 | RuleSetUpdater 原子替换 |
-| E7 | 无条件 hijack-dns + FakeIP 豁免顺序（审计 4） | 完成 | `auditHijackDns*` / `auditFakeIp*` 测试 |
+| E7 | 无条件 hijack-dns + FakeIP 豁免顺序（v1.0.2 移到用户规则之前） | 完成 | `auditHijackDns*` / `auditFakeIp*` 测试 |
 
 ## F. 按应用代理（两套，界面区分）
 
@@ -143,7 +143,7 @@
 | K2 | WebDAV 同步 | 完成 | http 拒绝 Basic、上传强制加密（审计 7） |
 | K3 | 备份加密 | 完成 | PBKDF2 + AES-256-GCM |
 | K4 | 恢复前预览差异 | 完成 | 含安全字段旧→新 + 默认不导入 |
-| K5 | 安全字段恢复策略（审计 7） | 完成 | `RestorePolicyTest` |
+| K5 | 安全字段恢复策略（含订阅 URL 隔离，v1.0.2） | 完成 | `RestorePolicyTest` |
 
 ## L. 系统集成
 
@@ -154,7 +154,7 @@
 | L3 | 桌面小部件 | 完成 | toggle 走独立非导出 receiver（审计 1） |
 | L4 | 开机自启 | 完成 | BootReceiver exported=false，仅系统广播可触发 |
 | L5 | 应用快捷方式 | 完成 | shortcuts.xml |
-| L6 | 深链接开关代理 | 完成 | `yuybox://toggle|on|off` 等 |
+| L6 | 深链接开关代理 | 完成 | `yuybox://toggle|on|off` 等；确认弹窗 + 应用锁校验，未确认/未解锁不执行（v1.0.2） |
 
 ## M. 设置与更新
 

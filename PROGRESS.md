@@ -2,7 +2,7 @@
 
 > 每次发版请同步更新本文件、`FEATURE_MATRIX.md` 与 `README.md`。
 
-## 当前状态（v1.0.1，含 2026-12 全仓审计修复）
+## 当前状态（v1.0.2，含 2026-12 全仓审计修复 + 残留修复）
 
 - 内核：sing-box **1.14.11**（`scripts/build-libbox.sh` 唯一构建入口，GitHub Actions 从源码构建并缓存）。
 - 协议：Shadowsocks（含 2022/插件）、VMess、VLESS（Reality/Vision/WS/gRPC/HTTPUpgrade/HTTP）、Trojan、Hysteria、Hysteria2、TUIC、WireGuard endpoint、AnyTLS、Naive、SSH、SOCKS、HTTP；XHTTP/kcp 保留节点并标 `unsupportedReason`，配置生成阶段拦截。
@@ -11,9 +11,19 @@
 - 稳定性：reload 自激循环已修（disconnected 只重连 CommandClient、epoch 标志、sessionMutex、遥测降级不停隧道）；reload 300ms 防抖、同 hash 跳过、logLevel 不 reload、同组选节点走 selectOutbound。
 - 网络：底层网络监控改为 `registerNetworkCallback(INTERNET + NOT_VPN)`，优选 VALIDATED，`name:index` 去重，`setUnderlyingNetworks`，`addDnsServer` 失败日志。
 
+## 2026-12 残留修复（v1.0.2）
+
+- **深链接安全**：`yuybox://toggle|on|off|import|subscription|profile` 一律进入确认弹窗（`UiState.pendingDeepLink`），确认前/应用锁未解锁/设置未加载时绝不执行；网页 BROWSABLE 入口走同一策略（`DeepLinkPolicy` + `DeepLinkPolicyTest`）。
+- **订阅 detour 重映射**：`SubscriptionIds.profileId` 纳入 detour 目标；`replaceSubscriptionProfiles` 使用 `remapForSubscription` 重映射节点 id 与 `detourProfileId`；新增 `ChainSubscriptionConfigTest`（链式订阅导入后配置 detour 指向正确出站）与 `SubscriptionIdsTest`。
+- **versionCode**：由 tag 版本号派生 `major*10000+minor*100+patch`（`Versioning` + `VersioningTest`），CI 断言 VERSION_NAME 与 VERSION_CODE，`scripts/build-release.sh` 同步注入版本。
+- **hop_interval 与证书 pin**：`normalizeHopInterval` 保留单位（30s 不再剥成 30）；Clash/链接 hex/冒号 SHA-256 pin 转 base64 SPKI；`LinkBuilder` 导出 `pinSHA256`/`pcs`；VLESS/Trojan 解析 pin。
+- **reload 幂等与 hash**：ACTION_START 幂等检查移入 `sessionMutex` 锁内复查；ViewModel reload hash 改 SHA-256（`Hashes`/`ReloadHashTracker`），失败清空可重试；`YuyVpnService` reload 失败恢复旧配置时记录旧 hash。
+- **日志**：批内/跨批时间戳严格递增；重连前清非 pinned 防止重放重复；pinned 行数上限 200；`applyLogLevel` 运行中即时生效（无需 reload）。
+- **其他**：底栏会话总量改 `formatBytes`；FakeIP 豁免移到用户规则之前（golden 重新生成）；`headerType=http` 与 VLESS `encryption` 非 none 标 unsupported；恢复备份隔离订阅 URL（`RestorePolicy.mergeSubscriptions`）；README 单测分项数字对齐；矩阵 R6/R7 按真机实测更新；删除 docs/ 幻影引用。
+
 ## 测试与验证（v1.0.1）
 
-- 单元测试（开发容器内 `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 通过）：core-link 96、core-config 51、core-backup 47、app 15，共 **209** 全部通过；Android lint 通过。
+- 单元测试（开发容器内 `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 通过）：core-link 102、core-config 51、core-backup 47、app 31，共 **231** 全部通过；Android lint 与 `assembleDebug` 通过。
 - GitHub Actions（v1.0.1 标签）：`build`（libbox 源码构建/缓存 → 单测 → lint → 签名 Release → 版本断言 → apksigner verify）与 `release`（挂载三个 ABI APK 到 Release）均成功。
 - 真机（Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 签名包覆盖安装、数据保留）：
   - 直连模式静置 60 秒（最终版日志 `/sdcard/yuybox-logs-1798292212253.txt`，21:34:13–21:36:52）：
