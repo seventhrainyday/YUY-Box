@@ -310,6 +310,7 @@ private fun ChainCard(ui: UiState, selected: ProxyProfile?) {
                         GroupType.FOLDER -> tr("（文件夹）", " (folder)")
                         GroupType.SELECTOR -> tr("（选择组）", " (selector)")
                         GroupType.URL_TEST -> tr("（自动测速组）", " (auto test)")
+                        GroupType.CHAIN -> tr("（链式组）", " (chain)")
                     },
                     style = MaterialTheme.typography.bodySmall,
                 )

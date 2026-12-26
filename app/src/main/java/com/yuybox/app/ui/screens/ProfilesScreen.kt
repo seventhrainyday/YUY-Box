@@ -910,6 +910,7 @@ private fun GroupManagerSheet(
                                             GroupType.FOLDER -> tr("文件夹", "Folder")
                                             GroupType.SELECTOR -> tr("选择组", "Selector")
                                             GroupType.URL_TEST -> tr("自动测速组", "URLTest")
+                                            GroupType.CHAIN -> tr("链式组", "Chain")
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -973,6 +974,7 @@ private fun GroupEditorDialog(initial: ProxyGroup, isNew: Boolean, onDismiss: ()
                         GroupType.FOLDER.name to tr("文件夹（仅整理，不作为出站）", "Folder (organize only)"),
                         GroupType.SELECTOR.name to tr("选择组（手动选择成员）", "Selector"),
                         GroupType.URL_TEST.name to tr("自动测速组（选延迟最低）", "URLTest (lowest latency)"),
+                        GroupType.CHAIN.name to tr("链式组（按顺序逐跳转发）", "Chain (ordered hops)"),
                     ),
                     onSelect = { type = GroupType.valueOf(it) },
                 )

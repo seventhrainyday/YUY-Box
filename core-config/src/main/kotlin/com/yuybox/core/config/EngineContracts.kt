@@ -1,0 +1,140 @@
+package com.yuybox.core.config
+
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.ProxyGroup
+import com.yuybox.core.model.ProxyProfile
+
+/** 各内核配置的文本格式与落盘扩展名。 */
+enum class ConfigFormat(val wire: String, val extension: String) {
+    SING_BOX_JSON("sing-box-json", "json"),
+    MIHOMO_YAML("mihomo-yaml", "yaml"),
+    XRAY_JSON("xray-json", "json"),
+}
+
+/** 与具体内核无关的配置生成结果。成功时 [content] 是可直接交给内核的配置文本。 */
+sealed interface EngineConfigResult {
+    val engine: KernelEngine
+
+    data class Success(
+        override val engine: KernelEngine,
+        val format: ConfigFormat,
+        val content: String,
+        val warnings: List<ConfigMessage>,
+        val profileTags: Map<String, String>,
+        val groupTags: Map<String, String>,
+        val finalTag: String,
+        val ruleSetFiles: List<RuleSetFile>,
+        /** CHAIN 组 id → 各跳在配置中的出站 tag（首跳…末跳），用于逐跳测速与连接详情。 */
+        val chainHopTags: Map<String, List<String>> = emptyMap(),
+    ) : EngineConfigResult
+
+    data class Failure(
+        override val engine: KernelEngine,
+        val errors: List<ConfigMessage>,
+    ) : EngineConfigResult
+}
+
+/**
+ * 每个内核一个生成器实现。实现必须先跑 [EngineCapabilities.validate] 做生成前矩阵校验，
+ * 任何不支持的协议/传输/规则/链式/DNS/分应用组合都必须返回 [EngineConfigResult.Failure]，
+ * 不允许静默丢弃节点、改语义或回退直连。
+ */
+interface EngineConfigGenerator {
+    val engine: KernelEngine
+    val format: ConfigFormat
+    fun generate(request: ConfigRequest): EngineConfigResult
+}
+
+/**
+ * 一次会话使用哪个内核：
+ * - 选中节点有 [ProxyProfile.engineOverride] 时用覆盖值；
+ * - 选中项是 CHAIN 组 id 时取末跳节点的覆盖值；
+ * - 否则用 [AppSettings.defaultEngine]。
+ */
+object EngineSelection {
+    fun forProfile(profile: ProxyProfile?, settings: AppSettings): KernelEngine =
+        profile?.engineOverride ?: settings.defaultEngine
+
+    fun resolve(request: ConfigRequest): KernelEngine {
+        val settings = request.settings
+        val selectedId = request.selectedProfileId?.trim().orEmpty()
+        if (selectedId.isEmpty()) return settings.defaultEngine
+        val chain = request.groups.firstOrNull { it.id == selectedId && it.type == GroupType.CHAIN }
+        if (chain != null) {
+            val last = chain.members.lastOrNull()?.let { id -> resolveLastHop(id, request.profiles, request.groups) }
+            return last?.engineOverride ?: settings.defaultEngine
+        }
+        val profile = request.profiles.firstOrNull { it.id == selectedId }
+        if (profile != null) return profile.engineOverride ?: settings.defaultEngine
+        // 选中项所属 CHAIN 组（例如旧数据里选中了成员节点）时，以链末跳为准。
+        val memberChain = chainsContaining(selectedId, request.groups)
+        if (memberChain != null) {
+            val last = memberChain.members.lastOrNull()?.let { id -> resolveLastHop(id, request.profiles, request.groups) }
+            return last?.engineOverride ?: settings.defaultEngine
+        }
+        return settings.defaultEngine
+    }
+
+    private fun chainsContaining(profileId: String, groups: List<ProxyGroup>): ProxyGroup? =
+        groups.firstOrNull { it.type == GroupType.CHAIN && profileId in it.members }
+
+    private fun resolveLastHop(id: String, profiles: List<ProxyProfile>, groups: List<ProxyGroup>): ProxyProfile? {
+        profiles.firstOrNull { it.id == id }?.let { return it }
+        var current: String? = id
+        val seen = HashSet<String>()
+        while (current != null && seen.add(current)) {
+            val group = groups.firstOrNull { it.id == current } ?: return null
+            if (group.type == GroupType.CHAIN) {
+                current = group.members.lastOrNull()
+                profiles.firstOrNull { it.id == current }?.let { return it }
+                continue
+            }
+            // 非链式组：取该组当前选中的节点（无法得知时返回 null，走默认内核）。
+            return null
+        }
+        return null
+    }
+}
+
+/**
+ * 配置生成统一入口：按 [EngineSelection.resolve] 选择内核并路由到对应生成器。
+ * 旧调用方仍可直接用 [ConfigGenerator]（sing-box）保持零回归。
+ */
+object EngineConfigs {
+    fun generator(engine: KernelEngine): EngineConfigGenerator = when (engine) {
+        KernelEngine.SING_BOX -> SingBoxConfigGenerator
+        KernelEngine.MIHOMO -> MihomoConfigGenerator
+        KernelEngine.XRAY -> XrayConfigGenerator
+    }
+
+    fun generate(request: ConfigRequest, engine: KernelEngine = EngineSelection.resolve(request)): EngineConfigResult =
+        generator(engine).generate(request)
+
+    fun validate(request: ConfigRequest, engine: KernelEngine = EngineSelection.resolve(request)): List<ConfigMessage> =
+        when (val result = generate(request, engine)) {
+            is EngineConfigResult.Failure -> result.errors
+            is EngineConfigResult.Success -> result.warnings.filter { it.code.startsWith("ERROR_") }
+        }
+}
+
+/** sing-box 生成器适配：复用现有 [ConfigGenerator]，输出 JSON。 */
+object SingBoxConfigGenerator : EngineConfigGenerator {
+    override val engine: KernelEngine = KernelEngine.SING_BOX
+    override val format: ConfigFormat = ConfigFormat.SING_BOX_JSON
+
+    override fun generate(request: ConfigRequest): EngineConfigResult = when (val result = ConfigGenerator.generate(request)) {
+        is ConfigResult.Success -> EngineConfigResult.Success(
+            engine = engine,
+            format = format,
+            content = result.json,
+            warnings = result.warnings,
+            profileTags = result.profileTags,
+            groupTags = result.groupTags,
+            finalTag = result.finalTag,
+            ruleSetFiles = result.ruleSetFiles,
+        )
+        is ConfigResult.Failure -> EngineConfigResult.Failure(engine, result.errors)
+    }
+}

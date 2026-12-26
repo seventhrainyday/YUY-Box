@@ -24,6 +24,8 @@ data class ProxyProfile(
     val updatedAt: Long = 0L,
     /** 解析阶段发现但不支持的特性（保留节点并显示，不允许静默丢弃）。 */
     val unsupportedReason: String? = null,
+    /** 节点级内核覆盖；null 表示跟随 [AppSettings.defaultEngine]。 */
+    val engineOverride: KernelEngine? = null,
 ) {
     fun field(key: String, default: String = ""): String = fields[key] ?: default
     fun fieldInt(key: String, default: Int = 0): Int = fields[key]?.trim()?.toIntOrNull() ?: default
@@ -46,8 +48,30 @@ data class ProxyProfile(
 @Serializable
 enum class ProfileSource { MANUAL, SUBSCRIPTION }
 
+/** 可用内核。wire 值用于配置注释、日志与设置展示。 */
 @Serializable
-enum class GroupType { FOLDER, SELECTOR, URL_TEST }
+enum class KernelEngine(val wire: String) {
+    SING_BOX("sing-box"),
+    MIHOMO("mihomo"),
+    XRAY("xray"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): KernelEngine? {
+            val value = raw?.trim()?.lowercase() ?: return null
+            return entries.firstOrNull { it.wire == value || it.name.lowercase() == value }
+        }
+    }
+}
+
+@Serializable
+enum class GroupType {
+    FOLDER,
+    SELECTOR,
+    URL_TEST,
+    /** 链式代理组：members 按「首跳 → … → 末跳」有序排列，末跳为出口。 */
+    CHAIN,
+}
 
 @Serializable
 data class ProxyGroup(
@@ -59,6 +83,11 @@ data class ProxyGroup(
     val toleranceMs: Int = 50,
     val sortOrder: Int = 0,
     val createdAt: Long = 0L,
+    /**
+     * CHAIN 组的有序跳列表：节点 id 或 组 id，首跳在前、末跳（出口）在后。
+     * 其他类型组忽略该字段（成员仍由 ProxyProfile.groupId 决定）。
+     */
+    val members: List<String> = emptyList(),
 )
 
 @Serializable
@@ -241,6 +270,8 @@ data class AppSettings(
     val logMaxLines: Int = 2000,
     // 连接
     val selectedProfileId: String? = null,
+    /** 全局默认内核；节点可用 [ProxyProfile.engineOverride] 覆盖。 */
+    val defaultEngine: KernelEngine = KernelEngine.SING_BOX,
     val serviceMode: ServiceMode = ServiceMode.VPN,
     val routeMode: RouteMode = RouteMode.RULE,
     val bypassLan: Boolean = true,

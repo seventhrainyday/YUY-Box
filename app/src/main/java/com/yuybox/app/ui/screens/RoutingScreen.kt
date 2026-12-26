@@ -110,6 +110,7 @@ private fun outboundLabel(ref: String, ui: UiState): String = when {
             GroupType.SELECTOR -> tr("（选择组）", " (selector)")
             GroupType.URL_TEST -> tr("（自动测速组）", " (auto test)")
             GroupType.FOLDER -> tr("（文件夹，不能作为出站）", " (folder, invalid)")
+            GroupType.CHAIN -> tr("（链式组）", " (chain)")
         } } ?: tr("分组：不存在（$id）", "Missing group: $id")
     }
     else -> ref.ifBlank { tr("（未指定出站）", "(no outbound)") }

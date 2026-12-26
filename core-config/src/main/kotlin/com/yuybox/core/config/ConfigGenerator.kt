@@ -647,7 +647,8 @@ private class Generator(private val request: ConfigRequest) {
             }
         }
         for ((index, group) in groups.withIndex()) {
-            if (group.type == GroupType.FOLDER) continue
+            // CHAIN 组由链式代理构建器展开为显式出站链（见 ChainBuilder）；此处不按成员归组。
+            if (group.type == GroupType.FOLDER || group.type == GroupType.CHAIN) continue
             val members = profiles.withIndex()
                 .filter { (_, p) -> p.enabled && p.groupId == group.id && generatedProfiles.containsKey(p.id) }
                 .map { it.value }
@@ -729,6 +730,15 @@ private class Generator(private val request: ConfigRequest) {
                 when {
                     group == null -> {
                         addError("MISSING_OUTBOUND", "$path.outbound", "规则引用的分组不存在", "重新选择规则出站")
+                        null
+                    }
+                    group.type == GroupType.CHAIN -> {
+                        addError(
+                            "CHAIN_NOT_READY",
+                            "$path.outbound",
+                            "链式分组「${safeName(group.name)}」尚未展开为出站链",
+                            "在链式代理编辑器中选择可用的跳并重新生成配置",
+                        )
                         null
                     }
                     group.type == GroupType.FOLDER -> {
