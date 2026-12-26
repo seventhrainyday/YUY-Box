@@ -969,23 +969,12 @@ private class Generator(private val request: ConfigRequest) {
             addError(
                 "CHAIN_SELECTED_BY_MEMBER",
                 profilePath(selectedIndex) + ".groupId",
-                "选中节点「${safeName(sel)}」的所属分组指向链式组「${safeName(group.name)}」，但链式组的跳在 members 中，不能用节点 groupId 归属",
+                "选中节点「${safeName(sel)}」的所属分组指向链式分组「${safeName(group.name)}」（链式组），但链式组的跳在 members 中，不能用节点 groupId 归属",
                 "请直接选中该链式组的 id（或从链式构建器「设为当前链路」），或把该节点的 groupId 改为普通分组/留空",
             )
             return
         }
         if (group != null && group.type != GroupType.FOLDER) {
-            if (group.type == GroupType.CHAIN) {
-                // CHAIN 组由链式构建器展开；节点通过 groupId 归属链式组不会被 buildGroups 生成出站，
-                // 若把 finalTag 设为 g_<chainId> 会得到“Success 但 route.final 指向不存在出站”。
-                addError(
-                    "CHAIN_SELECTED_BY_MEMBER",
-                    profilePath(selectedIndex) + ".groupId",
-                    "选中节点「${safeName(sel)}」归属链式分组「${safeName(group.name)}」，节点不能通过分组归属激活链式组",
-                    "把该节点移出链式分组，并直接选中链式分组本身（selectedProfileId=链式分组 id）",
-                )
-                return
-            }
             finalGroupId = group.id
             finalTag = groupTag(group.id)
         } else {
