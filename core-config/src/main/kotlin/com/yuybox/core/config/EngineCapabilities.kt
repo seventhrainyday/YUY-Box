@@ -1,49 +1,183 @@
 package com.yuybox.core.config
 
-import com.yuybox.core.model.KernelEngine
-import com.yuybox.core.model.ProxyProfile
-import com.yuybox.core.model.ProxyGroup
-import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.DnsProtocol
 import com.yuybox.core.model.DnsSettings
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.ProxyGroup
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
 
 /** 功能矩阵支持级别。 */
 enum class CapabilityStatus { SUPPORTED, PARTIAL, UNSUPPORTED }
 
-data class Capability(val status: CapabilityStatus, val detail: String = "")
+/**
+ * 单个能力项在某内核下的支持情况。
+ *
+ * - [detail] 说明差异、限制或生成器需要做的映射；
+ * - [evidence] 记录依据的上游版本/源码路径，便于复核。
+ */
+data class Capability(val status: CapabilityStatus, val detail: String = "", val evidence: String = "")
+
+/** 矩阵类别，用于文档分组与 UI 展示。 */
+enum class CapabilityCategory(val label: String) {
+    PROTOCOL("协议"),
+    TRANSPORT("传输 / TLS / 特性"),
+    RULE("路由规则"),
+    FEATURE("能力"),
+    DNS("DNS"),
+}
+
+/** 一条按内核分列的功能矩阵记录。 */
+data class CapabilityEntry(
+    val category: CapabilityCategory,
+    val key: String,
+    val label: String,
+    val singBox: Capability,
+    val mihomo: Capability,
+    val xray: Capability,
+) {
+    fun forEngine(engine: KernelEngine): Capability = when (engine) {
+        KernelEngine.SING_BOX -> singBox
+        KernelEngine.MIHOMO -> mihomo
+        KernelEngine.XRAY -> xray
+    }
+}
 
 /**
- * 三内核功能矩阵 + 生成前校验（契约，由 E 线填充实现）。
- * 各生成器必须在 build 之前调用 [validate]，把每条不支持组合变成带 path 的 ConfigMessage。
+ * 三内核功能矩阵 + 生成前校验。
+ *
+ * 依据（2026-12 固定版本，均以上游源码为准）：
+ * - sing-box v1.14.11：option 目录、transport/v2ray 目录、docs/schema.json
+ * - Mihomo v1.19.0：adapter/outbound 目录、rules/parser.go、docs/config.yaml
+ * - Xray-core v26.9.30：infra/conf 目录、proxy 目录、transport/internet 目录
+ *
+ * 校验约定（与既有生成器解耦）：
+ * - **error**：`ConfigMessage.code` 以 [ERROR_CODE_PREFIX] 开头；
+ * - **warning**：其余 code（`PROFILE_SKIPPED` / `ENGINE_PARTIAL_FEATURE` 等），不阻断生成。
+ *
+ * 生成器集成方式：
+ * ```kotlin
+ * val issues = EngineCapabilities.validate(request, engine)
+ * val errors = EngineCapabilities.errorsOf(issues)
+ * if (errors.isNotEmpty()) return EngineConfigResult.Failure(engine, errors)
+ * // 继续生成配置，并把 warningsOf(issues) 合并进 Success.warnings
+ * ```
+ * 禁止忽略 [errorsOf] 的结果继续生成。未引用节点的问题会以 `PROFILE_SKIPPED` warning
+ * 返回（与现有 sing-box 语义一致），但被选中、链式跳、规则或选中分组引用的节点/规则/分组
+ * 一旦不支持必须返回 error，绝不静默丢弃或回退直连。
  */
 object EngineCapabilities {
-    fun protocol(engine: KernelEngine, type: String): Capability =
-        Capability(CapabilityStatus.SUPPORTED)
+    const val SING_BOX_VERSION = "1.14.11"
+    const val MIHOMO_VERSION = "v1.19.0"
+    const val XRAY_VERSION = "v26.9.30"
+
+    /** error 级别 code 的统一前缀（`EngineConfigs.validate` 已按该前缀过滤）。 */
+    const val ERROR_CODE_PREFIX = "ERROR_"
+
+    /** 未引用节点被跳过时的 warning code（沿用 sing-box 生成器语义）。 */
+    const val CODE_PROFILE_SKIPPED = "PROFILE_SKIPPED"
+
+    /** 已知但当前内核只能部分支持时的 warning code。 */
+    const val CODE_PARTIAL_FEATURE = "ENGINE_PARTIAL_FEATURE"
+
+    /** 全部矩阵项（供文档/UI 展示）。 */
+    val entries: List<CapabilityEntry> get() = EngineMatrix.entries
+
+    /** 矩阵中登记的可导入协议类型（与 [com.yuybox.core.model.Protocols.profileTypes] 对齐，另含 tsubasa）。 */
+    val protocolTypes: List<String> get() = EngineMatrix.protocolTypes
+
+    /** 该 ConfigMessage 是否为阻断性错误。 */
+    fun isError(message: ConfigMessage): Boolean = message.code.startsWith(ERROR_CODE_PREFIX)
+
+    fun errorsOf(messages: List<ConfigMessage>): List<ConfigMessage> = messages.filter { isError(it) }
+
+    fun warningsOf(messages: List<ConfigMessage>): List<ConfigMessage> = messages.filterNot { isError(it) }
+
+    /** 按 key 查询能力项，例如 `feature.xhttp`、`protocol.vless`、`rule.geosite`。 */
+    fun capability(engine: KernelEngine, key: String): Capability = EngineMatrix.capability(engine, key)
+
+    fun protocol(engine: KernelEngine, type: String): Capability = EngineMatrix.protocolCapability(engine, type)
 
     fun transport(engine: KernelEngine, type: String, network: String): Capability =
-        Capability(CapabilityStatus.SUPPORTED)
+        EngineMatrix.transportCapability(engine, type, network)
 
-    fun rule(engine: KernelEngine, type: RouteRule): Capability =
-        Capability(CapabilityStatus.SUPPORTED)
+    fun rule(engine: KernelEngine, type: RouteRule): Capability = EngineMatrix.ruleCapability(engine, type.type)
 
-    fun dns(engine: KernelEngine, settings: DnsSettings): Capability =
-        Capability(CapabilityStatus.SUPPORTED)
+    fun ruleType(engine: KernelEngine, type: RuleType): Capability = EngineMatrix.ruleCapability(engine, type)
 
-    fun fakeIp(engine: KernelEngine): Capability =
-        Capability(CapabilityStatus.SUPPORTED)
+    fun ruleInvert(engine: KernelEngine): Capability = capability(engine, "rule.invert")
 
-    fun perApp(engine: KernelEngine): Capability =
-        Capability(CapabilityStatus.SUPPORTED)
+    fun ruleSetSrs(engine: KernelEngine): Capability = capability(engine, "rule_set.srs")
 
-    fun chain(engine: KernelEngine): Capability =
-        Capability(CapabilityStatus.SUPPORTED)
+    fun dns(engine: KernelEngine, settings: DnsSettings): Capability = EngineMatrix.dnsCapability(engine, settings)
 
-    fun urlTest(engine: KernelEngine): Capability =
-        Capability(CapabilityStatus.SUPPORTED)
+    fun dnsProtocol(engine: KernelEngine, protocol: DnsProtocol): Capability =
+        EngineMatrix.dnsProtocolCapability(engine, protocol)
 
-    /** 逐节点/逐规则生成前校验。必须覆盖当前选择、链式每跳、每条启用规则及其出站。 */
-    fun validate(request: ConfigRequest, engine: KernelEngine): List<ConfigMessage> = emptyList()
+    fun fakeIp(engine: KernelEngine): Capability = capability(engine, "feature.fake_ip")
 
-    fun profile(engine: KernelEngine, profile: ProxyProfile): Capability = protocol(engine, profile.type)
+    fun perApp(engine: KernelEngine): Capability = capability(engine, "feature.per_app_vpn")
 
-    fun group(engine: KernelEngine, group: ProxyGroup): Capability = Capability(CapabilityStatus.SUPPORTED)
+    /** 路由规则层面的按应用匹配（区别于 VpnService 层分应用）。 */
+    fun perAppRule(engine: KernelEngine, type: RuleType): Capability = when (type) {
+        RuleType.PACKAGE -> capability(engine, "feature.per_app_rule_package")
+        RuleType.UID -> capability(engine, "feature.per_app_rule_uid")
+        else -> capability(engine, "feature.per_app_vpn")
+    }
+
+    fun chain(engine: KernelEngine): Capability = capability(engine, "feature.chain")
+
+    fun chainHopGroup(engine: KernelEngine): Capability = capability(engine, "feature.chain_hop_group")
+
+    fun urlTest(engine: KernelEngine): Capability = capability(engine, "feature.urltest_group")
+
+    fun selector(engine: KernelEngine): Capability = capability(engine, "feature.selector_group")
+
+    fun tun(engine: KernelEngine): Capability = capability(engine, "feature.tun")
+
+    fun clashApi(engine: KernelEngine): Capability = capability(engine, "feature.clash_api")
+
+    fun stats(engine: KernelEngine): Capability = capability(engine, "feature.stats")
+
+    /** Xray 原生没有连接列表；UI 必须明示只能提供流量统计。 */
+    fun connectionList(engine: KernelEngine): Capability = capability(engine, "feature.connection_list")
+
+    fun vlessEncryption(engine: KernelEngine): Capability = capability(engine, "feature.vless_encryption")
+
+    fun realityMlkem(engine: KernelEngine): Capability = capability(engine, "feature.reality_mlkem")
+
+    fun ech(engine: KernelEngine): Capability = capability(engine, "feature.ech")
+
+    fun certPin(engine: KernelEngine): Capability = capability(engine, "feature.cert_pin")
+
+    fun mux(engine: KernelEngine): Capability = capability(engine, "feature.mux")
+
+    fun udpOverTcp(engine: KernelEngine): Capability = capability(engine, "feature.udp_over_tcp")
+
+    fun hopInterval(engine: KernelEngine): Capability = capability(engine, "feature.hop_interval")
+
+    /** 节点整体能力（协议 + 传输 + 该节点实际使用的字段特性）的最差状态。 */
+    fun profile(engine: KernelEngine, profile: ProxyProfile): Capability =
+        EngineMatrix.profileCapability(engine, profile)
+
+    fun group(engine: KernelEngine, group: ProxyGroup): Capability =
+        EngineMatrix.groupCapability(engine, group)
+
+    /**
+     * 生成前校验：按当前内核逐节点（字段级）、逐规则、逐组、DNS、链式、选中项/规则引用检查。
+     * 返回 error 与 warning 混合列表，用 [errorsOf]/[warningsOf] 拆分。
+     */
+    fun validate(request: ConfigRequest, engine: KernelEngine): List<ConfigMessage> =
+        EngineValidator(request, engine).run()
+
+    /** [validate] 的别名，供生成器开头调用。 */
+    fun preflight(request: ConfigRequest, engine: KernelEngine): List<ConfigMessage> =
+        validate(request, engine)
+
+    /** 三内核分列的功能矩阵 Markdown 表格（供主线同步 FEATURE_MATRIX.md）。 */
+    fun matrixMarkdown(): String = EngineMatrix.markdown()
+
+    /** 当前内核列（key → Capability），便于按引擎展示。 */
+    fun matrixFor(engine: KernelEngine): List<CapabilityEntry> = entries
 }
