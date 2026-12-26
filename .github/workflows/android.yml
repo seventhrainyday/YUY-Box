@@ -88,7 +88,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libmihomo.aar
-          key: libmihomo-1.19.0-${{ hashFiles('scripts/build-mihomo.sh') }}
+          key: libmihomo-1.19.0-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
 
       - name: Build Mihomo v1.19.0 libmihomo AAR (single entry scripts/build-mihomo.sh)
         if: steps.libmihomo-cache.outputs.cache-hit != 'true'
@@ -99,7 +99,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libxray.aar
-          key: libxray-26.9.30-${{ hashFiles('scripts/build-xray.sh') }}
+          key: libxray-26.9.30-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
 
       - name: Build Xray v26.9.30 libxray AAR (single entry scripts/build-xray.sh)
         if: steps.libxray-cache.outputs.cache-hit != 'true'

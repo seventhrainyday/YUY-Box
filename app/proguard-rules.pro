@@ -2,6 +2,11 @@
 # libbox（gomobile/Java）通过 JNI 反射和导出符号访问，不能被裁剪或改名。
 -keep class io.nekohasekai.libbox.** { *; }
 -keep class go.** { *; }
+-keep class com.yuybox.app.engine.mihomo.MihomoNative { *; }
+-keep class com.yuybox.app.engine.xray.XrayNative { *; }
+-keepclasseswithmembernames class com.yuybox.app.engine.** {
+    native <methods>;
+}
 -keep class com.yuybox.app.service.** { *; }
 -keep class com.yuybox.app.system.** { *; }
 -keep class com.yuybox.app.data.** { *; }
