@@ -32,6 +32,8 @@ data class EngineLog(
     val message: String,
     val seq: Long = 0L,
     val time: Long = 0L,
+    /** 服务生命周期日志（start/reload/tun/重连）：不受日志级别阈值过滤，内核 clearLogs 不清理。 */
+    val pinned: Boolean = false,
 )
 
 /** 内核上报的流量/连接计数（自本次内核进程启动以来累计）。 */

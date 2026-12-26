@@ -102,14 +102,14 @@ object EngineRegistry {
     /** 创建引擎；不可用时抛出带可读原因的 IllegalStateException。 */
     fun create(engine: KernelEngine): Engine {
         val factory = factories[engine] ?: throw IllegalStateException(initError(engine))
-        factory.initError?.let { throw IllegalStateException(it) }
+        initError(engine)?.let { throw IllegalStateException(it) }
         return factory.create()
     }
 
     /** 用对应内核的工厂校验配置；通过返回 null。 */
     fun validateConfig(engine: KernelEngine, config: String): String? {
         val factory = factories[engine] ?: return initError(engine)
-        factory.initError?.let { return it }
+        initError(engine)?.let { return it }
         return runCatching { factory.validateConfig(config) }
             .getOrElse { it.message ?: it.javaClass.simpleName }
     }
@@ -119,6 +119,15 @@ object EngineRegistry {
         synchronized(lock) {
             initialized.clear()
             registryErrors.clear()
+        }
+    }
+
+    /** 单元测试注销某个内核的注册（避免测试替身污染其他用例）。 */
+    internal fun unregisterForTest(engine: KernelEngine) {
+        synchronized(lock) {
+            factories.remove(engine)
+            initialized.remove(engine)
+            registryErrors.remove(engine)
         }
     }
 

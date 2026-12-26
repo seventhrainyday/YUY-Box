@@ -14,13 +14,14 @@ import com.yuybox.app.data.DeepLinkPolicy
 import com.yuybox.app.data.LatencyRecord
 import com.yuybox.app.data.ReloadHashTracker
 import com.yuybox.app.data.RepoSnapshot
+import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.security.PinHasher
 import com.yuybox.app.ui.theme.maskUrl
-import com.yuybox.app.service.BoxCommands
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.ConnectionView
 import com.yuybox.app.service.DelayInfo
+import com.yuybox.app.service.EngineCommands
 import com.yuybox.app.service.ExitIpInfo
 import com.yuybox.app.service.GroupView
 import com.yuybox.app.service.LogLine
@@ -31,7 +32,7 @@ import com.yuybox.app.sub.SubscriptionUpdateResult
 import com.yuybox.app.sub.SubscriptionScheduler
 import com.yuybox.app.test.ExitIpChecker
 import com.yuybox.app.test.TcpTester
-import com.yuybox.app.util.Hashes
+import com.yuybox.app.util.ConfigHash
 import com.yuybox.app.util.UpdateChecker
 import com.yuybox.core.backup.BackupCodec
 import com.yuybox.core.backup.BackupException
@@ -40,12 +41,14 @@ import com.yuybox.core.backup.RestoreDiff
 import com.yuybox.core.backup.WebDavClient
 import com.yuybox.core.backup.WebDavConfig
 import com.yuybox.core.backup.WebDavException
-import com.yuybox.core.config.ConfigGenerator
+import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.ConfigMessage
 import com.yuybox.core.config.ConfigPlatform
 import com.yuybox.core.config.ConfigRedactor
 import com.yuybox.core.config.ConfigRequest
-import com.yuybox.core.config.ConfigResult
+import com.yuybox.core.config.EngineConfigResult
+import com.yuybox.core.config.EngineConfigs
+import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.link.LinkBuilder
 import com.yuybox.core.link.SubscriptionParser
@@ -56,6 +59,7 @@ import com.yuybox.core.model.DnsSettings
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KERNEL_VERSION
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.ProfileSource
@@ -67,7 +71,6 @@ import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.Subscription
-import io.nekohasekai.libbox.Libbox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -111,11 +114,14 @@ data class TestProgress(val label: String, val done: Int, val total: Int)
 
 data class ConfigPreviewState(
     val loading: Boolean = false,
+    /** 当前内核格式的配置文本（JSON 或 YAML，已脱敏）；字段名沿用 json 以兼容现有 UI。 */
     val json: String? = null,
     val errors: List<ConfigMessage> = emptyList(),
     val warnings: List<ConfigMessage> = emptyList(),
     val kernelError: String? = null,
     val rawLength: Int = 0,
+    val engine: KernelEngine? = null,
+    val format: ConfigFormat? = null,
 )
 
 data class RestorePreviewState(
@@ -532,7 +538,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is ConnectionManager.BuildOutcome.Success -> {
                         val latest = ServiceState.status.value
                         if (latest != ConnectionStatus.STARTED && latest != ConnectionStatus.STARTING) return@withLock
-                        val hash = Hashes.sha256Hex(outcome.configJson)
+                        // hash 必须纳入 engine+format：同一配置切换内核不能被幂等逻辑跳过。
+                        val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson)
                         if (hash == lastReloadHash) {
                             _ui.update { it.copy(configWarnings = outcome.warnings) }
                             return@withLock
@@ -552,18 +559,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val profiles = repository.snapshotProfiles()
             val profile = profiles.firstOrNull { it.id == id }
+            val settings = settingsRepository.current()
             settingsRepository.update { it.copy(selectedProfileId = id) }
             // 同组选节点：若运行中的该分组是选择组（selector），直接通过内核 selectOutbound 切换，
-            // 不重建隧道；其他情况才 reload。标签规则与 ConfigGenerator 保持一致。
+            // 不重建隧道；其他情况才 reload。tag 必须使用生成器输出（groupTags/profileTags），不再手拼 g_/p_。
+            // 若目标节点的内核覆盖变化导致内核切换，则必须走 reload（由服务完成引擎切换）。
             val groupId = profile?.groupId
-            if (groupId != null && ServiceState.status.value == ConnectionStatus.STARTED) {
+            val desiredEngine = if (profile != null) {
+                EngineSelection.forProfile(profile, settings)
+            } else {
+                settings.defaultEngine
+            }
+            if (groupId != null &&
+                ServiceState.status.value == ConnectionStatus.STARTED &&
+                desiredEngine == ServiceState.engine.value
+            ) {
                 val group = repository.snapshotGroups().firstOrNull { it.id == groupId }
-                if (group != null && group.type != com.yuybox.core.model.GroupType.FOLDER) {
-                    val groupTag = "g_" + groupId.filter { it.isLetterOrDigit() || it == '_' }
-                    val profileTag = "p_" + id.filter { it.isLetterOrDigit() || it == '_' }
-                    val active = ServiceState.groups.value[groupTag]
-                    if (active != null && active.selectable) {
-                        val error = BoxCommands.selectOutbound(groupTag, profileTag)
+                if (group != null && group.type != GroupType.FOLDER) {
+                    val groupTag = ServiceState.groupTags.value[groupId]
+                    val profileTag = ServiceState.profileTags.value[id]
+                    val active = groupTag?.let { ServiceState.groups.value[it] }
+                    if (groupTag != null && profileTag != null && active != null && active.selectable) {
+                        val error = EngineCommands.selectOutbound(groupTag, profileTag)
                         if (error == null) {
                             note("已在分组内切换节点")
                             return@launch
@@ -823,6 +840,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun affectsKernel(a: AppSettings, b: AppSettings): Boolean {
         return a.serviceMode != b.serviceMode ||
+            a.defaultEngine != b.defaultEngine ||
             a.routeMode != b.routeMode ||
             a.bypassLan != b.bypassLan ||
             a.bypassCn != b.bypassCn ||
@@ -1169,34 +1187,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun testUrl(profileId: String) {
-        if (ServiceState.status.value != ConnectionStatus.STARTED) {
-            fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
-            return
+        viewModelScope.launch {
+            if (ServiceState.status.value != ConnectionStatus.STARTED) {
+                fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+                return@launch
+            }
+            val profile = repository.snapshotProfiles().firstOrNull { it.id == profileId }
+            val engineError = profile?.let { profileEngineMismatch(it, settingsRepository.current()) }
+            if (engineError != null) {
+                fail(engineError)
+                return@launch
+            }
+            val tag = ServiceState.profileTags.value[profileId]
+            if (tag == null) {
+                fail("该节点当前没有参与生成的配置，无法 URL 测速")
+                return@launch
+            }
+            val settings = settingsRepository.current()
+            val error = EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs)
+            if (error != null) fail("URL 测速触发失败：${LogRedactor.redact(error)}") else note("已触发 URL 测速，结果稍后显示")
         }
-        val tag = ServiceState.profileTags.value[profileId]
-        if (tag == null) {
-            fail("该节点当前没有参与生成的配置，无法 URL 测速")
-            return
-        }
-        val error = BoxCommands.urlTest(tag)
-        if (error != null) fail("URL 测速触发失败：${LogRedactor.redact(error)}") else note("已触发 URL 测速，结果稍后显示")
     }
 
     fun testUrlAll(ids: List<String>) {
-        if (ServiceState.status.value != ConnectionStatus.STARTED) {
-            fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
-            return
+        viewModelScope.launch {
+            if (ServiceState.status.value != ConnectionStatus.STARTED) {
+                fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+                return@launch
+            }
+            val profiles = repository.snapshotProfiles().associateBy { it.id }
+            val settings = settingsRepository.current()
+            val tags = ids.mapNotNull { id ->
+                val profile = profiles[id] ?: return@mapNotNull null
+                if (profileEngineMismatch(profile, settings) != null) return@mapNotNull null
+                ServiceState.profileTags.value[id]
+            }
+            if (tags.isEmpty()) {
+                fail("没有可 URL 测速的节点（或所选节点与当前运行内核不一致）")
+                return@launch
+            }
+            var errors = 0
+            for (tag in tags) {
+                if (EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs) != null) errors++
+            }
+            if (errors > 0) fail("已触发 ${tags.size - errors} 个节点 URL 测速，$errors 个触发失败") else note("已触发 ${tags.size} 个节点 URL 测速（不影响现有连接）")
         }
-        val tags = ids.mapNotNull { ServiceState.profileTags.value[it] }
-        if (tags.isEmpty()) {
-            fail("没有可 URL 测速的节点")
-            return
+    }
+
+    /**
+     * 链式组逐跳 URL 测速：使用生成器给出的 chainHopTags[chainId]（首跳…末跳），每一跳单独测速，
+     * 结果经内核事件写入 ServiceState.outboundDelays。
+     */
+    fun testChain(chainId: String) {
+        viewModelScope.launch {
+            if (ServiceState.status.value != ConnectionStatus.STARTED) {
+                fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+                return@launch
+            }
+            val tags = ServiceState.chainHopTags.value[chainId]
+            if (tags.isNullOrEmpty()) {
+                fail("该链式组当前没有参与生成的配置，无法逐跳测速")
+                return@launch
+            }
+            val settings = settingsRepository.current()
+            var errors = 0
+            for (tag in tags) {
+                if (EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs) != null) errors++
+            }
+            if (errors > 0) {
+                fail("链式逐跳测速：已触发 ${tags.size - errors} 跳，$errors 跳触发失败")
+            } else {
+                note("已触发链式组 ${tags.size} 跳的 URL 测速")
+            }
         }
-        var errors = 0
-        for (tag in tags) {
-            if (BoxCommands.urlTest(tag) != null) errors++
-        }
-        if (errors > 0) fail("已触发 ${tags.size - errors} 个节点 URL 测速，$errors 个触发失败") else note("已触发 ${tags.size} 个节点 URL 测速（不影响现有连接）")
+    }
+
+    /** 节点内核覆盖与当前运行内核不一致时返回明确错误（不静默走错内核/不静默回退）。 */
+    private fun profileEngineMismatch(profile: ProxyProfile, settings: AppSettings): String? {
+        val desired = EngineSelection.forProfile(profile, settings)
+        if (desired == ServiceState.engine.value) return null
+        val unavailable = EngineRegistry.initError(desired)
+        val detail = if (unavailable != null) "（$unavailable）" else ""
+        return "该节点指定使用 ${EngineRegistry.displayName(desired)} 内核$detail，当前运行的是 " +
+            "${EngineRegistry.displayName(ServiceState.engine.value)}；请切换内核并重新连接后再测速"
     }
 
     fun cancelTests() {
@@ -1225,24 +1298,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ======================= 日志 =======================
     fun clearLogs() {
-        BoxCommands.clearLogs()
+        viewModelScope.launch { EngineCommands.clearLogs() }
     }
 
     fun closeConnection(id: String) {
-        val error = BoxCommands.closeConnection(id)
-        if (error != null) fail("关闭连接失败：${LogRedactor.redact(error)}")
+        viewModelScope.launch {
+            val error = EngineCommands.closeConnection(id)
+            if (error != null) fail("关闭连接失败：${LogRedactor.redact(error)}")
+        }
     }
 
     fun closeAllConnections() {
-        val error = BoxCommands.closeAllConnections()
-        if (error != null) fail("关闭全部连接失败：${LogRedactor.redact(error)}")
+        viewModelScope.launch {
+            val error = EngineCommands.closeConnections()
+            if (error != null) fail("关闭全部连接失败：${LogRedactor.redact(error)}")
+        }
     }
 
     fun buildLogExportText(): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+        val engine = ServiceState.engine.value
+        val engineVersion = ServiceState.engineVersion.value.ifBlank { EngineRegistry.version(engine) }
         val header = buildString {
             appendLine("YUY-Box ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-            appendLine("sing-box ${app.libboxReportedVersion.ifBlank { KERNEL_VERSION }}")
+            appendLine("${EngineRegistry.displayName(engine)} ${engineVersion.ifBlank { KERNEL_VERSION }}")
             appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL}, Android SDK ${Build.VERSION.SDK_INT}")
             appendLine("exportedAt: ${sdf.format(Date())}")
             appendLine("note: credentials, UUIDs, subscription links and tokens are redacted automatically.")
@@ -1259,27 +1338,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _ui.update { it.copy(configPreview = ConfigPreviewState(loading = true)) }
             val state = withContext(Dispatchers.Default) {
+                val settings = settingsRepository.current()
                 val request = ConfigRequest(
                     profiles = repository.snapshotProfiles(),
                     groups = repository.snapshotGroups(),
                     rules = repository.snapshotRules(),
-                    selectedProfileId = settingsRepository.current().selectedProfileId,
-                    settings = settingsRepository.current(),
+                    selectedProfileId = settings.selectedProfileId,
+                    settings = settings,
                     ruleSetDir = app.ruleSetUpdater.directoryPath(),
                     availableRuleSets = app.ruleSetUpdater.cachedTags(),
                     workingDir = app.filesDir.absolutePath,
                     platform = ConfigPlatform(isAndroid = true, tunAvailable = true),
                 )
-                when (val result = ConfigGenerator.generate(request)) {
-                    is ConfigResult.Failure -> ConfigPreviewState(errors = result.errors)
-                    is ConfigResult.Success -> {
-                        val kernelError = runCatching { Libbox.checkConfig(result.json) }.exceptionOrNull()
-                            ?.let { ConnectionManager.humanizeKernelError(it.message ?: it.javaClass.simpleName) }
+                // 预览与连接使用同一套选择/生成/校验逻辑：按 EngineSelection 选内核，按对应工厂校验。
+                val engine = EngineSelection.resolve(request)
+                EngineRegistry.ensureInitialized(engine, app)
+                val initError = EngineRegistry.initError(engine)
+                if (initError != null) {
+                    return@withContext ConfigPreviewState(
+                        errors = listOf(
+                            ConfigMessage(
+                                "KERNEL_UNAVAILABLE",
+                                "engine.${engine.wire}",
+                                initError,
+                                "所选内核不可用；请在设置中更换默认内核或移除该节点的内核覆盖",
+                            ),
+                        ),
+                        engine = engine,
+                    )
+                }
+                when (val result = EngineConfigs.generate(request, engine)) {
+                    is EngineConfigResult.Failure -> ConfigPreviewState(errors = result.errors, engine = engine)
+                    is EngineConfigResult.Success -> {
+                        val kernelError = EngineRegistry.validateConfig(engine, result.content)
+                            ?.let { ConnectionManager.humanizeKernelError(it) }
+                        val redacted = when (result.format) {
+                            ConfigFormat.SING_BOX_JSON, ConfigFormat.XRAY_JSON -> ConfigRedactor.redactJson(result.content)
+                            ConfigFormat.MIHOMO_YAML -> ConfigRedactor.redactText(result.content)
+                        }
                         ConfigPreviewState(
-                            json = ConfigRedactor.redactJson(result.json),
+                            json = redacted,
                             warnings = result.warnings,
                             kernelError = kernelError,
-                            rawLength = result.json.length,
+                            rawLength = result.content.length,
+                            engine = engine,
+                            format = result.format,
                         )
                     }
                 }
