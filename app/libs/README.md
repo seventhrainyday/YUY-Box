@@ -2,13 +2,13 @@
 
 本目录不把内核 AAR 提交进 Git（二进制较大）。`.gitignore` 已忽略
 `app/libs/libbox*.aar`、`app/libs/libmihomo*.aar`、`app/libs/libxray*.aar`，只保留本 README。
-三个内核都从钉版源码用 gomobile 构建，产物路径/名称固定：
+三个内核都从钉版源码自建，产物路径/名称固定（sing-box 用 gomobile 生成 `libbox.aar`；Mihomo/Xray 用自建 JNI c-shared AAR，避免与 `libbox.aar` 的 `go/Seq` 等 Go Java 绑定类重复）：
 
 | 内核 | 版本 | 唯一构建入口 | 产物 | 目标 ABI |
 | --- | --- | --- | --- | --- |
 | sing-box | 1.14.11 | `scripts/build-libbox.sh` | `app/libs/libbox.aar` | arm64-v8a / armeabi-v7a / x86_64 |
-| Mihomo | 1.19.0 | `scripts/build-mihomo.sh` | `app/libs/libmihomo.aar` | 同上 |
-| Xray | 26.9.30 | `scripts/build-xray.sh` | `app/libs/libxray.aar` | 同上 |
+| Mihomo | v1.19.0 | `scripts/build-mihomo.sh`（JNI c-shared） | `app/libs/libmihomo.aar` | 同上 |
+| Xray | v26.9.30 | `scripts/build-xray.sh`（JNI c-shared） | `app/libs/libxray.aar` | 同上 |
 
 - 每个脚本是唯一入口，CI 与本地都通过 `bash scripts/build-*.sh` 调用（自动探测 Go/NDK/JDK17，也可用环境变量指定）。
 - 脚本必须提供行首钉版变量供 `scripts/assert-kernel-versions.sh` 断言：`SING_BOX_TAG=v1.14.11`、`MIHOMO_TAG=v1.19.0`、`XRAY_TAG=v26.9.30`。

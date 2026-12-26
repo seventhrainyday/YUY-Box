@@ -4,6 +4,130 @@
 > 状态含义：**完成** = 代码 + 单测；**部分** = 有实现但有已知限制/缺实测；**未做/未验证** = 尚未实现或未做真机验证。
 > 参考对象仅限 NekoBox 公开界面结构与 sing-box 官方文档；不复制其代码/素材/商标。
 
+> **三内核阶段的严格区分**：本文的「完成」只表示代码 + 单测/配置解析（含 golden）已完成，**不代表真机通过**；
+> 三内核（sing-box / Mihomo / Xray）与链式增强的真机数据面验收见 `ACCEPTANCE.md`，当前该文件全部数据面条目仍为「未实测」。
+
+## 三内核能力矩阵（sing-box 1.14.11 / Mihomo v1.19.0 / Xray v26.9.30）
+
+> 版本钉定（2026-12）：sing-box **1.14.11**（`scripts/build-libbox.sh`）、Mihomo **v1.19.0**（`scripts/build-mihomo.sh`）、
+> Xray-core **v26.9.30**（`scripts/build-xray.sh`）。机器可读矩阵由 `com.yuybox.core.config.EngineCapabilities` /
+> `EngineCapabilityMatrix` 提供；摘要同步自 `core-config/src/test/resources/engine-capability-matrix.md`。
+>
+> ✅ 支持（生成器已实现等价配置映射）｜🟡 部分/近似（有限制，矩阵给 warning 或字段级校验）｜❌ 不支持（生成期明确报错，禁止静默丢弃/改语义/回退直连）。
+> **以下「支持」均指代码/生成器/单测/配置 golden 层面；三内核真机数据面全部未实测，不得当作通过。**
+> 生成前校验：每个生成器先调用 `EngineCapabilities.validate(request, engine)`；带 `ERROR_` 前缀的消息阻断生成并返回 Failure，
+> 未引用节点产生 `PROFILE_SKIPPED` warning；被选中/链跳/规则引用的不支持项必须是 error。当前矩阵校验有 38 个单测。
+
+### 1. 协议（出站）
+
+| 协议 | sing-box 1.14.11 | Mihomo v1.19.0 | Xray v26.9.30 |
+|---|---|---|---|
+| Shadowsocks（含 2022） | ✅ 含 SIP003 插件 | ✅ 含 2022；obfs/v2ray-plugin/shadow-tls/restls | ✅ 含 2022；无 SIP003 插件 |
+| VMess | ✅ | ✅ | ✅ |
+| VLESS | ✅（Vision） | ✅（Vision） | ✅（Vision、VLESS Encryption） |
+| Trojan | ✅ | ✅ | ✅ |
+| Hysteria 1.x | ✅ | ✅ | ❌（hysteria 出站只接受 version=2） |
+| Hysteria2 | ✅ | ✅ | ✅（protocol=hysteria + transport=hysteria + version=2；无端口跳跃/obfs） |
+| TUIC | ✅ | ✅（v4/v5） | ❌ |
+| WireGuard | ✅（endpoint） | ✅ | ✅ |
+| AnyTLS | ✅ | ❌ | ❌ |
+| Naive | ✅ | ❌ | ❌ |
+| SSH | ✅ | ✅ | ❌ |
+| SOCKS | ✅（4/4a/5） | ✅（仅 5） | ✅（仅 5） |
+| HTTP | ✅ | ✅ | ✅ |
+| tsubasa（预留） | ❌ | ❌ | ❌ |
+
+### 2. 传输 / TLS / 特性
+
+| 能力 | sing-box | Mihomo | Xray |
+|---|---|---|---|
+| TCP / RAW | ✅ | ✅ | ✅ |
+| WebSocket | ✅ | ✅ | ✅ |
+| gRPC | ✅ | ✅ | ✅（上游标 deprecated） |
+| HTTP / H2 传输 | ✅ | 🟡 VLESS/VMess 支持；Trojan 不支持 | ❌ v26.9.30 已移除 |
+| HTTPUpgrade | ✅ | 🟡 ws + `v2ray-http-upgrade` | ✅ |
+| QUIC（V2Ray） | ✅ | ❌ | ❌ v26.9.30 已移除 |
+| XHTTP / SplitHTTP | ❌ | ❌ | ✅ |
+| mKCP | ❌ | ❌ | ✅ |
+| TLS | ✅ | ✅ | ✅ |
+| REALITY | ✅ | ✅（仅 X25519；VLESS/VMess 不支持 ws） | ✅（仅 RAW/XHTTP/gRPC） |
+| REALITY 后量子（X25519MLKEM768 / ML-DSA-65） | 🟡 曲线与 chrome_pq 指纹有；无 mldsa65Verify | ❌ | ✅（X25519MLKEM768 + mldsa65Verify） |
+| uTLS 指纹 | ✅ | ✅ | ✅ |
+| ECH | ✅ | ❌ | ✅ |
+| 证书 pin | ✅（SPKI SHA-256） | 🟡 `fingerprint` 是证书 SHA-256，不是 SPKI | 🟡 `pinnedPeerCertSha256` 是证书 DER SHA-256，不是 SPKI |
+| VLESS Encryption | ❌ | ❌ | ✅ |
+| mux | ✅ smux/yamux/h2mux | ✅ smux/yamux/h2mux | 🟡 仅 mux.cool |
+| UDP over TCP | ✅（SS/SOCKS/Naive） | ✅（SS） | ❌ |
+| hopInterval / serverPorts 端口跳跃 | ✅ | ✅（Hysteria/Hysteria2） | ❌ |
+| SS SIP003 插件 | ✅ | ✅ | ❌ |
+| Hysteria2 salamander obfs | ✅ | ✅ | ❌ |
+
+### 3. 路由规则
+
+| 规则 | sing-box | Mihomo | Xray |
+|---|---|---|---|
+| DOMAIN / DOMAIN_SUFFIX / DOMAIN_KEYWORD / DOMAIN_REGEX | ✅ | ✅ | ✅ |
+| IP_CIDR | ✅ | ✅ | ✅ |
+| PORT | ✅ | ✅ | ✅ |
+| PROTOCOL（嗅探协议） | ✅ | ❌ | 🟡 仅 http/tls/quic/bittorrent 且需 sniffing |
+| INBOUND（入站） | ✅ | 🟡 IN-TYPE/IN-NAME 近似 | ✅ inboundTag |
+| GEOSITE | ✅ 本地 .srs | 🟡 需内置 geosite 数据，不能读 .srs | 🟡 geodata |
+| GEOIP | ✅ 本地 .srs | 🟡 需内置 geoip 数据，不能读 .srs | 🟡 geodata |
+| PACKAGE（Android 包名） | ✅ | 🟡 PROCESS-NAME 近似 | ❌ |
+| UID | ✅ | ✅（Android） | ❌ |
+| invert 取反 | ✅ | ✅ NOT | ❌ |
+| 本地 `.srs` 规则集 | ✅ | ❌（.mrs/.yaml/.list） | ❌（geosite.dat/geoip.dat） |
+
+### 4. 能力 / 组 / 链式 / FakeIP / 分应用 / urltest / TUN / 遥测
+
+| 能力 | sing-box | Mihomo | Xray |
+|---|---|---|---|
+| FakeIP | ✅ dns fakeip | ✅ enhanced-mode: fake-ip | ✅ fakeDns + sniffing destOverride fakedns+others |
+| 按应用 VPN 白名单/黑名单 | ✅ VpnService 层，与内核无关 | ✅ VpnService 层，与内核无关 | ✅ VpnService 层，与内核无关 |
+| 路由规则 PACKAGE | ✅ | 🟡 PROCESS-NAME 近似 | ❌（分应用只能走 VpnService 层） |
+| 路由规则 UID | ✅ | ✅ | ❌ |
+| 链式（节点 detour） | ✅ detour | ✅ dialer-proxy | ✅ streamSettings.sockopt.dialerProxy（v26.9.30 已移除 proxySettings） |
+| 链式跳引用代理组 | ✅ detour 可指向 selector/urltest | ✅ dialer-proxy 可指向代理组 | ❌（dialerProxy 只能指向单个出站 tag） |
+| selector 组 | ✅ | ✅ | 🟡 无 selector；固定为当前选中成员，运行时不可切换，规则不能引用动态 selector |
+| urltest 组 | ✅ | ✅ | 🟡 balancer + observatory 近似 |
+| TUN | ✅ | ✅ | ✅ 原生 proxy/tun（Android 通过环境变量传 VpnService fd） |
+| Clash API 遥测 | ✅ | ✅ | ❌ |
+| 流量统计 | ✅ | ✅ | 🟡 stats gRPC 流量计数 |
+| 连接列表（目标/规则/出站/进程） | ✅ | ✅ | ❌ 原生不可得，UI 必须明示只能提供流量统计 |
+
+> 生成器补充说明（实现层限制，优先级低于上游能力）：三内核 CHAIN 组展开当前都要求**节点跳**；sing-box 还支持首跳引用代理组，
+> Mihomo/Xray 生成器对 `group:` 跳返回 `CHAIN_HOP_UNSUPPORTED`；Xray selector 不生成动态 selector 组，按当前选中成员固定；
+> Xray URL_TEST 生成 balancer + observatory 并给 `ENGINE_PARTIAL_FEATURE` warning。真实行为仍以真机验收为准。
+
+### 5. DNS
+
+| 能力 | sing-box | Mihomo | Xray |
+|---|---|---|---|
+| UDP / TCP / TLS / QUIC / HTTPS | ✅ | ✅ | ✅ |
+| 远程 / 直连双 DNS | ✅ | ✅（nameserver / 代理后缀） | 🟡 模块自行直连查询，经代理需额外合成 |
+| DNS 规则 DOMAIN / DOMAIN_SUFFIX | ✅ | ✅ nameserver-policy | ✅ server domains |
+| DNS 规则 DOMAIN_KEYWORD | ✅ | ❌ | ✅ |
+| DNS 规则 GEOSITE | ✅ 本地 .srs | 🟡 内置 geosite | 🟡 geodata |
+| DNS 规则 REJECT | ✅ | ✅ rcode:// 近似 | ❌ |
+| 关闭缓存 | ✅ | 🟡 内存缓存常开 | ✅ |
+| strategy PREFER_IPV4 | ✅ | ✅ 双栈近似 | 🟡 无严格 IPv4 优先 |
+| strategy PREFER_IPV6 | ✅ | 🟡 无严格 IPv6 优先 | 🟡 |
+| strategy IPV4_ONLY | ✅ | ✅ ipv6: false | ✅ UseIPv4 |
+| strategy IPV6_ONLY | ✅ | ❌ | ✅ UseIPv6 |
+| final（远程/直连/拒绝） | ✅ | ✅ / 🟡 REJECT 近似 | ✅ / 🟡 REJECT 近似 |
+| 解析代理域名走直连/远程 | ✅ | ✅ / 🟡 | 🟡 |
+| DNS 查询经代理 | ✅ | ✅ #代理组后缀 | 🟡 不能保证 |
+| DNS insecure（跳过证书校验） | ✅ | ❌ | ❌ |
+| DNS 自定义 serverName | ✅ | 🟡 由 URL 主机名决定 | 🟡 由服务器地址主机名决定 |
+
+### 6. 生成前校验与 code 约定
+
+- 节点：`profiles[i].type`、`.fields.network`、`.mux`、`.encryption`、`.echConfig`、`.mldsa65Verify`、`.certPinSha256`、`.plugin`、`.udpOverTcp`、`.serverPorts`、`.obfs`、`.socksVersion`、`.detourProfileId`、`.unsupportedReason`（sing-box 解析阶段标记）。
+- 规则：`rules[i].type` / `.value` / `.invert` / `.outbound`；分组/链式：`groups[i].type` / `.testIntervalSeconds` / `.toleranceMs` / `.members[j]`；DNS：`settings.dns.*`、`settings.dns.rules[i].*`；选中项：`selectedProfileId`。
+- error 的 `ConfigMessage.code` 以 `ERROR_` 开头（`errorsOf()` 取），warning 不带前缀（`PROFILE_SKIPPED` / `ENGINE_PARTIAL_FEATURE` / `EMPTY_GROUP_SKIPPED`）。常见 error：`UNSUPPORTED_PROTOCOL`、`UNSUPPORTED_TRANSPORT`、`UNSUPPORTED_FEATURE`、`UNSUPPORTED_RULE`、`UNSUPPORTED_GROUP`、`UNSUPPORTED_CHAIN`、`MISSING_OUTBOUND`、`MISSING_DETOUR`、`DETOUR_CYCLE`、`CHAIN_NOT_READY`、`CHAIN_DUPLICATE`、`CHAIN_HOP_UNSUPPORTED`、`CHAIN_SELECTED_BY_MEMBER`、`EMPTY_GROUP`、`GROUP_NOT_OUTBOUND`、`UNSUPPORTED_DNS`、`UNSUPPORTED_DNS_RULE`、`RULESET_MISSING`、`INVALID_RULE`、`INVALID_FIELD`、`NO_ACTIVE_PROFILE`。
+- 与 sing-box `ConfigGenerator` 约定一致：URL_TEST interval < 10 秒 / tolerance < 0 为 error；SS2022 密钥长度、WG reserved=3、UUID 格式、字段必填等仍由各生成器字段校验。
+- 每个内核一个生成器：`SingBoxConfigGenerator`（JSON）、`MihomoConfigGenerator`（YAML）、`XrayConfigGenerator`（JSON），统一由 `EngineConfigs.generate()` 按 `EngineSelection` 选择。
+
 ## A. 协议与出站
 
 | # | 功能 | 状态 | 说明 / 证据 |
@@ -13,23 +137,23 @@
 | A3 | VLESS（flow=xtls-rprx-vision） | 完成 | `LinkParserTest`、`multiProtocolStructure` |
 | A4 | VLESS Reality（公钥/shortId/指纹） | 完成 | `vless-reality-rule.json` golden 经真实 sing-box `check` 通过 |
 | A5 | VLESS + WS/gRPC/HTTPUpgrade | 完成 | core-config + 单测 |
-| A6 | XHTTP 传输 | 部分 | sing-box 1.14.11 不支持；节点保留并标 `unsupportedReason`，生成期报错（`auditUnsupportedReasonProfileIsRejectedAtGeneration`） |
+| A6 | XHTTP 传输 | 部分（按内核） | **Xray 支持**（`XrayConfigGenerator` + golden `xray/xhttp-vless-encryption.json`）；**sing-box 1.14.11 不支持**（节点保留并标 `unsupportedReason`，生成期报错）；**Mihomo v1.19.0 不支持**（生成期报错）。真机连通未实测 |
 | A7 | Trojan（TLS/WS/gRPC） | 完成 | 单测 + golden |
 | A8 | Hysteria 1.x | 完成 | 解析/生成；hop_interval 归一化 |
 | A9 | Hysteria2（obfs/端口跳跃/带宽） | 完成 | cert pin（pinSHA256）、`30s`→`30` 归一化单测 |
 | A10 | TUIC v5 | 完成 | heartbeat 字段输出 |
 | A11 | WireGuard（endpoint 形态） | 完成 | 裸 IP 自动补 `/32` `/128`；`global-wireguard.json` golden check 通过 |
-| A12 | AnyTLS | 完成 | idle session 字段输出 |
+| A12 | AnyTLS | 部分（仅 sing-box） | sing-box 支持（idle session 字段输出）；**Mihomo/Xray 无 AnyTLS 出站**，矩阵/生成期明确报错；真机未实测 |
 | A13 | Naive | 完成 | 链接/生成/配置统一 TLS/明文规则 |
 | A14 | SSH | 完成 | 私钥数组兼容；`client_version` 输出 |
 | A15 | SOCKS / HTTP 代理出站 | 完成 | 单测 |
 | A16 | Direct / Block / DNS 出站 | 完成 | hijack-dns 全模式无条件插入 |
-| A17 | Selector / URLTest 分组出站 | 完成 | 直连模式不再生成 urltest；同组选节点走 `selectOutbound` |
-| A18 | 链式代理 detour | 完成 | 不动点迭代 + 环检测；订阅 dialer-proxy/detour 回填；失效报错不直连 |
-| A19 | 多路复用 mux | 完成 | core-config 输出 |
-| A20 | uTLS 指纹 | 完成 | 与证书 pin 分离（不再错映射） |
-| A21 | ECH | 完成 | 裸 base64 自动包 PEM；订阅数组换行连接 |
-| A22 | tsubasa endpoint（私有分支） | 未做 | 预留类型；解析/生成阶段拒绝 |
+| A17 | Selector / URLTest 分组出站 | 部分（按内核） | sing-box：selector/urltest 完整；Mihomo：`select`/`url-test`；**Xray：无 selector（生成时固定为当前成员，运行时不可切换），URLTest 用 balancer+observatory 近似（矩阵 PARTIAL，生成 warning）**；直连模式不生成 urltest；同组选节点走 `selectOutbound`；真机未实测 |
+| A18 | 链式代理（三内核） | 完成（代码+单测；真机未实测） | **sing-box：outbound `detour`；Mihomo：`dialer-proxy`；Xray：`streamSettings.sockopt.dialerProxy`（v26.9.30 已移除 `proxySettings`）**。CHAIN 组显式展开（`ChainTags`，末跳为出口）、环/重复/缺失/自引用/组跳非法/节点 detour 冲突均在生成期报错不直连；订阅刷新重映射 CHAIN members/规则/选中项；链式构建器与逐跳测速见 B11；Xray/Mihomo 生成器当前只接受节点跳，sing-box 支持首跳组跳；真机数据面未实测 |
+| A19 | 多路复用 mux | 部分（按内核） | sing-box/Mihomo：smux/yamux/h2mux；**Xray 仅 mux.cool**（矩阵 PARTIAL）；core-config 输出 |
+| A20 | uTLS 指纹 | 完成 | 与证书 pin 分离（不再错映射）；三内核均支持 uTLS/fingerprint；Mihomo/Xray 的 pin 语义差异见三内核矩阵 |
+| A21 | ECH | 部分（按内核） | sing-box（裸 base64 自动包 PEM；订阅数组换行连接）/Xray 支持；**Mihomo v1.19.0 不支持 ECH**，矩阵/生成期报错 |
+| A22 | tsubasa endpoint（私有分支） | 未做 | 预留类型；三内核解析/生成阶段均拒绝（`EngineGoldenTest` 三内核拒绝用例） |
 
 ## B. 节点管理
 
@@ -45,6 +169,7 @@
 | B8 | 剪贴板导入 | 完成 | Import sheet |
 | B9 | 文件导入 | 完成 | SAF |
 | B10 | 深链接导入 | 完成 | `yuybox://import?url=…`；有副作用链接必须确认且校验应用锁（v1.0.2） |
+| B11 | 链式构建器（CHAIN 组 UI） | 完成（代码+单测；真机未实测） | `ChainBuilderScreen`：创建/多跳编辑/长按拖拽重排/保存/设为当前/整链+逐跳测速；主页链路全貌与 Dashboard/Profiles 入口；`ChainDraft` 组跳保存为 `group:<id>`；`ChainUiLogicTest`/`ChainSubscriptionRefreshTest`/`ChainConfigGeneratorTest` |
 
 ## C. 订阅
 
@@ -62,7 +187,7 @@
 | # | 功能 | 状态 | 说明 |
 |---|---|---|---|
 | D1 | TCP 测速（单/批量） | 完成 | TcpTester |
-| D2 | URL 测速（经运行内核） | 完成 | BoxCommands.urlTest |
+| D2 | URL 测速（经运行内核） | 部分（按内核） | sing-box/Mihomo 经运行内核；**Xray Engine.urlTest 明确抛错（当前不支持），不造假**；`EngineGoldenTest`/引擎单测合并后已通过；真机未实测 |
 | D3 | 并发/超时可调 | 完成 | Settings |
 | D4 | 结果排序 | 完成 | |
 | D5 | 测速不影响在用连接 | 部分 | URL 测速经运行内核；TCP 直连测速独立 |
@@ -71,10 +196,10 @@
 
 | # | 功能 | 状态 | 说明 |
 |---|---|---|---|
-| E1 | 全局/规则/直连三种模式 | 完成 | 全局不吞规则（有提示、ip_is_private 仍直连） |
-| E2 | 域名/后缀/关键词/正则/IP CIDR/端口/协议/入站 | 完成 | ConfigGenerator 单测 |
-| E3 | geosite/geoip 规则集 | 完成 | 本地 .srs；缺失时生成期报错（审计 12） |
-| E4 | 按应用（包名/UID）规则 | 完成 | 真机日志确认 `found package name` |
+| E1 | 全局/规则/直连三种模式 | 完成（代码+单测；三内核真机未实测） | **三内核生成器均实现** GLOBAL/RULE/DIRECT 语义与生成期校验；全局不吞规则（有提示、ip_is_private 仍直连）；sing-box 旧真机证据仅有 v1.0.1，Mihomo/Xray 数据面未实测 |
+| E2 | 域名/后缀/关键词/正则/IP CIDR/端口/协议/入站 | 部分（按内核） | sing-box 全部支持；Mihomo 无 PROTOCOL 规则、INBOUND 用 IN-TYPE/IN-NAME 近似；Xray PROTOCOL 仅 http/tls/quic/bittorrent、INBOUND=inboundTag、无 invert；不支持项由矩阵 error 明确拒绝；单测覆盖；真机未实测 |
+| E3 | geosite/geoip 规则集 | 部分（按内核） | **sing-box：本地 `.srs`**，缺失时生成期报错（审计 12）；**Mihomo：需内置 geosite/geoip 数据（生成 `GEOSITE/GEOIP` 规则），不能读取 `.srs`**；**Xray：geodata（`geosite:`/`geoip:`），不能读取 `.srs`**；`.srs` 规则集在 Mihomo/Xray 由矩阵明确报错；真机未实测 |
+| E4 | 按应用（包名/UID）规则 | 部分（按内核） | sing-box PACKAGE/UID 均支持（旧真机日志确认 `found package name`）；**Mihomo：UID 支持、PACKAGE 用 PROCESS-NAME 近似（矩阵 PARTIAL）**；**Xray：PACKAGE/UID 均不支持（分应用只能走 VpnService 层）**，生成期 error；三内核真机数据面未实测 |
 | E5 | 规则排序/启停/任意出站或分组 | 完成 | RoutingScreen |
 | E6 | 规则集下载/缓存/失败保留旧缓存 | 完成 | RuleSetUpdater 原子替换 |
 | E7 | 无条件 hijack-dns + FakeIP 豁免顺序（v1.0.2 移到用户规则之前） | 完成 | `auditHijackDns*` / `auditFakeIp*` 测试 |
@@ -83,8 +208,8 @@
 
 | # | 功能 | 状态 | 说明 |
 |---|---|---|---|
-| F1 | VPN 分应用（白名单/黑名单） | 完成 | `VpnService.Builder addAllowed/DisallowedApplication` |
-| F2 | 路由规则按应用指定出站 | 完成 | PACKAGE/UID 规则 |
+| F1 | VPN 分应用（白名单/黑名单） | 完成（VpnService 层，三内核通用；真机未实测） | `VpnService.Builder addAllowed/DisallowedApplication`，与内核无关；三内核均可复用；真机新数据面未实测 |
+| F2 | 路由规则按应用指定出站 | 部分（按内核） | 按内核能力：sing-box PACKAGE/UID；Mihomo UID + PROCESS-NAME 近似；**Xray 不支持 PACKAGE/UID 路由规则**（生成期报错）；详见三内核矩阵 |
 | F3 | 界面明确区分 | 完成 | 路由页分两处说明 |
 
 ## G. DNS
@@ -93,17 +218,17 @@
 |---|---|---|---|
 | G1 | 远程/直连双 DNS | 完成 | DnsScreen |
 | G2 | DoH/DoT/DoQ/UDP/TCP | 完成 | DoT/DoQ 默认 853（审计 12） |
-| G3 | FakeIP | 完成 | 198.18.0.0/15、fc00::/18；TUN 排除列表挖掉假 IP 段 |
-| G4 | DNS 规则 | 完成 | |
+| G3 | FakeIP | 完成（代码+单测；三内核真机未实测） | sing-box：198.18.0.0/15、fc00::/18，TUN 排除假 IP 段；Mihomo：enhanced-mode fake-ip；Xray：fakeDns + sniffing destOverride；三内核配置生成已实现，真机未实测 |
+| G4 | DNS 规则 | 部分（按内核） | sing-box 完整；Mihomo 无 DOMAIN_KEYWORD 规则、GEOSITE 需内置 geosite、REJECT 用 rcode:// 近似；Xray 无 REJECT 语义、geodata；三内核生成器已按矩阵校验/映射；真机未实测 |
 | G5 | 缓存 | 完成 | |
-| G6 | IPv4/IPv6 策略 | 完成 | 直连模式 strategy 跟随 ipv6Mode |
+| G6 | IPv4/IPv6 策略 | 部分（按内核） | sing-box 完整；Mihomo 无严格 PREFER_IPV4/IPV6、不支持 IPV6_ONLY；Xray 无严格 PREFER_*；直连模式 strategy 跟随 ipv6Mode；三内核真机未实测 |
 | G7 | 域名解析走指定出站 | 完成 | default_domain_resolver |
 
 ## H. TUN 与入站
 
 | # | 功能 | 状态 | 说明 |
 |---|---|---|---|
-| H1 | VpnService TUN | 完成 | 真机验证 |
+| H1 | VpnService TUN | 部分（按内核） | sing-box：旧版真机验证；Mihomo：通过宿主 `openTun`/fd 接线，代码+单测；Xray：原生 `tun` inbound + `xray.tun.fd`（无 tun2socks），代码+单测；**Mihomo/Xray 真机 TUN 与 UDP 未实测** |
 | H2 | system/gvisor/mixed 栈 | 完成 | 设置项 |
 | H3 | MTU 可调 | 完成 | |
 | H4 | IPv6 开/关/仅代理 | 完成 | route_exclude 补集处理 FakeIP |
@@ -112,6 +237,7 @@
 | H7 | 局域网共享与鉴权 | 完成 | 无鉴权直接报错 LAN_NO_AUTH |
 | H8 | 绕过局域网 | 完成 | 私有地址直连 |
 | H9 | 默认网络监控（审计 14） | 完成 | INTERNET+NOT_VPN、VALIDATED 优先、name:index 去重、setUnderlyingNetworks |
+| H10 | 三内核 TUN 接线与自身流量排除 | 完成（代码+单测；真机未实测） | Mihomo 配置 `tun.file-descriptor: 0` 由 JNI 注入宿主 fd；Xray 原生 TUN 经环境变量 `xray.tun.fd`；Mihomo 自身流量回环由宿主 `excludeSelf`（VpnService 排除自身包名）避免，真实 protect 回调未实现 |
 
 ## I. 状态与统计
 
@@ -121,7 +247,7 @@
 | I2 | 实时上下行速率 | 完成 | 独立 trafficFlow 叶子收集（审计 16） |
 | I3 | 会话流量 | 完成 | |
 | I4 | 分组/节点流量统计 | 完成 | |
-| I5 | 连接列表（目标/规则/出站/进程） | 完成 | 独立 connectionsFlow |
+| I5 | 连接列表（目标/规则/出站/进程） | 部分（按内核） | sing-box/Mihomo 经 Clash API 提供；**Xray 原生无连接列表/连接级出站信息，UI 必须明示只提供流量统计**；三内核真机未实测 |
 | I6 | 出口 IP 与地区检测 | 部分 | 已实现 `ipwho.is`；本环境无可用节点未做全协议实测 |
 | I7 | 延迟历史小图 | 完成 | Sparkline |
 
@@ -134,6 +260,7 @@
 | J3 | 暂停/清空/导出 | 完成 | |
 | J4 | 自动脱敏 | 完成 | 含 passphrase、Authorization/Cookie 冒号形式、裸密钥（审计 8） |
 | J5 | 日志行自增 id + 贴底跟随（审计 16） | 完成 | |
+| J6 | 三内核启动日志头与导出日志头 | 完成（代码+单测；真机未实测） | 启动行/导出日志头统一 `engine=<wire> version=<version>`（`ServiceState.engineTag`/`pinnedVersion`），版本与 BuildConfig 一致；F 线断言脚本 `assert-kernel-versions.sh`；真机日志头未实测 |
 
 ## K. 备份与同步
 
@@ -166,12 +293,14 @@
 | M4 | 测速参数 | 完成 | |
 | M5 | 订阅更新间隔 | 完成 | |
 | M6 | 检查更新（仅正式版、严格更新） | 完成 | UpdateCheckerTest |
+| M7 | 默认内核 + 节点级内核覆盖 | 完成（代码+单测；真机未实测） | 设置页选择 `defaultEngine`；节点编辑页 `engineOverride`（跟随/单内核）；`EngineSelection` 规则：节点覆盖 > 默认，CHAIN 取末跳覆盖；`EngineSelectionTest`；设置页显示各内核可用性与初始化错误 |
+| M8 | 三内核版本展示（设置页/关于页） | 完成（代码+单测；真机未实测） | 设置页/关于页展示 `BuildConfig.LIBBOX_VERSION` / `MIHOMO_VERSION` / `XRAY_VERSION` 与默认内核；`KernelVersionContractTest`/`assert-kernel-versions.sh`；真机截图未取 |
 
 ## N. 配置预览与错误定位
 
 | # | 功能 | 状态 | 说明 |
 |---|---|---|---|
-| N1 | 查看生成配置（脱敏） | 完成 | ConfigPreviewScreen |
+| N1 | 查看生成配置（脱敏，三内核格式） | 完成（代码+单测；真机未实测） | ConfigPreviewScreen/配置预览按 `ConfigFormat` 展示 sing-box JSON / Mihomo YAML / Xray JSON（脱敏）；`ConfigRedactor` 覆盖 |
 | N2 | 校验失败可读定位 | 完成 | ConfigMessage(path/message/hint) |
 
 ## O. 外观与体验
@@ -228,3 +357,30 @@
 | R8 | 负向测试 | 完成 | 单元测试覆盖错误节点/404/规则集缺失/非法配置；应用不崩溃 |
 | R9 | 单元测试全过并汇报总数 | 完成 | 见 CI / PROGRESS |
 | R10 | 签名 Release APK、仓库、文档 | 完成 | GitHub Actions + Release |
+| R11 | 三内核 × 三模式 × IP/TCP/UDP/DNS 真机数据面 | 未实测 | `ACCEPTANCE.md` 3.1 共 36 项（SB/MH/XR × GL/RU/DI × IP/TCP/UDP/DNS）；当前无可用 APK 安装/真机自动化受限/容器无真实代理节点；已有单测/golden/配置解析不替代 |
+| R12 | 三内核两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集 | 未实测（真机） | `ACCEPTANCE.md` 3.2–3.4；生成器 + golden 已完成并在容器通过 `EngineGoldenTest`；真机服务端/节点缺失 |
+| R13 | 运行中切内核（会话重建/流量继续增长/日志不重复） | 未实测（真机） | `ACCEPTANCE.md` 3.5（6 项）；B 线引擎切换/回滚单测（`EngineSessionSwitchTest`/`SessionRollbackTest`）通过；真机未测 |
+| R14 | 三内核分应用/FakeIP/绕过局域网；不支持组合报错不启动 | 未实测（真机） | `ACCEPTANCE.md` 3.6–3.7；矩阵 38 项单测与 E 线校验已合并；真机未测；Xray 不支持 PACKAGE/UID 路由规则，需验证明确报错 |
+| R15 | 覆盖安装旧数据保留、三内核版本展示与日志头 | 未实测（真机） | `ACCEPTANCE.md` 3.8–3.9（UP-1/UP-2、VER-UI/LOG/CI）；旧 v1.0.1 覆盖安装与版本断言为历史证据，不适用三内核新包；新包未安装真机 |
+
+## S. 三内核与链式代理增强（2026-12，代码+单测；真机均未实测）
+
+> 本节汇总跨模块的新增能力。状态列「完成（代码+单测）」只代表仓库实现与容器内测试/配置解析通过，
+> **真机数据面、APK 覆盖安装、运行中切内核等均未实测**；详见 `ACCEPTANCE.md` 与 `PROGRESS.md`。
+
+| # | 功能 | 状态 | 说明 / 证据 |
+|---|---|---|---|
+| S1 | Engine 抽象 + 三内核注册/工厂 | 完成（代码+单测；真机未实测） | `Engine`/`EngineSession`/`EngineHost`/`EngineEvent`/`EngineFactory`/`EngineRegistry`；`SingBoxFactory`/`MihomoFactory`/`XrayFactory` 注册；单内核初始化失败隔离；`EngineRegistryTest`、`EngineTrafficAndLogTest` 通过 |
+| S2 | 默认内核 + 节点级 `engineOverride` | 完成（代码+单测；真机未实测） | `AppSettings.defaultEngine`、`ProxyProfile.engineOverride`；`EngineSelection`/`EngineConfigs` 路由；`EngineSelectionTest`；UI 设置页/节点编辑入口 |
+| S3 | 三内核配置生成器（统一入口） | 完成（代码+单测/配置解析；真机未实测） | `EngineConfigs.generate(request, engine)` → `SingBoxConfigGenerator`(JSON)/`MihomoConfigGenerator`(YAML)/`XrayConfigGenerator`(JSON)；`EngineConfigResult.Success/Failure`、`format`、`profileTags/groupTags/finalTag/chainHopTags` 统一；生成器先跑 `EngineCapabilities.validate` |
+| S4 | 功能矩阵与生成前校验（E 线） | 完成（代码+38 单测；真机未实测） | `EngineCapabilities`/`EngineCapabilityMatrix`/`EngineValidator`；`EngineCapabilitiesTest` 38 个；error/warning 约定；文档 `core-config/src/test/resources/engine-capability-matrix.md`；生成器合并后 `core-config:test` 通过 |
+| S5 | 链式构建器与订阅重映射（A 线） | 完成（代码+单测；真机未实测） | `ChainBuilderScreen`、`ChainDraft`、主页链路全貌、整链/逐跳测速；订阅刷新在落库事务内重映射 CHAIN members/规则/选中项；`ChainConfigGeneratorTest`、`ChainSubscriptionRefreshTest`、`ChainUiLogicTest` |
+| S6 | Mihomo YAML 生成器（C 线） | 完成（代码+单测/golden；真机未实测） | `MihomoConfigGenerator`：协议映射/链式 `dialer-proxy`/select+url-test/规则映射/DNS/FakeIP/TUN 占位；拒绝 AnyTLS/Naive/XHTTP 等；golden `mihomo/chain-two-hop.yaml`、`mihomo/clash-import-ruleset.yaml` 已生成并通过 `EngineGoldenTest` |
+| S7 | Xray JSON 生成器（D 线） | 完成（代码+单测/golden；真机未实测） | `XrayConfigGenerator`：VLESS（flow/encryption/xhttp/ws/grpc/httpupgrade/kcp/reality+tls）、VMess/Trojan/SS/SOCKS/HTTP/WireGuard/Hysteria2；链式 `streamSettings.sockopt.dialerProxy`；规则/DNS/FakeDNS/TUN `tun-in`+mixed+stats；不支持字段显式报错；golden `xray/chain-two-hop.json`、`xray/xhttp-vless-encryption.json` |
+| S8 | Mihomo 引擎与自建 JNI AAR | 完成（代码+单测；arm64 构建通过，真机未实测） | `scripts/build-mihomo.sh` + `mihomo-jni/`（自建 JNI c-shared，规避与 `libbox.aar` 的 `go/Seq` 重复类）；`MihomoNative`/`MihomoEngine`/`MihomoSession`（随机端口+64hex secret）/`ClashApiClient`（仅 127.0.0.1+Bearer）；`MihomoEngineTest` 等通过；容器 arm64 AAR 13MB（so 38.1MiB），三 ABI 待全量/CI；真机未实测 |
+| S9 | Xray 引擎与自建 JNI AAR | 完成（代码+单测；arm64 构建通过，真机未实测） | `scripts/build-xray.sh` + `xray-jni/`（自建 JNI c-shared + JNI C shim，Go 1.27 GOTOOLCHAIN=auto）；原生 TUN fd 经 `xray.tun.fd`，无 tun2socks；`XrayEngine`/`XrayNative`/`StatsParser`/`XrayFactory`；不支持 selectOutbound/urlTest/connections 明确抛错；容器 arm64 AAR 12MB（so 35M），三 ABI 待全量/CI；真机未实测 |
+| S10 | 三内核构建脚本与 AAR 纪律 | 完成（脚本/CI 已合并；构建证据部分） | `scripts/build-libbox.sh`（sing-box gomobile）、`build-mihomo.sh`、`build-xray.sh` 唯一入口，钉版校验、禁止预编译二进制混入；`scripts/assert-kernel-versions.sh`、`assert-kernel-aars.sh`、`verify-apk-abis.sh`；CI 三内核分别缓存/构建，失败即红 |
+| S11 | 三内核版本展示与日志头（F 线） | 完成（代码+单测/脚本；真机未实测） | `BuildConfig.LIBBOX_VERSION/MIHOMO_VERSION/XRAY_VERSION`、`core-model` 常量；设置/关于页展示默认内核+三版本；日志 `engine=<wire> version=<version>`；`KernelVersionContractTest`、`assert-kernel-versions.sh`、CI 版本断言 |
+| S12 | 运行中切内核与失败回滚（B 线审计修复） | 完成（代码+单测；真机未实测） | 运行中 ACTION_START 恢复热重载、同引擎 `reload` 保留 TUN/旧会话；切内核/reload 失败以 `SessionRollbackSnapshot` 回滚内存与磁盘 active meta/config；`EngineSessionSwitchTest`、`SessionRollbackTest`、`ActiveSessionStoreTest`；真机切换未测 |
+| S13 | 打包/ABI 分包与 APK 校验 | 完成（脚本/CI；新三内核包真机未实测） | CI 断言三 AAR 均含三 ABI `.so`；APK 每 ABI 仅含对应三内核 `.so`，`verify-apk-abis.sh` 验签+ABI+体积；三 ABI 全量构建进行中/以 CI 为准；APK 未在真机安装 |
+| S14 | G 线测试/验收资产 | 完成（文档/测试/脚本；真机取证未做） | `ACCEPTANCE.md`（全部数据面未实测）、`EngineFixtures`/`EngineGoldenTest`/`EngineSelectionTest`、`scripts/validate-kernel-configs.sh`（官方二进制解析校验，缺失 SKIP）、`scripts/acceptance/*`、`evidence/` 模板 |

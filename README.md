@@ -1,13 +1,13 @@
 # YUY-Box
 
-> 基于 **sing-box 1.14.11** 的 Android 代理客户端，从零实现的全新项目（不基于 NekoBox 代码）。
+> 支持 **sing-box 1.14.11 / Mihomo v1.19.0 / Xray v26.9.30** 三内核的 Android 代理客户端，从零实现的全新项目（不基于 NekoBox 代码）。
 > 外观信息结构参考 NekoBox，界面与实现全部重写；使用 Kotlin + Jetpack Compose + Material 3。
 
 [![Android CI](https://github.com/seventhrainyday/YUY-Box/actions/workflows/android.yml/badge.svg)](https://github.com/seventhrainyday/YUY-Box/actions/workflows/android.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 ![minSdk](https://img.shields.io/badge/minSdk-26-3DDC84)
 ![targetSdk](https://img.shields.io/badge/targetSdk-37-3DDC84)
-![kernel](https://img.shields.io/badge/sing--box-1.14.11-5E5E5E)
+![kernels](https://img.shields.io/badge/kernels-sing--box%201.14.11%20%7C%20Mihomo%20v1.19.0%20%7C%20Xray%20v26.9.30-5E5E5E)
 
 ## 目录
 
@@ -30,26 +30,33 @@
 
 | 类别 | 内容 |
 |---|---|
-| 内核 | sing-box **1.14.11**（官方源码以 gomobile 构建的 `libbox.aar`，版本显示在关于页与启动日志） |
-| 协议 | Shadowsocks（含 2022 / 插件 / UDP over TCP）、VMess、VLESS（Reality / Vision / WS / gRPC / HTTPUpgrade / HTTP）、Trojan、Hysteria、Hysteria2、TUIC、WireGuard（endpoint）、AnyTLS、Naive、SSH、SOCKS、HTTP |
-| 路由出站 | `direct`、`block`、DNS 劫持、**Selector**（手动选择组）、**URLTest**（自动测速组） |
-| 出站能力 | 链式代理（detour）、多路复用（smux / yamux / h2mux）、uTLS 指纹、ECH、Reality、mux padding |
-| 节点管理 | 手动添加/编辑/删除/克隆；分组（文件夹 / 选择组 / 自动测速组）与标签；搜索（后台线程 + 防抖）；排序；多选批量测速/重命名/删除；去重；二维码生成与扫码导入；剪贴板/文件导入 |
+| 内核 | **sing-box 1.14.11**（`libbox.aar`，官方源码 gomobile 构建）、**Mihomo v1.19.0**（`libmihomo.aar`，自建 JNI c-shared）、**Xray v26.9.30**（`libxray.aar`，自建 JNI c-shared）；设置页/关于页展示三内核版本，启动与导出日志头带 `engine=<wire> version=<version>` |
+| 内核选择 | 全局默认内核（设置页）+ 节点级覆盖（跟随全局 / sing-box / Mihomo / Xray）；CHAIN 链式组取末跳节点的覆盖值；`EngineSelection` 统一解析 |
+| 协议（按内核能力校验） | sing-box：Shadowsocks（含 2022 / 插件 / UDP over TCP）、VMess、VLESS（Reality / Vision / WS / gRPC / HTTPUpgrade / HTTP）、Trojan、Hysteria、Hysteria2、TUIC、WireGuard（endpoint）、AnyTLS、Naive、SSH、SOCKS、HTTP；Mihomo：SS/VMess/VLESS/Trojan/Hysteria/Hysteria2/TUIC/WireGuard/SSH/SOCKS5/HTTP（无 AnyTLS/Naive/XHTTP）；Xray：VLESS（Vision / **XHTTP** / **VLESS Encryption** / REALITY）、VMess、Trojan、SS（无 SIP003 插件）、SOCKS5、HTTP、WireGuard、Hysteria2（无 TUIC/AnyTLS/Naive/SSH/Hysteria1）。**不支持组合在配置生成前由矩阵校验明确报错，不静默丢弃或回退直连** |
+| 路由出站 | `direct`、`block`、DNS 劫持、**Selector**（手动选择组）、**URLTest**（自动测速组）、**CHAIN**（链式组，有序跳，末跳为出口）；Xray 无原生 selector（固定为当前选中成员）、URLTest 用 balancer+observatory 近似 |
+| 出站能力 | 链式代理（sing-box `detour` / Mihomo `dialer-proxy` / Xray `streamSettings.sockopt.dialerProxy`）、多路复用（sing-box/Mihomo smux/yamux/h2mux；Xray mux.cool）、uTLS 指纹、ECH（sing-box/Xray）、Reality（Xray 支持后量子参数）、mux padding |
+| 链式构建器 | 独立「链式构建」页：创建/多跳编辑/长按拖拽重排/保存/设为当前/整链与逐跳测速；主页链路全貌；链组任一跳缺失/重复/成环/自引用/禁用/非法组跳均在生成期报错 |
+| 节点管理 | 手动添加/编辑/删除/克隆；节点级内核覆盖；分组（文件夹 / 选择组 / 自动测速组 / 链式组）与标签；搜索（后台线程 + 防抖）；排序；多选批量测速/重命名/删除；去重；二维码生成与扫码导入；剪贴板/文件导入 |
 | 订阅 | URL 订阅；自动识别 **base64 / Clash YAML / sing-box JSON / 纯链接 / SIP008**；手动与定时更新（WorkManager）；更新失败保留旧节点；解析 `subscription-userinfo`（已用/总量/到期）；订阅节点与手动节点完全隔离 |
 | 测速 | TCP 测速（单节点/批量/可调并发）；URL 测速（通过运行中内核，不打断已有连接）；结果排序；延迟历史小图 |
-| 路由 | 全局 / 规则 / 直连三种模式；域名、域名后缀、关键词、正则、IP CIDR、端口/端口范围、协议（嗅探）、入站、geosite/geoip、应用包名、UID 规则；可排序、启停、指定任意出站或分组 |
-| 按应用代理 | ① **VPN 分应用**（`VpnService` 的允许/排除列表，决定哪些 App 进隧道）② **路由规则按应用**（PACKAGE/UID 指定出站）——界面分两处明确区分 |
-| DNS | 远程/直连双 DNS；DoH / DoT / DoQ / UDP / TCP；FakeIP；DNS 规则；缓存；IP 策略；域名解析走指定出站 |
-| TUN 与入站 | `VpnService` TUN（system / gvisor / mixed 栈可选）；MTU 可调；IPv6 开 / 关 / 仅代理；sniff；本地 SOCKS/HTTP 混合入站；局域网共享与鉴权；绕过局域网 |
-| 状态与统计 | 连接状态、当前节点、实时上下行速率、会话流量、按出站/分组流量统计、连接列表（目标 / 规则命中 / 出站 / 进程）、出口 IP 与地区检测、延迟历史 |
+| 路由 | 全局 / 规则 / 直连三种模式；域名、域名后缀、关键词、正则、IP CIDR、端口/端口范围、协议（嗅探）、入站、geosite/geoip、应用包名、UID 规则；可排序、启停、指定任意出站或分组；**三内核按功能矩阵校验**（如 Xray 不支持 PACKAGE/UID/invert，Mihomo 无 PROTOCOL，均生成期报错） |
+| 按应用代理 | ① **VPN 分应用**（`VpnService` 的允许/排除列表，决定哪些 App 进隧道，三内核通用）② **路由规则按应用**（PACKAGE/UID 指定出站；按内核能力：sing-box 两者，Mihomo UID + PROCESS-NAME 近似，Xray 不支持）——界面分两处明确区分 |
+| DNS | 远程/直连双 DNS；DoH / DoT / DoQ / UDP / TCP；FakeIP（三内核：fakeip / fake-ip / fakeDns）；DNS 规则；缓存；IP 策略；域名解析走指定出站；按内核矩阵校验限制 |
+| TUN 与入站 | `VpnService` TUN（system / gvisor / mixed 栈可选）；MTU 可调；IPv6 开 / 关 / 仅代理；sniff；本地 SOCKS/HTTP 混合入站；局域网共享与鉴权；绕过局域网；sing-box 经 libbox、Mihomo 经 fd + JNI、Xray 经原生 `tun` inbound（`xray.tun.fd`，无 tun2socks） |
+| 状态与统计 | 连接状态、当前节点/内核、实时上下行速率、会话流量、按出站/分组流量统计、连接列表（sing-box/Mihomo 经 Clash API；Xray 原生无连接列表，UI 明示仅流量统计）、出口 IP 与地区检测、延迟历史 |
 | 日志 | 实时日志；级别可选；暂停/清空/导出；**导出与界面显示自动脱敏**（密码、UUID、私钥、订阅链接、令牌） |
 | 备份同步 | 本地全量备份/恢复；WebDAV 上传/下载/测试；备份可选口令加密（PBKDF2-HMAC-SHA256 + AES-256-GCM）；恢复前预览差异 |
 | 系统集成 | 通知栏状态与快捷断开；快速设置磁贴；桌面小部件；开机自启；应用快捷方式；深链接 `yuybox://` |
 | 设置 | 主题（浅/深/系统 + 动态取色）；语言（中文/英文/跟随系统）；日志级别；测速参数；订阅间隔；检查更新（只查本仓库正式版，只提示严格更新，不降级） |
-| 配置预览 | 查看当前生成的完整 sing-box 配置（脱敏版）；校验失败给出字段路径与可读原因 |
+| 配置预览 | 按当前内核查看生成的完整配置（sing-box JSON / Mihomo YAML / Xray JSON，脱敏版）；校验失败给出字段路径与可读原因 |
+| 功能矩阵 | 三内核 × 协议/传输/规则/DNS/能力矩阵（`EngineCapabilities`），生成前逐节点/逐规则/逐组校验；error 阻断生成，禁止静默丢弃/改语义/回退直连 |
 | 安全 | 凭据/订阅 URL/口令 AES-GCM 加密存储（优先 Android Keystore）；应用锁 PIN（PBKDF2）；可选禁止截屏；备份加密；`allowBackup=false` |
 
-更细的逐项状态与验收证据见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md)。
+更细的逐项状态与验收证据见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md)（含三内核能力矩阵章节）与 [ACCEPTANCE.md](ACCEPTANCE.md)。
+
+> **重要声明**：三内核与链式增强的**真机数据面验收尚未执行**（`ACCEPTANCE.md` 全部数据面条目为「未实测」）。
+> 当前已验证的是代码 + 单元测试 + golden/配置解析（容器内 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug` 通过）；
+> 不把单测/golden/配置解析当作真机通过。
 
 ## 安装
 
@@ -70,6 +77,9 @@
 7. **DNS**：远程/直连服务器、协议（DoH/DoT/DoQ/UDP/TCP）、FakeIP、缓存、策略、规则都可配置；在路由中使用 `dns` 出站即劫持 DNS。
 8. **测速**：单节点点 TCP / URL 测速；节点页「多选」可批量测速。URL 测速通过运行中的内核完成，需要先连接。
 9. **诊断**：日志页可暂停、清空、导出（自动脱敏）；连接页可看每条连接的进程归属、命中规则与出站；关于页可看内核版本与配置预览（脱敏）。
+10. **切换内核**：设置页选择全局默认内核（sing-box / Mihomo / Xray），或在节点编辑页为单节点指定内核覆盖；选中链式组时使用末跳节点的覆盖值（否则用全局默认）。运行中切换内核会重建会话/隧道，失败按快照回滚。
+11. **链式代理**：抽屉进入「链式构建」，新建 CHAIN 组，按顺序添加节点跳（首跳→…→末跳，末跳为出口），可长按拖拽重排、设为当前、整链/逐跳测速；规则出站可选 `group:<链组>`。
+12. **内核差异**：Xray 支持 XHTTP / VLESS Encryption / REALITY 后量子参数但无 TUIC/AnyTLS/Naive/SSH/Hysteria1、无 PACKAGE/UID 路由规则、无原生 selector/连接列表；Mihomo 支持 Clash YAML 导入与 dialer-proxy 链式但无 AnyTLS/Naive/XHTTP/ECH。不支持的组合会在连接前明确报错。
 
 ## 构建
 
@@ -78,11 +88,11 @@
 | 工具 | 版本 |
 |---|---|
 | JDK（Gradle） | 21 |
-| JDK（sing-box libbox 脚本） | 17 |
+| JDK（内核脚本；gomobile / jni.h） | 17 |
 | Android SDK | `platforms;android-37.0`、`platforms;android-37.1`、`platforms;android-24`、`build-tools;37.0.0`、`platform-tools` |
 | Android NDK | `28.0.13004108` |
-| Go | ≥ 1.26（本项目用 1.26.12） |
-| gomobile / gobind | `github.com/sagernet/gomobile@v0.1.13` |
+| Go | sing-box/Mihomo ≥ 1.26（本项目用 1.26.12）；Xray 脚本要求 Go 1.27（`GOTOOLCHAIN=auto` 自动拉取） |
+| gomobile / gobind | `github.com/sagernet/gomobile@v0.1.13`（仅 sing-box libbox 使用；Mihomo/Xray 走自建 JNI c-shared） |
 
 ### 1. 构建内核 `libbox.aar`（必需，不入库）
 
@@ -98,7 +108,31 @@ scripts/build-libbox.sh
 
 脚本等价于官方 `build_libbox` 流程：克隆 `SagerNet/sing-box v1.14.11`，用 `gomobile bind` 生成带 `with_gvisor,with_quic,with_wireguard,with_utls,with_naive_outbound,with_clash_api,...` 标签的 AAR。arm64 Linux 宿主机上 NDK 只提供 x86_64 宿主工具链，本项目构建时使用了「宿主原生 clang-19 + NDK sysroot」的 `prebuilt/linux-aarch64` 包装目录与打过最小补丁的 gomobile；x86_64 宿主机（如 GitHub Runner）无需补丁，直接使用官方流程即可（CI 已验证）。
 
-### 2. 构建 APK
+### 2. 构建 Mihomo `libmihomo.aar` 与 Xray `libxray.aar`（必需，不入库）
+
+三个内核 AAR 都由仓库内脚本从**钉版源码**自建，仓库不提交二进制，也**不使用来源不明的预编译包**（`scripts/build-mihomo.sh` 会拒绝 `mihomo-jni/` 中混入 `.so/.a/.o`；`scripts/build-xray.sh` 同理从 `XTLS/Xray-core` 源码编译）。
+
+为什么 Mihomo/Xray 不用 gomobile Java 绑定：`libbox.aar`（sing-box）已经打包了 `go/Seq` 等 Go runtime Java 类；再引入 gomobile 生成的 Java 绑定会与 `libbox.aar` 重复类冲突。因此 Mihomo/Xray 采用**自建 JNI c-shared AAR**（`-buildmode=c-shared`，只含 `jni/<abi>/lib*.so` 与最小 `AndroidManifest.xml`、空 `classes.jar`），Kotlin 侧通过 `MihomoNative`/`XrayNative` 的 JNI 入口调用，从而与 sing-box 的 gomobile 产物共存。
+
+```bash
+# Mihomo v1.19.0（钉版 commit 613becd8eac3bfe1f3584c186b78f77760263311）：
+#   scripts/build-mihomo.sh + mihomo-jni/（Go c-shared，NDK clang 交叉编译三 ABI）
+bash scripts/build-mihomo.sh
+# 产物：app/libs/libmihomo.aar（jni/arm64-v8a、jni/armeabi-v7a、jni/x86_64 的 libmihomo.so）
+
+# Xray-core v26.9.30：
+#   scripts/build-xray.sh + xray-jni/（Go module，Go 1.27 GOTOOLCHAIN=auto，-buildmode=c-shared）
+bash scripts/build-xray.sh
+# 产物：app/libs/libxray.aar（jni/<abi>/libxray.so；原生 TUN 由 Xray tun inbound 读取 xray.tun.fd）
+
+# 断言：版本一致 + 三个 AAR 都含三 ABI 的 .so（CI 与本地共用）
+bash scripts/assert-kernel-versions.sh
+bash scripts/assert-kernel-aars.sh
+```
+
+依赖：Go（sing-box gomobile 需 1.26；Mihomo ≥1.20；Xray 需 Go 1.27，脚本自动用 `GOTOOLCHAIN=auto` 拉取）、Android SDK/NDK 28（`ANDROID_NDK_HOME` 或探测 SDK 下 `ndk/28*`）、JDK 17 的 `jni.h`（`JAVA17_HOME`/`JAVA_HOME` 或 NDK sysroot）。脚本支持 `TARGETS` 只构建单 ABI（如容器内 `TARGETS=arm64-v8a`），CI 构建三 ABI。
+
+### 3. 构建 APK
 
 ```bash
 # 让 Gradle 找到 SDK
@@ -119,10 +153,29 @@ export YUYBOX_KEY_PASSWORD=...
 
 > 未提供签名环境变量时，`assembleRelease` 会退回 debug 签名——**这种包不能作为正式发布**，仅用于本地验证。
 
-### 3. 测试
+### 4. 测试
 
 ```bash
 ./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
+```
+
+三内核 golden 测试（生成器/链式合并后已不再 skipped；仅人工复核 diff 后才更新 golden）：
+
+```bash
+./gradlew :core-config:test --tests '*EngineGoldenTest*' --tests '*EngineSelectionTest*'
+# 生成/更新 golden（当前已生成 5 个新 golden）：
+YUYBOX_UPDATE_GOLDEN=1 ./gradlew :core-config:test --tests '*EngineGoldenTest*'
+# 导出示例配置供官方二进制解析校验（不是真机验收）：
+YUYBOX_DUMP_KERNEL_CONFIGS=1 ./gradlew :core-config:test --tests '*EngineGoldenTest*'
+```
+
+官方二进制配置解析校验（可选，需自行下载钉版二进制到 `/tmp`，缺失时明确 SKIP 且退出码非 0，不伪造通过）：
+
+```bash
+SINGBOX_BIN=/tmp/sing-box-1.14.11/sing-box \
+MIHOMO_BIN=/tmp/mihomo-v1.19.0/mihomo \
+XRAY_BIN=/tmp/xray-v26.9.30/xray \
+  scripts/validate-kernel-configs.sh --golden --report evidence/<run-id>/kernel-config-validate.txt
 ```
 
 ## GitHub Actions 云端构建
@@ -130,19 +183,20 @@ export YUYBOX_KEY_PASSWORD=...
 工作流：[`.github/workflows/android.yml`](.github/workflows/android.yml)
 
 - 触发：push 到 `main` / PR / 手动 `workflow_dispatch`；推送 `v*` 标签时自动创建 GitHub Release 并附上 APK。
-- 每次流程：安装 Android SDK/NDK 28 + Go 1.26 + gomobile → 从 sing-box v1.14.11 源码构建三 ABI 的 `libbox.aar` → 跑全部单元测试 → 构建 APK → `apksigner verify` → 上传 Artifacts。
+- 每次流程：安装 Android SDK/NDK 28 + Go 1.26 + gomobile → `scripts/assert-kernel-versions.sh` 断言三内核脚本/版本一致 → **分别缓存并构建**三内核 AAR：`libbox.aar`（sing-box 1.14.11，`scripts/build-libbox.sh`）、`libmihomo.aar`（Mihomo v1.19.0，`scripts/build-mihomo.sh`，cache key 含脚本与 `mihomo-jni/**` hash）、`libxray.aar`（Xray v26.9.30，`scripts/build-xray.sh`，cache key 含脚本与 `xray-jni/**` hash）；任一构建失败 job 直接失败，不 continue-on-error → `scripts/assert-kernel-aars.sh` 断言三个 AAR 都含 arm64-v8a/armeabi-v7a/x86_64 的 `.so` → 跑全部单元测试 → lint → 构建 APK（按 ABI 分包）→ 断言 tag 版本与 BuildConfig 三内核版本 → `scripts/verify-apk-abis.sh` 验签、断言每 ABI APK 只含对应 ABI 的三内核 so 并输出 `apk-sizes.txt` → 上传 Artifacts。
 - 已配置仓库 Secrets（`YUYBOX_KEYSTORE_BASE64`、`YUYBOX_KEYSTORE_PASSWORD`、`YUYBOX_KEY_ALIAS`、`YUYBOX_KEY_PASSWORD`）时产出**签名 Release APK**；未配置时只产出 debug APK。
-- 注意：libbox 编译约 8–10 分钟，且固定使用 NDK `28.0.13004108`（`libcronet.a` 需要 NDK 28）。
+- 注意：libbox 编译约 8–10 分钟；三个内核均固定使用 NDK `28.0.13004108`（`libcronet.a` 需要 NDK 28）。Mihomo/Xray 自建 JNI AAR 编译时间以 CI 为准。
 
 ## 项目结构
 
 ```
 YUY-Box/
-├── app/                     Android 应用（Compose UI、Service、Room、libbox 集成）
-│   ├── libs/                本地 libbox.aar（不入库）
+├── app/                     Android 应用（Compose UI、Service、Room、Engine 抽象与三内核集成）
+│   ├── libs/                本地 libbox.aar / libmihomo.aar / libxray.aar（不入库，脚本自建）
 │   └── src/main/java/com/yuybox/app/
 │       ├── data/            Room、DataStore 设置、加密存储（SecretCipher）
-│       ├── service/         YuyVpnService（VpnService + PlatformInterface）、连接编排、状态
+│       ├── engine/          Engine 接口/EngineHost/EngineRegistry；singbox/（libbox）、mihomo/（JNI+Clash API）、xray/（JNI+stats）
+│       ├── service/         YuyVpnService（VpnService + EngineHost）、连接编排、会话切换/回滚、状态
 │       ├── sub/             订阅更新、规则集下载、WorkManager Worker
 │       ├── system/          磁贴、小部件、开机自启、无界面开关
 │       ├── test/            TCP 测速、出口 IP 检测
@@ -150,19 +204,23 @@ YUY-Box/
 │       ├── ui/              主题、组件、各功能页面、MainViewModel
 │       └── util/            更新检查
 ├── core-model/              共享数据模型（ProxyProfile、ProxyGroup、RouteRule、AppSettings…）
-├── core-link/               链接/订阅解析与生成（102 个单测）
-├── core-config/             sing-box 1.14 配置生成、校验、脱敏（51 个单测 + golden 配置）
-├── core-backup/             备份加密、差异预览、WebDAV 客户端（47 个单测）
-├── scripts/                 build-libbox.sh、build-release.sh
+├── core-link/               链接/订阅解析与生成
+├── core-config/             三内核配置生成（sing-box JSON / Mihomo YAML / Xray JSON）、矩阵校验、脱敏
+├── mihomo-jni/              Mihomo 自建 JNI c-shared 封装（Go 源码）
+├── xray-jni/                Xray 自建 JNI c-shared 封装（Go 源码 + JNI C shim）
+├── core-backup/             备份加密、差异预览、WebDAV 客户端
+├── scripts/                 build-libbox.sh、build-mihomo.sh、build-xray.sh、assert-kernel-versions.sh、assert-kernel-aars.sh、verify-apk-abis.sh、build-release.sh、validate-kernel-configs.sh、acceptance/
+├── evidence/                验收证据目录约定（模板，不预置伪造证据）
 ├── ARCHITECTURE.md          模块划分、数据流、配置生成管线、接口契约
-├── FEATURE_MATRIX.md        对照 NekoBox 的功能矩阵与状态
+├── FEATURE_MATRIX.md        功能矩阵 + 三内核能力矩阵（含状态与证据）
+├── ACCEPTANCE.md            三内核/链式验收矩阵与证据要求（真机项当前全部未实测）
 ├── THIRD_PARTY_NOTICES.md   第三方声明
 └── LICENSE                  GPL-3.0-or-later
 ```
 
 ## 架构与设计
 
-### 配置生成管线
+### 配置生成管线（三内核）
 
 ```
 链接/订阅/二维码/文件/深链接
@@ -172,17 +230,24 @@ ProxyProfile / ProxyGroup / RouteRule / Subscription
         │ Room（payload 加密）+ DataStore（AppSettings JSON）
         ▼
 Repository（StateFlow，后台线程）
-        ├── UI（LazyColumn 稳定 key、后台防抖搜索）
-        └── ConfigGenerator（core-config，后台线程）
-                 │ 生成期校验：唯一 tag、引用存在、detour 环、规则值、端口、MTU…
+        ├── UI（LazyColumn 稳定 key、后台防抖搜索、链式构建器）
+        └── EngineSelection.resolve（节点覆盖 > 链末跳覆盖 > 全局默认内核）
                  ▼
-           sing-box JSON → Libbox.checkConfig 二次校验
+     EngineConfigs.generate(request, engine)（core-config，后台线程）
+        ├── EngineCapabilities.validate（矩阵：协议/传输/规则/组/链式/DNS；error 阻断）
+        ├── SingBoxConfigGenerator → JSON
+        ├── MihomoConfigGenerator → YAML
+        └── XrayConfigGenerator → JSON
+                 │ 生成期校验：唯一 tag、引用存在、链式展开/环/重复/缺失、规则值、端口、MTU…
                  ▼
-     CommandServer.startOrReloadService(json, OverrideOptions)
+     对应内核工厂 validateConfig 二次校验（libbox.checkConfig / Mihomo -t / Xray 配置检查）
                  ▼
-     sing-box 内核 ──openTun()──► VpnService.Builder.establish()
-                 ├─ CommandClient 流：状态/流量、日志、连接事件、延迟
-                 └─ PlatformInterface：findConnectionOwner / 网络接口 / 通知
+     Engine.start(session, EngineHost) → YuyVpnService（VpnService/EngineHost）
+        ├── SingBoxEngine：libbox CommandServer/CommandClient（状态/流量/日志/连接/延迟）
+        ├── MihomoEngine：JNI 启动 + 127.0.0.1 随机端口/随机 secret Clash API 四路遥测
+        └── XrayEngine：JNI 启动 + 原生 TUN fd（xray.tun.fd）+ stats 轮询；无连接列表/selectOutbound/urlTest 明确抛错
+                 ▼
+     ServiceState（engine/engineVersion/profileTags/groupTags/chainHopTags/traffic/logs/connections…）
 ```
 
 关键设计：
@@ -190,7 +255,10 @@ Repository（StateFlow，后台线程）
 - 出站 tag 为 `p_<节点id>`、分组 tag 为 `g_<分组id>`，全局唯一；规则引用不存在的出站（`MISSING_OUTBOUND`）、FOLDER 分组当出站（`GROUP_NOT_OUTBOUND`）、detour 环（`DETOUR_CYCLE`）在生成阶段报错，附带字段路径。
 - **已知坑落实**：TUN 固定使用 `172.19.0.1/30` 与 `fdfe:dcba:9876::1/126`，`openTun` 原样加入 `VpnService.Builder`；Android 默认网络在 VPN 运行期间是 VPN 自身，`YuyVpnService` 会跳过 `TRANSPORT_VPN` 网络、只把 Wi-Fi/蜂窝/以太网底层接口交给内核，避免出站回环。
 - **reload 与断线重连**：`CommandClient.disconnected()` **只重连 CommandClient**，不调用 `startOrReloadService`；主动 `disconnect()` 前设置标志位忽略其回调，避免「disconnected → 重连 → reload → disconnected」自激循环。服务 reload 只来自 `ACTION_RELOAD` 与 `serviceReload()`。reload 失败会恢复旧配置。
-- 规则集：只引用 `files/rulesets/*.srs` 本地缓存；缺失时对应规则跳过并产生警告；下载先写 `.tmp` 再原子替换，失败保留旧缓存。
+- **三内核引擎抽象**：UI 不感知内核；`Engine` 统一 `start/reload/stop/selectOutbound/urlTest/closeConnection(s)/clearLogs` 与 `EngineEvent` 流；`EngineHost` 提供 TUN/网络/进程查找；`EngineRegistry` 隔离单内核初始化失败。运行中切内核重建会话，同内核 reload 优先热重载保留 TUN；切内核/reload 失败通过 `SessionRollbackSnapshot` 回滚内存与磁盘 active meta/config，损坏/缺失 active meta 明确报错拒绝静默回退。
+- **链式代理**：`GroupType.CHAIN` + `ProxyGroup.members` 有序跳（节点或组 id）；生成时展开为显式出站链（合成 tag `c_<group>_<index>`，末跳为 final/规则目标；sing-box `detour`、Mihomo `dialer-proxy`、Xray `streamSettings.sockopt.dialerProxy`）；缺失/重复/成环/自引用/禁用/节点 detour 冲突/非法组跳在生成期报错，不回退直连。
+- **内核差异与校验**：`EngineCapabilities` 按钉版上游源码给出支持/部分/不支持矩阵，生成器先校验；例如 Xray 不支持 PACKAGE/UID/invert/TUIC/AnyTLS，Mihomo 不支持 PROTOCOL 规则/XHTTP/ECH/AnyTLS，sing-box 不支持 XHTTP/VLESS Encryption/REALITY 后量子参数；任何不支持组合明确报错。
+- 规则集：sing-box 只引用 `files/rulesets/*.srs` 本地缓存；缺失时生成期报错；下载先写 `.tmp` 再原子替换，失败保留旧缓存。Mihomo 使用 `GEOSITE/GEOIP` 内置数据规则（不读 `.srs`），Xray 使用 geodata；`.srs` 规则集在 Mihomo/Xray 由矩阵明确报错。
 - 日志：服务生命周期事件（start/reload 来源、tun 注册、disconnected 消息等）与内核日志都进入 `ServiceState` 的 2000 行环形缓冲；导出时自动脱敏并移除 ANSI 颜色码。
 - 脱敏：配置预览把 `password/uuid/private_key/pre_shared_key/auth/auth_str/token/secret/plugin_opts` 与敏感请求头替换为 `***`；文本脱敏覆盖 UUID、各类分享/订阅链接、`key=value` 凭据、Bearer 令牌、长 base64 串。
 
@@ -201,23 +269,38 @@ Repository（StateFlow，后台线程）
 - DNS 出站 `type: dns` 已移除，规则引用 `dns` 时生成 `{"action":"hijack-dns"}`。
 - ECH `config` 必须是 PEM 行数组（裸 base64 自动包装成 `ECH CONFIGS` PEM）。
 - Hysteria/Hysteria2 端口跳跃写成 `start:end` 数组；WireGuard 为 endpoint（支持 `detour`）。
-- 生成的 golden 配置已用真实 `sing-box 1.14.11 check` 校验通过（`core-config/src/test/resources/golden/`）。
+- 历史 sing-box golden 配置曾用真实 `sing-box 1.14.11 check` 校验通过（`core-config/src/test/resources/golden/`）；**三内核改造新增的 Mihomo/Xray/singbox 链式 golden 当前只有 `EngineGoldenTest`/单测证据，尚未在本环境运行官方二进制解析校验**（脚本见上，未跑不写成通过）。
 
 ## 测试与验证
 
-### 单元测试（本机实测）
+### 单元测试（以 CI 为准）
 
-| 模块 | 数量 | 覆盖 |
-|---|---|---|
-| core-link | 102 | 逐协议链接解析/生成、userinfo 冒号、URL 编码、IPv6、中文/空格节点名、错误定位、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo |
-| core-config | 51 | 4 组 golden 配置、全部错误码、GLOBAL/DIRECT 语义、DNS/FakeIP、按应用规则、WG endpoint、ECH、脱敏、1000 节点+200 规则性能 |
-| core-backup | 47 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
-| app | 31 | 更新检查版本比较、清单安全（receiver 非导出）、订阅 ID 全部 fields、恢复安全字段策略、日志 id/pinned |
-| **合计** | **231** | 全部通过 |
+测试命令：
 
-性能：`ConfigGenerator` 生成 1000 节点 + 200 规则 + 10 分组在本机实测最优 **18ms**（目标 < 500ms）。
+```bash
+./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
+```
 
-### 真机验证（Xiaomi 24031PN0DC / Android SDK 37）
+| 模块 | 覆盖 |
+|---|---|
+| core-link | 逐协议链接解析/生成、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo、链式订阅回填/重映射等 |
+| core-config | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest` 38 项）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
+| core-backup | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
+| app | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
+
+> **当前单测总数以 CI 输出为准**：v1.0.3 旧版为 231；三内核/链式合并后各模块测试已增加（core-config 已含矩阵 38 项及三内核 golden/Selection 测试，app 已含 Mihomo/Xray 引擎与切换/回滚测试），旧数字不再代表当前总数。
+> main 最近一次在 yuybox-dev 容器通过 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug`；具体数量以 CI 日志为准。
+
+### 三内核 golden、配置解析与构建证据
+
+- **已生成并提交的三内核 golden**：`core-config/src/test/resources/golden/{singbox/chain-two-hop.json, mihomo/chain-two-hop.yaml, mihomo/clash-import-ruleset.yaml, xray/chain-two-hop.json, xray/xhttp-vless-encryption.json}`；旧 sing-box golden 仍由 `ConfigGeneratorTest` 覆盖，`EngineGoldenTest.goldenSingboxReusesLegacyGolden` 验证 `EngineConfigs` 新旧入口输出逐字节一致。`EngineGoldenTest` 在容器内通过（C/D/A 生成器合并后已无待生成项）。
+- **生成器**：`MihomoConfigGenerator`（YAML，链式 `dialer-proxy`、规则映射、DNS/FakeIP/TUN 占位）与 `XrayConfigGenerator`（JSON，XHTTP/VLESS Encryption/REALITY、`sockopt.dialerProxy`、原生 TUN `tun-in`）已合并；`EngineCapabilities` 矩阵校验（38 单测）已合并。
+- **官方二进制配置解析校验（`scripts/validate-kernel-configs.sh`）**：脚本已提供（`sing-box check -c` / `mihomo -t -f` / `xray run -test -c`，缺失二进制明确 SKIP 且退出码非 0）。
+  **当前环境未实际下载并运行三内核官方二进制校验，不能写成“校验通过”**；需要在有网络/二进制的环境执行并补 `evidence/<run-id>/kernel-config-validate.txt`。
+- **AAR 构建**：`scripts/build-mihomo.sh` 与 `scripts/build-xray.sh` 已在 yuybox-dev 容器成功构建 **arm64-v8a** 产物（Mihomo `libmihomo.aar` 13MB，内 `libmihomo.so` 38.1MiB；Xray `libxray.aar` 12MB，内 `libxray.so` 35M；SHA-256 见构建日志）；**三 ABI 全量构建以 CI 为准（进行中/未提供完整产物证据）**。AAR 属构建证据，不是真机验收。
+- **单元测试/配置解析 ≠ 真机验收**：以上仅证明实现与配置可生成/解析，不证明三内核在真机上可连通。
+
+### 真机验证（历史：Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 sing-box）
 
 - 覆盖安装签名 Release APK（v1.0.0 → v1.0.1，数据保留）。
 - 直连模式静置 60 秒（v1.0.1，导出日志 21:34:13–21:36:52）：`sing-box started: source=ACTION_START` 仅 1 次、`tun interface registered: tun0`、`tunnel started: tun=tun0`、无 reload、无 tun1；508 条 TUN inbound、799 条进程命中；浏览器打开 example.com 正常。
@@ -225,7 +308,8 @@ Repository（StateFlow，后台线程）
 - 切模式触发 reload：日志 `reload requested: source=ACTION_RELOAD`、`sing-box reload finished: source=ACTION_RELOAD, tunnel=(tun1)`，隧道保持、计时与流量连续。
 - FakeIP 开启后日志出现 `route(dns-fakeip)`、`198.18.0.2`、`found fakeip domain: ...`。
 - 第三方 App 广播与 detour 失效真机验证未完成（工具/环境限制），仅有清单与配置生成单测覆盖，详见 `PROGRESS.md`。
-- 已知未在真机完成的项见 [已知限制](#已知限制)。
+- **以上均为三内核改造之前的 sing-box 历史证据，不适用于三内核/链式新数据面。**
+- **三内核与链式增强的真机数据面尚未执行**：三内核 × 三模式 × IP/TCP/UDP/DNS、两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集、运行中切内核、三内核分应用/FakeIP/绕过局域网、新包覆盖安装、三内核版本展示/日志头等，见 [ACCEPTANCE.md](ACCEPTANCE.md)（当前全部“未实测”）。阻塞原因：无可用 APK 安装（新三 ABI AAR/APK 尚未完成并安装）、真机自动化受限（手机 MCP 曾被拒）、容器无可用真实代理节点/服务端（含 Xray XHTTP/Encryption/Reality 服务端、两跳链式第二节点）、Redroid 未运行。
 
 ## 发版检查清单
 
@@ -233,22 +317,26 @@ Repository（StateFlow，后台线程）
 1. 更新 `README.md` 功能/版本说明；
 2. 更新 `FEATURE_MATRIX.md` 的完成度与证据；
 3. 更新 `PROGRESS.md` 的当前状态与实测记录；
-4. 确认 CI 通过（单测 + lint + `scripts/build-libbox.sh` + 签名 Release）；
+4. 确认 CI 通过（三内核 AAR 构建/缓存 + 断言 + 单测 + lint + 签名 Release + 按 ABI 验签/ABI 断言）；
 5. 下载 Release APK 做覆盖安装验证（保留数据）。
 
 ## 已知限制
 
-- **XHTTP / SplitHTTP 传输**：sing-box 1.14.11 不支持。链接解析会保留节点并标注 `unsupportedReason`，生成配置时明确报错（不会伪装成其他传输）。
+- **XHTTP / SplitHTTP 传输**：Xray v26.9.30 支持（配置生成+golden `xray/xhttp-vless-encryption.json`）；**sing-box 1.14.11 与 Mihomo v1.19.0 不支持**。sing-box 链接解析会保留节点并标注 `unsupportedReason`，生成配置时明确报错（不会伪装成其他传输）；Mihomo 由矩阵校验报错。
 - **tsubasa endpoint**：仅预留类型，尚未从私有分支移植；解析后标记不支持。
-- **Naive 出站**：依赖 `with_naive_outbound`（libbox 已启用）；官方 CLI 自检脚本未包含该标签。
-- **规则集**：依赖 SagerNet 规则集仓库在线下载；无网络时仅使用本地缓存。
+- **Naive 出站 / AnyTLS**：仅 sing-box 支持；Mihomo v1.19.0 与 Xray v26.9.30 无对应出站（矩阵/生成期明确报错）。
+- **规则集**：sing-box 依赖 SagerNet 规则集仓库在线下载 `.srs`，无网络时仅使用本地缓存；**Mihomo 使用内置 `GEOSITE/GEOIP` 数据（不读取 `.srs`，`.srs` 规则集由矩阵报错）**；Xray 使用 geodata（`geosite:`/`geoip:`），同样不读取 `.srs`。
 - **出口 IP 实测**：本机无法在没有节点凭据的情况下验证「出口 IP = 节点 IP」；应用内提供「出口 IP 与地区」检测按钮（`https://ipwho.is/`）。
-- **按应用规则命中**：依赖 Android 进程查找（`getConnectionOwnerUid`，API 29+）；在真机上日志已确认 `found package name` 命中，但未逐条验证 PACKAGE/UID 路由结果。
+- **按应用规则命中**：依赖 Android 进程查找（`getConnectionOwnerUid`，API 29+）；旧版 sing-box 真机日志已确认 `found package name` 命中，但未逐条验证 PACKAGE/UID 路由结果；**Xray 无 PACKAGE/UID 路由规则（只能走 VpnService 分应用），Mihomo PACKAGE 为 PROCESS-NAME 近似**。
 - **通知栏 PendingIntent 在 Android 12+**：S+ 上 `PendingIntent` 可变性已按 `IMMUTABLE` 处理，部分系统可能不显示快捷断开。
 - **WebDAV** 仅实现了基本 GET/PUT/PROPFIND/MKCOL；未实现断点续传与冲突合并。
 - **应用锁** 为 PIN（PBKDF2）而非生物识别。
-- **Mihomo/Clash 规则集格式**：只支持 `.srs` 二进制，不解析 Clash `.yaml` 规则集。
-- 原生库 `libbox.aar` 需在构建前由脚本生成（CI 每次重新编译），仓库不存二进制。
+- **按内核能力差异**：Xray 无原生 selector（生成时固定为当前选中成员）、URLTest 用 balancer+observatory 近似、无连接列表/连接级出站信息（stats 只有流量计数）、不支持 PACKAGE/UID/invert/TUIC/AnyTLS/Naive/SSH/Hysteria1；Mihomo 无 PROTOCOL 规则、无 XHTTP/ECH/AnyTLS/Naive、`.srs` 规则集；sing-box 无 XHTTP/VLESS Encryption/REALITY 后量子。完整差异见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md) 三内核能力矩阵与 `core-config/src/test/resources/engine-capability-matrix.md`。
+- **三内核真实数据面未验证**：Mihomo/Xray 引擎与配置生成、链式展开、会话切换/回滚目前只有容器内单测/配置解析/golden 证据；**真机上的 TUN/出口 IP/TCP/UDP/DNS、Xray 原生 TUN 的 UDP、Mihomo Clash API 遥测、切换内核流量连续性均未实测**。
+- **Xray/Mihomo 构建状态**：容器已成功构建 arm64-v8a 的 `libmihomo.aar`/`libxray.aar`；三 ABI 全量构建尚在进行/以 CI 断言为准，仓库不存 AAR。
+- 原生库 `libbox.aar` / `libmihomo.aar` / `libxray.aar` 需在构建前由脚本从钉版源码生成（CI 分别缓存并重新编译），仓库不存二进制，不接受来源不明的预编译包。
+- **Xray 原生 TUN 已取代 tun2socks**：Xray 通过原生 `tun` inbound + `xray.tun.fd` 接线；tun2socks 不再使用。
+- **Mihomo 自身流量回环**：当前由宿主 `excludeSelf`（VpnService `addDisallowedApplication` 自身包名）避免，原生 protect 回调未实现，真机待验证。
 - 在 arm64 Linux 宿主机上本地构建时需要 aapt2（x86_64）的包装执行方式；普通 x86_64 构建机与 GitHub Runner 无此问题。
 
 ## 常见问题
@@ -265,8 +353,11 @@ Repository（StateFlow，后台线程）
 **Q：日志里的密码/UUID 会泄露吗？**
 默认全部脱敏；但仍建议不要把含节点信息的截图直接公开发布。
 
-**Q：为什么 `app/libs/libbox.aar` 不在仓库里？**
-体积大（三 ABI 约 80MB）且可由 `scripts/build-libbox.sh` 与 CI 从官方源码复现构建。
+**Q：为什么 `app/libs/` 下的三个内核 AAR 不在仓库里？**
+体积大且可由 `scripts/build-libbox.sh`、`scripts/build-mihomo.sh`、`scripts/build-xray.sh` 与 CI 分别从钉版源码复现构建；不使用来源不明的预编译包。
+
+**Q：三内核到底该选哪个？**
+默认 sing-box；需要 XHTTP / VLESS Encryption / REALITY 后量子等特性选 Xray，需要 Clash 规则生态/Clash API 遥测选 Mihomo。各内核支持范围不同，不支持的节点/规则/组在连接前会明确报错，详见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md)。
 
 ## 安全说明
 
@@ -275,15 +366,17 @@ Repository（StateFlow，后台线程）
 - 备份文件可选口令加密（PBKDF2-HMAC-SHA256 12 万次 + AES-256-GCM），口令不写入文件。
 - `allowBackup=false`、`dataExtractionRules` 排除全部数据。
 - 签名 keystore 不提交进仓库；发布前用 `apksigner verify` 校验，并做覆盖安装验证。
+- 三个内核 AAR（libbox/libmihomo/libxray）只从钉版源码自建，均不入库；`scripts/assert-kernel-versions.sh` 断言脚本、BuildConfig 与 core-model 常量版本一致；CI 检查 AAR 三 ABI 与 APK 按 ABI 分包内容，禁止静默使用占位/未知二进制。
 - 仓库测试/文档只使用假地址（`example.com`、`198.51.100.x`）与假凭据。
 
 ## 许可证与致谢
 
 - 本项目以 **GNU General Public License v3.0 or later** 发布，见 [LICENSE](LICENSE)。
 - 集成 / 链接 **sing-box v1.14.11**（GPL-3.0-or-later，SagerNet）。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 集成 **Mihomo v1.19.0**（GPL-3.0，MetaCubeX）与 **Xray-core v26.9.30**（MPL-2.0，XTLS）；均由 `scripts/build-*.sh` 从钉版源码构建，仓库不存 AAR。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 界面布局与交互结构**仅参考** NekoBox 的公开信息架构；不包含其代码、图标、素材或商标。
 - 依赖：AndroidX / Jetpack Compose / Material 3 / Room / WorkManager / DataStore、OkHttp、kotlinx.serialization、SnakeYAML、ZXing。
 
 ---
 
-*本项目仍在持续开发，功能矩阵与实测证据见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)。*
+*本项目仍在持续开发，功能矩阵与实测证据见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md)、[ACCEPTANCE.md](ACCEPTANCE.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)。*
