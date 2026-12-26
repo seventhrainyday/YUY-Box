@@ -97,7 +97,7 @@ fun ChainBuilderScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier
     val draftPreviews = remember(draft.members, ui.groups, ui.profiles) {
         val preview = ProxyGroup(id = draft.groupId.ifBlank { "draft" }, name = draft.name, type = GroupType.CHAIN, members = draft.members)
         val tags = ChainTagsResolver.hopTags(preview, ui.groups, ui.profiles)
-        ChainView.hops(preview, ui.profiles, ui.groups, tags.associate { preview.id to it })
+        ChainView.hops(preview, ui.profiles, ui.groups, mapOf(preview.id to tags))
     }
     val displayedHops = draftPreviews
     val savedGroup = editingId?.let { id -> ui.groups.firstOrNull { it.id == id && it.type == GroupType.CHAIN } }
@@ -302,7 +302,7 @@ fun ChainBuilderScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier
                                                     dragOffset = 0f
                                                 },
                                             )
-                                        },
+                                        }
                                     Box(dragModifier, contentAlignment = Alignment.Center) {
                                         Icon(
                                             YuyIcons.SwapVert,
@@ -434,7 +434,7 @@ fun ChainBuilderScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier
                         modifier = Modifier.weight(1f),
                     ) { Text(tr("整链测速", "Chain test")) }
                     OutlinedButton(
-                        onClick = { viewModel.testChainHops(savedGroup.id) },
+                        onClick = { viewModel.testChain(savedGroup.id) },
                         enabled = started,
                         modifier = Modifier.weight(1f),
                     ) { Text(tr("逐跳测速", "Per-hop test")) }

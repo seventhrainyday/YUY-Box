@@ -1135,4 +1135,247 @@ class ConfigGeneratorTest {
         assertEquals(listOf("172.16.0.2/32", "fd00::2/128"), ep["address"]!!.jsonArray.map { it.jsonPrimitive.content })
     }
 
+    @Test
+    fun auditTuicAndAnyTlsCertPinIsWrittenToSingBoxTls() {
+        val pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val tuic = p("tuic", Protocols.TUIC, port = 443, fields = mapOf(
+            FieldKeys.UUID to fakeUuid,
+            FieldKeys.PASSWORD to fakePassword,
+            FieldKeys.SNI to "tuic.example.com",
+            FieldKeys.FINGERPRINT to "chrome",
+            FieldKeys.CERT_PIN_SHA256 to pin,
+        ), groupId = null)
+        val anytls = p("anytls", Protocols.ANYTLS, port = 443, fields = mapOf(
+            FieldKeys.PASSWORD to fakePassword,
+            FieldKeys.SNI to "any.example.com",
+            FieldKeys.FINGERPRINT to "firefox",
+            FieldKeys.CERT_PIN_SHA256 to pin,
+        ), groupId = null)
+
+        val result = success(req(profiles = listOf(tuic, anytls), selected = "tuic"))
+        val outbounds = parse(result)["outbounds"]!!.jsonArray.map { it.jsonObject }
+        for (id in listOf("p_tuic", "p_anytls")) {
+            val tls = outbounds.first { it["tag"]?.jsonPrimitive?.content == id }["tls"]!!.jsonObject
+            assertEquals(
+                "certificate_public_key_sha256 must list the pin for $id",
+                listOf(pin),
+                tls["certificate_public_key_sha256"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+        }
+        val tuicTls = outbounds.first { it["tag"]?.jsonPrimitive?.content == "p_tuic" }["tls"]!!.jsonObject
+        assertEquals("chrome", tuicTls["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content)
+        val anyTlsTls = outbounds.first { it["tag"]?.jsonPrimitive?.content == "p_anytls" }["tls"]!!.jsonObject
+        assertEquals("firefox", anyTlsTls["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun hopIntervalIsNormalizedBeforeOutputAndRequiresServerPorts() {
+        val hy2 = p("hy2", Protocols.HYSTERIA2, fields = mapOf(
+            FieldKeys.PASSWORD to fakePassword,
+            FieldKeys.SERVER_PORTS to "443,20000-30000",
+            FieldKeys.HOP_INTERVAL to "30",
+        ), groupId = null)
+        val out = parse(success(req(profiles = listOf(hy2), selected = "hy2")))["outbounds"]!!
+            .jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_hy2" }
+        assertEquals("30s", out["hop_interval"]!!.jsonPrimitive.content)
+        assertEquals(listOf("443:443", "20000:30000"), out["server_ports"]!!.jsonArray.map { it.jsonPrimitive.content })
+
+        val hy1 = p("hy1", Protocols.HYSTERIA, fields = mapOf(
+            FieldKeys.PASSWORD to fakePassword,
+            FieldKeys.SERVER_PORTS to "443",
+            FieldKeys.HOP_INTERVAL to " 30 S ",
+        ), groupId = null)
+        val out1 = parse(success(req(profiles = listOf(hy1), selected = "hy1")))["outbounds"]!!
+            .jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_hy1" }
+        assertEquals("30s", out1["hop_interval"]!!.jsonPrimitive.content)
+
+        val hopWithoutPorts = p("hop", Protocols.HYSTERIA2, fields = mapOf(
+            FieldKeys.PASSWORD to fakePassword,
+            FieldKeys.HOP_INTERVAL to "30s",
+        ), groupId = null)
+        val missingPorts = failure(req(profiles = listOf(hopWithoutPorts), selected = "hop"))
+        assertTrue(missingPorts.any { it.code == "MISSING_FIELD" && it.path == "profiles[0].fields.serverPorts" })
+
+        val badHop = p("badhop", Protocols.HYSTERIA2, fields = mapOf(
+            FieldKeys.PASSWORD to fakePassword,
+            FieldKeys.SERVER_PORTS to "443",
+            FieldKeys.HOP_INTERVAL to "abc",
+        ), groupId = null)
+        val badErrors = failure(req(profiles = listOf(badHop), selected = "badhop"))
+        assertTrue(badErrors.any { it.code == "INVALID_FIELD" && it.path == "profiles[0].fields.hopInterval" })
+    }
+
+    @Test
+    fun tuicEnumsAndHeartbeatAreValidatedAndNormalized() {
+        val tuic = p("tuic", Protocols.TUIC, fields = mapOf(
+            FieldKeys.UUID to fakeUuid,
+            FieldKeys.PASSWORD to fakePassword,
+            FieldKeys.HEARTBEAT to "10",
+            FieldKeys.CONGESTION_CONTROL to "BBR",
+            FieldKeys.UDP_RELAY_MODE to "Native",
+        ), groupId = null)
+        val out = parse(success(req(profiles = listOf(tuic), selected = "tuic")))["outbounds"]!!
+            .jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_tuic" }
+        assertEquals("10s", out["heartbeat"]!!.jsonPrimitive.content)
+        assertEquals("bbr", out["congestion_control"]!!.jsonPrimitive.content)
+        assertEquals("native", out["udp_relay_mode"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun invalidProfileFieldValuesAreRejectedWithPrecisePaths() {
+        val cases: List<Pair<ProxyProfile, String>> = listOf(
+            p("bad-vless-uuid", Protocols.VLESS, fields = mapOf(
+                FieldKeys.UUID to "not-a-uuid",
+            ), groupId = null) to "profiles[0].fields.uuid",
+            p("bad-vmess-uuid", Protocols.VMESS, fields = mapOf(
+                FieldKeys.UUID to "1234",
+            ), groupId = null) to "profiles[0].fields.uuid",
+            p("bad-tuic-uuid", Protocols.TUIC, fields = mapOf(
+                FieldKeys.UUID to "not-a-uuid",
+                FieldKeys.PASSWORD to fakePassword,
+            ), groupId = null) to "profiles[0].fields.uuid",
+            p("bad-alterid", Protocols.VMESS, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.ALTER_ID to "abc",
+            ), groupId = null) to "profiles[0].fields.alterId",
+            p("bad-ss-method", Protocols.SHADOWSOCKS, fields = mapOf(
+                FieldKeys.METHOD to "rot13",
+                FieldKeys.PASSWORD to fakePassword,
+            ), groupId = null) to "profiles[0].fields.method",
+            p("bad-ss2022-key", Protocols.SHADOWSOCKS, fields = mapOf(
+                FieldKeys.METHOD to "2022-blake3-aes-128-gcm",
+                FieldKeys.PASSWORD to "test-password",
+            ), groupId = null) to "profiles[0].fields.password",
+            p("bad-hy-up", Protocols.HYSTERIA, fields = mapOf(
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.UP_MBPS to "fast",
+            ), groupId = null) to "profiles[0].fields.upMbps",
+            p("bad-hy2-down", Protocols.HYSTERIA2, fields = mapOf(
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.DOWN_MBPS to "0",
+            ), groupId = null) to "profiles[0].fields.downMbps",
+            p("bad-tls-bool", Protocols.VLESS, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.TLS to "maybe",
+            ), groupId = null) to "profiles[0].fields.tls",
+            p("bad-fingerprint", Protocols.VLESS, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.TLS to "true",
+                FieldKeys.FINGERPRINT to "netscape",
+            ), groupId = null) to "profiles[0].fields.fingerprint",
+            p("bad-reality-key", Protocols.VLESS, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.TLS to "true",
+                FieldKeys.REALITY to "true",
+                FieldKeys.SECURITY to "reality",
+                FieldKeys.PUBLIC_KEY to "short",
+            ), groupId = null) to "profiles[0].fields.publicKey",
+            p("bad-reality-sid", Protocols.VLESS, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.TLS to "true",
+                FieldKeys.REALITY to "true",
+                FieldKeys.SECURITY to "reality",
+                FieldKeys.PUBLIC_KEY to fakeRealityKey,
+                FieldKeys.SHORT_ID to "zz",
+            ), groupId = null) to "profiles[0].fields.shortId",
+            p("bad-cert-pin", Protocols.VLESS, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.TLS to "true",
+                FieldKeys.CERT_PIN_SHA256 to "not-base64!!",
+            ), groupId = null) to "profiles[0].fields.certPinSha256",
+            p("bad-cert-pin-without-tls", Protocols.VLESS, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.CERT_PIN_SHA256 to "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ), groupId = null) to "profiles[0].fields.certPinSha256",
+            p("bad-ech", Protocols.VLESS, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.TLS to "true",
+                FieldKeys.ECH_CONFIG to "not base64!!",
+            ), groupId = null) to "profiles[0].fields.echConfig",
+            p("bad-wg-key", Protocols.WIREGUARD, fields = mapOf(
+                FieldKeys.PRIVATE_KEY to "short",
+                FieldKeys.PEER_PUBLIC_KEY to fakeKey2,
+                FieldKeys.LOCAL_ADDRESS to "172.16.0.2/32",
+            ), groupId = null) to "profiles[0].fields.privateKey",
+            p("bad-wg-reserved-count", Protocols.WIREGUARD, fields = mapOf(
+                FieldKeys.PRIVATE_KEY to fakeKey1,
+                FieldKeys.PEER_PUBLIC_KEY to fakeKey2,
+                FieldKeys.LOCAL_ADDRESS to "172.16.0.2/32",
+                FieldKeys.RESERVED to "1,2",
+            ), groupId = null) to "profiles[0].fields.reserved",
+            p("bad-wg-reserved-range", Protocols.WIREGUARD, fields = mapOf(
+                FieldKeys.PRIVATE_KEY to fakeKey1,
+                FieldKeys.PEER_PUBLIC_KEY to fakeKey2,
+                FieldKeys.LOCAL_ADDRESS to "172.16.0.2/32",
+                FieldKeys.RESERVED to "1,2,256",
+            ), groupId = null) to "profiles[0].fields.reserved",
+            p("bad-wg-keepalive", Protocols.WIREGUARD, fields = mapOf(
+                FieldKeys.PRIVATE_KEY to fakeKey1,
+                FieldKeys.PEER_PUBLIC_KEY to fakeKey2,
+                FieldKeys.LOCAL_ADDRESS to "172.16.0.2/32",
+                FieldKeys.PERSISTENT_KEEPALIVE to "always",
+            ), groupId = null) to "profiles[0].fields.persistentKeepalive",
+            p("bad-ssh-hostkey", Protocols.SSH, fields = mapOf(
+                FieldKeys.USERNAME to "tester",
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.HOST_KEY to "not-a-key",
+            ), groupId = null) to "profiles[0].fields.hostKey",
+            p("bad-ssh-version", Protocols.SSH, fields = mapOf(
+                FieldKeys.USERNAME to "tester",
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.CLIENT_VERSION to "SSH 2.0 with spaces",
+            ), groupId = null) to "profiles[0].fields.clientVersion",
+            p("bad-tuic-congestion", Protocols.TUIC, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.CONGESTION_CONTROL to "cubic2",
+            ), groupId = null) to "profiles[0].fields.congestionControl",
+            p("bad-tuic-relay", Protocols.TUIC, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.UDP_RELAY_MODE to "raw",
+            ), groupId = null) to "profiles[0].fields.udpRelayMode",
+            p("bad-tuic-heartbeat", Protocols.TUIC, fields = mapOf(
+                FieldKeys.UUID to fakeUuid,
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.HEARTBEAT to "abc",
+            ), groupId = null) to "profiles[0].fields.heartbeat",
+            p("bad-http-header", Protocols.HTTP, fields = mapOf(
+                FieldKeys.EXTRA_HEADERS to "Bad Header: value",
+            ), groupId = null) to "profiles[0].fields.extraHeaders",
+            p("bad-socks-version", Protocols.SOCKS, fields = mapOf(
+                FieldKeys.SOCKS_VERSION to "6",
+            ), groupId = null) to "profiles[0].fields.socksVersion",
+        )
+        for ((profile, expectedPath) in cases) {
+            val errors = failure(req(profiles = listOf(profile), selected = profile.id))
+            assertTrue(
+                "expected INVALID_FIELD at $expectedPath for ${profile.id}, got " +
+                    errors.joinToString { "${it.code}@${it.path}: ${it.message}" },
+                errors.any { it.code == "INVALID_FIELD" && it.path == expectedPath },
+            )
+        }
+    }
+
+    @Test
+    fun invalidGroupAndSettingsTestFieldsAreRejected() {
+        val good = ss(groupId = null)
+        val badGroup = ProxyGroup(
+            id = "g",
+            name = "G",
+            type = GroupType.URL_TEST,
+            testUrl = "ftp://example.com/204",
+            testIntervalSeconds = 5,
+            toleranceMs = -1,
+        )
+        val groupErrors = failure(req(profiles = listOf(good), groups = listOf(badGroup), selected = good.id))
+        assertTrue(groupErrors.any { it.code == "INVALID_FIELD" && it.path == "groups[0].testUrl" })
+        assertTrue(groupErrors.any { it.code == "INVALID_FIELD" && it.path == "groups[0].testIntervalSeconds" })
+        assertTrue(groupErrors.any { it.code == "INVALID_FIELD" && it.path == "groups[0].toleranceMs" })
+
+        val badSettings = baseSettings().copy(testUrl = "ftp://example.com/204")
+        val settingsErrors = failure(req(profiles = listOf(good), selected = good.id, settings = badSettings))
+        assertTrue(settingsErrors.any { it.code == "INVALID_FIELD" && it.path == "settings.testUrl" })
+    }
+
 }

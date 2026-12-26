@@ -445,7 +445,7 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
-                    onClick = { viewModel.testChainHops(selectedChain.id) },
+                    onClick = { viewModel.testChain(selectedChain.id) },
                     enabled = ui.serviceStatus == ConnectionStatus.STARTED,
                     modifier = Modifier.weight(1f),
                 ) {

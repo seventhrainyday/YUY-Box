@@ -11,6 +11,7 @@ import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.ThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -213,6 +214,123 @@ class RestoreDiffTest {
             subscriptions = incoming.subscriptions.reversed(),
         )
         assertEquals(diff, BackupCodec.preview(reorderedCurrent, reorderedIncoming))
+    }
+
+    @Test
+    fun subscriptionUrlChangesAreMaskedAndSeparateKeptFromNotImported() {
+        val current = BackupPayload(
+            subscriptions = listOf(
+                subscription(
+                    "s-keep",
+                    "URL 变更订阅",
+                    url = "https://old-token-secret.example.com/old-path?token=OLD-TOKEN-123",
+                ),
+                subscription(
+                    "s-same",
+                    "URL 未变订阅",
+                    url = "https://same.example.com/same-token-SAME",
+                ),
+                subscription("s-removed", "将被删除订阅", url = "https://removed.example.com/x"),
+            ),
+        )
+        val incoming = BackupPayload(
+            subscriptions = listOf(
+                subscription(
+                    "s-keep",
+                    "URL 变更订阅",
+                    url = "https://new-token-secret.example.com:8443/new-path?token=NEW-TOKEN-456",
+                ),
+                subscription(
+                    "s-same",
+                    "URL 未变订阅",
+                    url = "https://same.example.com/same-token-SAME",
+                ),
+                subscription(
+                    "s-new",
+                    "新增订阅",
+                    url = "https://added.example.com/sub/ADDED-TOKEN-789",
+                ),
+            ),
+        )
+
+        val diff = BackupCodec.preview(current, incoming)
+
+        // 只列出 URL 变化/新增；相同的 URL 与仅本机存在的订阅不进入列表。
+        assertEquals(listOf("s-keep", "s-new"), diff.subscriptionUrlChanges.map { it.subscriptionId })
+
+        val changed = diff.subscriptionUrlChanges.first { it.subscriptionId == "s-keep" }
+        assertEquals("URL 变更订阅", changed.displayName)
+        assertEquals("https://old-token-secret.example.com", changed.currentUrlDisplay)
+        assertEquals("https://new-token-secret.example.com:8443", changed.incomingUrlDisplay)
+        assertTrue(changed.urlChanged)
+
+        val added = diff.subscriptionUrlChanges.first { it.subscriptionId == "s-new" }
+        assertEquals("新增订阅", added.displayName)
+        assertNull(added.currentUrlDisplay)
+        assertEquals("https://added.example.com", added.incomingUrlDisplay)
+        assertFalse(added.urlChanged)
+
+        // 预览数据中不得出现原始路径/查询参数/令牌。
+        val rendered = diff.subscriptionUrlChanges.joinToString(" | ") {
+            "${it.displayName}: ${it.currentUrlDisplay} -> ${it.incomingUrlDisplay}"
+        }
+        assertFalse(rendered.contains("OLD-TOKEN-123"))
+        assertFalse(rendered.contains("NEW-TOKEN-456"))
+        assertFalse(rendered.contains("ADDED-TOKEN-789"))
+        assertFalse(rendered.contains("SAME"))
+        assertFalse(rendered.contains("/old-path"))
+        assertFalse(rendered.contains("/new-path"))
+        assertFalse(rendered.contains("token="))
+    }
+
+    @Test
+    fun unparseableSubscriptionUrlsAreFullyMasked() {
+        val current = BackupPayload(
+            subscriptions = listOf(
+                subscription("s-raw", "原始链接", url = "vmess://BASE64-PAYLOAD-SECRET"),
+            ),
+        )
+        val incoming = BackupPayload(
+            subscriptions = listOf(
+                subscription("s-raw", "原始链接", url = "not a url with SECRET-TOKEN"),
+            ),
+        )
+
+        val diff = BackupCodec.preview(current, incoming)
+
+        val change = diff.subscriptionUrlChanges.single()
+        assertEquals("••••", change.currentUrlDisplay)
+        assertEquals("••••", change.incomingUrlDisplay)
+        assertTrue(change.urlChanged)
+        assertEquals("••••", maskSubscriptionUrl(""))
+        assertEquals("https://host.example", maskSubscriptionUrl("HTTPS://host.example/secret?k=v"))
+        assertFalse(maskSubscriptionUrl("https://user:pass@host.example/secret").contains("pass"))
+    }
+
+    @Test
+    fun subscriptionUrlChangesAreSortedAndIgnoreOrder() {
+        val current = BackupPayload(
+            subscriptions = listOf(
+                subscription("s-z", "Z 订阅", url = "https://z.example/1"),
+                subscription("s-a", "A 订阅", url = "https://a.example/1"),
+            ),
+        )
+        val incoming = BackupPayload(
+            subscriptions = listOf(
+                subscription("s-z", "Z 订阅", url = "https://z.example/2"),
+                subscription("s-a", "A 订阅", url = "https://a.example/2"),
+            ),
+        )
+
+        val diff = BackupCodec.preview(current, incoming)
+        assertEquals(listOf("A 订阅", "Z 订阅"), diff.subscriptionUrlChanges.map { it.displayName })
+        assertEquals(
+            diff,
+            BackupCodec.preview(
+                current.copy(subscriptions = current.subscriptions.reversed()),
+                incoming.copy(subscriptions = incoming.subscriptions.reversed()),
+            ),
+        )
     }
 
     // ---- helpers ----

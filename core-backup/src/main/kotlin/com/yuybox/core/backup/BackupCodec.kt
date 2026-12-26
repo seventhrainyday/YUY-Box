@@ -9,6 +9,47 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
+import java.net.URI
+import java.util.Locale
+
+/**
+ * 恢复预览中单条订阅 URL 的旧→新差异。
+ *
+ * 订阅 URL 常带有令牌，预览只暴露**脱敏后**的展示值（scheme+host[:port] 或 `••••`），
+ * 不包含路径、查询参数、用户名密码或任何令牌片段。原始 URL 只存在于备份/本地数据中。
+ *
+ * @property currentUrlDisplay 本机当前 URL 的脱敏展示；null 表示本机没有该订阅（备份为新增）。
+ * @property incomingUrlDisplay 备份中 URL 的脱敏展示。
+ * @property urlChanged 本机已有该订阅且 URL 与备份不同（false 且 currentUrlDisplay=null 时为新增订阅）。
+ */
+data class SubscriptionUrlChange(
+    val subscriptionId: String,
+    val displayName: String,
+    val currentUrlDisplay: String?,
+    val incomingUrlDisplay: String,
+    val urlChanged: Boolean,
+)
+
+/**
+ * 将订阅 URL 脱敏为仅 scheme+host[:port] 的展示文本。
+ *
+ * 只对 http/https 展示 scheme+host；其他 scheme（如 `vmess://...` 的 base64 载荷）、
+ * 无法解析出 host 或空 URL 一律返回 `••••`，防止令牌泄漏。
+ */
+fun maskSubscriptionUrl(url: String): String {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return "••••"
+    return runCatching {
+        val uri = URI(trimmed)
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        val host = uri.host
+        if ((scheme == "http" || scheme == "https") && !host.isNullOrBlank()) {
+            "$scheme://$host" + if (uri.port > 0) ":${uri.port}" else ""
+        } else {
+            "••••"
+        }
+    }.getOrDefault("••••")
+}
 
 /**
  * 恢复前预览使用的差异摘要。
@@ -21,6 +62,10 @@ import kotlinx.serialization.json.intOrNull
  * 规则按 id 对比并只统计数量；设置按顶层字段对比，变化字段名排序输出。
  * [totalAdded]/[totalRemoved]/[totalChanged] 汇总所有类别，设置的每个变化字段
  * 计为 1 个“变更”，因此只看设置变化时 [isEmpty] 也会是 false。
+ *
+ * [subscriptionUrlChanges] 列出 URI 发生变化的订阅（旧/新均脱敏）以及备份中新增的订阅 URL；
+ * 本机已有且 URL 相同的订阅不会出现在其中。默认策略下这些 URL 不会导入（保留本机旧值或
+ * 整条订阅不导入），只有显式选择导入安全字段时才会替换。
  */
 data class RestoreDiff(
     val profilesAdded: List<String>,
@@ -40,6 +85,7 @@ data class RestoreDiff(
     val totalAdded: Int,
     val totalRemoved: Int,
     val totalChanged: Int,
+    val subscriptionUrlChanges: List<SubscriptionUrlChange> = emptyList(),
 ) {
     val isEmpty: Boolean
         get() = totalAdded == 0 && totalRemoved == 0 && totalChanged == 0
@@ -182,6 +228,7 @@ object BackupCodec {
             idOf = { it.id },
         )
         val settingsChangedKeys = diffSettings(current.settings, incoming.settings)
+        val subscriptionUrlChanges = diffSubscriptionUrls(current, incoming)
 
         val rulesAdded = rules.first
         val rulesRemoved = rules.second
@@ -206,6 +253,40 @@ object BackupCodec {
             totalRemoved = profiles.removed.size + groups.removed.size + rulesRemoved + subscriptions.removed.size,
             totalChanged = profiles.changed.size + groups.changed.size + rulesChanged +
                 subscriptions.changed.size + settingsChangedKeys.size,
+            subscriptionUrlChanges = subscriptionUrlChanges,
+        )
+    }
+
+    /**
+     * 生成订阅 URL 差异列表：本机已有订阅的 URL 变化，以及备份新增订阅的 URL。
+     * 列表按 (展示名, id) 稳定排序；对外只输出脱敏展示值。
+     */
+    private fun diffSubscriptionUrls(
+        current: BackupPayload,
+        incoming: BackupPayload,
+    ): List<SubscriptionUrlChange> {
+        val currentById = current.subscriptions.associateBy { it.id }
+        return incoming.subscriptions.mapNotNull { inc ->
+            val cur = currentById[inc.id]
+            when {
+                cur == null -> SubscriptionUrlChange(
+                    subscriptionId = inc.id,
+                    displayName = displayName(inc.name, inc.id),
+                    currentUrlDisplay = null,
+                    incomingUrlDisplay = maskSubscriptionUrl(inc.url),
+                    urlChanged = false,
+                )
+                cur.url != inc.url -> SubscriptionUrlChange(
+                    subscriptionId = inc.id,
+                    displayName = displayName(inc.name, inc.id),
+                    currentUrlDisplay = maskSubscriptionUrl(cur.url),
+                    incomingUrlDisplay = maskSubscriptionUrl(inc.url),
+                    urlChanged = true,
+                )
+                else -> null
+            }
+        }.sortedWith(
+            compareBy<SubscriptionUrlChange> { it.displayName }.thenBy { it.subscriptionId },
         )
     }
 

@@ -1,6 +1,7 @@
 package com.yuybox.app.service
 
 import com.yuybox.core.model.LogLevel
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.ArrayDeque
@@ -106,8 +107,13 @@ object ServiceState {
     /** profileId -> tag（由生成配置时记录，用于把内核 tag 映射回节点）。 */
     val profileTags = MutableStateFlow<Map<String, String>>(emptyMap())
     val tagProfiles = MutableStateFlow<Map<String, String>>(emptyMap())
-    /** CHAIN 组 id → 各跳出站 tag（首跳…末跳），用于逐跳测速与延迟展示。 */
+    /** groupId -> group tag（生成器输出；选节点走 selectOutbound 时不再手拼 g_ 前缀）。 */
+    val groupTags = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** CHAIN 组 id -> 各跳出站 tag（首跳…末跳），用于逐跳测速与连接详情。 */
     val chainHopTags = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    /** 当前运行内核与其版本（日志导出头/关于页/F 线只读）。 */
+    val engine = MutableStateFlow(KernelEngine.SING_BOX)
+    val engineVersion = MutableStateFlow("")
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<LogLine>()
@@ -220,13 +226,18 @@ object ServiceState {
     }
 
     fun resetSession() {
+        resetEngineSession()
+        traffic.value = TrafficStats()
+        startedAt.value = 0L
+    }
+
+    /** 切换内核/重载时重置内核级状态（连接/延迟/分组/出站流量），保留会话总流量与计时。 */
+    fun resetEngineSession() {
         connections.value = emptyMap()
         outboundDelays.value = emptyMap()
         chainHopTags.value = emptyMap()
         groups.value = emptyMap()
         outboundTraffic.value = emptyMap()
-        traffic.value = TrafficStats()
-        startedAt.value = 0L
         exitIp.value = null
     }
 

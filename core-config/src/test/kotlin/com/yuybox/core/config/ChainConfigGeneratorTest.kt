@@ -426,4 +426,34 @@ class ChainConfigGeneratorTest {
         assertTrue("expected CHAIN_HOP_UNSUPPORTED in $codes", codes.contains("CHAIN_HOP_UNSUPPORTED"))
         assertTrue(result is ConfigResult.Failure)
     }
+
+    @Test
+    fun selectedProfileWhoseGroupIdPointsToChainGroupFailsClearly() {
+        // 节点通过 groupId 归属 CHAIN 组不是有效选链方式，绝不能生成悬空的 g_<chainId> 出站。
+        val a = node("a", groupId = "chain-1")
+        val b = node("b")
+        val c = chain("chain-1", listOf("a", "b"))
+        val result = ConfigGenerator.generate(request(listOf(a, b), listOf(c), selected = "a"))
+        val codes = failureCodes(result)
+        assertTrue("expected CHAIN_SELECTED_BY_MEMBER in $codes", codes.contains("CHAIN_SELECTED_BY_MEMBER"))
+        assertTrue(
+            "path must point at selected profile.groupId but was ${errorPaths(result)}",
+            errorPaths(result).contains("profiles[0].groupId"),
+        )
+    }
+
+    @Test
+    fun selectedChainIdStillSucceedsWithFinalTagAtLastHop() {
+        val a = node("a")
+        val b = node("b")
+        val c = chain("chain-1", listOf("a", "b"))
+        val result = ConfigGenerator.generate(request(listOf(a, b), listOf(c), selected = "chain-1"))
+        assertTrue("config generation failed: $result", result is ConfigResult.Success)
+        result as ConfigResult.Success
+        val lastHop = ChainTags.hopTag("chain-1", 1)
+        assertEquals(lastHop, result.finalTag)
+        assertTrue(result.finalTag.isNotBlank())
+        assertEquals(lastHop, result.groupTags["chain-1"])
+        assertTrue(outbounds(result).containsKey(result.finalTag))
+    }
 }

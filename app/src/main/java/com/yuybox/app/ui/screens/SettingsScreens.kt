@@ -42,6 +42,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.yuybox.app.BuildConfig
+import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.ui.components.BannerTone
 import com.yuybox.app.ui.components.CodeText
 import com.yuybox.app.ui.components.DropdownField
@@ -55,6 +56,7 @@ import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.ThemeMode
@@ -166,6 +168,47 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 )
                 Text(
                     tr("断线后会自动重连（指数退避）；网络切换由内核的默认网络监控处理。", "Reconnects automatically with backoff; network changes are handled by the core's default-network monitor."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        item(key = "engine") {
+            SettingsCard(tr("内核", "Kernel")) {
+                val unavailableLabel = tr("（不可用）", " (unavailable)")
+                DropdownField(
+                    label = tr("默认内核", "Default kernel"),
+                    value = ui.settings.defaultEngine.name,
+                    options = KernelEngine.entries.map { engine ->
+                        val version = EngineRegistry.version(engine)
+                        val available = EngineRegistry.isAvailable(engine)
+                        engine.name to buildString {
+                            append(EngineRegistry.displayName(engine))
+                            if (version.isNotBlank()) append(" · $version")
+                            if (!available) append(unavailableLabel)
+                        }
+                    },
+                    onSelect = { selected ->
+                        val engine = KernelEngine.valueOf(selected)
+                        viewModel.updateSettings { s -> s.copy(defaultEngine = engine) }
+                    },
+                )
+                Spacer(Modifier.height(6.dp))
+                for (engine in KernelEngine.entries) {
+                    val initError = EngineRegistry.initError(engine)
+                    if (!initError.isNullOrBlank()) {
+                        InfoBanner(
+                            "${EngineRegistry.displayName(engine)}: $initError",
+                            tone = BannerTone.WARN,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                    }
+                }
+                Text(
+                    tr(
+                        "节点可在编辑页单独覆盖内核；所选内核不可用时会明确报错，不会回退到其他内核。修改默认内核会触发热重载，运行中切换内核时自动停旧引擎并启动新引擎。",
+                        "Each node can override the kernel; an unavailable kernel fails explicitly without falling back. Changing the default reloads and switches the running kernel when needed.",
+                    ),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -553,7 +596,7 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                         viewModel.generatePreview()
                     },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text(tr("查看当前生成的 sing-box 配置（脱敏）", "View generated sing-box config (redacted)")) }
+                ) { Text(tr("查看当前生成的配置（按所选内核，脱敏）", "View generated config for the selected kernel (redacted)")) }
             }
         }
         item(key = "license") {
@@ -595,11 +638,25 @@ fun ConfigPreviewScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifie
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                tr("当前生成的完整配置（脱敏版）", "Generated sing-box config (redacted)"),
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.weight(1f),
-            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    tr("当前生成的完整配置（脱敏版）", "Generated config (redacted)"),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                val previewEngine = preview.engine?.let { EngineRegistry.displayName(it) }
+                val previewFormat = when (preview.format?.wire) {
+                    "mihomo-yaml" -> "YAML"
+                    "xray-json", "sing-box-json" -> "JSON"
+                    else -> null
+                }
+                if (previewEngine != null || previewFormat != null) {
+                    Text(
+                        listOfNotNull(previewEngine, previewFormat).joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             Button(onClick = { viewModel.generatePreview() }, enabled = !preview.loading) {
                 if (preview.loading) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
