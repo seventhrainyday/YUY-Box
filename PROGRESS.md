@@ -113,7 +113,10 @@
 - 状态：进行中。
 
 ### E 线（line-e-matrix）功能矩阵与生成前校验
-- 状态：进行中。
+- 状态：三个单元已实现（待主线合并）。
+- 单元 1（能力矩阵 API）：替换 `core-config/.../EngineCapabilities.kt` 桩，公开稳定 API：`validate(request, engine)` / `preflight`、`errorsOf` / `warningsOf`、`isError`；error code 统一 `ERROR_` 前缀，warning 用 `PROFILE_SKIPPED` / `ENGINE_PARTIAL_FEATURE` / `EMPTY_GROUP_SKIPPED` 等不带前缀的 code。另有 `protocol/transport/rule/ruleType/ruleInvert/ruleSetSrs/dns/dnsProtocol/fakeIp/perApp/perAppRule/chain/chainHopGroup/selector/urlTest/tun/clashApi/stats/connectionList/vlessEncryption/realityMlkem/ech/certPin/mux/udpOverTcp/hopInterval/profile/group/matrixMarkdown/matrixFor`。C/D 生成器开头取 `errorsOf(validate)` 非空即 Failure，否则把 `warningsOf` 并入 Success.warnings。
+- 单元 2（矩阵数据 + 校验器）：新增 `EngineCapabilityMatrix.kt`（按协议/传输/TLS/规则/能力/DNS 分列的 `CapabilityEntry`，含 detail/evidence，基于 sing-box 1.14.11、Mihomo v1.19.0、Xray v26.9.30 上游源码/文档）与 `EngineValidator.kt`（逐节点字段级、逐规则、逐组/CHAIN 成员、detour 链与环、选中项/规则引用、DNS 设置与规则、FakeIP、分应用 PACKAGE/UID；未引用节点降级为 `PROFILE_SKIPPED` warning，被选中/链跳/规则引用不支持则 error，绝不 fail-open）。已与 H 线 `ConfigGenerator.validateProfile` 对齐 URL_TEST interval<10 / tolerance<0 的 path 与 code（`ERROR_INVALID_FIELD`）；SS2022 密钥、WG reserved=3、UUID 等字段完整性仍由各生成器负责。sing-box 保留 `unsupportedReason` 语义；Mihomo/Xray 按字段+能力判定（XHTTP 等带解析期 sing-box 视图的节点不会被误拒）。
+- 单元 3（测试 + 文档）：新增 `core-config/src/test/.../EngineCapabilitiesTest.kt`（覆盖 XHTTP、VLESS Encryption、REALITY ML-DSA/ML-KEM、ECH、cert pin、SS 插件、TUIC/AnyTLS/SSH/Naive、链式 detour/CHAIN 组/组作跳、selector/urltest、规则取反/PROTOCOL 子集/规则 outbound、DNS 五种协议与规则、FakeIP、分应用 PACKAGE/UID、直连模式、矩阵 Markdown 与 fail-open 断言）；矩阵摘要文档放在 `core-config/src/test/resources/engine-capability-matrix.md`（供主线同步 FEATURE_MATRIX.md，未改 FEATURE_MATRIX/README）。
 
 ### F 线（line-f-packaging）打包/CI
 - 状态：进行中。
