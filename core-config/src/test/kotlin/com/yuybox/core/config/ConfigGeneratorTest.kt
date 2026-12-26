@@ -451,8 +451,10 @@ class ConfigGeneratorTest {
         // 顺序：sniff（非终结动作）→ r-domain(10) r-ip(20) r-pkg(30) r-port(40) r-geo(50) r-kw(60) r-proto(70) → bypassLan → bypassCn×2
         assertEquals(12, rules.size)
         assertEquals("sniff", rules[0].jsonObject["action"]!!.jsonPrimitive.content)
-        // 审计要求：三种模式都必须无条件插入 hijack-dns（sniff 之后、用户规则之前）。
+        // 审计要求：三种模式都必须无条件插入 hijack-dns（sniff 之后、用户规则之前），
+        // 且必须带 protocol=dns 条件（否则会劫持所有 UDP 导致无网）。
         assertEquals("hijack-dns", rules[1].jsonObject["action"]!!.jsonPrimitive.content)
+        assertEquals("dns", rules[1].jsonObject["protocol"]!!.jsonPrimitive.content)
         assertEquals("example.com", rules[2].jsonObject["domain_suffix"]!!.jsonArray[0].jsonPrimitive.content)
         assertEquals("g_grpselect", rules[2].jsonObject["outbound"]!!.jsonPrimitive.content)
         assertEquals("direct", rules[3].jsonObject["outbound"]!!.jsonPrimitive.content)
@@ -993,8 +995,10 @@ class ConfigGeneratorTest {
         val profile = ss(groupId = null)
         val ruleRes = success(req(profiles = listOf(profile), rules = listOf(rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.DIRECT))))
         val ruleRules = parse(ruleRes)["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
-        assertEquals("hijack-dns", ruleRules.first { it["action"]?.jsonPrimitive?.content == "hijack-dns" }["action"]!!.jsonPrimitive.content)
+        val hijack = ruleRules.first { it["action"]?.jsonPrimitive?.content == "hijack-dns" }
+        assertEquals("dns", hijack["protocol"]?.jsonPrimitive?.content)
         assertEquals("hijack-dns", ruleRules[1]["action"]?.jsonPrimitive?.content)
+        assertEquals("dns", ruleRules[1]["protocol"]?.jsonPrimitive?.content)
         assertTrue(ruleRules[2].containsKey("domain"))
 
         val globalRes = success(req(profiles = listOf(profile), settings = baseSettings(RouteMode.GLOBAL)))

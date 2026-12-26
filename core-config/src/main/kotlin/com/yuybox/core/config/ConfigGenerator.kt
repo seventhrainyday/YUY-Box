@@ -927,9 +927,12 @@ private class Generator(private val request: ConfigRequest) {
         if (settings.sniffEnabled && !isDirectMode) {
             jsonRules += buildJsonObject { put("action", "sniff") }
         }
-        // 无条件插入 hijack-dns（sniff 之后、用户规则之前），三种模式都要，
-        // 确保 DNS 请求一定被内核 DNS 模块接管，不会漏到 direct/代理。
-        jsonRules += buildJsonObject { put("action", "hijack-dns") }
+        // 三种模式都无条件插入 DNS 劫持规则（sniff 之后、用户规则之前）。
+        // 必须带 protocol=dns 条件：不加条件会劫持所有 UDP（STUN/QUIC 等），导致应用无网。
+        jsonRules += buildJsonObject {
+            put("protocol", "dns")
+            put("action", "hijack-dns")
+        }
         if (isRuleMode) {
             for ((ruleIndex, rule) in routeRules.withIndex()) {
                 val path = "rules[$ruleIndex]"

@@ -52,6 +52,7 @@
     "route": {
         "rules": [
             {
+                "protocol": "dns",
                 "action": "hijack-dns"
             }
         ],
