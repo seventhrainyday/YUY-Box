@@ -137,3 +137,30 @@
 - 连接方式：手机执行 `/root/workspace/devsh <<'EOF' ... EOF`（脚本读取 DSH 已保存的“开发专用”SSH 主机凭据，进入 `yuybox-dev` 容器；容器内 `/workspace/repo` 为从 GitHub 拉取的最新仓库，`app/libs/libbox.aar` 已从 `/workspace/libbox.aar` 复制）。
 - 容器资源：1 vCPU、约 1.5GB 可用内存 + 6GB swap、约 5GB 磁盘。构建必须**串行**：一次只跑一个 Gradle 或 Go 进程；Gradle 用 `--no-daemon --max-workers=1 -Dorg.gradle.jvmargs="-Xmx1200m -XX:MaxMetaspaceSize=512m"`；Go AAR 三内核逐个（每内核三 ABI 内逐个）构建；构建前 `free -m`/`df -h`，不足先降并行/清理生成目录（不要乱删源码）。
 - 流程：手机提交分支并 push → 容器 `git fetch origin` 后 checkout 分支或主线的指定 commit → 容器构建/测试 → 失败日志回传对应子代理修复 → 通过后主线合并 main 并更新 PROGRESS。
+
+## 2026-12-27 三内核 + 链式增强最终汇总（构建/配置层完成，真机数据面未实测）
+
+### 各线产出与提交
+- A 链式：`line-a-chain`（913a679、59402d5 合并 main）→ main `48333aa`；CHAIN 显式出站链、订阅 remap、链式构建器 UI、整链/逐跳测速、主页链路全貌与回归测试；后续 `20d2683` 统一 CHAIN_SELECTED_BY_MEMBER。
+- B Engine：`454a718`/`22d7812` 合入；审计回归 `1095192`→`b9b6328` 合入（ACTION_START 热重载恢复、切内核/reload 完整回滚+磁盘 meta 回滚、损坏 meta 明确报错）。
+- C Mihomo：引擎 `aeaf4a2`；构建脚本/`mihomo-jni/` 从 `line-c-build` 合入（6a1dc9c/5c54c23）；生成器（主线实现）`bfff71f`。
+- D Xray：引擎 `8af3cfb`；构建脚本/`xray-jni/`（4e8f9a3/ecebf7f）；生成器（主线实现）`bfff71f`。
+- E 矩阵/预检：`e0c8af5` 合入；38 个矩阵校验测试 + 矩阵摘要文件。
+- F 打包/CI：`2219026` 合入；三内核 AAR 依赖、CI 构建/缓存/版本/AAR/ABI 断言、设置页/关于页版本、日志头内核标识；R8 JNI keep 与 CI 缓存 key 覆盖 JNI wrapper（`701361f`）。
+- G 验收：`bec8fc3` 合入；三内核 golden、引擎选择测试、ACCEPTANCE 矩阵、官方二进制校验脚本与证据模板。
+- H 残留：8e9c1b0、eb4d598、5de9b61、9fffc4b 合入；订阅 URL 差异预览、TUIC/AnyTLS pin、字段级校验、hop_interval 归一化、VMess security:tls 修复、CHAIN 选中悬空报 `CHAIN_SELECTED_BY_MEMBER`。
+- 主线补充：VLESS Encryption 格式校验（按 Xray 源码）、Mihomo udpOverTcp 默认值修正、生成器内核归属语义、MihomoFactory/XrayFactory 注册、Mihomo/Xray 自身流量 excludeSelf（无 protect 回调）、golden 回填。
+
+### 构建/测试证据（yuybox-dev 容器，详见 evidence/2026-12-27/build-and-validation.md）
+- main 全量单测：core-link 104 + core-config 136 + core-backup 50 + app 120 = **410 tests，0 failures/errors/skipped**。
+- AAR：libbox 85,780,246（已有）；libmihomo 41,172,660（SHA256 f214f2ed…）；libxray 37,992,987（SHA256 257ec2c9…）；均为三 ABI，自建脚本分别从钉版源码构建（`mihomo-jni`/`xray-jni` 为 JNI c-shared，规避 libbox 的 go.Seq 重复类）。
+- Debug 分包 APK：arm64 75,642,908；armeabi-v7a 76,731,702；x86_64 80,458,117 字节，各仅含对应 ABI 的 libbox/libmihomo/libxray。
+- 签名 Release 分包 APK：arm64 56,001,241；armeabi-v7a 56,827,523；x86_64 59,983,034 字节；apksigner v2 验证通过，证书 SHA-256 64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`（SHA256 b6229f5f…）。
+- 官方二进制配置解析：sing-box check 通过；Xray `run -test` 对 chain-two-hop 与 xhttp-vless-encryption 均 Configuration OK；Mihomo `-t` 对 chain-two-hop 与 clash-import-ruleset 均 test successful（GeoSite/MMDB 加载）。
+- 黄金配置：singbox/chain-two-hop.json、mihomo/chain-two-hop.yaml、mihomo/clash-import-ruleset.yaml、xray/chain-two-hop.json、xray/xhttp-vless-encryption.json。
+
+### 尚未完成/未实测（如实）
+- 真机/Redroid 数据面全部未实测：手机无障碍「DSH 手机操控」未开、`android_shell` disabled、`mcp__phone__open` 被取消，无法自动安装/操作新 APK；无 Redroid；无真实代理服务端（XHTTP/VLESS Encryption/REALITY/两跳链式）。验收矩阵中三内核×三模式×出口/TCP/UDP/DNS、两跳链式、XHTTP+Vless Encryption 连通、Mihomo Clash 导入+规则集分流、运行中切内核、分应用/FakeIP/绕过局域网、覆盖安装、真机版本/日志头均保持未实测。
+- Mihomo/Xray 无 JNI protect 回调，当前通过宿主 excludeSelf 避免回环（应用自身出口检测/订阅更新不走 VPN）；真机需验证并视需要实现 protect 回调。
+- Xray 不支持运行时 selectOutbound/urlTest/连接列表，引擎明确抛不支持错误；Mihomo/Xray validateConfig 仅轻量结构校验。
+- `ACCEPTANCE.md` 数据面项保持未实测；G 线文档同步已合入（README/FEATURE_MATRIX/THIRD_PARTY）。

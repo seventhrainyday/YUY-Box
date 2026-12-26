@@ -1,0 +1,361 @@
+# 三内核 + 链式增强验收矩阵（ACCEPTANCE）
+
+> 本文件由 G 线（line-g-tests）维护，定义三内核（sing-box **1.14.11** / Mihomo **v1.19.0** / Xray **v26.9.30**）
+> 与链式代理增强的**硬性验收矩阵、逐项步骤/期望/取证要求、状态与证据路径**。
+> 主线最终会把结论同步到 `PROGRESS.md` / `FEATURE_MATRIX.md` / `README.md`；本文件是验收口径与证据索引。
+>
+> **状态规则（硬性）**
+> - 所有真机条目初始状态均为 `未实测`。只有**真机实测 + 可复核证据 + 步骤/期望逐条满足**，才允许改为 `通过`。
+> - **禁止**把只有代码路径、单元测试、golden 文件、官方二进制配置解析（`sing-box check` / `xray run -test` / `mihomo -t`）、
+>   AAR/APK 构建或“理论上支持”的条目写成 `通过`；这些只能作为补充证据，写在“补充验证”列，不能替代真机连通性/界面验收。
+> - 缺少真实节点、服务端、设备或权限导致无法实测的，状态写 `未实测` 并登记阻塞原因（第 5 节），不得伪造通过。
+> - 失败/部分完成如实写 `失败` / `部分`，不得回退成“通过”或留空。
+> - 证据中不得出现真实密码、UUID、私钥、订阅 URL、真实节点地址/域名、WebDAV 凭据、设备唯一标识；用脱敏别名（节点 A、节点 B）。
+>
+> **状态取值**：`未实测`（默认） / `通过` / `部分` / `失败` / `环境限制`
+>
+> **当前结论（2026-12-27）**：真机数据面验收**尚未执行**。三内核 36 项、两跳链式、Xray XHTTP/VLESS Encryption/REALITY、
+> Mihomo Clash 导入+规则集、运行中切内核、三内核分应用/FakeIP/绕过局域网、覆盖安装等真机条目全部保持 `未实测`；
+> 已有证据仅为代码/单测/golden/官方二进制解析/AAR·APK 构建（见 1.1、第 4 节）。
+
+## 1. 基线、构建与运行入口
+
+| 项目 | 值 / 命令 |
+|---|---|
+| 钉版内核 | sing-box `1.14.11`、Mihomo `v1.19.0`、Xray `v26.9.30` |
+| 当前工作树 | `main`（A/B/C/D/E/F/H 与 G 线测试已合并）；构建/测试只在开发主机 yuybox-dev 容器执行，手机 proot 不构建 |
+| 单元测试（全量） | `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` |
+| Debug 构建 | `./gradlew :app:assembleDebug` |
+| 三内核 golden 测试 | `./gradlew :core-config:test --tests '*EngineGoldenTest*' --tests '*EngineSelectionTest*'` |
+| 生成/更新 golden（仅人工复核 diff 后提交） | `YUYBOX_UPDATE_GOLDEN=1 ./gradlew :core-config:test --tests '*EngineGoldenTest*'` |
+| 导出示例配置（供官方二进制解析） | `YUYBOX_DUMP_KERNEL_CONFIGS=1 ./gradlew :core-config:test --tests '*EngineGoldenTest*'` |
+| 官方二进制解析校验 | `SINGBOX_BIN=… MIHOMO_BIN=… XRAY_BIN=… scripts/validate-kernel-configs.sh --report evidence/<run-id>/kernel-config-validate.txt` |
+| 三 AAR 构建 | `scripts/build-libbox.sh` / `scripts/build-mihomo.sh` / `scripts/build-xray.sh`；断言 `scripts/assert-kernel-versions.sh`、`scripts/assert-kernel-aars.sh` |
+| APK 事实清单 | `scripts/acceptance/apk-inventory.sh app/build/outputs/apk/release/*.apk` |
+| 日志计数辅助 | `scripts/acceptance/log-evidence-summary.sh evidence/<run-id>/**/log-export-*.txt` |
+| 验收清单 | `scripts/acceptance/checklist.md`（与本文档 item-id 一致） |
+| 证据目录 | `evidence/<run-id>/<device-slug>/<item-id>/`（结构见 `evidence/README.md`） |
+| 单项记录模板 | `scripts/acceptance/evidence-template.md` |
+
+### 1.1 当前已获得的实现/构建/解析证据（均非真机验收）
+
+| 验证项 | 结果 | 边界 |
+|---|---|---|
+| A/B/C/D/E/F/H 合并 | 已合入 main；Mihomo/Xray 生成器、三内核引擎、矩阵校验、打包/CI 已合并 | 不代表真机数据面 |
+| 单元测试 + Debug 构建 | yuybox-dev 容器 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug` 通过；具体单测数量以 CI/容器输出为准 | 仅证明代码/单测/编译；`core-config` 已含 `EngineCapabilitiesTest` 38 项与 `EngineGoldenTest`/`EngineSelectionTest` |
+| 三内核 golden | 已生成 `golden/singbox/chain-two-hop.json`、`golden/mihomo/chain-two-hop.yaml`、`golden/mihomo/clash-import-ruleset.yaml`、`golden/xray/chain-two-hop.json`、`golden/xray/xhttp-vless-encryption.json`；`EngineGoldenTest` 在容器通过 | 配置结构/golden 证据，不是连通性 |
+| 三 ABI 内核 AAR | yuybox-dev 容器全部构建成功：`libbox.aar` 85,780,246 bytes；`libmihomo.aar` 41,172,660 bytes（SHA256 `f214f2ed3a16501a5b88e7bfcd9604fd7ce17f29a9645838ea2f8f404e8a07a1`；三 ABI `.so` 39,999,688 / 37,486,068 / 42,734,152 bytes）；`libxray.aar` 37,992,987 bytes（SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三 ABI `.so` 35,873,200 / 34,720,576 / 38,287,376 bytes） | 构建证据；不证明运行可用 |
+| Debug 分包 APK | arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so` | 构建/打包证据；未安装真机 |
+| 签名 Release 分包 APK | `YUYBOX_VERSION_NAME=1.0.3` + release keystore 构建成功：arm64-v8a 56,001,241 bytes、armeabi-v7a 56,827,523 bytes、x86_64 59,983,034 bytes；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`（SHA256 `b6229f5faffc276ee24e8911e3461aa078350ee299a446b43c5c1b189a22c8af`） | 构建/签名证据；**尚未在真机安装/运行** |
+| 官方二进制配置解析（开发容器，非真机） | `sing-box check` 通过；`xray run -test` 对 `chain-two-hop.json` 与 `xhttp-vless-encryption.json` 均 `Configuration OK`（Xray 26.9.30 b26a91d）；`mihomo -t` 对 `chain-two-hop.yaml` 与 `clash-import-ruleset.yaml` 均 `test successful`（v1.19.0，含 GeoSite/MMDB） | 配置能被官方二进制解析；**不是连通性/真机通过**；脚本报告文件待归档到 `evidence/<run-id>/kernel-config-validate.txt` |
+| 真机数据面 | **未执行** | 阻塞原因见第 5 节；下表所有真机条目保持 `未实测` |
+
+## 2. 证据要求（所有条目通用）
+
+每条 `通过` 项的证据目录必须至少包含：
+
+1. `run-meta.md`：设备型号、Android API、应用 versionName/versionCode、APK 路径/ABI/SHA-256、commit/tag、内核与版本、路由模式、节点/链式组脱敏标识、日期时间（时区）、操作人；
+2. **内核证据**：当前内核与版本；启动日志头（`engine=<wire> version=…`）；切换动作（如适用）；
+3. **网络证据**：
+   - 出口 IP：`ipwho.is` 页面截图或命令输出（节点出口 IP 与直连/本地出口 IP 对比；链式必须等于**末跳**节点出口）；
+   - TCP：访问成功截图/命令输出（如 `curl -sS -o /dev/null -w '%{http_code}' https://example.com` 经 VPN 或本地入站），以及日志中的入站/出站命中行；
+   - UDP：UDP 探测成功（如 QUIC 访问、DNS over UDP 查询、UDP echo 工具），以及日志中的 UDP 出站/转发行；
+   - DNS：域名解析成功与解析路径（`nslookup`/应用内解析测试），以及日志中的 DNS 入站/规则/出站行；
+4. **日志**：应用内导出的脱敏日志文件（`log-export-*.txt`）与可选的 `logcat` 片段；关键行需能在日志原文中定位；
+5. **配置预览**：应用内“查看生成配置（脱敏）”导出 `config-preview-*.txt`（用于核对模式/出站/链式结构，不能单独作为连通性证据）；
+6. **负向证据**：错误弹窗/错误码/错误路径（`ConfigMessage.code@path`）截图或文本 + 未启动/无流量/无 started 日志的证据；
+7. **版本展示**：设置/关于页截图 + 各内核启动日志头行；
+8. **补充证据（可选，不替代上述）**：`EngineGoldenTest` 输出、官方二进制解析报告、AAR/APK 清单（`apk-inventory.sh`）。
+
+证据路径占位统一写 `evidence/TBD/<item-id>/`（`TBD` = run-id 待填；完成后替换为 `evidence/<run-id>/<device-slug>/<item-id>/` 并同步本文档）。
+
+## 3. 验收矩阵
+
+### 3.1 三内核 × 三模式 × 四探测（36 项）
+
+统一步骤模板（每个 item-id 按对应内核/模式/探测执行并保存证据）：
+
+- **T-IP（出口 IP）**
+  1. 选择对应内核（节点级覆盖 `engineOverride` 或全局默认 `defaultEngine`），路由模式设为该项模式（全局/规则/直连）；
+  2. 记录连接前本地直连出口 IP（关闭 VPN 或直连对照）；
+  3. 启动连接，确认日志头 `engine=<wire> version=<钉版版本>`；等待连接稳定；
+  4. 打开 `https://ipwho.is` 或经 VPN 的本地入站执行出口 IP 查询，截图/保存输出；
+  5. 导出日志，定位该次连接与出站行。
+- **T-TCP**
+  1. 同 T-IP 的连接状态；
+  2. 经 VPN/本地入站访问 `https://example.com`（或同受控 HTTPS 目标），记录 HTTP 状态与耗时；
+  3. 导出日志，确认存在对应 TCP 入站与出站（或直连）记录。
+- **T-UDP**
+  1. 同 T-IP 的连接状态；
+  2. 经 VPN/本地入站做 UDP 探测（优先 QUIC/HTTP3 访问，或 UDP echo/DNS over UDP 到受控目标），记录结果；
+  3. 导出日志，确认 UDP 流量被转发/直连。**Xray 使用原生 `tun` inbound（Android 传 `xray.tun.fd`，非 tun2socks），需确认 UDP 转发行**；Mihomo 使用宿主 TUN fd。
+- **T-DNS**
+  1. 同 T-IP 的连接状态；
+  2. 经 VPN 解析测试域名（`nslookup example.com` 或应用内 DNS 测试），记录解析结果与使用的 DNS；
+  3. 导出日志，确认 DNS 被劫持/转发路径（远程 DNS 或直连 DNS）与规则命中。
+
+期望（按模式区分）：
+
+- **全局（GL）**：所有代理流量经选中节点（出口 IP = 节点出口）；自定义规则不生效（界面有提示），但内置 `hijack-dns`、FakeIP 豁免（若开）与 `ip_is_private -> direct` 仍生效；TCP/UDP/DNS 均可用。
+- **规则（RU）**：命中规则按规则出站，未命中走选中节点/默认出站；出口 IP 与规则预期一致；TCP/UDP/DNS 均可用。
+- **直连（DI）**：不生成代理出站/不依赖节点；出口 IP = 本地公网出口；TCP/UDP/DNS 直连可用（DNS 仍被接管但走直连 DNS 配置）。
+
+> 补充：三内核生成器、链式、矩阵校验已合并并通过容器单测/golden；以下每项**仍须真机实测**才能改状态。三内核真机数据面（尤其 Mihomo/Xray 的 TUN/UDP/DNS 路径）当前全部未测。
+
+| item-id | 内核 | 模式 | 探测 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证（不能替代实测） |
+|---|---|---|---|---|---|---|---|---|---|
+| SB-GL-IP | sing-box 1.14.11 | 全局 | 出口 IP | T-IP | 出口 IP=选中节点；自定义规则不生效（有提示） | 截图/输出 + 日志头 + 日志 | 未实测 | `evidence/TBD/SB-GL-IP/` | sing-box 单测/旧 golden；解析校验通过 |
+| SB-GL-TCP | sing-box 1.14.11 | 全局 | TCP | T-TCP | 经节点 TCP 成功 | 访问输出 + 日志入站/出站 | 未实测 | `evidence/TBD/SB-GL-TCP/` | 单测/配置生成 |
+| SB-GL-UDP | sing-box 1.14.11 | 全局 | UDP | T-UDP | 经节点 UDP 成功 | UDP 探测输出 + 日志 | 未实测 | `evidence/TBD/SB-GL-UDP/` | 单测/配置生成 |
+| SB-GL-DNS | sing-box 1.14.11 | 全局 | DNS | T-DNS | 解析成功；DNS 路径符合配置 | 解析输出 + 日志 | 未实测 | `evidence/TBD/SB-GL-DNS/` | 单测/配置生成 |
+| SB-RU-IP | sing-box 1.14.11 | 规则 | 出口 IP | T-IP | 规则命中按规则出站，默认走选中节点 | 截图/输出 + 日志 + 配置预览 | 未实测 | `evidence/TBD/SB-RU-IP/` | 单测 + golden |
+| SB-RU-TCP | sing-box 1.14.11 | 规则 | TCP | T-TCP | 规则/默认出站 TCP 成功 | 访问输出 + 日志 | 未实测 | `evidence/TBD/SB-RU-TCP/` | 单测 |
+| SB-RU-UDP | sing-box 1.14.11 | 规则 | UDP | T-UDP | UDP 按规则/默认出站成功 | UDP 探测输出 + 日志 | 未实测 | `evidence/TBD/SB-RU-UDP/` | 单测 |
+| SB-RU-DNS | sing-box 1.14.11 | 规则 | DNS | T-DNS | 解析成功；DNS 规则/路径符合预期 | 解析输出 + 日志 | 未实测 | `evidence/TBD/SB-RU-DNS/` | 单测 |
+| SB-DI-IP | sing-box 1.14.11 | 直连 | 出口 IP | T-IP | 出口 IP=本地直连出口；无代理出站依赖 | 截图/输出 + 日志 | 未实测 | `evidence/TBD/SB-DI-IP/` | 单测/golden |
+| SB-DI-TCP | sing-box 1.14.11 | 直连 | TCP | T-TCP | TCP 直连成功 | 访问输出 + 日志 | 未实测 | `evidence/TBD/SB-DI-TCP/` | 单测 |
+| SB-DI-UDP | sing-box 1.14.11 | 直连 | UDP | T-UDP | UDP 直连成功 | UDP 探测输出 + 日志 | 未实测 | `evidence/TBD/SB-DI-UDP/` | 单测 |
+| SB-DI-DNS | sing-box 1.14.11 | 直连 | DNS | T-DNS | DNS 解析成功（直连 DNS 路径） | 解析输出 + 日志 | 未实测 | `evidence/TBD/SB-DI-DNS/` | 单测 |
+| MH-GL-IP | Mihomo v1.19.0 | 全局 | 出口 IP | T-IP | 出口 IP=选中节点；规则不生效（有提示） | 截图/输出 + 日志头 + 日志 | 未实测 | `evidence/TBD/MH-GL-IP/` | C 线已合并；单测/golden |
+| MH-GL-TCP | Mihomo v1.19.0 | 全局 | TCP | T-TCP | 经节点 TCP 成功 | 访问输出 + 日志 | 未实测 | `evidence/TBD/MH-GL-TCP/` | 单测/配置生成 |
+| MH-GL-UDP | Mihomo v1.19.0 | 全局 | UDP | T-UDP | 经节点 UDP 成功 | UDP 探测输出 + 日志 | 未实测 | `evidence/TBD/MH-GL-UDP/` | 单测/配置生成 |
+| MH-GL-DNS | Mihomo v1.19.0 | 全局 | DNS | T-DNS | 解析成功；DNS 路径符合配置 | 解析输出 + 日志 | 未实测 | `evidence/TBD/MH-GL-DNS/` | 单测/配置生成 |
+| MH-RU-IP | Mihomo v1.19.0 | 规则 | 出口 IP | T-IP | 规则命中按规则出站，默认走选中节点 | 截图/输出 + 日志 + 配置预览 | 未实测 | `evidence/TBD/MH-RU-IP/` | 单测 + golden |
+| MH-RU-TCP | Mihomo v1.19.0 | 规则 | TCP | T-TCP | 规则/默认出站 TCP 成功 | 访问输出 + 日志 | 未实测 | `evidence/TBD/MH-RU-TCP/` | 单测 |
+| MH-RU-UDP | Mihomo v1.19.0 | 规则 | UDP | T-UDP | UDP 按规则/默认出站成功 | UDP 探测输出 + 日志 | 未实测 | `evidence/TBD/MH-RU-UDP/` | 单测 |
+| MH-RU-DNS | Mihomo v1.19.0 | 规则 | DNS | T-DNS | 解析成功；DNS 规则/路径符合预期 | 解析输出 + 日志 | 未实测 | `evidence/TBD/MH-RU-DNS/` | 单测 |
+| MH-DI-IP | Mihomo v1.19.0 | 直连 | 出口 IP | T-IP | 出口 IP=本地直连出口；无代理出站依赖 | 截图/输出 + 日志 | 未实测 | `evidence/TBD/MH-DI-IP/` | 单测/golden |
+| MH-DI-TCP | Mihomo v1.19.0 | 直连 | TCP | T-TCP | TCP 直连成功 | 访问输出 + 日志 | 未实测 | `evidence/TBD/MH-DI-TCP/` | 单测 |
+| MH-DI-UDP | Mihomo v1.19.0 | 直连 | UDP | T-UDP | UDP 直连成功 | UDP 探测输出 + 日志 | 未实测 | `evidence/TBD/MH-DI-UDP/` | 单测 |
+| MH-DI-DNS | Mihomo v1.19.0 | 直连 | DNS | T-DNS | DNS 解析成功（直连 DNS 路径） | 解析输出 + 日志 | 未实测 | `evidence/TBD/MH-DI-DNS/` | 单测 |
+| XR-GL-IP | Xray v26.9.30 | 全局 | 出口 IP | T-IP | 出口 IP=选中节点；规则不生效（有提示） | 截图/输出 + 日志头 + 日志 | 未实测 | `evidence/TBD/XR-GL-IP/` | D 线已合并；单测/golden |
+| XR-GL-TCP | Xray v26.9.30 | 全局 | TCP | T-TCP | 经节点 TCP 成功 | 访问输出 + 日志 | 未实测 | `evidence/TBD/XR-GL-TCP/` | 单测/配置生成 |
+| XR-GL-UDP | Xray v26.9.30 | 全局 | UDP | T-UDP | 经节点 UDP 成功（Xray 原生 `tun` inbound + `xray.tun.fd` 路径） | UDP 探测输出 + 日志 | 未实测 | `evidence/TBD/XR-GL-UDP/` | 单测/配置生成；真机 UDP 未测 |
+| XR-GL-DNS | Xray v26.9.30 | 全局 | DNS | T-DNS | 解析成功；DNS 路径符合配置 | 解析输出 + 日志 | 未实测 | `evidence/TBD/XR-GL-DNS/` | 单测/配置生成 |
+| XR-RU-IP | Xray v26.9.30 | 规则 | 出口 IP | T-IP | 规则命中按规则出站，默认走选中节点 | 截图/输出 + 日志 + 配置预览 | 未实测 | `evidence/TBD/XR-RU-IP/` | 单测/golden |
+| XR-RU-TCP | Xray v26.9.30 | 规则 | TCP | T-TCP | 规则/默认出站 TCP 成功 | 访问输出 + 日志 | 未实测 | `evidence/TBD/XR-RU-TCP/` | 单测 |
+| XR-RU-UDP | Xray v26.9.30 | 规则 | UDP | T-UDP | UDP 按规则/默认出站成功 | UDP 探测输出 + 日志 | 未实测 | `evidence/TBD/XR-RU-UDP/` | 单测 |
+| XR-RU-DNS | Xray v26.9.30 | 规则 | DNS | T-DNS | 解析成功；DNS 规则/路径符合预期 | 解析输出 + 日志 | 未实测 | `evidence/TBD/XR-RU-DNS/` | 单测 |
+| XR-DI-IP | Xray v26.9.30 | 直连 | 出口 IP | T-IP | 出口 IP=本地直连出口；无代理出站依赖 | 截图/输出 + 日志 | 未实测 | `evidence/TBD/XR-DI-IP/` | 单测/golden |
+| XR-DI-TCP | Xray v26.9.30 | 直连 | TCP | T-TCP | TCP 直连成功 | 访问输出 + 日志 | 未实测 | `evidence/TBD/XR-DI-TCP/` | 单测 |
+| XR-DI-UDP | Xray v26.9.30 | 直连 | UDP | T-UDP | UDP 直连成功 | UDP 探测输出 + 日志 | 未实测 | `evidence/TBD/XR-DI-UDP/` | 单测 |
+| XR-DI-DNS | Xray v26.9.30 | 直连 | DNS | T-DNS | DNS 解析成功（直连 DNS 路径） | 解析输出 + 日志 | 未实测 | `evidence/TBD/XR-DI-DNS/` | 单测 |
+
+### 3.2 三内核 × 两跳链式（出口为末跳）
+
+**场景构造**：链式组 `CHAIN` 有序成员 `[节点 A, 节点 B]`，首跳 A、末跳 B（出口）。节点 A 与节点 B 的落地/出口 IP 不同，
+以便证明最终出口是末跳 B 而不是首跳 A 或直连。规则引用 `group:chain`（或选中 CHAIN 组）。
+
+**步骤（CH-<engine>-IP / TCP / UDP / DNS）**
+1. 在节点页/主页创建两跳 CHAIN 组，顺序 A（首跳）→ B（末跳），确认 UI 展示顺序与“末跳为出口”；
+2. 选中该链式组（或规则 `group:chain` 指向它），路由模式设规则模式（结构项可另测全局/直连）；
+3. 启动连接，记录内核与版本日志头；
+4. 导出脱敏配置预览，核对链式展开为显式出站链、末跳为出口且带正确链式字段
+   （sing-box：末跳 `detour` 指向前一跳；Mihomo：末跳 `dialer-proxy` 指向首跳；
+   **Xray：末跳 `streamSettings.sockopt.dialerProxy` 指向首跳（v26.9.30 已移除 `proxySettings`）**；
+   各跳 tag 与 `chainHopTags` 一致）；
+5. 按 T-IP/T-TCP/T-UDP/T-DNS 执行探测：出口 IP 必须等于**末跳 B**的出口 IP（而非 A 或本地）；日志中能定位首跳→末跳的链式出站/连接行；
+6. 记录首跳/末跳失败时的表现（不属于本项通过条件，但需观察是否回退直连——禁止回退直连）。
+
+**期望**
+- 三内核均支持两跳 CHAIN（当前矩阵均为 ✅；sing-box 支持首跳组跳，Mihomo/Xray 生成器只接受节点跳，组跳明确报 `CHAIN_HOP_UNSUPPORTED`）；
+- 出口 IP/出口行为 = 末跳 B；TCP/UDP/DNS 经链可用；规则引用 `group:chain` 命中末跳出站；
+- 链式任一跳失效/缺失/重复/成环时生成期明确报错（见 3.7 UN-ANY-CHAIN），运行中不得静默回退直连。
+
+> 补充验证：`golden/singbox/chain-two-hop.json`、`golden/mihomo/chain-two-hop.yaml`、`golden/xray/chain-two-hop.json` 均已生成并通过容器 `EngineGoldenTest`；官方二进制 `xray run -test`/`mihomo -t` 对上述链式配置解析通过（开发容器，非真机）。真机链式出口/TCP/UDP/DNS 仍未实测。
+
+| item-id | 内核 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
+|---|---|---|---|---|---|---|---|
+| CH-SB-IP | sing-box 1.14.11 | CH 步骤 + T-IP | 出口 IP=末跳 B | 出口 IP 截图 + 日志 + 配置预览 | 未实测 | `evidence/TBD/CH-SB-IP/` | `EngineGoldenTest` singbox/chain-two-hop（已生成） |
+| CH-SB-TCP | sing-box 1.14.11 | CH 步骤 + T-TCP | 经链 TCP 成功；末跳为出口 | 访问输出 + 日志 | 未实测 | `evidence/TBD/CH-SB-TCP/` | 单测/配置生成 |
+| CH-SB-UDP | sing-box 1.14.11 | CH 步骤 + T-UDP | 经链 UDP 成功；末跳为出口 | UDP 输出 + 日志 | 未实测 | `evidence/TBD/CH-SB-UDP/` | 单测/配置生成 |
+| CH-SB-DNS | sing-box 1.14.11 | CH 步骤 + T-DNS | DNS 经链/按配置解析成功 | 解析输出 + 日志 | 未实测 | `evidence/TBD/CH-SB-DNS/` | 单测/配置生成 |
+| CH-SB-STRUCT | sing-box 1.14.11 | 配置预览核对链式展开与 `chainHopTags` | 显式出站链；末跳 detour=首跳；规则引用末跳 tag；无回退直连 | 配置预览 + 应用日志/调试输出 | 未实测 | `evidence/TBD/CH-SB-STRUCT/` | 单测 + golden（已生成） |
+| CH-MH-IP | Mihomo v1.19.0 | CH 步骤 + T-IP | 出口 IP=末跳 B | 出口 IP 截图 + 日志 + 配置预览 | 未实测 | `evidence/TBD/CH-MH-IP/` | `EngineGoldenTest` mihomo/chain-two-hop（已生成） |
+| CH-MH-TCP | Mihomo v1.19.0 | CH 步骤 + T-TCP | 经链 TCP 成功；末跳为出口 | 访问输出 + 日志 | 未实测 | `evidence/TBD/CH-MH-TCP/` | 单测/配置生成 |
+| CH-MH-UDP | Mihomo v1.19.0 | CH 步骤 + T-UDP | 经链 UDP 成功；末跳为出口 | UDP 输出 + 日志 | 未实测 | `evidence/TBD/CH-MH-UDP/` | 单测/配置生成 |
+| CH-MH-DNS | Mihomo v1.19.0 | CH 步骤 + T-DNS | DNS 经链/按配置解析成功 | 解析输出 + 日志 | 未实测 | `evidence/TBD/CH-MH-DNS/` | 单测/配置生成 |
+| CH-MH-STRUCT | Mihomo v1.19.0 | 配置预览核对链式展开与 `chainHopTags` | 末跳 `dialer-proxy` 指向前一跳；末跳 tag 为 final/规则目标 | 配置预览 + 调试输出 | 未实测 | `evidence/TBD/CH-MH-STRUCT/` | 单测 + golden（已生成） |
+| CH-XR-IP | Xray v26.9.30 | CH 步骤 + T-IP | 出口 IP=末跳 B | 出口 IP 截图 + 日志 + 配置预览 | 未实测 | `evidence/TBD/CH-XR-IP/` | `EngineGoldenTest` xray/chain-two-hop（已生成） |
+| CH-XR-TCP | Xray v26.9.30 | CH 步骤 + T-TCP | 经链 TCP 成功；末跳为出口 | 访问输出 + 日志 | 未实测 | `evidence/TBD/CH-XR-TCP/` | 单测/配置生成 |
+| CH-XR-UDP | Xray v26.9.30 | CH 步骤 + T-UDP | 经链 UDP 成功；末跳为出口 | UDP 输出 + 日志 | 未实测 | `evidence/TBD/CH-XR-UDP/` | 单测/配置生成 |
+| CH-XR-DNS | Xray v26.9.30 | CH 步骤 + T-DNS | DNS 经链/按配置解析成功 | 解析输出 + 日志 | 未实测 | `evidence/TBD/CH-XR-DNS/` | 单测/配置生成 |
+| CH-XR-STRUCT | Xray v26.9.30 | 配置预览核对链式展开与 `chainHopTags` | 末跳 `streamSettings.sockopt.dialerProxy` 指向前一跳；末跳 tag 为 final/规则目标 | 配置预览 + 调试输出 | 未实测 | `evidence/TBD/CH-XR-STRUCT/` | 单测 + golden（已生成）；官方二进制解析通过 |
+
+### 3.3 Xray 专有：XHTTP 与 VLESS Encryption 连通
+
+**说明**：XHTTP 与 VLESS Encryption（如 `mlkem768x25519plus`）是 Xray 相对 sing-box 1.14.11 的关键差异能力；
+Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才能做连通性验收**。若服务端缺失，状态保持 `未实测`
+并登记第 5 节阻塞原因；不得以“配置生成成功/官方二进制解析通过”代替连通性通过。
+
+| item-id | 场景 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
+|---|---|---|---|---|---|---|---|
+| XR-XHTTP | Xray + VLESS XHTTP | 1) 配置真实 VLESS+XHTTP 服务端节点（host/path/mode 与 TLS 对齐）；2) 节点/全局内核选 Xray（`engineOverride=XRAY` 或默认 Xray）；3) 规则/全局模式启动；4) 按 T-IP/T-TCP/T-UDP/T-DNS 探测；5) 导出配置预览与日志，确认 `network=xhttp`/XHTTP 参数保留且实际走 Xray 内核 | 连接成功；出口 IP/TCP/UDP/DNS 全部可用；日志/配置显示 XHTTP 参数，未退化为 WS/TCP 或报不支持 | 出口 IP 截图 + 访问输出 + UDP/DNS 输出 + 配置预览 + 日志 | 未实测 | `evidence/TBD/XR-XHTTP/` | 生成器+golden `xray/xhttp-vless-encryption.json` 已生成；`xray run -test` Configuration OK（开发容器）；sing-box/Mihomo 应报不支持（UN-*-XHTTP） |
+| XR-VLESSENC | Xray + VLESS Encryption | 1) 配置真实 VLESS Encryption 服务端节点（如 `encryption=mlkem768x25519plus`）；2) 内核选 Xray；3) 启动并按 T-IP/T-TCP/T-UDP/T-DNS 探测；4) 核对配置预览保留 encryption 参数、日志确认内核为 Xray 且连接成功；5) 对照：同节点切到 sing-box 应明确报不支持（见 UN-SB-VLESSENC） | 连接成功；出口 IP/TCP/UDP/DNS 可用；Encryption 参数未丢失；sing-box 明确拒绝而非静默降级 | 出口 IP 截图 + 访问输出 + 配置预览 + 日志 + sing-box 对照报错 | 未实测 | `evidence/TBD/XR-VLESSENC/` | 生成器+golden（已生成）；官方解析通过（非真机） |
+| XR-REALITY | Xray + VLESS REALITY（+Vision，适用时 MLKEM 参数） | 1) 配置真实 VLESS REALITY 服务端节点（Xray ≥26.9.8 兼容性按 R3 要求；如同时含 Vision/MLKEM 参数一并核对）；2) 内核选 Xray；3) 启动并按 T-IP/T-TCP/T-UDP/T-DNS 探测；4) 核对配置预览的 reality 公钥/shortId/fingerprint/flow/encryption；5) 导出日志 | 连接成功；出口 IP/TCP/UDP/DNS 可用；REALITY 参数与 flow 完整保留 | 出口 IP 截图 + 访问输出 + 配置预览 + 日志 | 未实测 | `evidence/TBD/XR-REALITY/` | Xray 生成器已支持生成（REALITY/MLKEM/Vision 字段见 `xhttp-vless-encryption` 夹具/golden）；官方解析通过（非真机）；真实服务端缺失 |
+
+### 3.4 Mihomo 专有：Clash 订阅原样导入 + 规则集分流
+
+**口径说明**：当前 `SubscriptionParser` 导入 Clash 订阅的 `proxies` 列表（节点字段保留）；Clash 的 `proxy-groups`/`rules`
+不随订阅导入，由应用内分组/规则重建（等价分流需在应用内配置）。不得把“仅节点导入”写成“Clash 全量配置原样导入”。
+
+| item-id | 场景 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
+|---|---|---|---|---|---|---|---|
+| MH-CLASH-IMPORT | Clash 订阅原样导入（proxies） | 1) 准备真实 Clash 订阅（含 ss/vmess/vless/trojan/hysteria2 等 proxies 与常见字段）；2) 应用内订阅导入（URL/剪贴板/文件），记录解析错误数；3) 逐节点核对：名称、类型、服务器、端口、UUID/密码/加密、TLS/SNI/ALPN/fingerprint、reality-opts、ws/grpc/h2/httpupgrade 参数、udp 等字段是否保留；4) 以 Mihomo 内核启动并验证至少一个导入节点可连通（IP/TCP/UDP/DNS）；5) 导出配置预览，核对 proxies 与导入节点一致（无静默丢弃/改语义）；6) 刷新订阅后验证节点去重/更新不产生重复或丢失 | 导入成功（无解析错误或错误可定位）；节点字段保留（含 `dialer-proxy` 回填）；Mihomo 配置包含全部导入节点；可连通；应用内重建的分组/规则引用正确 | 导入结果截图 + 节点字段对比表/配置预览 + 出口 IP 截图 + 日志 | 未实测 | `evidence/TBD/MH-CLASH-IMPORT/` | core-link `SubscriptionParserTest`；G 线夹具 `fixtures/clash-subscription.example.yaml`；golden `mihomo/clash-import-ruleset.yaml` 已生成；`mihomo -t` 解析通过（非真机） |
+| MH-RULESET | Mihomo 规则集分流（GEOSITE/GEOIP 内置数据） | 1) 在 Mihomo 模式下配置规则分流：**GEOSITE/GEOIP 使用内核内置数据（`GEOSITE,cn,...` / `GEOIP,cn,...`），不是 `.srs` 规则集**；参考 golden `mihomo/clash-import-ruleset.yaml`；2) 准备两条可区分的测试域名/IP（一条应直连、一条应走代理/指定组）；3) 规则模式启动，分别访问并核对出口/直连结果与日志规则命中；4) 导出配置预览核对规则顺序/组/`MATCH` 兜底；5) 对照验证：给 Mihomo 配置 `.srs` 规则集应被矩阵/生成期明确报错，不静默忽略；6) 如使用外部规则提供者，需单独确认可实现性与预置数据 | 规则分流按配置生效；直连/代理命中可区分；日志可定位规则命中；`.srs` 等不支持形式明确报错而非静默丢弃 | 两条探测结果 + 出口 IP 对比 + 配置预览 + 日志 + 错误截图 | 未实测 | `evidence/TBD/MH-RULESET/` | 生成器 + golden `mihomo/clash-import-ruleset.yaml`（含 `GEOSITE,cn,DIRECT`/`GEOIP,cn,DIRECT`/`MATCH`）；`mihomo -t` 解析通过（v1.19.0 含 GeoSite/MMDB，非真机） |
+
+### 3.5 运行中切换内核：会话重建、流量继续增长、日志不重复
+
+**覆盖所有有序切换**（三内核两两切换，共 6 项）。**步骤（以 SW-A-B 表示从内核 A 切到内核 B）**
+1. 先在内核 A 下连接并保持（记录开始时间、会话流量、日志已导出一份基线）；
+2. 运行中切换内核到 B（通过节点级覆盖/全局默认内核/选中另一节点等真实 UI 路径，记录切换动作与时间）；
+3. 观察连接状态：旧会话停止/新会话建立（会话计时/状态重建），不出现“仍显示旧内核/旧节点”；
+4. 等待并确认日志头显示内核 B 名称+钉版版本，且切换后流量持续增长（上下行会话流量/速率变化，多次采样截图或记录）；
+5. 观察日志 60 秒以上：无重复启动风暴、无 reload 自激循环、无旧内核日志重复回放（同一条日志行不重复出现；`started` 等生命周期行次数合理）；
+6. 导出切换前后日志与截图；必要时再切回验证可重复。
+
+**期望**
+- 切换触发旧会话干净停止与新会话建立（隧道重建，UI 状态/节点/内核展示一致）；
+- 流量继续增长（切换后仍有新的上下行计数），连接不永久中断/不闪退；
+- 日志不重复：无同一批日志重放、无重复 `started`/无意义 `reload` 循环；每行带时间与自增 id 规则保持；
+- 任一方向失败时给出可读错误并恢复旧连接/停止，不静默失败或回退直连。
+
+**补充验证（非真机）**：B 线运行中热重载/完整回滚单测（`EngineSessionSwitchTest`、`SessionRollbackTest`、`ActiveSessionStoreTest`、`ActiveMetaCompatTest`）已合并并通过容器单测；日志头为 `engine=<wire> version=<version>`。真机切换流量/日志验收未执行。
+
+| item-id | 切换 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
+|---|---|---|---|---|---|---|---|
+| SW-SB-MH | sing-box → Mihomo | 步骤 1–6 | 会话重建；流量继续增长；日志不重复；日志头 Mihomo v1.19.0 | 前后截图 + 流量采样 + 导出日志 | 未实测 | `evidence/TBD/SW-SB-MH/` | 引擎切换/回滚单测；非真机 |
+| SW-MH-XR | Mihomo → Xray | 步骤 1–6 | 同上（Xray v26.9.30） | 同上 | 未实测 | `evidence/TBD/SW-MH-XR/` | 引擎切换/回滚单测 |
+| SW-XR-SB | Xray → sing-box | 步骤 1–6 | 同上（sing-box 1.14.11） | 同上 | 未实测 | `evidence/TBD/SW-XR-SB/` | 引擎切换/回滚单测 |
+| SW-SB-XR | sing-box → Xray | 步骤 1–6 | 同上（Xray v26.9.30） | 同上 | 未实测 | `evidence/TBD/SW-SB-XR/` | 引擎切换/回滚单测 |
+| SW-XR-MH | Xray → Mihomo | 步骤 1–6 | 同上（Mihomo v1.19.0） | 同上 | 未实测 | `evidence/TBD/SW-XR-MH/` | 引擎切换/回滚单测 |
+| SW-MH-SB | Mihomo → sing-box | 步骤 1–6 | 同上（sing-box 1.14.11） | 同上 | 未实测 | `evidence/TBD/SW-MH-SB/` | 引擎切换/回滚单测 |
+
+> 备注：切换若走“选中节点有不同 `engineOverride`”或“全局默认内核变更”，需在 `run-meta.md` 写明具体触发路径；
+> 仅改全局默认但选中节点仍带旧覆盖值不构成内核切换（记录为无效操作，重新执行）。
+
+### 3.6 分应用 / FakeIP 域名规则 / 绕过局域网（三内核各验一次）
+
+**共同前置**：准备测试用包名（如本应用或测试 App）与测试局域网主机（如路由器/受控 `http://192.168.x.x` 或 `10.x` 主机）。
+
+**按内核能力说明**：按应用路由规则（PACKAGE/UID）并非三内核都支持——sing-box 两者支持；Mihomo UID 支持、PACKAGE 为 PROCESS-NAME 近似；
+**Xray 不支持 PACKAGE/UID 路由规则（仅 VpnService 分应用白名单/黑名单可用）**。Xray 的 PA-XR 验收应验证“不支持组合明确报错不启动”，
+而不是期待 PACKAGE/UID 分流成功；VPN 分应用（PV）三内核通用。
+
+| item-id | 项目 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
+|---|---|---|---|---|---|---|---|
+| PA-SB | sing-box 按应用路由规则 | 1) 规则模式添加 `PACKAGE`/`UID` 规则，指定测试包名到明确出站；2) 分别用命中包与未命中包访问出口 IP 检测（或看日志/连接列表进程）；3) 核对命中包走指定出站、未命中走默认；4) 导出日志定位包名命中/出站行 | 规则命中包出站正确，未命中走默认；日志可定位包名/UID 规则命中 | 两个应用出口对比截图 + 日志 + 配置预览 | 未实测 | `evidence/TBD/PA-SB/` | 单测（PACKAGE/UID 规则生成）；旧真机日志仅 sing-box 包名命中 |
+| PA-MH | Mihomo 按应用路由规则 | 1) 规则模式添加 UID 规则到明确出站；2) 如需测试 PACKAGE→PROCESS-NAME 近似映射，单独记录其限制与命中结果；3) 分别用命中/未命中包访问并核对出口或日志 | UID 分流正确；PACKAGE 近似行为按矩阵 PARTIAL 明确记录，不把近似当成完整支持；日志可定位 | 两个应用出口对比截图 + 日志 + 配置预览 | 未实测 | `evidence/TBD/PA-MH/` | 矩阵单测；Mihomo 引擎单测；真机未测 |
+| PA-XR | Xray 按应用路由规则（负向） | 1) 在 Xray 内核下添加 PACKAGE/UID 规则并尝试连接；2) 记录生成期明确错误（矩阵 `rule.package`/`rule.uid` 不支持）；3) 确认不启动、不回退直连；4) 分应用需求改用 PV-XR 的 VpnService 分应用验证 | Xray PACKAGE/UID 规则生成期明确报错、不启动；不得静默丢弃规则；VPN 分应用另行验证 | 错误截图/文本 + 日志无启动 + 配置预览 | 未实测 | `evidence/TBD/PA-XR/` | 矩阵 38 单测；Xray 生成器单测；真机未测 |
+| PV-SB / PV-MH / PV-XR | VPN 分应用白名单/黑名单（三内核各一次） | 1) 设置→分应用 VPN 选白名单或黑名单，勾选测试 App；2) 连接并分别验证勾选/未勾选 App 是否进入隧道（出口 IP 或日志有无该 UID/包名流量）；3) 各内核重复 | 白名单仅勾选 App 进隧道；黑名单勾选 App 绕过；与“按应用路由规则”互不混淆（VpnService 层，与内核无关） | 设置页截图 + 两 App 出口对比/日志 | 未实测 | `evidence/TBD/PV-SB/`、`PV-MH/`、`PV-XR/` | 单测/清单检查；三内核真机未测 |
+| FK-SB / FK-MH / FK-XR | FakeIP 域名规则（三内核各一次） | 1) 开启 FakeIP（sing-box dns fakeip / Mihomo enhanced-mode fake-ip / Xray fakeDns+sniffing destOverride）；2) 添加域名规则（如 `DOMAIN-SUFFIX example.com` 指定出站）并确保该域名需经 FakeIP 解析；3) 访问该域名，核对规则按域名命中而非按假 IP 落入 `ip_is_private`/错误出站；4) 导出日志定位 fakeip/域名规则命中（如 `198.18.x.x`、fakeip domain 还原） | 域名规则生效；FakeIP 地址不导致规则误判/绕过；解析与出站符合预期 | 访问结果 + 日志 fakeip/规则行 + 配置预览 | 未实测 | `evidence/TBD/FK-SB/`、`FK-MH/`、`FK-XR/` | 单测（FakeIP 豁免顺序/配置生成）；真机未测 |
+| BL-SB / BL-MH / BL-XR | 绕过局域网（三内核各一次） | 1) 开启“绕过局域网”（bypassLan）并保持代理连接；2) 从设备访问局域网受控主机（私有 IP），确认直连成功且不走代理；3) 对照关闭 bypassLan 时行为；4) 日志定位 `ip_is_private`/私有地址直连 | 私有地址直连成功、不经过代理节点；全局/规则模式均生效 | 局域网访问结果截图/输出 + 日志 + 配置预览 | 未实测 | `evidence/TBD/BL-SB/`、`BL-MH/`、`BL-XR/` | 单测（ip_is_private 规则/生成）；真机未测 |
+
+### 3.7 不支持组合：明确报错、不启动（负向）
+
+**步骤（通用）**
+1. 在应用内构造/选择目标不支持组合（节点/传输/协议/链式/规则/规则集/出站引用）；
+2. 尝试连接/生成配置；
+3. 记录 UI 报错内容（`ConfigMessage.code@path`、message/hint），确认可读且**不泄露凭据**；
+4. 确认应用**未启动内核/未建立隧道**：连接状态仍为停止/失败，无 started 日志，无新增网络流量；
+5. 导出日志与截图（配置预览/错误页），确认没有静默丢弃节点、改语义或回退直连。
+
+> 代码侧现状：E 线 `EngineCapabilities` 矩阵校验（38 单测）已合并；Mihomo/Xray 生成器先跑矩阵并返回 Failure；sing-box 由既有 `ConfigGenerator.validateProfile` 等字段校验兜底（sing-box 生成器尚未直接改动为矩阵调用，行为仍需真机逐项验证）。
+> 真实设备上的“不启动”证据仍需按上述步骤采集，不能只引用单测。
+
+| item-id | 不支持组合 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
+|---|---|---|---|---|---|---|---|
+| UN-SB-XHTTP | sing-box + XHTTP 节点 | 选择 XHTTP 节点并以 sing-box 连接 | 明确报错（不支持传输），不启动，不回退其他传输/直连 | 错误截图 + 日志无 started + 配置预览/错误文本 | 未实测 | `evidence/TBD/UN-SB-XHTTP/` | 单测 `unsupportedXhttpIsRejectedOnlyWhenUsed`；矩阵标注 sing-box ❌ |
+| UN-SB-VLESSENC | sing-box + VLESS Encryption 节点 | 选择 VLESS encryption 非 none 节点并以 sing-box 连接 | 明确报错，不启动，不静默把 encryption 当 none | 错误截图 + 日志 | 未实测 | `evidence/TBD/UN-SB-VLESSENC/` | core-link 单测；矩阵 sing-box ❌ |
+| UN-SB-TSUBASA | sing-box + tsubasa 预留节点 | 选择 tsubasa 节点并连接 | 明确报错（预留协议不支持），不启动 | 错误截图 + 日志 | 未实测 | `evidence/TBD/UN-SB-TSUBASA/` | 单测；`EngineGoldenTest` 三内核拒绝用例 |
+| UN-MH-MATRIX | Mihomo + 矩阵不支持的组合（例：AnyTLS/Naive/XHTTP/ECH、PROTOCOL 规则、`.srs` 规则集、链式组跳等） | 按 `EngineCapabilities` 矩阵逐条构造 Mihomo 不支持项，逐条连接/生成 | 每条都返回带 path 的明确错误；不启动；不静默丢弃/改语义/回退直连；错误不泄凭据 | 每条错误截图/文本 + 日志 + 矩阵对照清单 | 未实测 | `evidence/TBD/UN-MH-MATRIX/` | `EngineCapabilitiesTest` 38 项（已合并）；Mihomo 生成器单测；真机未测 |
+| UN-XR-MATRIX | Xray + 矩阵不支持的组合（例：Hysteria1/TUIC/AnyTLS/Naive/SSH、PACKAGE/UID、invert、`.srs` 规则集、链式组跳、HTTP/H2/QUIC 传输等） | 同 UN-MH-MATRIX（Xray 列） | 同上 | 同上 | 未实测 | `evidence/TBD/UN-XR-MATRIX/` | `EngineCapabilitiesTest` 38 项；Xray 生成器单测；真机未测 |
+| UN-ANY-CHAIN | 三内核链式非法组合：少于两跳 / 缺失跳 / 重复跳 / 自引用 / 环 / 分组跳位置非法 / 节点禁用 / 节点 detour 冲突 | 分别构造并选中/引用该链式组连接 | 生成期报错（`CHAIN_*`、`DETOUR_*` 等），不启动，不回退直连/不截断链 | 每种错误截图/文本 + 日志 | 未实测 | `evidence/TBD/UN-ANY-CHAIN/` | A 线 + 三内核生成器单测（已合并）；真机未测 |
+| UN-ANY-RULESET | 三内核规则集缺失 / 非法规则值（CIDR/端口/UID/协议/正则/空值等）/ `.srs` 在不支持内核上 | 配置引用未缓存 `.srs`（sing-box）或 `.srs`（Mihomo/Xray 应报不支持）、非法规则值并连接；Mihomo/Xray 内置 GEOSITE/GEOIP 场景按 3.4 单独验证 | 生成期明确报错（`RULESET_MISSING`/`INVALID_RULE`/`ERROR_UNSUPPORTED_*` 等），不启动；不静默跳过规则 | 错误截图/文本 + 日志 | 未实测 | `evidence/TBD/UN-ANY-RULESET/` | 单测（三内核生成器与矩阵已合并）；真机未测 |
+| UN-ANY-OUTBOUND | 三内核规则引用不存在/被禁用节点或分组、文件夹组作规则出站、标签冲突 | 配置后连接 | 生成期明确报错（`MISSING_OUTBOUND`/`GROUP_NOT_OUTBOUND`/`DUPLICATE_TAG` 等），不启动 | 错误截图/文本 + 日志 | 未实测 | `evidence/TBD/UN-ANY-OUTBOUND/` | 单测 |
+
+### 3.8 覆盖安装旧数据完整保留
+
+| item-id | 场景 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
+|---|---|---|---|---|---|---|---|
+| UP-1 | 旧版本 → 三内核新版本覆盖安装 | 1) 设备先安装旧版签名 APK（v1.0.3 或三内核前最后版本），构造并记录数据：节点（含凭据）、分组、CHAIN（如有）、规则、DNS、设置、订阅、应用锁 PIN、备份文件、日志/统计；2) 记录旧版 versionName/versionCode/APK SHA-256；3) 用**同签名**新版 APK 执行覆盖安装（`adb install -r` 或系统安装器，记录命令输出/截图）；4) 启动新版，逐项核对数据完整保留（节点可用、分组/规则/订阅/设置/应用锁/备份文件仍在，无崩溃/无清库）；5) 升级后新版本可正常连接并生成配置；6) 记录升级前后版本与 APK 路径/ABI | 覆盖安装成功（签名校验通过、versionCode 递增）；旧数据完整保留无丢失/损坏；应用启动正常、连接可用；数据库迁移（如有）成功 | 安装命令输出 + 升级前后数据页面截图 + 日志 + APK 清单（`apk-inventory.sh`） | 未实测 | `evidence/TBD/UP-1/` | 已构建签名 Release 1.0.3 三 ABI APK 并验签（arm64 已复制到 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`，SHA256 `b6229f5f…22c8af`）；但**未安装/未覆盖旧版**，无真机证据；旧版数据与签名历史来自 v1.0.1 记录 |
+| UP-2 | 旧版备份 → 新版恢复 | 1) 用旧版导出加密备份文件（记录路径/校验和）；2) 新版应用内执行恢复预览，核对差异与安全字段默认不导入策略；3) 确认恢复后节点/分组/规则/设置/订阅可用且备份文件未损坏 | 恢复预览准确列出差异；安全字段默认不导入；恢复后数据完整可用；不崩溃 | 恢复预览截图 + 恢复后数据截图 + 日志 | 未实测 | `evidence/TBD/UP-2/` | core-backup 单测；真机未测 |
+
+### 3.9 三内核版本展示与日志头
+
+| item-id | 场景 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
+|---|---|---|---|---|---|---|---|
+| VER-UI | 三内核版本展示 | 打开设置/关于页，记录展示的内核版本与当前选择；逐个切换内核后复核展示更新 | 展示三内核钉版版本（sing-box 1.14.11、Mihomo v1.19.0、Xray v26.9.30）与当前选择一致；不串版本/不写死错误版本 | 各页面截图（含版本号文本） | 未实测 | `evidence/TBD/VER-UI/` | F 线已实现设置页/关于页展示与默认内核；`KernelVersionContractTest`；真机截图未取 |
+| VER-LOG | 三内核启动日志头 | 分别以三内核启动连接，导出日志，检查启动日志头 | 日志头包含内核标识与钉版版本（`engine=<wire> version=<version>`），与实际运行内核一致；切换内核后日志头随之更新；不出现旧内核版本/重复头 | 三份日志导出（标出日志头行）+ 截图 | 未实测 | `evidence/TBD/VER-LOG/` | 代码/单测：`ServiceState.engineTag`/`pinnedVersion`、`EngineTrafficAndLogTest` 等；真机日志未取 |
+| VER-CI | 构建/CI 三内核版本断言 | 运行版本断言/CI 构建步骤，记录输出；版本断言脚本与 CI 工作流已实现 | 构建脚本/CI 断言三内核钉版版本通过，并记录产物校验和 | 命令输出/CI 日志/构建产物信息 | 未实测 | `evidence/TBD/VER-CI/` | 仓库有 `scripts/assert-kernel-versions.sh`、`assert-kernel-aars.sh`、`verify-apk-abis.sh` 与 workflow；**本次未提供 CI 完整运行/断言输出**；容器内构建记录见 1.1，但未归档为验收证据 |
+
+## 4. 补充验证（不能替代真机实测）
+
+以下结果可作为合并门禁与回归证据，但**不得**用于把上表状态改为 `通过`：
+
+- 单元测试全量（yuybox-dev 容器已通过）：`./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest`；`./gradlew :app:assembleDebug`；
+  具体数量以 CI/容器输出为准（`core-config` 含 `EngineCapabilitiesTest` 38 项 + `EngineGoldenTest` + `EngineSelectionTest`；`app` 含 Mihomo/Xray 引擎、工厂、切换/回滚、链式 UI 等单测）。
+- G 线 golden：`EngineGoldenTest`；sing-box 旧 golden 由 `ConfigGeneratorTest` 覆盖，`EngineGoldenTest.goldenSingboxReusesLegacyGolden` 验证新旧入口输出一致；Mihomo/Xray/链式新 golden 已生成（清单见 1.1）。
+- `EngineSelectionTest`（内核选择路由）。
+- **官方二进制配置解析（开发容器，非真机）**：已执行并得到以下结果；报告文件尚待归档到 `evidence/<run-id>/kernel-config-validate.txt`：
+
+| 内核 | 版本 | 命令 | 配置 | 结果（仅配置解析） |
+|---|---|---|---|---|
+| sing-box | 1.14.11 | `sing-box check -c` | 示例/相关 golden 配置 | 通过（开发容器；具体文件清单/输出待归档） |
+| Xray | 26.9.30 b26a91d | `xray run -test -c` | `xray/chain-two-hop.json`、`xray/xhttp-vless-encryption.json` | 均 `Configuration OK` |
+| Mihomo | v1.19.0（含 GeoSite/MMDB） | `mihomo -t -f` | `mihomo/chain-two-hop.yaml`、`mihomo/clash-import-ruleset.yaml` | 均 `test successful` |
+
+- **AAR/APK 构建证据**：三 ABI AAR 与 Debug/签名 Release 分包 APK 已在容器构建（体积/SHA-256/签名/ABI 内容见 1.1）；`scripts/assert-kernel-aars.sh`、`verify-apk-abis.sh` 与 apksigner 校验通过；
+  这些都只证明“可构建/打包/验签”，不代表真机运行通过。
+- 真机验收前应先满足：三内核 APK 在真机安装并可启动；真实测试节点/服务端与测试订阅/局域网主机可用；然后按第 3 节逐项执行并归档证据。
+
+## 5. 环境限制 / 无法实测项与当前阻塞
+
+**当前统一阻塞（2026-12-27，如实记录）**
+
+| 阻塞项 | 具体状态 | 影响范围 | 复测条件 |
+|---|---|---|---|
+| 真机安装/自动化操作 | 手机无障碍“DSH 手机操控”未开启；`mcp__phone__android_shell` disabled；`mcp__phone__open` 被停止，无法自动安装/启动/操作新 APK；无本地终端 App 可替代 | 所有真机条目无法自动执行（包括安装 Release APK、连接、切换内核、截图、导出日志） | 开启“DSH 手机操控”无障碍/相关手机工具权限，或由人工在真机执行并回传证据；主线/用户授权后安装 `YuyBox-1.0.3-arm64-v8a-release.apk`（同签名） |
+| 设备/模拟器 | 无可用 Redroid；容器无 Android 运行环境 | 容器内无法替代真机做数据面 | 提供可用真机或 Redroid 环境 |
+| 真实测试节点/服务端 | 开发容器无可用真实代理节点/服务端；尤其缺 XHTTP、VLESS Encryption、REALITY 服务端与两跳链式第二落地节点；无真实 Clash 订阅、无可控局域网主机 | 无法验证出口 IP/TCP/UDP/DNS、链式末跳出口、Xray 专有能力、Mihomo 规则集分流、按应用/FakeIP/绕过局域网 | 按要求准备三类真实服务端/订阅/局域网环境后，按第 3 节逐项执行 |
+| 官方二进制证据归档 | 解析已在开发容器执行通过，但命令行输出/脚本报告尚未保存到 `evidence/` | VER-CI 与补充证据完整性 | 运行 `scripts/validate-kernel-configs.sh --report evidence/<run-id>/kernel-config-validate.txt` 并提交报告 |
+
+> 任何无法在真机完成的条目，复制以下模板填到该项证据目录的 `record.md` 并同步到本表（状态 `未实测` 或 `环境限制`）。禁止用“代码路径存在/单测通过/golden 通过/官方二进制解析通过/AAR·APK 构建成功”写成 `通过`。
+
+| 字段 | 填写要求 |
+|---|---|
+| item-id | 对应 3.x 表中 item-id |
+| 无法实测原因 | 缺真实节点/缺 XHTTP/VLESS Encryption/REALITY 服务端/无第二落地节点/设备或手机操控不可用/权限不可得 等具体原因 |
+| 已做替代验证 | 单测名称、golden 路径、官方二进制解析结果、AAR/APK 构建信息（**仅作参考，不算通过**） |
+| 仍缺证据 | 例如：真实出口 IP 截图、UDP 转发日志、XHTTP 服务端握手成功、真机日志头、覆盖安装数据保留截图 |
+| 环境/设备/时间 | 设备、Android、APK、commit、时间 |
+| 复测条件 | 需要准备什么（节点/服务端/设备/权限）以及复测步骤 |
+| 状态 | `未实测` 或 `环境限制`（不得写成通过；可另注“替代验证已过”但不改变状态） |
+
+示例（仅格式示例，不代表任何条目已通过）：
+
+```markdown
+### 未实测 / 环境限制：XR-XHTTP（示例模板）
+- 原因：缺少支持 VLESS+XHTTP 的真实服务端与可登录节点；手机操控工具未开启，无法安装/操作 APK。
+- 已做替代验证：生成器 + golden `xray/xhttp-vless-encryption.json`；`EngineGoldenTest` 通过；开发容器 `xray run -test` 对配置返回 Configuration OK；AAR/Release APK 已构建。
+- 仍缺证据：真机上安装运行后的出口 IP 截图、TCP/UDP/DNS 连通输出、日志中 XHTTP 连接成功行。
+- 复测条件：开放手机操控/人工在真机安装签名 APK，提供 XHTTP 服务端节点后按 3.3 步骤执行并补 `evidence/<run-id>/<device>/XR-XHTTP/`。
+```
+
+## 6. 证据路径约定与脚本
+
+- 证据目录结构、隐私规则：`evidence/README.md`；
+- 执行清单：`scripts/acceptance/checklist.md`；
+- 单项记录模板：`scripts/acceptance/evidence-template.md`；
+- APK 清单：`scripts/acceptance/apk-inventory.sh <apk>`（缺失 aapt2/apksigner/unzip 时对应字段输出 SKIP）；
+- 日志计数辅助：`scripts/acceptance/log-evidence-summary.sh <log.txt>`（仅人工核对辅助，不判定通过）；
+- 配置外部解析：`scripts/validate-kernel-configs.sh`（退出码 0=全部 PASS；1=FAIL；2=无可校验项/存在 SKIP；用法见脚本头部）；
+  当前结果（开发容器）见第 4 节，**报告文件待归档**；
+- 已有构建证据位置：1.1 表与主线构建日志；APK 事实清单可用 `apk-inventory.sh` 复核体积/ABI/SHA-256/签名。
+
+## 7. 更新记录
+
+| 日期 | 变更 | 负责人 |
+|---|---|---|
+| 2026-12-27 | 初版：建立 36 项三内核矩阵、链式、Xray/Mihomo 专有、切内核、分应用/FakeIP/绕过局域网、不支持组合、覆盖安装、版本展示条目；全部状态默认 `未实测`；补齐证据规范与脚本/模板索引 | G 线（line-g-tests） |
+| 2026-12-27 | 按 main 合并状态更新：生成器/矩阵/引擎已合并并单测/golden 通过；记录三 ABI AAR 与 Debug/Release APK 构建/验签证据、官方二进制解析结果；更新阻塞原因（手机操控未开启/android_shell disabled/无 Redroid/无真实服务端）；所有真机数据面保持 `未实测`；修正 Xray 链式字段为 `streamSettings.sockopt.dialerProxy`、Xray 原生 TUN（非 tun2socks）、Mihomo 规则集为内置 GEOSITE/GEOIP、PA-XR 负向口径 | G 线（line-g-tests） |
