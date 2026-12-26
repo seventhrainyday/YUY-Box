@@ -769,19 +769,19 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 putJsonArray("ip") { add(JsonPrimitive("198.18.0.0/15")); add(JsonPrimitive("fc00::/18")) }
             }, outboundTag = if (finalIsBalancer) null else finalTag, balancerTag = if (finalIsBalancer) finalTag else null)
         }
-        fun resolveRuleRef(ref: String, path: String): Pair<String?, String?>? {
+        fun resolveRuleRef(ref: String, path: String): Pair<String, Boolean>? {
             val r = ref.trim()
             return when {
-                r == OutboundRefs.DIRECT -> "direct" to null
-                r == OutboundRefs.BLOCK -> "block" to null
-                r == OutboundRefs.DNS -> "dns" to null
+                r == OutboundRefs.DIRECT -> "direct" to false
+                r == OutboundRefs.BLOCK -> "block" to false
+                r == OutboundRefs.DNS -> "dns" to false
                 OutboundRefs.isProfile(r) -> {
                     val id = OutboundRefs.profileId(r)
                     val tag = profileTags[id]
                     if (tag == null) {
                         err("MISSING_OUTBOUND", "$path.outbound", "规则引用的节点不存在、已禁用或不可用于 Xray", "重新选择规则出站")
                         null
-                    } else tag to null
+                    } else tag to false
                 }
                 OutboundRefs.isGroup(r) -> {
                     val id = OutboundRefs.groupId(r)
