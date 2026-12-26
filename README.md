@@ -304,7 +304,7 @@ Repository（StateFlow，后台线程）
   - `libxray.aar` 37,992,987 bytes，SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三个 ABI 的 `libxray.so` 分别为 35,873,200 / 34,720,576 / 38,287,376 bytes。
 - **APK 构建（yuybox-dev 容器，非真机）**：
   - Debug 分包：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so`；
-  - 签名 Release 分包（`YUYBOX_VERSION_NAME=1.0.3`，release keystore）：arm64-v8a 56,001,241 bytes、armeabi-v7a 56,827,523 bytes、x86_64 59,983,034 bytes；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`（SHA256 `b6229f5faffc276ee24e8911e3461aa078350ee299a446b43c5c1b189a22c8af`）。
+  - **当前签名 Release 1.0.4 / versionCode 10004** 分包：arm64-v8a 56,003,829 bytes（SHA256 `fa389fb7c23132de107f5238164079bcf7d4031b493e7d5b9c5ccacc42f1e2bb`）、armeabi-v7a 56,830,111 bytes（SHA256 `e02e35e406cdb63f7e6c53f66a177df6ce4716be3bce4ccc71ff15193683a693`）、x86_64 59,985,622 bytes（SHA256 `57392f9e13d1f83596711e6d18aefeb433d4b6a641d935464642b98878567a35`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.4-arm64-v8a-release.apk`。
   - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行。**
 - **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。
 - 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测 410、AAR/APK、官方解析、阻塞原因）。
@@ -345,7 +345,10 @@ Repository（StateFlow，后台线程）
 - **Xray/Mihomo 构建状态**：三 ABI 的 `libmihomo.aar`/`libxray.aar` 已在 yuybox-dev 容器全部构建成功（体积/SHA-256 见上）；仓库不存 AAR；Debug/签名 Release 分包 APK 已构建并验签，但真机未安装验证。
 - 原生库 `libbox.aar` / `libmihomo.aar` / `libxray.aar` 需在构建前由脚本从钉版源码生成（CI 分别缓存并重新编译），仓库不存二进制，不接受来源不明的预编译包。
 - **Xray 原生 TUN 已取代 tun2socks**：Xray 通过原生 `tun` inbound + `xray.tun.fd` 接线；tun2socks 不再使用。
-- **Mihomo 自身流量回环**：当前由宿主 `excludeSelf`（VpnService `addDisallowedApplication` 自身包名）避免，原生 protect 回调未实现；因此应用内自身发起的出口 IP 检测/订阅更新等流量将不走 VPN，真机待验证并按需实现 JNI protect 回调。
+- **Mihomo/Xray 自身流量**：宿主 `excludeSelf` 在 ALLOWLIST 下仅不把自身加入 allowed（不混用 allowed/disallowed），在 DENYLIST/无 perApp 下显式 addDisallowedApplication，失败即中止 TUN 建立并记录错误；因此应用内自身发起的出口 IP 检测/订阅更新等流量不走 VPN，出口检测显示直连出口。原生 JNI protect(fd) 回调未实现，真机待验证并按需补齐。
+- **Mihomo reload 直连窗口**：Mihomo v1.19.0 的 cmfa 构建禁用 Clash API `/configs`、`/restart`，当前 reload 使用 stop→start，TUN 会短暂关闭（存在短暂直连窗口）；引擎日志明确 WARN，后续方案是 mihomo-jni 增加 `hub.Parse` 进程内热重载并复用 TUN fd。
+- **Mihomo GLOBAL / Xray DNS 路由**：GLOBAL 模式启动后显式 `PUT /proxies/GLOBAL {"name": finalTag}` 落地选中节点；Xray remote DNS 通过 `inboundTag=dns-remote/dns-direct` 显式路由到最终出站/直连，防 DNS 泄漏。
+- **证书 pin 与链式组跳**：Mihomo/Xray 的 SPKI pin 语义与内核 DER pin 不兼容，矩阵标不支持且生成期报错；Mihomo 生成器链式组跳仅接受节点（矩阵同步标不支持）。
 - 在 arm64 Linux 宿主机上本地构建时需要 aapt2（x86_64）的包装执行方式；普通 x86_64 构建机与 GitHub Runner 无此问题。
 
 ## 常见问题

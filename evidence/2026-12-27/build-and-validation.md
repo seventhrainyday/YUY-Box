@@ -20,10 +20,10 @@
 | 模块 | tests | failures | errors | skipped |
 |---|---:|---:|---:|---:|
 | core-link | 104 | 0 | 0 | 0 |
-| core-config | 136 | 0 | 0 | 0 |
+| core-config | 142 | 0 | 0 | 0 |
 | core-backup | 50 | 0 | 0 | 0 |
-| app | 120 | 0 | 0 | 0 |
-| **合计** | **410** | **0** | **0** | **0** |
+| app | 125 | 0 | 0 | 0 |
+| **合计** | **421** | **0** | **0** | **0** |
 
 包含：A 链式生成/订阅 remap/UI 逻辑、B Engine 抽象/热重载与完整回滚/损坏 meta 拒绝、C Mihomo Engine/Clash API、D Xray Engine/stats、E 功能矩阵/预检、F 打包版本契约、G 三内核 golden（sing-box chain、Mihomo chain/clash-import、Xray chain/xhttp-vless-encryption）、H 字段级校验/证书 pin/hop_interval/VMess security:tls/CHAIN 选中悬空回归。
 
@@ -45,14 +45,15 @@
   - arm64-v8a：75,642,908 字节
   - armeabi-v7a：76,731,702 字节
   - x86_64：80,458,117 字节
-- 正式签名 Release（`YUYBOX_VERSION_NAME=1.0.3`，release keystore，容器 `:app:assembleRelease`，R8/lintVital 通过）：
-  - arm64-v8a：56,001,241 字节
-  - armeabi-v7a：56,827,523 字节
-  - x86_64：59,983,034 字节
+- **当前正式签名 Release（版本 1.0.4 / versionCode 10004，release keystore，容器 `:app:assembleRelease`，R8/lintVital 通过）**：
+  - arm64-v8a：56,003,829 字节（SHA256 `fa389fb7c23132de107f5238164079bcf7d4031b493e7d5b9c5ccacc42f1e2bb`）
+  - armeabi-v7a：56,830,111 字节（SHA256 `e02e35e406cdb63f7e6c53f66a177df6ce4716be3bce4ccc71ff15193683a693`）
+  - x86_64：59,985,622 字节（SHA256 `57392f9e13d1f83596711e6d18aefeb433d4b6a641d935464642b98878567a35`）
   - `apksigner verify --verbose --print-certs`：Verified using v2 scheme = true；证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`（CN=YUY-Box）
-  - 每 APK 仅含对应 ABI 的 `libbox.so` + `libmihomo.so` + `libxray.so`（unzip -l 核验）。
-- arm64 签名 Release APK 已复制到手机共享存储：`/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`
-  - SHA-256 `b6229f5faffc276ee24e8911e3461aa078350ee299a446b43c5c1b189a22c8af`
+  - 每 APK 仅含对应 ABI 的 `libbox.so` + `libmihomo.so` + `libxray.so`（unzip -l 核验）；BuildConfig VERSION_NAME=1.0.4 / VERSION_CODE=10004。
+- arm64 签名 Release APK 已复制到手机共享存储：`/sdcard/Download/DSH-Go/YUY-Box-1.0.4-arm64-v8a-release.apk`
+  - SHA-256 `fa389fb7c23132de107f5238164079bcf7d4031b493e7d5b9c5ccacc42f1e2bb`
+- 上一版 1.0.3 构建证据（历史）：arm64 56,001,241 / armv7 56,827,523 / x86_64 59,983,034 字节，件 SHA256 `b6229f5f…22c8af`，已被 1.0.4 取代
 
 ## 5. 官方内核二进制配置解析校验（开发容器 Linux amd64，不是真机数据面）
 
@@ -87,3 +88,14 @@
 - Xray 引擎不支持运行时 selectOutbound/urlTest/连接列表，调用会抛明确不支持错误；UI 需明示。
 - Mihomo/Xray `validateConfig` 只做轻量结构校验，完整语义校验在内核 start/官方二进制。
 - `MihomoConfigGenerator`/`XrayConfigGenerator` 由主线直接实现并已通过 golden 与官方二进制解析；C/D 原定子代理未交付生成器（记录在此以便追溯）。
+
+
+## 8. 2026-12-27 审计未闭环项闭环证据（全部有代码/单测/构建证据；真机仍未实测）
+
+1. **Mihomo GLOBAL 出站**：`MihomoEngine.startKernel` 在 API 就绪后检测 `mode: global` 并 `PUT /proxies/GLOBAL {"name": finalTag}`，失败抛错中止启动；测试 `MihomoEngineTest.globalModeSelectsFinalOutboundOnStart` 断言实际 PUT 请求。
+2. **Xray 规则默认出站 proxy**：`XrayConfigGenerator.resolveRuleRef` 与 `MihomoConfigGenerator.resolveTarget` 均把 `OutboundRefs.PROXY` 解析为当前 finalTag（Xray 若 final 是 URL_TEST 则用 balancerTag）；回归 `EngineAuditRegressionTest.xrayRuleOutboundProxyUsesFinalTag` / `mihomoRuleOutboundProxyUsesFinalTag`；golden 已重新生成并用官方二进制校验通过。
+3. **exclude-self ALLOWLIST/失败中止**：新增 `VpnTunPolicy`；ALLOWLIST 下自身仅不加入 allowed，绝不再 addDisallowedApplication；DENYLIST/无 perApp 才显式 disallow，失败 log.e 后抛 IllegalStateException 中止 TUN 建立；`VpnTunPolicyTest` 覆盖策略/失败中止；`RoutingScreen` 文案改为“sing-box 下自身进隧道；Mihomo/Xray 下自身流量直连、出口检测为直连出口”。
+4. **文档脱敏**：evidence 删除开发主机 IP 与 SSH 端口行；全仓扫描无 209.205.228.226 / 50801 / 217.217.197.128 / 21228 等开发主机地址，仅保留历史出口 IP（103.204.172.80，非主机访问地址）与测试保留地址。
+5. **版本递增再出包**：默认版本 1.0.3→1.0.4；Release 1.0.4 rebuilt（versionCode 10004），体积/哈希见第 4 节。
+6. **其他生成器/文档**：Mihomo WG 多 IPv4/IPv6 本地地址生成期报 `INVALID_FIELD@profiles[i].fields.localAddress`（回归 `mihomoWireGuardWithMultipleAddressesFailsAtGenerationInsteadOfDangling`）；Mihomo reload 为 stop→start（cmfa 禁用 Clash API 热重载），在 `MihomoEngine.reload` KDoc、启动/重载 pinned WARN 与 README/PROGRESS 明确标注短暂直连窗口及 JNI hub.Parse hot reload 方案；Xray remote DNS 增加 `inboundTag=dns-remote`→final/balancer（remote detour=PROXY）与 `dns-direct`→direct 显式路由（回归 `xrayRemoteDnsIsExplicitlyRoutedThroughFinalOutbound`，golden 更新并经 Xray 26.9.30 `run -test` Configuration OK）；矩阵与 FEATURE_MATRIX 将 Mihomo/Xray 证书 pin 改为不支持、Mihomo 链式组跳改为不支持并与生成器一致（测试同步，`EngineCapabilitiesTest`）。
+- 最终全量单测（yuybox-dev 容器）：core-link 104 + core-config 142 + core-backup 50 + app 125 = **421，0 失败/错误/skip**；官方配置解析复测通过。

@@ -164,3 +164,21 @@
 - Mihomo/Xray 无 JNI protect 回调，当前通过宿主 excludeSelf 避免回环（应用自身出口检测/订阅更新不走 VPN）；真机需验证并视需要实现 protect 回调。
 - Xray 不支持运行时 selectOutbound/urlTest/连接列表，引擎明确抛不支持错误；Mihomo/Xray validateConfig 仅轻量结构校验。
 - `ACCEPTANCE.md` 数据面项保持未实测；G 线文档同步已合入（README/FEATURE_MATRIX/THIRD_PARTY）。
+
+## 2026-12-27 审计未闭环项修复（已逐条修 + 回归测试 + 容器验证）
+
+1. **Mihomo GLOBAL 模式实际出站**：`MihomoEngine.startKernel` 在 Clash API 就绪后识别 `mode: global` 并 `PUT /proxies/GLOBAL {"name": finalTag}`（finalTag 为空或 PUT 失败即抛错中止启动，不留半启动内核）；回归 `MihomoEngineTest.globalModeSelectsFinalOutboundOnStart` 断言实际请求与请求体。
+2. **Xray/Mihomo 规则默认出站 `proxy`**：`XrayConfigGenerator.resolveRuleRef`、`MihomoConfigGenerator.resolveTarget` 处理 `OutboundRefs.PROXY` → 当前 `finalTag`（Xray final 为 URL_TEST 时用 `balancerTag`）；回归 `EngineAuditRegressionTest.xrayRuleOutboundProxyUsesFinalTag` / `mihomoRuleOutboundProxyUsesFinalTag`；Xray golden 重新生成并官方 `xray run -test` 通过。
+3. **exclude-self ALLOWLIST/失败中止/UI 文案**：新增 `VpnTunPolicy`（`SelfVpnPolicy.INCLUDED / EXCLUDED_BY_ALLOWLIST / DISALLOWED_EXPLICITLY`）；ALLOWLIST 下自身不加入 allowed 且绝不再调用 `addDisallowedApplication`；DENYLIST/无 perApp 才显式 disallow，失败 `Log.e` 后抛 `IllegalStateException` 中止 TUN 建立（不吞）；`RoutingScreen` 文案改为 sing-box 自身进隧道、Mihomo/Xray 自身流量直连且出口检测显示直连出口；回归 `VpnTunPolicyTest`。
+4. **文档脱敏**：`evidence/2026-12-27/build-and-validation.md` 删除开发主机 IP/SSH 端口行；全仓扫描确认无 `209.205.228.226`、`50801`、`217.217.197.128`、`21228` 等开发主机地址（仅保留历史出口 IP `103.204.172.80` 与测试保留地址）。
+5. **版本递增再出包**：默认 `versionName` 1.0.3→**1.0.4**（versionCode **10004**）；yuybox-dev 容器重新构建签名 Release 1.0.4 三 ABI APK：arm64-v8a 56,003,829 bytes（SHA256 `fa389fb7c23132de107f5238164079bcf7d4031b493e7d5b9c5ccacc42f1e2bb`）、armeabi-v7a 56,830,111 bytes（`e02e35e4…a693`）、x86_64 59,985,622 bytes（`57392f9e…7a35`）；apksigner v2 验签通过，每包仅含对应 ABI 三内核 so；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.4-arm64-v8a-release.apk`。
+6. **生成器/矩阵一致性**：
+   - Mihomo WireGuard 多 IPv4/IPv6 本地地址生成期报 `INVALID_FIELD@profiles[i].fields.localAddress`（不再悬空引用），回归 `EngineAuditRegressionTest.mihomoWireGuardWithMultipleAddressesFailsAtGenerationInsteadOfDangling`；
+   - Mihomo reload 为 stop→start（cmfa 禁用 Clash API `/configs`、`/restart`），在 `MihomoEngine.reload` KDoc、reload 前 pinned WARN、README/PROGRESS 明确标注短暂直连窗口；后续方案为 mihomo-jni 增加 `hub.Parse` 进程内热重载并复用 TUN fd；
+   - Xray remote DNS 显式路由：新增 `inboundTag=dns-remote` → 最终出站（remote detour=PROXY）/或 direct（非 PROXY/直连模式）与 `inboundTag=dns-direct` → direct 路由规则（利用 Xray nameserver.tag 写入 session inbound tag），防止 remote DNS 直连泄漏；回归 `EngineAuditRegressionTest.xrayRemoteDnsIsExplicitlyRoutedThroughFinalOutbound`；Xray golden 已更新并经官方 `xray run -test` Configuration OK；
+   - 矩阵与 FEATURE_MATRIX：Mihomo/Xray 证书 pin 改为不支持（SPKI pin 无法安全转换为 DER 证书 pin，生成器/矩阵报错），Mihomo 链式组跳改为不支持（生成器只接受节点跳，报 `CHAIN_HOP_UNSUPPORTED`），与生成器一致；`EngineCapabilitiesTest` 同步。
+
+### 验证结果（yuybox-dev 容器）
+- 全量单测：core-link 104 + core-config 142 + core-backup 50 + app 125 = **421，0 失败/0 错误/0 skip**（审计前 410，新增 11 个回归用例）。
+- 官方二进制配置解析复测：sing-box `check` 通过；Xray 26.9.30 `run -test` 对更新后的 chain-two-hop.json 与 xhttp-vless-encryption.json 均 `Configuration OK`；Mihomo v1.19.0 `-t` 对 chain-two-hop.yaml `test is successful`。
+- 真机/Redroid 数据面仍未实测（手机无障碍未开、android_shell disabled、phone open 被取消、无 Redroid、无真实代理服务端），验收矩阵保持“未实测”。
