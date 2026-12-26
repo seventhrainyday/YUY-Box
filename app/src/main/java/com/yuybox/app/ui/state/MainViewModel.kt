@@ -60,6 +60,7 @@ import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KERNEL_VERSION
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.MIHOMO_VERSION
 import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.ProfileSource
@@ -71,6 +72,7 @@ import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.XRAY_VERSION
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -162,6 +164,8 @@ data class AboutInfo(
     val appVersion: String,
     val versionCode: Int,
     val expectedKernel: String,
+    val expectedMihomo: String,
+    val expectedXray: String,
     val reportedKernel: String,
     val libboxInitError: String?,
     val androidSdk: Int,
@@ -263,6 +267,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     appVersion = BuildConfig.VERSION_NAME,
                     versionCode = BuildConfig.VERSION_CODE,
                     expectedKernel = KERNEL_VERSION,
+                    expectedMihomo = MIHOMO_VERSION,
+                    expectedXray = XRAY_VERSION,
                     reportedKernel = app.libboxReportedVersion,
                     libboxInitError = app.libboxInitError,
                     androidSdk = Build.VERSION.SDK_INT,
@@ -1414,6 +1420,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val header = buildString {
             appendLine("YUY-Box ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             appendLine("${EngineRegistry.displayName(engine)} ${engineVersion.ifBlank { KERNEL_VERSION }}")
+            appendLine(ServiceState.engineTag(engine, engineVersion))
+            appendLine("sing-box ${app.libboxReportedVersion.ifBlank { KERNEL_VERSION }}")
             appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL}, Android SDK ${Build.VERSION.SDK_INT}")
             appendLine("exportedAt: ${sdf.format(Date())}")
             appendLine("note: credentials, UUIDs, subscription links and tokens are redacted automatically.")

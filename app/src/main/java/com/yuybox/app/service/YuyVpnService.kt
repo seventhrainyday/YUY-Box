@@ -337,7 +337,7 @@ class YuyVpnService : VpnService(), EngineHost {
             ServiceState.error.value = null
             foregroundStarted = true
             notifyStatusNow()
-            serviceLog(ServiceState.LEVEL_INFO, "tunnel started: tun=${tunnelNameNow()}")
+            serviceLog(ServiceState.LEVEL_INFO, "tunnel started: tun=${tunnelNameNow()}, ${ServiceState.engineTag()}")
         } catch (t: Throwable) {
             Log.e(TAG, "start session failed: ${t.javaClass.simpleName}", t)
             onSessionFailure(humanizeError(t))

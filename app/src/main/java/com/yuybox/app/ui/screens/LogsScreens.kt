@@ -76,6 +76,8 @@ private fun writeShareFile(context: android.content.Context, name: String, text:
 fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val allLogs by viewModel.logsFlow.collectAsStateWithLifecycle()
+    val activeEngine by ServiceState.engine.collectAsStateWithLifecycle()
+    val activeEngineVersion by ServiceState.engineVersion.collectAsStateWithLifecycle()
     var paused by remember { mutableStateOf(false) }
     var frozenLogs by remember { mutableStateOf<List<LogLine>>(emptyList()) }
     LaunchedEffect(paused) {
@@ -131,6 +133,15 @@ fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modif
             ),
             modifier = Modifier.padding(horizontal = 16.dp),
             tone = BannerTone.INFO,
+        )
+        Text(
+            tr(
+                "当前内核：${ServiceState.engineTag(activeEngine, activeEngineVersion)}",
+                "Active core: ${ServiceState.engineTag(activeEngine, activeEngineVersion)}",
+            ),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.size(6.dp))
         if (logs.isEmpty()) {
