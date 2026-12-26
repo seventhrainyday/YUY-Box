@@ -25,6 +25,8 @@ data class LogLine(
     val message: String,
     /** 自增 id：用于 LazyColumn 稳定 key，不再用 time/index 拼接（同毫秒多行不会冲突）。 */
     val id: Long = 0L,
+    /** 服务生命周期日志（start/reload/tun/重连）：行数淘汰时优先保留，不会被内核日志挤出。 */
+    val pinned: Boolean = false,
 )
 
 data class ConnectionView(
@@ -127,10 +129,25 @@ object ServiceState {
             for (entry in entries) {
                 // sing-box 级别：0 panic .. 6 trace；阈值越小越严格。
                 // force=true 用于服务生命周期日志（start/reload/tun/重连）：不受内核日志级别过滤，
-                // 否则用户把日志级别调高（如 warn）时导出日志会丢失这些关键事件。
+                // 并且淘汰时优先保留，避免被大量内核日志挤出 2000 行缓冲（否则导出日志无法核对
+                // “started 只出现一次 / tun 名不变 / reload 次数”）。
                 if (force || entry.level <= logLevelThreshold) {
-                    logBuffer.addLast(if (entry.id == 0L) entry.copy(id = logSequence.incrementAndGet()) else entry)
-                    if (logBuffer.size > maxLogLines) logBuffer.removeFirst()
+                    val line = (if (entry.id == 0L) entry.copy(id = logSequence.incrementAndGet()) else entry)
+                        .let { if (force) it.copy(pinned = true) else it }
+                    logBuffer.addLast(line)
+                    while (logBuffer.size > maxLogLines) {
+                        // 优先淘汰最早的非 pinned 行（java.util.ArrayDeque 没有 removeAt，用迭代器）。
+                        var removed = false
+                        val iterator = logBuffer.iterator()
+                        while (iterator.hasNext()) {
+                            if (!iterator.next().pinned) {
+                                iterator.remove()
+                                removed = true
+                                break
+                            }
+                        }
+                        if (!removed) logBuffer.removeFirst()
+                    }
                 }
             }
             logs.value = logBuffer.toList()

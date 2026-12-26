@@ -39,4 +39,21 @@ class ServiceStateLogTest {
         assertEquals(1, lines.size)
         assertTrue(lines[0].message.contains("reload requested"))
     }
+
+    @Test
+    fun pinnedLifecycleLinesSurviveBufferEviction() {
+        ServiceState.clearLogs()
+        ServiceState.configureLogs(maxLines = 100, level = ServiceState.LEVEL_TRACE)
+        ServiceState.appendLogs(
+            listOf(LogLine(time = 1L, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "sing-box started: source=ACTION_START")),
+            force = true,
+        )
+        repeat(500) { index ->
+            ServiceState.appendLogs(listOf(LogLine(time = 2L, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "kernel-$index")))
+        }
+        val lines = ServiceState.logs.value
+        assertEquals(100, lines.size)
+        assertTrue(lines.any { it.message.contains("sing-box started") && it.pinned })
+        assertTrue(lines.none { it.message == "kernel-0" })
+    }
 }
