@@ -281,22 +281,23 @@ Repository（StateFlow，后台线程）
 ./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 ```
 
-| 模块 | 覆盖 |
-|---|---|
-| core-link | 逐协议链接解析/生成、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo、链式订阅回填/重映射等 |
-| core-config | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest` 38 项）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
-| core-backup | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
-| app | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
+| 模块 | 数量（2026-12-27 容器） | 覆盖 |
+|---|---:|---|
+| core-link | 104 | 逐协议链接解析/生成、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo、链式订阅回填/重映射等 |
+| core-config | 136 | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest` 38 项）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
+| core-backup | 50 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
+| app | 120 | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
+| **合计** | **410** | 2026-12-27 yuybox-dev 容器 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 全部通过（failures/errors/skipped 均为 0）；`./gradlew :app:assembleDebug` 通过 |
 
-> **当前单测总数以 CI 输出为准**：v1.0.3 旧版为 231；三内核/链式合并后各模块测试已增加（core-config 已含矩阵 38 项及三内核 golden/Selection 测试，app 已含 Mihomo/Xray 引擎与切换/回滚测试），旧数字不再代表当前总数。
-> main 最近一次在 yuybox-dev 容器通过 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug`；具体数量以 CI 日志为准。
+> 记录来源：`evidence/2026-12-27/build-and-validation.md`；**具体数字仍以 CI 日志为准**（发版/后续合并后可能变化）。
+> 注意：这些是单测/编译证据，不是真机数据面验收；真机证据见 `ACCEPTANCE.md`（当前全部未实测）。
 
 ### 三内核 golden、配置解析与构建证据
 
 - **已生成并提交的三内核 golden**：`core-config/src/test/resources/golden/{singbox/chain-two-hop.json, mihomo/chain-two-hop.yaml, mihomo/clash-import-ruleset.yaml, xray/chain-two-hop.json, xray/xhttp-vless-encryption.json}`；旧 sing-box golden 仍由 `ConfigGeneratorTest` 覆盖，`EngineGoldenTest.goldenSingboxReusesLegacyGolden` 验证 `EngineConfigs` 新旧入口输出逐字节一致。`EngineGoldenTest` 在容器内通过（C/D/A 生成器合并后已无待生成项）。
 - **生成器**：`MihomoConfigGenerator`（YAML，链式 `dialer-proxy`、规则映射、DNS/FakeIP/TUN 占位）与 `XrayConfigGenerator`（JSON，XHTTP/VLESS Encryption/REALITY、`sockopt.dialerProxy`、原生 TUN `tun-in`）已合并；`EngineCapabilities` 矩阵校验（38 单测）已合并。
 - **官方二进制配置解析校验（`scripts/validate-kernel-configs.sh`）**：脚本已提供（`sing-box check -c` / `mihomo -t -f` / `xray run -test -c`，缺失二进制明确 SKIP 且退出码非 0）。
-  **开发容器已执行**（非真机）：`sing-box check` 通过；`xray run -test` 对 `xray/chain-two-hop.json` 与 `xray/xhttp-vless-encryption.json` 均 `Configuration OK`（Xray 26.9.30 b26a91d）；`mihomo -t` 对 `mihomo/chain-two-hop.yaml` 与 `mihomo/clash-import-ruleset.yaml` 均 `test successful`（v1.19.0，含 GeoSite/MMDB）。**这只能证明配置可被官方二进制解析，不是连通性/真机通过**；脚本报告文件尚待归档到 `evidence/<run-id>/kernel-config-validate.txt`。
+  **开发容器已执行**（非真机）：`sing-box check` 对 `singbox/chain-two-hop.json` 通过；`xray run -test` 对 `xray/chain-two-hop.json` 与 `xray/xhttp-vless-encryption.json` 均 `Configuration OK`（Xray 26.9.30 b26a91d）；`mihomo -t` 对 `mihomo/chain-two-hop.yaml` 与 `mihomo/clash-import-ruleset.yaml` 均 `test is successful`（v1.19.0，含 GeoSite/MMDB）。**这只能证明配置可被官方二进制解析，不是连通性/真机通过**；脚本报告文件尚待归档到 `evidence/<run-id>/kernel-config-validate.txt`。详见 `evidence/2026-12-27/build-and-validation.md`。
 - **AAR 构建（yuybox-dev 容器，三 ABI 全部成功）**：
   - `libbox.aar` 85,780,246 bytes（arm64-v8a / armeabi-v7a / x86_64，原有）；
   - `libmihomo.aar` 41,172,660 bytes，SHA256 `f214f2ed3a16501a5b88e7bfcd9604fd7ce17f29a9645838ea2f8f404e8a07a1`；三个 ABI 的 `libmihomo.so` 分别为 39,999,688 / 37,486,068 / 42,734,152 bytes；
@@ -306,6 +307,7 @@ Repository（StateFlow，后台线程）
   - 签名 Release 分包（`YUYBOX_VERSION_NAME=1.0.3`，release keystore）：arm64-v8a 56,001,241 bytes、armeabi-v7a 56,827,523 bytes、x86_64 59,983,034 bytes；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`（SHA256 `b6229f5faffc276ee24e8911e3461aa078350ee299a446b43c5c1b189a22c8af`）。
   - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行。**
 - **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。
+- 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测 410、AAR/APK、官方解析、阻塞原因）。
 
 ### 真机验证（历史：Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 sing-box）
 

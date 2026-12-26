@@ -68,6 +68,12 @@
 
 说明：Xray 校验时配置的 `log.error` 指向 Android 路径 `/data/user/0/com.yuybox.app/files/xray-error.log`，在容器内创建该目录后通过；这是配置解析校验，不代表 Xray Android TUN/UDP 在真机连通。
 
+## 5.1 打包/CI 断言脚本实跑（容器内）
+
+- `bash scripts/assert-kernel-versions.sh` → 通过（scripts/build-{libbox,mihomo,xray}.sh、app/build.gradle.kts BuildConfig、core-model 版本常量三处一致）
+- `bash scripts/assert-kernel-aars.sh` → 通过（三个 AAR 均存在且各含 arm64-v8a/armeabi-v7a/x86_64 `.so`）
+- `bash scripts/verify-apk-abis.sh` → 通过（debug/release 各 3 个 ABI 分包，apksigner 验签通过，每 APK 仅含对应 ABI 三内核 `.so`，并输出 `app/build/outputs/apk-sizes.txt`）
+
 ## 6. 真机/Redroid 验收状态（阻塞，未冒充）
 
 - 手机无障碍服务「DSH 手机操控」未开启：`mcp__phone__screen` 返回无障碍未开启；`mcp__phone__android_shell` 返回 `disabled`；多次 `mcp__phone__open` 被停止（用户取消本轮手机操作）。因此无法自动安装/操作新 APK 或在真机采集出口 IP/TCP/UDP/DNS/日志。

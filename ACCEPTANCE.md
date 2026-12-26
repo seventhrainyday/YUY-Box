@@ -42,12 +42,12 @@
 | 验证项 | 结果 | 边界 |
 |---|---|---|
 | A/B/C/D/E/F/H 合并 | 已合入 main；Mihomo/Xray 生成器、三内核引擎、矩阵校验、打包/CI 已合并 | 不代表真机数据面 |
-| 单元测试 + Debug 构建 | yuybox-dev 容器 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug` 通过；具体单测数量以 CI/容器输出为准 | 仅证明代码/单测/编译；`core-config` 已含 `EngineCapabilitiesTest` 38 项与 `EngineGoldenTest`/`EngineSelectionTest` |
+| 单元测试 + Debug 构建 | yuybox-dev 容器 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug` 通过；单测共 **410** 通过（core-link 104、core-config 136、core-backup 50、app 120；failures/errors/skipped 均为 0，见 `evidence/2026-12-27/build-and-validation.md`） | 仅证明代码/单测/编译；`core-config` 已含 `EngineCapabilitiesTest` 38 项与 `EngineGoldenTest`/`EngineSelectionTest` |
 | 三内核 golden | 已生成 `golden/singbox/chain-two-hop.json`、`golden/mihomo/chain-two-hop.yaml`、`golden/mihomo/clash-import-ruleset.yaml`、`golden/xray/chain-two-hop.json`、`golden/xray/xhttp-vless-encryption.json`；`EngineGoldenTest` 在容器通过 | 配置结构/golden 证据，不是连通性 |
 | 三 ABI 内核 AAR | yuybox-dev 容器全部构建成功：`libbox.aar` 85,780,246 bytes；`libmihomo.aar` 41,172,660 bytes（SHA256 `f214f2ed3a16501a5b88e7bfcd9604fd7ce17f29a9645838ea2f8f404e8a07a1`；三 ABI `.so` 39,999,688 / 37,486,068 / 42,734,152 bytes）；`libxray.aar` 37,992,987 bytes（SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三 ABI `.so` 35,873,200 / 34,720,576 / 38,287,376 bytes） | 构建证据；不证明运行可用 |
 | Debug 分包 APK | arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so` | 构建/打包证据；未安装真机 |
 | 签名 Release 分包 APK | `YUYBOX_VERSION_NAME=1.0.3` + release keystore 构建成功：arm64-v8a 56,001,241 bytes、armeabi-v7a 56,827,523 bytes、x86_64 59,983,034 bytes；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`（SHA256 `b6229f5faffc276ee24e8911e3461aa078350ee299a446b43c5c1b189a22c8af`） | 构建/签名证据；**尚未在真机安装/运行** |
-| 官方二进制配置解析（开发容器，非真机） | `sing-box check` 通过；`xray run -test` 对 `chain-two-hop.json` 与 `xhttp-vless-encryption.json` 均 `Configuration OK`（Xray 26.9.30 b26a91d）；`mihomo -t` 对 `chain-two-hop.yaml` 与 `clash-import-ruleset.yaml` 均 `test successful`（v1.19.0，含 GeoSite/MMDB） | 配置能被官方二进制解析；**不是连通性/真机通过**；脚本报告文件待归档到 `evidence/<run-id>/kernel-config-validate.txt` |
+| 官方二进制配置解析（开发容器，非真机） | `sing-box check` 对 `singbox/chain-two-hop.json` 通过；`xray run -test` 对 `xray/chain-two-hop.json` 与 `xray/xhttp-vless-encryption.json` 均 `Configuration OK`（Xray 26.9.30 b26a91d）；`mihomo -t` 对 `mihomo/chain-two-hop.yaml` 与 `mihomo/clash-import-ruleset.yaml` 均 `test is successful`（v1.19.0，含 GeoSite/MMDB）。证据记录见 `evidence/2026-12-27/build-and-validation.md` | 配置能被官方二进制解析；**不是连通性/真机通过**；脚本报告文件待归档到 `evidence/<run-id>/kernel-config-validate.txt` |
 | 真机数据面 | **未执行** | 阻塞原因见第 5 节；下表所有真机条目保持 `未实测` |
 
 ## 2. 证据要求（所有条目通用）
@@ -191,7 +191,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | item-id | 场景 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
 |---|---|---|---|---|---|---|---|
 | XR-XHTTP | Xray + VLESS XHTTP | 1) 配置真实 VLESS+XHTTP 服务端节点（host/path/mode 与 TLS 对齐）；2) 节点/全局内核选 Xray（`engineOverride=XRAY` 或默认 Xray）；3) 规则/全局模式启动；4) 按 T-IP/T-TCP/T-UDP/T-DNS 探测；5) 导出配置预览与日志，确认 `network=xhttp`/XHTTP 参数保留且实际走 Xray 内核 | 连接成功；出口 IP/TCP/UDP/DNS 全部可用；日志/配置显示 XHTTP 参数，未退化为 WS/TCP 或报不支持 | 出口 IP 截图 + 访问输出 + UDP/DNS 输出 + 配置预览 + 日志 | 未实测 | `evidence/TBD/XR-XHTTP/` | 生成器+golden `xray/xhttp-vless-encryption.json` 已生成；`xray run -test` Configuration OK（开发容器）；sing-box/Mihomo 应报不支持（UN-*-XHTTP） |
-| XR-VLESSENC | Xray + VLESS Encryption | 1) 配置真实 VLESS Encryption 服务端节点（如 `encryption=mlkem768x25519plus`）；2) 内核选 Xray；3) 启动并按 T-IP/T-TCP/T-UDP/T-DNS 探测；4) 核对配置预览保留 encryption 参数、日志确认内核为 Xray 且连接成功；5) 对照：同节点切到 sing-box 应明确报不支持（见 UN-SB-VLESSENC） | 连接成功；出口 IP/TCP/UDP/DNS 可用；Encryption 参数未丢失；sing-box 明确拒绝而非静默降级 | 出口 IP 截图 + 访问输出 + 配置预览 + 日志 + sing-box 对照报错 | 未实测 | `evidence/TBD/XR-VLESSENC/` | 生成器+golden（已生成）；官方解析通过（非真机） |
+| XR-VLESSENC | Xray + VLESS Encryption | 1) 配置真实 VLESS Encryption 服务端节点（合法格式如 `mlkem768x25519plus.native.0rtt.<base64url key>`；golden 夹具使用占位 key）；2) 内核选 Xray；3) 启动并按 T-IP/T-TCP/T-UDP/T-DNS 探测；4) 核对配置预览保留 encryption 参数、日志确认内核为 Xray 且连接成功；5) 对照：同节点切到 sing-box 应明确报不支持（见 UN-SB-VLESSENC） | 连接成功；出口 IP/TCP/UDP/DNS 可用；Encryption 参数未丢失；sing-box 明确拒绝而非静默降级 | 出口 IP 截图 + 访问输出 + 配置预览 + 日志 + sing-box 对照报错 | 未实测 | `evidence/TBD/XR-VLESSENC/` | 生成器+golden 已生成；`xray run -test` 解析通过（非真机） |
 | XR-REALITY | Xray + VLESS REALITY（+Vision，适用时 MLKEM 参数） | 1) 配置真实 VLESS REALITY 服务端节点（Xray ≥26.9.8 兼容性按 R3 要求；如同时含 Vision/MLKEM 参数一并核对）；2) 内核选 Xray；3) 启动并按 T-IP/T-TCP/T-UDP/T-DNS 探测；4) 核对配置预览的 reality 公钥/shortId/fingerprint/flow/encryption；5) 导出日志 | 连接成功；出口 IP/TCP/UDP/DNS 可用；REALITY 参数与 flow 完整保留 | 出口 IP 截图 + 访问输出 + 配置预览 + 日志 | 未实测 | `evidence/TBD/XR-REALITY/` | Xray 生成器已支持生成（REALITY/MLKEM/Vision 字段见 `xhttp-vless-encryption` 夹具/golden）；官方解析通过（非真机）；真实服务端缺失 |
 
 ### 3.4 Mihomo 专有：Clash 订阅原样导入 + 规则集分流
@@ -294,16 +294,17 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 以下结果可作为合并门禁与回归证据，但**不得**用于把上表状态改为 `通过`：
 
 - 单元测试全量（yuybox-dev 容器已通过）：`./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest`；`./gradlew :app:assembleDebug`；
-  具体数量以 CI/容器输出为准（`core-config` 含 `EngineCapabilitiesTest` 38 项 + `EngineGoldenTest` + `EngineSelectionTest`；`app` 含 Mihomo/Xray 引擎、工厂、切换/回滚、链式 UI 等单测）。
+  **410 tests / 0 failures / 0 errors / 0 skipped**（core-link 104、core-config 136、core-backup 50、app 120；来源 `evidence/2026-12-27/build-and-validation.md`，以 CI 输出为准）。
+  `core-config` 含 `EngineCapabilitiesTest` 38 项 + `EngineGoldenTest` + `EngineSelectionTest`；`app` 含 Mihomo/Xray 引擎、工厂、切换/回滚、链式 UI 等单测。
 - G 线 golden：`EngineGoldenTest`；sing-box 旧 golden 由 `ConfigGeneratorTest` 覆盖，`EngineGoldenTest.goldenSingboxReusesLegacyGolden` 验证新旧入口输出一致；Mihomo/Xray/链式新 golden 已生成（清单见 1.1）。
 - `EngineSelectionTest`（内核选择路由）。
 - **官方二进制配置解析（开发容器，非真机）**：已执行并得到以下结果；报告文件尚待归档到 `evidence/<run-id>/kernel-config-validate.txt`：
 
 | 内核 | 版本 | 命令 | 配置 | 结果（仅配置解析） |
 |---|---|---|---|---|
-| sing-box | 1.14.11 | `sing-box check -c` | 示例/相关 golden 配置 | 通过（开发容器；具体文件清单/输出待归档） |
+| sing-box | 1.14.11 | `sing-box check -c` | `singbox/chain-two-hop.json` | 通过（开发容器；见 `evidence/2026-12-27/build-and-validation.md`） |
 | Xray | 26.9.30 b26a91d | `xray run -test -c` | `xray/chain-two-hop.json`、`xray/xhttp-vless-encryption.json` | 均 `Configuration OK` |
-| Mihomo | v1.19.0（含 GeoSite/MMDB） | `mihomo -t -f` | `mihomo/chain-two-hop.yaml`、`mihomo/clash-import-ruleset.yaml` | 均 `test successful` |
+| Mihomo | v1.19.0（含 GeoSite/MMDB） | `mihomo -t -f` | `mihomo/chain-two-hop.yaml`、`mihomo/clash-import-ruleset.yaml` | 均 `test is successful` |
 
 - **AAR/APK 构建证据**：三 ABI AAR 与 Debug/签名 Release 分包 APK 已在容器构建（体积/SHA-256/签名/ABI 内容见 1.1）；`scripts/assert-kernel-aars.sh`、`verify-apk-abis.sh` 与 apksigner 校验通过；
   这些都只证明“可构建/打包/验签”，不代表真机运行通过。
