@@ -345,7 +345,7 @@ Repository（StateFlow，后台线程）
 - **Xray/Mihomo 构建状态**：三 ABI 的 `libmihomo.aar`/`libxray.aar` 已在 yuybox-dev 容器全部构建成功（体积/SHA-256 见上）；仓库不存 AAR；Debug/签名 Release 分包 APK 已构建并验签，但真机未安装验证。
 - 原生库 `libbox.aar` / `libmihomo.aar` / `libxray.aar` 需在构建前由脚本从钉版源码生成（CI 分别缓存并重新编译），仓库不存二进制，不接受来源不明的预编译包。
 - **Xray 原生 TUN 已取代 tun2socks**：Xray 通过原生 `tun` inbound + `xray.tun.fd` 接线；tun2socks 不再使用。
-- **Mihomo 自身流量回环**：当前由宿主 `excludeSelf`（VpnService `addDisallowedApplication` 自身包名）避免，原生 protect 回调未实现，真机待验证。
+- **Mihomo 自身流量回环**：当前由宿主 `excludeSelf`（VpnService `addDisallowedApplication` 自身包名）避免，原生 protect 回调未实现；因此应用内自身发起的出口 IP 检测/订阅更新等流量将不走 VPN，真机待验证并按需实现 JNI protect 回调。
 - 在 arm64 Linux 宿主机上本地构建时需要 aapt2（x86_64）的包装执行方式；普通 x86_64 构建机与 GitHub Runner 无此问题。
 
 ## 常见问题
