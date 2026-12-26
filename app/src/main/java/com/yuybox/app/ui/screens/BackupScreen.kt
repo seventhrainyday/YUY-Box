@@ -297,11 +297,36 @@ private fun RestorePreviewDialog(preview: RestorePreviewState, onConfirm: () -> 
                     )
                 }
                 DiffSection(tr("订阅", "Subscriptions"), diff.subscriptionsAdded, diff.subscriptionsRemoved, diff.subscriptionsChanged)
+                if (diff.subscriptionUrlChanges.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        if (preview.importSensitive) {
+                            tr("订阅 URL 差异（将使用备份中的 URL）", "Subscription URL changes (backup URLs will be applied)")
+                        } else {
+                            tr("订阅 URL 差异（默认不导入：保留旧值/不导入）", "Subscription URL changes (not imported by default: keep current / not imported)")
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    diff.subscriptionUrlChanges.forEach { change ->
+                        val oldText = change.currentUrlDisplay ?: tr("（本机无此订阅）", "(not present locally)")
+                        val action = when {
+                            preview.importSensitive && change.currentUrlDisplay != null -> tr("将替换", "will replace")
+                            preview.importSensitive -> tr("将导入", "will import")
+                            change.currentUrlDisplay != null -> tr("将保留旧值（不导入）", "keep current (not imported)")
+                            else -> tr("不导入", "not imported")
+                        }
+                        Text(
+                            "${change.displayName}: $oldText → ${change.incomingUrlDisplay} [$action]",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 if (diff.settingsChangedKeys.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     Text(tr("设置变更字段：", "Changed settings: ") + diff.settingsChangedKeys.joinToString(", "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (preview.sensitiveChanges.isNotEmpty()) {
+                if (preview.sensitiveChanges.isNotEmpty() || diff.subscriptionUrlChanges.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     Text(tr("安全字段（默认不导入；勾选后才会覆盖本机设置）", "Security fields (not imported by default)"), style = MaterialTheme.typography.labelLarge)
                     Row(verticalAlignment = Alignment.CenterVertically) {

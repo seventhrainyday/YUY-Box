@@ -18,7 +18,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     outputs:
       build_type: ${{ steps.build.outputs.build_type }}
     steps:
@@ -32,7 +32,7 @@ jobs:
           java-version: '21'
           cache: gradle
 
-      - name: Install OpenJDK 17 for sing-box libbox build
+      - name: Install OpenJDK 17 for gomobile kernel builds
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq openjdk-17-jdk-headless
@@ -69,16 +69,44 @@ jobs:
           go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-      - name: Cache libbox.aar
+      - name: Assert kernel build scripts exist and pinned versions match
+        run: bash scripts/assert-kernel-versions.sh
+
+      - name: Cache libbox.aar (sing-box 1.14.11)
         id: libbox-cache
         uses: actions/cache@v4
         with:
           path: app/libs/libbox.aar
-          key: libbox-${{ hashFiles('scripts/build-libbox.sh') }}
+          key: libbox-1.14.11-${{ hashFiles('scripts/build-libbox.sh') }}
 
       - name: Build sing-box v1.14.11 libbox AAR (single entry scripts/build-libbox.sh)
         if: steps.libbox-cache.outputs.cache-hit != 'true'
-        run: scripts/build-libbox.sh
+        run: bash scripts/build-libbox.sh
+
+      - name: Cache libmihomo.aar (Mihomo 1.19.0)
+        id: libmihomo-cache
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libmihomo.aar
+          key: libmihomo-1.19.0-${{ hashFiles('scripts/build-mihomo.sh') }}
+
+      - name: Build Mihomo v1.19.0 libmihomo AAR (single entry scripts/build-mihomo.sh)
+        if: steps.libmihomo-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-mihomo.sh
+
+      - name: Cache libxray.aar (Xray 26.9.30)
+        id: libxray-cache
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libxray.aar
+          key: libxray-26.9.30-${{ hashFiles('scripts/build-xray.sh') }}
+
+      - name: Build Xray v26.9.30 libxray AAR (single entry scripts/build-xray.sh)
+        if: steps.libxray-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-xray.sh
+
+      - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86_64 .so
+        run: bash scripts/assert-kernel-aars.sh
 
       - name: Resolve version and signing flags from tag
         run: |
@@ -142,15 +170,24 @@ jobs:
             exit 1
           fi
 
-      - name: Verify release APK signatures
-        if: steps.build.outputs.build_type == 'release'
+      - name: Assert generated BuildConfig kernel versions
         run: |
           set -euo pipefail
-          for apk in app/build/outputs/apk/release/*.apk; do
-            echo "=== $apk"
-            "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$apk"
-            unzip -l "$apk" | grep -o 'lib/[^/]*/libbox.so' | sort -u
+          mapfile -t CONFIGS < <(find app/build/generated/source/buildConfig -name BuildConfig.java | sort)
+          if [ "${#CONFIGS[@]}" -eq 0 ]; then
+            echo "::error::No generated BuildConfig.java found"
+            exit 1
+          fi
+          for config in "${CONFIGS[@]}"; do
+            BUILD_CONFIG_JAVA="$config" bash scripts/assert-kernel-versions.sh
           done
+
+      - name: Verify ABI-split APKs (signatures, per-ABI kernel .so, sizes)
+        run: |
+          set -euo pipefail
+          bash scripts/verify-apk-abis.sh app/build/outputs/apk
+          test -s app/build/outputs/apk-sizes.txt
+          cat app/build/outputs/apk-sizes.txt
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
@@ -159,6 +196,7 @@ jobs:
           path: |
             app/build/outputs/apk/release/*.apk
             app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk-sizes.txt
           if-no-files-found: error
           retention-days: 30
 

@@ -1,0 +1,178 @@
+{
+    "log": {
+        "level": "info",
+        "timestamp": true
+    },
+    "dns": {
+        "servers": [
+            {
+                "type": "https",
+                "tag": "dns-remote",
+                "server": "1.1.1.1",
+                "server_port": 443,
+                "path": "/dns-query",
+                "tls": {
+                    "enabled": true
+                },
+                "detour": "c_chainmain_1"
+            },
+            {
+                "type": "udp",
+                "tag": "dns-direct",
+                "server": "223.5.5.5",
+                "server_port": 53
+            }
+        ],
+        "rules": [],
+        "final": "dns-remote",
+        "strategy": "prefer_ipv4"
+    },
+    "inbounds": [
+        {
+            "type": "tun",
+            "tag": "tun-in",
+            "address": [
+                "172.19.0.1/30",
+                "fdfe:dcba:9876::1/126"
+            ],
+            "mtu": 9000,
+            "auto_route": true,
+            "stack": "mixed"
+        },
+        {
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": 2080,
+            "set_system_proxy": false
+        }
+    ],
+    "outbounds": [
+        {
+            "type": "direct",
+            "tag": "direct"
+        },
+        {
+            "type": "block",
+            "tag": "block"
+        },
+        {
+            "tag": "p_chainfirst",
+            "type": "vless",
+            "server": "198.51.100.10",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "flow": "xtls-rprx-vision",
+            "tls": {
+                "enabled": true,
+                "server_name": "www.example.com",
+                "utls": {
+                    "enabled": true,
+                    "fingerprint": "chrome"
+                },
+                "reality": {
+                    "enabled": true,
+                    "public_key": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
+                    "short_id": "0123abcd"
+                }
+            }
+        },
+        {
+            "tag": "p_chainexit",
+            "type": "trojan",
+            "server": "198.51.100.11",
+            "server_port": 443,
+            "password": "test-password",
+            "tls": {
+                "enabled": true,
+                "server_name": "exit.example.com"
+            }
+        },
+        {
+            "tag": "c_chainmain_0",
+            "type": "vless",
+            "server": "198.51.100.10",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "flow": "xtls-rprx-vision",
+            "tls": {
+                "enabled": true,
+                "server_name": "www.example.com",
+                "utls": {
+                    "enabled": true,
+                    "fingerprint": "chrome"
+                },
+                "reality": {
+                    "enabled": true,
+                    "public_key": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
+                    "short_id": "0123abcd"
+                }
+            }
+        },
+        {
+            "tag": "c_chainmain_1",
+            "type": "trojan",
+            "server": "198.51.100.11",
+            "server_port": 443,
+            "detour": "c_chainmain_0",
+            "password": "test-password",
+            "tls": {
+                "enabled": true,
+                "server_name": "exit.example.com"
+            }
+        },
+        {
+            "type": "urltest",
+            "tag": "yuy_auto",
+            "outbounds": [
+                "p_chainfirst",
+                "p_chainexit"
+            ],
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "10m",
+            "tolerance": 50
+        }
+    ],
+    "route": {
+        "rules": [
+            {
+                "action": "sniff"
+            },
+            {
+                "protocol": "dns",
+                "action": "hijack-dns"
+            },
+            {
+                "domain_suffix": [
+                    "example.com"
+                ],
+                "action": "route",
+                "outbound": "c_chainmain_1"
+            },
+            {
+                "ip_cidr": [
+                    "203.0.113.0/24"
+                ],
+                "action": "route",
+                "outbound": "direct"
+            },
+            {
+                "ip_is_private": true,
+                "action": "route",
+                "outbound": "direct"
+            }
+        ],
+        "final": "c_chainmain_1",
+        "auto_detect_interface": true,
+        "find_process": true,
+        "default_domain_resolver": "dns-direct"
+    },
+    "experimental": {
+        "cache_file": {
+            "enabled": true,
+            "path": "/data/user/0/com.yuybox.app/files/cache.db",
+            "store_fakeip": false,
+            "store_dns": true
+        }
+    }
+}

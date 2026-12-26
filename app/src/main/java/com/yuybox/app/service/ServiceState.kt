@@ -1,5 +1,7 @@
 package com.yuybox.app.service
 
+import com.yuybox.app.BuildConfig
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -94,6 +96,10 @@ object ServiceState {
     val error = MutableStateFlow<String?>(null)
     val warnings = MutableStateFlow<List<String>>(emptyList())
     val serviceMode = MutableStateFlow(ServiceMode.VPN)
+    /** 当前运行内核（默认 sing-box）；由引擎层在启动/切换内核时写入，UI 与日志只读。 */
+    val engine = MutableStateFlow(KernelEngine.SING_BOX)
+    /** 当前内核报告/写入的版本；为空时按 [engine] 回退到构建期固定版本。 */
+    val engineVersion = MutableStateFlow("")
     val connectedProfileName = MutableStateFlow("")
     val startedAt = MutableStateFlow(0L)
     val traffic = MutableStateFlow(TrafficStats())
@@ -106,7 +112,10 @@ object ServiceState {
     /** profileId -> tag（由生成配置时记录，用于把内核 tag 映射回节点）。 */
     val profileTags = MutableStateFlow<Map<String, String>>(emptyMap())
     val tagProfiles = MutableStateFlow<Map<String, String>>(emptyMap())
-
+    /** groupId -> group tag（生成器输出；选节点走 selectOutbound 时不再手拼 g_ 前缀）。 */
+    val groupTags = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** CHAIN 组 id -> 各跳出站 tag（首跳…末跳），用于逐跳测速与连接详情。 */
+    val chainHopTags = MutableStateFlow<Map<String, List<String>>>(emptyMap())
     private val logLock = Any()
     private val logBuffer = ArrayDeque<LogLine>()
     /** 最近一条已追加日志的时间戳，保证批内/跨批时间戳严格递增、顺序稳定。 */
@@ -218,12 +227,29 @@ object ServiceState {
     }
 
     fun resetSession() {
-        connections.value = emptyMap()
-        outboundDelays.value = emptyMap()
-        groups.value = emptyMap()
-        outboundTraffic.value = emptyMap()
+        resetEngineSession()
         traffic.value = TrafficStats()
         startedAt.value = 0L
+    }
+
+    /** 清空会话元数据（连接失败/停止后不留半状态；下一次成功启动再提交）。 */
+    fun resetSessionMetadata() {
+        profileTags.value = emptyMap()
+        tagProfiles.value = emptyMap()
+        groupTags.value = emptyMap()
+        chainHopTags.value = emptyMap()
+        connectedProfileName.value = ""
+        engine.value = KernelEngine.SING_BOX
+        engineVersion.value = ""
+    }
+
+    /** 切换内核/重载时重置内核级状态（连接/延迟/分组/出站流量），保留会话总流量与计时。 */
+    fun resetEngineSession() {
+        connections.value = emptyMap()
+        outboundDelays.value = emptyMap()
+        chainHopTags.value = emptyMap()
+        groups.value = emptyMap()
+        outboundTraffic.value = emptyMap()
         exitIp.value = null
     }
 
@@ -280,6 +306,23 @@ object ServiceState {
         6 -> "trace"
         else -> "unknown"
     }
+
+    /** 构建期固定的内核版本（BuildConfig 与 core-model 版本常量由 CI 断言一致）。 */
+    fun pinnedVersion(engine: KernelEngine): String = when (engine) {
+        KernelEngine.SING_BOX -> BuildConfig.LIBBOX_VERSION
+        KernelEngine.MIHOMO -> BuildConfig.MIHOMO_VERSION
+        KernelEngine.XRAY -> BuildConfig.XRAY_VERSION
+    }
+
+    /** 实际版本：优先引擎层写入的报告值，为空时回退到构建期固定版本。 */
+    fun versionFor(engine: KernelEngine, reported: String): String =
+        reported.ifBlank { pinnedVersion(engine) }
+
+    /** 日志导出头与服务启动行统一的引擎标识：`engine=<wire> version=<version>`。 */
+    fun engineTag(
+        engine: KernelEngine = ServiceState.engine.value,
+        reported: String = ServiceState.engineVersion.value,
+    ): String = "engine=${engine.wire} version=${versionFor(engine, reported)}"
 }
 
 private inline fun <T> MutableStateFlow<T>.update(transform: (T) -> T) {

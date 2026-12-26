@@ -227,7 +227,9 @@ object LinkBuilder {
         params.add("zero_rtt_handshake" to profile.field(FieldKeys.ZERO_RTT))
         params.add("alpn" to profile.field(FieldKeys.ALPN))
         params.add("sni" to profile.field(FieldKeys.SNI))
+        params.add("fp" to profile.field(FieldKeys.FINGERPRINT))
         if (profile.fieldBool(FieldKeys.INSECURE)) params.add("allow_insecure" to "1")
+        params.add("pinSHA256" to profile.field(FieldKeys.CERT_PIN_SHA256))
         val userInfo = UrlCodec.percentEncode(uuid) + ":" + UrlCodec.percentEncode(password)
         val base = "tuic://$userInfo@$authority"
         return assemble(base, buildQuery(params), fragment(profile.name))
@@ -241,6 +243,7 @@ object LinkBuilder {
         params.add("fp" to profile.field(FieldKeys.FINGERPRINT))
         params.add("alpn" to profile.field(FieldKeys.ALPN))
         if (profile.fieldBool(FieldKeys.INSECURE)) params.add("insecure" to "1")
+        params.add("pinSHA256" to profile.field(FieldKeys.CERT_PIN_SHA256))
         val base = "anytls://${UrlCodec.percentEncode(password)}@$authority"
         return assemble(base, buildQuery(params), fragment(profile.name))
     }

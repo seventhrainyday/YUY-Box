@@ -79,6 +79,7 @@ import com.yuybox.app.R
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.ui.screens.AboutScreen
 import com.yuybox.app.ui.screens.BackupScreen
+import com.yuybox.app.ui.screens.ChainBuilderScreen
 import com.yuybox.app.ui.screens.ConfigPreviewScreen
 import com.yuybox.app.ui.screens.ConnectionsScreen
 import com.yuybox.app.ui.screens.DashboardScreen
@@ -102,6 +103,7 @@ private data class DrawerEntry(val screen: AppScreen, val zh: String, val en: St
 private val drawerEntries = listOf(
     DrawerEntry(AppScreen.DASHBOARD, "主页", "Dashboard", YuyIcons.Home),
     DrawerEntry(AppScreen.PROFILES, "节点", "Profiles", YuyIcons.List),
+    DrawerEntry(AppScreen.CHAIN, "链式构建", "Chain Builder", YuyIcons.SwapVert),
     DrawerEntry(AppScreen.ROUTING, "路由与分应用", "Routing & Apps", YuyIcons.Tune),
     DrawerEntry(AppScreen.DNS, "DNS", "DNS", YuyIcons.Dns),
     DrawerEntry(AppScreen.SUBSCRIPTIONS, "订阅", "Subscriptions", YuyIcons.Cloud),
@@ -117,6 +119,7 @@ private val drawerEntries = listOf(
 private fun screenTitle(screen: AppScreen): String = when (screen) {
     AppScreen.DASHBOARD -> tr("YUY-Box", "YUY-Box")
     AppScreen.PROFILES -> tr("节点", "Profiles")
+    AppScreen.CHAIN -> tr("链式构建器", "Chain Builder")
     AppScreen.ROUTING -> tr("路由与分应用", "Routing & Apps")
     AppScreen.DNS -> tr("DNS", "DNS")
     AppScreen.SUBSCRIPTIONS -> tr("订阅", "Subscriptions")
@@ -396,6 +399,7 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
                     when (ui.selectedScreen) {
                         AppScreen.DASHBOARD -> DashboardScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.PROFILES -> ProfilesScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.CHAIN -> ChainBuilderScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.ROUTING -> RoutingScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.DNS -> DnsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.SUBSCRIPTIONS -> SubscriptionsScreen(ui, viewModel, Modifier.fillMaxSize())

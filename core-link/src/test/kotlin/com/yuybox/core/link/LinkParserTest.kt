@@ -710,4 +710,40 @@ class LinkParserTest {
         )
         assertEquals(expected, fromColon.field(FieldKeys.CERT_PIN_SHA256))
     }
+
+    @Test
+    fun auditTuicAndAnyTlsCertPinParsedLikeVlessTrojan() {
+        val pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        val tuic = success(
+            "tuic://$uuid:test-password@example.com:443" +
+                "?sni=example.com&alpn=h3&fp=chrome&pinSHA256=${java.net.URLEncoder.encode(pin, "UTF-8")}#TUIC",
+        )
+        assertEquals(Protocols.TUIC, tuic.type)
+        assertEquals(pin, tuic.field(FieldKeys.CERT_PIN_SHA256))
+        assertEquals("chrome", tuic.field(FieldKeys.FINGERPRINT))
+        assertEquals("example.com", tuic.field(FieldKeys.SNI))
+
+        // Xray 分享链接的 pcs 别名同样按证书 pin 解析，不能当 uTLS 指纹。
+        val anytls = success(
+            "anytls://test-password@example.com:443" +
+                "?sni=example.com&fp=firefox&pcs=${java.net.URLEncoder.encode(pin, "UTF-8")}#AnyTLS",
+        )
+        assertEquals(Protocols.ANYTLS, anytls.type)
+        assertEquals(pin, anytls.field(FieldKeys.CERT_PIN_SHA256))
+        assertEquals("firefox", anytls.field(FieldKeys.FINGERPRINT))
+
+        // hex / 冒号格式的 SHA-256 同样转换为 base64 SPKI。
+        val hex = "a".repeat(64)
+        val expected = Base64.getEncoder().encodeToString(ByteArray(32) { 0xaa.toByte() })
+        val fromHex = success(
+            "tuic://$uuid:test-password@example.com:443?pinSHA256=$hex#T",
+        )
+        assertEquals(expected, fromHex.field(FieldKeys.CERT_PIN_SHA256))
+        val colon = "aa:" + "AA:".repeat(30) + "AA"
+        val fromColon = success(
+            "anytls://test-password@example.com:443" +
+                "?pinSHA256=${java.net.URLEncoder.encode(colon, "UTF-8")}#A",
+        )
+        assertEquals(expected, fromColon.field(FieldKeys.CERT_PIN_SHA256))
+    }
 }

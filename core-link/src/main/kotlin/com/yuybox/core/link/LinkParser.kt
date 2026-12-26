@@ -564,12 +564,12 @@ object LinkParser {
         putField(
             fields,
             FieldKeys.UP_MBPS,
-            queryValue(query, "upmbps", "up_mbps", "upMbps", "up"),
+            LinkSupport.normalizeBandwidth(queryValue(query, "upmbps", "up_mbps", "upMbps", "up")),
         )
         putField(
             fields,
             FieldKeys.DOWN_MBPS,
-            queryValue(query, "downmbps", "down_mbps", "downMbps", "down"),
+            LinkSupport.normalizeBandwidth(queryValue(query, "downmbps", "down_mbps", "downMbps", "down")),
         )
         putField(fields, FieldKeys.SNI, queryValue(query, "peer", "sni", "serverName"))
         putField(fields, FieldKeys.ALPN, queryValue(query, "alpn"))
@@ -610,8 +610,8 @@ object LinkParser {
             FieldKeys.OBFS_PASSWORD,
             queryValue(query, "obfs-password", "obfsPassword", "obfs_password"),
         )
-        putField(fields, FieldKeys.UP_MBPS, queryValue(query, "upmbps", "up_mbps", "upMbps", "up"))
-        putField(fields, FieldKeys.DOWN_MBPS, queryValue(query, "downmbps", "down_mbps", "downMbps", "down"))
+        putField(fields, FieldKeys.UP_MBPS, LinkSupport.normalizeBandwidth(queryValue(query, "upmbps", "up_mbps", "upMbps", "up")))
+        putField(fields, FieldKeys.DOWN_MBPS, LinkSupport.normalizeBandwidth(queryValue(query, "downmbps", "down_mbps", "downMbps", "down")))
         putField(
             fields,
             FieldKeys.SERVER_PORTS,
@@ -665,8 +665,12 @@ object LinkParser {
             fields[FieldKeys.ZERO_RTT] = (parseBoolish(zeroRtt)?.toString() ?: zeroRtt)
         }
         putField(fields, FieldKeys.SNI, queryValue(query, "sni", "peer", "serverName"))
+        putField(fields, FieldKeys.FINGERPRINT, queryValue(query, "fp", "fingerprint"))
         putField(fields, FieldKeys.ALPN, queryValue(query, "alpn"))
         applyInsecure(fields, query)
+        // 证书 pin（SHA-256 SPKI）：pinSHA256/pcs 等别名与 VLESS/Trojan 约定一致。
+        LinkSupport.normalizeCertPin(queryValue(query, "pinSHA256", "pin-sha256", "pin_sha256", "pinsha256", "pcs"))
+            ?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
         return LinkSupport.newProfile(
             type = Protocols.TUIC,
             name = pickName(null, link.fragment, link.server, link.port),
@@ -688,6 +692,9 @@ object LinkParser {
         applyInsecure(fields, query)
         putField(fields, FieldKeys.FINGERPRINT, queryValue(query, "fp", "fingerprint"))
         putField(fields, FieldKeys.ALPN, queryValue(query, "alpn"))
+        // 证书 pin（SHA-256 SPKI）：pinSHA256/pcs 等别名与 VLESS/Trojan 约定一致。
+        LinkSupport.normalizeCertPin(queryValue(query, "pinSHA256", "pin-sha256", "pin_sha256", "pinsha256", "pcs"))
+            ?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }
         return LinkSupport.newProfile(
             type = Protocols.ANYTLS,
             name = pickName(null, link.fragment, link.server, link.port),

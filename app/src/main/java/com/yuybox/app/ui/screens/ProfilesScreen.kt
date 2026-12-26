@@ -84,12 +84,15 @@ import com.yuybox.app.ui.components.LatencyBadge
 import com.yuybox.app.ui.components.PillText
 import com.yuybox.app.ui.components.SwitchRow
 import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.ui.state.AppScreen
+import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.ui.state.ImportReport
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
@@ -275,6 +278,13 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                             onClick = {
                                 manageMenu = false
                                 groupManagerOpen = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("链式构建器", "Chain builder")) },
+                            onClick = {
+                                manageMenu = false
+                                viewModel.selectScreen(AppScreen.CHAIN)
                             },
                         )
                         DropdownMenuItem(
@@ -1205,6 +1215,37 @@ private fun ProfileEditorSheet(
                         draft = draft.copy(type = selected)
                     },
                 )
+                Spacer(Modifier.height(8.dp))
+                // 节点级内核覆盖：跟随全局（defaultEngine）或指定 sing-box/Mihomo/Xray。
+                // 指定内核不可用/未注册时保存仍允许（模型保留），连接/预览会明确报错而不静默回退。
+                val engineUnavailableLabel = tr("（不可用）", " (unavailable)")
+                DropdownField(
+                    label = tr("内核覆盖", "Kernel override"),
+                    value = draft.engineOverride?.name ?: "",
+                    options = listOf("" to tr("跟随全局（默认内核）", "Follow global (default kernel)")) +
+                        KernelEngine.entries.map { engine ->
+                            val available = EngineRegistry.isAvailable(engine)
+                            engine.name to (
+                                EngineRegistry.displayName(engine) +
+                                    if (available) "" else engineUnavailableLabel
+                                )
+                        },
+                    onSelect = { selected ->
+                        draft = draft.copy(
+                            engineOverride = selected.takeIf { it.isNotBlank() }?.let { KernelEngine.valueOf(it) },
+                        )
+                    },
+                )
+                draft.engineOverride?.let { engine ->
+                    val initError = EngineRegistry.initError(engine)
+                    if (!initError.isNullOrBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        InfoBanner(
+                            tr("该内核当前不可用：$initError", "Kernel unavailable: $initError"),
+                            tone = BannerTone.WARN,
+                        )
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 LabeledField(
                     value = draft.name,

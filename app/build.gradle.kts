@@ -41,7 +41,11 @@ android {
         versionCode = deriveVersionCode(effectiveVersionName)
         versionName = effectiveVersionName
         vectorDrawables.useSupportLibrary = true
+        // 三内核版本：与 core-model 的 KERNEL_VERSION / MIHOMO_VERSION / XRAY_VERSION 以及
+        // scripts/build-*.sh 的钉版变量由 scripts/assert-kernel-versions.sh 在 CI 断言一致。
         buildConfigField("String", "LIBBOX_VERSION", "\"1.14.11\"")
+        buildConfigField("String", "MIHOMO_VERSION", "\"1.19.0\"")
+        buildConfigField("String", "XRAY_VERSION", "\"26.9.30\"")
         // 检查更新只查询本项目仓库；仓库地址在发版前由发布负责人确认。
         buildConfigField("String", "UPDATE_REPO", "\"seventhrainyday/YUY-Box\"")
     }
@@ -91,6 +95,8 @@ android {
 
     packaging {
         jniLibs {
+            // 三个内核 AAR 的 jni/<abi>/*.so 合并后由 ABI splits 按 ABI 过滤进对应分包；
+            // 这里不排除任何内核 .so（libbox / libmihomo / libxray 以及它们依赖的 .so 都要保留）。
             useLegacyPackaging = true
         }
         resources {
@@ -107,7 +113,8 @@ android {
         abi {
             isEnable = true
             reset()
-            // 目前接入 arm64 libbox AAR；构建全 ABI 内核后改为含 armeabi-v7a / x86_64。
+            // 三个内核 AAR 均包含 arm64-v8a / armeabi-v7a / x86_64；每个 ABI 一个 APK，不做 universal，
+            // 也不按需下载内核（内核 so 全部随 APK 打包）。
             include("arm64-v8a", "armeabi-v7a", "x86_64")
             isUniversalApk = false
         }
@@ -139,6 +146,9 @@ dependencies {
 
     // sing-box 1.14.11 官方 libcore（gomobile AAR），见 app/libs/README.md 与 scripts/build-libbox.sh
     implementation(files("libs/libbox.aar"))
+    // Mihomo 1.19.0 / Xray 26.9.30（gomobile AAR），见 app/libs/README.md 与对应 scripts/build-*.sh
+    implementation(files("libs/libmihomo.aar"))
+    implementation(files("libs/libxray.aar"))
 
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.activity:activity-compose:1.13.1")

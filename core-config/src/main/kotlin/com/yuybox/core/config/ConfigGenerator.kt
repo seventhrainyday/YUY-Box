@@ -21,6 +21,11 @@ import com.yuybox.core.model.RuleSetKind
 import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.ServiceMode
+import com.yuybox.core.model.isPositiveDuration
+import com.yuybox.core.model.normalizeHopInterval
+import java.net.InetAddress
+import java.net.URI
+import java.util.Base64
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -31,7 +36,6 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import java.io.File
-import java.net.InetAddress
 
 /**
  * sing-box 1.14.11 配置生成器。
@@ -81,11 +85,41 @@ private class Generator(private val request: ConfigRequest) {
         val defaultTag: String?,
     )
 
+    private enum class ChainHopKind { PROFILE, GROUP }
+
+    /** 展平前的链跳：节点 id 或分组 id，[path] 指向 members 中原始位置。 */
+    private data class ChainHopDescriptor(
+        val kind: ChainHopKind,
+        val id: String,
+        val path: String,
+    )
+
+    /** 展平后的链跳：节点跳是独立合成出站（[tag]），分组跳直接复用分组出站 tag。 */
+    private data class BuiltChainHop(
+        val kind: ChainHopKind,
+        val id: String,
+        val tag: String,
+        /** 仅节点跳使用：合成出站的 detour 目标（首跳为 null）。 */
+        val detourTag: String?,
+    )
+
+    private data class BuiltChain(
+        val group: ProxyGroup,
+        val hops: List<BuiltChainHop>,
+        val hopTags: List<String>,
+        val lastTag: String,
+    )
+
     private val generatedProfiles = LinkedHashMap<String, BuiltProfile>()
     private val failedProfiles = LinkedHashMap<String, ConfigMessage>()
     private val generatedGroups = LinkedHashMap<String, BuiltGroup>()
+    private val generatedChains = LinkedHashMap<String, BuiltChain>()
+    private val chainOutbounds = LinkedHashMap<String, JsonObject>()
+    private val failedChains = HashSet<String>()
     private var selected: ProxyProfile? = null
     private var selectedIndex: Int = -1
+    /** 选中项是 CHAIN 组 id 时的链组 id（不是节点）。 */
+    private var selectedChainId: String? = null
     private var finalTag: String = ""
     private var finalGroupId: String? = null
 
@@ -127,6 +161,7 @@ private class Generator(private val request: ConfigRequest) {
     fun build(): ConfigResult {
         indexEntities()
         validateSettings()
+        validateGroups()
         resolveSelection()
 
         val hardReferencedIds = LinkedHashSet<String>()
@@ -137,12 +172,24 @@ private class Generator(private val request: ConfigRequest) {
                 if (OutboundRefs.isProfile(rule.outbound)) hardReferencedIds += OutboundRefs.profileId(rule.outbound)
             }
         }
+        // 被选中或被规则引用的链整链都是硬引用：任何一跳失效、成环、重复都必须报错，
+        // 并且该链的节点跳也视为硬引用，节点自身校验失败时不能降级为警告。
+        val hardChainIds = collectHardChainIds()
+        for (chainId in hardChainIds) collectChainProfileIds(chainId, HashSet(), hardReferencedIds)
 
         validateAllProfiles(hardReferencedIds)
         resolveDetours(hardReferencedIds)
         buildGeneratedProfiles(hardReferencedIds)
         resolveFinalTag()
         buildGroups()
+        buildChains(hardChainIds)
+        if (selectedChainId != null) {
+            val built = generatedChains[selectedChainId]
+            if (built != null) {
+                finalTag = built.lastTag
+                finalGroupId = built.group.id
+            }
+        }
         val routeRules = if (isRuleMode) buildRouteRules() else emptyList()
         // 先生成规则 JSON：这一步会登记路由规则用到的规则集（与 DNS 规则共用 usedRuleSets）。
         val ruleJsons = buildRuleJsons(routeRules)
@@ -185,9 +232,11 @@ private class Generator(private val request: ConfigRequest) {
             json = json,
             warnings = warnings.values.toList(),
             profileTags = generatedProfiles.mapValues { it.value.tag },
-            groupTags = generatedGroups.mapValues { it.value.tag },
+            groupTags = generatedGroups.mapValues { it.value.tag } +
+                generatedChains.mapValues { it.value.lastTag },
             finalTag = finalTag,
             ruleSetFiles = ruleSetFiles,
+            chainHopTags = generatedChains.mapValues { it.value.hopTags },
         )
     }
 
@@ -239,6 +288,45 @@ private class Generator(private val request: ConfigRequest) {
                 "在设置里填写局域网用户名与密码，或关闭局域网共享",
             )
         }
+        if (settings.testUrl.isNotBlank() && !isValidHttpUrl(settings.testUrl)) {
+            addError(
+                "INVALID_FIELD",
+                "settings.testUrl",
+                "全局测速地址必须是 http:// 或 https:// 开头的完整地址",
+                "示例：https://www.gstatic.com/generate_204",
+            )
+        }
+    }
+
+    private fun validateGroups() {
+        for ((index, group) in groups.withIndex()) {
+            if (group.type != GroupType.URL_TEST) continue
+            val path = groupPath(index)
+            if (group.testIntervalSeconds < 10) {
+                addError(
+                    "INVALID_FIELD",
+                    "$path.testIntervalSeconds",
+                    "URL 测速间隔不能小于 10 秒（当前 ${group.testIntervalSeconds}）",
+                    "建议 60 到 300 秒",
+                )
+            }
+            if (group.toleranceMs < 0) {
+                addError(
+                    "INVALID_FIELD",
+                    "$path.toleranceMs",
+                    "URL 测速容差不能为负数",
+                    "填写 0 或更大的毫秒数",
+                )
+            }
+            if (group.testUrl.isNotBlank() && !isValidHttpUrl(group.testUrl)) {
+                addError(
+                    "INVALID_FIELD",
+                    "$path.testUrl",
+                    "测速 URL 必须是 http:// 或 https:// 开头的完整地址",
+                    "示例：https://www.gstatic.com/generate_204",
+                )
+            }
+        }
     }
 
     private fun resolveSelection() {
@@ -254,6 +342,12 @@ private class Generator(private val request: ConfigRequest) {
         }
         val index = profileIndexById[selectedId]
         if (index == null) {
+            val chain = selectedId.takeIf { id -> groupIndexById[id]?.let { groups[it].type == GroupType.CHAIN } == true }
+            if (chain != null) {
+                // 选中 CHAIN 组：默认出站由链展开结果决定（末跳合成 tag），节点校验留给链跳本身。
+                selectedChainId = chain
+                return
+            }
             addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点不存在（可能已被删除）", "重新选择一个节点")
             return
         }
@@ -263,6 +357,69 @@ private class Generator(private val request: ConfigRequest) {
         if (!profile.enabled) {
             addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点「${safeName(profile)}」已被禁用", "启用该节点或选择其他节点")
         }
+    }
+
+    /** 被选中或被启用规则引用的 CHAIN 组 id（整链硬引用）。 */
+    private fun collectHardChainIds(): Set<String> {
+        val result = LinkedHashSet<String>()
+        if (!isDirectMode) {
+            selectedChainId?.let { result += it }
+        }
+        if (isRuleMode) {
+            for (rule in rules) {
+                if (!rule.enabled) continue
+                if (OutboundRefs.isGroup(rule.outbound)) {
+                    val id = OutboundRefs.groupId(rule.outbound)
+                    if (groupIndexById[id]?.let { groups[it].type == GroupType.CHAIN } == true) result += id
+                }
+            }
+        }
+        return result
+    }
+
+    /** 递归收集链（及其嵌套 CHAIN 组）引用的节点 id，用于把链跳节点纳入硬引用。 */
+    private fun collectChainProfileIds(chainId: String, visiting: MutableSet<String>, out: MutableSet<String>) {
+        if (!visiting.add(chainId)) return
+        val group = groupIndexById[chainId]?.let { groups[it] } ?: return
+        if (group.type != GroupType.CHAIN) return
+        for (raw in group.members) {
+            val ref = parseChainMember(raw)
+            when {
+                ref == null -> Unit
+                ref.second == null -> out += ref.first
+                else -> {
+                    val nestedId = ref.first
+                    val nested = groupIndexById[nestedId]?.let { groups[it] }
+                    if (nested != null && nested.type == GroupType.CHAIN) {
+                        collectChainProfileIds(nestedId, visiting, out)
+                    }
+                }
+            }
+        }
+        visiting.remove(chainId)
+    }
+
+    /**
+     * 解析 CHAIN 组的一个 member：返回 (id, 分组类型)。
+     * 分组类型为 null 表示节点引用；非 null 表示按该类型引用的组（`group:` 前缀允许引用任意组）。
+     * 无法解析（如指向不存在的 `group:` 目标）返回 null，由调用方报 CHAIN_HOP_MISSING。
+     */
+    private fun parseChainMember(raw: String): Pair<String, GroupType?>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("profile:")) {
+            val id = OutboundRefs.profileId(trimmed)
+            if (id.isEmpty() || profileIndexById[id] == null) return null
+            return id to null
+        }
+        if (trimmed.startsWith("group:")) {
+            val id = OutboundRefs.groupId(trimmed)
+            val group = groupIndexById[id]?.let { groups[it] } ?: return null
+            return id to group.type
+        }
+        profileIndexById[trimmed]?.let { return trimmed to null }
+        groupIndexById[trimmed]?.let { return trimmed to groups[it].type }
+        return null
     }
 
     // ------------------------------------------------------------------ 节点校验
@@ -314,24 +471,157 @@ private class Generator(private val request: ConfigRequest) {
         fun require(key: String, label: String) {
             if (profile.field(key).isBlank()) err("MISSING_FIELD", "fields.$key", "缺少$label", "重新导入该节点或补全必填字段")
         }
+        fun checkUuidLabel(label: String) {
+            val value = profile.field(FieldKeys.UUID).trim()
+            if (value.isNotEmpty() && !UUID_REGEX.matches(value)) {
+                err("INVALID_FIELD", "fields.${FieldKeys.UUID}", "$label 的 UUID 格式非法", "应为 8-4-4-4-12 十六进制 UUID")
+            }
+        }
+        fun checkBoolean(key: String) {
+            val raw = profile.field(key).trim()
+            if (raw.isNotEmpty() && parseStrictBoolean(raw) == null) {
+                err("INVALID_FIELD", "fields.$key", "$key 必须是布尔值", "可用值：true、false、1、0")
+            }
+        }
+        fun checkBandwidth(key: String, label: String) {
+            val raw = profile.field(key).trim()
+            if (raw.isEmpty()) return
+            val value = raw.toIntOrNull()
+            if (value == null || value <= 0) {
+                err("INVALID_FIELD", "fields.$key", "$label 必须是正整数（Mbps）", "填写正整数，如 100")
+            }
+        }
+        fun checkHopInterval() {
+            val raw = profile.field(FieldKeys.HOP_INTERVAL).trim()
+            if (raw.isEmpty()) return
+            val normalized = normalizeHopInterval(raw)
+            if (normalized == null || !isPositiveDuration(normalized)) {
+                err("INVALID_FIELD", "fields.${FieldKeys.HOP_INTERVAL}", "hopInterval 格式非法", "示例：30s、500ms、2m；纯数字按秒处理")
+            } else if (profile.field(FieldKeys.SERVER_PORTS).isBlank()) {
+                err(
+                    "MISSING_FIELD",
+                    "fields.${FieldKeys.SERVER_PORTS}",
+                    "设置了 hopInterval 但缺少 serverPorts，端口跳跃无法生效",
+                    "填写 serverPorts（如 20000-30000），或清空 hopInterval",
+                )
+            }
+        }
+        fun checkKey32(key: String, label: String) {
+            val raw = profile.field(key).trim()
+            if (raw.isEmpty()) return
+            if (decodeBase64Lenient(raw)?.size != 32) {
+                err("INVALID_FIELD", "fields.$key", "$label 必须是 base64 编码的 32 字节密钥")
+            }
+        }
+
+        BOOLEAN_FIELD_KEYS.forEach { checkBoolean(it) }
+
+        val fingerprint = profile.field(FieldKeys.FINGERPRINT).trim()
+        if (fingerprint.isNotEmpty() && fingerprint.lowercase() !in UTLS_FINGERPRINTS) {
+            err(
+                "INVALID_FIELD",
+                "fields.${FieldKeys.FINGERPRINT}",
+                "uTLS 指纹不受支持",
+                "可用值：${UTLS_FINGERPRINTS.sorted().joinToString("、")}",
+            )
+        }
+        val certPin = profile.field(FieldKeys.CERT_PIN_SHA256).trim()
+        if (certPin.isNotEmpty()) {
+            if (!Protocols.supportsTls(type)) {
+                err("INVALID_FIELD", "fields.${FieldKeys.CERT_PIN_SHA256}", "该协议不支持证书 pin (certPinSha256)", "清空该字段或改用 TLS 协议")
+            } else if (!isTlsActiveForPin(profile, type)) {
+                err("INVALID_FIELD", "fields.${FieldKeys.CERT_PIN_SHA256}", "当前未启用 TLS，证书 pin 不会生效", "启用 TLS 或清空该字段")
+            } else if (!isValidCertPinList(certPin)) {
+                err(
+                    "INVALID_FIELD",
+                    "fields.${FieldKeys.CERT_PIN_SHA256}",
+                    "certPinSha256 必须是 base64 编码的 32 字节 SHA-256 公钥 pin（多个用逗号分隔）",
+                    "重新导入链接或清空该字段",
+                )
+            }
+        }
+        val echConfig = profile.field(FieldKeys.ECH_CONFIG).trim()
+        if (echConfig.isNotEmpty() && !isValidEchConfig(echConfig)) {
+            err(
+                "INVALID_FIELD",
+                "fields.${FieldKeys.ECH_CONFIG}",
+                "ECH 配置必须是 base64 或 ECH CONFIGS PEM 格式",
+                "检查是否粘贴了完整配置",
+            )
+        }
+        val publicKey = profile.field(FieldKeys.PUBLIC_KEY).trim()
+        val shortId = profile.field(FieldKeys.SHORT_ID).trim()
+        val reality = profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true)
+        if ((reality || publicKey.isNotEmpty()) && publicKey.isNotEmpty() &&
+            decodeBase64Lenient(publicKey)?.size != 32
+        ) {
+            err(
+                "INVALID_FIELD",
+                "fields.${FieldKeys.PUBLIC_KEY}",
+                "Reality 公钥必须是 32 字节的 X25519 公钥（base64 或 base64url）",
+                "重新导入链接或补全公钥",
+            )
+        }
+        if (shortId.isNotEmpty() && (!SHORT_ID_REGEX.matches(shortId) || shortId.length % 2 != 0)) {
+            err(
+                "INVALID_FIELD",
+                "fields.${FieldKeys.SHORT_ID}",
+                "Reality shortId 必须是 1 到 16 位、偶数长度的十六进制字符串",
+                "示例：0123abcd",
+            )
+        }
+
         when (type) {
             Protocols.SHADOWSOCKS -> {
                 require(FieldKeys.METHOD, "加密方式 (method)")
                 require(FieldKeys.PASSWORD, "密码")
+                val method = profile.field(FieldKeys.METHOD).trim().lowercase()
+                if (method.isNotEmpty() && method !in SS_METHODS) {
+                    err(
+                        "INVALID_FIELD",
+                        "fields.${FieldKeys.METHOD}",
+                        "Shadowsocks 加密方式不受支持",
+                        "可用值：aes-256-gcm、chacha20-ietf-poly1305、2022-blake3-* 等 sing-box 支持的方式",
+                    )
+                }
+                val keyBytes = SS_2022_KEY_BYTES[method]
+                val password = profile.field(FieldKeys.PASSWORD)
+                if (keyBytes != null && password.isNotEmpty()) {
+                    val decoded = decodeBase64Lenient(password)
+                    if (decoded == null || decoded.size != keyBytes) {
+                        err(
+                            "INVALID_FIELD",
+                            "fields.${FieldKeys.PASSWORD}",
+                            "Shadowsocks 2022 密码必须是 base64 编码的 $keyBytes 字节密钥",
+                            "重新导入该节点或补全正确密钥",
+                        )
+                    }
+                }
             }
             Protocols.VMESS -> {
                 require(FieldKeys.UUID, "UUID")
-                val cipher = profile.field("cipher").ifBlank { profile.field(FieldKeys.SECURITY) }
-                if (cipher.isNotBlank() && cipher.lowercase() !in VMESS_SECURITY) {
+                checkUuidLabel("VMess")
+                // cipher（VMess 加密）与 security（传输安全 tls/reality/none）是不同字段：
+                // Clash 解析会把 security=tls 存进 fields.security。只有显式 cipher 字段非法才报错；
+                // 无 cipher 时，security 仅在是合法 VMess 加密方式时才作为 cipher 回退，tls/reality 按 auto。
+                val explicitCipher = profile.field("cipher").trim()
+                if (explicitCipher.isNotEmpty() && explicitCipher.lowercase() !in VMESS_SECURITY) {
                     err("INVALID_FIELD", "fields.cipher", "VMess 加密方式不受支持", "可用值：auto、none、zero、aes-128-gcm、chacha20-poly1305、aes-128-cfb")
                 }
-                val security = profile.field(FieldKeys.SECURITY)
-                if (security.isNotBlank() && security.lowercase() !in VMESS_SECURITY && security.lowercase() !in setOf("tls", "none")) {
-                    err("INVALID_FIELD", "fields.${FieldKeys.SECURITY}", "VMess 传输安全字段不支持", "可用值：tls / none / auto")
+        val security = profile.field(FieldKeys.SECURITY).trim()
+        val securityLower = security.lowercase()
+        // security 是传输安全（tls/reality/none）或遗留的 VMess cipher 值；两者都允许。
+        if (securityLower.isNotEmpty() && securityLower !in VMESS_SECURITY && securityLower !in VMESS_TRANSPORT_SECURITY) {
+            err("INVALID_FIELD", "fields.${FieldKeys.SECURITY}", "VMess 传输安全字段不支持", "可用值：tls / none / reality / auto")
+        }
+                val alterId = profile.field(FieldKeys.ALTER_ID).trim()
+                if (alterId.isNotEmpty() && (alterId.toIntOrNull()?.let { it in 0..65535 } != true)) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.ALTER_ID}", "VMess alterId 必须是 0 到 65535 的整数", "通常填 0")
                 }
             }
             Protocols.VLESS -> {
                 require(FieldKeys.UUID, "UUID")
+                checkUuidLabel("VLESS")
                 val flow = profile.field(FieldKeys.FLOW)
                 if (flow.isNotBlank() && flow != "xtls-rprx-vision") {
                     err("INVALID_FIELD", "fields.${FieldKeys.FLOW}", "VLESS flow 不受支持", "仅支持 xtls-rprx-vision（或留空）")
@@ -342,6 +632,9 @@ private class Generator(private val request: ConfigRequest) {
                 if (profile.field(FieldKeys.PASSWORD).isBlank() && profile.field(FieldKeys.AUTH).isBlank()) {
                     err("MISSING_FIELD", "fields.${FieldKeys.PASSWORD}", "缺少认证密码 (auth/auth_str)")
                 }
+                checkBandwidth(FieldKeys.UP_MBPS, "Hysteria 上行带宽")
+                checkBandwidth(FieldKeys.DOWN_MBPS, "Hysteria 下行带宽")
+                checkHopInterval()
                 validateServerPorts(profile, path, out)
             }
             Protocols.HYSTERIA2 -> {
@@ -349,15 +642,37 @@ private class Generator(private val request: ConfigRequest) {
                 if (profile.field(FieldKeys.OBFS).isNotBlank() && profile.field(FieldKeys.OBFS_PASSWORD).isBlank()) {
                     err("MISSING_FIELD", "fields.${FieldKeys.OBFS_PASSWORD}", "启用了 obfs 但缺少 obfs 密码")
                 }
+                checkBandwidth(FieldKeys.UP_MBPS, "Hysteria2 上行带宽")
+                checkBandwidth(FieldKeys.DOWN_MBPS, "Hysteria2 下行带宽")
+                checkHopInterval()
                 validateServerPorts(profile, path, out)
             }
             Protocols.TUIC -> {
                 require(FieldKeys.UUID, "UUID")
+                checkUuidLabel("TUIC")
                 require(FieldKeys.PASSWORD, "密码")
+                val congestion = profile.field(FieldKeys.CONGESTION_CONTROL).trim()
+                if (congestion.isNotEmpty() && congestion.lowercase() !in TUIC_CONGESTION_CONTROL) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.CONGESTION_CONTROL}", "TUIC 拥塞控制算法不受支持", "可用值：cubic、new_reno、bbr")
+                }
+                val relayMode = profile.field(FieldKeys.UDP_RELAY_MODE).trim()
+                if (relayMode.isNotEmpty() && relayMode.lowercase() !in TUIC_UDP_RELAY_MODES) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.UDP_RELAY_MODE}", "TUIC UDP 转发模式不受支持", "可用值：native、quic")
+                }
+                val heartbeat = profile.field(FieldKeys.HEARTBEAT).trim()
+                if (heartbeat.isNotEmpty()) {
+                    val normalized = normalizeHopInterval(heartbeat)
+                    if (normalized == null || !isPositiveDuration(normalized)) {
+                        err("INVALID_FIELD", "fields.${FieldKeys.HEARTBEAT}", "TUIC heartbeat 必须是正的时间间隔", "示例：10s；纯数字按秒处理")
+                    }
+                }
             }
             Protocols.WIREGUARD -> {
                 require(FieldKeys.PRIVATE_KEY, "WireGuard 私钥")
                 require(FieldKeys.PEER_PUBLIC_KEY, "对端公钥")
+                checkKey32(FieldKeys.PRIVATE_KEY, "WireGuard 私钥")
+                checkKey32(FieldKeys.PEER_PUBLIC_KEY, "WireGuard 对端公钥")
+                checkKey32(FieldKeys.PRE_SHARED_KEY, "WireGuard 预共享密钥")
                 val addresses = splitValues(profile.field(FieldKeys.LOCAL_ADDRESS))
                 if (addresses.isEmpty()) {
                     err("MISSING_FIELD", "fields.${FieldKeys.LOCAL_ADDRESS}", "缺少本地地址 (address)")
@@ -369,8 +684,12 @@ private class Generator(private val request: ConfigRequest) {
                     err("INVALID_MTU", "fields.${FieldKeys.MTU}", "WireGuard MTU 必须在 576 到 65535 之间")
                 }
                 val reserved = splitValues(profile.field(FieldKeys.RESERVED))
-                if (reserved.isNotEmpty() && reserved.any { (it.toIntOrNull() ?: -1) !in 0..255 }) {
-                    err("INVALID_FIELD", "fields.${FieldKeys.RESERVED}", "reserved 必须是 0 到 255 的整数，用逗号分隔")
+                if (reserved.isNotEmpty() && (reserved.size != 3 || reserved.any { (it.toIntOrNull() ?: -1) !in 0..255 })) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.RESERVED}", "reserved 必须是 3 个 0 到 255 的整数，用逗号分隔")
+                }
+                val keepalive = profile.field(FieldKeys.PERSISTENT_KEEPALIVE).trim()
+                if (keepalive.isNotEmpty() && (keepalive.toIntOrNull()?.let { it in 0..65535 } != true)) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.PERSISTENT_KEEPALIVE}", "persistentKeepalive 必须是 0 到 65535 的整数（秒）")
                 }
             }
             Protocols.ANYTLS -> require(FieldKeys.PASSWORD, "密码")
@@ -383,6 +702,14 @@ private class Generator(private val request: ConfigRequest) {
                 if (profile.field(FieldKeys.PASSWORD).isBlank() && profile.field(FieldKeys.SSH_PRIVATE_KEY).isBlank()) {
                     err("MISSING_FIELD", "fields.${FieldKeys.PASSWORD}", "SSH 需要密码或私钥")
                 }
+                val hostKey = profile.field(FieldKeys.HOST_KEY).trim()
+                if (hostKey.isNotEmpty() && !isValidSshHostKey(hostKey)) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.HOST_KEY}", "SSH hostKey 必须是合法的公钥（如 ssh-ed25519 AAAA...）")
+                }
+                val clientVersion = profile.field(FieldKeys.CLIENT_VERSION).trim()
+                if (clientVersion.isNotEmpty() && !isValidSshClientVersion(clientVersion)) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.CLIENT_VERSION}", "SSH clientVersion 必须是单行、不含空白的版本字符串")
+                }
             }
             Protocols.HTTP -> {
                 val headers = profile.field(FieldKeys.EXTRA_HEADERS)
@@ -390,14 +717,21 @@ private class Generator(private val request: ConfigRequest) {
                     for (line in headers.lines()) {
                         val trimmed = line.trim()
                         if (trimmed.isEmpty()) continue
-                        if (!trimmed.contains(':')) {
-                            err("INVALID_FIELD", "fields.${FieldKeys.EXTRA_HEADERS}", "extraHeaders 每行必须是 Header: value 格式")
+                        val idx = trimmed.indexOf(':')
+                        val name = if (idx > 0) trimmed.substring(0, idx) else ""
+                        if (idx <= 0 || !HTTP_HEADER_NAME_REGEX.matches(name)) {
+                            err("INVALID_FIELD", "fields.${FieldKeys.EXTRA_HEADERS}", "extraHeaders 每行必须是合法的 Header: value（Header 名只能使用 RFC 7230 token 字符）")
                             break
                         }
                     }
                 }
             }
-            Protocols.SOCKS -> Unit
+            Protocols.SOCKS -> {
+                val version = profile.field(FieldKeys.SOCKS_VERSION).trim().lowercase()
+                if (version.isNotEmpty() && version !in SOCKS_VERSIONS) {
+                    err("INVALID_FIELD", "fields.${FieldKeys.SOCKS_VERSION}", "SOCKS 版本不受支持", "可用值：4、4a、5")
+                }
+            }
         }
 
         if (type in V2RAY_TRANSPORT_PROTOCOLS) {
@@ -427,8 +761,7 @@ private class Generator(private val request: ConfigRequest) {
             err("INVALID_FIELD", "fields.${FieldKeys.MUX}", "多路复用协议不受支持", "可用值：smux、yamux、h2mux")
         }
 
-        val reality = profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true)
-        if (reality && profile.field(FieldKeys.PUBLIC_KEY).isBlank()) {
+        if (reality && publicKey.isEmpty()) {
             err("MISSING_FIELD", "fields.${FieldKeys.PUBLIC_KEY}", "Reality 需要公钥 (publicKey)", "重新导入链接或补全公钥")
         }
         if (profile.fieldBool(FieldKeys.UDP_OVER_TCP)) {
@@ -629,6 +962,18 @@ private class Generator(private val request: ConfigRequest) {
                 "选中节点所属的分组不存在，已按未分组节点处理",
             )
         }
+        if (group != null && group.type == GroupType.CHAIN) {
+            // CHAIN 组的有序跳在 group.members 中，节点 groupId 不表示链成员；
+            // 若按节点选中而 groupId 指向 CHAIN 组，旧逻辑会生成不存在的 g_<chainId> 出站（fail-open/悬空）。
+            // 必须明确报错：链只能通过 selectedProfileId = 链组 id 选中。
+            addError(
+                "CHAIN_SELECTED_BY_MEMBER",
+                profilePath(selectedIndex) + ".groupId",
+                "选中节点「${safeName(sel)}」的所属分组指向链式分组「${safeName(group.name)}」（链式组），但链式组的跳在 members 中，不能用节点 groupId 归属",
+                "请直接选中该链式组的 id（或从链式构建器「设为当前链路」），或把该节点的 groupId 改为普通分组/留空",
+            )
+            return
+        }
         if (group != null && group.type != GroupType.FOLDER) {
             finalGroupId = group.id
             finalTag = groupTag(group.id)
@@ -687,6 +1032,314 @@ private class Generator(private val request: ConfigRequest) {
         }
     }
 
+    // ------------------------------------------------------------------ 链式组展开
+    /**
+     * 展开所有 CHAIN 组为显式出站链：
+     * - 节点跳：生成独立合成出站（tag = ChainTags.hopTag(groupId, index)），不修改原节点自身出站；
+     *   首跳无 detour，之后每跳 detour 指向前一跳 tag；链组对外 tag = 末跳 tag。
+     * - 组跳（SELECTOR / URL_TEST / 嵌套 CHAIN）：只能作为首跳，后续跳的 detour 指向该组出站 tag。
+     *   分组出站不支持 detour，因此放在中间/末尾会静默跳过前一跳，必须报 CHAIN_HOP_UNSUPPORTED。
+     * - 被选中或被规则引用的链是硬引用：任一问题均为 error；未被引用的坏链以 warning 报告并跳过。
+     */
+    private fun buildChains(hardChainIds: Set<String>) {
+        val hardClosure = LinkedHashSet<String>()
+        fun addClosure(chainId: String) {
+            if (!hardClosure.add(chainId)) return
+            val group = groupIndexById[chainId]?.let { groups[it] } ?: return
+            if (group.type != GroupType.CHAIN) return
+            for (raw in group.members) {
+                val ref = parseChainMember(raw) ?: continue
+                if (ref.second == GroupType.CHAIN) addClosure(ref.first)
+            }
+        }
+        hardChainIds.forEach(::addClosure)
+        val building = LinkedHashSet<String>()
+        for ((index, group) in groups.withIndex()) {
+            if (group.type != GroupType.CHAIN) continue
+            buildChainGroup(index, hardClosure, building)
+        }
+    }
+
+    private fun buildChainGroup(index: Int, hardChainIds: Set<String>, building: MutableSet<String>): Boolean {
+        val group = groups[index]
+        val gid = group.id
+        if (generatedChains.containsKey(gid)) return true
+        if (gid in failedChains) return false
+        if (!building.add(gid)) return false
+        val hard = gid in hardChainIds
+        val path = groupPath(index)
+        val problems = ArrayList<ConfigMessage>()
+        fun problem(code: String, at: String, message: String, hint: String = "") {
+            problems += ConfigMessage(code, at, message, hint)
+        }
+        fun fail(): Boolean {
+            building.remove(gid)
+            failedChains += gid
+            if (hard) {
+                problems.forEach { addError(it.code, it.path, it.message, it.hint) }
+            } else {
+                problems.forEach { addWarning(it.code, it.path, it.message, it.hint) }
+                addWarning(
+                    "CHAIN_SKIPPED",
+                    path,
+                    "链式组「${safeName(group.name)}」不可用，已跳过：${problems.firstOrNull()?.message ?: "配置无效"}",
+                    "修复该链的跳配置后重新生成",
+                )
+            }
+            return false
+        }
+
+        val members = group.members
+        if (members.isEmpty()) {
+            problem(
+                "CHAIN_EMPTY",
+                "$path.members",
+                "链式组「${safeName(group.name)}」没有任何跳",
+                "在链式构建器中添加至少两个节点跳（首跳→末跳）",
+            )
+            return fail()
+        }
+
+        // 直接节点跳的位置表：用于判断节点自带 detour 是否与链顺序形成合并环
+        // （detour 指向自身或后面的跳 = 环；指向前面的跳 = 与链同向，仍属冲突但不成环）。
+        val hopNodePositions = HashMap<String, Int>()
+        members.forEachIndexed { j, raw ->
+            val ref = parseChainMember(raw) ?: return@forEachIndexed
+            if (ref.second == null) hopNodePositions.putIfAbsent(ref.first, j)
+        }
+        val descriptors = ArrayList<ChainHopDescriptor>()
+        val seenHops = HashMap<String, Int>()
+        for ((j, raw) in members.withIndex()) {
+            val mpath = "$path.members[$j]"
+            if (raw.isBlank()) {
+                problem("CHAIN_HOP_MISSING", mpath, "链式组的第 ${j + 1} 跳为空", "删除空项或选择一个节点/分组")
+                continue
+            }
+            val ref = parseChainMember(raw)
+            if (ref == null) {
+                problem("CHAIN_HOP_MISSING", mpath, "第 ${j + 1} 跳引用的节点或分组不存在（可能已被删除）", "重新选择该跳或删除它")
+                continue
+            }
+            val (refId, groupType) = ref
+            val key = if (groupType == null) "p:$refId" else "g:$refId"
+            val firstSeen = seenHops.putIfAbsent(key, j)
+            if (firstSeen != null) {
+                problem(
+                    "CHAIN_DUPLICATE_HOP",
+                    mpath,
+                    "第 ${j + 1} 跳与第 ${firstSeen + 1} 跳重复引用同一${if (groupType == null) "节点" else "分组"}",
+                    "链中每个节点/分组只能出现一次",
+                )
+            }
+            if (groupType != null && refId == gid) {
+                problem("CHAIN_SELF_REFERENCE", mpath, "链式组「${safeName(group.name)}」引用了自身", "移除指向自身的跳")
+                continue
+            }
+            if (groupType == null) {
+                val pIndex = profileIndexById[refId] ?: continue
+                val profile = profiles[pIndex]
+                if (!profile.detourProfileId.isNullOrBlank()) {
+                    problem(
+                        "CHAIN_HOP_DETOUR_CONFLICT",
+                        mpath,
+                        "节点「${safeName(profile)}」自带链式代理（先经由另一节点），不能同时作为链式组的一跳",
+                        "移除该节点的「先经由」设置，或把它从链式组中移除",
+                    )
+                    val laterHopIds = hopNodePositions.filterValues { it >= j }.keys
+                    if (detourChainHits(profile.id, laterHopIds)) {
+                        problem(
+                            "CHAIN_CYCLE",
+                            mpath,
+                            "节点「${safeName(profile)}」的链式代理与链式组的跳形成环",
+                            "移除该节点的「先经由」设置或调整链式组的跳顺序",
+                        )
+                    }
+                    continue
+                }
+                if (!profile.enabled) {
+                    problem("CHAIN_HOP_DISABLED", mpath, "第 ${j + 1} 跳节点「${safeName(profile)}」已被禁用", "启用该节点或从链中移除")
+                    continue
+                }
+                if (!profile.unsupportedReason.isNullOrBlank()) {
+                    problem(
+                        "CHAIN_HOP_UNSUPPORTED",
+                        mpath,
+                        "第 ${j + 1} 跳节点「${safeName(profile)}」不受支持：${safeName(profile.unsupportedReason.orEmpty())}",
+                        "改用兼容协议的节点，或从链中移除",
+                    )
+                    continue
+                }
+                if (Protocols.isEndpoint(profile.type.lowercase())) {
+                    problem(
+                        "CHAIN_HOP_UNSUPPORTED",
+                        mpath,
+                        "第 ${j + 1} 跳节点「${safeName(profile)}」是 endpoint 类型（如 WireGuard），不支持作为链式跳",
+                        "改用普通出站节点，或从链中移除",
+                    )
+                    continue
+                }
+                if (failedProfiles.containsKey(refId) || !generatedProfiles.containsKey(refId)) {
+                    val detail = failedProfiles[refId]?.message?.let { "：$it" } ?: ""
+                    problem(
+                        "CHAIN_HOP_INVALID",
+                        mpath,
+                        "第 ${j + 1} 跳节点「${safeName(profile)}」无法生成配置$detail",
+                        "修正该节点（检查协议/服务器/端口等字段）或从链中移除",
+                    )
+                    continue
+                }
+                descriptors += ChainHopDescriptor(ChainHopKind.PROFILE, refId, mpath)
+            } else {
+                val gIndex = groupIndexById[refId] ?: continue
+                val hopGroup = groups[gIndex]
+                when (groupType) {
+                    GroupType.FOLDER -> {
+                        problem(
+                            "CHAIN_HOP_UNSUPPORTED",
+                            mpath,
+                            "分组「${safeName(hopGroup.name)}」是普通文件夹，不能作为链式跳",
+                            "改为选择组/自动测速组，或直接选择其中的节点",
+                        )
+                        continue
+                    }
+                    GroupType.CHAIN -> {
+                        if (refId in building) {
+                            problem(
+                                "CHAIN_CYCLE",
+                                mpath,
+                                "嵌套链式组「${safeName(hopGroup.name)}」形成环",
+                                "调整嵌套链式组的引用，避免互相引用",
+                            )
+                            continue
+                        }
+                        val nestedOk = buildChainGroup(gIndex, hardChainIds, building)
+                        if (!nestedOk) {
+                            problem(
+                                "CHAIN_HOP_INVALID",
+                                mpath,
+                                "嵌套链式组「${safeName(hopGroup.name)}」不可用",
+                                "修复嵌套链式组，或从当前链中移除",
+                            )
+                            continue
+                        }
+                        if (j != 0) {
+                            problem(
+                                "CHAIN_HOP_UNSUPPORTED",
+                                mpath,
+                                "链式组「${safeName(hopGroup.name)}」只能作为首跳（作为后续跳的 detour 目标）",
+                                "把分组跳移到首跳，或改为选择具体节点",
+                            )
+                            continue
+                        }
+                        descriptors += ChainHopDescriptor(ChainHopKind.GROUP, refId, mpath)
+                    }
+                    GroupType.SELECTOR, GroupType.URL_TEST -> {
+                        if (j != 0) {
+                            problem(
+                                "CHAIN_HOP_UNSUPPORTED",
+                                mpath,
+                                "分组「${safeName(hopGroup.name)}」只能作为首跳（作为后续跳的 detour 目标）",
+                                "把分组跳移到首跳，或改为选择具体节点",
+                            )
+                            continue
+                        }
+                        if (!generatedGroups.containsKey(refId)) {
+                            problem(
+                                "CHAIN_HOP_INVALID",
+                                mpath,
+                                "分组「${safeName(hopGroup.name)}」没有可用成员，不能作为链式跳",
+                                "向该分组添加可用节点，或从链中移除",
+                            )
+                            continue
+                        }
+                        descriptors += ChainHopDescriptor(ChainHopKind.GROUP, refId, mpath)
+                    }
+                }
+            }
+        }
+
+        if (problems.isEmpty() && descriptors.size < 2) {
+            problem(
+                "CHAIN_TOO_SHORT",
+                "$path.members",
+                "链式组「${safeName(group.name)}」至少需要 2 跳（首跳和末跳）",
+                "再添加一个节点跳",
+            )
+        }
+        if (problems.isNotEmpty()) return fail()
+
+        val hops = ArrayList<BuiltChainHop>()
+        val hopTags = ArrayList<String>()
+        var previousTag: String? = null
+        for ((j, desc) in descriptors.withIndex()) {
+            val tag: String
+            if (desc.kind == ChainHopKind.PROFILE) {
+                tag = ChainTags.hopTag(gid, j)
+                val existingProfileTag = generatedProfiles.values.firstOrNull { it.tag == tag }
+                if (tag in RESERVED_TAGS || existingProfileTag != null ||
+                    generatedGroups.values.any { it.tag == tag } || chainOutbounds.containsKey(tag)
+                ) {
+                    problem(
+                        "CHAIN_DUPLICATE_HOP",
+                        desc.path,
+                        "链跳合成出站 tag「$tag」与已有出站冲突",
+                        "重新创建该链式组（id 规范化后可能与已有出站相同）",
+                    )
+                    break
+                }
+                val profile = profiles[profileIndexById.getValue(desc.id)]
+                val detourTag = previousTag
+                chainOutbounds[tag] = buildOutboundJson(profile, tag, detourTag)
+                hops += BuiltChainHop(ChainHopKind.PROFILE, desc.id, tag, detourTag)
+            } else {
+                val hopGroup = groups[groupIndexById.getValue(desc.id)]
+                val groupTagValue = if (hopGroup.type == GroupType.CHAIN) {
+                    generatedChains[desc.id]?.lastTag
+                } else {
+                    generatedGroups[desc.id]?.tag
+                }
+                if (groupTagValue == null) {
+                    problem(
+                        "CHAIN_HOP_INVALID",
+                        desc.path,
+                        "分组「${safeName(hopGroup.name)}」未能生成出站",
+                        "检查该分组的成员或重新生成配置",
+                    )
+                    break
+                }
+                tag = groupTagValue
+                hops += BuiltChainHop(ChainHopKind.GROUP, desc.id, tag, null)
+            }
+            hopTags += tag
+            previousTag = tag
+        }
+        if (problems.isNotEmpty()) {
+            // 回滚本链已生成的合成出站，避免留下孤儿出站。
+            hopTags.forEach { chainOutbounds.remove(it) }
+            return fail()
+        }
+        val lastTag = hops.lastOrNull()?.tag
+        if (lastTag == null) {
+            problem("CHAIN_EMPTY", "$path.members", "链式组「${safeName(group.name)}」没有任何可用的跳", "添加至少两个节点跳")
+            return fail()
+        }
+        generatedChains[gid] = BuiltChain(group = group, hops = hops, hopTags = hopTags, lastTag = lastTag)
+        building.remove(gid)
+        return true
+    }
+
+    /** 沿节点的 detour 链前进，是否命中 [targets] 或自身成环（链 + detour 合并环检测）。 */
+    private fun detourChainHits(startId: String, targets: Set<String>): Boolean {
+        var current = profiles.firstOrNull { it.id == startId }?.detourProfileId?.takeIf { it.isNotBlank() }
+        val seen = HashSet<String>()
+        while (current != null) {
+            if (current in targets) return true
+            if (!seen.add(current)) return true
+            current = profiles.firstOrNull { it.id == current }?.detourProfileId?.takeIf { it.isNotBlank() }
+        }
+        return false
+    }
+
     // ------------------------------------------------------------------ 路由规则
     private sealed interface RuleAction {
         data class Route(val outboundTag: String) : RuleAction
@@ -733,13 +1386,18 @@ private class Generator(private val request: ConfigRequest) {
                         null
                     }
                     group.type == GroupType.CHAIN -> {
-                        addError(
-                            "CHAIN_NOT_READY",
-                            "$path.outbound",
-                            "链式分组「${safeName(group.name)}」尚未展开为出站链",
-                            "在链式代理编辑器中选择可用的跳并重新生成配置",
-                        )
-                        null
+                        val built = generatedChains[id]
+                        if (built == null) {
+                            addError(
+                                "CHAIN_NOT_READY",
+                                "$path.outbound",
+                                "链式分组「${safeName(group.name)}」尚未展开为出站链",
+                                "在链式代理编辑器中选择可用的跳并重新生成配置",
+                            )
+                            null
+                        } else {
+                            RuleAction.Route(built.lastTag)
+                        }
                     }
                     group.type == GroupType.FOLDER -> {
                         addError(
@@ -1300,6 +1958,10 @@ private class Generator(private val request: ConfigRequest) {
         for (built in generatedGroups.values) {
             list += buildGroupOutbound(built)
         }
+        // CHAIN 组展开的合成出站（首跳→末跳），tag 统一由 ChainTags 生成。
+        for (outbound in chainOutbounds.values) {
+            list += outbound
+        }
         // 内部自动测速组：供 UI 触发全量 URL 测速并回传每个出站延迟
         val allTags = generatedProfiles.values.map { it.tag }
         if (allTags.isNotEmpty() && !isDirectMode) {
@@ -1338,9 +2000,15 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     private fun buildOutbound(built: BuiltProfile): JsonObject {
-        val profile = built.profile
+        return buildOutboundJson(
+            profile = built.profile,
+            tag = built.tag,
+            detourTag = built.detourTargetId?.let { generatedProfiles[it]?.tag },
+        )
+    }
+
+    private fun buildOutboundJson(profile: ProxyProfile, tag: String, detourTag: String?): JsonObject {
         val type = profile.type.lowercase()
-        val detourTag = built.detourTargetId?.let { generatedProfiles[it]?.tag }
         val host = profile.server.trim().removePrefix("[").removeSuffix("]")
         val commonDetour: (kotlinx.serialization.json.JsonObjectBuilder) -> Unit = { builder ->
             if (detourTag != null) builder.put("detour", detourTag)
@@ -1351,7 +2019,7 @@ private class Generator(private val request: ConfigRequest) {
             null
         }
         return buildJsonObject {
-            put("tag", built.tag)
+            put("tag", tag)
             if (type == Protocols.WIREGUARD) {
                 put("type", "wireguard")
                 val addresses = splitValues(profile.field(FieldKeys.LOCAL_ADDRESS)).map { normalizeCidr(it) }
@@ -1386,7 +2054,7 @@ private class Generator(private val request: ConfigRequest) {
             commonDetour(this)
             when (type) {
                 Protocols.SHADOWSOCKS -> {
-                    put("method", profile.field(FieldKeys.METHOD))
+                    put("method", profile.field(FieldKeys.METHOD).trim().lowercase())
                     put("password", profile.field(FieldKeys.PASSWORD))
                     if (profile.field(FieldKeys.PLUGIN).isNotBlank()) {
                         put("plugin", profile.field(FieldKeys.PLUGIN))
@@ -1397,9 +2065,7 @@ private class Generator(private val request: ConfigRequest) {
                 }
                 Protocols.VMESS -> {
                     put("uuid", profile.field(FieldKeys.UUID))
-                    val vmessCipher = profile.field("cipher").ifBlank { profile.field(FieldKeys.SECURITY) }
-                        .lowercase().takeIf { it in VMESS_SECURITY } ?: "auto"
-                    put("security", vmessCipher)
+                    put("security", vmessCipher(profile))
                     profile.field(FieldKeys.ALTER_ID).toIntOrNull()?.takeIf { it > 0 }?.let { put("alter_id", it) }
                     val tls = buildTlsObject(profile, path = "profiles[${profileIndexById[profile.id] ?: -1}]", enabled = v2rayTlsEnabled(profile))
                     if (tls != null) put("tls", tls)
@@ -1428,7 +2094,7 @@ private class Generator(private val request: ConfigRequest) {
                 Protocols.HYSTERIA -> {
                     if (serverPorts != null) {
                         putJsonArray("server_ports") { serverPorts.forEach { add(JsonPrimitive(it)) } }
-                        if (profile.field(FieldKeys.HOP_INTERVAL).isNotBlank()) put("hop_interval", profile.field(FieldKeys.HOP_INTERVAL))
+                        normalizeHopInterval(profile.field(FieldKeys.HOP_INTERVAL))?.let { put("hop_interval", it) }
                     }
                     val password = profile.field(FieldKeys.PASSWORD)
                     val auth = profile.field(FieldKeys.AUTH)
@@ -1441,7 +2107,7 @@ private class Generator(private val request: ConfigRequest) {
                 Protocols.HYSTERIA2 -> {
                     if (serverPorts != null) {
                         putJsonArray("server_ports") { serverPorts.forEach { add(JsonPrimitive(it)) } }
-                        if (profile.field(FieldKeys.HOP_INTERVAL).isNotBlank()) put("hop_interval", profile.field(FieldKeys.HOP_INTERVAL))
+                        normalizeHopInterval(profile.field(FieldKeys.HOP_INTERVAL))?.let { put("hop_interval", it) }
                     }
                     put("password", profile.field(FieldKeys.PASSWORD))
                     profile.field(FieldKeys.UP_MBPS).toIntOrNull()?.takeIf { it > 0 }?.let { put("up_mbps", it) }
@@ -1458,10 +2124,14 @@ private class Generator(private val request: ConfigRequest) {
                 Protocols.TUIC -> {
                     put("uuid", profile.field(FieldKeys.UUID))
                     put("password", profile.field(FieldKeys.PASSWORD))
-                    if (profile.field(FieldKeys.CONGESTION_CONTROL).isNotBlank()) put("congestion_control", profile.field(FieldKeys.CONGESTION_CONTROL))
-                    if (profile.field(FieldKeys.UDP_RELAY_MODE).isNotBlank()) put("udp_relay_mode", profile.field(FieldKeys.UDP_RELAY_MODE))
+                    profile.field(FieldKeys.CONGESTION_CONTROL).trim().takeIf { it.isNotBlank() }?.let {
+                        put("congestion_control", it.lowercase())
+                    }
+                    profile.field(FieldKeys.UDP_RELAY_MODE).trim().takeIf { it.isNotBlank() }?.let {
+                        put("udp_relay_mode", it.lowercase())
+                    }
                     if (profile.fieldBool(FieldKeys.ZERO_RTT)) put("zero_rtt_handshake", true)
-                    profile.field(FieldKeys.HEARTBEAT).takeIf { it.isNotBlank() }?.let { put("heartbeat", it) }
+                    normalizeHopInterval(profile.field(FieldKeys.HEARTBEAT))?.let { put("heartbeat", it) }
                     buildTlsObject(profile, path = "", enabled = true)?.let { put("tls", it) }
                 }
                 Protocols.ANYTLS -> {
@@ -1498,7 +2168,7 @@ private class Generator(private val request: ConfigRequest) {
                     profile.field(FieldKeys.CLIENT_VERSION).takeIf { it.isNotBlank() }?.let { put("client_version", it) }
                 }
                 Protocols.SOCKS -> {
-                    val version = profile.field(FieldKeys.SOCKS_VERSION).ifBlank { "5" }
+                    val version = profile.field(FieldKeys.SOCKS_VERSION).trim().lowercase().ifEmpty { "5" }
                     put("version", version)
                     profile.field(FieldKeys.USERNAME).takeIf { it.isNotBlank() }?.let { put("username", it) }
                     profile.field(FieldKeys.PASSWORD).takeIf { it.isNotBlank() }?.let { put("password", it) }
@@ -1525,11 +2195,34 @@ private class Generator(private val request: ConfigRequest) {
         return profile.fieldBool(FieldKeys.TLS) || security == "tls" || security == "reality" || profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
     }
 
+    /**
+     * VMess 加密方式（sing-box 出站 `security`）：
+     * - 显式 `cipher` 字段优先；
+     * - 没有 cipher 时，`fields.security` 只有在是合法 VMess 加密方式时才作为回退；
+     * - `security=tls/reality/none` 是传输安全，不是 cipher，按 `auto` 处理。
+     */
+    private fun vmessCipher(profile: ProxyProfile): String {
+        val explicitCipher = profile.field("cipher").trim().lowercase()
+        if (explicitCipher.isNotEmpty()) {
+            return explicitCipher.takeIf { it in VMESS_SECURITY } ?: "auto"
+        }
+        val security = profile.field(FieldKeys.SECURITY).trim().lowercase()
+        return security.takeIf { it in VMESS_SECURITY } ?: "auto"
+    }
+
+    /** 生成时是否会真正输出该协议的 TLS 对象；用于拦截“设置了证书 pin 但 TLS 未启用而被静默丢弃”。 */
+    private fun isTlsActiveForPin(profile: ProxyProfile, type: String): Boolean = when (type) {
+        Protocols.VMESS, Protocols.VLESS -> v2rayTlsEnabled(profile)
+        Protocols.TROJAN -> profile.field(FieldKeys.TLS).trim().lowercase() != "false"
+        Protocols.HTTP, Protocols.NAIVE -> profile.fieldBool(FieldKeys.TLS) || profile.fieldBool(FieldKeys.QUIC)
+        else -> Protocols.supportsTls(type)
+    }
+
     private fun buildTlsObject(profile: ProxyProfile, path: String, enabled: Boolean): JsonObject? {
         if (!enabled) return null
         val reality = profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true) ||
             profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
-        var fingerprint = profile.field(FieldKeys.FINGERPRINT)
+        var fingerprint = profile.field(FieldKeys.FINGERPRINT).trim().lowercase()
         if (reality && fingerprint.isBlank()) fingerprint = "chrome"
         val serverName = profile.field(FieldKeys.SNI).ifBlank {
             if (isIpLiteral(profile.server)) "" else profile.server.trim().removePrefix("[").removeSuffix("]")
@@ -1697,6 +2390,78 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     // ------------------------------------------------------------------ 各类合法性校验
+    private fun parseStrictBoolean(raw: String): Boolean? = when (raw.trim().lowercase()) {
+        "true", "1", "yes", "on" -> true
+        "false", "0", "no", "off" -> false
+        else -> null
+    }
+
+    /** 宽松 base64 解码：接受标准/base64url、可省略填充；非法返回 null。 */
+    private fun decodeBase64Lenient(raw: String): ByteArray? {
+        val compact = raw.trim().filterNot { it.isWhitespace() }
+        if (compact.isEmpty()) return null
+        val normalized = compact.replace('-', '+').replace('_', '/')
+        val padded = when (normalized.length % 4) {
+            0 -> normalized
+            2 -> "$normalized=="
+            3 -> "$normalized="
+            else -> return null
+        }
+        return try {
+            Base64.getDecoder().decode(padded)
+        } catch (e: IllegalArgumentException) {
+            null
+        }
+    }
+
+    private fun isValidCertPinList(raw: String): Boolean {
+        val parts = raw.split(',', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return false
+        return parts.all { part -> decodeBase64Lenient(part)?.size == 32 }
+    }
+
+    private fun isValidEchConfig(raw: String): Boolean {
+        val v = raw.trim()
+        if (v.isEmpty()) return false
+        if (v.contains("-----BEGIN")) {
+            val lines = v.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            if (lines.size < 3) return false
+            if (lines.first() != "-----BEGIN ECH CONFIGS-----") return false
+            if (lines.last() != "-----END ECH CONFIGS-----") return false
+            val body = lines.subList(1, lines.size - 1).joinToString("")
+            return body.isNotEmpty() && decodeBase64Lenient(body)?.isNotEmpty() == true
+        }
+        return decodeBase64Lenient(v)?.isNotEmpty() == true
+    }
+
+    private fun isValidHttpUrl(raw: String): Boolean {
+        val v = raw.trim()
+        if (v.isEmpty() || v.any { it.isWhitespace() }) return false
+        return try {
+            val uri = URI(v)
+            val scheme = uri.scheme?.lowercase()
+            (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun isValidSshHostKey(raw: String): Boolean {
+        val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return false
+        return lines.all { line ->
+            val tokens = line.split(Regex("\\s+"))
+            val typeIndex = tokens.indexOfFirst { it.startsWith("ssh-") || it.startsWith("ecdsa-") || it.startsWith("sk-") }
+            if (typeIndex < 0 || typeIndex + 1 >= tokens.size) return@all false
+            decodeBase64Lenient(tokens[typeIndex + 1])?.isNotEmpty() == true
+        }
+    }
+
+    private fun isValidSshClientVersion(raw: String): Boolean {
+        val v = raw.trim()
+        return v.isNotEmpty() && v.length <= 255 && v.none { it.isWhitespace() || it.isISOControl() }
+    }
+
     private fun isValidCidrOrIp(value: String): Boolean {
         val v = value.trim()
         val slash = v.indexOf('/')
@@ -1753,6 +2518,55 @@ private class Generator(private val request: ConfigRequest) {
         private val V2RAY_TRANSPORT_PROTOCOLS = setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)
         private val V2RAY_NETWORKS = setOf("", "tcp", "ws", "grpc", "http", "httpupgrade", "quic")
         private val VMESS_SECURITY = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb")
+        private val VMESS_TRANSPORT_SECURITY = setOf("tls", "reality")
+        private val UUID_REGEX =
+            Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        private val SHORT_ID_REGEX = Regex("^[0-9a-fA-F]{1,16}$")
+        private val UTLS_FINGERPRINTS = setOf(
+            "chrome", "firefox", "safari", "edge", "ios", "android", "random", "randomized", "360", "qq",
+        )
+        private val SS_METHODS = setOf(
+            "none",
+            "2022-blake3-aes-128-gcm",
+            "2022-blake3-aes-256-gcm",
+            "2022-blake3-chacha20-poly1305",
+            "aes-128-gcm",
+            "aes-192-gcm",
+            "aes-256-gcm",
+            "chacha20-ietf-poly1305",
+            "xchacha20-ietf-poly1305",
+            "aes-128-ctr",
+            "aes-192-ctr",
+            "aes-256-ctr",
+            "aes-128-cfb",
+            "aes-192-cfb",
+            "aes-256-cfb",
+            "rc4-md5",
+            "chacha20-ietf",
+            "xchacha20",
+            "chacha20",
+            "salsa20",
+        )
+        private val SS_2022_KEY_BYTES = mapOf(
+            "2022-blake3-aes-128-gcm" to 16,
+            "2022-blake3-aes-256-gcm" to 32,
+            "2022-blake3-chacha20-poly1305" to 32,
+        )
+        private val TUIC_CONGESTION_CONTROL = setOf("cubic", "new_reno", "bbr")
+        private val TUIC_UDP_RELAY_MODES = setOf("native", "quic")
+        private val SOCKS_VERSIONS = setOf("4", "4a", "5")
+        private val HTTP_HEADER_NAME_REGEX = Regex("^[!#%&'*+\\-.^_`|~0-9A-Za-z\\x24]+$")
+        private val BOOLEAN_FIELD_KEYS = listOf(
+            FieldKeys.TLS,
+            FieldKeys.INSECURE,
+            FieldKeys.ALLOW_INSECURE,
+            FieldKeys.REALITY,
+            FieldKeys.ZERO_RTT,
+            FieldKeys.QUIC,
+            FieldKeys.UDP_OVER_TCP,
+            FieldKeys.MUX_PADDING,
+            "disableSni",
+        )
         private val SNIFF_PROTOCOLS = setOf("tls", "http", "quic", "dns", "stun", "bittorrent", "dtls", "ssh", "rdp", "ntp")
         private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
         private val IPV6_CHARS_REGEX = Regex("""^[0-9a-fA-F:.]+$""")

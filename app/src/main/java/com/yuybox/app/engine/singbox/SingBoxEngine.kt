@@ -1,0 +1,757 @@
+package com.yuybox.app.engine.singbox
+
+import android.os.Build
+import android.util.Log
+import com.yuybox.app.engine.Cidr
+import com.yuybox.app.engine.DefaultInterfaceListener
+import com.yuybox.app.engine.Engine
+import com.yuybox.app.engine.EngineEvent
+import com.yuybox.app.engine.EngineHost
+import com.yuybox.app.engine.EngineLog
+import com.yuybox.app.engine.EngineLogLevel
+import com.yuybox.app.engine.EngineSession
+import com.yuybox.app.engine.HostInterface
+import com.yuybox.app.engine.HostInterfaceType
+import com.yuybox.app.engine.HostNetwork
+import com.yuybox.app.engine.PerAppPolicy
+import com.yuybox.app.engine.TunRequest
+import com.yuybox.core.config.ConfigFormat
+import com.yuybox.core.config.LogRedactor
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.KernelEngine
+import io.nekohasekai.libbox.BridgeOptions
+import io.nekohasekai.libbox.BridgeSession
+import io.nekohasekai.libbox.CommandClient
+import io.nekohasekai.libbox.CommandClientHandler
+import io.nekohasekai.libbox.CommandClientOptions
+import io.nekohasekai.libbox.CommandServer
+import io.nekohasekai.libbox.CommandServerHandler
+import io.nekohasekai.libbox.Connection
+import io.nekohasekai.libbox.ConnectionEvents
+import io.nekohasekai.libbox.ConnectionOwner
+import io.nekohasekai.libbox.InterfaceUpdateListener
+import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.LocalDNSTransport
+import io.nekohasekai.libbox.LogIterator
+import io.nekohasekai.libbox.NeighborUpdateListener
+import io.nekohasekai.libbox.NetworkInterface as LibboxNetworkInterface
+import io.nekohasekai.libbox.NetworkInterfaceIterator
+import io.nekohasekai.libbox.Notification as LibboxNotification
+import io.nekohasekai.libbox.OutboundGroupIterator
+import io.nekohasekai.libbox.OutboundGroupItemIterator
+import io.nekohasekai.libbox.OverrideOptions
+import io.nekohasekai.libbox.PlatformInterface
+import io.nekohasekai.libbox.PlatformUser
+import io.nekohasekai.libbox.RoutePrefix
+import io.nekohasekai.libbox.RoutePrefixIterator
+import io.nekohasekai.libbox.ShellSession
+import io.nekohasekai.libbox.StatusMessage
+import io.nekohasekai.libbox.StringIterator
+import io.nekohasekai.libbox.SystemProxyStatus
+import io.nekohasekai.libbox.TunOptions
+import io.nekohasekai.libbox.WIFIState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * sing-box 引擎：把原先 YuyVpnService 里的 libbox 会话/命令/遥测/日志/流量/连接/延迟/TUN 回调
+ * 全部迁入本类。Android VpnService 能力通过 [EngineHost] 访问，不直接触碰 ServiceState。
+ *
+ * 线程约定：
+ * - libbox 回调（TUN/protect/接口/日志/连接）来自内核线程，只做轻量转换后 trySend 事件，
+ *   绝不调用服务 sessionMutex；
+ * - CommandClient 断线只重连遥测（[ensureClientConnectedLocked]），绝不触发内核 reload。
+ */
+class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
+    override val id: KernelEngine = KernelEngine.SING_BOX
+
+    override val version: String
+        get() = SingBoxFactory.version
+
+    override val format: ConfigFormat = ConfigFormat.SING_BOX_JSON
+
+    private val eventChannel = Channel<EngineEvent>(Channel.UNLIMITED)
+    override val events: Flow<EngineEvent> = eventChannel.receiveAsFlow()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val clientMutex = Mutex()
+
+    @Volatile
+    private var host: EngineHost? = null
+
+    @Volatile
+    private var session: EngineSession? = null
+
+    @Volatile
+    private var currentSettings: AppSettings = AppSettings()
+
+    @Volatile
+    private var stopping = false
+
+    @Volatile
+    private var commandServer: CommandServer? = null
+
+    @Volatile
+    private var commandClient: CommandClient? = null
+
+    @Volatile
+    private var clientConnected = false
+    private val clientEpoch = AtomicInteger(0)
+    private val logSeq = AtomicLong(0L)
+
+    @Volatile
+    private var reconnectJob: Job? = null
+
+    @Volatile
+    private var libboxListener: InterfaceUpdateListener? = null
+
+    @Volatile
+    private var hostListener: DefaultInterfaceListener? = null
+
+
+    private fun emit(event: EngineEvent) {
+        eventChannel.trySend(event)
+    }
+
+    private fun emitPinnedLog(level: EngineLogLevel, message: String) {
+        emit(
+            EngineEvent.Logs(
+                listOf(
+                    EngineLog(
+                        level = level,
+                        message = LogRedactor.redact(message),
+                        seq = logSeq.incrementAndGet(),
+                        time = System.currentTimeMillis(),
+                        pinned = true,
+                    ),
+                ),
+            ),
+        )
+    }
+
+    // ===================== Engine =====================
+
+    override suspend fun start(session: EngineSession, host: EngineHost) {
+        stopping = false
+        this.host = host
+        this.session = session
+        this.currentSettings = session.settings
+        val server = commandServer ?: run {
+            val created = Libbox.newCommandServer(this, this)
+            try {
+                created.start()
+            } catch (t: Throwable) {
+                runCatching { created.close() }
+                throw t
+            }
+            commandServer = created
+            created
+        }
+        if (commandClient == null) {
+            val client = createCommandClient()
+            commandClient = client
+            clientConnected = true
+        }
+        server.startOrReloadService(session.config, OverrideOptions())
+    }
+
+    override suspend fun reload(session: EngineSession) {
+        val server = commandServer ?: throw IllegalStateException("sing-box 内核尚未启动")
+        val previous = this.session
+        this.session = session
+        this.currentSettings = session.settings
+        try {
+            server.startOrReloadService(session.config, OverrideOptions())
+        } catch (t: Throwable) {
+            // 失败时本引擎状态回到旧会话；由服务决定是否调用 reload(old) 恢复旧配置。
+            this.session = previous
+            previous?.let { this.currentSettings = it.settings }
+            throw t
+        }
+        // reload 会断开 CommandClient：无条件重连遥测客户端（看真实连接状态，不靠布尔标志）。
+        clientConnected = false
+        ensureClientConnected()
+    }
+
+    override suspend fun stop() {
+        stopping = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+        clientConnected = false
+        libboxListener?.let { _ ->
+            hostListener?.let { adapter -> runCatching { host?.closeDefaultInterfaceMonitor(adapter) } }
+        }
+        libboxListener = null
+        hostListener = null
+        runCatching { commandServer?.closeService() }
+        retireClient()
+        runCatching { commandServer?.close() }
+        commandClient = null
+        commandServer = null
+        val h = host
+        host = null
+        session = null
+        runCatching { h?.closeTun() }
+        scope.cancel()
+        eventChannel.close()
+    }
+
+    override suspend fun selectOutbound(groupTag: String, outboundTag: String) {
+        withContext(Dispatchers.IO) { requireClient().selectOutbound(groupTag, outboundTag) }
+    }
+
+    override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {
+        // sing-box 1.14.11 的 CommandClient 只支持按 tag 触发（测试 URL 由配置决定），url/timeout 参数忽略。
+        withContext(Dispatchers.IO) { requireClient().urlTest(targetTag) }
+    }
+
+    override suspend fun closeConnection(id: String) {
+        withContext(Dispatchers.IO) { requireClient().closeConnection(id) }
+    }
+
+    override suspend fun closeConnections() {
+        withContext(Dispatchers.IO) { requireClient().closeConnections() }
+    }
+
+    override suspend fun clearLogs() {
+        withContext(Dispatchers.IO) { requireClient().clearLogs() }
+    }
+
+    private fun requireClient(): CommandClient =
+        commandClient ?: throw IllegalStateException("sing-box 命令桥未连接")
+
+    // ===================== CommandClient 生命周期 =====================
+
+    /** 关闭旧 CommandClient 并递增 epoch：旧 client 触发的 disconnected 回调因 epoch 不匹配被忽略。 */
+    private fun retireClient() {
+        clientEpoch.incrementAndGet()
+        val old = commandClient
+        commandClient = null
+        if (old != null) runCatching { old.disconnect() }
+    }
+
+    private suspend fun createCommandClient(): CommandClient {
+        val options = CommandClientOptions()
+        options.addCommand(Libbox.CommandStatus)
+        options.addCommand(Libbox.CommandGroup)
+        options.addCommand(Libbox.CommandLog)
+        options.addCommand(Libbox.CommandConnections)
+        options.addCommand(Libbox.CommandOutbounds)
+        options.setStatusInterval(STATUS_INTERVAL_NANOS)
+        val epoch = clientEpoch.incrementAndGet()
+        val client = Libbox.newCommandClient(ClientHandler(epoch), options)
+        try {
+            client.connect()
+        } catch (t: Throwable) {
+            runCatching { client.disconnect() }
+            throw t
+        }
+        return client
+    }
+
+    private suspend fun ensureClientConnected() {
+        clientMutex.withLock { ensureClientConnectedLocked() }
+    }
+
+    /**
+     * 重新建立 CommandClient（不触碰隧道），由 clientMutex 保护。
+     * 重连前发 LogsCleared（服务保留 pinned 日志）：新 client 会重放内核缓冲，避免导出日志重复。
+     * 重连失败只降级遥测，隧道继续运行。
+     */
+    private suspend fun ensureClientConnectedLocked() {
+        if (commandServer == null) return
+        if (clientConnected && commandClient != null) return
+        val old = commandClient
+        clientConnected = false
+        if (old != null) {
+            clientEpoch.incrementAndGet()
+            runCatching { old.disconnect() }
+            commandClient = null
+        }
+        emit(EngineEvent.LogsCleared)
+        runCatching { createCommandClient() }.onSuccess { client ->
+            commandClient = client
+            clientConnected = true
+            emitPinnedLog(EngineLogLevel.INFO, "command client reconnected (telemetry only; tunnel untouched)")
+        }.onFailure {
+            emitPinnedLog(EngineLogLevel.WARN, "command client reconnect failed: telemetry degraded, tunnel kept")
+        }
+    }
+
+    /**
+     * CommandClient 断线后的自动重连。
+     * 关键：这里只重连 CommandClient，绝不调用 startOrReloadService（否则 disconnected→reload 自激循环）。
+     */
+    private fun scheduleReconnect(message: String) {
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            emitPinnedLog(
+                EngineLogLevel.INFO,
+                "reconnect scheduled: source=disconnected, reason=${LogRedactor.redact(message).take(160)}",
+            )
+            var delayMs = 1000L
+            repeat(MAX_RECONNECT_ATTEMPTS) {
+                delay(delayMs)
+                if (stopping) return@launch
+                val reconnected = clientMutex.withLock {
+                    if (commandServer == null) return@withLock false
+                    ensureClientConnectedLocked()
+                    clientConnected
+                }
+                if (reconnected) return@launch
+                delayMs = (delayMs * 2).coerceAtMost(MAX_RECONNECT_DELAY_MS)
+            }
+            if (!stopping) {
+                emitPinnedLog(EngineLogLevel.WARN, "command client reconnect failed; telemetry degraded, tunnel kept")
+            }
+        }
+    }
+
+    // ===================== CommandServerHandler =====================
+
+    override fun serviceStop() {
+        if (!stopping) emit(EngineEvent.StopRequested)
+    }
+
+    override fun serviceReload() {
+        if (!stopping) emit(EngineEvent.ReloadRequested)
+    }
+
+    override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus()
+
+    override fun setSystemProxyEnabled(enabled: Boolean) {
+        // Android VPN 服务模式不使用系统 HTTP 代理。
+    }
+
+    override fun triggerNativeCrash() {
+        // 调试接口，不对外暴露。
+    }
+
+    override fun writeDebugMessage(message: String) {
+        Log.d(TAG, LogRedactor.redact(message))
+    }
+
+    override fun connectSSHAgent(): Int = -1
+
+    // ===================== CommandClientHandler =====================
+
+    private inner class ClientHandler(private val epoch: Int) : CommandClientHandler {
+        override fun connected() {
+            if (epoch != clientEpoch.get()) return
+            clientConnected = true
+            Log.i(TAG, "command client connected")
+        }
+
+        override fun disconnected(message: String) {
+            val safeMessage = LogRedactor.redact(message)
+            emitPinnedLog(EngineLogLevel.WARN, "command client disconnected: message=$safeMessage")
+            // 旧 client（被主动替换/重连）的回调因 epoch 不匹配直接忽略。
+            if (epoch != clientEpoch.get()) {
+                emitPinnedLog(EngineLogLevel.DEBUG, "command client disconnected ignored: stale epoch=$epoch")
+                return
+            }
+            if (stopping) return
+            if (!clientConnected) return
+            clientConnected = false
+            scheduleReconnect(safeMessage)
+        }
+
+        override fun setDefaultLogLevel(level: Int) {
+            // 配置里的 log.level 已决定内核级别；本地显示阈值由设置控制。
+        }
+
+        override fun clearLogs() {
+            // 内核启动/reload 时会发 clearLogs 清掉它自己的旧日志；服务收到 LogsCleared 后只清非 pinned 行。
+            emit(EngineEvent.LogsCleared)
+        }
+
+        override fun writeLogs(messageList: LogIterator) {
+            if (!messageList.hasNext()) return
+            val now = System.currentTimeMillis()
+            val entries = ArrayList<EngineLog>(messageList.len().coerceAtLeast(0))
+            while (messageList.hasNext()) {
+                val entry = messageList.next() ?: continue
+                entries += EngineLog(
+                    level = EngineLogLevel.fromOrdinal(entry.getLevel()),
+                    message = LogRedactor.redact(entry.getMessage()),
+                    seq = logSeq.incrementAndGet(),
+                    time = now,
+                )
+            }
+            if (entries.isNotEmpty()) emit(EngineEvent.Logs(entries))
+        }
+
+        override fun writeStatus(message: StatusMessage) {
+            emit(
+                EngineEvent.Traffic(
+                    com.yuybox.app.engine.EngineTraffic(
+                        uplinkBps = message.getUplink(),
+                        downlinkBps = message.getDownlink(),
+                        uploadTotal = message.getUplinkTotal(),
+                        downloadTotal = message.getDownlinkTotal(),
+                        connectionsIn = message.getConnectionsIn(),
+                        connectionsOut = message.getConnectionsOut(),
+                        memory = message.getMemory(),
+                        goroutines = message.getGoroutines(),
+                        available = message.getTrafficAvailable(),
+                    ),
+                ),
+            )
+        }
+
+        override fun writeGroups(message: OutboundGroupIterator) {
+            val map = LinkedHashMap<String, com.yuybox.app.engine.EngineGroup>()
+            while (message.hasNext()) {
+                val group = message.next() ?: continue
+                val tag = group.getTag() ?: continue
+                map[tag] = com.yuybox.app.engine.EngineGroup(
+                    tag = tag,
+                    type = group.getType() ?: "",
+                    selectedTag = group.getSelected() ?: "",
+                    selectable = group.getSelectable(),
+                )
+            }
+            emit(EngineEvent.Groups(map))
+        }
+
+        override fun writeOutbounds(message: OutboundGroupItemIterator) {
+            val delays = LinkedHashMap<String, com.yuybox.app.engine.EngineDelay>()
+            while (message.hasNext()) {
+                val item = message.next() ?: continue
+                val tag = item.getTag() ?: continue
+                val time = item.getURLTestTime()
+                if (time > 0) {
+                    delays[tag] = com.yuybox.app.engine.EngineDelay(
+                        tag = tag,
+                        type = item.getType() ?: "",
+                        delayMs = item.getURLTestDelay(),
+                        timeSeconds = time,
+                    )
+                }
+            }
+            emit(EngineEvent.Delays(delays))
+        }
+
+        override fun initializeClashMode(modeList: StringIterator, currentMode: String) = Unit
+        override fun updateClashMode(newMode: String) = Unit
+
+        override fun writeConnectionEvents(events: ConnectionEvents) {
+            val upsert = ArrayList<com.yuybox.app.engine.EngineConnection>()
+            val closedIds = ArrayList<String>()
+            val outboundTraffic = ArrayList<Triple<String, Long, Long>>()
+            val reset = events.getReset()
+            val iterator = events.iterator()
+            while (iterator.hasNext()) {
+                val event = iterator.next() ?: continue
+                val type = event.getType()
+                val connection = event.getConnection()
+                if (type.toLong() == Libbox.ConnectionEventNew || type.toLong() == Libbox.ConnectionEventUpdate) {
+                    if (connection != null) {
+                        val view = connection.toView()
+                        upsert += view
+                        outboundTraffic += Triple(view.outbound, view.uploadTotal, view.downloadTotal)
+                    }
+                } else if (type.toLong() == Libbox.ConnectionEventClosed) {
+                    val id = event.getID()
+                    if (connection != null) {
+                        outboundTraffic += Triple(
+                            connection.getOutbound() ?: "",
+                            connection.getUplinkTotal(),
+                            connection.getDownlinkTotal(),
+                        )
+                    }
+                    if (!id.isNullOrEmpty()) closedIds += id
+                }
+            }
+            emit(EngineEvent.Connections(reset = reset, upsert = upsert, closedIds = closedIds))
+            for ((tag, upload, download) in outboundTraffic) {
+                emit(EngineEvent.OutboundTraffic(tag = tag, uplinkTotal = upload, downloadTotal = download))
+            }
+        }
+    }
+
+    private fun Connection.toView(): com.yuybox.app.engine.EngineConnection {
+        val process = runCatching { getProcessInfo() }.getOrNull()
+        val packages = runCatching {
+            process?.packageNames()?.toList().orEmpty()
+        }.getOrDefault(emptyList())
+        val chain = runCatching { chain()?.toList().orEmpty() }.getOrDefault(emptyList())
+        val dest = runCatching { displayDestination() }.getOrNull().orEmpty()
+        return com.yuybox.app.engine.EngineConnection(
+            id = getID() ?: "",
+            network = getNetwork() ?: "",
+            source = getSource() ?: "",
+            destination = getDestination() ?: "",
+            displayDestination = dest.ifBlank { getDomain() ?: getDestination() ?: "" },
+            domain = getDomain() ?: "",
+            protocol = getProtocol() ?: "",
+            inbound = getInbound() ?: "",
+            outbound = getOutbound() ?: "",
+            outboundType = getOutboundType() ?: "",
+            rule = getRule() ?: "",
+            chain = chain,
+            userId = process?.getUserID() ?: -1,
+            packageName = packages.firstOrNull() ?: process?.getProcessPath() ?: "",
+            uplink = getUplink(),
+            downlink = getDownlink(),
+            uploadTotal = getUplinkTotal(),
+            downloadTotal = getDownlinkTotal(),
+            createdAt = getCreatedAt(),
+            closedAt = getClosedAt(),
+        )
+    }
+
+    // ===================== PlatformInterface =====================
+
+    override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
+
+    override fun autoDetectInterfaceControl(fd: Int) {
+        val protected = runCatching { host?.protectSocket(fd) == true }.getOrDefault(false)
+        if (!protected) {
+            Log.w(TAG, "protect(fd) returned false")
+        }
+    }
+
+    override fun openTun(options: TunOptions): Int {
+        val host = host ?: throw IllegalStateException("sing-box 引擎尚未附加 EngineHost")
+        val settings = currentSettings
+        val inet4 = options.getInet4Address().toList()
+        val inet6 = options.getInet6Address().toList()
+        val autoRoute = options.getAutoRoute()
+        val dnsModeDisabled = runCatching { options.getDNSMode()?.value == Libbox.DNSModeDisabled }.getOrDefault(false)
+        val dnsServers = if (autoRoute) {
+            runCatching { options.getDNSServerAddress().toList() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val routes4: List<RoutePrefix>
+        val routes6: List<RoutePrefix>
+        val exclude4: List<RoutePrefix>
+        val exclude6: List<RoutePrefix>
+        if (autoRoute && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            routes4 = options.getInet4RouteAddress().toList()
+            routes6 = options.getInet6RouteAddress().toList()
+            exclude4 = options.getInet4RouteExcludeAddress().toList()
+            exclude6 = options.getInet6RouteExcludeAddress().toList()
+        } else if (autoRoute) {
+            routes4 = options.getInet4RouteRange().toList()
+            routes6 = options.getInet6RouteRange().toList()
+            exclude4 = emptyList()
+            exclude6 = emptyList()
+        } else {
+            routes4 = emptyList()
+            routes6 = emptyList()
+            exclude4 = emptyList()
+            exclude6 = emptyList()
+        }
+        val packages = settings.perAppVpnPackages.filter { it.isNotBlank() }
+        val perApp = if (autoRoute && settings.perAppVpnEnabled && packages.isNotEmpty()) {
+            PerAppPolicy(settings.perAppVpnMode, packages)
+        } else {
+            null
+        }
+        val request = TunRequest(
+            sessionName = "YUY-Box",
+            mtu = options.getMTU().coerceIn(1280, 65535),
+            ipv4Addresses = inet4.map { Cidr(it.address(), it.prefix()) },
+            ipv6Addresses = inet6.map { Cidr(it.address(), it.prefix()) },
+            dnsServers = dnsServers,
+            addDnsServers = !dnsModeDisabled,
+            autoRoute = autoRoute,
+            ipv4Routes = routes4.map { Cidr(it.address(), it.prefix()) },
+            ipv6Routes = routes6.map { Cidr(it.address(), it.prefix()) },
+            ipv4ExcludeRoutes = exclude4.map { Cidr(it.address(), it.prefix()) },
+            ipv6ExcludeRoutes = exclude6.map { Cidr(it.address(), it.prefix()) },
+            allowBypass = settings.allowBypass,
+            metered = false,
+            perApp = perApp,
+        )
+        return host.openTun(request)
+    }
+
+    override fun findConnectionOwner(
+        ipProtocol: Int,
+        sourceAddress: String,
+        sourcePort: Int,
+        destinationAddress: String,
+        destinationPort: Int,
+    ): ConnectionOwner {
+        val adapter = host
+        val owner = adapter?.findConnectionOwner(
+            ipProtocol,
+            sourceAddress,
+            sourcePort,
+            destinationAddress,
+            destinationPort,
+        )
+        if (owner != null) {
+            val result = ConnectionOwner()
+            result.setUserId(owner.userId)
+            result.setUserName(owner.userName)
+            result.setProcessPath(owner.processPath)
+            result.setAndroidPackageNames(StringListIterator(owner.packages))
+            return result
+        }
+        // Android 9 及以下没有 getConnectionOwnerUid：沿用 libbox 自带实现，保持旧行为。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val legacy = Libbox.findConnectionOwner(
+                ipProtocol,
+                sourceAddress,
+                sourcePort,
+                destinationAddress,
+                destinationPort,
+            )
+            val userId = legacy.getUserId()
+            val result = ConnectionOwner()
+            result.setUserId(userId)
+            result.setUserName("")
+            result.setProcessPath("")
+            result.setAndroidPackageNames(StringListIterator(emptyList()))
+            return result
+        }
+        throw IllegalStateException("android: connection owner not found")
+    }
+
+    override fun getInterfaces(): NetworkInterfaceIterator {
+        val result = ArrayList<LibboxNetworkInterface>()
+        val list = runCatching { host?.interfaces() }.getOrNull().orEmpty()
+        for (iface in list) {
+            result += iface.toLibbox()
+        }
+        return NetworkInterfaceListIterator(result)
+    }
+
+    private fun HostInterface.toLibbox(): LibboxNetworkInterface {
+        val item = LibboxNetworkInterface()
+        item.setIndex(index)
+        item.setMTU(mtu)
+        item.setName(name)
+        item.setAddresses(StringListIterator(addresses))
+        item.setFlags(flags)
+        item.setType(
+            when (type) {
+                HostInterfaceType.WIFI -> Libbox.InterfaceTypeWIFI
+                HostInterfaceType.CELLULAR -> Libbox.InterfaceTypeCellular
+                HostInterfaceType.ETHERNET -> Libbox.InterfaceTypeEthernet
+                HostInterfaceType.OTHER -> Libbox.InterfaceTypeOther
+            },
+        )
+        item.setDNSServer(StringListIterator(dnsServers))
+        item.setGateway(StringListIterator(gateways))
+        item.setMetered(metered)
+        return item
+    }
+
+    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        libboxListener = listener
+        val adapter = object : DefaultInterfaceListener {
+            override fun onDefaultInterfaceChanged(network: HostNetwork) {
+                runCatching { listener.updateDefaultInterface(network.name, network.index, network.expensive, network.constrained) }
+                runCatching { commandServer?.updateWIFIState() }
+            }
+
+            override fun onNoDefaultInterface() {
+                runCatching { listener.updateDefaultInterface("", -1, false, false) }
+            }
+        }
+        hostListener = adapter
+        host?.startDefaultInterfaceMonitor(adapter)
+    }
+
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        if (libboxListener === listener) {
+            libboxListener = null
+            val adapter = hostListener
+            hostListener = null
+            if (adapter != null) host?.closeDefaultInterfaceMonitor(adapter)
+        }
+    }
+
+    override fun usePlatformShell(): Boolean = false
+    override fun checkPlatformShell() = throw UnsupportedOperationException("platform shell not supported")
+    override fun openShellSession(
+        user: PlatformUser?,
+        command: String?,
+        environ: StringIterator?,
+        term: String?,
+        rows: Int,
+        cols: Int,
+    ): ShellSession = throw UnsupportedOperationException("platform shell not supported")
+
+    override fun lookupUser(username: String?): PlatformUser? = null
+    override fun lookupSFTPServer(): String? = null
+    override fun readSystemSSHHostKey(): String? = null
+    override fun tailscaleHostname(): String = ""
+    override fun usePlatformBridge(): Boolean = false
+    override fun createBridge(options: BridgeOptions?): BridgeSession? = null
+    override fun underNetworkExtension(): Boolean = false
+    override fun underAppStore(): Boolean = false
+    override fun includeAllNetworks(): Boolean = false
+    override fun clearDNSCache() {
+        runCatching { host?.clearDnsCache() }
+    }
+    override fun localDNSTransport(): LocalDNSTransport? = null
+    override fun readWIFIState(): WIFIState? = null
+
+    override fun registerMyInterface(name: String?) {
+        if (!name.isNullOrBlank()) {
+            runCatching { host?.registerTunInterface(name) }
+            emit(EngineEvent.TunRegistered(name))
+        }
+    }
+
+    override fun sendNotification(notification: LibboxNotification?) = Unit
+    override fun cancelNotification(identifier: String?, typeID: Int) = Unit
+    override fun startNeighborMonitor(listener: NeighborUpdateListener?) = Unit
+    override fun closeNeighborMonitor(listener: NeighborUpdateListener?) = Unit
+
+    // ===================== helpers =====================
+
+    private fun RoutePrefixIterator?.toList(): List<RoutePrefix> {
+        val iterator = this ?: return emptyList()
+        val out = ArrayList<RoutePrefix>()
+        while (iterator.hasNext()) out += iterator.next()
+        return out
+    }
+
+    private fun StringIterator.toList(): List<String> {
+        val out = ArrayList<String>()
+        while (hasNext()) out += next()
+        return out
+    }
+
+    private class StringListIterator(private val values: List<String>) : StringIterator {
+        private var index = 0
+        override fun hasNext(): Boolean = index < values.size
+        override fun len(): Int = values.size
+        override fun next(): String = values[index++]
+    }
+
+    private class NetworkInterfaceListIterator(
+        private val values: List<LibboxNetworkInterface>,
+    ) : NetworkInterfaceIterator {
+        private var index = 0
+        override fun hasNext(): Boolean = index < values.size
+        override fun next(): LibboxNetworkInterface = values[index++]
+    }
+
+    companion object {
+        private const val TAG = "SingBoxEngine"
+        private const val STATUS_INTERVAL_NANOS = 500_000_000L
+        private const val MAX_RECONNECT_ATTEMPTS = 5
+        private const val MAX_RECONNECT_DELAY_MS = 15_000L
+    }
+}
