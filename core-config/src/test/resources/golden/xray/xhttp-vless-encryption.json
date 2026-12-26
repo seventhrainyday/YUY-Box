@@ -81,7 +81,7 @@
                         "users": [
                             {
                                 "id": "11111111-2222-3333-4444-555555555555",
-                                "encryption": "mlkem768x25519plus"
+                                "encryption": "mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
                             }
                         ]
                     }
@@ -116,7 +116,7 @@
                         "users": [
                             {
                                 "id": "11111111-2222-3333-4444-555555555555",
-                                "encryption": "mlkem768x25519plus",
+                                "encryption": "mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                                 "flow": "xtls-rprx-vision"
                             }
                         ]
