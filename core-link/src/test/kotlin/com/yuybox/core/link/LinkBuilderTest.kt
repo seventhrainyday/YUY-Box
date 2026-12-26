@@ -330,4 +330,45 @@ class LinkBuilderTest {
         val vmessParsed = LinkParser.parseLink(vmessLink) as LinkOutcome.Success
         assertEquals(pin, vmessParsed.profile.field(FieldKeys.CERT_PIN_SHA256))
     }
+
+    @Test
+    fun auditLinkBuilderExportsCertPinForTuicAndAnyTls() {
+        val pin = Base64.getEncoder().encodeToString(ByteArray(32) { 0x22.toByte() })
+        val tuic = LinkSupport.newProfile(
+            type = Protocols.TUIC,
+            name = "T",
+            server = "example.com",
+            port = 443,
+            fields = mapOf(
+                FieldKeys.UUID to uuid,
+                FieldKeys.PASSWORD to "test-password",
+                FieldKeys.SNI to "tuic.example.com",
+                FieldKeys.FINGERPRINT to "chrome",
+                FieldKeys.CERT_PIN_SHA256 to pin,
+            ),
+        )
+        val tuicLink = LinkBuilder.toLink(tuic)!!
+        assertTrue(tuicLink.contains("pinSHA256="))
+        val tuicParsed = LinkParser.parseLink(tuicLink) as LinkOutcome.Success
+        assertEquals(pin, tuicParsed.profile.field(FieldKeys.CERT_PIN_SHA256))
+        assertEquals("chrome", tuicParsed.profile.field(FieldKeys.FINGERPRINT))
+
+        val anytls = LinkSupport.newProfile(
+            type = Protocols.ANYTLS,
+            name = "A",
+            server = "example.com",
+            port = 443,
+            fields = mapOf(
+                FieldKeys.PASSWORD to "test-password",
+                FieldKeys.SNI to "any.example.com",
+                FieldKeys.FINGERPRINT to "firefox",
+                FieldKeys.CERT_PIN_SHA256 to pin,
+            ),
+        )
+        val anytlsLink = LinkBuilder.toLink(anytls)!!
+        assertTrue(anytlsLink.contains("pinSHA256="))
+        val anytlsParsed = LinkParser.parseLink(anytlsLink) as LinkOutcome.Success
+        assertEquals(pin, anytlsParsed.profile.field(FieldKeys.CERT_PIN_SHA256))
+        assertEquals("firefox", anytlsParsed.profile.field(FieldKeys.FINGERPRINT))
+    }
 }

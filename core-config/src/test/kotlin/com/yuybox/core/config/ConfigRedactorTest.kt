@@ -118,6 +118,30 @@ class ConfigRedactorTest {
     }
 
     @Test
+    fun redactTextCoversYamlKeyValueCredentials() {
+        // Mihomo YAML 配置预览：未加引号的冒号键值凭据也必须脱敏。
+        val yaml = """
+            proxies:
+              - name: node-1
+                type: vless
+                server: example.com
+                port: 443
+                uuid: $secretUuid
+                password: $secretPassword
+                private-key: $secretKey
+        """.trimIndent()
+        val out = ConfigRedactor.redactText(yaml)
+        assertFalse(out.contains(secretUuid))
+        assertFalse(out.contains(secretPassword))
+        assertFalse(out.contains(secretKey))
+        assertTrue(out.contains("name: node-1"))
+        assertTrue(out.contains("server: example.com"))
+        assertTrue(out.contains("uuid: ***"))
+        assertTrue(out.contains("password: ***"))
+        assertTrue(out.contains("private-key: ***"))
+    }
+
+    @Test
     fun auditRedactsPassphraseColonHeadersAndBareKeys() {
         val text = """
             private_key_passphrase=super-passphrase

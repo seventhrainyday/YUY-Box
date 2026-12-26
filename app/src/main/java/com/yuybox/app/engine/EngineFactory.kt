@@ -1,0 +1,139 @@
+package com.yuybox.app.engine
+
+import android.content.Context
+import android.util.Log
+import com.yuybox.app.engine.singbox.SingBoxFactory
+import com.yuybox.core.config.ConfigFormat
+import com.yuybox.core.model.KernelEngine
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 每个内核一个工厂：负责原生库初始化、创建引擎实例与配置校验。
+ * 单内核初始化失败只把错误暴露在 [initError]，不得抛到进程顶层拖垮其他内核/App。
+ */
+interface EngineFactory {
+    val id: KernelEngine
+    val format: ConfigFormat
+    val displayName: String
+    val version: String
+    val initError: String?
+
+    /** 幂等；失败记录到 [initError] 而不是抛出。 */
+    fun initialize(context: Context)
+
+    /** 创建引擎实例；初始化失败时抛 IllegalStateException（带 initError）。 */
+    fun create(): Engine
+
+    /** 校验配置文本；通过返回 null，失败返回可读错误（由调用方做进一步人性化）。 */
+    fun validateConfig(config: String): String?
+}
+
+/**
+ * 全局内核工厂注册表（进程内单例）。
+ * - B 线启动时自动注册 SingBoxFactory；
+ * - 主线集成时注册 MihomoFactory / XrayFactory；
+ * - 初始化按需且幂等（启动时全部初始化，某项失败只记录错误）。
+ */
+object EngineRegistry {
+    private const val TAG = "EngineRegistry"
+    private val lock = Any()
+    private val factories = ConcurrentHashMap<KernelEngine, EngineFactory>()
+    private val registryErrors = ConcurrentHashMap<KernelEngine, String>()
+    private val initialized = ConcurrentHashMap.newKeySet<KernelEngine>()
+
+    init {
+        register(SingBoxFactory)
+    }
+
+    fun register(factory: EngineFactory) {
+        factories[factory.id] = factory
+        // 重新注册（例如测试替身）后允许再次初始化。
+        initialized.remove(factory.id)
+        registryErrors.remove(factory.id)
+    }
+
+    fun registerAll(factories: Iterable<EngineFactory>) {
+        factories.forEach { register(it) }
+    }
+
+    fun factory(engine: KernelEngine): EngineFactory? = factories[engine]
+
+    fun registered(): List<EngineFactory> = factories.values.sortedBy { it.id.ordinal }
+
+    /** 初始化指定内核（幂等、异常隔离）。返回工厂（未注册时 null）。 */
+    fun ensureInitialized(engine: KernelEngine, context: Context): EngineFactory? {
+        val factory = factories[engine] ?: return null
+        val appContext = context.applicationContext ?: context
+        synchronized(lock) {
+            if (initialized.add(engine)) {
+                try {
+                    factory.initialize(appContext)
+                } catch (t: Throwable) {
+                    registryErrors[engine] =
+                        "${factory.displayName} 内核初始化失败：${t.message ?: t.javaClass.simpleName}"
+                    Log.e(TAG, "engine init failed: ${engine.wire}", t)
+                }
+            }
+        }
+        factory.initError?.let { registryErrors.putIfAbsent(engine, it) }
+        return factory
+    }
+
+    /** 初始化所有已注册内核；每个失败都被隔离，只记录错误。 */
+    fun initializeAll(context: Context) {
+        for (engine in factories.keys.sortedBy { it.ordinal }) {
+            ensureInitialized(engine, context)
+        }
+    }
+
+    /** 内核当前不可用原因；可用返回 null。未注册也算不可用。 */
+    fun initError(engine: KernelEngine): String? {
+        val factory = factories[engine]
+        if (factory == null) return "${engineDisplayName(engine)} 内核未注册（当前安装不包含该内核）"
+        return factory.initError ?: registryErrors[engine]
+    }
+
+    fun isAvailable(engine: KernelEngine): Boolean = initError(engine) == null
+
+    fun displayName(engine: KernelEngine): String = factories[engine]?.displayName ?: engineDisplayName(engine)
+
+    fun version(engine: KernelEngine): String = factories[engine]?.version.orEmpty()
+
+    /** 创建引擎；不可用时抛出带可读原因的 IllegalStateException。 */
+    fun create(engine: KernelEngine): Engine {
+        val factory = factories[engine] ?: throw IllegalStateException(initError(engine))
+        initError(engine)?.let { throw IllegalStateException(it) }
+        return factory.create()
+    }
+
+    /** 用对应内核的工厂校验配置；通过返回 null。 */
+    fun validateConfig(engine: KernelEngine, config: String): String? {
+        val factory = factories[engine] ?: return initError(engine)
+        initError(engine)?.let { return it }
+        return runCatching { factory.validateConfig(config) }
+            .getOrElse { it.message ?: it.javaClass.simpleName }
+    }
+
+    /** 单元测试重置初始化状态（不清除已注册工厂）。 */
+    internal fun resetInitializationState() {
+        synchronized(lock) {
+            initialized.clear()
+            registryErrors.clear()
+        }
+    }
+
+    /** 单元测试注销某个内核的注册（避免测试替身污染其他用例）。 */
+    internal fun unregisterForTest(engine: KernelEngine) {
+        synchronized(lock) {
+            factories.remove(engine)
+            initialized.remove(engine)
+            registryErrors.remove(engine)
+        }
+    }
+
+    private fun engineDisplayName(engine: KernelEngine): String = when (engine) {
+        KernelEngine.SING_BOX -> "sing-box"
+        KernelEngine.MIHOMO -> "Mihomo"
+        KernelEngine.XRAY -> "Xray"
+    }
+}

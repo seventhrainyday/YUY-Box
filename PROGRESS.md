@@ -99,7 +99,12 @@
 - 状态：进行中。
 
 ### B 线（line-b-engine）Engine 抽象 + SingBoxEngine
-- 状态：进行中。
+- 状态：代码完成并合并 main（454a718），待真机复测。
+- 契约（08115d4）：`app/engine/` 下 Engine/EngineHost/EngineHost 数据类/EngineEvent 统一事件流/EngineFactory+EngineRegistry；`YuyBoxApp` 按需注册并隔离各内核初始化失败（`SingBoxFactory` 接管 Libbox.setup 与 1.14.11 版本校验）。
+- 迁移（14cfd8f）：`SingBoxEngine` 承接 libbox 会话/命令/遥测/日志/流量/连接/延迟/TUN 回调，`YuyVpnService` 仅保留 VpnService/通知/EngineHost/会话编排；保留 epoch、300ms 防抖、同 hash 幂等、失败恢复旧配置、client 断开只重连遥测、pinned 日志、底层网络与非 VPN 优先、per-app 策略。`BoxCommands` 删除，改 `EngineCommands`（suspend）；`ServiceEventMapper` 事件→ServiceState；ActiveMeta 增 engine/format/version/groupTags/chainHopTags（旧文件缺省 SING_BOX）；哈希纳入 engine+format。
+- 运行时内核选择：`ConnectionManager` 走 `EngineSelection` + `EngineRegistry` + `EngineConfigs`，不可用内核明确失败不回退；切内核停旧引擎→closeTun→清非 pinned 日志/重置会话→建新引擎启动，保留会话总流量；配置预览按目标内核生成并用对应工厂校验。
+- UI：设置页默认内核选择（含可用性/版本/initError）、节点编辑内核覆盖、测速/选节点使用生成器 tag、链式逐跳测速接口 `testChain`（A 线接入）。
+- 验证：分支 `:core-config:test :app:testDebugUnitTest` 通过；main 合并后回归见下。真机数据面（直连静置 60s/规则模式/TUN/UDP/DNS/切内核）**未实测**，需有可用 APK 与真机后补。
 
 ### C 线（line-c-mihomo）Mihomo
 - 状态：进行中。
@@ -117,4 +122,8 @@
 - 状态：进行中。
 
 ### H 线（line-h-residuals）残留收尾
-- 状态：进行中。
+- 状态：进行中（单元 1、2 已合并 main）。
+- 单元 1（8e9c1b0）：恢复预览列出订阅 URL 旧→新差异（脱敏 scheme+host，默认不导入时标“保留旧值”，勾选敏感字段后标“替换/导入”）；core-backup 测试 50 项通过、app 编译通过。
+- 单元 2（eb4d598）：TUIC/AnyTLS 证书 pin 解析（pinSHA256/pcs/hex 转 base64 SPKI）与 LinkBuilder 导出；core-link 测试通过。
+- 单元 3+4（5de9b61）：validateProfile 字段级兜底（UUID、SS method/2022 密钥、VMess alterId、hysteria 带宽、hopInterval、TUIC 枚举/heartbeat、布尔/指纹/Reality/证书 pin/ECH/WireGuard/SSH/HTTP header、SOCKS 版本、URL_TEST 组与 settings.testUrl 校验，精确 path）；core-model 共享 normalizeHopInterval，Hysteria/Hysteria2 hop_interval 与 TUIC heartbeat 输出前归一化；表示必须提供 serverPorts 否则报错不静默丢弃。`core-link:test`、`core-config:test` 通过。
+- H 线完成；真机数据面未实测（本环境无可用节点/Redroid；结果以单测与日志为准，未冒充）。
