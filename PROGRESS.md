@@ -96,10 +96,10 @@
 > 每条线在独立 worktree/分支开发，逐单元 commit+push；完成后由主线合并并在下方记录。
 
 ### A 线（line-a-chain）链式构建器
-- 状态：进行中。
+- 状态：代码已写（分支 913a679，`ChainConfigGeneratorTest` 在手机曾通过；app 编译曾报 ChainBuilderScreen 两处错误待修）。main 已合入 B 引擎/E 矩阵/H 校验，A 分支当前处于“合并 main 冲突解决中”（6 个冲突文件），并由 A 线在新架构上修复最终出站与 CHAIN 选中节点所在组悬空问题；尚需在 yuybox-dev 容器通过 `:core-config:test` 与 `:app:testDebugUnitTest`。真机未测。
 
 ### B 线（line-b-engine）Engine 抽象 + SingBoxEngine
-- 状态：代码完成并合并 main（454a718），待真机复测。
+- 状态：代码完成并合并 main（454a718；测试加固 22d7812），待 yuybox-dev 容器复测与真机复测。分支验证：`core-config:test`、`app:testDebugUnitTest` 通过（见 14cfd8f 提交前）。
 - 契约（08115d4）：`app/engine/` 下 Engine/EngineHost/EngineHost 数据类/EngineEvent 统一事件流/EngineFactory+EngineRegistry；`YuyBoxApp` 按需注册并隔离各内核初始化失败（`SingBoxFactory` 接管 Libbox.setup 与 1.14.11 版本校验）。
 - 迁移（14cfd8f）：`SingBoxEngine` 承接 libbox 会话/命令/遥测/日志/流量/连接/延迟/TUN 回调，`YuyVpnService` 仅保留 VpnService/通知/EngineHost/会话编排；保留 epoch、300ms 防抖、同 hash 幂等、失败恢复旧配置、client 断开只重连遥测、pinned 日志、底层网络与非 VPN 优先、per-app 策略。`BoxCommands` 删除，改 `EngineCommands`（suspend）；`ServiceEventMapper` 事件→ServiceState；ActiveMeta 增 engine/format/version/groupTags/chainHopTags（旧文件缺省 SING_BOX）；哈希纳入 engine+format。
 - 运行时内核选择：`ConnectionManager` 走 `EngineSelection` + `EngineRegistry` + `EngineConfigs`，不可用内核明确失败不回退；切内核停旧引擎→closeTun→清非 pinned 日志/重置会话→建新引擎启动，保留会话总流量；配置预览按目标内核生成并用对应工厂校验。
@@ -107,26 +107,32 @@
 - 验证：分支 `:core-config:test :app:testDebugUnitTest` 通过；main 合并后回归见下。真机数据面（直连静置 60s/规则模式/TUN/UDP/DNS/切内核）**未实测**，需有可用 APK 与真机后补。
 
 ### C 线（line-c-mihomo）Mihomo
-- 状态：进行中。
+- 状态：进行中。仅有 `MihomoYaml.kt`（633e0f0）；`MihomoConfigGenerator`、`engine/mihomo/*`、Clash API 客户端、测试尚未落盘。构建帮手 c-build-helper 在 worktree `/root/workspace/wt/c-mihomo-build` 写 `mihomo-jni/` 与 `scripts/build-mihomo.sh`（尚未落盘）。主线已实证本机（开发容器待测）Go 1.26 + NDK28 可用 JNI c-shared 交叉编译 Mihomo v1.19.0；不能使用 gomobile Java 绑定（与 libbox.aar 的 go.Seq 冲突，AAR 产物改为自建 JNI AAR）。
 
 ### D 线（line-d-xray）Xray
-- 状态：进行中。
+- 状态：进行中（尚未落盘代码）。`XrayConfigGenerator`、`engine/xray/*`、测试待写；构建帮手 d-build-helper 在 worktree `/root/workspace/wt/d-xray-build` 写 `xray-jni/` 与 `scripts/build-xray.sh`。Xray v26.9.30 自带原生 TUN inbound（env xray.tun.fd，TCP/UDP/ICMP，替代 tun2socks），Go 1.27 可 GOTOOLCHAIN=auto 获取，JNI c-shared 路线已实证可编译。
 
 ### E 线（line-e-matrix）功能矩阵与生成前校验
-- 状态：三个单元已实现（待主线合并）。
+- 状态：已合并 main（e0c8af5）；yuybox-dev 容器 `:core-config:test` 通过（修复 Mihomo DNS 断言后）。真机无直接矩阵测试。
 - 单元 1（能力矩阵 API）：替换 `core-config/.../EngineCapabilities.kt` 桩，公开稳定 API：`validate(request, engine)` / `preflight`、`errorsOf` / `warningsOf`、`isError`；error code 统一 `ERROR_` 前缀，warning 用 `PROFILE_SKIPPED` / `ENGINE_PARTIAL_FEATURE` / `EMPTY_GROUP_SKIPPED` 等不带前缀的 code。另有 `protocol/transport/rule/ruleType/ruleInvert/ruleSetSrs/dns/dnsProtocol/fakeIp/perApp/perAppRule/chain/chainHopGroup/selector/urlTest/tun/clashApi/stats/connectionList/vlessEncryption/realityMlkem/ech/certPin/mux/udpOverTcp/hopInterval/profile/group/matrixMarkdown/matrixFor`。C/D 生成器开头取 `errorsOf(validate)` 非空即 Failure，否则把 `warningsOf` 并入 Success.warnings。
 - 单元 2（矩阵数据 + 校验器）：新增 `EngineCapabilityMatrix.kt`（按协议/传输/TLS/规则/能力/DNS 分列的 `CapabilityEntry`，含 detail/evidence，基于 sing-box 1.14.11、Mihomo v1.19.0、Xray v26.9.30 上游源码/文档）与 `EngineValidator.kt`（逐节点字段级、逐规则、逐组/CHAIN 成员、detour 链与环、选中项/规则引用、DNS 设置与规则、FakeIP、分应用 PACKAGE/UID；未引用节点降级为 `PROFILE_SKIPPED` warning，被选中/链跳/规则引用不支持则 error，绝不 fail-open）。已与 H 线 `ConfigGenerator.validateProfile` 对齐 URL_TEST interval<10 / tolerance<0 的 path 与 code（`ERROR_INVALID_FIELD`）；SS2022 密钥、WG reserved=3、UUID 等字段完整性仍由各生成器负责。sing-box 保留 `unsupportedReason` 语义；Mihomo/Xray 按字段+能力判定（XHTTP 等带解析期 sing-box 视图的节点不会被误拒）。
 - 单元 3（测试 + 文档）：新增 `core-config/src/test/.../EngineCapabilitiesTest.kt`（覆盖 XHTTP、VLESS Encryption、REALITY ML-DSA/ML-KEM、ECH、cert pin、SS 插件、TUIC/AnyTLS/SSH/Naive、链式 detour/CHAIN 组/组作跳、selector/urltest、规则取反/PROTOCOL 子集/规则 outbound、DNS 五种协议与规则、FakeIP、分应用 PACKAGE/UID、直连模式、矩阵 Markdown 与 fail-open 断言）；矩阵摘要文档放在 `core-config/src/test/resources/engine-capability-matrix.md`（供主线同步 FEATURE_MATRIX.md，未改 FEATURE_MATRIX/README）。
 
 ### F 线（line-f-packaging）打包/CI
-- 状态：进行中。
+- 状态：改动已提交分支 line-f-packaging（0ba979c），未合入 main；依赖 C/D 的 `scripts/build-mihomo.sh`/`build-xray.sh` 与本机 AAR 才能编译验证。CI 三内核缓存/构建/版本与 AAR/ABI 断言、设置页/关于页版本展示、日志头内核字段已写（F 线改动）；容器验证待做。`scripts/assert-kernel-versions.sh` 等语法已通过。
 
 ### G 线（line-g-tests）测试与验收
-- 状态：进行中。
+- 状态：分支 line-g-tests（179d348）已提交 golden 测试基础设施（`EngineGoldenTest` 等）、fixtures、验收计划 `ACCEPTANCE.md`/证据目录与 `scripts/validate-kernel-configs.sh`；未合入 main；依赖 C/D 生成器后生成 golden 并在容器验证。真机/Redroid 验收未做。
 
 ### H 线（line-h-residuals）残留收尾
-- 状态：进行中（单元 1、2 已合并 main）。
+- 状态：单元 1-4 已合并 main；新增两个已知问题修复进行中（Clash VMess security:tls 无 cipher 被字段校验误杀；选中节点所在组为 CHAIN 时 finalTag 悬空/必须生成期报错）。
 - 单元 1（8e9c1b0）：恢复预览列出订阅 URL 旧→新差异（脱敏 scheme+host，默认不导入时标“保留旧值”，勾选敏感字段后标“替换/导入”）；core-backup 测试 50 项通过、app 编译通过。
 - 单元 2（eb4d598）：TUIC/AnyTLS 证书 pin 解析（pinSHA256/pcs/hex 转 base64 SPKI）与 LinkBuilder 导出；core-link 测试通过。
 - 单元 3+4（5de9b61）：validateProfile 字段级兜底（UUID、SS method/2022 密钥、VMess alterId、hysteria 带宽、hopInterval、TUIC 枚举/heartbeat、布尔/指纹/Reality/证书 pin/ECH/WireGuard/SSH/HTTP header、SOCKS 版本、URL_TEST 组与 settings.testUrl 校验，精确 path）；core-model 共享 normalizeHopInterval，Hysteria/Hysteria2 hop_interval 与 TUIC heartbeat 输出前归一化；表示必须提供 serverPorts 否则报错不静默丢弃。`core-link:test`、`core-config:test` 通过。
 - H 线完成；真机数据面未实测（本环境无可用节点/Redroid；结果以单测与日志为准，未冒充）。
+
+### 构建纪律与环境（重启后必读）
+- 所有 Gradle/Go/gomobile 构建与测试**只在开发主机 yuybox-dev 容器执行**，手机 proot 本地禁止构建（手机只做编排、读写代码、git 提交推送）。
+- 连接方式：手机执行 `/root/workspace/devsh <<'EOF' ... EOF`（脚本读取 DSH 已保存的“开发专用”SSH 主机凭据，进入 `yuybox-dev` 容器；容器内 `/workspace/repo` 为从 GitHub 拉取的最新仓库，`app/libs/libbox.aar` 已从 `/workspace/libbox.aar` 复制）。
+- 容器资源：1 vCPU、约 1.5GB 可用内存 + 6GB swap、约 5GB 磁盘。构建必须**串行**：一次只跑一个 Gradle 或 Go 进程；Gradle 用 `--no-daemon --max-workers=1 -Dorg.gradle.jvmargs="-Xmx1200m -XX:MaxMetaspaceSize=512m"`；Go AAR 三内核逐个（每内核三 ABI 内逐个）构建；构建前 `free -m`/`df -h`，不足先降并行/清理生成目录（不要乱删源码）。
+- 流程：手机提交分支并 push → 容器 `git fetch origin` 后 checkout 分支或主线的指定 commit → 容器构建/测试 → 失败日志回传对应子代理修复 → 通过后主线合并 main 并更新 PROGRESS。
