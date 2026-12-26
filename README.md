@@ -213,8 +213,8 @@ Repository（StateFlow，后台线程）
 | core-link | 91 | 逐协议链接解析/生成、userinfo 冒号、URL 编码、IPv6、中文/空格节点名、错误定位、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo |
 | core-config | 41 | 4 组 golden 配置、全部错误码、GLOBAL/DIRECT 语义、DNS/FakeIP、按应用规则、WG endpoint、ECH、脱敏、1000 节点+200 规则性能 |
 | core-backup | 46 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
-| app | 16 | 更新检查版本比较、清单安全（receiver 非导出）、订阅 ID 全部 fields、恢复安全字段策略、日志 id/pinned |
-| **合计** | **210** | 全部通过 |
+| app | 15 | 更新检查版本比较、清单安全（receiver 非导出）、订阅 ID 全部 fields、恢复安全字段策略、日志 id/pinned |
+| **合计** | **209** | 全部通过 |
 
 性能：`ConfigGenerator` 生成 1000 节点 + 200 规则 + 10 分组在本机实测最优 **18ms**（目标 < 500ms）。
 

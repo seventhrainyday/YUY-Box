@@ -13,7 +13,7 @@
 
 ## 测试与验证（v1.0.1）
 
-- 单元测试（开发容器内 `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 通过）：core-link 96、core-config 51、core-backup 47、app 16，共 **210** 全部通过；Android lint 通过。
+- 单元测试（开发容器内 `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 通过）：core-link 96、core-config 51、core-backup 47、app 15，共 **209** 全部通过；Android lint 通过。
 - GitHub Actions（v1.0.1 标签）：`build`（libbox 源码构建/缓存 → 单测 → lint → 签名 Release → 版本断言 → apksigner verify）与 `release`（挂载三个 ABI APK 到 Release）均成功。
 - 真机（Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 签名包覆盖安装、数据保留）：
   - 直连模式静置 60 秒：导出日志 `sing-box started` 仅 1 次、`started at tun0` 仅 1 次、无 reload、无 tun1；226 条 TUN inbound、383 条进程命中；Quetta 加载 example.com 正常。
