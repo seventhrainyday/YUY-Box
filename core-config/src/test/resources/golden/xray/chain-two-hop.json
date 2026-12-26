@@ -1,0 +1,233 @@
+{
+    "log": {
+        "loglevel": "info",
+        "access": "none",
+        "error": "/data/user/0/com.yuybox.app/files/xray-error.log"
+    },
+    "dns": {
+        "servers": [
+            {
+                "address": "https://1.1.1.1:443/dns-query",
+                "finalQuery": true,
+                "tag": "dns-remote"
+            },
+            {
+                "address": "223.5.5.5",
+                "tag": "dns-direct"
+            }
+        ],
+        "queryStrategy": "UseIPv4v6"
+    },
+    "inbounds": [
+        {
+            "tag": "tun-in",
+            "protocol": "tun",
+            "settings": {
+                "name": "tun-in",
+                "mtu": 9000
+            },
+            "sniffing": {
+                "enabled": true,
+                "destOverride": [
+                    "http",
+                    "tls",
+                    "quic"
+                ],
+                "routeOnly": false
+            }
+        },
+        {
+            "tag": "mixed-in",
+            "protocol": "mixed",
+            "listen": "127.0.0.1",
+            "port": 2080,
+            "settings": {
+                "auth": "noauth",
+                "udp": true
+            },
+            "sniffing": {
+                "enabled": true,
+                "destOverride": [
+                    "http",
+                    "tls",
+                    "quic"
+                ],
+                "routeOnly": false
+            }
+        }
+    ],
+    "outbounds": [
+        {
+            "tag": "direct",
+            "protocol": "freedom"
+        },
+        {
+            "tag": "block",
+            "protocol": "blackhole"
+        },
+        {
+            "tag": "dns",
+            "protocol": "dns",
+            "settings": {}
+        },
+        {
+            "tag": "p_chainfirst",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [
+                    {
+                        "address": "198.51.100.10",
+                        "port": 443,
+                        "users": [
+                            {
+                                "id": "11111111-2222-3333-4444-555555555555",
+                                "encryption": "none",
+                                "flow": "xtls-rprx-vision"
+                            }
+                        ]
+                    }
+                ]
+            },
+            "streamSettings": {
+                "security": "reality",
+                "realitySettings": {
+                    "serverName": "www.example.com",
+                    "fingerprint": "chrome",
+                    "publicKey": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
+                    "shortId": "0123abcd"
+                }
+            }
+        },
+        {
+            "tag": "p_chainexit",
+            "protocol": "trojan",
+            "settings": {
+                "servers": [
+                    {
+                        "address": "198.51.100.11",
+                        "port": 443,
+                        "password": "test-password"
+                    }
+                ]
+            },
+            "streamSettings": {
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "exit.example.com"
+                }
+            }
+        },
+        {
+            "tag": "c_chainmain_0",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [
+                    {
+                        "address": "198.51.100.10",
+                        "port": 443,
+                        "users": [
+                            {
+                                "id": "11111111-2222-3333-4444-555555555555",
+                                "encryption": "none",
+                                "flow": "xtls-rprx-vision"
+                            }
+                        ]
+                    }
+                ]
+            },
+            "streamSettings": {
+                "security": "reality",
+                "realitySettings": {
+                    "serverName": "www.example.com",
+                    "fingerprint": "chrome",
+                    "publicKey": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
+                    "shortId": "0123abcd"
+                }
+            }
+        },
+        {
+            "tag": "c_chainmain_1",
+            "protocol": "trojan",
+            "settings": {
+                "servers": [
+                    {
+                        "address": "198.51.100.11",
+                        "port": 443,
+                        "password": "test-password"
+                    }
+                ]
+            },
+            "streamSettings": {
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "exit.example.com"
+                },
+                "sockopt": {
+                    "dialerProxy": "c_chainmain_0"
+                }
+            }
+        }
+    ],
+    "routing": {
+        "domainStrategy": "IPIfNonMatch",
+        "rules": [
+            {
+                "type": "field",
+                "port": "53",
+                "outboundTag": "dns"
+            },
+            {
+                "type": "field",
+                "domain": [
+                    "domain:example.com"
+                ],
+                "outboundTag": "c_chainmain_1"
+            },
+            {
+                "type": "field",
+                "ip": [
+                    "203.0.113.0/24"
+                ],
+                "outboundTag": "direct"
+            },
+            {
+                "type": "field",
+                "ip": [
+                    "0.0.0.0/8",
+                    "10.0.0.0/8",
+                    "100.64.0.0/10",
+                    "127.0.0.0/8",
+                    "169.254.0.0/16",
+                    "172.16.0.0/12",
+                    "192.0.0.0/24",
+                    "192.0.2.0/24",
+                    "192.88.99.0/24",
+                    "192.168.0.0/16",
+                    "198.18.0.0/15",
+                    "198.51.100.0/24",
+                    "203.0.113.0/24",
+                    "224.0.0.0/3",
+                    "::/127",
+                    "fc00::/7",
+                    "fe80::/10",
+                    "ff00::/8"
+                ],
+                "outboundTag": "direct"
+            },
+            {
+                "type": "field",
+                "network": "tcp,udp",
+                "outboundTag": "c_chainmain_1"
+            }
+        ]
+    },
+    "policy": {
+        "system": {
+            "statsInboundUplink": true,
+            "statsInboundDownlink": true,
+            "statsOutboundUplink": true,
+            "statsOutboundDownlink": true
+        }
+    },
+    "stats": {}
+}
