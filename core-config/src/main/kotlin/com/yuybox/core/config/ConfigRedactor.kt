@@ -76,6 +76,10 @@ object ConfigRedactor {
     private val COLON_KV_REGEX = Regex(
         """(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*([^\r\n]+)""",
     )
+    // YAML 配置（Mihomo）的 `password: xxx` / `private-key: xxx` 等冒号键值形式（键名可带引号、可带列表 "- " 前缀）。
+    private val YAML_KV_REGEX = Regex(
+        """(?mi)^(\s*-?\s*"?(?:password|passwd|uuid|token|secret|private[-_]key|private[-_]key[-_]passphrase|pre[-_]shared[-_]key|public[-_]key|peer[-_]public[-_]key|auth[-_]str|auth|plugin[-_]opts|authorization|proxy-authorization|cookie)"?\s*:\s*)(.+)$""",
+    )
     // Reality / WireGuard 裸密钥：单行 32/43/44 字符 base64（含 URL-safe）或 64 位 hex，
     // 出现在 private_key/public_key/peer_public_key/private_key_passphrase 等键后面时由 KV 规则处理；
     // 这里兜底独立出现的 WireGuard/Reality 风格密钥（43+ 字符 base64 且非普通长串）。
@@ -100,6 +104,7 @@ object ConfigRedactor {
         }
         out = KV_REGEX.replace(out, "$1=***")
         out = COLON_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}: ***" }
+        out = YAML_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}***" }
         out = BARE_KEY_REGEX.replace(out) { m -> m.value.replace(m.groupValues[1], "***") }
         out = BEARER_REGEX.replace(out, "Bearer ***")
         out = LONG_BLOB_REGEX.replace(out, "[REDACTED-BLOB]")
