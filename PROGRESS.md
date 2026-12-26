@@ -117,4 +117,7 @@
 - 状态：进行中。
 
 ### H 线（line-h-residuals）残留收尾
-- 状态：进行中。
+- 状态：进行中（单元 1、2 已合并 main）。
+- 单元 1（8e9c1b0）：恢复预览列出订阅 URL 旧→新差异（脱敏 scheme+host，默认不导入时标“保留旧值”，勾选敏感字段后标“替换/导入”）；core-backup 测试 50 项通过、app 编译通过。
+- 单元 2（eb4d598）：TUIC/AnyTLS 证书 pin 解析（pinSHA256/pcs/hex 转 base64 SPKI）与 LinkBuilder 导出；core-link 测试通过。
+- 待做：validateProfile 字段级兜底、hop_interval 输出前归一化。
