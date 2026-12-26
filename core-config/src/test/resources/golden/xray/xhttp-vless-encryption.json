@@ -139,6 +139,20 @@
         "rules": [
             {
                 "type": "field",
+                "inboundTag": [
+                    "dns-remote"
+                ],
+                "outboundTag": "p_xhttp1"
+            },
+            {
+                "type": "field",
+                "inboundTag": [
+                    "dns-direct"
+                ],
+                "outboundTag": "direct"
+            },
+            {
+                "type": "field",
                 "port": "53",
                 "outboundTag": "dns"
             },

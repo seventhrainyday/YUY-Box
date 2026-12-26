@@ -173,6 +173,20 @@
         "rules": [
             {
                 "type": "field",
+                "inboundTag": [
+                    "dns-remote"
+                ],
+                "outboundTag": "c_chainmain_1"
+            },
+            {
+                "type": "field",
+                "inboundTag": [
+                    "dns-direct"
+                ],
+                "outboundTag": "direct"
+            },
+            {
+                "type": "field",
                 "port": "53",
                 "outboundTag": "dns"
             },
