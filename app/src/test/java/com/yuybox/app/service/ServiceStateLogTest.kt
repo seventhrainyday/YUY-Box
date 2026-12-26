@@ -56,4 +56,22 @@ class ServiceStateLogTest {
         assertTrue(lines.any { it.message.contains("sing-box started") && it.pinned })
         assertTrue(lines.none { it.message == "kernel-0" })
     }
+
+    @Test
+    fun kernelClearLogsKeepsPinnedLifecycleLinesButUserClearRemovesAll() {
+        ServiceState.clearLogs()
+        ServiceState.configureLogs(maxLines = 100, level = ServiceState.LEVEL_TRACE)
+        ServiceState.appendLogs(
+            listOf(LogLine(time = 1L, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "reload requested: source=ACTION_RELOAD")),
+            force = true,
+        )
+        ServiceState.appendLogs(listOf(LogLine(time = 2L, level = ServiceState.LEVEL_INFO, levelName = "INFO", message = "kernel-line")))
+        // 内核启动/reload 回调：只清内核日志，保留生命周期行
+        ServiceState.clearLogs(keepPinned = true)
+        assertEquals(1, ServiceState.logs.value.size)
+        assertTrue(ServiceState.logs.value[0].message.contains("reload requested"))
+        // 用户手动清空：全部清除
+        ServiceState.clearLogs()
+        assertTrue(ServiceState.logs.value.isEmpty())
+    }
 }

@@ -154,10 +154,22 @@ object ServiceState {
         }
     }
 
-    fun clearLogs() {
+    /**
+     * 清空日志。默认清空全部（用户在日志页手动点「清空」）。
+     * [keepPinned] = true 用于内核启动/reload 时内核发来的 clearLogs 回调：
+     * 只清内核日志，保留服务生命周期行（started/reload 来源/tun/重连），否则导出日志无法核对。
+     */
+    fun clearLogs(keepPinned: Boolean = false) {
         synchronized(logLock) {
-            logBuffer.clear()
-            logs.value = emptyList()
+            if (keepPinned) {
+                val kept = ArrayList<LogLine>()
+                for (line in logBuffer) if (line.pinned) kept += line
+                logBuffer.clear()
+                logBuffer.addAll(kept)
+            } else {
+                logBuffer.clear()
+            }
+            logs.value = logBuffer.toList()
         }
     }
 

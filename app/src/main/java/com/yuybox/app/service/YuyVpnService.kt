@@ -677,7 +677,8 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
 
         override fun clearLogs() {
-            ServiceState.clearLogs()
+            // 内核启动/reload 时会发 clearLogs 清掉它自己的旧日志；服务生命周期日志必须保留。
+            ServiceState.clearLogs(keepPinned = true)
         }
 
         override fun writeLogs(messageList: LogIterator) {

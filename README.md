@@ -213,17 +213,18 @@ Repository（StateFlow，后台线程）
 | core-link | 91 | 逐协议链接解析/生成、userinfo 冒号、URL 编码、IPv6、中文/空格节点名、错误定位、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo |
 | core-config | 41 | 4 组 golden 配置、全部错误码、GLOBAL/DIRECT 语义、DNS/FakeIP、按应用规则、WG endpoint、ECH、脱敏、1000 节点+200 规则性能 |
 | core-backup | 46 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
-| app | 4 | 更新检查版本比较（只提示严格更新，不降级） |
-| **合计** | **182** | 全部通过 |
+| app | 16 | 更新检查版本比较、清单安全（receiver 非导出）、订阅 ID 全部 fields、恢复安全字段策略、日志 id/pinned |
+| **合计** | **210** | 全部通过 |
 
 性能：`ConfigGenerator` 生成 1000 节点 + 200 规则 + 10 分组在本机实测最优 **18ms**（目标 < 500ms）。
 
 ### 真机验证（Xiaomi 24031PN0DC / Android SDK 37）
 
-- 覆盖安装签名 Release APK（1.0.0 → 1.0.0，数据保留）。
-- 直连模式连接后静置 > 7 分钟：连接计时持续增长、会话流量增长到 ~76MB、无掉线；导出日志无 `reload` / `command client disconnected` 行（自激循环已消除）。
-- 浏览器（Quetta）在直连模式下成功打开 `example.com`；导出日志有 478 行 `inbound/tun[tun-in]: inbound connection ...`、661 行 `router: found package name: ...`、出站 `direct`。
-- 节点「日本大阪」（订阅节点）在规则模式下可连接。
+- 覆盖安装签名 Release APK（v1.0.0 → v1.0.1，数据保留）。
+- 直连模式静置 60 秒（v1.0.1）：导出日志 `sing-box started` 仅 1 次、`started at tun0` 仅 1 次、无 reload / 无 tun1；226 条 TUN inbound、383 条进程命中；浏览器打开 example.com 正常。
+- 规则模式走「日本大阪」VLESS：浏览器 `ipwho.is` 返回出口 `103.204.172.80`；日志有 294 条 TUN TCP inbound、86 条 TUN DNS、180 条 `outbound/vless`、555 条进程命中。
+- 改设置（路由模式切换）触发 reload：隧道未重建、计时与流量连续。
+- FakeIP 开启后日志出现 `route(dns-fakeip)`、`198.18.0.2`、`found fakeip domain: ...`。
 - 已知未在真机完成的项见 [已知限制](#已知限制)。
 
 ## 发版检查清单
