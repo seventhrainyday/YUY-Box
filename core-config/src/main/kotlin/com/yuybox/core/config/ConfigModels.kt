@@ -46,6 +46,8 @@ sealed interface ConfigResult {
         val groupTags: Map<String, String>,
         val finalTag: String,
         val ruleSetFiles: List<RuleSetFile>,
+        /** CHAIN 组 id → 各跳在配置中的出站 tag（首跳…末跳），用于 UI 逐跳测速与延迟展示。 */
+        val chainHopTags: Map<String, List<String>> = emptyMap(),
     ) : ConfigResult
 
     data class Failure(val errors: List<ConfigMessage>) : ConfigResult

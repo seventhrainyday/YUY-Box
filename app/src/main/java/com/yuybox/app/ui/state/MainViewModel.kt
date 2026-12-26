@@ -94,7 +94,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class AppScreen {
-    DASHBOARD, PROFILES, ROUTING, DNS, SUBSCRIPTIONS, CONNECTIONS, LOGS, BACKUP, SETTINGS, ABOUT, CONFIG_PREVIEW,
+    DASHBOARD, PROFILES, CHAIN, ROUTING, DNS, SUBSCRIPTIONS, CONNECTIONS, LOGS, BACKUP, SETTINGS, ABOUT, CONFIG_PREVIEW,
 }
 
 data class ImportIssue(val line: Int, val message: String, val field: String?)
@@ -183,6 +183,8 @@ data class UiState(
     val exitIpChecking: Boolean = false,
     val profileTags: Map<String, String> = emptyMap(),
     val tagProfiles: Map<String, String> = emptyMap(),
+    /** CHAIN 组 id → 各跳出站 tag（首跳…末跳），来自最近一次成功生成的配置，用于逐跳测速与展示。 */
+    val chainHopTags: Map<String, List<String>> = emptyMap(),
     val connectedProfileName: String = "",
     val connectedServiceMode: String = "VPN",
     val startedAt: Long = 0L,
@@ -325,6 +327,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             ServiceState.tagProfiles.collect { t -> _ui.update { it.copy(tagProfiles = t) } }
+        }
+        viewModelScope.launch {
+            ServiceState.chainHopTags.collect { t -> _ui.update { it.copy(chainHopTags = t) } }
         }
         viewModelScope.launch {
             ServiceState.connectedProfileName.collect { n -> _ui.update { it.copy(connectedProfileName = n) } }
@@ -552,7 +557,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val profiles = repository.snapshotProfiles()
             val profile = profiles.firstOrNull { it.id == id }
+            val chainGroup = repository.snapshotGroups().firstOrNull { it.id == id && it.type == GroupType.CHAIN }
             settingsRepository.update { it.copy(selectedProfileId = id) }
+            if (chainGroup != null) {
+                note("已设为当前链路：${chainGroup.name}")
+                reloadIfConnected()
+                return@launch
+            }
             // 同组选节点：若运行中的该分组是选择组（selector），直接通过内核 selectOutbound 切换，
             // 不重建隧道；其他情况才 reload。标签规则与 ConfigGenerator 保持一致。
             val groupId = profile?.groupId
@@ -707,10 +718,112 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteGroup(id: String) {
         viewModelScope.launch {
+            val wasSelectedChain = _ui.value.settings.selectedProfileId == id &&
+                repository.snapshotGroups().firstOrNull { it.id == id }?.type == GroupType.CHAIN
             repository.deleteGroup(id)
+            if (wasSelectedChain) {
+                settingsRepository.update { settings ->
+                    if (settings.selectedProfileId == id) settings.copy(selectedProfileId = null) else settings
+                }
+            }
             note("分组已删除；组内节点已移到未分组，相关规则改为指向当前节点")
             reloadIfConnected()
         }
+    }
+
+    // ======================= 链式构建器 =======================
+    /**
+     * 保存链式组并可选地设为当前链路。
+     * 链组 id 为空（新建）时生成 UUID 并返回其 id（通过 [onSaved] 回调给 UI）。
+     * 其他分组类型保持原行为；CHAIN 组的成员顺序由 [ProxyGroup.members] 决定。
+     */
+    fun saveChainGroup(group: ProxyGroup, setActive: Boolean, onSaved: ((ProxyGroup) -> Unit)? = null) {
+        viewModelScope.launch {
+            val snapshot = repository.snapshotGroups()
+            val existing = snapshot.firstOrNull { it.id == group.id && it.id.isNotBlank() }
+            val now = System.currentTimeMillis()
+            val toSave = if (existing == null) {
+                group.copy(
+                    id = if (group.id.isNotBlank()) group.id else UUID.randomUUID().toString(),
+                    name = group.name.trim().ifBlank { "未命名链路" },
+                    type = GroupType.CHAIN,
+                    sortOrder = (snapshot.maxOfOrNull { it.sortOrder } ?: -1) + 1,
+                    createdAt = now,
+                )
+            } else {
+                group.copy(
+                    name = group.name.trim().ifBlank { existing.name },
+                    type = GroupType.CHAIN,
+                    sortOrder = existing.sortOrder,
+                    createdAt = existing.createdAt,
+                )
+            }
+            repository.saveGroup(toSave)
+            if (setActive) {
+                settingsRepository.update { it.copy(selectedProfileId = toSave.id) }
+            }
+            note(if (setActive) "链路「${toSave.name}」已保存并设为当前链路" else "链路「${toSave.name}」已保存")
+            onSaved?.invoke(toSave)
+            reloadIfConnected()
+        }
+    }
+
+    /**
+     * 解析链组各跳的当前出站 tag：
+     * 优先用运行中会话的 [ServiceState.chainHopTags]（由生成配置写入），
+     * 否则按 ChainTags 规则为每个节点跳合成 tag（分组跳取其组出站 tag，与生成器一致）。
+     */
+    private fun resolveChainHopTags(group: ProxyGroup): List<String> {
+        return ChainTagsResolver.hopTags(
+            group = group,
+            groups = _ui.value.groups,
+            profiles = _ui.value.profiles,
+            known = ServiceState.chainHopTags.value,
+        )
+    }
+
+    /** 整链 URL 测速：对末跳出站 tag 触发内核 URL 测速。 */
+    fun testChainUrl(chainGroupId: String) {
+        if (ServiceState.status.value != ConnectionStatus.STARTED) {
+            fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+            return
+        }
+        val group = _ui.value.groups.firstOrNull { it.id == chainGroupId && it.type == GroupType.CHAIN }
+        if (group == null) {
+            fail("链式组不存在")
+            return
+        }
+        val lastTag = resolveChainHopTags(group).lastOrNull()
+        if (lastTag == null) {
+            fail("该链路尚未展开为可用出站，请检查各跳后重新连接")
+            return
+        }
+        val error = BoxCommands.urlTest(lastTag)
+        if (error != null) fail("整链测速触发失败：${LogRedactor.redact(error)}") else note("已触发整链测速，结果稍后显示")
+    }
+
+    /** 逐跳 URL 测速：对链组每个跳的出站 tag 分别触发 URL 测速。 */
+    fun testChainHops(chainGroupId: String) {
+        if (ServiceState.status.value != ConnectionStatus.STARTED) {
+            fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+            return
+        }
+        val group = _ui.value.groups.firstOrNull { it.id == chainGroupId && it.type == GroupType.CHAIN }
+        if (group == null) {
+            fail("链式组不存在")
+            return
+        }
+        val tags = resolveChainHopTags(group)
+        if (tags.isEmpty()) {
+            fail("该链路没有可测速的出站")
+            return
+        }
+        var errors = 0
+        for (tag in tags) {
+            if (BoxCommands.urlTest(tag) != null) errors++
+        }
+        if (errors > 0) fail("已触发 ${tags.size - errors} 跳测速，$errors 跳触发失败")
+        else note("已触发 ${tags.size} 跳逐跳测速，结果稍后显示")
     }
 
     // ======================= 路由规则 =======================
@@ -1660,6 +1773,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun mapScreenName(name: String): AppScreen? = when (name.lowercase()) {
         "dashboard", "home" -> AppScreen.DASHBOARD
         "profiles", "nodes" -> AppScreen.PROFILES
+        "chain", "chains" -> AppScreen.CHAIN
         "routing", "rules" -> AppScreen.ROUTING
         "dns" -> AppScreen.DNS
         "subscriptions", "subscription" -> AppScreen.SUBSCRIPTIONS

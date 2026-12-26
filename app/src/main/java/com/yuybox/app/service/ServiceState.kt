@@ -106,6 +106,8 @@ object ServiceState {
     /** profileId -> tag（由生成配置时记录，用于把内核 tag 映射回节点）。 */
     val profileTags = MutableStateFlow<Map<String, String>>(emptyMap())
     val tagProfiles = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** CHAIN 组 id → 各跳出站 tag（首跳…末跳），用于逐跳测速与延迟展示。 */
+    val chainHopTags = MutableStateFlow<Map<String, List<String>>>(emptyMap())
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<LogLine>()
@@ -220,6 +222,7 @@ object ServiceState {
     fun resetSession() {
         connections.value = emptyMap()
         outboundDelays.value = emptyMap()
+        chainHopTags.value = emptyMap()
         groups.value = emptyMap()
         outboundTraffic.value = emptyMap()
         traffic.value = TrafficStats()

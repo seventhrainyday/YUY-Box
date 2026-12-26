@@ -96,7 +96,16 @@
 > 每条线在独立 worktree/分支开发，逐单元 commit+push；完成后由主线合并并在下方记录。
 
 ### A 线（line-a-chain）链式构建器
-- 状态：进行中。
+- 状态：实现完成，待主线合并后跑全量 `:app:testDebugUnitTest` 与真机验收。
+- **core-config sing-box 链式生成**：
+  - CHAIN 组展开为显式出站链：节点跳生成独立合成出站 `ChainTags.hopTag(groupId, index)`，不修改原节点自身出站；首跳无 detour，之后每跳 detour 指向前一跳；链组对外 tag=末跳 tag（`groupTags[chainId]`、选中链 `finalTag` 同类）。
+  - 组跳：SELECTOR/URL_TEST 与嵌套 CHAIN（取嵌套链末跳 tag）只能作为首跳，作为后续跳的 detour 目标；分组/嵌套链放在中间或末尾会静默跳过前一跳，生成期报 `CHAIN_HOP_UNSUPPORTED`；FOLDER 不可作跳。
+  - 生成期错误（path 定位到 `groups[i].members[j]`）：`CHAIN_EMPTY`、`CHAIN_HOP_MISSING`、`CHAIN_HOP_DISABLED`、`CHAIN_HOP_INVALID`、`CHAIN_HOP_UNSUPPORTED`、`CHAIN_DUPLICATE_HOP`、`CHAIN_SELF_REFERENCE`、`CHAIN_CYCLE`、`CHAIN_TOO_SHORT`、`CHAIN_HOP_DETOUR_CONFLICT`、`CHAIN_NOT_READY`。被选中或被规则引用的链整链 error（不降级直连，链跳节点纳入 `hardReferencedIds`）；未被引用的坏链 warning + `CHAIN_SKIPPED` 跳过。
+  - 规则 `group:<chainId>` 解析到末跳 tag；`ConfigResult.Success` / `EngineConfigResult.Success` 输出 `chainHopTags` 供 UI 逐跳测速。
+  - 测试：`ChainConfigGeneratorTest`（两跳/多跳 detour 方向、组跳、嵌套、环、重复、缺失、禁用、节点 detour 冲突、规则引用、选中链 finalTag、chainHopTags、不直连回退、未引用坏链 warning+跳过）；既有 4 个 golden 未变化。
+- **订阅刷新链引用**：新增 core-model `SubscriptionRemap`；`YuyRepository.replaceSubscriptionProfiles` 落库事务内重映射 CHAIN 组 `members`（节点旧 id→新确定性 id，保留 `profile:`/`group:` 前缀）、规则 `profile:<old>`、其他节点 detour，并重映射 `selectedProfileId`（选中项为链组 id 时保持不变）；`SubscriptionManager` 移除会覆盖该重映射的旧 selected 重置。测试 `ChainSubscriptionRefreshTest`（JSON payload 编码/解码往返模拟落库读回，JVM 单测无 Robolectric/Room，已注释说明）。
+- **UI/VM**：新增 `AppScreen.CHAIN` 抽屉入口与节点页「链式构建器」管理入口；`ChainBuilderScreen` 支持选择/新建 CHAIN 组、有序跳列表、添加节点/分组、删除、长按拖拽重排、保存、保存并设为当前链路、整链/逐跳测速与每跳延迟；`MainViewModel` 新增 `saveChainGroup`/`selectProfile` 识别链组/`testChainUrl`（末跳）/`testChainHops`（逐跳，复用现有 `BoxCommands.urlTest(tag)`）并收集 `chainHopTags`；`ServiceState`/`ActiveMeta`/`ConnectionManager`/`YuyVpnService` 沿用 B 线 `chainHopTags` 字段名传递并在进程重建后恢复；主页在选中 CHAIN 时展示首跳→…→末跳名称/延迟/状态与整链/逐跳测速按钮，不再因 selected profile 为空而误报未选节点。
+- **测试**：`ChainConfigGeneratorTest`、`ChainSubscriptionRefreshTest`、`ChainUiLogicTest`（ChainDraft 增删/拖拽移动、ChainTagsResolver、ChainView）。真机/Redroid 未在本环境实测。
 
 ### B 线（line-b-engine）Engine 抽象 + SingBoxEngine
 - 状态：进行中。

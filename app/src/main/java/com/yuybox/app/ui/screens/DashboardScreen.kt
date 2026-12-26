@@ -41,6 +41,8 @@ import com.yuybox.app.ui.components.SectionTitle
 import com.yuybox.app.ui.components.Sparkline
 import com.yuybox.app.ui.components.SwitchRow
 import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.ui.state.AppScreen
+import com.yuybox.app.ui.state.ChainView
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.formatBytes
@@ -49,6 +51,7 @@ import com.yuybox.app.ui.theme.formatSpeed
 import com.yuybox.app.ui.theme.latencyColor
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.RouteMode
@@ -59,6 +62,9 @@ import kotlinx.coroutines.delay
 fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val profilesById = remember(ui.profiles) { ui.profiles.associateBy { it.id } }
     val selected = ui.settings.selectedProfileId?.let { profilesById[it] }
+    val selectedChain = remember(ui.groups, ui.settings.selectedProfileId) {
+        ui.groups.firstOrNull { it.id == ui.settings.selectedProfileId && it.type == GroupType.CHAIN }
+    }
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp),
@@ -84,11 +90,11 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
                 )
             }
         }
-        item(key = "hero") { StatusHeroCard(ui, viewModel, selected, profilesById) }
+        item(key = "hero") { StatusHeroCard(ui, viewModel, selected, selectedChain, profilesById) }
         item(key = "traffic") { TrafficCards(viewModel) }
         item(key = "quick") { QuickToggles(ui, viewModel) }
-        item(key = "chain") { ChainCard(ui, selected) }
-        item(key = "latency") { LatencyCard(ui, viewModel, selected) }
+        item(key = "chain") { ChainCard(ui, selected, selectedChain, viewModel) }
+        item(key = "latency") { LatencyCard(ui, viewModel, selected, selectedChain) }
         item(key = "exit") { ExitIpCard(ui, viewModel) }
         item(key = "session") { SessionTrafficCard(ui) }
     }
@@ -99,6 +105,7 @@ private fun StatusHeroCard(
     ui: UiState,
     viewModel: MainViewModel,
     selected: ProxyProfile?,
+    selectedChain: ProxyGroup?,
     profilesById: Map<String, ProxyProfile>,
 ) {
     val status = ui.serviceStatus
@@ -125,10 +132,12 @@ private fun StatusHeroCard(
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = when {
-                        selected == null && ui.settings.routeMode != RouteMode.DIRECT ->
+                        selected == null && selectedChain == null && ui.settings.routeMode != RouteMode.DIRECT ->
                             tr("还没有选择节点，请到「节点」页导入并选中一个", "No profile selected. Import one in Profiles")
                         ui.settings.routeMode == RouteMode.DIRECT ->
                             tr("直连模式：不经过任何代理节点", "Direct mode: bypass all proxies")
+                        selectedChain != null ->
+                            "${selectedChain.name} · " + tr("链式链路 ${selectedChain.members.size} 跳", "chain ${selectedChain.members.size} hops")
                         selected != null -> "${selected.name} · ${Protocols.displayName(selected.type)}"
                         else -> ""
                     },
@@ -287,11 +296,82 @@ private fun QuickToggles(ui: UiState, viewModel: MainViewModel) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChainCard(ui: UiState, selected: ProxyProfile?) {
+private fun ChainCard(ui: UiState, selected: ProxyProfile?, selectedChain: ProxyGroup?, viewModel: MainViewModel) {
     val profilesById = remember(ui.profiles) { ui.profiles.associateBy { it.id } }
     YuyCard(Modifier.fillMaxWidth()) {
         Text(tr("当前出站链路", "Active outbound chain"), style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(8.dp))
+        if (selectedChain != null) {
+            val hops = ChainView.hops(selectedChain, ui.profiles, ui.groups, ui.chainHopTags)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                PillText(tr("链式组", "Chain"))
+                Spacer(Modifier.width(6.dp))
+                Text(selectedChain.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.height(8.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                hops.forEachIndexed { index, hop ->
+                    PillText(
+                        "${index + 1}. ${hop.name}",
+                        container = if (hop.missing) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+                        content = if (hop.missing) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    if (index < hops.lastIndex) {
+                        Text("→", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            hops.forEachIndexed { index, hop ->
+                val delay = hop.tag?.let { ui.outboundDelays[it]?.delayMs }?.takeIf { it > 0 }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                    Text(
+                        tr("第 ${index + 1} 跳", "Hop ${index + 1}") + " · " + hop.name,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (hop.missing) {
+                        Text(tr("已失效", "Missing"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                    } else if (delay != null) {
+                        Text("$delay ms", style = MaterialTheme.typography.labelSmall, color = latencyColor(delay))
+                    } else {
+                        Text(tr("未测", "—"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            val lastHop = hops.lastOrNull()
+            val lastTag = lastHop?.tag
+            val wholeDelay = lastTag?.let { ui.outboundDelays[it]?.delayMs }?.takeIf { it > 0 }
+            val statusText = when {
+                ui.serviceStatus != ConnectionStatus.STARTED -> tr("未连接", "Disconnected")
+                wholeDelay != null -> tr("整链已连接 · 末跳 ${wholeDelay} ms", "Connected · exit ${wholeDelay} ms")
+                else -> tr("已连接 · 整链未测速", "Connected · chain untested")
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(onClick = { viewModel.selectScreen(AppScreen.CHAIN) }) {
+                    Text(tr("编辑链路", "Edit chain"))
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                tr(
+                    "最终出站：${lastHop?.name ?: "?"}（规则出站引用「当前节点」时指向这里）",
+                    "Final outbound: ${lastHop?.name ?: "?"}",
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            return@YuyCard
+        }
         if (selected == null) {
             Text(
                 tr("尚未选择节点。导入后点击节点卡片即可设为当前节点。", "No profile selected yet."),
@@ -339,8 +419,48 @@ private fun ChainCard(ui: UiState, selected: ProxyProfile?) {
 }
 
 @Composable
-private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyProfile?) {
+private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyProfile?, selectedChain: ProxyGroup?) {
     YuyCard(Modifier.fillMaxWidth()) {
+        if (selectedChain != null && selected == null) {
+            val hops = ChainView.hops(selectedChain, ui.profiles, ui.groups, ui.chainHopTags)
+            val lastTag = hops.lastOrNull()?.tag
+            val wholeDelay = lastTag?.let { ui.outboundDelays[it]?.delayMs }?.takeIf { it > 0 }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("链路延迟", "Chain latency"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                LatencyBadge(wholeDelay)
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (ui.serviceStatus == ConnectionStatus.STARTED) {
+                    tr(
+                        "整链测速测末跳出站，逐跳测速测每一跳；结果会显示在上方链路全貌。",
+                        "Chain test probes the exit hop; per-hop test probes every hop. Results show in the chain overview.",
+                    )
+                } else {
+                    tr("URL 测速需要先连接代理。", "URL tests require an active connection.")
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { viewModel.testChainHops(selectedChain.id) },
+                    enabled = ui.serviceStatus == ConnectionStatus.STARTED,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(tr("逐跳测速", "Per-hop test"))
+                }
+                Button(
+                    onClick = { viewModel.testChainUrl(selectedChain.id) },
+                    enabled = ui.serviceStatus == ConnectionStatus.STARTED,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(tr("整链测速", "Chain test"))
+                }
+            }
+            return@YuyCard
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("延迟与历史", "Latency & history"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
             if (selected != null) LatencyBadge(ui.latencies[selected.id]?.let { it.urlMs ?: it.tcpMs })

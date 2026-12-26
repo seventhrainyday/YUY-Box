@@ -81,11 +81,41 @@ private class Generator(private val request: ConfigRequest) {
         val defaultTag: String?,
     )
 
+    private enum class ChainHopKind { PROFILE, GROUP }
+
+    /** 展平前的链跳：节点 id 或分组 id，[path] 指向 members 中原始位置。 */
+    private data class ChainHopDescriptor(
+        val kind: ChainHopKind,
+        val id: String,
+        val path: String,
+    )
+
+    /** 展平后的链跳：节点跳是独立合成出站（[tag]），分组跳直接复用分组出站 tag。 */
+    private data class BuiltChainHop(
+        val kind: ChainHopKind,
+        val id: String,
+        val tag: String,
+        /** 仅节点跳使用：合成出站的 detour 目标（首跳为 null）。 */
+        val detourTag: String?,
+    )
+
+    private data class BuiltChain(
+        val group: ProxyGroup,
+        val hops: List<BuiltChainHop>,
+        val hopTags: List<String>,
+        val lastTag: String,
+    )
+
     private val generatedProfiles = LinkedHashMap<String, BuiltProfile>()
     private val failedProfiles = LinkedHashMap<String, ConfigMessage>()
     private val generatedGroups = LinkedHashMap<String, BuiltGroup>()
+    private val generatedChains = LinkedHashMap<String, BuiltChain>()
+    private val chainOutbounds = LinkedHashMap<String, JsonObject>()
+    private val failedChains = HashSet<String>()
     private var selected: ProxyProfile? = null
     private var selectedIndex: Int = -1
+    /** 选中项是 CHAIN 组 id 时的链组 id（不是节点）。 */
+    private var selectedChainId: String? = null
     private var finalTag: String = ""
     private var finalGroupId: String? = null
 
@@ -137,12 +167,24 @@ private class Generator(private val request: ConfigRequest) {
                 if (OutboundRefs.isProfile(rule.outbound)) hardReferencedIds += OutboundRefs.profileId(rule.outbound)
             }
         }
+        // 被选中或被规则引用的链整链都是硬引用：任何一跳失效、成环、重复都必须报错，
+        // 并且该链的节点跳也视为硬引用，节点自身校验失败时不能降级为警告。
+        val hardChainIds = collectHardChainIds()
+        for (chainId in hardChainIds) collectChainProfileIds(chainId, HashSet(), hardReferencedIds)
 
         validateAllProfiles(hardReferencedIds)
         resolveDetours(hardReferencedIds)
         buildGeneratedProfiles(hardReferencedIds)
         resolveFinalTag()
         buildGroups()
+        buildChains(hardChainIds)
+        if (selectedChainId != null) {
+            val built = generatedChains[selectedChainId]
+            if (built != null) {
+                finalTag = built.lastTag
+                finalGroupId = built.group.id
+            }
+        }
         val routeRules = if (isRuleMode) buildRouteRules() else emptyList()
         // 先生成规则 JSON：这一步会登记路由规则用到的规则集（与 DNS 规则共用 usedRuleSets）。
         val ruleJsons = buildRuleJsons(routeRules)
@@ -185,9 +227,11 @@ private class Generator(private val request: ConfigRequest) {
             json = json,
             warnings = warnings.values.toList(),
             profileTags = generatedProfiles.mapValues { it.value.tag },
-            groupTags = generatedGroups.mapValues { it.value.tag },
+            groupTags = generatedGroups.mapValues { it.value.tag } +
+                generatedChains.mapValues { it.value.lastTag },
             finalTag = finalTag,
             ruleSetFiles = ruleSetFiles,
+            chainHopTags = generatedChains.mapValues { it.value.hopTags },
         )
     }
 
@@ -254,6 +298,12 @@ private class Generator(private val request: ConfigRequest) {
         }
         val index = profileIndexById[selectedId]
         if (index == null) {
+            val chain = selectedId.takeIf { id -> groupIndexById[id]?.let { groups[it].type == GroupType.CHAIN } == true }
+            if (chain != null) {
+                // 选中 CHAIN 组：默认出站由链展开结果决定（末跳合成 tag），节点校验留给链跳本身。
+                selectedChainId = chain
+                return
+            }
             addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点不存在（可能已被删除）", "重新选择一个节点")
             return
         }
@@ -263,6 +313,69 @@ private class Generator(private val request: ConfigRequest) {
         if (!profile.enabled) {
             addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点「${safeName(profile)}」已被禁用", "启用该节点或选择其他节点")
         }
+    }
+
+    /** 被选中或被启用规则引用的 CHAIN 组 id（整链硬引用）。 */
+    private fun collectHardChainIds(): Set<String> {
+        val result = LinkedHashSet<String>()
+        if (!isDirectMode) {
+            selectedChainId?.let { result += it }
+        }
+        if (isRuleMode) {
+            for (rule in rules) {
+                if (!rule.enabled) continue
+                if (OutboundRefs.isGroup(rule.outbound)) {
+                    val id = OutboundRefs.groupId(rule.outbound)
+                    if (groupIndexById[id]?.let { groups[it].type == GroupType.CHAIN } == true) result += id
+                }
+            }
+        }
+        return result
+    }
+
+    /** 递归收集链（及其嵌套 CHAIN 组）引用的节点 id，用于把链跳节点纳入硬引用。 */
+    private fun collectChainProfileIds(chainId: String, visiting: MutableSet<String>, out: MutableSet<String>) {
+        if (!visiting.add(chainId)) return
+        val group = groupIndexById[chainId]?.let { groups[it] } ?: return
+        if (group.type != GroupType.CHAIN) return
+        for (raw in group.members) {
+            val ref = parseChainMember(raw)
+            when {
+                ref == null -> Unit
+                ref.second == null -> out += ref.first
+                else -> {
+                    val nestedId = ref.first
+                    val nested = groupIndexById[nestedId]?.let { groups[it] }
+                    if (nested != null && nested.type == GroupType.CHAIN) {
+                        collectChainProfileIds(nestedId, visiting, out)
+                    }
+                }
+            }
+        }
+        visiting.remove(chainId)
+    }
+
+    /**
+     * 解析 CHAIN 组的一个 member：返回 (id, 分组类型)。
+     * 分组类型为 null 表示节点引用；非 null 表示按该类型引用的组（`group:` 前缀允许引用任意组）。
+     * 无法解析（如指向不存在的 `group:` 目标）返回 null，由调用方报 CHAIN_HOP_MISSING。
+     */
+    private fun parseChainMember(raw: String): Pair<String, GroupType?>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("profile:")) {
+            val id = OutboundRefs.profileId(trimmed)
+            if (id.isEmpty() || profileIndexById[id] == null) return null
+            return id to null
+        }
+        if (trimmed.startsWith("group:")) {
+            val id = OutboundRefs.groupId(trimmed)
+            val group = groupIndexById[id]?.let { groups[it] } ?: return null
+            return id to group.type
+        }
+        profileIndexById[trimmed]?.let { return trimmed to null }
+        groupIndexById[trimmed]?.let { return trimmed to groups[it].type }
+        return null
     }
 
     // ------------------------------------------------------------------ 节点校验
@@ -629,7 +742,8 @@ private class Generator(private val request: ConfigRequest) {
                 "选中节点所属的分组不存在，已按未分组节点处理",
             )
         }
-        if (group != null && group.type != GroupType.FOLDER) {
+        // CHAIN 组的成员在 group.members 里，不能用节点 groupId 归属；此时选中节点仍用自己的出站。
+        if (group != null && group.type != GroupType.FOLDER && group.type != GroupType.CHAIN) {
             finalGroupId = group.id
             finalTag = groupTag(group.id)
         } else {
@@ -687,6 +801,314 @@ private class Generator(private val request: ConfigRequest) {
         }
     }
 
+    // ------------------------------------------------------------------ 链式组展开
+    /**
+     * 展开所有 CHAIN 组为显式出站链：
+     * - 节点跳：生成独立合成出站（tag = ChainTags.hopTag(groupId, index)），不修改原节点自身出站；
+     *   首跳无 detour，之后每跳 detour 指向前一跳 tag；链组对外 tag = 末跳 tag。
+     * - 组跳（SELECTOR / URL_TEST / 嵌套 CHAIN）：只能作为首跳，后续跳的 detour 指向该组出站 tag。
+     *   分组出站不支持 detour，因此放在中间/末尾会静默跳过前一跳，必须报 CHAIN_HOP_UNSUPPORTED。
+     * - 被选中或被规则引用的链是硬引用：任一问题均为 error；未被引用的坏链以 warning 报告并跳过。
+     */
+    private fun buildChains(hardChainIds: Set<String>) {
+        val hardClosure = LinkedHashSet<String>()
+        fun addClosure(chainId: String) {
+            if (!hardClosure.add(chainId)) return
+            val group = groupIndexById[chainId]?.let { groups[it] } ?: return
+            if (group.type != GroupType.CHAIN) return
+            for (raw in group.members) {
+                val ref = parseChainMember(raw) ?: continue
+                if (ref.second == GroupType.CHAIN) addClosure(ref.first)
+            }
+        }
+        hardChainIds.forEach(::addClosure)
+        val building = LinkedHashSet<String>()
+        for ((index, group) in groups.withIndex()) {
+            if (group.type != GroupType.CHAIN) continue
+            buildChainGroup(index, hardClosure, building)
+        }
+    }
+
+    private fun buildChainGroup(index: Int, hardChainIds: Set<String>, building: MutableSet<String>): Boolean {
+        val group = groups[index]
+        val gid = group.id
+        if (generatedChains.containsKey(gid)) return true
+        if (gid in failedChains) return false
+        if (!building.add(gid)) return false
+        val hard = gid in hardChainIds
+        val path = groupPath(index)
+        val problems = ArrayList<ConfigMessage>()
+        fun problem(code: String, at: String, message: String, hint: String = "") {
+            problems += ConfigMessage(code, at, message, hint)
+        }
+        fun fail(): Boolean {
+            building.remove(gid)
+            failedChains += gid
+            if (hard) {
+                problems.forEach { addError(it.code, it.path, it.message, it.hint) }
+            } else {
+                problems.forEach { addWarning(it.code, it.path, it.message, it.hint) }
+                addWarning(
+                    "CHAIN_SKIPPED",
+                    path,
+                    "链式组「${safeName(group.name)}」不可用，已跳过：${problems.firstOrNull()?.message ?: "配置无效"}",
+                    "修复该链的跳配置后重新生成",
+                )
+            }
+            return false
+        }
+
+        val members = group.members
+        if (members.isEmpty()) {
+            problem(
+                "CHAIN_EMPTY",
+                "$path.members",
+                "链式组「${safeName(group.name)}」没有任何跳",
+                "在链式构建器中添加至少两个节点跳（首跳→末跳）",
+            )
+            return fail()
+        }
+
+        // 直接节点跳的位置表：用于判断节点自带 detour 是否与链顺序形成合并环
+        // （detour 指向自身或后面的跳 = 环；指向前面的跳 = 与链同向，仍属冲突但不成环）。
+        val hopNodePositions = HashMap<String, Int>()
+        members.forEachIndexed { j, raw ->
+            val ref = parseChainMember(raw) ?: return@forEachIndexed
+            if (ref.second == null) hopNodePositions.putIfAbsent(ref.first, j)
+        }
+        val descriptors = ArrayList<ChainHopDescriptor>()
+        val seenHops = HashMap<String, Int>()
+        for ((j, raw) in members.withIndex()) {
+            val mpath = "$path.members[$j]"
+            if (raw.isBlank()) {
+                problem("CHAIN_HOP_MISSING", mpath, "链式组的第 ${j + 1} 跳为空", "删除空项或选择一个节点/分组")
+                continue
+            }
+            val ref = parseChainMember(raw)
+            if (ref == null) {
+                problem("CHAIN_HOP_MISSING", mpath, "第 ${j + 1} 跳引用的节点或分组不存在（可能已被删除）", "重新选择该跳或删除它")
+                continue
+            }
+            val (refId, groupType) = ref
+            val key = if (groupType == null) "p:$refId" else "g:$refId"
+            val firstSeen = seenHops.putIfAbsent(key, j)
+            if (firstSeen != null) {
+                problem(
+                    "CHAIN_DUPLICATE_HOP",
+                    mpath,
+                    "第 ${j + 1} 跳与第 ${firstSeen + 1} 跳重复引用同一${if (groupType == null) "节点" else "分组"}",
+                    "链中每个节点/分组只能出现一次",
+                )
+            }
+            if (groupType != null && refId == gid) {
+                problem("CHAIN_SELF_REFERENCE", mpath, "链式组「${safeName(group.name)}」引用了自身", "移除指向自身的跳")
+                continue
+            }
+            if (groupType == null) {
+                val pIndex = profileIndexById[refId] ?: continue
+                val profile = profiles[pIndex]
+                if (!profile.detourProfileId.isNullOrBlank()) {
+                    problem(
+                        "CHAIN_HOP_DETOUR_CONFLICT",
+                        mpath,
+                        "节点「${safeName(profile)}」自带链式代理（先经由另一节点），不能同时作为链式组的一跳",
+                        "移除该节点的「先经由」设置，或把它从链式组中移除",
+                    )
+                    val laterHopIds = hopNodePositions.filterValues { it >= j }.keys
+                    if (detourChainHits(profile.id, laterHopIds)) {
+                        problem(
+                            "CHAIN_CYCLE",
+                            mpath,
+                            "节点「${safeName(profile)}」的链式代理与链式组的跳形成环",
+                            "移除该节点的「先经由」设置或调整链式组的跳顺序",
+                        )
+                    }
+                    continue
+                }
+                if (!profile.enabled) {
+                    problem("CHAIN_HOP_DISABLED", mpath, "第 ${j + 1} 跳节点「${safeName(profile)}」已被禁用", "启用该节点或从链中移除")
+                    continue
+                }
+                if (!profile.unsupportedReason.isNullOrBlank()) {
+                    problem(
+                        "CHAIN_HOP_UNSUPPORTED",
+                        mpath,
+                        "第 ${j + 1} 跳节点「${safeName(profile)}」不受支持：${safeName(profile.unsupportedReason.orEmpty())}",
+                        "改用兼容协议的节点，或从链中移除",
+                    )
+                    continue
+                }
+                if (Protocols.isEndpoint(profile.type.lowercase())) {
+                    problem(
+                        "CHAIN_HOP_UNSUPPORTED",
+                        mpath,
+                        "第 ${j + 1} 跳节点「${safeName(profile)}」是 endpoint 类型（如 WireGuard），不支持作为链式跳",
+                        "改用普通出站节点，或从链中移除",
+                    )
+                    continue
+                }
+                if (failedProfiles.containsKey(refId) || !generatedProfiles.containsKey(refId)) {
+                    val detail = failedProfiles[refId]?.message?.let { "：$it" } ?: ""
+                    problem(
+                        "CHAIN_HOP_INVALID",
+                        mpath,
+                        "第 ${j + 1} 跳节点「${safeName(profile)}」无法生成配置$detail",
+                        "修正该节点（检查协议/服务器/端口等字段）或从链中移除",
+                    )
+                    continue
+                }
+                descriptors += ChainHopDescriptor(ChainHopKind.PROFILE, refId, mpath)
+            } else {
+                val gIndex = groupIndexById[refId] ?: continue
+                val hopGroup = groups[gIndex]
+                when (groupType) {
+                    GroupType.FOLDER -> {
+                        problem(
+                            "CHAIN_HOP_UNSUPPORTED",
+                            mpath,
+                            "分组「${safeName(hopGroup.name)}」是普通文件夹，不能作为链式跳",
+                            "改为选择组/自动测速组，或直接选择其中的节点",
+                        )
+                        continue
+                    }
+                    GroupType.CHAIN -> {
+                        if (refId in building) {
+                            problem(
+                                "CHAIN_CYCLE",
+                                mpath,
+                                "嵌套链式组「${safeName(hopGroup.name)}」形成环",
+                                "调整嵌套链式组的引用，避免互相引用",
+                            )
+                            continue
+                        }
+                        val nestedOk = buildChainGroup(gIndex, hardChainIds, building)
+                        if (!nestedOk) {
+                            problem(
+                                "CHAIN_HOP_INVALID",
+                                mpath,
+                                "嵌套链式组「${safeName(hopGroup.name)}」不可用",
+                                "修复嵌套链式组，或从当前链中移除",
+                            )
+                            continue
+                        }
+                        if (j != 0) {
+                            problem(
+                                "CHAIN_HOP_UNSUPPORTED",
+                                mpath,
+                                "链式组「${safeName(hopGroup.name)}」只能作为首跳（作为后续跳的 detour 目标）",
+                                "把分组跳移到首跳，或改为选择具体节点",
+                            )
+                            continue
+                        }
+                        descriptors += ChainHopDescriptor(ChainHopKind.GROUP, refId, mpath)
+                    }
+                    GroupType.SELECTOR, GroupType.URL_TEST -> {
+                        if (j != 0) {
+                            problem(
+                                "CHAIN_HOP_UNSUPPORTED",
+                                mpath,
+                                "分组「${safeName(hopGroup.name)}」只能作为首跳（作为后续跳的 detour 目标）",
+                                "把分组跳移到首跳，或改为选择具体节点",
+                            )
+                            continue
+                        }
+                        if (!generatedGroups.containsKey(refId)) {
+                            problem(
+                                "CHAIN_HOP_INVALID",
+                                mpath,
+                                "分组「${safeName(hopGroup.name)}」没有可用成员，不能作为链式跳",
+                                "向该分组添加可用节点，或从链中移除",
+                            )
+                            continue
+                        }
+                        descriptors += ChainHopDescriptor(ChainHopKind.GROUP, refId, mpath)
+                    }
+                }
+            }
+        }
+
+        if (problems.isEmpty() && descriptors.size < 2) {
+            problem(
+                "CHAIN_TOO_SHORT",
+                "$path.members",
+                "链式组「${safeName(group.name)}」至少需要 2 跳（首跳和末跳）",
+                "再添加一个节点跳",
+            )
+        }
+        if (problems.isNotEmpty()) return fail()
+
+        val hops = ArrayList<BuiltChainHop>()
+        val hopTags = ArrayList<String>()
+        var previousTag: String? = null
+        for ((j, desc) in descriptors.withIndex()) {
+            val tag: String
+            if (desc.kind == ChainHopKind.PROFILE) {
+                tag = ChainTags.hopTag(gid, j)
+                val existingProfileTag = generatedProfiles.values.firstOrNull { it.tag == tag }
+                if (tag in RESERVED_TAGS || existingProfileTag != null ||
+                    generatedGroups.values.any { it.tag == tag } || chainOutbounds.containsKey(tag)
+                ) {
+                    problem(
+                        "CHAIN_DUPLICATE_HOP",
+                        desc.path,
+                        "链跳合成出站 tag「$tag」与已有出站冲突",
+                        "重新创建该链式组（id 规范化后可能与已有出站相同）",
+                    )
+                    break
+                }
+                val profile = profiles[profileIndexById.getValue(desc.id)]
+                val detourTag = previousTag
+                chainOutbounds[tag] = buildOutboundJson(profile, tag, detourTag)
+                hops += BuiltChainHop(ChainHopKind.PROFILE, desc.id, tag, detourTag)
+            } else {
+                val hopGroup = groups[groupIndexById.getValue(desc.id)]
+                val groupTagValue = if (hopGroup.type == GroupType.CHAIN) {
+                    generatedChains[desc.id]?.lastTag
+                } else {
+                    generatedGroups[desc.id]?.tag
+                }
+                if (groupTagValue == null) {
+                    problem(
+                        "CHAIN_HOP_INVALID",
+                        desc.path,
+                        "分组「${safeName(hopGroup.name)}」未能生成出站",
+                        "检查该分组的成员或重新生成配置",
+                    )
+                    break
+                }
+                tag = groupTagValue
+                hops += BuiltChainHop(ChainHopKind.GROUP, desc.id, tag, null)
+            }
+            hopTags += tag
+            previousTag = tag
+        }
+        if (problems.isNotEmpty()) {
+            // 回滚本链已生成的合成出站，避免留下孤儿出站。
+            hopTags.forEach { chainOutbounds.remove(it) }
+            return fail()
+        }
+        val lastTag = hops.lastOrNull()?.tag
+        if (lastTag == null) {
+            problem("CHAIN_EMPTY", "$path.members", "链式组「${safeName(group.name)}」没有任何可用的跳", "添加至少两个节点跳")
+            return fail()
+        }
+        generatedChains[gid] = BuiltChain(group = group, hops = hops, hopTags = hopTags, lastTag = lastTag)
+        building.remove(gid)
+        return true
+    }
+
+    /** 沿节点的 detour 链前进，是否命中 [targets] 或自身成环（链 + detour 合并环检测）。 */
+    private fun detourChainHits(startId: String, targets: Set<String>): Boolean {
+        var current = profiles.firstOrNull { it.id == startId }?.detourProfileId?.takeIf { it.isNotBlank() }
+        val seen = HashSet<String>()
+        while (current != null) {
+            if (current in targets) return true
+            if (!seen.add(current)) return true
+            current = profiles.firstOrNull { it.id == current }?.detourProfileId?.takeIf { it.isNotBlank() }
+        }
+        return false
+    }
+
     // ------------------------------------------------------------------ 路由规则
     private sealed interface RuleAction {
         data class Route(val outboundTag: String) : RuleAction
@@ -733,13 +1155,18 @@ private class Generator(private val request: ConfigRequest) {
                         null
                     }
                     group.type == GroupType.CHAIN -> {
-                        addError(
-                            "CHAIN_NOT_READY",
-                            "$path.outbound",
-                            "链式分组「${safeName(group.name)}」尚未展开为出站链",
-                            "在链式代理编辑器中选择可用的跳并重新生成配置",
-                        )
-                        null
+                        val built = generatedChains[id]
+                        if (built == null) {
+                            addError(
+                                "CHAIN_NOT_READY",
+                                "$path.outbound",
+                                "链式分组「${safeName(group.name)}」尚未展开为出站链",
+                                "在链式代理编辑器中选择可用的跳并重新生成配置",
+                            )
+                            null
+                        } else {
+                            RuleAction.Route(built.lastTag)
+                        }
                     }
                     group.type == GroupType.FOLDER -> {
                         addError(
@@ -1300,6 +1727,10 @@ private class Generator(private val request: ConfigRequest) {
         for (built in generatedGroups.values) {
             list += buildGroupOutbound(built)
         }
+        // CHAIN 组展开的合成出站（首跳→末跳），tag 统一由 ChainTags 生成。
+        for (outbound in chainOutbounds.values) {
+            list += outbound
+        }
         // 内部自动测速组：供 UI 触发全量 URL 测速并回传每个出站延迟
         val allTags = generatedProfiles.values.map { it.tag }
         if (allTags.isNotEmpty() && !isDirectMode) {
@@ -1338,9 +1769,15 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     private fun buildOutbound(built: BuiltProfile): JsonObject {
-        val profile = built.profile
+        return buildOutboundJson(
+            profile = built.profile,
+            tag = built.tag,
+            detourTag = built.detourTargetId?.let { generatedProfiles[it]?.tag },
+        )
+    }
+
+    private fun buildOutboundJson(profile: ProxyProfile, tag: String, detourTag: String?): JsonObject {
         val type = profile.type.lowercase()
-        val detourTag = built.detourTargetId?.let { generatedProfiles[it]?.tag }
         val host = profile.server.trim().removePrefix("[").removeSuffix("]")
         val commonDetour: (kotlinx.serialization.json.JsonObjectBuilder) -> Unit = { builder ->
             if (detourTag != null) builder.put("detour", detourTag)
@@ -1351,7 +1788,7 @@ private class Generator(private val request: ConfigRequest) {
             null
         }
         return buildJsonObject {
-            put("tag", built.tag)
+            put("tag", tag)
             if (type == Protocols.WIREGUARD) {
                 put("type", "wireguard")
                 val addresses = splitValues(profile.field(FieldKeys.LOCAL_ADDRESS)).map { normalizeCidr(it) }

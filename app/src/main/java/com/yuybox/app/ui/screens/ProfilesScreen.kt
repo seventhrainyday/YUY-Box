@@ -84,6 +84,7 @@ import com.yuybox.app.ui.components.LatencyBadge
 import com.yuybox.app.ui.components.PillText
 import com.yuybox.app.ui.components.SwitchRow
 import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.ImportReport
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
@@ -275,6 +276,13 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                             onClick = {
                                 manageMenu = false
                                 groupManagerOpen = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("链式构建器", "Chain builder")) },
+                            onClick = {
+                                manageMenu = false
+                                viewModel.selectScreen(AppScreen.CHAIN)
                             },
                         )
                         DropdownMenuItem(

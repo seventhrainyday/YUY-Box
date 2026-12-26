@@ -331,6 +331,7 @@ class YuyVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (meta != null) {
             ServiceState.profileTags.value = meta.profileTags
             ServiceState.tagProfiles.value = meta.tagProfiles
+            ServiceState.chainHopTags.value = meta.chainHopTags
             ServiceState.connectedProfileName.value = meta.profileName
         } else {
             ServiceState.connectedProfileName.value = readActiveFile(ACTIVE_PROFILE_NAME)?.trim().orEmpty()

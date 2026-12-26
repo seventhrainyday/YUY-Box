@@ -136,6 +136,7 @@ object SingBoxConfigGenerator : EngineConfigGenerator {
             groupTags = result.groupTags,
             finalTag = result.finalTag,
             ruleSetFiles = result.ruleSetFiles,
+            chainHopTags = result.chainHopTags,
         )
         is ConfigResult.Failure -> EngineConfigResult.Failure(engine, result.errors)
     }

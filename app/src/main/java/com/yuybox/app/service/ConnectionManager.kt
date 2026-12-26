@@ -36,6 +36,7 @@ object ConnectionManager {
             val finalTag: String,
             val profileName: String,
             val settings: AppSettings,
+            val chainHopTags: Map<String, List<String>> = emptyMap(),
         ) : BuildOutcome
 
         data class Failure(val errors: List<ConfigMessage>) : BuildOutcome
@@ -122,6 +123,7 @@ object ConnectionManager {
                 val selected = profiles.firstOrNull { it.id == settings.selectedProfileId }
                 val finalGroup = groups.firstOrNull { result.groupTags[it.id] == result.finalTag }
                 val profileName = when {
+                    selected == null && finalGroup != null && finalGroup.type == com.yuybox.core.model.GroupType.CHAIN -> finalGroup.name
                     finalGroup != null && selected?.groupId == finalGroup.id -> finalGroup.name
                     selected != null -> selected.name
                     else -> result.finalTag
@@ -134,6 +136,7 @@ object ConnectionManager {
                     finalTag = result.finalTag,
                     profileName = profileName,
                     settings = settings,
+                    chainHopTags = result.chainHopTags,
                 )
             }
         }
@@ -150,6 +153,7 @@ object ConnectionManager {
             finalTag = outcome.finalTag,
             profileName = outcome.profileName,
             mode = outcome.settings.serviceMode.name,
+            chainHopTags = outcome.chainHopTags,
         )
         writeAtomic(File(dir, ACTIVE_META), AppJson.encodeToString(ActiveMeta.serializer(), meta))
     }
@@ -175,6 +179,7 @@ object ConnectionManager {
         persistActive(app, outcome)
         ServiceState.profileTags.value = outcome.profileTags
         ServiceState.tagProfiles.value = outcome.profileTags.entries.associate { it.value to it.key }
+        ServiceState.chainHopTags.value = outcome.chainHopTags
         ServiceState.connectedProfileName.value = outcome.profileName
         ServiceState.serviceMode.value = outcome.settings.serviceMode
         if (!reload) {

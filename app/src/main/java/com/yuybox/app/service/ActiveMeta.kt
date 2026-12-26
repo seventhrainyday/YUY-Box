@@ -10,4 +10,6 @@ data class ActiveMeta(
     val finalTag: String = "",
     val profileName: String = "",
     val mode: String = "VPN",
+    /** CHAIN 组 id → 各跳出站 tag（首跳…末跳），进程重建后恢复逐跳测速映射。 */
+    val chainHopTags: Map<String, List<String>> = emptyMap(),
 )
