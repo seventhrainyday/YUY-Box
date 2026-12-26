@@ -85,7 +85,7 @@ class StatsParserTest {
         assertEquals(XrayRates(25, 10), accumulator.next(uplink = 50, downlink = 20, nowMs = 4_500))
         // 同一时刻再次采样：不产生虚假 bps，但更新基线。
         assertEquals(XrayRates(), accumulator.next(uplink = 150, downlink = 70, nowMs = 4_500))
-        assertEquals(XrayRates(100, 50), accumulator.next(uplink = 200, downlink = 90, nowMs = 5_000))
+        assertEquals(XrayRates(100, 40), accumulator.next(uplink = 200, downlink = 90, nowMs = 5_000))
         // reset 后重新从基线开始。
         accumulator.reset()
         assertEquals(XrayRates(), accumulator.next(uplink = 1_000, downlink = 2_000, nowMs = 6_000))

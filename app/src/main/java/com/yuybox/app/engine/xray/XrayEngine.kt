@@ -2,6 +2,7 @@ package com.yuybox.app.engine.xray
 
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.Engine
+import com.yuybox.app.engine.EngineException
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLog
@@ -33,9 +34,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-
-/** 引擎层可读错误（不支持的操作/启动失败），服务层按 Throwable 统一处理。 */
-class EngineException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
 /**
  * JNI 调用的可替换 seam：生产用 [JniXrayBridge]（libxray），JVM 单测用 fake。
@@ -431,13 +429,11 @@ internal fun buildXrayTunRequest(settings: AppSettings): TunRequest {
         emptyList()
     }
     val dnsServers = buildList {
-        fun addHost(host: String) {
-            val ip = ipLiteralOrNull(host) ?: return
-            if (ip.contains(':') && settings.ipv6Mode == Ipv6Mode.DISABLED) return
+        for (host in listOf(settings.dns.remote.host, settings.dns.direct.host)) {
+            val ip = ipLiteralOrNull(host) ?: continue
+            if (ip.contains(':') && settings.ipv6Mode == Ipv6Mode.DISABLED) continue
             if (ip !in this) add(ip)
         }
-        addHost(settings.dns.remote.host)
-        addHost(settings.dns.direct.host)
     }
     val ipv6Exclude = if (settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
         listOf(Cidr("fc00::", 7), Cidr("fe80::", 10))

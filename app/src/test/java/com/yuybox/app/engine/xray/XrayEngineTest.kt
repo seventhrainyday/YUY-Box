@@ -2,6 +2,7 @@ package com.yuybox.app.engine.xray
 
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.DefaultInterfaceListener
+import com.yuybox.app.engine.EngineException
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLogLevel
@@ -419,7 +420,8 @@ class XrayEngineTest {
         engine.reload(old)
         assertEquals(1, host.openCount)
         assertEquals(0, host.closeCount)
-        assertEquals(3, bridge.stopCalls)
+        // 上一次失败后原生未在运行，恢复重载时无需再调 stop。
+        assertEquals(2, bridge.stopCalls)
         assertEquals(4, bridge.startCalls.size)
         assertEquals(old.config, bridge.startCalls[3].config)
         assertEquals(fd, bridge.startCalls[3].tunFd)
