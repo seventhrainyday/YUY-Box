@@ -42,7 +42,7 @@ internal object EngineFixtures {
         Base64.getUrlEncoder().withoutPadding().encodeToString("0123456789abcdef0123456789abcdef".toByteArray())
 
     /** 测试用 VLESS Encryption 参数（与 core-link 测试里的 mlkem768x25519plus 一致）。 */
-    const val FAKE_VLESS_ENCRYPTION = "mlkem768x25519plus"
+    const val FAKE_VLESS_ENCRYPTION = "mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
     const val RULE_SET_DIR = "/data/user/0/com.yuybox.app/files/rulesets"
     const val WORKING_DIR = "/data/user/0/com.yuybox.app/files"

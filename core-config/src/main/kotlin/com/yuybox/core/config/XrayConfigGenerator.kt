@@ -294,6 +294,17 @@ object XrayConfigGenerator : EngineConfigGenerator {
             if (type == Protocols.HYSTERIA2 && profile.field(FieldKeys.OBFS).isBlank() && profile.field(FieldKeys.PLUGIN).isNotBlank()) {
                 addFieldProblem(profile, "UNSUPPORTED_FEATURE", FieldKeys.PLUGIN, "Xray 不支持该插件字段")
             }
+            if (type == Protocols.VLESS) {
+                val enc = profile.field(FieldKeys.ENCRYPTION).trim()
+                if (enc.isNotEmpty() && !enc.equals("none", true) && !isValidVlessEncryption(enc)) {
+                    addFieldProblem(
+                        profile,
+                        "INVALID_FIELD",
+                        FieldKeys.ENCRYPTION,
+                        "VLESS Encryption 字符串格式不合法（应为 mlkem768x25519plus.<native|xorpub|random>.<1rtt|0rtt>.<base64url 密钥>）",
+                    )
+                }
+            }
         }
 
         // ------------------------------------------------------------ 链式解析（Xray 只支持节点跳）
@@ -1084,4 +1095,18 @@ object XrayConfigGenerator : EngineConfigGenerator {
             chainHopTags = chainHopTags,
         )
     }
+    /** Xray v26.9.30 的 VLESS Encryption 客户端格式校验（与 infra/conf/vless.go 一致）。 */
+    private fun isValidVlessEncryption(value: String): Boolean {
+        val parts = value.split('.')
+        if (parts.size < 4 || parts[0] != "mlkem768x25519plus") return false
+        if (parts[1] !in setOf("native", "xorpub", "random")) return false
+        if (parts[2] !in setOf("1rtt", "0rtt")) return false
+        for (part in parts.drop(3)) {
+            if (part.length < 20) continue
+            val decoded = runCatching { java.util.Base64.getUrlDecoder().decode(part) }.getOrNull() ?: return false
+            if (decoded.size != 32 && decoded.size != 1184) return false
+        }
+        return true
+    }
+
 }
