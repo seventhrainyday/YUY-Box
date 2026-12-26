@@ -504,9 +504,9 @@ class EngineCapabilitiesTest {
         val req = request(listOf(a), groups = listOf(sel, chain), selected = "a")
         val xr = EngineCapabilities.validate(req, KernelEngine.XRAY)
         assertTrue(hasError(xr, "UNSUPPORTED_CHAIN", "groups[1].members[0]"))
-        // sing-box / Mihomo 的 detour / dialer-proxy 可以指向代理组
+        // sing-box 的 detour 可以指向代理组；Mihomo 生成器当前只接受节点跳，矩阵与生成器一致报不支持
         assertTrue(hasError(EngineCapabilities.validate(req, KernelEngine.SING_BOX), "UNSUPPORTED_CHAIN", "groups[1].members[0]").not())
-        assertTrue(hasError(EngineCapabilities.validate(req, KernelEngine.MIHOMO), "UNSUPPORTED_CHAIN", "groups[1].members[0]").not())
+        assertTrue(hasError(EngineCapabilities.validate(req, KernelEngine.MIHOMO), "UNSUPPORTED_CHAIN", "groups[1].members[0]"))
     }
 
     // ------------------------------------------------------------------ 代理组
