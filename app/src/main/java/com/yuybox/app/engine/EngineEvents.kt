@@ -1,0 +1,187 @@
+package com.yuybox.app.engine
+
+/**
+ * 统一日志级别。ordinal 与 ServiceState 的 LEVEL_* 常量一致（0 panic .. 6 trace）。
+ */
+enum class EngineLogLevel(val wire: String) {
+    PANIC("panic"),
+    FATAL("fatal"),
+    ERROR("error"),
+    WARN("warn"),
+    INFO("info"),
+    DEBUG("debug"),
+    TRACE("trace"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): EngineLogLevel {
+            val value = raw?.trim()?.lowercase() ?: return INFO
+            return entries.firstOrNull { it.wire == value } ?: INFO
+        }
+
+        fun fromOrdinal(value: Int): EngineLogLevel = entries.getOrElse(value) { INFO }
+    }
+}
+
+/**
+ * 一条内核日志。[seq] 由引擎在每次 emit 时单调递增赋值；服务端用它做高水位去重
+ * （重连重放 / 重复投递不会产生重复行）。0 表示未编号，服务端直接接受。
+ */
+data class EngineLog(
+    val level: EngineLogLevel,
+    val message: String,
+    val seq: Long = 0L,
+    val time: Long = 0L,
+    /** 服务生命周期日志（start/reload/tun/重连）：不受日志级别阈值过滤，内核 clearLogs 不清理。 */
+    val pinned: Boolean = false,
+)
+
+/** 内核上报的流量/连接计数（自本次内核进程启动以来累计）。 */
+data class EngineTraffic(
+    val uplinkBps: Long = 0L,
+    val downlinkBps: Long = 0L,
+    val uploadTotal: Long = 0L,
+    val downloadTotal: Long = 0L,
+    val connectionsIn: Int = 0,
+    val connectionsOut: Int = 0,
+    val memory: Long = 0L,
+    val goroutines: Int = 0,
+    val available: Boolean = false,
+)
+
+data class EngineGroup(
+    val tag: String,
+    val type: String = "",
+    val selectedTag: String = "",
+    val selectable: Boolean = false,
+)
+
+data class EngineDelay(
+    val tag: String,
+    val type: String = "",
+    val delayMs: Int = 0,
+    val timeSeconds: Long = 0L,
+)
+
+data class EngineConnection(
+    val id: String,
+    val network: String = "",
+    val source: String = "",
+    val destination: String = "",
+    val displayDestination: String = "",
+    val domain: String = "",
+    val protocol: String = "",
+    val inbound: String = "",
+    val outbound: String = "",
+    val outboundType: String = "",
+    val rule: String = "",
+    val chain: List<String> = emptyList(),
+    val userId: Int = -1,
+    val packageName: String = "",
+    val uplink: Long = 0L,
+    val downlink: Long = 0L,
+    val uploadTotal: Long = 0L,
+    val downloadTotal: Long = 0L,
+    val createdAt: Long = 0L,
+    val closedAt: Long = 0L,
+)
+
+/**
+ * 统一事件流：内核 → 服务。服务把事件映射进 ServiceState，UI 不感知具体内核。
+ * 各引擎实例发出的事件只属于该实例（切换内核时服务会停旧引擎、清旧日志、重置高水位）。
+ */
+sealed interface EngineEvent {
+    /** 一批日志（[EngineLog.seq] 单调递增）。 */
+    data class Logs(val entries: List<EngineLog>) : EngineEvent
+
+    /** 清空旧日志（内核启动/reload/重连会重放自己的缓冲）；服务保留 pinned 生命周期日志。 */
+    data object LogsCleared : EngineEvent
+
+    data class Traffic(val traffic: EngineTraffic) : EngineEvent
+
+    data class Groups(val groups: Map<String, EngineGroup>) : EngineEvent
+
+    data class Delays(val delays: Map<String, EngineDelay>) : EngineEvent
+
+    /** [reset] 先清空连接表；[upsert] 新增/更新；[closedIds] 关闭。 */
+    data class Connections(
+        val reset: Boolean = false,
+        val upsert: List<EngineConnection> = emptyList(),
+        val closedIds: List<String> = emptyList(),
+    ) : EngineEvent
+
+    data class OutboundTraffic(
+        val tag: String,
+        val uplinkTotal: Long,
+        val downloadTotal: Long,
+    ) : EngineEvent
+
+    data class TunRegistered(val name: String) : EngineEvent
+
+    /** 引擎失败（启动失败/无法恢复）；[fatal] 表示会话应终止。 */
+    data class Failed(val message: String, val fatal: Boolean = true) : EngineEvent
+
+    /** 内核请求停止服务。 */
+    data object StopRequested : EngineEvent
+
+    /** 内核请求（重新）加载当前配置。 */
+    data object ReloadRequested : EngineEvent
+}
+
+/**
+ * 把各引擎上报的「本次内核进程累计流量」换算为跨 reload / 跨内核切换连续的会话总流量。
+ * 内核累计值回退（reload 重置或切到新引擎）时，把切换前的累计值计入基线。
+ */
+class EngineTrafficTracker {
+    private var baseUpload = 0L
+    private var baseDownload = 0L
+    private var lastUpload = 0L
+    private var lastDownload = 0L
+
+    @Synchronized
+    fun onTraffic(uploadTotal: Long, downloadTotal: Long): TrafficTotals {
+        val upload = uploadTotal.coerceAtLeast(0L)
+        val download = downloadTotal.coerceAtLeast(0L)
+        if (upload < lastUpload) baseUpload += lastUpload
+        if (download < lastDownload) baseDownload += lastDownload
+        lastUpload = upload
+        lastDownload = download
+        return TrafficTotals(baseUpload + upload, baseDownload + download)
+    }
+
+    @Synchronized
+    fun reset() {
+        baseUpload = 0L
+        baseDownload = 0L
+        lastUpload = 0L
+        lastDownload = 0L
+    }
+
+    data class TrafficTotals(val uploadTotal: Long, val downloadTotal: Long)
+}
+
+/**
+ * 日志高水位去重：seq > 0 的条目只有大于当前高水位才放行；seq == 0 直接放行。
+ * 收到 LogsCleared 或切换引擎时调用 [reset]。
+ */
+class EngineLogSeqGate {
+    private var highWater = 0L
+
+    @Synchronized
+    fun filter(entries: List<EngineLog>): List<EngineLog> {
+        val out = ArrayList<EngineLog>(entries.size)
+        for (entry in entries) {
+            if (entry.seq > 0L) {
+                if (entry.seq <= highWater) continue
+                highWater = entry.seq
+            }
+            out += entry
+        }
+        return out
+    }
+
+    @Synchronized
+    fun reset() {
+        highWater = 0L
+    }
+}
