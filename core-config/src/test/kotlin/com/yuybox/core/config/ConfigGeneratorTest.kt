@@ -449,7 +449,7 @@ class ConfigGeneratorTest {
         assertEquals("dns-direct", route["default_domain_resolver"]!!.jsonPrimitive.content)
         val rules = route["rules"]!!.jsonArray
         // 顺序：sniff（非终结动作）→ r-domain(10) r-ip(20) r-pkg(30) r-port(40) r-geo(50) r-kw(60) r-proto(70) → bypassLan → bypassCn×2
-        assertEquals(12, rules.size)
+        assertEquals(13, rules.size)
         assertEquals("sniff", rules[0].jsonObject["action"]!!.jsonPrimitive.content)
         // 审计要求：三种模式都必须无条件插入 hijack-dns（sniff 之后、用户规则之前），
         // 且必须带 protocol=dns 条件（否则会劫持所有 UDP 导致无网）。
@@ -986,7 +986,7 @@ class ConfigGeneratorTest {
         println("[perf] generate 1000 profiles + 200 rules + 10 groups: best=${best}ms")
         assertTrue("config generation took ${best}ms, target < 500ms", best < 500)
         val success = success(request)
-        assertEquals(203, parse(success)["route"]!!.jsonObject["rules"]!!.jsonArray.size) // 200 user rules + sniff + hijack-dns + bypassLan
+        assertEquals(204, parse(success)["route"]!!.jsonObject["rules"]!!.jsonArray.size) // 200 user rules + sniff + hijack-dns + bypassLan + FakeIP-off fallback reject
     }
 
     // ------------------------------------------------------------ 审计回归（2026-12 全仓审计）

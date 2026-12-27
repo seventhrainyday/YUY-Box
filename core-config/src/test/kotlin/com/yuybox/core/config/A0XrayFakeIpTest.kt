@@ -146,8 +146,14 @@ class A0XrayFakeIpTest {
             "direct 模式 DNS 不应引用 fakedns",
             dnsServers(root).none { it["address"]?.jsonPrimitive?.content == "fakedns" },
         )
-        assertFalse("direct 模式不应出现 FakeIP IPv4 假址段", success.content.contains("198.18.0.0/15"))
-        assertFalse("direct 模式不应出现 FakeIP IPv6 假址段", success.content.contains("2001:2::/48"))
+        val routeRules = root["routing"]!!.jsonObject["rules"]!!.jsonArray
+        assertTrue(
+            "direct 模式必须保留 FakeIP 段 blackhole 兜底（残留假 IP 不直连）",
+            routeRules.any { r ->
+                val ip = r.jsonObject["ip"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
+                "198.18.0.0/15" in ip && r.jsonObject["outboundTag"]?.jsonPrimitive?.content == "block"
+            },
+        )
         assertTrue(
             "direct 模式关闭 FakeIP 应给出提示",
             success.warnings.any { it.code == "FAKEIP_DISABLED_DIRECT" },

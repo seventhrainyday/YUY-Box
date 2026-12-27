@@ -668,7 +668,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         }
         // FakeIP 关闭/直连残留假 IP 兜底：客户端可能缓存了上次会话的假 IP；未启用 FakeIP 时直接 REJECT，
         // 避免把 198.18/旧 IPv6 假 IP 交给代理节点或真实直连。
-        if (!fakeIpActive) {
+        if (isRule && !fakeIpActive) {
             ruleLines += "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
             if (settings.ipv6Mode != Ipv6Mode.DISABLED) {
                 ruleLines += "IP-CIDR6,fc00::/18,REJECT,no-resolve"

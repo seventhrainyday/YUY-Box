@@ -1612,16 +1612,6 @@ private class Generator(private val request: ConfigRequest) {
                 put("action", "route")
                 put("outbound", finalTag.ifBlank { "direct" })
             }
-        } else {
-            // FakeIP 关闭/直连模式下残留的旧假 IP：明确 reject，绝不直连或发给节点。
-            jsonRules += buildJsonObject {
-                putJsonArray("ip_cidr") {
-                    add(JsonPrimitive("198.18.0.0/15"))
-                    add(JsonPrimitive("fc00::/18"))
-                    add(JsonPrimitive("2001:2::/48"))
-                }
-                put("action", "reject")
-            }
         }
         if (isRuleMode) {
             for ((ruleIndex, rule) in routeRules.withIndex()) {
@@ -1629,6 +1619,17 @@ private class Generator(private val request: ConfigRequest) {
                 val values = splitValues(rule.value)
                 if (values.isEmpty()) {
                     addError("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
+                    continue
+                }
+                if (rule.type == RuleType.IP_CIDR && settings.dns.fakeIp && !isDirectMode &&
+                    rule.outbound.trim() == OutboundRefs.DIRECT &&
+                    values.any { FakeIpRangeGuard.overlapsFakeIpRange(it) }
+                ) {
+                    addError(
+                        "FAKEIP_RANGE_DIRECT", "$path.value",
+                        "用户 IP-CIDR 规则命中 FakeIP 段且出站为 direct；FakeIP 连接必须经 sniffing 还原域名后路由，不能直接直连假 IP",
+                        "把该规则改为域名/geosite/geoip 规则，或关闭 FakeIP 后使用真实 IP/CIDR 规则",
+                    )
                     continue
                 }
                 val action = resolveRuleAction(rule.outbound, path) ?: continue
@@ -1667,6 +1668,18 @@ private class Generator(private val request: ConfigRequest) {
                         )
                     }
                 }
+            }
+        }
+        if (!isDirectMode && !settings.dns.fakeIp) {
+            // FakeIP 关闭（规则/全局模式）残留假 IP 兜底；direct 模式不生成用户规则/兜底（内核不评价规则，
+            // 假 IP 只能被拨号失败，不发给节点）。放在末尾，不改变用户/绕过规则的既有顺序。
+            jsonRules += buildJsonObject {
+                putJsonArray("ip_cidr") {
+                    add(JsonPrimitive("198.18.0.0/15"))
+                    add(JsonPrimitive("fc00::/18"))
+                    add(JsonPrimitive("2001:2::/48"))
+                }
+                put("action", "reject")
             }
         }
         return jsonRules
