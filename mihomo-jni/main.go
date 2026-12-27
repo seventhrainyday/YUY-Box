@@ -198,7 +198,7 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 		if dupErr != nil {
 			return fmt.Errorf("dup tun fd %d: %w", tunFD, dupErr)
 		}
-		_ = syscall.CloseOnExec(dupFD)
+		syscall.CloseOnExec(dupFD)
 		tunFD = dupFD
 		ownsTunFD = true
 	}
