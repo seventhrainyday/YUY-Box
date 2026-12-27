@@ -65,7 +65,6 @@
             android:exported="false"
             android:noHistory="true"
             android:process=":restart"
-            android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- 切内核防直连泄漏守卫 VPN（独立 :guard 进程，短暂黑洞 TUN，最长 30 秒）。 -->

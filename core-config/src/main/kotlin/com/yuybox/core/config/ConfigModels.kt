@@ -1,6 +1,8 @@
 package com.yuybox.core.config
 
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.effectiveIpv6
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteRule
@@ -8,6 +10,8 @@ import com.yuybox.core.model.RouteRule
 data class ConfigPlatform(
     val isAndroid: Boolean = true,
     val tunAvailable: Boolean = true,
+    /** 当前网络是否具备全局 IPv6（供 Ipv6Mode.AUTO 解析）。 */
+    val ipv6Available: Boolean = true,
 )
 
 data class ConfigRequest(
@@ -52,3 +56,7 @@ sealed interface ConfigResult {
 
     data class Failure(val errors: List<ConfigMessage>) : ConfigResult
 }
+
+/** 生成配置前把 AUTO 解析成 ENABLED/DISABLED（配置内容必须与运行时 TUN 一致）。 */
+fun AppSettings.resolvedIpv6(ipv6Available: Boolean): AppSettings =
+    if (ipv6Mode == Ipv6Mode.AUTO) copy(ipv6Mode = ipv6Mode.effectiveIpv6(ipv6Available)) else this

@@ -73,6 +73,18 @@ class YuyVpnService : VpnService(), EngineHost {
     private val sessionMutex = Mutex()
     private val tunLock = Any()
 
+    /** 引擎启动失败时服务层接管：先启动守卫 VPN，再清理/保留 TUN。 */
+    @Volatile
+    private var deferTunCloseForFailure: Boolean = false
+
+    /** 正在由守卫 VPN 接管失败 TUN 时忽略 onRevoke 的 stopEverything，保留 FAILED/阻断状态。 */
+    @Volatile
+    private var guardTakeoverInProgress: Boolean = false
+
+    @Volatile
+    private var ownerFallbackLogAt: Long = 0L
+    private var ownerFallbackSuppressed: Int = 0
+
     @Volatile
     private var stopping = false
     @Volatile
@@ -325,6 +337,17 @@ class YuyVpnService : VpnService(), EngineHost {
             serviceLog(ServiceState.LEVEL_DEBUG, "start ignored: already started with same config (source=$source)")
             return
         }
+        if (EngineRegistry.requiresProcessRestart(meta.engine)) {
+            // 服务层兜底：本进程已加载其它内核时，不能同进程加载第二内核；走守卫+进程重启。
+            serviceLog(ServiceState.LEVEL_WARN, "engine switch from service layer requires process restart (loaded=${EngineRegistry.loadedEngine()?.wire} target=${meta.engine.wire})")
+            com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(
+                applicationContext,
+                wasConnected = true,
+                vpnMode = settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN,
+                onFailure = { msg -> ServiceState.error.value = msg },
+            )
+            return
+        }
         ServiceState.status.value = ConnectionStatus.STARTING
         ServiceState.error.value = null
         currentConfig = config
@@ -344,8 +367,23 @@ class YuyVpnService : VpnService(), EngineHost {
             GuardVpnService.stop(this@YuyVpnService)
         } catch (t: Throwable) {
             Log.e(TAG, "start session failed: ${t.javaClass.simpleName}", t)
-            onSessionFailure(humanizeError(t))
+            onEngineFailure(humanizeError(t))
         }
+    }
+
+    /** 把 active meta 中固化的有效 IPv6 模式（AUTO 解析结果）同步给引擎/TUN 构建，避免配置与 TUN 不一致。 */
+    private fun resolveSessionSettings(settings: AppSettings, meta: ActiveMeta): AppSettings {
+        val effective = meta.effectiveIpv6Mode?.let { runCatching { com.yuybox.core.model.Ipv6Mode.valueOf(it) }.getOrNull() }
+            ?: return settings
+        return settings.copy(ipv6Mode = effective)
+    }
+
+    private fun logSessionSettings(settings: AppSettings, meta: ActiveMeta) {
+        val configured = meta.configuredIpv6Mode?.let { runCatching { com.yuybox.core.model.Ipv6Mode.valueOf(it) }.getOrNull() }
+            ?: settings.ipv6Mode
+        val effective = meta.effectiveIpv6Mode?.let { runCatching { com.yuybox.core.model.Ipv6Mode.valueOf(it) }.getOrNull() }
+            ?: settings.ipv6Mode
+        serviceLog(ServiceState.LEVEL_INFO, com.yuybox.app.logging.SessionSettingsLog.describe(resolveSessionSettings(settings, meta), configured, effective))
     }
 
     private fun buildEngineSession(config: String, settings: AppSettings, meta: ActiveMeta): EngineSession =
@@ -355,7 +393,7 @@ class YuyVpnService : VpnService(), EngineHost {
             format = meta.format,
             configPath = File(File(filesDir, ACTIVE_DIR), ActiveMeta.configFileName(meta.format)).absolutePath,
             workingDir = filesDir.absolutePath,
-            settings = settings,
+            settings = resolveSessionSettings(settings, meta),
             profileTags = meta.profileTags,
             tagProfiles = meta.tagProfiles,
             finalTag = meta.finalTag,
@@ -371,7 +409,7 @@ class YuyVpnService : VpnService(), EngineHost {
     private suspend fun startEngine(config: String, settings: AppSettings, meta: ActiveMeta, source: String) {
         val engineTrace = "service"
         EngineTrace.step(engineTrace, "startEngine begin", "engine=${meta.engine.wire} source=$source status=${ServiceState.status.value}")
-        stopEngineInternal()
+        stopEngineInternal(closeTun = false)
         if (meta.engine == com.yuybox.core.model.KernelEngine.MIHOMO || meta.engine == com.yuybox.core.model.KernelEngine.XRAY) {
             EngineTrace.step(engineTrace, "geodata ensure before", "engine=${meta.engine.wire}")
             try {
@@ -400,10 +438,13 @@ class YuyVpnService : VpnService(), EngineHost {
         attachEventCollector(engine)
         serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} started: source=$source")
         EngineTrace.step(engineTrace, "engine.start before", "engine=${meta.engine.wire} version=${engine.version} mode=${settings.serviceMode}")
+        // 引擎 start 失败路径不要直接关闭刚建立的 TUN：先由服务层启动守卫 VPN 接管，避免失败瞬间直连。
+        deferTunCloseForFailure = settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN
         try {
             engine.start(buildEngineSession(config, settings, meta), this@YuyVpnService)
+            deferTunCloseForFailure = false
             EngineTrace.step(engineTrace, "engine.start ok", "engine=${meta.engine.wire}")
-            serviceLog(ServiceState.LEVEL_INFO, sessionSettingsLogLine(settings))
+            logSessionSettings(settings, meta)
         } catch (t: Throwable) {
             EngineTrace.error(engineTrace, "engine.start failed", "engine=${meta.engine.wire} reason=${t.message ?: t.javaClass.name}")
             throw t
@@ -469,6 +510,16 @@ class YuyVpnService : VpnService(), EngineHost {
                 ServiceState.LEVEL_INFO,
                 "engine switch: ${oldMeta.engine.wire} -> ${meta.engine.wire}: source=$source",
             )
+            if (EngineRegistry.requiresProcessRestart(meta.engine)) {
+                serviceLog(ServiceState.LEVEL_WARN, "engine switch from service layer requires process restart; handing off to guard VPN")
+                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(
+                    applicationContext,
+                    wasConnected = true,
+                    vpnMode = settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN,
+                    onFailure = { msg -> ServiceState.error.value = msg },
+                )
+                return
+            }
             EngineTrace.step("service", "engine switch begin", "${oldMeta.engine.wire} -> ${meta.engine.wire} source=$source")
             try {
                 // 运行中切内核：锁内停旧引擎 → closeTun → 清非 pinned 日志/重置会话状态 → 创建新引擎 → start。
@@ -513,7 +564,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     notifyStatusNow()
                 } else {
                     // 无法恢复：明确失败并清理，不留半状态；磁盘已回滚到旧会话。
-                    onSessionFailure(
+                    onEngineFailure(
                         "新内核/配置启动失败，且旧配置无法恢复：$message" + (diskError?.let { "（$it）" } ?: ""),
                     )
                 }
@@ -524,7 +575,7 @@ class YuyVpnService : VpnService(), EngineHost {
             val newSession = buildEngineSession(newConfig, settings, meta)
             try {
                 engine.reload(newSession)
-                serviceLog(ServiceState.LEVEL_INFO, sessionSettingsLogLine(settings))
+                logSessionSettings(settings, meta)
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
                 currentMeta = meta
@@ -548,8 +599,13 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 1) 磁盘 active 回滚到旧 meta/config。
                 val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
                 // 2) 新配置失败时恢复旧配置，避免丢失已有连接（引擎保留旧 TUN/会话）。
-                val restored = oldConfig.isNotBlank() && runCatching { engine.reload(oldSession) }.isSuccess
+                //    若引擎已明确告知旧配置仍在运行（如 TUN 参数变化被拒绝），绝不再做第二轮 reload（避免双重黑洞）。
+                val alreadyRestored = (t as? com.yuybox.app.engine.EngineReloadException)?.oldConfigRestored == true
+                val restored = alreadyRestored || (oldConfig.isNotBlank() && runCatching { engine.reload(oldSession) }.isSuccess)
                 if (restored) {
+                    if (alreadyRestored) {
+                        serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} reload rejected without second reload (old session kept)")
+                    }
                     SessionRollback.restoreState(rollback)
                     currentConfig = oldConfig
                     currentMeta = oldMeta
@@ -564,7 +620,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 } else {
                     // 失败时清空 hash，确保修复后同样的新配置可以重试；无法恢复则明确失败并清理。
                     currentConfigHash = ""
-                    onSessionFailure(
+                    onEngineFailure(
                         "新配置启动失败，且旧配置无法恢复：$message" + (diskError?.let { "（$it）" } ?: ""),
                     )
                 }
@@ -576,8 +632,8 @@ class YuyVpnService : VpnService(), EngineHost {
     private fun tunnelNameNow(): String = registeredInterfaceName.ifBlank { "unknown" }
 
     /** 停掉当前引擎并关闭 TUN；幂等。只在 sessionMutex 内或销毁时调用。 */
-    private suspend fun stopEngineInternal() {
-        EngineTrace.step("service", "stopEngine begin", "engine=${currentEngine?.id?.wire ?: "none"}")
+    private suspend fun stopEngineInternal(closeTun: Boolean = true) {
+        EngineTrace.step("service", "stopEngine begin", "engine=${currentEngine?.id?.wire ?: "none"} closeTun=$closeTun")
         engineEventsJob?.cancel()
         engineEventsJob = null
         val engine = currentEngine
@@ -592,7 +648,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 EngineTrace.error("service", "engine.stop failed", "engine=${engine.id.wire} reason=${t.message ?: t.javaClass.name}")
             }
         }
-        closeTunInternal()
+        if (closeTun) closeTunInternal()
         EngineTrace.step("service", "stopEngine end", "engine=${engine?.id?.wire ?: "none"}")
     }
 
@@ -616,7 +672,58 @@ class YuyVpnService : VpnService(), EngineHost {
         ServiceState.resetSessionMetadata()
     }
 
+    /**
+     * 引擎启动/运行失败状态机（A 项）：
+     * - 若失败时 TUN 仍在（VPN 模式），先启动守卫 VPN 接管黑洞 TUN，再清理失败引擎；
+     *   守卫也失败时保留现有 TUN 黑洞和服务，绝不直接关闭唯一 TUN 造成静默直连。
+     * - 无 TUN/非 VPN 模式才走普通失败清理。
+     */
+    private suspend fun onEngineFailure(message: String) {
+        val tunActive = tunPfd != null
+        val vpnMode = currentSettings.serviceMode == com.yuybox.core.model.ServiceMode.VPN
+        val guardReady = runCatching {
+            if (vpnMode && tunActive) {
+                guardTakeoverInProgress = true
+                com.yuybox.app.service.GuardVpnService.startAndWait(applicationContext)
+            } else false
+        }.getOrDefault(false)
+        val decision = com.yuybox.app.system.EngineSwitchGuardPolicy.evaluateEngineFailure(vpnMode, tunActive, guardReady)
+        when (decision) {
+            com.yuybox.app.system.EngineSwitchGuardPolicy.FailureOutcome.NORMAL_FAILURE -> {
+                guardTakeoverInProgress = false
+                onSessionFailure(message)
+            }
+            com.yuybox.app.system.EngineSwitchGuardPolicy.FailureOutcome.BLOCKED_BY_GUARD -> {
+                guardTakeoverInProgress = false
+                // 守卫已接管 VPN：先停止失败引擎/关闭旧 TUN（已被守卫替换），再进入 FAILED/阻断。
+                deferTunCloseForFailure = false
+                onSessionFailure(message + "；内核启动失败，已启用守卫 VPN 阻断网络以防直连；请重试连接或手动停止代理")
+            }
+            com.yuybox.app.system.EngineSwitchGuardPolicy.FailureOutcome.BLOCKED_BY_EXISTING_TUN -> {
+                guardTakeoverInProgress = false
+                // 守卫未就绪：保留现有 TUN（无内核读取，黑洞阻断）与服务，禁止关闭唯一 VPN。
+                stopping = true
+                engineEventsJob?.cancel()
+                engineEventsJob = null
+                val engine = currentEngine
+                currentEngine = null
+                if (EngineCommands.engine === engine) EngineCommands.engine = null
+                engine?.let { runCatching { it.stop() } }
+                deferTunCloseForFailure = true
+                currentConfigHash = ""
+                ServiceState.status.value = ConnectionStatus.FAILED
+                ServiceState.error.value = message + "；内核启动失败且守卫 VPN 未能启动，已保留 TUN 阻断网络；请重试连接或手动停止代理"
+                ServiceState.resetSessionMetadata()
+                runCatching { notifyStatusNow() }
+                postFailureNotification(ServiceState.error.value.orEmpty())
+                // 保持服务存活以保留 tunPfd（不得 stopSelf/closeTun）；用户点停止会走 stopEverything 关闭。
+            }
+        }
+    }
+
     private suspend fun onSessionFailure(message: String) {
+        deferTunCloseForFailure = false
+        guardTakeoverInProgress = false
         // 先置 stopping，避免 cleanup 里的 closeService 回调把状态覆盖成 STOPPED 或触发重连。
         stopping = true
         ServiceState.status.value = ConnectionStatus.FAILED
@@ -633,6 +740,8 @@ class YuyVpnService : VpnService(), EngineHost {
     private suspend fun stopEverything(stopSelf: Boolean) {
         if (stopping && !stopSelf) return
         stopping = true
+        deferTunCloseForFailure = false
+        guardTakeoverInProgress = false
         ServiceState.status.value = ConnectionStatus.STOPPING
         cleanupSession()
         ServiceState.status.value = ConnectionStatus.STOPPED
@@ -657,7 +766,7 @@ class YuyVpnService : VpnService(), EngineHost {
             }
             is EngineEvent.Failed -> {
                 serviceLog(ServiceState.LEVEL_ERROR, "engine failed: ${LogRedactor.redact(event.message)}")
-                if (event.fatal) ioScope.launch { onSessionFailure(event.message) }
+                if (event.fatal) ioScope.launch { onEngineFailure(event.message) }
             }
             EngineEvent.StopRequested -> {
                 if (!stopping) ioScope.launch { stopEverything(stopSelf = true) }
@@ -701,10 +810,6 @@ class YuyVpnService : VpnService(), EngineHost {
         }
     }
 
-    /** 启动/重载时记录用户显式设置：路由模式、绕过大陆、IPv6。 */
-    private fun sessionSettingsLogLine(settings: AppSettings): String =
-        com.yuybox.app.logging.SessionSettingsLog.describe(settings)
-
     private fun humanizeError(t: Throwable): String {
         val raw = LogRedactor.redact(t.message ?: t.javaClass.simpleName)
         val lower = raw.lowercase()
@@ -720,6 +825,10 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     override fun onRevoke() {
+        if (guardTakeoverInProgress) {
+            serviceLog(ServiceState.LEVEL_WARN, "onRevoke observed during guard VPN takeover; keep FAILED/blocked state")
+            return
+        }
         Log.w(TAG, "VPN permission revoked by system")
         ioScope.launch {
             ServiceState.error.value = "VPN 权限已被系统或其他应用撤销"
@@ -729,6 +838,8 @@ class YuyVpnService : VpnService(), EngineHost {
 
     override fun onDestroy() {
         stopping = true
+        deferTunCloseForFailure = false
+        guardTakeoverInProgress = false
         runCatching { connectivity.unregisterNetworkCallback(networkCallback) }
         engineEventsJob?.cancel()
         engineEventsJob = null
@@ -815,6 +926,10 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     override fun closeTun() {
+        if (deferTunCloseForFailure) {
+            serviceLog(ServiceState.LEVEL_WARN, "closeTun deferred: engine start failure handoff to guard VPN")
+            return
+        }
         closeTunInternal()
     }
 
@@ -842,7 +957,17 @@ class YuyVpnService : VpnService(), EngineHost {
             uid = com.yuybox.app.util.ProcFsSocketOwner.findUid(ipProtocol, sourceAddress, sourcePort, destinationAddress, destinationPort)
                 ?: android.os.Process.INVALID_UID
             if (uid != android.os.Process.INVALID_UID) {
-                PersistentLog.append("DEBUG", "[owner] procfs fallback matched uid=$uid proto=$ipProtocol $sourceAddress:$sourcePort -> $destinationAddress:$destinationPort")
+                val now = System.currentTimeMillis()
+                synchronized(this) {
+                    if (now - ownerFallbackLogAt >= 5_000L) {
+                        val extra = if (ownerFallbackSuppressed > 0) " (suppressed=$ownerFallbackSuppressed)" else ""
+                        PersistentLog.append("DEBUG", "[owner] procfs fallback matched uid=$uid proto=$ipProtocol $sourceAddress:$sourcePort -> $destinationAddress:$destinationPort$extra")
+                        ownerFallbackLogAt = now
+                        ownerFallbackSuppressed = 0
+                    } else {
+                        ownerFallbackSuppressed++
+                    }
+                }
             }
         }
         if (uid == android.os.Process.INVALID_UID) return null

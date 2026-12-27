@@ -9,6 +9,7 @@ import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLog
 import com.yuybox.app.engine.EngineLogLevel
 import com.yuybox.app.engine.EngineSession
+import com.yuybox.app.engine.tunFingerprint
 import com.yuybox.app.engine.EngineTraffic
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
@@ -185,7 +186,17 @@ class MihomoEngine internal constructor(
         val oldFd = tunFd
         val oldNeedsTun = old.settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN
         val newNeedsTun = session.settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN
-        EngineTrace.step("mihomo", "reload begin", "oldFd=$oldFd oldVpn=$oldNeedsTun newVpn=$newNeedsTun")
+        val oldTun = MihomoSession.buildTunRequest(old.settings)
+        val newTun = MihomoSession.buildTunRequest(session.settings)
+        val oldFp = oldTun?.tunFingerprint() ?: "no-tun"
+        val newFp = newTun?.tunFingerprint() ?: "no-tun"
+        EngineTrace.step("mihomo", "reload begin", "oldFd=$oldFd oldVpn=$oldNeedsTun newVpn=$newNeedsTun tunParamsSame=${oldFp == newFp}")
+        if (oldFd > 0 && oldNeedsTun && newNeedsTun && oldFp != newFp) {
+            // 保留 TUN 会让新 MTU/IPv6/per-app/DNS/路由参数静默不生效（假成功），明确拒绝并要求重连。
+            val msg = "TUN 参数已变化（MTU/IPv6/分应用/DNS/路由等），保留旧 TUN 无法生效；本次 reload 已拒绝，旧配置继续运行。请断开后重新连接以重建 TUN"
+            emitPinned(EngineLogLevel.ERROR, msg)
+            throw com.yuybox.app.engine.EngineReloadException(msg, oldConfigRestored = true)
+        }
         withContext(Dispatchers.IO) {
             emitPinned(
                 EngineLogLevel.WARN,
@@ -228,7 +239,7 @@ class MihomoEngine internal constructor(
                         t,
                     )
                 }
-                throw IllegalStateException("Mihomo 重载失败，已恢复旧配置：$newFailure", t)
+                throw com.yuybox.app.engine.EngineReloadException("Mihomo 重载失败，已恢复旧配置：$newFailure", t, oldConfigRestored = true)
             }
         }
     }

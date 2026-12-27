@@ -4,10 +4,20 @@ import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
 
 object SessionSettingsLog {
-    fun describe(settings: AppSettings): String {
-        val ipv6 = when (settings.ipv6Mode) {
+    fun describe(
+        settings: AppSettings,
+        configuredMode: Ipv6Mode = settings.ipv6Mode,
+        effectiveMode: Ipv6Mode = settings.ipv6Mode,
+    ): String {
+        val ipv6 = when (configuredMode) {
+            Ipv6Mode.AUTO -> when (effectiveMode) {
+                Ipv6Mode.ENABLED ->
+                    "IPv6 mode=auto (configured, effective=enabled: current network has global IPv6; TUN IPv6 address/routes enabled; AAAA resolved normally)"
+                else ->
+                    "IPv6 mode=auto (configured, effective=disabled: current network has no global IPv6; TUN IPv6 disabled; AAAA queries return empty NOERROR)"
+            }
             Ipv6Mode.DISABLED ->
-                "IPv6 mode=disabled by setting: TUN IPv6 disabled; AAAA queries return empty NOERROR (user-selected, not silent)"
+                "IPv6 mode=disabled by setting: TUN IPv6 disabled; AAAA queries return empty NOERROR"
             Ipv6Mode.ENABLED ->
                 "IPv6 mode=enabled by setting: TUN IPv6 address/routes enabled; AAAA resolved normally"
             Ipv6Mode.PROXY_ONLY ->

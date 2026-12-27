@@ -39,6 +39,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
         "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3",
     )
+    // bypassLan 不能把 FakeIP 段 198.18.0.0/15 直连（否则 FakeIP 连接被 DIRECT 抢走，再解析域名失败）；
+    // 该段仅由 FakeIP 映射/规则处理。
+    private val BYPASS_LAN_IPV4 = PRIVATE_IPV4.filterNot { it == "198.18.0.0/15" }
     private val PRIVATE_IPV6 = listOf("::/127", "fc00::/7", "fe80::/10", "ff00::/8")
 
     private fun safe(id: String) = MihomoFormats.sanitizeTagId(id)
@@ -59,7 +62,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             warnings += ConfigMessage(code, path, message, hint)
         }
 
-        val settings = request.settings
+        val settings = request.settings.resolvedIpv6(request.platform.ipv6Available)
         val profiles = request.profiles
         val groups = request.groups
         val rules = request.rules
@@ -664,7 +667,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         }
         // 内置：绕过局域网（无论规则/全局模式都直连私网地址）
         if (!isDirect && settings.bypassLan) {
-            for (cidr in PRIVATE_IPV4) ruleLines += "IP-CIDR,$cidr,DIRECT,no-resolve"
+            for (cidr in BYPASS_LAN_IPV4) ruleLines += "IP-CIDR,$cidr,DIRECT,no-resolve"
             if (settings.ipv6Mode != Ipv6Mode.DISABLED) for (cidr in PRIVATE_IPV6) ruleLines += "IP-CIDR6,$cidr,DIRECT,no-resolve"
         }
         // 绕过大陆：Mihomo 使用内置离线 geodata（geosite.dat/geoip.dat），不读取 sing-box .srs。
@@ -770,30 +773,49 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 policy["geosite:cn"] = directList
             }
         }
+        val fakeIpActive = dns.fakeIp && !isDirect
+        if (dns.fakeIp && isDirect) {
+            warn("FAKEIP_DISABLED_DIRECT", "settings.dns.fakeIp", "Mihomo 直连模式不使用 FakeIP，已改用真实 DNS（避免 FakeIP 直连失效）")
+        }
+        // DIRECT 目标域名解析不能依赖走不通的远程 DoH；default-nameserver 必须用纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap。
+        if (isRule || isDirect) {
+            val bootstrapHost = dns.direct.host.trim()
+            val bootstrapOk = (dns.direct.protocol == DnsProtocol.UDP || dns.direct.protocol == DnsProtocol.TCP) && isIp(bootstrapHost)
+            if (!bootstrapOk) {
+                err(
+                    "DNS_BOOTSTRAP_INVALID",
+                    "settings.dns.direct",
+                    "Mihomo 的 default-nameserver 必须是纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap（当前 dns.direct=${dns.direct.protocol.name} ${dns.direct.host}）",
+                    "把直连 DNS 改为如 udp://223.5.5.5:53，或关闭 DNS/改用其他内核",
+                )
+            }
+        }
+        if (dns.resolveProxyDomainsVia == DnsTarget.REMOTE && remoteList.isNotEmpty()) {
+            warn("DNS_PROXY_RESOLVE_DIRECT", "settings.dns.resolveProxyDomainsVia", "Mihomo 解析代理服务器域名使用直连 DNS(bootstrap) 以避免循环依赖，REMOTE 设置仅对普通 DNS 生效")
+        }
         val dnsEnabled = remoteList.isNotEmpty() || directList.isNotEmpty()
         val dnsMap: Map<String, Any?>? = if (!dnsEnabled) null else LinkedHashMap<String, Any?>().apply {
             put("enable", true)
             put("ipv6", settings.ipv6Mode != Ipv6Mode.DISABLED)
-            put("enhanced-mode", if (dns.fakeIp) "fake-ip" else "redir-host")
-            if (dns.fakeIp) {
+            put("enhanced-mode", if (fakeIpActive) "fake-ip" else "redir-host")
+            if (fakeIpActive) {
                 put("fake-ip-range", "198.18.0.0/15")
                 if (isRule && settings.bypassCn) {
                     // 国内域名不分配 FakeIP，走直连 DNS 解析；与 GEOSITE,cn,DIRECT 语义一致。
                     put("fake-ip-filter", listOf("geosite:cn"))
                 }
             }
-            val finalServers = when (dns.finalTarget) {
+            val finalServers = if (isDirect) directList else when (dns.finalTarget) {
                 DnsTarget.REMOTE -> remoteList
                 DnsTarget.DIRECT -> directList
                 DnsTarget.REJECT -> { err("UNSUPPORTED_DNS", "settings.dns.finalTarget", "Mihomo DNS 不支持 REJECT final", "改用远程或直连 DNS"); remoteList }
             }
             if (finalServers.isNotEmpty()) put("nameserver", finalServers)
-            if (dns.resolveProxyDomainsVia == DnsTarget.REMOTE && remoteList.isNotEmpty()) {
-                put("proxy-server-nameserver", remoteList)
-            } else if (directList.isNotEmpty()) {
+            // 代理服务器域名解析只用直连 bootstrap，避免 remote 走代理时循环依赖；DIRECT 目标也用直连 DNS。
+            if (directList.isNotEmpty()) {
                 put("proxy-server-nameserver", directList)
+                put("default-nameserver", directList)
             }
-            if (directList.isNotEmpty()) put("default-nameserver", directList)
             if (policy.isNotEmpty()) put("nameserver-policy", policy)
         }
 
@@ -811,6 +833,8 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         root["ipv6"] = settings.ipv6Mode != Ipv6Mode.DISABLED
         // geodata-mode:true -> GEOIP 规则使用随包 geoip.dat，而不是运行时下载/缺失的 MMDB。
         root["geodata-mode"] = true
+        // 随 APK 离线 geodata：运行时禁止 Mihomo 自动在线更新，更新只能随发版（scripts/fetch-geodata.sh）。
+        root["geo-auto-update"] = false
         // 持久化 FakeIP 映射（缓存文件在 homeDir/cache.db），重启/重载后旧 fakeip 连接可恢复。
         root["profile"] = linkedMapOf<String, Any?>(
             "store-selected" to false,

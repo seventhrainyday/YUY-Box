@@ -109,6 +109,10 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
     private var commandServer: CommandServer? = null
 
     @Volatile
+    private var ownerNotFoundLogAt: Long = 0L
+    private var ownerNotFoundSuppressed: Int = 0
+
+    @Volatile
     private var commandClient: CommandClient? = null
 
     @Volatile
@@ -186,6 +190,15 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         val server = commandServer ?: throw IllegalStateException("sing-box 内核尚未启动")
         EngineTrace.step("singbox", "reload begin")
         val previous = this.session
+        if (previous != null) {
+            if (previous.settings.serviceMode == ServiceMode.VPN && session.settings.serviceMode == ServiceMode.VPN &&
+                tunSettingsFingerprint(previous.settings) != tunSettingsFingerprint(session.settings)
+            ) {
+                val msg = "TUN 参数已变化（MTU/IPv6/分应用/DNS/路由等），保留旧 TUN 无法生效；本次 reload 已拒绝，旧配置继续运行。请断开后重新连接以重建 TUN"
+                emitPinnedLog(EngineLogLevel.ERROR, msg)
+                throw com.yuybox.app.engine.EngineReloadException(msg, oldConfigRestored = true)
+            }
+        }
         this.session = session
         this.currentSettings = session.settings
         // 主动 retire 旧 client（递增 epoch），旧 client 的 disconnected 回调不会再触发重连。
@@ -556,6 +569,19 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         }
     }
 
+    /** sing-box 的 TUN 选项来自 libbox 回调而非配置构建；按所有影响 TUN 的 AppSettings 字段做保守指纹。 */
+    private fun tunSettingsFingerprint(settings: com.yuybox.core.model.AppSettings): String = listOf(
+        settings.serviceMode.name,
+        settings.tunMtu.toString(),
+        settings.ipv6Mode.name,
+        settings.allowBypass.toString(),
+        settings.perAppVpnEnabled.toString(),
+        settings.perAppVpnMode.name,
+        settings.perAppVpnPackages.filter { it.isNotBlank() }.sorted().joinToString(","),
+        settings.dns.fakeIp.toString(),
+        settings.dns.strategy.name,
+    ).joinToString("|")
+
     override fun openTun(options: TunOptions): Int {
         val host = host ?: throw IllegalStateException("sing-box 引擎尚未附加 EngineHost")
         val settings = currentSettings
@@ -655,7 +681,20 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         }
         // 取不到 owner 时返回空 owner（userId=-1），不让 sing-box 每个连接都打
         // "failed to search process" 错误；按应用规则对未知 owner 不命中（fail-closed）。
-        PersistentLog.append("DEBUG", "[owner] not found proto=$ipProtocol $sourceAddress:$sourcePort -> $destinationAddress:$destinationPort")
+        val now = System.currentTimeMillis()
+        synchronized(this) {
+            if (now - ownerNotFoundLogAt >= 5_000L) {
+                val extra = if (ownerNotFoundSuppressed > 0) " (suppressed=$ownerNotFoundSuppressed)" else ""
+                PersistentLog.append(
+                    "DEBUG",
+                    "[owner] not found proto=$ipProtocol $sourceAddress:$sourcePort -> $destinationAddress:$destinationPort$extra",
+                )
+                ownerNotFoundLogAt = now
+                ownerNotFoundSuppressed = 0
+            } else {
+                ownerNotFoundSuppressed++
+            }
+        }
         val result = ConnectionOwner()
         result.setUserId(-1)
         result.setUserName("")

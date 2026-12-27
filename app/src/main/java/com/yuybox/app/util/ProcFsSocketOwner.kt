@@ -9,7 +9,36 @@ import java.net.InetAddress
  * 现代 Android 可能限制 /proc/net 或他进程 fd 访问；失败返回 null，不抛异常。
  */
 object ProcFsSocketOwner {
+    /** 全量扫描 /proc/<pid>/fd 的最短间隔：最坏情况下每秒 <= 4 次扫描。 */
+    internal const val MIN_SCAN_INTERVAL_MS = 250L
+    /** 同一连接/同一目标查询结果的负缓存/正缓存 TTL。 */
+    internal const val CACHE_TTL_MS = 5_000L
+    private const val MAX_CACHE_ENTRIES = 256
+
+    private data class Cached(val uid: Int?, val at: Long)
+    private val cache = LinkedHashMap<String, Cached>()
+    private var lastScanAt = 0L
+
+    /** 纯逻辑：距上次全扫不足 250ms 则跳过（返回 false），保证最坏 <=4 次/秒。 */
+    internal fun canScanNow(lastScanAt: Long, now: Long): Boolean = lastScanAt <= 0L || now - lastScanAt >= MIN_SCAN_INTERVAL_MS
+
+    @Synchronized
     fun findUid(protocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int): Int? {
+        val now = System.currentTimeMillis()
+        val key = "$protocol|$sourceAddress:$sourcePort|$destinationAddress:$destinationPort"
+        cache[key]?.let { if (now - it.at < CACHE_TTL_MS) return it.uid }
+        if (!canScanNow(lastScanAt, now)) return null
+        lastScanAt = now
+        val uid = scan(protocol, sourceAddress, sourcePort, destinationAddress, destinationPort)
+        if (cache.size >= MAX_CACHE_ENTRIES) {
+            val oldest = cache.entries.minByOrNull { it.value.at }?.key
+            if (oldest != null) cache.remove(oldest)
+        }
+        cache[key] = Cached(uid, now)
+        return uid
+    }
+
+    private fun scan(protocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int): Int? {
         val source = runCatching { InetAddress.getByName(sourceAddress).address }.getOrNull() ?: return null
         val isV6 = source.size == 16
         val files = when (protocol) {

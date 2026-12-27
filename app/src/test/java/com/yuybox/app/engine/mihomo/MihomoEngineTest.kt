@@ -291,6 +291,36 @@ class MihomoEngineTest {
     }
 
     @Test
+    fun reloadRejectsTunParameterChangeWithoutTouchingCurrentTunnel() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(bridge = bridge, connectionsPollMs = 60_000, proxiesPollMs = 60_000, random = SecureRandom())
+        val workingDir = Files.createTempDirectory("mihomo-tun-fingerprint").toFile().absolutePath
+        val old = sampleSession(workingDir)
+        try {
+            engine.start(old, host)
+            assertEquals(1, bridge.startCalls.size)
+            val changed = old.copy(
+                config = "mode: rule\nrules:\n  - MATCH,p_exit\n# changed\n",
+                settings = old.settings.copy(tunMtu = 1400),
+            )
+            val error = runCatching { engine.reload(changed) }.exceptionOrNull()
+            assertTrue("TUN 参数变化必须明确拒绝而非静默复用旧 TUN：$error", error is com.yuybox.app.engine.EngineReloadException)
+            assertTrue((error as com.yuybox.app.engine.EngineReloadException).oldConfigRestored)
+            assertTrue(error.message.orEmpty().contains("TUN 参数"))
+            assertEquals("拒绝后不得重启内核", 1, bridge.startCalls.size)
+            assertEquals("拒绝后不得关闭/重建 TUN", 1, host.tunRequests.size)
+            assertEquals(0, host.closeTunCalls.get())
+            // 旧会话仍可用。
+            bridge.api!!.requests.clear()
+            engine.selectOutbound("g_sel", "p_exit")
+            assertTrue(bridge.api!!.requests.any { it.method == "PUT" })
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
+    @Test
     fun reloadRestartsAndRestoresOldSessionOnFailure() = runBlocking {
         val bridge = FakeBridge()
         val host = FakeHost()

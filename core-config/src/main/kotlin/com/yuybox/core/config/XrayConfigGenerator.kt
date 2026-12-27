@@ -82,7 +82,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         val errors = EngineCapabilities.errorsOf(issues).toMutableList()
         val warnings = EngineCapabilities.warningsOf(issues).toMutableList()
 
-        val settings = request.settings
+        val settings = request.settings.resolvedIpv6(request.platform.ipv6Available)
         val profiles = request.profiles
         val groups = request.groups
         val rules = request.rules
@@ -125,6 +125,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
 
         val isDirect = settings.routeMode == RouteMode.DIRECT
         val isRule = settings.routeMode == RouteMode.RULE
+        // 直连模式不启用 FakeIP（sing-box 同语义）；Xray FakeIP 依赖 sniffing 还原域名，开启 FakeIP 时强制嗅探。
+        val fakeIpActive = settings.dns.fakeIp && !isDirect
         val selectedId = request.selectedProfileId?.trim().orEmpty()
 
         // ------------------------------------------------------------ 选中项
@@ -981,8 +983,10 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     directDomainRules += "geosite:cn"
                 }
             }
-            val fakeIp = settings.dns.fakeIp
-            if (fakeIp) {
+            if (settings.dns.fakeIp && isDirect) {
+                warn("FAKEIP_DISABLED_DIRECT", "settings.dns.fakeIp", "Xray 直连模式不使用 FakeIP，已改用真实 DNS（避免 FakeIP 直连失效）")
+            }
+            if (fakeIpActive) {
                 dnsServers += buildJsonObject { put("address", "fakedns"); put("tag", "dns-fakeip") }
             }
             val finalTarget = settings.dns.finalTarget
@@ -1013,7 +1017,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         // Xray v26.9.30 的 top-level fakeDns 格式是 FakeDNSConfig：对象 {"ipPool","poolSize"} 或
         // 该对象的数组（不是 {"pools":[...]}；写错会被解析成空池，报 invalid fakeDNS setting）。
         // ipPool/poolSize 约束：poolSize 必须 >0 且 log2(poolSize) < 前缀可用位数（198.18.0.0/15 最大 131071）。
-        val fakeDnsArr: JsonArray? = if (settings.dns.fakeIp) buildJsonArray {
+        val fakeDnsArr: JsonArray? = if (fakeIpActive) buildJsonArray {
             val ipv4Enabled = queryStrategy != "UseIPv6"
             val ipv6Enabled = queryStrategy != "UseIPv4"
             if (ipv4Enabled) {
@@ -1032,10 +1036,13 @@ object XrayConfigGenerator : EngineConfigGenerator {
 
         // ------------------------------------------------------------ 入站
         val inbounds = ArrayList<JsonObject>()
-        val sniffingEnabled = settings.sniffEnabled && !isDirect
+        val sniffingEnabled = !isDirect && (settings.sniffEnabled || fakeIpActive)
+        if (fakeIpActive && !settings.sniffEnabled) {
+            warn("FAKEIP_FORCES_SNIFF", "settings.sniffEnabled", "Xray FakeIP 必须启用 sniffing(destOverride=fakedns) 才能还原域名，已在该配置中自动启用嗅探")
+        }
         val destOverride = buildJsonArray {
             add(JsonPrimitive("http")); add(JsonPrimitive("tls")); add(JsonPrimitive("quic"))
-            if (settings.dns.fakeIp) add(JsonPrimitive("fakedns"))
+            if (fakeIpActive) add(JsonPrimitive("fakedns"))
         }
         if (settings.serviceMode == ServiceMode.VPN) {
             inbounds += buildJsonObject {
@@ -1048,6 +1055,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 if (sniffingEnabled) putJsonObject("sniffing") {
                     put("enabled", true)
                     put("destOverride", destOverride)
+                    put("metadataOnly", fakeIpActive)
                     put("routeOnly", false)
                 }
             }
@@ -1078,6 +1086,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 if (sniffingEnabled) putJsonObject("sniffing") {
                     put("enabled", true)
                     put("destOverride", destOverride)
+                    put("metadataOnly", fakeIpActive)
                     put("routeOnly", false)
                 }
             }

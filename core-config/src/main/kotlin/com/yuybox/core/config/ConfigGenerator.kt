@@ -57,7 +57,7 @@ object ConfigGenerator {
 }
 
 private class Generator(private val request: ConfigRequest) {
-    private val settings: AppSettings = request.settings
+    private val settings: AppSettings = request.settings.resolvedIpv6(request.platform.ipv6Available)
     private val profiles: List<ProxyProfile> = request.profiles
     private val groups: List<ProxyGroup> = request.groups
     private val rules: List<RouteRule> = request.rules

@@ -10,6 +10,7 @@ import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLog
 import com.yuybox.app.engine.EngineLogLevel
 import com.yuybox.app.engine.EngineSession
+import com.yuybox.app.engine.tunFingerprint
 import com.yuybox.app.engine.EngineTraffic
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
@@ -136,6 +137,9 @@ class XrayEngine(
     @Volatile
     private var errorOffset: Long = 0L
 
+    /** 源日志保护：access/error 每个文件上限 1 MiB，tail 在完整消费后原地截断（Xray 以 O_APPEND 写文件）。 */
+    private val logFileLock = Any()
+
     private fun emit(event: EngineEvent) {
         eventChannel.trySend(event)
     }
@@ -177,6 +181,8 @@ class XrayEngine(
                     EngineLogLevel.INFO,
                     "Xray 内核启动中（${if (opened) "TUN fd=$fd" else "无 TUN，仅本地代理"}，home=${session.workingDir}）",
                 )
+                // 启动前先清空源日志并从 offset=0 挂 tail，避免 Xray 启动最初几行在 tail 建立前写入而丢失。
+                prepareFreshLogTail(session)
                 EngineTrace.step("xray", "native start before", "fd=$fd home=${session.workingDir}")
                 val error = bridge.start(session.config, fd, session.workingDir)
                 EngineTrace.step("xray", "native start after", "error=${error ?: "null"}")
@@ -223,6 +229,18 @@ class XrayEngine(
     override suspend fun reload(session: EngineSession) {
         val attachedHost = host ?: throw IllegalStateException("Xray 内核尚未启动")
         if (stopping) throw IllegalStateException("Xray 内核正在停止，无法重载")
+        val oldSettings = this.session?.settings
+        if (oldSettings != null) {
+            val oldTun = buildXrayTunRequest(oldSettings)
+            val newTun = buildXrayTunRequest(session.settings)
+            if (oldSettings.serviceMode == ServiceMode.VPN && session.settings.serviceMode == ServiceMode.VPN &&
+                oldTun.tunFingerprint() != newTun.tunFingerprint()
+            ) {
+                val msg = "TUN 参数已变化（MTU/IPv6/分应用/DNS/路由等），保留旧 TUN 无法生效；本次 reload 已拒绝，旧配置继续运行。请断开后重新连接以重建 TUN"
+                emitPinnedLog(EngineLogLevel.ERROR, msg)
+                throw com.yuybox.app.engine.EngineReloadException(msg, oldConfigRestored = true)
+            }
+        }
         pollJob?.cancelAndJoin()
         pollJob = null
         withContext(ioDispatcher) {
@@ -342,6 +360,17 @@ class XrayEngine(
     }
 
     override suspend fun clearLogs() {
+        val dir = session?.workingDir
+        if (dir != null) {
+            synchronized(logFileLock) {
+                val access = File(dir, "xray-access.log")
+                val error = File(dir, "xray-error.log")
+                runCatching { if (access.exists()) RandomAccessFile(access, "rw").use { it.setLength(0) } }
+                runCatching { if (error.exists()) RandomAccessFile(error, "rw").use { it.setLength(0) } }
+                accessOffset = 0L
+                errorOffset = 0L
+            }
+        }
         emit(EngineEvent.LogsCleared)
     }
 
@@ -405,15 +434,21 @@ class XrayEngine(
         }
     }
 
-    /** 接入 Xray 原生 access/error 日志文件：连接、DNS、直连/代理命中（inbound >> outbound）实时进入落盘日志。 */
+    /**
+     * 接入 Xray 原生 access/error 日志文件：连接目标与 direct/proxy 路由命中（inbound >> outbound）
+     * 实时进入落盘日志。注意：不含 DNS 查询明细（Xray access/error 日志不记录每次 DNS 解析）。
+     * 源文件每个上限 [MAX_SOURCE_LOG_BYTES]（1 MiB），tail 在完整消费后原地截断（Xray O_APPEND 写入）。
+     */
     private fun startLogTail(session: EngineSession) {
         if (logTailJob != null) return
-        val access = File(session.workingDir, "xray-access.log")
-        val error = File(session.workingDir, "xray-error.log")
-        // 从当前文件末尾开始，避免重载时重复回放旧日志；进程重启后文件保留但只追新行。
-        accessOffset = if (access.exists()) access.length() else 0L
-        errorOffset = if (error.exists()) error.length() else 0L
         val dir = session.workingDir
+        synchronized(logFileLock) {
+            val access = File(dir, "xray-access.log")
+            val error = File(dir, "xray-error.log")
+            // 首次挂 tail：从 0 开始（prepareFreshLogTail 已清空旧文件）；重载路径复用既有 job/offset。
+            accessOffset = if (access.exists() && access.length() > 0 && !running) 0L else if (access.exists()) access.length() else 0L
+            errorOffset = if (error.exists() && error.length() > 0 && !running) 0L else if (error.exists()) error.length() else 0L
+        }
         logTailJob = scope.launch {
             while (isActive && !stopping) {
                 delay(500L)
@@ -421,13 +456,45 @@ class XrayEngine(
                 val entries = ArrayList<EngineLog>()
                 val now = System.currentTimeMillis()
                 try {
-                    readNewLines(File(dir, "xray-access.log"), accessOffset, now, EngineLogLevel.INFO, entries) { accessOffset = it }
-                    readNewLines(File(dir, "xray-error.log"), errorOffset, now, EngineLogLevel.WARN, entries) { errorOffset = it }
+                    synchronized(logFileLock) {
+                        // 每轮最多 4×256KiB，快速追上并触发轮转。
+                        repeat(4) {
+                            readNewLines(File(dir, "xray-access.log"), accessOffset, now, EngineLogLevel.INFO, entries) { accessOffset = it }
+                            readNewLines(File(dir, "xray-error.log"), errorOffset, now, EngineLogLevel.WARN, entries) { errorOffset = it }
+                            rotateIfNeeded(File(dir, "xray-access.log")) { accessOffset == it } { accessOffset = 0L }
+                            rotateIfNeeded(File(dir, "xray-error.log")) { errorOffset == it } { errorOffset = 0L }
+                        }
+                    }
                 } catch (_: Throwable) {
                     // 日志文件可能暂时不存在/被截断：下一轮重试，不影响内核。
                 }
                 if (entries.isNotEmpty()) emit(EngineEvent.Logs(entries))
             }
+        }
+    }
+
+    /** 首次启动前清空源日志并先启动 tail（offset=0），保证启动最初几行不丢。 */
+    private fun prepareFreshLogTail(session: EngineSession) {
+        val dir = session.workingDir
+        synchronized(logFileLock) {
+            val access = File(dir, "xray-access.log")
+            val error = File(dir, "xray-error.log")
+            runCatching { if (access.exists()) RandomAccessFile(access, "rw").use { it.setLength(0) } }
+            runCatching { if (error.exists()) RandomAccessFile(error, "rw").use { it.setLength(0) } }
+            accessOffset = 0L
+            errorOffset = 0L
+        }
+        startLogTail(session)
+    }
+
+    /** 仅当该文件已完整消费（offset == length）且超过上限时，原地截断并重置 offset；不丢未消费的完整行。 */
+    private inline fun rotateIfNeeded(file: File, consumedAll: (Long) -> Boolean, resetOffset: () -> Unit) {
+        if (!file.isFile) return
+        val length = file.length()
+        if (length <= MAX_SOURCE_LOG_BYTES || !consumedAll(length)) return
+        runCatching {
+            RandomAccessFile(file, "rw").use { it.setLength(0) }
+            resetOffset()
         }
     }
 
@@ -526,6 +593,7 @@ class XrayEngine(
     }
 
     companion object {
+        internal const val MAX_SOURCE_LOG_BYTES = 1_048_576L
         const val DEFAULT_POLL_INTERVAL_MS: Long = 1000L
         private const val NO_TUN_FD = -1
     }

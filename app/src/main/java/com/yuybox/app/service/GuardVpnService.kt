@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.app.ServiceCompat
 import com.yuybox.app.R
 import com.yuybox.app.logging.PersistentLog
@@ -39,7 +40,16 @@ class GuardVpnService : VpnService() {
             else -> {
                 startGuardForeground()
                 establishGuard()
-                handler.postDelayed({ shutdown() }, 30_000L)
+                // 不自动放行：若新引擎迟迟未接替守卫，更新通知持续阻断，由用户重试或手动停止。
+                handler.postDelayed({
+                    if (pfd != null) {
+                        notifyBlockedAfterTimeout()
+                        PersistentLog.append(
+                            "WARN",
+                            "[guard] guard VPN still blocking after timeout; waiting for user retry/stop (no direct passthrough)",
+                        )
+                    }
+                }, TIMEOUT_NOTIFY_MS)
             }
         }
         return START_NOT_STICKY
@@ -71,8 +81,30 @@ class GuardVpnService : VpnService() {
         runCatching { ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type) }
     }
 
+    private fun notifyBlockedAfterTimeout() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent().setClassName(packageName, "$packageName.MainActivity"),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_yuy)
+            .setContentTitle("YUY-Box 已阻断网络以防直连")
+            .setContentText("内核切换未完成；请打开 YUY-Box 重试连接或手动停止代理")
+            .setOngoing(true)
+            .setContentIntent(contentIntent)
+            .build()
+        runCatching { nm.notify(NOTIFICATION_ID, notification) }
+    }
+
     private fun establishGuard() {
-        if (pfd != null) return
+        if (pfd != null) {
+            // 已在阻断：重写 ready marker（startAndWait/重试可能刚删除过 marker）。
+            runCatching { File(filesDir, READY_MARKER).writeText(System.currentTimeMillis().toString()) }
+            return
+        }
         try {
             val builder = Builder()
                 .setSession("YUY-Box guard")
@@ -98,6 +130,7 @@ class GuardVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        runCatching { File(filesDir, READY_MARKER).delete() }
         shutdown()
         super.onRevoke()
     }
@@ -106,6 +139,7 @@ class GuardVpnService : VpnService() {
         handler.removeCallbacksAndMessages(null)
         runCatching { pfd?.close() }
         pfd = null
+        runCatching { File(filesDir, READY_MARKER).delete() }
         stopForegroundCompat()
         super.onDestroy()
     }
@@ -113,6 +147,7 @@ class GuardVpnService : VpnService() {
     private fun shutdown() {
         runCatching { pfd?.close() }
         pfd = null
+        runCatching { File(filesDir, READY_MARKER).delete() }
         stopForegroundCompat()
         stopSelf()
     }
@@ -127,9 +162,36 @@ class GuardVpnService : VpnService() {
         const val READY_MARKER = "guard-ready"
         private const val CHANNEL_ID = "yuy_guard"
         private const val NOTIFICATION_ID = 0x4755
+        private const val TIMEOUT_NOTIFY_MS = 8_000L
+
+        fun isBlocking(context: Context): Boolean = File(context.filesDir, READY_MARKER).isFile
 
         fun stop(context: Context) {
+            runCatching { File(context.filesDir, READY_MARKER).delete() }
             runCatching { context.stopService(Intent(context, GuardVpnService::class.java)) }
+        }
+
+        /**
+         * 启动守卫 VPN 并等待其建立（阻塞，仅可在 IO 线程调用）。返回 true 表示黑洞 TUN 已生效。
+         * 失败/超时不会触碰旧 VPN；调用方必须根据 false 保持旧连接或保留既有 TUN 阻断，不得直接放行。
+         */
+        fun startAndWait(context: Context, timeoutMs: Long = 3000L): Boolean {
+            val app = context.applicationContext
+            val marker = File(app.filesDir, READY_MARKER)
+            runCatching { marker.delete() }
+            val started = runCatching {
+                ContextCompat.startForegroundService(
+                    app,
+                    Intent(app, GuardVpnService::class.java).setAction(ACTION_START),
+                )
+            }.isSuccess
+            if (!started) return false
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                if (marker.isFile) return true
+                Thread.sleep(50L)
+            }
+            return marker.isFile
         }
     }
 }

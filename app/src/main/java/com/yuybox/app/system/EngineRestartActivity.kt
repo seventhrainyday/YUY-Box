@@ -7,7 +7,6 @@ import android.os.Handler
 import android.os.Looper
 import com.yuybox.app.MainActivity
 import com.yuybox.app.logging.PersistentLog
-import java.io.File
 
 /**
  * 独立 :restart 进程里的重启跳板（无 UI，excludeFromRecents + noHistory，taskAffinity 独立）。
@@ -19,30 +18,30 @@ class EngineRestartActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val oldPid = intent?.getIntExtra(ProcessRestart.EXTRA_OLD_PID, -1) ?: -1
-        waitOldProcessThenLaunch(oldPid, attempt = 0)
+        waitOldProcessThenLaunch(attempt = 0)
     }
 
-    private fun waitOldProcessThenLaunch(oldPid: Int, attempt: Int) {
+    private fun waitOldProcessThenLaunch(attempt: Int) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
-            val alive = oldPid > 0 && File("/proc/$oldPid").exists()
-            if (alive && attempt < 40) {
-                waitOldProcessThenLaunch(oldPid, attempt + 1)
+            // 文件锁由内核在旧进程死亡时确定性释放，不依赖 PID 轮询（无 PID 复用/时序竞态）。
+            val oldExited = RestartExitLock.isReleased(this)
+            if (!oldExited && attempt < 50) {
+                waitOldProcessThenLaunch(attempt + 1)
                 return@postDelayed
             }
             if (launched) return@postDelayed
             launched = true
-            if (alive) {
-                PersistentLog.append("ERROR", "[ENGINE] old process still alive after wait; launching new activity anyway pid=$oldPid")
+            if (!oldExited) {
+                PersistentLog.append("ERROR", "[ENGINE] old process exit lock still held after wait; launching new activity anyway")
             }
             val intent = Intent(this, MainActivity::class.java).apply {
-                // 复用原主任务：NEW_TASK 定向 MainActivity 默认 taskAffinity，CLEAR_TOP|SINGLE_TOP 复用已有任务；
-                // 不使用 CLEAR_TASK，避免清掉原任务并产生第二张最近任务卡片。
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                // 跳板与主 Activity 同 taskAffinity；CLEAR_TOP|SINGLE_TOP 复用原任务并自动回到前台。
+                // 不使用 CLEAR_TASK，也不在这里 finishAndRemoveTask（会移除整个主任务）。
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             runCatching { startActivity(intent) }
-            finishAndRemoveTask()
+            finish()
         }, 100L)
     }
 }

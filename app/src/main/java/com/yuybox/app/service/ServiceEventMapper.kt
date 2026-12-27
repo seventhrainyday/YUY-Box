@@ -64,10 +64,36 @@ object ServiceEventMapper {
     }
 
     /** 内核日志 → ServiceState：seq 高水位去重；pinned 行强制保留（内核 clearLogs 不清）。 */
+    private const val FAKEIP_MISSING_LOG_INTERVAL_MS = 5_000L
+    @Volatile
+    private var lastFakeIpMissingLogAt: Long = 0L
+    private var fakeIpMissingSuppressed: Int = 0
+
     fun applyLogs(entries: List<EngineLog>, gate: EngineLogSeqGate) {
-        val accepted = gate.filter(entries)
-        if (accepted.isEmpty()) return
         val now = System.currentTimeMillis()
+        // 跨内核切换后旧 FakeIP 记录缺失可能每个连接刷一条；限频为每 5 秒一条（带 suppressed 计数），
+        // 且连接不会因为缺记录被静默改走错误出站（内核按错误丢弃/失败）。
+        val filtered = entries.mapNotNull { entry ->
+            val isFakeIpMissing = entry.message.contains("fakeip record", ignoreCase = true) ||
+                entry.message.contains("fake dns record", ignoreCase = true) ||
+                entry.message.contains("fakeip", ignoreCase = true) && entry.message.contains("missing", ignoreCase = true)
+            if (!isFakeIpMissing) return@mapNotNull entry
+            val allow = synchronized(this) {
+                if (now - lastFakeIpMissingLogAt >= FAKEIP_MISSING_LOG_INTERVAL_MS) {
+                    lastFakeIpMissingLogAt = now
+                    true
+                } else {
+                    fakeIpMissingSuppressed++
+                    false
+                }
+            }
+            if (!allow) null else {
+                val suppressed = synchronized(this) { val s = fakeIpMissingSuppressed; fakeIpMissingSuppressed = 0; s }
+                entry.copy(message = entry.message + if (suppressed > 0) " (suppressed=$suppressed)" else "")
+            }
+        }
+        val accepted = gate.filter(filtered)
+        if (accepted.isEmpty()) return
         // 按原始顺序成批追加；pinned 与普通行分段，pinned 段 force=true 以绕过日志级别阈值。
         var buffer = ArrayList<LogLine>()
         var bufferPinned = false

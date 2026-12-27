@@ -279,6 +279,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ),
             )
         }
+        if (com.yuybox.app.service.GuardVpnService.isBlocking(app)) {
+            // 上次切内核/启动失败后守卫 VPN 仍在阻断网络：明确告知用户，不把它伪装成已连接。
+            ServiceState.status.value = ConnectionStatus.FAILED
+            ServiceState.error.value = "上次内核切换未完成，网络已被守卫 VPN 阻断以防直连；请重试连接或点击断开以恢复直连。"
+            PersistentLog.append("WARN", "[ENGINE] startup detected active guard VPN block; UI set to FAILED/blocked")
+        }
         collectData()
         collectServiceState()
         collectSettings()
@@ -310,6 +316,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (status == ConnectionStatus.FAILED || status == ConnectionStatus.STOPPED) {
                     userWantsConnected = false
                     lastReloadHash = null
+                    // 失败/阻断/停止都必须退出 busy，绝不能永久转圈；错误通过 serviceError/actionError 显示。
+                    _ui.update { it.copy(busy = false) }
                 }
             }
         }
@@ -502,7 +510,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                                 ConnectionManager.persistActive(app, outcome)
                                 _ui.update { it.copy(busy = true) }
-                                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true, vpnMode = outcome.settings.serviceMode == ServiceMode.VPN)
+                                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(
+                                    app,
+                                    wasConnected = true,
+                                    vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
+                                    onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
+                                )
                             }
                             return@withLock
                         }
@@ -530,7 +543,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 ConnectionManager.persistActive(app, outcome)
                 _ui.update { it.copy(busy = true) }
-                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true, vpnMode = outcome.settings.serviceMode == ServiceMode.VPN)
+                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(
+                    app,
+                    wasConnected = true,
+                    vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
+                    onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
+                )
                 return
             }
             ConnectionManager.startService(app, outcome)
@@ -612,7 +630,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             com.yuybox.app.logging.PersistentLog.append("INFO", "[ENGINE] running engine switch ${ServiceState.engine.value.wire} -> ${outcome.engine.wire} (loaded=${EngineRegistry.loadedEngine()?.wire}): restarting app process")
                             ConnectionManager.persistActive(app, outcome)
                             _ui.update { it.copy(configWarnings = outcome.warnings, busy = true) }
-                            com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true, vpnMode = outcome.settings.serviceMode == ServiceMode.VPN)
+                            com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(
+                                app,
+                                wasConnected = true,
+                                vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
+                                onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
+                            )
                             return@withLock
                         }
                         ConnectionManager.startService(app, outcome, reload = true)
@@ -659,7 +682,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (groupTag != null && profileTag != null && active != null && active.selectable) {
                         val error = EngineCommands.selectOutbound(groupTag, profileTag)
                         if (error == null) {
-                            note("已在分组内切换节点")
+                            if (ServiceState.engine.value == KernelEngine.MIHOMO) {
+                                note("已在分组内切换节点（Mihomo 的 store-selected=false：reload/重启后组内手动选择会回到配置顺序首节点）")
+                            } else {
+                                note("已在分组内切换节点")
+                            }
                             return@launch
                         }
                     }

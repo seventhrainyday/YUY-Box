@@ -25,6 +25,10 @@ data class ActiveMeta(
     val engine: KernelEngine = KernelEngine.SING_BOX,
     val format: ConfigFormat = ConfigFormat.SING_BOX_JSON,
     val version: String = "",
+    /** 用户设置的 IPv6 模式（AUTO/ENABLED/DISABLED/PROXY_ONLY）。 */
+    val configuredIpv6Mode: String? = null,
+    /** 当前会话实际生效的 IPv6 模式（AUTO 按网络能力解析后的 ENABLED/DISABLED）。 */
+    val effectiveIpv6Mode: String? = null,
 ) {
     companion object {
         /** 旧安装只有 meta.json 无新字段/无 meta 时使用的兜底元数据。 */

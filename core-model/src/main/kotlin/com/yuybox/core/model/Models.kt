@@ -243,12 +243,20 @@ enum class TunStack(val wire: String) {
 
 @Serializable
 enum class Ipv6Mode {
-    /** TUN 分配 IPv6 地址并路由全部 IPv6 流量。 */
+    /** 开：TUN 分配 IPv6 地址并路由全部 IPv6 流量，AAAA 正常解析。 */
     ENABLED,
-    /** TUN 不分配 IPv6 地址、不路由 IPv6。 */
+    /** 关：TUN 不分配 IPv6 地址、不路由 IPv6，AAAA 返回空 NOERROR。 */
     DISABLED,
-    /** TUN 分配 IPv6 地址并代理公网 IPv6，但局域网 IPv6 段（fc00::/7、fe80::/10）绕过隧道。 */
+    /** 自动：按当前网络是否具备全局 IPv6 解析为开/关（由构建配置时固化进当前会话）。 */
+    AUTO,
+    /** 仅代理（旧兼容）：TUN 分配 IPv6 地址并代理公网 IPv6，但局域网 IPv6 段绕过隧道。 */
     PROXY_ONLY,
+}
+
+/** 解析给定网络能力下的有效 IPv6 模式；AUTO 按是否具备全局 IPv6 落到 ENABLED/DISABLED。 */
+fun Ipv6Mode.effectiveIpv6(ipv6Available: Boolean): Ipv6Mode = when (this) {
+    Ipv6Mode.AUTO -> if (ipv6Available) Ipv6Mode.ENABLED else Ipv6Mode.DISABLED
+    else -> this
 }
 
 @Serializable

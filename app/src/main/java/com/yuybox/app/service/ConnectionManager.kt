@@ -2,6 +2,7 @@ package com.yuybox.app.service
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.yuybox.app.YuyBoxApp
@@ -15,7 +16,9 @@ import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineConfigResult
 import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.EngineSelection
+import com.yuybox.core.config.resolvedIpv6
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.ServiceMode
@@ -25,6 +28,7 @@ import com.yuybox.core.model.RuleType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.Inet6Address
 
 /**
  * 连接编排：从仓库/设置按内核生成配置 → 生成期校验 → 对应内核工厂的配置校验 → 原子写盘 → 启动/热重载服务。
@@ -45,10 +49,22 @@ object ConnectionManager {
             val format: ConfigFormat = ConfigFormat.SING_BOX_JSON,
             val version: String = "",
             val chainHopTags: Map<String, List<String>> = emptyMap(),
+            val configuredIpv6Mode: String? = null,
+            val effectiveIpv6Mode: String? = null,
         ) : BuildOutcome
 
         data class Failure(val errors: List<ConfigMessage>) : BuildOutcome
     }
+
+    /** 当前活动网络是否有全局 IPv6 地址（AUTO 模式用；无法读取时按无 IPv6 处理并明确告警）。 */
+    private fun hasGlobalIpv6(app: Context): Boolean = runCatching {
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching false
+        val lp = cm.getLinkProperties(cm.activeNetwork) ?: return@runCatching false
+        lp.linkAddresses.any { link ->
+            val address = link.address
+            address is Inet6Address && !address.isLoopbackAddress && !address.isLinkLocalAddress && !address.isMulticastAddress
+        }
+    }.getOrDefault(false)
 
     private fun activeDir(app: YuyBoxApp): File = File(app.filesDir, YuyVpnService.ACTIVE_DIR).apply { mkdirs() }
 
@@ -81,6 +97,25 @@ object ConnectionManager {
         kernelCheck: Boolean = true,
     ): BuildOutcome = withContext(Dispatchers.IO) {
         val settings = app.settingsRepository.current()
+        val ipv6Available = hasGlobalIpv6(app)
+        val effectiveSettings = settings.resolvedIpv6(ipv6Available)
+        val autoIpv6Warnings = if (settings.ipv6Mode == Ipv6Mode.AUTO) {
+            listOf(
+                if (effectiveSettings.ipv6Mode == Ipv6Mode.ENABLED) {
+                    ConfigMessage(
+                        "IPV6_AUTO_ENABLED", "settings.ipv6Mode",
+                        "当前网络检测到全局 IPv6，IPv6 自动模式已启用（TUN 分配 IPv6、AAAA 正常解析）",
+                        "切换网络后请重新连接/重载以重新评估",
+                    )
+                } else {
+                    ConfigMessage(
+                        "IPV6_AUTO_DISABLED", "settings.ipv6Mode",
+                        "当前网络未检测到全局 IPv6，IPv6 自动模式已关闭 IPv6（TUN 不分配 IPv6、AAAA 返回空 NOERROR）",
+                        "切换网络后请重新连接/重载以重新评估",
+                    )
+                },
+            )
+        } else emptyList()
         val profiles = app.repository.snapshotProfiles()
         val groups = app.repository.snapshotGroups()
         val rules = app.repository.snapshotRules()
@@ -96,11 +131,11 @@ object ConnectionManager {
             groups = groups,
             rules = rules,
             selectedProfileId = settings.selectedProfileId,
-            settings = settings,
+            settings = effectiveSettings,
             ruleSetDir = app.ruleSetUpdater.directoryPath(),
             availableRuleSets = app.ruleSetUpdater.cachedTags(),
             workingDir = app.filesDir.absolutePath,
-            platform = ConfigPlatform(isAndroid = true, tunAvailable = true),
+            platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available),
         )
         val engine = EngineSelection.resolve(request)
         // 本进程已加载另一个内核原生库时不能在此加载新内核（会触发多 Go runtime 崩溃）；
@@ -151,7 +186,7 @@ object ConnectionManager {
                 }
                 BuildOutcome.Success(
                     configJson = result.content,
-                    warnings = result.warnings,
+                    warnings = result.warnings + autoIpv6Warnings,
                     profileTags = result.profileTags,
                     groupTags = result.groupTags,
                     finalTag = result.finalTag,
@@ -161,6 +196,8 @@ object ConnectionManager {
                     format = result.format,
                     version = EngineRegistry.version(engine),
                     chainHopTags = result.chainHopTags,
+                    configuredIpv6Mode = settings.ipv6Mode.name,
+                    effectiveIpv6Mode = effectiveSettings.ipv6Mode.name,
                 )
             }
         }
@@ -181,6 +218,12 @@ object ConnectionManager {
             engine = outcome.engine,
             format = outcome.format,
             version = outcome.version,
+            configuredIpv6Mode = outcome.configuredIpv6Mode,
+            effectiveIpv6Mode = outcome.effectiveIpv6Mode,
+        )
+        PersistentLog.append(
+            "INFO",
+            "[ENGINE] active config prepared: engine=${outcome.engine.wire} routeMode=${outcome.settings.routeMode.name} bypassCn=${outcome.settings.bypassCn} ipv6Configured=${outcome.configuredIpv6Mode} ipv6Effective=${outcome.effectiveIpv6Mode}",
         )
         // 先写 config 再写 meta（meta 是提交点）；服务在 reload/切内核失败时会把这两个文件回滚到旧会话。
         ActiveSessionStore(dir).write(meta, outcome.configJson)
@@ -199,7 +242,15 @@ object ConnectionManager {
         // 兜底：本进程已加载其它内核时，启动服务前必须重启进程（同进程多 Go runtime 会崩溃）。
         if (EngineRegistry.requiresProcessRestart(outcome.engine)) {
             PersistentLog.append("INFO", "[ENGINE] startService blocked: loaded=${EngineRegistry.loadedEngine()?.wire} target=${outcome.engine.wire}; restarting process")
-            ProcessRestart.restartForEngineSwitch(app, wasConnected = true, vpnMode = outcome.settings.serviceMode == ServiceMode.VPN)
+            ProcessRestart.restartForEngineSwitch(
+                app,
+                wasConnected = true,
+                vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
+                onFailure = { msg ->
+                    ServiceState.status.value = ConnectionStatus.FAILED
+                    ServiceState.error.value = "切内核失败：$msg"
+                },
+            )
             return
         }
         val action = if (reload) YuyVpnService.ACTION_RELOAD else YuyVpnService.ACTION_START
@@ -210,6 +261,8 @@ object ConnectionManager {
     }
 
     fun stopService(context: Context) {
+        // 用户主动停止是唯一允许恢复直连的路径：同时停止切内核守卫 VPN（若处于阻断状态）。
+        runCatching { GuardVpnService.stop(context) }
         val intent = Intent(context, YuyVpnService::class.java).setAction(YuyVpnService.ACTION_STOP)
         if (ServiceState.status.value == ConnectionStatus.STOPPED) return
         runCatching { context.startService(intent) }

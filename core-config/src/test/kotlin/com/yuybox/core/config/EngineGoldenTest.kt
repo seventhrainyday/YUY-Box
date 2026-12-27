@@ -416,6 +416,35 @@ class EngineGoldenTest {
         assertTrue("GLOBAL 组首项应为选中节点 $nodeTag", selectedIdx > globalIdx)
     }
 
+    @Test
+    fun mihomoGlobalModePinsGroupFinalTag() {
+        val base = EngineFixtures.globalRouteScenario()
+        val node = base.profiles[0].copy(groupId = "grp-global")
+        val group = com.yuybox.core.model.ProxyGroup(
+            id = "grp-global",
+            name = "Global Group",
+            type = com.yuybox.core.model.GroupType.SELECTOR,
+        )
+        val request = base.copy(
+            profiles = listOf(node),
+            groups = listOf(group),
+            selectedProfileId = group.id,
+        )
+        val result = generateSuccess(request, KernelEngine.MIHOMO)
+        val tag = result.groupTags["grp-global"]
+        assertNotNull("选中分组必须生成 finalTag 分组 tag", tag)
+        val yaml = (result as EngineConfigResult.Success).content
+        assertTrue("GLOBAL 组必须存在", yaml.contains("name: \"GLOBAL\""))
+        val globalIdx = yaml.indexOf("name: \"GLOBAL\"")
+        val groupIdx = yaml.indexOf("name: \"$tag\"")
+        assertTrue("分组本身必须生成：$tag", groupIdx >= 0)
+        val groupInGlobal = yaml.indexOf("- \"$tag\"", globalIdx)
+        assertTrue("GLOBAL 组第一项必须是选中分组的 tag $tag", groupInGlobal > globalIdx)
+        // proxies 紧随 GLOBAL；若分组名出现在 GLOBAL 之前或更晚另一个代理，断言需看到本行确在 GLOBAL 块内。
+        val block = yaml.substring(globalIdx, minOf(yaml.length, globalIdx + 600))
+        assertTrue("GLOBAL 组块首项应为分组：$block", block.contains("- \"$tag\""))
+    }
+
     // ------------------------------------------------------------ 不支持组合：必须明确失败，不能静默生成
 
     private fun assertRejected(engine: KernelEngine) {

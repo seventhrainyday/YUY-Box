@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -86,6 +87,7 @@ fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modif
     val logs = if (paused) frozenLogs else allLogs
     val listState = rememberLazyListState()
     val exportTitle = tr("导出日志", "Export logs")
+    var showExportConfirm by remember { mutableStateOf(false) }
     // 只有当前已贴底时才跟随滚动；用户向上翻看历史日志时不抢滚动位置。
     val atBottom by remember {
         androidx.compose.runtime.derivedStateOf {
@@ -119,17 +121,38 @@ fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modif
             IconButton(onClick = { viewModel.clearLogs() }) {
                 Icon(YuyIcons.Delete, contentDescription = tr("清空日志", "Clear logs"))
             }
-            IconButton(onClick = {
-                val text = viewModel.buildLogExportText()
-                writeShareFile(context, "yuybox-logs-${System.currentTimeMillis()}.txt", text, "text/plain", exportTitle)
-            }) {
-                Icon(YuyIcons.Share, contentDescription = tr("导出日志（自动脱敏）", "Export logs (redacted)"))
+            IconButton(onClick = { showExportConfirm = true }) {
+                Icon(YuyIcons.Share, contentDescription = tr("导出日志（自动脱敏，含域名/IP 需确认）", "Export logs (redacted; contains domains/IPs)"))
             }
+        }
+        if (showExportConfirm) {
+            AlertDialog(
+                onDismissRequest = { showExportConfirm = false },
+                title = { Text(exportTitle) },
+                text = {
+                    Text(
+                        tr(
+                            "导出前请确认：日志虽自动脱敏账号/密钥，但可能包含你访问过的域名、IP 地址、连接目标与路由命中（Xray access 日志也会进入应用日志）。是否继续导出？",
+                            "Before exporting: logs are redacted for credentials, but may still contain visited domains, IP addresses, connection targets and route hits (Xray access logs are also included). Continue?",
+                        ),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showExportConfirm = false
+                        val text = viewModel.buildLogExportText()
+                        writeShareFile(context, "yuybox-logs-${System.currentTimeMillis()}.txt", text, "text/plain", exportTitle)
+                    }) { Text(tr("继续导出", "Export")) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showExportConfirm = false }) { Text(tr("取消", "Cancel")) }
+                },
+            )
         }
         InfoBanner(
             tr(
-                "日志自动脱敏并实时落盘到 files/logs/（按天/大小轮转保留最近 3 份，重启不清空）；导出包含历史进程日志与进程边界；界面仅保留最近 ${ui.settings.logMaxLines} 行。${if (paused) " 已暂停显示。" else ""}",
-                "Logs are redacted and persisted to files/logs/ (recent 3 files, rotated by day/size; survives restart). Exports include previous-process logs and process boundaries; the screen keeps the latest ${ui.settings.logMaxLines} lines.${if (paused) " Display paused." else ""}",
+                "日志自动脱敏并实时落盘到 files/logs/（按天/大小轮转保留最近 3 份，重启不清空）；导出包含历史进程日志、进程边界与可能含域名/IP 的连接日志（Xray access/error 源文件每类上限 1 MiB，轮转/清空同步）；界面仅保留最近 ${ui.settings.logMaxLines} 行。${if (paused) " 已暂停显示。" else ""}",
+                "Logs are redacted and persisted to files/logs/ (recent 3 files, rotated by day/size; survives restart). Exports include previous-process logs, process boundaries and connection logs that may contain domains/IPs (Xray access/error source files capped at 1 MiB each and cleared/rotated with app logs); the screen keeps the latest ${ui.settings.logMaxLines} lines.${if (paused) " Display paused." else ""}",
             ),
             modifier = Modifier.padding(horizontal = 16.dp),
             tone = BannerTone.INFO,

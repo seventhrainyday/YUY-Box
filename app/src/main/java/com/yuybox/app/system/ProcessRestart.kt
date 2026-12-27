@@ -42,60 +42,85 @@ object ProcessRestart {
      * @param wasConnected 重启前是否需要自动恢复连接
      * @param vpnMode 当前/目标是否为 VPN 服务模式（true 时用守卫 VPN 防直连泄漏）
      */
-    fun restartForEngineSwitch(context: Context, wasConnected: Boolean, vpnMode: Boolean = true) {
+    fun restartForEngineSwitch(
+        context: Context,
+        wasConnected: Boolean,
+        vpnMode: Boolean = true,
+        onFailure: ((String) -> Unit)? = null,
+    ) {
         val app = context.applicationContext
         PersistentLog.append(
             "INFO",
             "[ENGINE] process restart requested for engine switch (wasConnected=$wasConnected, vpnMode=$vpnMode); old process will exit",
         )
         PersistentLog.flush()
-        if (wasConnected && vpnMode) {
-            val marker = File(app.filesDir, GuardVpnService.READY_MARKER)
-            runCatching { marker.delete() }
-            val started = runCatching {
-                ContextCompat.startForegroundService(
-                    app,
-                    Intent(app, GuardVpnService::class.java).setAction(GuardVpnService.ACTION_START),
-                )
-            }
-            if (started.isFailure) {
-                abortRestart(app, "无法启动防泄漏守卫 VPN：${started.exceptionOrNull()?.message}")
-                return
-            }
-            waitGuardReady(app, attempt = 0)
-        } else {
+        if (!wasConnected || !vpnMode) {
             markAutoConnect(app, wasConnected)
-            launchTrampolineAndKill(app)
+            launchTrampolineAndKill(app, guardActive = false, onFailure = onFailure)
+            return
         }
+        val marker = File(app.filesDir, GuardVpnService.READY_MARKER)
+        runCatching { marker.delete() }
+        val started = runCatching {
+            ContextCompat.startForegroundService(
+                app,
+                Intent(app, GuardVpnService::class.java).setAction(GuardVpnService.ACTION_START),
+            )
+        }
+        if (started.isFailure) {
+            abortRestart(app, "无法启动防泄漏守卫 VPN：${started.exceptionOrNull()?.message}", guardActive = false, onFailure = onFailure)
+            return
+        }
+        waitGuardReady(app, attempt = 0, onFailure = onFailure)
     }
 
-    private fun waitGuardReady(app: Context, attempt: Int) {
+    private fun waitGuardReady(app: Context, attempt: Int, onFailure: ((String) -> Unit)?) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
             if (File(app.filesDir, GuardVpnService.READY_MARKER).exists()) {
                 PersistentLog.append("INFO", "[ENGINE] guard VPN ready; proceeding with process restart")
                 markAutoConnect(app, true)
-                launchTrampolineAndKill(app)
+                launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
             } else if (attempt < 24) {
-                waitGuardReady(app, attempt + 1)
+                waitGuardReady(app, attempt + 1, onFailure)
             } else {
-                abortRestart(app, "守卫 VPN 未在 2.5 秒内就绪，取消切内核以保留旧连接")
+                // 未收到 ready 说明守卫未接管 VPN；旧连接仍在，停止守卫并恢复 UI busy。
+                abortRestart(app, "守卫 VPN 未在 2.5 秒内就绪，已取消切内核并保留旧连接", guardActive = false, onFailure = onFailure)
             }
         }, 100L)
     }
 
-    private fun abortRestart(app: Context, reason: String) {
+    private fun abortRestart(app: Context, reason: String, guardActive: Boolean, onFailure: ((String) -> Unit)?) {
         PersistentLog.append("ERROR", "[ENGINE] engine switch aborted: $reason")
         markAutoConnect(app, false)
-        GuardVpnService.stop(app)
+        if (!guardActive) GuardVpnService.stop(app)
+        // guardActive=true 时绝不停止守卫（否则直接放行），保持黑洞阻断并通知用户。
+        runCatching { onFailure?.invoke(reason) }
     }
 
-    private fun launchTrampolineAndKill(app: Context) {
+    private fun launchTrampolineAndKill(app: Context, guardActive: Boolean, onFailure: ((String) -> Unit)?) {
+        // 用文件锁做旧进程退出握手，跳板只有在锁释放（旧进程真正死亡）后才启动新进程。
+        if (!RestartExitLock.hold(app)) {
+            abortRestart(
+                app,
+                "无法建立进程退出握手锁；已取消切内核（" + if (guardActive) "守卫 VPN 正在阻断网络，请重试或手动停止" else "保留旧连接" + "）",
+                guardActive,
+                onFailure,
+            )
+            return
+        }
         val oldPid = Process.myPid()
         val launchRestart = runCatching {
             app.startActivity(
                 Intent(app, EngineRestartActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+                    // 与主 Activity 同 taskAffinity：把跳板放进原主任务并置顶，保证后台拉起新进程的
+                    // MainActivity 能自动回到前台且不产生第二张最近任务卡片。
+                    .addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS,
+                    )
                     .putExtra(EXTRA_OLD_PID, oldPid),
             )
         }
@@ -104,6 +129,15 @@ object ProcessRestart {
                 "ERROR",
                 "[ENGINE] unable to launch restart trampoline: ${launchRestart.exceptionOrNull()?.message}",
             )
+            RestartExitLock.releaseForTest()
+            abortRestart(
+                app,
+                "无法拉起重启跳板 Activity：" + (launchRestart.exceptionOrNull()?.message ?: "unknown") +
+                    if (guardActive) "；守卫 VPN 正在阻断网络，请重试或手动停止" else "；已保留旧连接",
+                guardActive,
+                onFailure,
+            )
+            return
         }
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
