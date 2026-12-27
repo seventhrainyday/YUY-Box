@@ -930,10 +930,12 @@ class ConfigGeneratorTest {
         val settings = baseSettings(RouteMode.DIRECT).copy(selectedProfileId = null)
         val result = success(req(profiles = emptyList(), rules = listOf(rule("bad", RuleType.DOMAIN, "example.com", OutboundRefs.profile("missing"))), selected = null, settings = settings))
         assertEquals("direct", result.finalTag)
-        val rules = parse(result)["route"]!!.jsonObject["rules"]!!.jsonArray
-        val actions = rules.map { it.jsonObject["action"]?.jsonPrimitive?.content }
-        assertEquals("hijack-dns", actions.first())
-        assertTrue("直连模式下用户规则被忽略，但可保留 FakeIP 快速拒绝兜底: $actions", actions.drop(1).all { it == "reject" })
+        val rules = parse(result)["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val actions = rules.map { it["action"]?.jsonPrimitive?.content }
+        val hijackIndex = actions.indexOf("hijack-dns")
+        assertTrue("直连模式必须保留 hijack-dns: $actions", hijackIndex >= 0)
+        assertTrue("hijack-dns 前只允许 sniff（FakeIP/嗅探启用）: $actions", actions.take(hijackIndex).all { it == "sniff" })
+        assertTrue("直连模式下用户规则被忽略（无 domain 规则）: $rules", rules.none { it.containsKey("domain") })
     }
 
     @Test
@@ -1014,9 +1016,13 @@ class ConfigGeneratorTest {
 
         val directRes = success(req(profiles = emptyList(), selected = null, settings = baseSettings(RouteMode.DIRECT)))
         val directRules = parse(directRes)["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
-        val directActions = directRules.map { it["action"]?.jsonPrimitive?.content }
-        assertEquals("hijack-dns", directActions.first())
-        assertTrue("direct 可追加 FakeIP 快速拒绝兜底: $directActions", directActions.drop(1).all { it == "reject" })
+        val directHijack = directRules.firstOrNull { it["action"]?.jsonPrimitive?.content == "hijack-dns" }
+        assertNotNull("direct 模式必须无条件 hijack-dns", directHijack)
+        assertEquals("dns", directHijack!!["protocol"]?.jsonPrimitive?.content)
+        assertTrue(
+            "direct 模式 hijack-dns 前只允许 sniff: ${directRules.map { it["action"]?.jsonPrimitive?.content }}",
+            directRules.takeWhile { it["action"]?.jsonPrimitive?.content != "hijack-dns" }.all { it["action"]?.jsonPrimitive?.content == "sniff" },
+        )
     }
 
     @Test
