@@ -63,6 +63,7 @@ object YuyNotifications {
         startedAt: Long,
         now: Long,
         isChinese: Boolean,
+        split: TrafficSplit = TrafficSplit(),
     ): StatusContent {
         val node = profileName.trim().ifBlank { "YUY-Box" }
         val engineLabel = when (engine) {
@@ -82,6 +83,19 @@ object YuyNotifications {
         } else {
             "Session ↑ ${formatBytes(traffic.uploadTotal)} ↓ ${formatBytes(traffic.downloadTotal)}"
         }
+        // 1.0.10 B：有拆分数据时展示代理/直连两行速度与各自总量；拿不到拆分只显示总速度（绝不冒充代理）。
+        val splitSpeedLines: List<String>? = if (split.available) {
+            val proxySpeed = (if (isChinese) "代理 " else "Proxy ") +
+                "↑ ${formatSpeed(split.proxyUpBps)}  ↓ ${formatSpeed(split.proxyDownBps)}"
+            val directSpeed = (if (isChinese) "直连 " else "Direct ") +
+                "↑ ${formatSpeed(split.directUpBps)}  ↓ ${formatSpeed(split.directDownBps)}"
+            val proxyTotal = (if (isChinese) "代理总量" else "Proxy total") +
+                " ↑ ${formatBytes(split.proxyUploadTotal)} ↓ ${formatBytes(split.proxyDownloadTotal)}"
+            val directTotal = (if (isChinese) "直连总量" else "Direct total") +
+                " ↑ ${formatBytes(split.directUploadTotal)} ↓ ${formatBytes(split.directDownloadTotal)}"
+            listOf(proxySpeed, directSpeed, proxyTotal, directTotal)
+        } else null
+        val firstLine = splitSpeedLines?.firstOrNull() ?: speed
         val durationMs = if (startedAt > 0) (now - startedAt).coerceAtLeast(0L) else 0L
         val durationLabel = if (durationMs > 0) {
             if (isChinese) "时长 ${formatDuration(durationMs)}" else "Duration ${formatDuration(durationMs)}"
@@ -93,13 +107,18 @@ object YuyNotifications {
         return when (status) {
             ConnectionStatus.STARTED -> {
                 val lines = ArrayList<String>()
-                lines += speed
-                lines += totals
+                if (splitSpeedLines != null) {
+                    lines += splitSpeedLines
+                } else {
+                    lines += speed
+                    lines += totals
+                }
                 lines += meta
                 if (errorLine != null) lines += errorLine
+                val contentText = if (errorLine != null) "$firstLine · $errorLine" else firstLine
                 StatusContent(
                     title = node,
-                    contentText = speed,
+                    contentText = contentText.take(240),
                     bigText = lines.joinToString("\n"),
                     showChronometer = startedAt > 0,
                     whenMs = if (startedAt > 0) startedAt else now,
@@ -168,6 +187,7 @@ object YuyNotifications {
             startedAt = startedAt,
             now = now,
             isChinese = isChinese,
+            split = ServiceState.trafficSplit.value,
         )
         val contentIntent = PendingIntent.getActivity(
             context,

@@ -102,10 +102,18 @@ class A0MihomoDnsTest {
                     }
 
                     if (mode == RouteMode.DIRECT) {
-                        assertTrue("$label direct 必须禁用 FakeIP:\n$dns", dns.contains("enhanced-mode: \"redir-host\"") && !dns.contains("fake-ip"))
+                        // 1.0.10：直连模式也保留 FakeIP 映射/持久化，切模式后旧假 IP 连接可继续直连；
+                        // 无 FakeIP 时才使用 redir-host 并保留快速 REJECT 兜底。
+                        if (fakeIp) {
+                            assertTrue("$label direct 启用 FakeIP:\n$dns", dns.contains("enhanced-mode: \"fake-ip\"") && dns.contains("fake-ip-range: \"198.18.0.0/15\""))
+                            assertTrue("$label direct FakeIP 应持久化", yaml.contains("store-fake-ip: true"))
+                        } else {
+                            assertTrue("$label direct 关闭 FakeIP 应为 redir-host:\n$dns", dns.contains("enhanced-mode: \"redir-host\""))
+                            assertTrue("$label direct 关闭 FakeIP 不得持久化", yaml.contains("store-fake-ip: false"))
+                            assertTrue("$label direct 关闭 FakeIP 应有快速 REJECT 兜底:\n$rules", rules.contains("IP-CIDR,198.18.0.0/15,REJECT,no-resolve"))
+                        }
                         assertTrue("$label direct 不得引用远程 DoH:\n$yaml", !yaml.contains("https://1.1.1.1") && !yaml.contains("/dns-query"))
-                        assertTrue("$label direct store-fake-ip 应为 false", yaml.contains("store-fake-ip: false"))
-                        assertTrue("$label direct 不得生成 LAN/bypassCn 直连规则:\n$rules", !rules.contains("IP-CIDR") && !rules.contains("GEOIP"))
+                        assertTrue("$label direct 不得生成 LAN/bypassCn 直连规则:\n$rules", !rules.contains("IP-CIDR,192.168") && !rules.contains("GEOSITE,cn") && !rules.contains("GEOIP,cn"))
                         assertTrue(
                             "$label direct nameserver 应只含直连 DNS:\n$dns",
                             dns.contains("\n  nameserver:\n    - \"udp://223.5.5.5:53\""),
@@ -221,9 +229,10 @@ class A0MihomoDnsTest {
         val dns = block(result.content, "dns")
         assertTrue("direct 模式不得出现远程 DoH:\n${result.content}", !result.content.contains("https://1.1.1.1") && !result.content.contains("/dns-query"))
         assertTrue("direct 模式 nameserver-policy 必须落到直连 DNS:\n$dns", dns.contains("nameserver-policy:") && dns.contains("+.remote.example"))
+        // 1.0.10：direct 保留 FakeIP 映射，不再给出禁用告警。
         assertTrue(
-            "direct 模式 fakeIp 应给出禁用告警",
-            result.warnings.any { it.code == "FAKEIP_DISABLED_DIRECT" },
+            "direct 模式启用 fakeIp 不应再告警禁用",
+            result.warnings.none { it.code == "FAKEIP_DISABLED_DIRECT" },
         )
     }
 

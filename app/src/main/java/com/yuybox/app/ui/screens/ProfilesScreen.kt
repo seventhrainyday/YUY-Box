@@ -80,6 +80,7 @@ import com.yuybox.app.ui.components.DropdownField
 import com.yuybox.app.ui.components.EmptyState
 import com.yuybox.app.ui.components.InfoBanner
 import com.yuybox.app.ui.components.LabeledField
+import com.yuybox.app.service.YuyNotifications
 import com.yuybox.app.ui.components.LatencyBadge
 import com.yuybox.app.ui.components.PillText
 import com.yuybox.app.ui.components.SwitchRow
@@ -394,6 +395,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                             onToggleEnabled = { viewModel.setProfileEnabled(profile.id, !profile.enabled) },
                             onTcpTest = { viewModel.testTcp(profile.id) },
                             onUrlTest = { viewModel.testUrl(profile.id) },
+                            onResetTraffic = { viewModel.resetProfileTraffic(profile.id) },
                         )
                     }
                 }
@@ -569,6 +571,7 @@ private fun ProfileCard(
     onToggleEnabled: () -> Unit,
     onTcpTest: () -> Unit,
     onUrlTest: () -> Unit,
+    onResetTraffic: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val record = ui.latencies[profile.id]
@@ -697,12 +700,23 @@ private fun ProfileCard(
                                 menuOpen = false
                                 onToggleEnabled()
                             })
+                            DropdownMenuItem(text = { Text(tr("重置流量统计", "Reset traffic stats")) }, onClick = {
+                                menuOpen = false
+                                onResetTraffic()
+                            })
                             DropdownMenuItem(text = { Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error) }, onClick = {
                                 menuOpen = false
                                 onDelete()
                             })
                         }
                     }
+                }
+                ui.nodeTraffic[profile.id]?.let { traffic ->
+                    Text(
+                        "↑ ${YuyNotifications.formatBytes(traffic.uploadTotal)} ↓ ${YuyNotifications.formatBytes(traffic.downloadTotal)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }

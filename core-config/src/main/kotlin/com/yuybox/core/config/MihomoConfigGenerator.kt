@@ -84,7 +84,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
 
         val isDirect = settings.routeMode == RouteMode.DIRECT
         val isRule = settings.routeMode == RouteMode.RULE
-        val fakeIpActive = settings.dns.fakeIp && !isDirect
+        val fakeIpActive = settings.dns.fakeIp
         val selectedId = request.selectedProfileId?.trim().orEmpty()
         var selectedProfile: ProxyProfile? = null
         var selectedGroup: ProxyGroup? = null
@@ -668,7 +668,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         }
         // FakeIP 关闭/直连残留假 IP 兜底：客户端可能缓存了上次会话的假 IP；未启用 FakeIP 时直接 REJECT，
         // 避免把 198.18/旧 IPv6 假 IP 交给代理节点或真实直连。
-        if (isRule && !fakeIpActive) {
+        if (!fakeIpActive) {
             ruleLines += "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
             if (settings.ipv6Mode != Ipv6Mode.DISABLED) {
                 ruleLines += "IP-CIDR6,fc00::/18,REJECT,no-resolve"
@@ -786,9 +786,6 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 policy["geosite:cn"] = directList
             }
         }
-        if (dns.fakeIp && isDirect) {
-            warn("FAKEIP_DISABLED_DIRECT", "settings.dns.fakeIp", "Mihomo 直连模式不使用 FakeIP，已改用真实 DNS（避免 FakeIP 直连失效）")
-        }
         // DIRECT 目标域名解析不能依赖走不通的远程 DoH；default-nameserver 必须用纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap。
         // 三种路由模式都会生成 default-nameserver，因此 GLOBAL 也要校验，否则会在内核启动时才失败。
         val bootstrapHost = dns.direct.host.trim()
@@ -849,7 +846,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         // 持久化 FakeIP 映射（缓存文件在 homeDir/cache.db），重启/重载后旧 fakeip 连接可恢复。
         root["profile"] = linkedMapOf<String, Any?>(
             "store-selected" to false,
-            "store-fake-ip" to (settings.dns.fakeIp && !isDirect),
+            "store-fake-ip" to settings.dns.fakeIp,
         )
         if (settings.localMixedEnabled) {
             root["mixed-port"] = settings.localSocksPort
@@ -900,6 +897,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             finalTag = finalTag,
             ruleSetFiles = emptyList(),
             chainHopTags = chainHopTags,
+            chainHopProfiles = chainHops.mapValues { (_, hops) -> hops.map { it.id } },
         )
     }
 

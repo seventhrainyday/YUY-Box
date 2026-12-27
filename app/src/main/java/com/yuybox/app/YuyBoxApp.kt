@@ -10,6 +10,7 @@ import com.yuybox.app.engine.mihomo.MihomoFactory
 import com.yuybox.app.engine.singbox.SingBoxFactory
 import com.yuybox.app.engine.xray.XrayFactory
 import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.service.NodeTrafficStore
 import com.yuybox.app.service.YuyNotifications
 import com.yuybox.app.sub.RuleSetUpdater
 import com.yuybox.app.sub.SubscriptionManager
@@ -27,6 +28,8 @@ class YuyBoxApp : Application() {
     lateinit var settingsRepository: SettingsRepository
         private set
     lateinit var repository: YuyRepository
+        private set
+    lateinit var nodeTrafficStore: NodeTrafficStore
         private set
     lateinit var subscriptionManager: SubscriptionManager
         private set
@@ -69,6 +72,7 @@ class YuyBoxApp : Application() {
         database = AppDatabase.build(this)
         settingsRepository = SettingsRepository(this, cipher)
         repository = YuyRepository(database, cipher, settingsRepository)
+        nodeTrafficStore = NodeTrafficStore(java.io.File(filesDir, "node-traffic.json"))
         subscriptionManager = SubscriptionManager(repository, settingsRepository)
         ruleSetUpdater = RuleSetUpdater(filesDir)
         exitIpChecker = ExitIpChecker()

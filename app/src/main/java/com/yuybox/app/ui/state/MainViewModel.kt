@@ -26,6 +26,7 @@ import com.yuybox.app.service.EngineCommands
 import com.yuybox.app.service.ExitIpInfo
 import com.yuybox.app.service.GroupView
 import com.yuybox.app.service.LogLine
+import com.yuybox.app.service.NodeTrafficRecord
 import com.yuybox.app.service.OutboundTraffic
 import com.yuybox.app.service.ServiceState
 import com.yuybox.app.service.TrafficStats
@@ -190,6 +191,7 @@ data class UiState(
     val outboundDelays: Map<String, DelayInfo> = emptyMap(),
     val groupsState: Map<String, GroupView> = emptyMap(),
     val outboundTraffic: Map<String, OutboundTraffic> = emptyMap(),
+    val nodeTraffic: Map<String, NodeTrafficRecord> = emptyMap(),
     val exitIp: ExitIpInfo? = null,
     val exitIpError: String? = null,
     val exitIpChecking: Boolean = false,
@@ -291,6 +293,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ServiceState.status.value = ConnectionStatus.FAILED
                 ServiceState.error.value = "上次内核切换未完成，网络已被守卫 VPN 阻断以防直连；请重试连接或点击断开以恢复直连。"
                 PersistentLog.append("WARN", "[ENGINE] delayed startup check: guard VPN still blocking with no active service; UI set FAILED/blocked")
+            }
+        }
+        viewModelScope.launch {
+            app.nodeTrafficStore.records.collect { records ->
+                _ui.update { it.copy(nodeTraffic = records) }
             }
         }
         collectData()
@@ -781,6 +788,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val selected = _ui.value.settings.selectedProfileId
             val wasConnected = ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING
             repository.deleteProfiles(ids)
+            pruneNodeTraffic()
             if (selected != null && selected in ids) {
                 if (wasConnected) {
                     ConnectionManager.stopService(app)
@@ -790,6 +798,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 reloadIfConnected()
             }
         }
+    }
+
+    private suspend fun pruneNodeTraffic() {
+        val valid = repository.snapshotProfiles().map { it.id }.toSet()
+        app.nodeTrafficStore.prune(valid)
+    }
+
+    /** 节点卡片/详情：重置单个节点的累计流量。 */
+    fun resetProfileTraffic(profileId: String) {
+        app.nodeTrafficStore.reset(profileId)
+        note("已重置该节点的流量统计")
+    }
+
+    /** 设置：重置全部节点累计流量。 */
+    fun resetAllTraffic() {
+        app.nodeTrafficStore.resetAll()
+        note("已重置全部节点的流量统计")
     }
 
     fun cloneProfile(id: String) {
@@ -802,6 +827,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun dedupeProfiles() {
         viewModelScope.launch {
             val removed = repository.dedupeProfiles()
+            pruneNodeTraffic()
             note(if (removed == 0) "没有发现重复节点" else "已删除 $removed 个重复节点")
             reloadIfConnected()
         }

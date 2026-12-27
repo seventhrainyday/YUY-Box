@@ -19,6 +19,7 @@ data class ActiveMeta(
     val tagProfiles: Map<String, String> = emptyMap(),
     val groupTags: Map<String, String> = emptyMap(),
     val chainHopTags: Map<String, List<String>> = emptyMap(),
+    val chainHopProfiles: Map<String, List<String>> = emptyMap(),
     val finalTag: String = "",
     val profileName: String = "",
     val mode: String = "VPN",

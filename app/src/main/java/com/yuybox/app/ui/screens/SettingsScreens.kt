@@ -358,6 +358,10 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = { viewModel.resetAllTraffic() }, modifier = Modifier.fillMaxWidth()) {
+                    Text(tr("重置全部节点流量统计", "Reset all node traffic stats"))
+                }
             }
         }
         item(key = "security") {

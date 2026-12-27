@@ -113,6 +113,7 @@ object ServiceState {
     val outboundDelays = MutableStateFlow<Map<String, DelayInfo>>(emptyMap())
     val groups = MutableStateFlow<Map<String, GroupView>>(emptyMap())
     val outboundTraffic = MutableStateFlow<Map<String, OutboundTraffic>>(emptyMap())
+    val trafficSplit = MutableStateFlow(TrafficSplit())
     val exitIp = MutableStateFlow<ExitIpInfo?>(null)
     /** profileId -> tag（由生成配置时记录，用于把内核 tag 映射回节点）。 */
     val profileTags = MutableStateFlow<Map<String, String>>(emptyMap())
@@ -234,6 +235,7 @@ object ServiceState {
     }
 
     fun resetSession() {
+        trafficSplit.value = TrafficSplit()
         resetEngineSession()
         traffic.value = TrafficStats()
         startedAt.value = 0L

@@ -70,4 +70,43 @@ class YuyNotificationsTest {
         assertTrue(failed.contentText.contains("TUN 参数已变化"))
         assertTrue(failed.isFailed)
     }
+
+    @Test
+    fun splitTrafficNotificationShowsProxyAndDirectLinesAndTotals() {
+        val content = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.STARTED,
+            profileName = "日本大阪",
+            engine = KernelEngine.XRAY,
+            routeMode = RouteMode.GLOBAL,
+            bypassCn = true,
+            error = "切换模式失败（direct）：配置校验失败",
+            traffic = TrafficStats(
+                uplinkBps = 4096,
+                downlinkBps = 8192,
+                uploadTotal = 3L * 1024L * 1024L,
+                downloadTotal = 9L * 1024L * 1024L,
+                available = true,
+            ),
+            startedAt = 10_000L,
+            now = 20_000L,
+            isChinese = true,
+            split = TrafficSplit(
+                available = true,
+                proxyUpBps = 2048,
+                proxyDownBps = 4096,
+                directUpBps = 2048,
+                directDownBps = 4096,
+                proxyUploadTotal = 2L * 1024L * 1024L,
+                proxyDownloadTotal = 6L * 1024L * 1024L,
+                directUploadTotal = 1L * 1024L * 1024L,
+                directDownloadTotal = 3L * 1024L * 1024L,
+            ),
+        )
+        val lines = content.bigText.lines()
+        assertTrue("第一行应为代理速度: ${lines}", lines[0].startsWith("代理 ↑ 2.0 KB/s"))
+        assertTrue("第二行应为直连速度: ${lines}", lines[1].startsWith("直连 ↑ 2.0 KB/s"))
+        assertTrue("应显示代理总量: ${content.bigText}", content.bigText.contains("代理总量 ↑ 2.0 MB ↓ 6.0 MB"))
+        assertTrue("应显示直连总量: ${content.bigText}", content.bigText.contains("直连总量 ↑ 1.0 MB ↓ 3.0 MB"))
+        assertTrue("切模式失败原因应进 contentText: ${content.contentText}", content.contentText.contains("切换模式失败"))
+    }
 }

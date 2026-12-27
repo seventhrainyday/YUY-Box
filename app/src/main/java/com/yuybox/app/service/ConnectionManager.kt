@@ -52,6 +52,7 @@ object ConnectionManager {
             val format: ConfigFormat = ConfigFormat.SING_BOX_JSON,
             val version: String = "",
             val chainHopTags: Map<String, List<String>> = emptyMap(),
+            val chainHopProfiles: Map<String, List<String>> = emptyMap(),
             val configuredIpv6Mode: String? = null,
             val effectiveIpv6Mode: String? = null,
         ) : BuildOutcome
@@ -237,6 +238,7 @@ object ConnectionManager {
                     format = result.format,
                     version = EngineRegistry.version(engine),
                     chainHopTags = result.chainHopTags,
+                    chainHopProfiles = result.chainHopProfiles,
                     configuredIpv6Mode = settings.ipv6Mode.name,
                     effectiveIpv6Mode = effectiveSettings.ipv6Mode.name,
                 )
@@ -253,6 +255,7 @@ object ConnectionManager {
             tagProfiles = tagProfiles,
             groupTags = outcome.groupTags,
             chainHopTags = outcome.chainHopTags,
+            chainHopProfiles = outcome.chainHopProfiles,
             finalTag = outcome.finalTag,
             profileName = outcome.profileName,
             mode = outcome.settings.serviceMode.name,

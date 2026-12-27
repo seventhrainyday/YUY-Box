@@ -237,6 +237,7 @@ private class Generator(private val request: ConfigRequest) {
             finalTag = finalTag,
             ruleSetFiles = ruleSetFiles,
             chainHopTags = generatedChains.mapValues { it.value.hopTags },
+            chainHopProfiles = generatedChains.mapValues { it.value.hops.map { hop -> hop.id } },
         )
     }
 
@@ -1592,7 +1593,7 @@ private class Generator(private val request: ConfigRequest) {
     private fun buildRuleJsons(routeRules: List<RouteRule>): List<JsonObject> {
         val jsonRules = ArrayList<JsonObject>()
         // sniff 是非终结动作：放在最前面，对连接做协议/域名嗅探后继续匹配后续规则。
-        if (settings.sniffEnabled && !isDirectMode) {
+        if (settings.sniffEnabled || settings.dns.fakeIp) {
             jsonRules += buildJsonObject { put("action", "sniff") }
         }
         // 三种模式都无条件插入 DNS 劫持规则（sniff 之后、用户规则之前）。
@@ -1603,7 +1604,7 @@ private class Generator(private val request: ConfigRequest) {
         }
         // FakeIP 段（198.18.0.0/15、fc00::/18）豁免必须放在用户规则之前（规则/全局模式都要）：
         // 否则用户 IP/CIDR 或 ip_is_private 规则会先命中假 IP，导致域名分流失效。
-        if (!isDirectMode && settings.dns.fakeIp) {
+        if (settings.dns.fakeIp) {
             jsonRules += buildJsonObject {
                 putJsonArray("ip_cidr") {
                     add(JsonPrimitive("198.18.0.0/15"))
@@ -1642,7 +1643,7 @@ private class Generator(private val request: ConfigRequest) {
         }
         // FakeIP 关闭（规则/全局模式）残留假 IP 兜底：必须在 bypassLan 之前 reject，否则 ip_is_private
         // 会先命中 198.18/15 并直连假 IP。direct 模式不生成规则（残留假 IP 只能拨号失败，不发给节点）。
-        if (!isDirectMode && !settings.dns.fakeIp) {
+        if (!settings.dns.fakeIp) {
             jsonRules += buildJsonObject {
                 putJsonArray("ip_cidr") {
                     add(JsonPrimitive("198.18.0.0/15"))
@@ -1720,11 +1721,31 @@ private class Generator(private val request: ConfigRequest) {
         if (isDirectMode) {
             val directServer = dnsServerJson("dns-direct", dns.direct, "dns.direct", forceDirect = true)
             if (directServer != null) servers += directServer
+            // 1.0.10：直连模式也保留 FakeIP 服务/映射，切模式后浏览器旧假 IP 连接可经映射还原域名并直连；
+            // 无映射的假 IP 由 FakeIP 服务/兜底快速失败，不再 5 秒直连拨号超时。
+            if (dns.fakeIp) {
+                servers += buildJsonObject {
+                    put("type", "fakeip")
+                    put("tag", "dns-fakeip")
+                    put("inet4_range", "198.18.0.0/15")
+                    if (ipv6Enabled) put("inet6_range", "fc00::/18")
+                }
+            }
             if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
                 dnsRules += buildJsonObject {
                     putJsonArray("query_type") { add(JsonPrimitive("AAAA")) }
                     put("action", "predefined")
                     put("rcode", "NOERROR")
+                }
+            }
+            if (dns.fakeIp) {
+                dnsRules += buildJsonObject {
+                    putJsonArray("query_type") {
+                        add(JsonPrimitive("A"))
+                        if (ipv6Enabled) add(JsonPrimitive("AAAA"))
+                    }
+                    put("action", "route")
+                    put("server", "dns-fakeip")
                 }
             }
             return buildJsonObject {
@@ -2399,7 +2420,7 @@ private class Generator(private val request: ConfigRequest) {
 
     private fun buildExperimental(): JsonObject? {
         val dns = settings.dns
-        val fakeIpActive = dns.fakeIp && !isDirectMode
+        val fakeIpActive = dns.fakeIp
         if (!dns.cache && !fakeIpActive) return null
         val cachePath = if (request.workingDir.isBlank()) "cache.db" else File(request.workingDir, "cache.db").path
         return buildJsonObject {

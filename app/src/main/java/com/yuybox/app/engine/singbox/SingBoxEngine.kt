@@ -112,6 +112,8 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
     @Volatile
     private var ownerNotFoundLogAt: Long = 0L
     private var ownerNotFoundSuppressed: Int = 0
+    private val connectionTotals = LinkedHashMap<String, Pair<Long, Long>>()
+    private val outboundCumulative = LinkedHashMap<String, Pair<Long, Long>>()
 
     @Volatile
     private var commandClient: CommandClient? = null
@@ -497,7 +499,34 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         override fun writeConnectionEvents(events: ConnectionEvents) {
             val upsert = ArrayList<com.yuybox.app.engine.EngineConnection>()
             val closedIds = ArrayList<String>()
-            val outboundTraffic = ArrayList<Triple<String, Long, Long>>()
+            val changedTags = LinkedHashSet<String>()
+            fun account(conn: Libbox.Connection) {
+                val id = conn.getID() ?: return
+                val view = conn.toView()
+                val targets = (if (view.chain.isEmpty()) listOf(view.outbound) else view.chain)
+                    .filter { it.isNotBlank() }
+                if (targets.isEmpty()) return
+                val up = view.uploadTotal.coerceAtLeast(0L)
+                val down = view.downloadTotal.coerceAtLeast(0L)
+                val prev = connectionTotals[id]
+                val du = when {
+                    prev == null -> up
+                    up >= prev.first -> up - prev.first
+                    else -> up // 连接计数归零/重建
+                }
+                val dd = when {
+                    prev == null -> down
+                    down >= prev.second -> down - prev.second
+                    else -> down
+                }
+                connectionTotals[id] = Pair(up, down)
+                if (du == 0L && dd == 0L) return
+                for (tag in targets) {
+                    val old = outboundCumulative[tag] ?: Pair(0L, 0L)
+                    outboundCumulative[tag] = Pair(old.first + du, old.second + dd)
+                    changedTags += tag
+                }
+            }
             val reset = events.getReset()
             val iterator = events.iterator()
             while (iterator.hasNext()) {
@@ -506,25 +535,22 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
                 val connection = event.getConnection()
                 if (type.toLong() == Libbox.ConnectionEventNew || type.toLong() == Libbox.ConnectionEventUpdate) {
                     if (connection != null) {
-                        val view = connection.toView()
-                        upsert += view
-                        outboundTraffic += Triple(view.outbound, view.uploadTotal, view.downloadTotal)
+                        upsert += connection.toView()
+                        account(connection)
                     }
                 } else if (type.toLong() == Libbox.ConnectionEventClosed) {
                     val id = event.getID()
                     if (connection != null) {
-                        outboundTraffic += Triple(
-                            connection.getOutbound() ?: "",
-                            connection.getUplinkTotal(),
-                            connection.getDownlinkTotal(),
-                        )
+                        account(connection)
+                        connectionTotals.remove(connection.getID())
                     }
                     if (!id.isNullOrEmpty()) closedIds += id
                 }
             }
             emit(EngineEvent.Connections(reset = reset, upsert = upsert, closedIds = closedIds))
-            for ((tag, upload, download) in outboundTraffic) {
-                emit(EngineEvent.OutboundTraffic(tag = tag, uplinkTotal = upload, downloadTotal = download))
+            for (tag in changedTags) {
+                val total = outboundCumulative[tag] ?: continue
+                emit(EngineEvent.OutboundTraffic(tag = tag, uplinkTotal = total.first, downloadTotal = total.second))
             }
         }
     }

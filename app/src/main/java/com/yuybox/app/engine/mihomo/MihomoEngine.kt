@@ -117,6 +117,8 @@ class MihomoEngine internal constructor(
 
     @Volatile
     private var lastTelemetryWarnAt: Long = 0L
+    private val connectionTotals = LinkedHashMap<String, Pair<Long, Long>>()
+    private val outboundCumulative = LinkedHashMap<String, Pair<Long, Long>>()
 
     private var telemetryJob: Job? = null
 
@@ -504,18 +506,41 @@ class MihomoEngine internal constructor(
                 lastMemory = snapshot.memory
                 lastConnectionCount = snapshot.connections.size
                 emit(EngineEvent.Connections(reset = true, upsert = snapshot.connections))
-                val byOutbound = LinkedHashMap<String, Pair<Long, Long>>()
+                val changedTags = LinkedHashSet<String>()
+                val activeIds = HashSet<String>()
                 for (connection in snapshot.connections) {
-                    val tag = connection.outbound
-                    if (tag.isBlank()) continue
-                    val old = byOutbound[tag]
-                    byOutbound[tag] = Pair(
-                        maxOf(old?.first ?: 0L, connection.uploadTotal),
-                        maxOf(old?.second ?: 0L, connection.downloadTotal),
-                    )
+                    val id = connection.id
+                    if (id.isBlank()) continue
+                    activeIds += id
+                    val targets = (if (connection.chain.isEmpty()) listOf(connection.outbound) else connection.chain)
+                        .filter { it.isNotBlank() }
+                    if (targets.isEmpty()) continue
+                    val up = connection.uploadTotal.coerceAtLeast(0L)
+                    val down = connection.downloadTotal.coerceAtLeast(0L)
+                    val prev = connectionTotals[id]
+                    val du = when {
+                        prev == null -> up
+                        up >= prev.first -> up - prev.first
+                        else -> up
+                    }
+                    val dd = when {
+                        prev == null -> down
+                        down >= prev.second -> down - prev.second
+                        else -> down
+                    }
+                    connectionTotals[id] = Pair(up, down)
+                    if (du == 0L && dd == 0L) continue
+                    for (tag in targets) {
+                        val old = outboundCumulative[tag] ?: Pair(0L, 0L)
+                        outboundCumulative[tag] = Pair(old.first + du, old.second + dd)
+                        changedTags += tag
+                    }
                 }
-                for ((tag, totals) in byOutbound) {
-                    emit(EngineEvent.OutboundTraffic(tag = tag, uplinkTotal = totals.first, downloadTotal = totals.second))
+                // 已消失的连接：保留累计值（最终字节可能在下一次 poll 前丢失，属 /connections 快照语义）。
+                connectionTotals.keys.retainAll(activeIds)
+                for (tag in changedTags) {
+                    val total = outboundCumulative[tag] ?: continue
+                    emit(EngineEvent.OutboundTraffic(tag = tag, uplinkTotal = total.first, downloadTotal = total.second))
                 }
                 emitTraffic()
             } catch (t: Throwable) {

@@ -20,6 +20,8 @@ data class EngineSession(
     val tagProfiles: Map<String, String>,
     val finalTag: String,
     val chainHopTags: Map<String, List<String>> = emptyMap(),
+    /** groupId -> 各跳节点 profileId（与 chainHopTags 同序），节点流量按跳归因用。 */
+    val chainHopProfiles: Map<String, List<String>> = emptyMap(),
     /** groupId -> group tag（与 profileTags 同源，来自生成器）。 */
     val groupTags: Map<String, String> = emptyMap(),
 )

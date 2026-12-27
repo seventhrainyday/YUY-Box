@@ -39,6 +39,8 @@ sealed interface EngineConfigResult {
         val ruleSetFiles: List<RuleSetFile>,
         /** CHAIN 组 id → 各跳在配置中的出站 tag（首跳…末跳），用于逐跳测速与连接详情。 */
         val chainHopTags: Map<String, List<String>> = emptyMap(),
+        /** CHAIN 组 id → 各跳节点 profileId（节点跳）。 */
+        val chainHopProfiles: Map<String, List<String>> = emptyMap(),
     ) : EngineConfigResult
 
     data class Failure(
@@ -137,6 +139,7 @@ object SingBoxConfigGenerator : EngineConfigGenerator {
             finalTag = result.finalTag,
             ruleSetFiles = result.ruleSetFiles,
             chainHopTags = result.chainHopTags,
+            chainHopProfiles = result.chainHopProfiles,
         )
         is ConfigResult.Failure -> EngineConfigResult.Failure(engine, result.errors)
     }

@@ -137,26 +137,34 @@ class A0XrayFakeIpTest {
     }
 
     @Test
-    fun directModeDisablesFakeIp() {
+    fun directModeKeepsFakeIpForMappingAndBlackholeFallback() {
         val success = generate(settings(routeMode = RouteMode.DIRECT))
         val root = parse(success)
 
-        assertNull("direct 模式不应生成 fakeDns", root["fakeDns"])
+        // 1.0.10：direct 模式保留 FakeIP（映射/嗅探）避免切直连后旧假 IP 5 秒拨号超时；
+        // 无映射假 IP 仍由 blackhole 规则快速拒绝。
+        assertNotNull("direct 模式启用 FakeIP 应生成 fakeDns", root["fakeDns"])
         assertTrue(
-            "direct 模式 DNS 不应引用 fakedns",
-            dnsServers(root).none { it["address"]?.jsonPrimitive?.content == "fakedns" },
+            "direct 模式 DNS 应引用 fakedns",
+            dnsServers(root).any { it["address"]?.jsonPrimitive?.content == "fakedns" },
         )
+        for (tag in listOf("tun-in", "mixed-in")) {
+            val sniffing = inbound(root, tag)["sniffing"]?.jsonObject
+            assertNotNull("$tag direct+FakeIP 应启用 sniffing", sniffing)
+            val destOverride = stringValues(sniffing!!, "destOverride")
+            assertTrue("$tag direct+FakeIP destOverride 应含 fakedns/fakedns 已启: $destOverride", "fakedns" in destOverride)
+        }
         val routeRules = root["routing"]!!.jsonObject["rules"]!!.jsonArray
         assertTrue(
-            "direct 模式必须保留 FakeIP 段 blackhole 兜底（残留假 IP 不直连）",
+            "direct 模式必须保留 FakeIP 段 blackhole 兜底（无映射假 IP 快速拒绝，不直连）",
             routeRules.any { r ->
                 val ip = r.jsonObject["ip"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
                 "198.18.0.0/15" in ip && r.jsonObject["outboundTag"]?.jsonPrimitive?.content == "block"
             },
         )
         assertTrue(
-            "direct 模式关闭 FakeIP 应给出提示",
-            success.warnings.any { it.code == "FAKEIP_DISABLED_DIRECT" },
+            "direct 模式启用 FakeIP 不应再提示禁用",
+            success.warnings.none { it.code == "FAKEIP_DISABLED_DIRECT" },
         )
     }
 

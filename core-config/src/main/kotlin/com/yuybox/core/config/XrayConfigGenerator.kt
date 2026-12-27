@@ -126,7 +126,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         val isDirect = settings.routeMode == RouteMode.DIRECT
         val isRule = settings.routeMode == RouteMode.RULE
         // 直连模式不启用 FakeIP（sing-box 同语义）；Xray FakeIP 依赖 sniffing 还原域名，开启 FakeIP 时强制嗅探。
-        val fakeIpActive = settings.dns.fakeIp && !isDirect
+        val fakeIpActive = settings.dns.fakeIp
         val selectedId = request.selectedProfileId?.trim().orEmpty()
 
         // ------------------------------------------------------------ 选中项
@@ -988,9 +988,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     directDomainRules += "geosite:cn"
                 }
             }
-            if (settings.dns.fakeIp && isDirect) {
-                warn("FAKEIP_DISABLED_DIRECT", "settings.dns.fakeIp", "Xray 直连模式不使用 FakeIP，已改用真实 DNS（避免 FakeIP 直连失效）")
-            }
             if (fakeIpActive) {
                 dnsServers += buildJsonObject { put("address", "fakedns"); put("tag", "dns-fakeip") }
             }
@@ -1041,7 +1038,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
 
         // ------------------------------------------------------------ 入站
         val inbounds = ArrayList<JsonObject>()
-        val sniffingEnabled = !isDirect && (settings.sniffEnabled || fakeIpActive)
+        val sniffingEnabled = settings.sniffEnabled || fakeIpActive
         if (fakeIpActive && !settings.sniffEnabled) {
             warn("FAKEIP_FORCES_SNIFF", "settings.sniffEnabled", "Xray FakeIP 必须启用 sniffing(destOverride=fakedns) 才能还原域名，已在该配置中自动启用嗅探")
         }
@@ -1153,6 +1150,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             finalTag = finalTag,
             ruleSetFiles = emptyList(),
             chainHopTags = chainHopTags,
+            chainHopProfiles = chainHops.mapValues { (_, hops) -> hops.map { it.id } },
         )
     }
     /** Xray v26.9.30 的 VLESS Encryption 客户端格式校验（与 infra/conf/vless.go 一致）。 */

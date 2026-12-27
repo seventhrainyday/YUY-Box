@@ -86,6 +86,9 @@ class YuyVpnService : VpnService(), EngineHost {
     private var guardTakeoverInProgress: Boolean = false
 
     /** 跳板直接启动 ACTION_START 自动恢复：等待服务给出终态后跳板才拉起 UI。 */
+    private val trafficSplitTracker = TrafficSplitTracker()
+    private val nodeTrafficAccumulator = NodeTrafficAccumulator()
+
     @Volatile
     private var pendingRestoreSignal: Boolean = false
     @Volatile
@@ -180,6 +183,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 .conflate()
                 .collect {
                     delay(1000)
+                    refreshTrafficSplit()
                     if (foregroundStarted && !stopping) {
                         runCatching {
                             notificationManager.notify(
@@ -199,6 +203,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 ServiceState.error.map { Unit },
             ).conflate().collect {
                 delay(100)
+                refreshTrafficSplit()
                 if (foregroundStarted && !stopping) {
                     runCatching {
                         notificationManager.notify(
@@ -439,6 +444,36 @@ class YuyVpnService : VpnService(), EngineHost {
         }
     }
 
+    private fun nodeTrafficMapping(meta: ActiveMeta): Map<String, String> {
+        val map = LinkedHashMap(meta.tagProfiles)
+        for ((groupId, tags) in meta.chainHopTags) {
+            val profiles = meta.chainHopProfiles[groupId] ?: continue
+            tags.zip(profiles).forEach { (tag, profileId) -> if (profileId.isNotBlank()) map[tag] = profileId }
+        }
+        return map
+    }
+
+    private fun bindNodeTraffic(meta: ActiveMeta, resetBaseline: Boolean) {
+        nodeTrafficAccumulator.bind(nodeTrafficMapping(meta), resetBaseline)
+    }
+
+    /** 通知栏切换模式失败：routeMode/bypassCn 也在回滚快照内，不能设置/通知显示新模式而旧模式在跑。 */
+    private suspend fun rollbackNotificationModeSettings(source: String, rollback: SessionRollbackSnapshot) {
+        if (source != "NOTIFICATION_CYCLE_MODE") return
+        val app = application as YuyBoxApp
+        val old = rollback.settings
+        runCatching {
+            app.settingsRepository.update { current ->
+                current.copy(routeMode = old.routeMode, bypassCn = old.bypassCn)
+            }
+        }.onFailure {
+            serviceLog(ServiceState.LEVEL_WARN, "notification mode rollback update settings failed: ${it.javaClass.simpleName}")
+        }
+        ServiceState.routeMode.value = old.routeMode
+        ServiceState.bypassCn.value = old.bypassCn
+        serviceLog(ServiceState.LEVEL_INFO, "notification mode switch rolled back routeMode=${old.routeMode} bypassCn=${old.bypassCn}")
+    }
+
     private suspend fun startSession(config: String, settings: AppSettings, meta: ActiveMeta, source: String) {
         sessionMutex.withLock {
             startSessionLocked(config, settings, meta, source)
@@ -491,12 +526,20 @@ class YuyVpnService : VpnService(), EngineHost {
             )
             return
         }
+        trafficSplitTracker.reset()
+        ServiceState.trafficSplit.value = TrafficSplit()
         ServiceState.status.value = ConnectionStatus.STARTING
         ServiceState.error.value = null
         currentConfig = config
         currentSettings = settings
         try {
             startEngine(config, settings, meta, source)
+            // 1.0.10 C2：VPN 模式引擎已起来但没建立 TUN，绝不能报 STARTED/已连接：
+            // 置 FAILED+通知；守卫保持阻断（onEngineFailure 根据现有守卫/TUN 决定接管方式）。
+            if (settings.serviceMode == ServiceMode.VPN && tunPfd == null) {
+                onEngineFailure("引擎已启动但未建立 VPN TUN，无法提供代理；已保持守卫/阻断并显示失败通知")
+                return
+            }
             currentConfigHash = startHash
             // 引擎启动成功后才提交会话元数据（engine/version/tags/profileName）。
             SessionRollback.applyMetaToState(meta)
@@ -548,6 +591,7 @@ class YuyVpnService : VpnService(), EngineHost {
             tagProfiles = meta.tagProfiles,
             finalTag = meta.finalTag,
             chainHopTags = meta.chainHopTags,
+            chainHopProfiles = meta.chainHopProfiles,
             groupTags = meta.groupTags,
         )
 
@@ -586,6 +630,8 @@ class YuyVpnService : VpnService(), EngineHost {
         currentEngine = engine
         currentMeta = meta
         currentSettings = settings
+        bindNodeTraffic(meta, resetBaseline = true)
+        trafficSplitTracker.resetBaseline()
         ServiceState.engine.value = meta.engine
         ServiceState.engineVersion.value = engine.version
         EngineCommands.engine = engine
@@ -660,6 +706,8 @@ class YuyVpnService : VpnService(), EngineHost {
             settings = oldSettings,
             configHash = currentConfigHash,
             state = SessionStateSnapshot.capture(),
+            routeMode = oldSettings.routeMode,
+            bypassCn = oldSettings.bypassCn,
         )
         ServiceState.status.value = ConnectionStatus.STARTING
         currentSettings = settings
@@ -681,6 +729,7 @@ class YuyVpnService : VpnService(), EngineHost {
                         // 绝不能让 ServiceState 卡在 STARTING（UI 会一直 busy）。
                         ioScope.launch {
                             sessionMutex.withLock {
+                                rollbackNotificationModeSettings(source, rollback)
                                 currentSettings = oldSettings
                                 currentConfig = oldConfig
                                 currentMeta = oldMeta
@@ -710,6 +759,9 @@ class YuyVpnService : VpnService(), EngineHost {
                 stopEngineInternal(closeTun = false)
                 EngineSwitchPolicy.prepareEngineSwitch(logSeqGate)
                 startEngine(newConfig, settings, meta, source)
+                if (settings.serviceMode == ServiceMode.VPN && tunPfd == null) {
+                    throw IllegalStateException("新引擎已启动但未建立 VPN TUN")
+                }
                 // 新引擎已成功：非 VPN 模式清掉切换前可能保留的旧 TUN；VPN 模式由 openTun 替换。
                 deferTunCloseForFailure = false
                 if (settings.serviceMode != ServiceMode.VPN) closeTunInternal()
@@ -745,6 +797,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     }
                 }.isSuccess
                 if (restored) {
+                    rollbackNotificationModeSettings(source, rollback)
                     deferTunCloseForFailure = false
                     SessionRollback.restoreState(rollback)
                     currentConfig = oldConfig
@@ -759,6 +812,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     notifyStatusNow()
                     signalRestoreStarted()
                 } else {
+                    rollbackNotificationModeSettings(source, rollback)
                     // 无法恢复：明确失败并清理，不留半状态；磁盘已回滚到旧会话。
                     // 按旧会话模式评估防护（仍在运行的旧/新 TUN 不能被当普通失败关闭）。
                     currentSettings = oldSettings
@@ -783,7 +837,11 @@ class YuyVpnService : VpnService(), EngineHost {
                 engine.reload(newSession)
                 deferTunCloseForFailure = false
                 if (settings.serviceMode != ServiceMode.VPN) closeTunInternal()
+                if (settings.serviceMode == ServiceMode.VPN && tunPfd == null) {
+                    throw IllegalStateException("重载后未建立 VPN TUN")
+                }
                 logSessionSettings(settings, meta)
+                bindNodeTraffic(meta, resetBaseline = false)
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
                 currentMeta = meta
@@ -815,6 +873,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 由 onEngineFailure 走守卫/现有 TUN 阻断（NORMAL_FAILURE/BLOCKED_BY_GUARD 会再复位）。
                 deferTunCloseForFailure = EngineSwitchGuardPolicy.deferredTunCloseAfterReload(reloadDefer, restored)
                 if (restored) {
+                    rollbackNotificationModeSettings(source, rollback)
                     if (alreadyRestored) {
                         serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} reload rejected without second reload (old session kept)")
                     }
@@ -832,6 +891,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     notifyStatusNow()
                     signalRestoreStarted()
                 } else {
+                    rollbackNotificationModeSettings(source, rollback)
                     // 失败时清空 hash，确保修复后同样的新配置可以重试；无法恢复则明确失败并清理。
                     currentConfigHash = ""
                     // 磁盘已回滚旧会话：按旧会话模式评估防护，避免把旧 VPN TUN 当普通失败关闭。
@@ -1002,6 +1062,8 @@ class YuyVpnService : VpnService(), EngineHost {
         stopping = true
         deferTunCloseForFailure = false
         guardTakeoverInProgress = false
+        trafficSplitTracker.reset()
+        ServiceState.trafficSplit.value = TrafficSplit()
         ServiceState.status.value = ConnectionStatus.STOPPING
         cleanupSession()
         ServiceState.status.value = ConnectionStatus.STOPPED
@@ -1017,6 +1079,13 @@ class YuyVpnService : VpnService(), EngineHost {
     // ===================== 引擎事件 → ServiceState =====================
 
     private fun handleEngineEvent(event: EngineEvent) {
+        if (event is EngineEvent.OutboundTraffic) {
+            trafficSplitTracker.onOutbound(event.tag, event.uplinkTotal, event.downloadTotal)
+            val nodeDeltas = nodeTrafficAccumulator.onCumulative(event.tag, event.uplinkTotal, event.downloadTotal)
+            if (nodeDeltas.isNotEmpty()) {
+                (application as YuyBoxApp).nodeTrafficStore.addDeltas(nodeDeltas)
+            }
+        }
         if (ServiceEventMapper.applyTelemetry(event, logSeqGate, trafficTracker)) return
         when (event) {
             is EngineEvent.TunRegistered -> {
@@ -1056,6 +1125,13 @@ class YuyVpnService : VpnService(), EngineHost {
                 Intent(this, YuyVpnService::class.java).setAction(ACTION_START),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+            val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
+            val publicNotification = NotificationCompat.Builder(this, YuyNotifications.CHANNEL_MISC)
+                .setSmallIcon(R.drawable.ic_stat_yuy)
+                .setContentTitle("YUY-Box")
+                .setContentText(if (isChinese) "连接失败（解锁查看详情）" else "Connection failed (unlock for details)")
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .build()
             val notification = NotificationCompat.Builder(this, YuyNotifications.CHANNEL_MISC)
                 .setSmallIcon(R.drawable.ic_stat_yuy)
                 .setContentTitle("YUY-Box")
@@ -1063,10 +1139,19 @@ class YuyVpnService : VpnService(), EngineHost {
                 .setStyle(NotificationCompat.BigTextStyle().bigText(message.take(800)))
                 .setAutoCancel(true)
                 .setContentIntent(contentIntent)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotification)
                 .addAction(0, "重试连接", retryIntent)
                 .build()
             notificationManager.notify(FAILURE_NOTIFICATION_ID, notification)
         }
+    }
+
+    private fun refreshTrafficSplit() {
+        ServiceState.trafficSplit.value = trafficSplitTracker.snapshot(
+            ServiceState.traffic.value,
+            android.os.SystemClock.elapsedRealtime(),
+        )
     }
 
     private fun notifyStatusNow() {

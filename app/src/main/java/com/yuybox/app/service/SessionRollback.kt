@@ -3,6 +3,7 @@ package com.yuybox.app.service
 import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.RouteMode
 
 /** ServiceState 上与会话/内核相关的字段快照（成功才提交，失败完整回滚）。 */
 data class SessionStateSnapshot(
@@ -44,6 +45,9 @@ data class SessionRollbackSnapshot(
     val settings: AppSettings,
     val configHash: String,
     val state: SessionStateSnapshot,
+    /** 通知栏切模式时需随会话一起回滚的设置（默认值兼容旧测试/调用）。 */
+    val routeMode: RouteMode = RouteMode.RULE,
+    val bypassCn: Boolean = false,
 )
 
 /**
