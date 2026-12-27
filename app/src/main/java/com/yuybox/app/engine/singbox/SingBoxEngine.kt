@@ -1,5 +1,7 @@
 package com.yuybox.app.engine.singbox
 
+import com.yuybox.app.logging.EngineTrace
+
 import android.os.Build
 import android.util.Log
 import com.yuybox.app.engine.Cidr
@@ -149,11 +151,16 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         this.host = host
         this.session = session
         this.currentSettings = session.settings
+        EngineTrace.step("singbox", "start begin", "mode=${session.settings.serviceMode}")
         val server = commandServer ?: run {
+            EngineTrace.step("singbox", "native newCommandServer before")
             val created = Libbox.newCommandServer(this, this)
             try {
+                EngineTrace.step("singbox", "native commandServer.start before")
                 created.start()
+                EngineTrace.step("singbox", "native commandServer.start ok")
             } catch (t: Throwable) {
+                EngineTrace.error("singbox", "native commandServer.start failed", "reason=${t.message ?: t.javaClass.name}")
                 runCatching { created.close() }
                 throw t
             }
@@ -165,17 +172,28 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             commandClient = client
             clientConnected = true
         }
-        server.startOrReloadService(session.config, OverrideOptions())
+        EngineTrace.step("singbox", "native startOrReloadService before")
+        try {
+            server.startOrReloadService(session.config, OverrideOptions())
+            EngineTrace.step("singbox", "native startOrReloadService ok")
+        } catch (t: Throwable) {
+            EngineTrace.error("singbox", "native startOrReloadService failed", "reason=${t.message ?: t.javaClass.name}")
+            throw t
+        }
     }
 
     override suspend fun reload(session: EngineSession) {
         val server = commandServer ?: throw IllegalStateException("sing-box 内核尚未启动")
+        EngineTrace.step("singbox", "reload begin")
         val previous = this.session
         this.session = session
         this.currentSettings = session.settings
         try {
+            EngineTrace.step("singbox", "native reload startOrReloadService before")
             server.startOrReloadService(session.config, OverrideOptions())
+            EngineTrace.step("singbox", "native reload startOrReloadService ok")
         } catch (t: Throwable) {
+            EngineTrace.error("singbox", "native reload failed", "reason=${t.message ?: t.javaClass.name}")
             // 失败时本引擎状态回到旧会话；由服务决定是否调用 reload(old) 恢复旧配置。
             this.session = previous
             previous?.let { this.currentSettings = it.settings }
@@ -187,6 +205,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
     }
 
     override suspend fun stop() {
+        EngineTrace.step("singbox", "stop begin")
         stopping = true
         reconnectJob?.cancel()
         reconnectJob = null
@@ -196,9 +215,13 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         }
         libboxListener = null
         hostListener = null
-        runCatching { commandServer?.closeService() }
+        EngineTrace.step("singbox", "native closeService before")
+        val closeServiceError = runCatching { commandServer?.closeService() }.exceptionOrNull()
+        EngineTrace.step("singbox", "native closeService after", "error=${closeServiceError?.message ?: "null"}")
         retireClient()
-        runCatching { commandServer?.close() }
+        EngineTrace.step("singbox", "native commandServer.close before")
+        val closeError = runCatching { commandServer?.close() }.exceptionOrNull()
+        EngineTrace.step("singbox", "native commandServer.close after", "error=${closeError?.message ?: "null"}")
         commandClient = null
         commandServer = null
         val h = host
@@ -207,6 +230,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         runCatching { h?.closeTun() }
         scope.cancel()
         eventChannel.close()
+        EngineTrace.step("singbox", "stop ok")
     }
 
     override suspend fun selectOutbound(groupTag: String, outboundTag: String) {
