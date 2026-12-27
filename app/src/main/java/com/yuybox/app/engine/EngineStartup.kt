@@ -1,6 +1,7 @@
 package com.yuybox.app.engine
 
 import android.content.Context
+import com.yuybox.core.model.KernelEngine
 
 /**
  * 服务冷启动/系统重建时的引擎启动握手：必须先 ensureInitialized，再检查 initError，最后 create。

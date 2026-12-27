@@ -573,7 +573,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 engine.stop()
                 EngineTrace.step("service", "engine.stop ok", "engine=${engine.id.wire}")
             } catch (t: Throwable) {
-                Log.w(TAG, "engine stop failed: ${it.javaClass.simpleName}")
+                Log.w(TAG, "engine stop failed: ${t.javaClass.simpleName}")
                 EngineTrace.error("service", "engine.stop failed", "engine=${engine.id.wire} reason=${t.message ?: t.javaClass.name}")
             }
         }

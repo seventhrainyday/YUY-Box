@@ -226,15 +226,14 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	activeControllerAddr = controllerAddr
 	running = true
 	if err := hub.Parse(patched, options...); err != nil {
+		// teardownLocked may already close the dup via sing-tun's TUN listener; do not double-close.
 		teardownLocked()
-		closeDupOnFailure()
 		return fmt.Errorf("mihomo config error: %w", err)
 	}
 
 	if tunRequested {
 		if got := listener.GetTunConf(); !got.Enable {
 			teardownLocked()
-			closeDupOnFailure()
 			return errors.New("mihomo TUN listener failed to start (check tun.file-descriptor / tun config)")
 		}
 	} else {
@@ -244,7 +243,6 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 
 	if err := waitTCPListening(controllerAddr, 2*time.Second); err != nil {
 		teardownLocked()
-		closeDupOnFailure()
 		return fmt.Errorf("mihomo external controller not listening at %s: %w", controllerAddr, err)
 	}
 	return nil
