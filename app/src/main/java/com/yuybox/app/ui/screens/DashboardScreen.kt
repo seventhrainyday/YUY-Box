@@ -506,7 +506,7 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
                 )
             }
         }
-        if (ui.engine == KernelEngine.XRAY) {
+        if (com.yuybox.app.service.ServiceState.engine.value == KernelEngine.XRAY) {
             Spacer(Modifier.height(4.dp))
             Text(
                 tr(
