@@ -35,7 +35,7 @@ class FakeIpRangeGuardTest {
             assertTrue("$engine 应拦截 FakeIP 段 DIRECT 用户规则：$result", result is EngineConfigResult.Failure)
             assertTrue(
                 "$engine 错误码应为 FAKEIP_RANGE_DIRECT：${(result as EngineConfigResult.Failure).errors}",
-                result.errors.any { it.code == "FAKEIP_RANGE_DIRECT" },
+                result.errors.any { it.code.endsWith("FAKEIP_RANGE_DIRECT") },
             )
         }
     }

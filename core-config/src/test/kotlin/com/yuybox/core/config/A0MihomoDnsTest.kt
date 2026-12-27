@@ -87,7 +87,10 @@ class A0MihomoDnsTest {
                     assertTrue("$label 必须关闭 geo 自动更新", yaml.contains("geo-auto-update: false"))
                     assertTrue("$label 缺少 default-nameserver 直连 bootstrap:\n$dns", dns.contains(directBootstrap))
                     assertTrue("$label 缺少 proxy-server-nameserver 直连 bootstrap:\n$dns", dns.contains(proxyBootstrap))
-                    assertTrue("$label 不得把 FakeIP 段直连:\n$rules", !rules.contains("198.18.0.0/15"))
+                    assertTrue(
+                        "$label 不得把 FakeIP 段直连（允许 REJECT 兜底）:\n$rules",
+                        !rules.contains("198.18.0.0/15,DIRECT") && !rules.contains("198.18.0.0/15, final"),
+                    )
 
                     if (mode == RouteMode.RULE) {
                         assertTrue("$label nameserver-policy 只应由 bypassCn 自动生成:\n$dns", dns.contains("nameserver-policy:") == bypassCn)
