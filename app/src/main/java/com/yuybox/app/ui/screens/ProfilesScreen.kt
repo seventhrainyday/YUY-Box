@@ -572,7 +572,8 @@ private fun ProfileCard(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val record = ui.latencies[profile.id]
-    val liveDelay = ui.profileTags[profile.id]?.let { ui.outboundDelays[it]?.delayMs }?.takeIf { it > 0 }
+    val liveDelayInfo = ui.profileTags[profile.id]?.let { ui.outboundDelays[it] }
+    val liveDelay = liveDelayInfo?.delayMs?.takeIf { it > 0 }
     val delay = liveDelay ?: record?.urlMs ?: record?.tcpMs
     val initial = Protocols.displayName(profile.type).take(1).uppercase()
     YuyCard(
@@ -648,6 +649,13 @@ private fun ProfileCard(
             Spacer(Modifier.width(6.dp))
             Column(horizontalAlignment = Alignment.End) {
                 LatencyBadge(delay)
+                if (liveDelay != null && liveDelayInfo?.type == "app") {
+                    Text(
+                        tr("应用层", "App-layer"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Row {
                     IconButton(onClick = onTcpTest, modifier = Modifier.size(36.dp)) {
                         Icon(YuyIcons.Speed, contentDescription = tr("TCP 测速", "TCP test"), tint = MaterialTheme.colorScheme.onSurfaceVariant)

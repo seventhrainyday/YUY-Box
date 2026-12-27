@@ -51,6 +51,7 @@ import com.yuybox.app.ui.theme.formatSpeed
 import com.yuybox.app.ui.theme.latencyColor
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.Protocols
@@ -433,8 +434,8 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
             Text(
                 if (ui.serviceStatus == ConnectionStatus.STARTED) {
                     tr(
-                        "整链测速测末跳出站，逐跳测速测每一跳；结果会显示在上方链路全貌。",
-                        "Chain test probes the exit hop; per-hop test probes every hop. Results show in the chain overview.",
+                        "整链测速测末跳出站，逐跳测速测每一跳；Xray 整链为应用层 HEAD 经整条链路端到端测量；结果会显示在上方链路全貌。",
+                        "Chain test probes the exit hop; per-hop test probes every hop. On Xray the chain test is an app-layer HEAD request across the whole chain. Results show in the chain overview.",
                     )
                 } else {
                     tr("URL 测速需要先连接代理。", "URL tests require an active connection.")
@@ -471,7 +472,8 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
             return@YuyCard
         }
         val record = ui.latencies[selected.id]
-        val urlDelay = ui.profileTags[selected.id]?.let { ui.outboundDelays[it]?.delayMs }
+        val urlDelayInfo = ui.profileTags[selected.id]?.let { ui.outboundDelays[it] }
+        val urlDelay = urlDelayInfo?.delayMs
         val latest = record?.urlMs ?: record?.tcpMs
         val history = record?.history.orEmpty()
         Sparkline(
@@ -493,8 +495,27 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
                 modifier = Modifier.weight(1f),
             )
             if (urlDelay != null) {
-                Text("URL $urlDelay ms", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (urlDelayInfo?.type == "app") {
+                        tr("应用层 URL $urlDelay ms", "App-layer URL $urlDelay ms")
+                    } else {
+                        "URL $urlDelay ms"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
+        }
+        if (ui.engine == KernelEngine.XRAY) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                tr(
+                    "Xray URL 测速为应用层 HEAD 请求（经当前链路/整链端到端），结果进入同一延迟历史与曲线。",
+                    "Xray URL tests use an app-layer HEAD request through the active chain (end-to-end) and feed the same latency history and chart.",
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

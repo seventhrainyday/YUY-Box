@@ -922,22 +922,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun testChainUrl(chainGroupId: String) {
         viewModelScope.launch {
             if (ServiceState.status.value != ConnectionStatus.STARTED) {
-                fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+                fail("URL 测速失败：请先连接后测速")
                 return@launch
             }
             val group = _ui.value.groups.firstOrNull { it.id == chainGroupId && it.type == GroupType.CHAIN }
             if (group == null) {
-                fail("链式组不存在")
+                fail("URL 测速失败：链式组不存在")
                 return@launch
             }
             val lastTag = resolveChainHopTags(group).lastOrNull()
             if (lastTag == null) {
-                fail("该链路尚未展开为可用出站，请检查各跳后重新连接")
+                fail("URL 测速失败：该链路尚未展开为可用出站，请检查各跳后重新连接")
                 return@launch
             }
             val settings = settingsRepository.current()
             val error = EngineCommands.urlTest(lastTag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs)
-            if (error != null) fail("整链测速触发失败：${LogRedactor.redact(error)}") else note("已触发整链测速，结果稍后显示")
+            if (error != null) {
+                fail(urlTestFailure(error))
+            } else if (ServiceState.engine.value == KernelEngine.XRAY) {
+                note("已触发整链应用层端到端测速（HEAD 经整条链路），结果稍后显示")
+            } else {
+                note("已触发整链测速，结果稍后显示")
+            }
         }
     }
 
@@ -1397,33 +1403,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun urlTestFailure(error: String): String {
+        val clean = LogRedactor.redact(error)
+            .replace(Regex("\\bp_[0-9A-Za-z]+\\b"), "该节点")
+            .removePrefix("URL 测速失败：")
+            .removePrefix("应用层 URL 测速失败：")
+            .removePrefix("Xray 应用层 URL 测速失败：")
+        return "URL 测速失败：$clean"
+    }
+
     fun testUrl(profileId: String) {
         viewModelScope.launch {
             if (ServiceState.status.value != ConnectionStatus.STARTED) {
-                fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+                fail("URL 测速失败：请先连接后测速")
                 return@launch
             }
             val profile = repository.snapshotProfiles().firstOrNull { it.id == profileId }
             val engineError = profile?.let { profileEngineMismatch(it, settingsRepository.current()) }
             if (engineError != null) {
-                fail(engineError)
+                fail("URL 测速失败：$engineError")
                 return@launch
             }
             val tag = ServiceState.profileTags.value[profileId]
             if (tag == null) {
-                fail("该节点当前没有参与生成的配置，无法 URL 测速")
+                fail("URL 测速失败：该节点当前没有参与生成的配置")
                 return@launch
             }
             val settings = settingsRepository.current()
             val error = EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs)
-            if (error != null) fail("URL 测速触发失败：${LogRedactor.redact(error)}") else note("已触发 URL 测速，结果稍后显示")
+            if (error != null) {
+                fail(urlTestFailure(error))
+            } else if (ServiceState.engine.value == KernelEngine.XRAY) {
+                note("已触发应用层 URL 测速（HEAD 经当前链路端到端），结果稍后进入延迟历史")
+            } else {
+                note("已触发 URL 测速，结果稍后显示")
+            }
         }
     }
 
     fun testUrlAll(ids: List<String>) {
         viewModelScope.launch {
             if (ServiceState.status.value != ConnectionStatus.STARTED) {
-                fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+                fail("URL 测速失败：请先连接后测速")
                 return@launch
             }
             val profiles = repository.snapshotProfiles().associateBy { it.id }
@@ -1434,14 +1455,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ServiceState.profileTags.value[id]
             }
             if (tags.isEmpty()) {
-                fail("没有可 URL 测速的节点（或所选节点与当前运行内核不一致）")
+                fail("URL 测速失败：没有可测速的节点（或所选节点与当前运行内核不一致）")
+                return@launch
+            }
+            if (ServiceState.engine.value == KernelEngine.XRAY && tags.size > 1) {
+                fail("URL 测速失败：Xray 已连接时只能测当前链路，请切换到目标节点后单独测速")
                 return@launch
             }
             var errors = 0
             for (tag in tags) {
                 if (EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs) != null) errors++
             }
-            if (errors > 0) fail("已触发 ${tags.size - errors} 个节点 URL 测速，$errors 个触发失败") else note("已触发 ${tags.size} 个节点 URL 测速（不影响现有连接）")
+            if (errors > 0) {
+                fail("URL 测速失败：${errors} 个节点测速触发失败")
+            } else {
+                note(
+                    if (ServiceState.engine.value == KernelEngine.XRAY) {
+                        "已触发应用层 URL 测速（当前链路端到端），结果稍后显示"
+                    } else {
+                        "已触发 ${tags.size} 个节点 URL 测速（不影响现有连接）"
+                    },
+                )
+            }
         }
     }
 
@@ -1452,12 +1487,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun testChain(chainId: String) {
         viewModelScope.launch {
             if (ServiceState.status.value != ConnectionStatus.STARTED) {
-                fail("URL 测速需要通过正在运行的内核出站完成，请先连接代理")
+                fail("URL 测速失败：请先连接后测速")
+                return@launch
+            }
+            if (ServiceState.engine.value == KernelEngine.XRAY) {
+                fail("URL 测速失败：Xray 不支持逐跳 URL 测速，请使用「整链测速」测端到端延迟")
                 return@launch
             }
             val tags = ServiceState.chainHopTags.value[chainId]
             if (tags.isNullOrEmpty()) {
-                fail("该链式组当前没有参与生成的配置，无法逐跳测速")
+                fail("URL 测速失败：该链式组当前没有参与生成的配置")
                 return@launch
             }
             val settings = settingsRepository.current()
@@ -1466,7 +1505,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs) != null) errors++
             }
             if (errors > 0) {
-                fail("链式逐跳测速：已触发 ${tags.size - errors} 跳，$errors 跳触发失败")
+                fail("URL 测速失败：${errors} 跳测速触发失败")
             } else {
                 note("已触发链式组 ${tags.size} 跳的 URL 测速")
             }

@@ -67,7 +67,8 @@ private object JniXrayBridge : XrayBridge {
  *
  * 与 sing-box 的差异：
  * - Xray 无 CommandServer/CommandClient，没有分组选择、连接列表、内核 URL 测速；
- *   这些操作明确抛 [EngineException]，绝不伪造成功或假数据；
+ *   出站切换/连接列表明确抛 [EngineException]；URL 测速走应用层 HEAD（经本地 mixed 入口），
+ *   未连接或非当前链路明确失败，绝不伪造成功或假数据；
  * - access/error 日志由 Xray 写入配置指定的文件，JNI 不回调 Kotlin；本引擎除少量生命周期日志外，
  *   还 tail 这两个源文件（不含 DNS 查询明细，Xray access/error 不记录每次 DNS 解析）；
  * - 流量统计靠周期 [XrayBridge.queryStats]（依赖配置里的 stats/policy），
@@ -80,6 +81,7 @@ class XrayEngine(
     private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
     private val clock: () -> Long = System::currentTimeMillis,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val appUrlTester: XrayAppUrlTester = HttpHeadLatencyTester,
 ) : Engine {
     override val id: KernelEngine = KernelEngine.XRAY
     override val format: ConfigFormat = ConfigFormat.XRAY_JSON
@@ -217,7 +219,7 @@ class XrayEngine(
                 emitPinnedLog(
                     EngineLogLevel.INFO,
                     "Xray $version 内核已启动（${if (opened) "TUN fd=$fd" else "未启用 TUN"}；" +
-                        "不支持出站切换/内核测速/连接列表，相关操作会明确提示不可用）",
+                        "不支持出站切换/连接列表；URL 测速走应用层 HEAD 经当前链路端到端）",
                 )
                 // 立即采样一次基线，随后按 pollIntervalMs 周期查询。
                 pollStatsOnce()
@@ -357,10 +359,57 @@ class XrayEngine(
         )
     }
 
+    /**
+     * Xray 无内核 URL 测速 API：经已启动的本地 mixed 入口发 HEAD，走当前链路（链式=端到端），
+     * 延迟事件带 type="app" 进入同一延迟历史/曲线。未连接或非当前链路时明确失败，绝不报假延迟。
+     */
     override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {
-        throw EngineException(
-            "Xray 不支持内核内延迟测速（urlTest：$targetTag）；Xray 没有 URL 测速 API，请使用应用层测速",
+        val active = session
+        if (!running || !nativeRunning || active == null) {
+            throw EngineException("Xray 请先连接后测速（未连接时不会返回假延迟）")
+        }
+        if (targetTag != active.finalTag) {
+            throw EngineException("Xray 已连接时只能测当前链路，请先切换到该节点/整链再测速")
+        }
+        val settings = active.settings
+        if (!settings.localMixedEnabled) {
+            throw EngineException("Xray 需要开启本地混合入站后才能进行应用层 URL 测速")
+        }
+        val testUrl = url?.takeIf { it.isNotBlank() } ?: settings.testUrl.ifBlank { DEFAULT_TEST_URL }
+        val timeout = (timeoutMs ?: settings.testTimeoutMs).coerceIn(1000, 30000)
+        val endpoint = LocalMixedEndpoint(
+            host = "127.0.0.1",
+            port = settings.localSocksPort,
+            username = settings.lanUsername.takeIf { settings.lanShareEnabled && it.isNotBlank() },
+            password = settings.lanPassword.takeIf { settings.lanShareEnabled && it.isNotBlank() },
         )
+        val delayMs = try {
+            withContext(ioDispatcher) { appUrlTester.measure(testUrl, endpoint, timeout) }
+        } catch (t: Throwable) {
+            val reason = humanUrlTestReason(t)
+            emitPinnedLog(EngineLogLevel.WARN, "Xray 应用层 URL 测速失败：$reason")
+            throw EngineException("应用层 URL 测速失败：$reason")
+        }
+        emit(
+            EngineEvent.Delays(
+                mapOf(
+                    targetTag to EngineDelay(
+                        tag = targetTag,
+                        type = "app",
+                        delayMs = delayMs,
+                        timeSeconds = clock() / 1000,
+                    ),
+                ),
+            ),
+        )
+        emitPinnedLog(EngineLogLevel.INFO, "Xray 应用层 URL 测速完成：${delayMs}ms（HEAD 经当前链路端到端）")
+    }
+
+    private fun humanUrlTestReason(t: Throwable): String = when (t) {
+        is java.net.SocketTimeoutException -> "请求超时"
+        is java.net.UnknownHostException -> "测速地址无法解析"
+        is java.io.IOException -> t.message?.takeIf { it.isNotBlank() } ?: "连接失败"
+        else -> "测速失败"
     }
 
     override suspend fun closeConnection(id: String) {
@@ -657,6 +706,7 @@ class XrayEngine(
     companion object {
         const val DEFAULT_POLL_INTERVAL_MS: Long = 1000L
         private const val NO_TUN_FD = -1
+        private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
     }
 }
 

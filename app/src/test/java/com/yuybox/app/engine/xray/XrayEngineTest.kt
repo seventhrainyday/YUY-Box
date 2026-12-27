@@ -618,12 +618,106 @@ class XrayEngineTest {
         val bridge = FakeBridge()
         val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
         assertUnsupported("selectOutbound") { engine.selectOutbound("g_b", "p_a") }
-        assertUnsupported("urlTest") { engine.urlTest("p_a") }
         assertUnsupported("closeConnection") { engine.closeConnection("conn-1") }
         assertUnsupported("closeConnections") { engine.closeConnections() }
         assertEquals(0, bridge.startCalls.size)
         assertEquals(0, bridge.stopCalls)
         assertEquals(0, bridge.statsCalls)
+    }
+
+    @Test
+    fun urlTestNotConnectedFailsClearlyWithoutFakeDelay() = runBlocking {
+        val engine = XrayEngine(bridge = FakeBridge(), pollIntervalMs = 60_000L)
+        val thrown = runCatching { engine.urlTest("p_a") }.exceptionOrNull()
+        assertTrue(thrown is EngineException)
+        assertTrue(thrown?.message.orEmpty().contains("请先连接后测速"))
+        assertTrue(thrown?.message.orEmpty().contains("不会返回假延迟"))
+    }
+
+    @Test
+    fun urlTestConnectedUsesAppLayerHeadThroughLocalMixedAndEmitsAppDelay() = runBlocking {
+        var seenUrl = ""
+        var seenPort = 0
+        var seenTimeout = 0
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = XrayEngine(
+            bridge = bridge,
+            pollIntervalMs = 60_000L,
+            appUrlTester = XrayAppUrlTester { url, endpoint, timeoutMs ->
+                seenUrl = url
+                seenPort = endpoint.port
+                seenTimeout = timeoutMs
+                37
+            },
+        )
+        val testUrl = "https://www.gstatic.com/generate_204"
+        engine.start(session(settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080)), host)
+        try {
+            engine.urlTest("p_a", url = testUrl, timeoutMs = 1500)
+            val event = withTimeout(2_000) { engine.events.filterIsInstance<EngineEvent.Delays>().first() }
+            val delay = event.delays.getValue("p_a")
+            assertEquals("app", delay.type)
+            assertEquals(37, delay.delayMs)
+            assertEquals(testUrl, seenUrl)
+            assertEquals(2080, seenPort)
+            assertEquals(1500, seenTimeout)
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
+    fun urlTestRejectsNonCurrentLinkAndDisabledMixedInbound() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = XrayEngine(
+            bridge = bridge,
+            pollIntervalMs = 60_000L,
+            appUrlTester = XrayAppUrlTester { _, _, _ -> 11 },
+        )
+        engine.start(session(), host)
+        try {
+            val wrongLink = runCatching { engine.urlTest("p_else") }.exceptionOrNull()
+            assertTrue(wrongLink is EngineException)
+            assertTrue(wrongLink?.message.orEmpty().contains("只能测当前链路"))
+        } finally {
+            engine.stop()
+        }
+        val bridge2 = FakeBridge()
+        val host2 = FakeHost()
+        val engine2 = XrayEngine(
+            bridge = bridge2,
+            pollIntervalMs = 60_000L,
+            appUrlTester = XrayAppUrlTester { _, _, _ -> 11 },
+        )
+        engine2.start(session(settings = AppSettings(localMixedEnabled = false)), host2)
+        try {
+            val noMixed = runCatching { engine2.urlTest("p_a") }.exceptionOrNull()
+            assertTrue(noMixed is EngineException)
+            assertTrue(noMixed?.message.orEmpty().contains("本地混合入站"))
+        } finally {
+            engine2.stop()
+        }
+    }
+
+    @Test
+    fun urlTestFailureIsHumanReadableAndDoesNotEmitFakeDelay() = runBlocking {
+        val engine = XrayEngine(
+            bridge = FakeBridge(),
+            pollIntervalMs = 60_000L,
+            appUrlTester = XrayAppUrlTester { _, _, _ -> throw java.io.IOException("测速地址返回 HTTP 500") },
+        )
+        val host = FakeHost()
+        engine.start(session(), host)
+        try {
+            val thrown = runCatching { engine.urlTest("p_a") }.exceptionOrNull()
+            assertTrue(thrown is EngineException)
+            assertTrue(thrown?.message.orEmpty().contains("应用层 URL 测速失败：测速地址返回 HTTP 500"))
+            assertFalse(thrown?.message.orEmpty().contains("p_a"))
+        } finally {
+            engine.stop()
+        }
     }
 
     @Test
