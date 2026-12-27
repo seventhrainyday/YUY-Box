@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -362,13 +363,17 @@ class MihomoEngine internal constructor(
         )
     }
 
-    private fun stopKernelOnly() {
+    private suspend fun stopKernelOnly() {
         EngineTrace.step("mihomo", "stopKernelOnly begin", "tunFd=$tunFd")
-        telemetryJob?.cancel()
+        val job = telemetryJob
         telemetryJob = null
+        job?.cancel()
         val api = client
         client = null
+        // 先断开 Clash API 流，等遥测协程完全退出后再做 native stop，避免 Go 端 route handler 在 teardown 后回调/竞态。
         runCatching { api?.close() }
+        runCatching { job?.cancelAndJoin() }
+        EngineTrace.step("mihomo", "telemetry stopped")
         EngineTrace.step("mihomo", "native stop before")
         val stopError = runCatching { bridge.stop() }.getOrElse { t ->
             EngineTrace.error("mihomo", "native stop threw", "reason=${t.message ?: t.javaClass.name}")
