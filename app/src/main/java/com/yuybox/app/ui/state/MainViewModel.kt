@@ -496,9 +496,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 pendingOutcome = outcome
                                 _vpnConsent.trySend(consent)
                             } else {
+                                com.yuybox.app.logging.PersistentLog.append(
+                                    "INFO",
+                                    "[ENGINE] connect requires process restart: loaded=${EngineRegistry.loadedEngine()?.wire} target=${outcome.engine.wire}",
+                                )
                                 ConnectionManager.persistActive(app, outcome)
                                 _ui.update { it.copy(busy = true) }
-                                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true)
+                                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true, vpnMode = outcome.settings.serviceMode == ServiceMode.VPN)
                             }
                             return@withLock
                         }
@@ -520,9 +524,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingOutcome = null
         if (granted && outcome != null) {
             if (EngineRegistry.requiresProcessRestart(outcome.engine)) {
+                com.yuybox.app.logging.PersistentLog.append(
+                    "INFO",
+                    "[ENGINE] connect (after VPN consent) requires process restart: loaded=${EngineRegistry.loadedEngine()?.wire} target=${outcome.engine.wire}",
+                )
                 ConnectionManager.persistActive(app, outcome)
                 _ui.update { it.copy(busy = true) }
-                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true)
+                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true, vpnMode = outcome.settings.serviceMode == ServiceMode.VPN)
                 return
             }
             ConnectionManager.startService(app, outcome)
@@ -601,10 +609,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ) || EngineRegistry.requiresProcessRestart(outcome.engine)
                         ) {
                             lastReloadHash = null
-                            com.yuybox.app.logging.PersistentLog.append("INFO", "[ENGINE] running engine switch ${ServiceState.engine.value.wire} -> ${outcome.engine.wire}: restarting app process")
+                            com.yuybox.app.logging.PersistentLog.append("INFO", "[ENGINE] running engine switch ${ServiceState.engine.value.wire} -> ${outcome.engine.wire} (loaded=${EngineRegistry.loadedEngine()?.wire}): restarting app process")
                             ConnectionManager.persistActive(app, outcome)
                             _ui.update { it.copy(configWarnings = outcome.warnings, busy = true) }
-                            com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true)
+                            com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true, vpnMode = outcome.settings.serviceMode == ServiceMode.VPN)
                             return@withLock
                         }
                         ConnectionManager.startService(app, outcome, reload = true)

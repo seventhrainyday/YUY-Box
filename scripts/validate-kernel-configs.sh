@@ -35,6 +35,11 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SAMPLES_DIR="${YUYBOX_CONFIG_SAMPLES_DIR:-$ROOT/core-config/build/kernel-config-samples}"
+# 离线 geodata（随 APK 打包的 Xray v26.9.30 官方 geosite.dat/geoip.dat）：
+# Mihomo 用 -d 指向含 geosite.dat/geoip.dat 的临时 home（geodata-mode:true），
+# Xray 用 XRAY_LOCATION_ASSET 指向同一资产目录，避免校验时触发网络下载或误报缺失。
+GEO_ASSET_DIR="${YUYBOX_GEO_ASSET_DIR:-$ROOT/app/src/main/assets/geodata}"
+MIHOMO_VALIDATE_HOME="${YUYBOX_VALIDATE_MIHOMO_HOME:-$ROOT/core-config/build/validate-mihomo-home}"
 SINGBOX_EXPECTED="${SINGBOX_EXPECTED:-1.14.11}"
 MIHOMO_EXPECTED="${MIHOMO_EXPECTED:-v1.19.0}"
 XRAY_EXPECTED="${XRAY_EXPECTED:-v26.9.30}"
@@ -231,8 +236,8 @@ process_engine() {
     fi
     case "$engine" in
       singbox) cmd=("$bin" check -c "$f") ;;
-      mihomo) cmd=("$bin" -t -f "$f") ;;
-      xray) cmd=("$bin" run -test -c "$f") ;;
+      mihomo) cmd=("$bin" -t -d "$MIHOMO_VALIDATE_HOME" -f "$f") ;;
+      xray) cmd=(env XRAY_LOCATION_ASSET="$GEO_ASSET_DIR" "$bin" run -test -c "$f") ;;
     esac
     out="$(run_with_timeout "${cmd[@]}" 2>&1)"
     rc=$?
@@ -256,7 +261,16 @@ record "YUY-Box 三内核配置外部校验（只做解析校验，不是真机�
 record "time=$(date -u +%Y-%m-%dT%H:%M:%SZ) mode=$MODE root=$ROOT"
 record "pinned: sing-box=$SINGBOX_EXPECTED mihomo=$MIHOMO_EXPECTED xray=$XRAY_EXPECTED"
 record "samples_dir=$SAMPLES_DIR"
+record "geodata: $GEO_ASSET_DIR (bundled offline geodata)"
 record ""
+
+mkdir -p "$MIHOMO_VALIDATE_HOME"
+if [ -f "$GEO_ASSET_DIR/geosite.dat" ] && [ -f "$GEO_ASSET_DIR/geoip.dat" ]; then
+  cp -f "$GEO_ASSET_DIR/geosite.dat" "$MIHOMO_VALIDATE_HOME/geosite.dat"
+  cp -f "$GEO_ASSET_DIR/geoip.dat" "$MIHOMO_VALIDATE_HOME/geoip.dat"
+else
+  record "WARN geodata assets missing at $GEO_ASSET_DIR (Mihomo geodata rules may fail)"
+fi
 
 process_engine singbox "$SINGBOX_BIN" "$SINGBOX_BIN_REQUESTED" "$SINGBOX_EXPECTED" "${SINGBOX_FILES[@]}"
 process_engine mihomo "$MIHOMO_BIN" "$MIHOMO_BIN_REQUESTED" "$MIHOMO_EXPECTED" "${MIHOMO_FILES[@]}"

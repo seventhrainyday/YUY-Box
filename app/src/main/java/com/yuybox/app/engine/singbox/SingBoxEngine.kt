@@ -1,6 +1,8 @@
 package com.yuybox.app.engine.singbox
 
 import com.yuybox.app.logging.EngineTrace
+import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.logging.NetworkLogClassifier
 
 import android.os.Build
 import android.util.Log
@@ -167,19 +169,17 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             commandServer = created
             created
         }
-        if (commandClient == null) {
-            val client = createCommandClient()
-            commandClient = client
-            clientConnected = true
-        }
         EngineTrace.step("singbox", "native startOrReloadService before")
         try {
+            // 先启动/重载服务，再订阅 CommandClient；服务未就绪就 connect 会得到
+            // "get default log level: invalid argument" 并触发一轮无效重连。
             server.startOrReloadService(session.config, OverrideOptions())
             EngineTrace.step("singbox", "native startOrReloadService ok")
         } catch (t: Throwable) {
             EngineTrace.error("singbox", "native startOrReloadService failed", "reason=${t.message ?: t.javaClass.name}")
             throw t
         }
+        ensureClientConnected()
     }
 
     override suspend fun reload(session: EngineSession) {
@@ -188,6 +188,9 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         val previous = this.session
         this.session = session
         this.currentSettings = session.settings
+        // 主动 retire 旧 client（递增 epoch），旧 client 的 disconnected 回调不会再触发重连。
+        retireClient()
+        clientConnected = false
         try {
             EngineTrace.step("singbox", "native reload startOrReloadService before")
             server.startOrReloadService(session.config, OverrideOptions())
@@ -197,10 +200,10 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             // 失败时本引擎状态回到旧会话；由服务决定是否调用 reload(old) 恢复旧配置。
             this.session = previous
             previous?.let { this.currentSettings = it.settings }
+            ensureClientConnected()
             throw t
         }
-        // reload 会断开 CommandClient：无条件重连遥测客户端（看真实连接状态，不靠布尔标志）。
-        clientConnected = false
+        // 服务已就绪：重新建立 CommandClient 遥测（服务 reload 后旧 client 已失效）。
         ensureClientConnected()
     }
 
@@ -262,6 +265,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
     /** 关闭旧 CommandClient 并递增 epoch：旧 client 触发的 disconnected 回调因 epoch 不匹配被忽略。 */
     private fun retireClient() {
         clientEpoch.incrementAndGet()
+        clientConnected = false
         val old = commandClient
         commandClient = null
         if (old != null) runCatching { old.disconnect() }
@@ -376,20 +380,23 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         override fun connected() {
             if (epoch != clientEpoch.get()) return
             clientConnected = true
+            reconnectJob?.cancel()
+            reconnectJob = null
             Log.i(TAG, "command client connected")
         }
 
         override fun disconnected(message: String) {
-            val safeMessage = LogRedactor.redact(message)
-            emitPinnedLog(EngineLogLevel.WARN, "command client disconnected: message=$safeMessage")
-            // 旧 client（被主动替换/重连）的回调因 epoch 不匹配直接忽略。
-            if (epoch != clientEpoch.get()) {
-                emitPinnedLog(EngineLogLevel.DEBUG, "command client disconnected ignored: stale epoch=$epoch")
+            val currentEpoch = clientEpoch.get()
+            // 旧 client（被主动替换/重连/停止）的回调直接忽略，不打印误导性的 disconnected 告警。
+            if (!CommandClientPolicy.isCurrent(epoch, currentEpoch)) {
+                Log.d(TAG, "stale command client disconnected ignored: epoch=$epoch current=$currentEpoch")
                 return
             }
-            if (stopping) return
-            if (!clientConnected) return
+            // 同一 epoch 的多个 stream 回调只处理一次：首个回调会把 clientConnected 置 false。
+            if (!CommandClientPolicy.shouldHandleDisconnect(epoch, currentEpoch, stopping, clientConnected)) return
             clientConnected = false
+            val safeMessage = LogRedactor.redact(message)
+            emitPinnedLog(EngineLogLevel.WARN, "command client disconnected: message=$safeMessage")
             scheduleReconnect(safeMessage)
         }
 
@@ -410,7 +417,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
                 val entry = messageList.next() ?: continue
                 entries += EngineLog(
                     level = EngineLogLevel.fromOrdinal(entry.getLevel()),
-                    message = LogRedactor.redact(entry.getMessage()),
+                    message = LogRedactor.redact(NetworkLogClassifier.classify(entry.getMessage())),
                     seq = logSeq.incrementAndGet(),
                     time = now,
                 )
@@ -646,7 +653,15 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             result.setAndroidPackageNames(StringListIterator(emptyList()))
             return result
         }
-        throw IllegalStateException("android: connection owner not found")
+        // 取不到 owner 时返回空 owner（userId=-1），不让 sing-box 每个连接都打
+        // "failed to search process" 错误；按应用规则对未知 owner 不命中（fail-closed）。
+        PersistentLog.append("DEBUG", "[owner] not found proto=$ipProtocol $sourceAddress:$sourcePort -> $destinationAddress:$destinationPort")
+        val result = ConnectionOwner()
+        result.setUserId(-1)
+        result.setUserName("")
+        result.setProcessPath("")
+        result.setAndroidPackageNames(StringListIterator(emptyList()))
+        return result
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {

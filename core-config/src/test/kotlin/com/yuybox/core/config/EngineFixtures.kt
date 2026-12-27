@@ -395,4 +395,55 @@ internal object EngineFixtures {
             availableRuleSets = setOf("geosite-cn", "geoip-cn"),
         )
     }
+    // ------------------------------------------------------------ 三内核「绕过大陆」：规则/DNS/默认出站语义
+
+    fun bypassCnScenario(bypassCn: Boolean = true, fakeIp: Boolean = false): ConfigRequest {
+        val node = profile(
+            id = "bypass-node",
+            type = Protocols.VLESS,
+            server = "example.com",
+            port = 443,
+            fields = mapOf(
+                FieldKeys.UUID to FAKE_UUID,
+                FieldKeys.TLS to "true",
+                FieldKeys.SNI to "edge.example.com",
+            ),
+            name = "Bypass Node",
+        )
+        val base = baseSettings()
+        return request(
+            profiles = listOf(node),
+            groups = emptyList(),
+            rules = emptyList(),
+            selected = node.id,
+            settings = base.copy(
+                routeMode = RouteMode.RULE,
+                bypassLan = true,
+                bypassCn = bypassCn,
+                dns = base.dns.copy(fakeIp = fakeIp),
+            ),
+            availableRuleSets = setOf("geosite-cn", "geoip-cn"),
+        )
+    }
+
+    fun globalRouteScenario(): ConfigRequest {
+        val node = profile(
+            id = "global-node",
+            type = Protocols.VLESS,
+            server = "example.com",
+            port = 443,
+            fields = mapOf(
+                FieldKeys.UUID to FAKE_UUID,
+                FieldKeys.TLS to "true",
+                FieldKeys.SNI to "edge.example.com",
+            ),
+            name = "Global Node",
+        )
+        return request(
+            profiles = listOf(node),
+            selected = node.id,
+            settings = baseSettings().copy(routeMode = RouteMode.GLOBAL),
+        )
+    }
+
 }

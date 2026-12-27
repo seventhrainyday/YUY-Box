@@ -312,6 +312,90 @@ class EngineGoldenTest {
         assertEquals("198.18.0.0/15", pools[0]["ipPool"]?.jsonPrimitive?.content)
     }
 
+    // ------------------------------------------------------------ 三内核绕过大陆（A 项）
+
+    @Test
+    fun goldenSingboxBypassCn() {
+        val result = generateSuccess(EngineFixtures.bypassCnScenario(), KernelEngine.SING_BOX)
+        assertCommon(result, KernelEngine.SING_BOX, ConfigFormat.SING_BOX_JSON)
+        val root = parseJson(result.content)
+        val rules = root["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val directTags = rules.filter { it["outbound"]?.jsonPrimitive?.content == "direct" }
+            .flatMap { r -> r["rule_set"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty() }
+        assertTrue("sing-box bypassCn 应使用 geosite-cn/geoip-cn .srs 直连规则，实际=$directTags", directTags.containsAll(listOf("geosite-cn", "geoip-cn")))
+        assertGolden("singbox", "bypass-cn", "json", result.content)
+        dumpSample("singbox", "bypass-cn", "json", result.content)
+    }
+
+    @Test
+    fun goldenMihomoBypassCn() {
+        val result = generateSuccess(EngineFixtures.bypassCnScenario(), KernelEngine.MIHOMO)
+        assertCommon(result, KernelEngine.MIHOMO, ConfigFormat.MIHOMO_YAML)
+        assertTrue("Mihomo bypassCn 应生成 GEOSITE,cn 直连", result.content.contains("GEOSITE,cn,DIRECT"))
+        assertTrue("Mihomo bypassCn 应生成 GEOIP,cn 直连", result.content.contains("GEOIP,cn,DIRECT,no-resolve"))
+        assertTrue("Mihomo 应使用离线 geodata-mode", result.content.contains("geodata-mode: true"))
+        assertTrue("Mihomo 绕过大陆不应再引用 .srs", !result.content.contains("geosite-cn.srs"))
+        assertGolden("mihomo", "bypass-cn", "yaml", result.content)
+        dumpSample("mihomo", "bypass-cn", "yaml", result.content)
+    }
+
+    @Test
+    fun goldenMihomoBypassCnWithFakeIpKeepsDnsDirect() {
+        val result = generateSuccess(EngineFixtures.bypassCnScenario(fakeIp = true), KernelEngine.MIHOMO)
+        assertTrue("FakeIP 开启时国内域名应进入 fake-ip-filter", result.content.contains("fake-ip-filter") && result.content.contains("geosite:cn"))
+        assertTrue("FakeIP 开启时国内域名 DNS 应走直连策略", result.content.contains("geosite:cn") && result.content.contains("nameserver-policy"))
+        assertTrue("Mihomo 应持久化 fakeip 映射", result.content.contains("store-fake-ip: true"))
+        assertTrue("FakeIP 开启时仍保留绕过大陆直连规则", result.content.contains("GEOSITE,cn,DIRECT"))
+    }
+
+    @Test
+    fun goldenXrayBypassCn() {
+        val result = generateSuccess(EngineFixtures.bypassCnScenario(), KernelEngine.XRAY)
+        assertCommon(result, KernelEngine.XRAY, ConfigFormat.XRAY_JSON)
+        val root = parseJson(result.content)
+        val rules = root["routing"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val geoSiteDirect = rules.any { r ->
+            r["outboundTag"]?.jsonPrimitive?.content == "direct" &&
+                r["domain"]?.jsonArray?.any { it.jsonPrimitive.content == "geosite:cn" } == true
+        }
+        val geoIpDirect = rules.any { r ->
+            r["outboundTag"]?.jsonPrimitive?.content == "direct" &&
+                r["ip"]?.jsonArray?.any { it.jsonPrimitive.content == "geoip:cn" } == true
+        }
+        assertTrue("Xray bypassCn 应生成 geosite:cn 直连", geoSiteDirect)
+        assertTrue("Xray bypassCn 应生成 geoip:cn 直连", geoIpDirect)
+        val dnsServers = root["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(
+            "Xray 国内域名 DNS 应走直连 DNS 服务器（geosite:cn）",
+            dnsServers.any { s -> s["domains"]?.jsonArray?.any { it.jsonPrimitive.content == "geosite:cn" } == true },
+        )
+        assertGolden("xray", "bypass-cn", "json", result.content)
+        dumpSample("xray", "bypass-cn", "json", result.content)
+    }
+
+    @Test
+    fun bypassCnOffEmitsNoGeoDirectRulesForAnyEngine() {
+        val req = EngineFixtures.bypassCnScenario(bypassCn = false)
+        val sb = (EngineConfigs.generate(req, KernelEngine.SING_BOX) as EngineConfigResult.Success).content
+        assertTrue("sing-box 关闭绕过大陆不应出现 geosite-cn 直连", !sb.contains("\"geosite-cn\""))
+        val mh = (EngineConfigs.generate(req, KernelEngine.MIHOMO) as EngineConfigResult.Success).content
+        assertTrue("Mihomo 关闭绕过大陆不应出现 GEOSITE,cn 规则", !mh.contains("GEOSITE,cn,DIRECT") && !mh.contains("GEOIP,cn,DIRECT"))
+        val xr = (EngineConfigs.generate(req, KernelEngine.XRAY) as EngineConfigResult.Success).content
+        assertTrue("Xray 关闭绕过大陆不应出现 geosite:cn/geoip:cn 规则", !xr.contains("geosite:cn") && !xr.contains("geoip:cn"))
+    }
+
+    @Test
+    fun mihomoGlobalModePinsSelectedNodeInExplicitGlobalGroup() {
+        val result = generateSuccess(EngineFixtures.globalRouteScenario(), KernelEngine.MIHOMO)
+        val yaml = (result as EngineConfigResult.Success).content
+        val nodeTag = result.profileTags.values.single()
+        assertTrue("GLOBAL 模式必须显式生成 GLOBAL 组：\n$yaml", yaml.contains("name: \"GLOBAL\""))
+        // GLOBAL 组 proxies 首项必须是选中的 finalTag，Mihomo 启动即选中，不留 GLOBAL 默认节点窗口。
+        val globalIdx = yaml.indexOf("name: \"GLOBAL\"")
+        val selectedIdx = yaml.indexOf("- \"$nodeTag\"", globalIdx)
+        assertTrue("GLOBAL 组首项应为选中节点 $nodeTag", selectedIdx > globalIdx)
+    }
+
     // ------------------------------------------------------------ 不支持组合：必须明确失败，不能静默生成
 
     private fun assertRejected(engine: KernelEngine) {

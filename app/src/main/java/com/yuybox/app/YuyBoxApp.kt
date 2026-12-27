@@ -54,6 +54,12 @@ class YuyBoxApp : Application() {
             ""
         }
         if (processName.endsWith(":restart")) return
+        if (processName.endsWith(":guard")) {
+            // 守卫 VPN 进程只需要日志（用于记录切换期间 fail-closed 状态），不做数据库/内核初始化。
+            PersistentLog.init(this)
+            PersistentLog.append("INFO", "[guard] YuyBoxApp(guard process) start")
+            return
+        }
         instance = this
         // 日志优先初始化：实时落盘 + Java 崩溃堆栈；必须在其它启动逻辑之前。
         PersistentLog.init(this)

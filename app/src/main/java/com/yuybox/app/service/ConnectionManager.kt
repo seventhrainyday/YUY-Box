@@ -18,6 +18,7 @@ import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.RuleSetKind
 import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
@@ -198,7 +199,7 @@ object ConnectionManager {
         // 兜底：本进程已加载其它内核时，启动服务前必须重启进程（同进程多 Go runtime 会崩溃）。
         if (EngineRegistry.requiresProcessRestart(outcome.engine)) {
             PersistentLog.append("INFO", "[ENGINE] startService blocked: loaded=${EngineRegistry.loadedEngine()?.wire} target=${outcome.engine.wire}; restarting process")
-            ProcessRestart.restartForEngineSwitch(app, wasConnected = true)
+            ProcessRestart.restartForEngineSwitch(app, wasConnected = true, vpnMode = outcome.settings.serviceMode == ServiceMode.VPN)
             return
         }
         val action = if (reload) YuyVpnService.ACTION_RELOAD else YuyVpnService.ACTION_START

@@ -68,6 +68,21 @@
             android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- 切内核防直连泄漏守卫 VPN（独立 :guard 进程，短暂黑洞 TUN，最长 30 秒）。 -->
+        <service
+            android:name=".service.GuardVpnService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:process=":guard">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="vpn_switch_guard" />
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".service.YuyVpnService"
             android:exported="false"

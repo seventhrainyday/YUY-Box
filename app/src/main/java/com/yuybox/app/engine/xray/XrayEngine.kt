@@ -3,6 +3,7 @@ package com.yuybox.app.engine.xray
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.Engine
 import com.yuybox.app.logging.EngineTrace
+import com.yuybox.app.logging.NetworkLogClassifier
 import com.yuybox.app.engine.EngineException
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
@@ -18,6 +19,8 @@ import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ServiceMode
+import java.io.File
+import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -124,6 +127,15 @@ class XrayEngine(
     @Volatile
     private var pollJob: Job? = null
 
+    @Volatile
+    private var logTailJob: Job? = null
+
+    @Volatile
+    private var accessOffset: Long = 0L
+
+    @Volatile
+    private var errorOffset: Long = 0L
+
     private fun emit(event: EngineEvent) {
         eventChannel.trySend(event)
     }
@@ -192,6 +204,7 @@ class XrayEngine(
                 // 立即采样一次基线，随后按 pollIntervalMs 周期查询。
                 pollStatsOnce()
                 startPollLoop()
+                startLogTail(session)
             }
         } catch (t: Throwable) {
             EngineTrace.error("xray", "start failed", "reason=${t.message ?: t.javaClass.name}")
@@ -259,6 +272,7 @@ class XrayEngine(
                 )
                 pollStatsOnce()
                 startPollLoop()
+                startLogTail(session)
             } catch (t: Throwable) {
                 // 保留 host/tunFd 供服务层 reload(oldSession) 恢复；JNI 当前未运行。
                 running = false
@@ -272,6 +286,8 @@ class XrayEngine(
     override suspend fun stop() {
         stopping = true
         EngineTrace.step("xray", "stop begin", "nativeRunning=$nativeRunning tunFd=$tunFd")
+        logTailJob?.cancel()
+        logTailJob = null
         running = false
         pollJob?.cancelAndJoin()
         pollJob = null
@@ -386,6 +402,76 @@ class XrayEngine(
                     ),
                 )
             }
+        }
+    }
+
+    /** 接入 Xray 原生 access/error 日志文件：连接、DNS、直连/代理命中（inbound >> outbound）实时进入落盘日志。 */
+    private fun startLogTail(session: EngineSession) {
+        if (logTailJob != null) return
+        val access = File(session.workingDir, "xray-access.log")
+        val error = File(session.workingDir, "xray-error.log")
+        // 从当前文件末尾开始，避免重载时重复回放旧日志；进程重启后文件保留但只追新行。
+        accessOffset = if (access.exists()) access.length() else 0L
+        errorOffset = if (error.exists()) error.length() else 0L
+        val dir = session.workingDir
+        logTailJob = scope.launch {
+            while (isActive && !stopping) {
+                delay(500L)
+                if (!running) continue
+                val entries = ArrayList<EngineLog>()
+                val now = System.currentTimeMillis()
+                try {
+                    readNewLines(File(dir, "xray-access.log"), accessOffset, now, EngineLogLevel.INFO, entries) { accessOffset = it }
+                    readNewLines(File(dir, "xray-error.log"), errorOffset, now, EngineLogLevel.WARN, entries) { errorOffset = it }
+                } catch (_: Throwable) {
+                    // 日志文件可能暂时不存在/被截断：下一轮重试，不影响内核。
+                }
+                if (entries.isNotEmpty()) emit(EngineEvent.Logs(entries))
+            }
+        }
+    }
+
+    private fun readNewLines(
+        file: File,
+        startOffset: Long,
+        now: Long,
+        defaultLevel: EngineLogLevel,
+        out: MutableList<EngineLog>,
+        onOffset: (Long) -> Unit,
+    ) {
+        if (!file.isFile) return
+        val length = file.length()
+        var offset = if (startOffset > length) 0L else startOffset
+        if (length <= offset) return
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(offset)
+            val bytes = ByteArray((length - offset).coerceAtMost(256 * 1024L).toInt())
+            val read = raf.read(bytes)
+            if (read <= 0) return
+            var end = read
+            // 只消费完整行，最后未换行的部分留到下一轮继续读（不移动偏移）。
+            val lastNl = bytes.indexOfLast { it == '\n'.code.toByte() }
+            if (lastNl < 0) return
+            end = lastNl + 1
+            val text = String(bytes, 0, end, Charsets.UTF_8)
+            for (line in text.split('\n')) {
+                val trimmed = line.trimEnd('\r')
+                if (trimmed.isBlank()) continue
+                val level = if (defaultLevel == EngineLogLevel.WARN && trimmed.contains("ERROR", ignoreCase = true)) {
+                    EngineLogLevel.ERROR
+                } else {
+                    defaultLevel
+                }
+                out += EngineLog(
+                    level = level,
+                    message = LogRedactor.redact(NetworkLogClassifier.classify(trimmed)),
+                    seq = logSeq.incrementAndGet(),
+                    time = now,
+                    pinned = false,
+                )
+            }
+            offset += end
+            onOffset(offset)
         }
     }
 

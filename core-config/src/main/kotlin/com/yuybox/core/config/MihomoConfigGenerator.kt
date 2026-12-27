@@ -610,6 +610,21 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             } else finalTag = tag
         }
 
+        // GLOBAL 模式：显式生成 GLOBAL 选择组并把 finalTag 放首位，保证流量进来前就选中目标节点，
+        // 不依赖引擎启动后通过 Clash API 第二次切换（避免先落到默认节点再切换的窗口）。
+        if (settings.routeMode == RouteMode.GLOBAL && finalTag.isNotBlank() && finalTag != "DIRECT") {
+            val names = LinkedHashSet<String>()
+            names += finalTag
+            for (proxy in proxies) {
+                (proxy["name"] as? String)?.takeIf { it.isNotBlank() }?.let { names += it }
+            }
+            proxyGroups.add(0, linkedMapOf(
+                "name" to "GLOBAL",
+                "type" to "select",
+                "proxies" to names.toList(),
+            ))
+        }
+
         // 规则
         val ruleLines = ArrayList<String>()
         fun resolveTarget(ref: String, path: String): String? {
@@ -652,6 +667,12 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             for (cidr in PRIVATE_IPV4) ruleLines += "IP-CIDR,$cidr,DIRECT,no-resolve"
             if (settings.ipv6Mode != Ipv6Mode.DISABLED) for (cidr in PRIVATE_IPV6) ruleLines += "IP-CIDR6,$cidr,DIRECT,no-resolve"
         }
+        // 绕过大陆：Mihomo 使用内置离线 geodata（geosite.dat/geoip.dat），不读取 sing-box .srs。
+        // 顺序：LAN 直连（上方） → GEOSITE,cn → GEOIP,cn → 用户规则 → MATCH 选中节点。
+        if (isRule && settings.bypassCn) {
+            ruleLines += "GEOSITE,cn,DIRECT"
+            ruleLines += "GEOIP,cn,DIRECT,no-resolve"
+        }
         if (isRule) {
             for ((index, rule) in rules.withIndex()) {
                 if (!rule.enabled) continue
@@ -673,9 +694,6 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     RuleType.UID -> "UID"
                     RuleType.INBOUND -> "IN-TYPE"
                 }
-                if (rule.type == RuleType.GEOSITE || rule.type == RuleType.GEOIP) {
-                    warn("GEODATA_REQUIRED", path, "Mihomo ${type} 规则需要 geodata 数据库，请确认 home 目录存在 geosite.dat/geoip.dat（或 Country.mmdb）")
-                }
                 for (value in values) {
                     val v = if (rule.type == RuleType.INBOUND) {
                         when (value) {
@@ -688,9 +706,6 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     if (rule.invert) ruleLines += "NOT,(($body)),$target" else ruleLines += "$body,$target"
                 }
             }
-        }
-        if (isRule && settings.bypassCn) {
-            err("RULESET_MISSING", "settings.bypassCn", "Mihomo 不读取 sing-box 的 .srs 规则集，「绕过大陆」无法生成", "关闭绕过大陆，或改用 sing-box")
         }
         if (finalTag.isNotBlank()) ruleLines += "MATCH,$finalTag"
 
@@ -747,12 +762,26 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             }
             for (key in keys) policy[key] = servers
         }
+        if (isRule && settings.bypassCn) {
+            if (directList.isEmpty()) {
+                err("UNSUPPORTED_DNS", "settings.bypassCn", "绕过大陆需要可用的直连 DNS 来解析国内域名，当前直连 DNS 为空", "配置直连 DNS 或关闭绕过大陆")
+            } else {
+                // 国内域名走直连 DNS，和 GEOSITE,cn,DIRECT 的路由保持一致，避免 DNS 走代理泄漏。
+                policy["geosite:cn"] = directList
+            }
+        }
         val dnsEnabled = remoteList.isNotEmpty() || directList.isNotEmpty()
         val dnsMap: Map<String, Any?>? = if (!dnsEnabled) null else LinkedHashMap<String, Any?>().apply {
             put("enable", true)
             put("ipv6", settings.ipv6Mode != Ipv6Mode.DISABLED)
             put("enhanced-mode", if (dns.fakeIp) "fake-ip" else "redir-host")
-            if (dns.fakeIp) put("fake-ip-range", "198.18.0.0/15")
+            if (dns.fakeIp) {
+                put("fake-ip-range", "198.18.0.0/15")
+                if (isRule && settings.bypassCn) {
+                    // 国内域名不分配 FakeIP，走直连 DNS 解析；与 GEOSITE,cn,DIRECT 语义一致。
+                    put("fake-ip-filter", listOf("geosite:cn"))
+                }
+            }
             val finalServers = when (dns.finalTarget) {
                 DnsTarget.REMOTE -> remoteList
                 DnsTarget.DIRECT -> directList
@@ -780,6 +809,13 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             else -> if (settings.logLevel.wire == "debug") "debug" else if (settings.logLevel.wire == "error") "error" else "info"
         }
         root["ipv6"] = settings.ipv6Mode != Ipv6Mode.DISABLED
+        // geodata-mode:true -> GEOIP 规则使用随包 geoip.dat，而不是运行时下载/缺失的 MMDB。
+        root["geodata-mode"] = true
+        // 持久化 FakeIP 映射（缓存文件在 homeDir/cache.db），重启/重载后旧 fakeip 连接可恢复。
+        root["profile"] = linkedMapOf<String, Any?>(
+            "store-selected" to false,
+            "store-fake-ip" to (settings.dns.fakeIp && !isDirect),
+        )
         if (settings.localMixedEnabled) {
             root["mixed-port"] = settings.localSocksPort
             if (settings.lanShareEnabled) {

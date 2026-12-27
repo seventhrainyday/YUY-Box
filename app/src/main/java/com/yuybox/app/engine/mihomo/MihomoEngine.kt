@@ -2,6 +2,7 @@ package com.yuybox.app.engine.mihomo
 
 import com.yuybox.app.engine.Engine
 import com.yuybox.app.logging.EngineTrace
+import com.yuybox.app.logging.NetworkLogClassifier
 import com.yuybox.app.engine.EngineDelay
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
@@ -163,7 +164,7 @@ class MihomoEngine internal constructor(
                 EngineTrace.step("mihomo", "start ok", "tunFd=$tunFd")
             } catch (t: Throwable) {
                 EngineTrace.error("mihomo", "start failed", "reason=${t.message ?: t.javaClass.name}")
-                stopKernelOnly()
+                stopKernelOnly(closeTun = true)
                 this@MihomoEngine.host = null
                 this@MihomoEngine.session = null
                 throw t
@@ -174,37 +175,53 @@ class MihomoEngine internal constructor(
     /**
      * 同内核 reload。
      *
-     * 已知限制（明确标注，未冒充无感热重载）：Mihomo v1.19.0 的 cmfa 构建禁用 Clash API
-     * `/configs`、`/restart`，当前 JNI 只暴露 start/stop，因此 reload 只能 stop→start：
-     * 旧内核与 TUN 会短暂关闭，期间新连接可能失败（存在短暂直连窗口，不会把流量错误
-     * 转发给其他节点）。后续方案：在 mihomo-jni 增加 `reload()` 调用 `hub.Parse` 做
-     * 进程内热更新并复用同一 TUN fd；在实现前由服务层回滚/重试兜底，并在日志中提示。
+     * Mihomo v1.19.0 cmfa 构建禁用 Clash API `/configs`、`/restart`，JNI 只暴露 start/stop，
+     * 因此仍是 stop→start；但 **VPN 模式下保留原有 TUN fd**：VpnService 不被关闭/重建，
+     * 新内核启动前 TUN 仍在，新连接被丢弃/失败而不会绕过 TUN 直连（失败允许、直连禁止）。
+     * 若切到非 VPN 模式才关闭 TUN；启动失败时用同一 fd 恢复旧配置，恢复失败由服务层回滚。
      */
     override suspend fun reload(session: EngineSession) {
         val old = this.session ?: throw IllegalStateException("Mihomo 引擎尚未启动")
-        EngineTrace.step("mihomo", "reload begin", "oldFd=$tunFd")
+        val oldFd = tunFd
+        val oldNeedsTun = old.settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN
+        val newNeedsTun = session.settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN
+        EngineTrace.step("mihomo", "reload begin", "oldFd=$oldFd oldVpn=$oldNeedsTun newVpn=$newNeedsTun")
         withContext(Dispatchers.IO) {
             emitPinned(
                 EngineLogLevel.WARN,
-                "Mihomo reload 采用 stop→start（cmfa 构建禁用 Clash API 热重载），TUN 会短暂关闭；新连接请重试",
+                if (oldFd > 0 && newNeedsTun) {
+                    "Mihomo reload 采用 stop→start（cmfa 构建禁用 Clash API 热重载）；保留 TUN fd，TUN 短暂无内核（新连接失败/丢弃，不直连）"
+                } else {
+                    "Mihomo reload 采用 stop→start（cmfa 构建禁用 Clash API 热重载），TUN 会短暂关闭；新连接请重试"
+                },
             )
-            stopKernelOnly()
+            val keepTun = oldFd > 0 && newNeedsTun
+            if (!keepTun && oldFd > 0) {
+                // 切到非 VPN：有意关闭 TUN。
+                stopKernelOnly(closeTun = true)
+            } else {
+                // VPN→VPN：保留 TUN；stop 只停内核与遥测，不关闭 VpnService TUN。
+                stopKernelOnly(closeTun = false)
+            }
+            val reusedFd = if (keepTun) oldFd else 0
             try {
                 this@MihomoEngine.session = session
                 this@MihomoEngine.settings = session.settings
                 this@MihomoEngine.groupTags = session.groupTags.values.toSet()
-                startKernel(session)
+                startKernel(session, reuseTunFd = reusedFd)
             } catch (t: Throwable) {
                 val newFailure = t.message ?: t.javaClass.simpleName
-                stopKernelOnly()
-                // 新配置失败：恢复旧会话，避免隧道丢失；恢复失败则向上抛出，由服务决定后续处理。
+                val fdStillOpen = tunFd
+                stopKernelOnly(closeTun = false)
+                // 新配置失败：恢复旧会话，避免隧道丢失；VPN 模式下尽量复用仍打开的 TUN fd。
                 try {
                     this@MihomoEngine.session = old
                     this@MihomoEngine.settings = old.settings
                     this@MihomoEngine.groupTags = old.groupTags.values.toSet()
-                    startKernel(old)
+                    val restoreReuse = if (oldNeedsTun && fdStillOpen > 0) fdStillOpen else 0
+                    startKernel(old, reuseTunFd = restoreReuse)
                 } catch (restore: Throwable) {
-                    stopKernelOnly()
+                    stopKernelOnly(closeTun = true)
                     this@MihomoEngine.session = null
                     throw IllegalStateException(
                         "Mihomo 重载失败：$newFailure；旧配置恢复失败：${restore.message ?: restore.javaClass.simpleName}",
@@ -221,7 +238,7 @@ class MihomoEngine internal constructor(
         stopping = true
         EngineTrace.step("mihomo", "stop begin", "first=$first")
         if (first) {
-            withContext(Dispatchers.IO) { stopKernelOnly() }
+            withContext(Dispatchers.IO) { stopKernelOnly(closeTun = true) }
             EngineTrace.step("mihomo", "stop ok")
         }
         host = null
@@ -296,12 +313,13 @@ class MihomoEngine internal constructor(
 
     // ===================== 内核会话 =====================
 
-    private fun startKernel(newSession: EngineSession) {
+    private fun startKernel(newSession: EngineSession, reuseTunFd: Int = 0) {
         val engineHost = host ?: throw IllegalStateException("Mihomo 引擎尚未附加 EngineHost")
         val tunRequest = MihomoSession.buildTunRequest(newSession.settings)
-        val fd = if (tunRequest != null) engineHost.openTun(tunRequest) else 0
+        val reuse = reuseTunFd > 0 && tunRequest != null
+        val fd = if (reuse) reuseTunFd else if (tunRequest != null) engineHost.openTun(tunRequest) else 0
         tunFd = fd
-        EngineTrace.step("mihomo", "openTun done", "fd=$fd")
+        EngineTrace.step("mihomo", if (reuse) "reuseTun" else "openTun done", "fd=$fd")
         if (tunRequest != null && fd <= 0) {
             throw IllegalStateException("Mihomo 创建 TUN 失败（fd=$fd）")
         }
@@ -313,8 +331,10 @@ class MihomoEngine internal constructor(
         EngineTrace.step("mihomo", "native start after", "error=${error ?: "null"}")
         if (!error.isNullOrBlank()) {
             runCatching { bridge.stop() }
-            if (fd > 0) runCatching { engineHost.closeTun() }
-            tunFd = 0
+            if (!reuse) {
+                if (tunRequest != null && fd > 0) runCatching { engineHost.closeTun() }
+                tunFd = 0
+            }
             throw IllegalStateException("Mihomo 启动失败：${error.trim()}")
         }
         val api = apiFactory(controller.baseUrl, controller.secret)
@@ -333,6 +353,11 @@ class MihomoEngine internal constructor(
                 throw IllegalStateException("Mihomo GLOBAL 模式选择出站失败：$finalTag", t)
             }
             emitPinned(EngineLogLevel.INFO, "Mihomo GLOBAL 模式已落地选中出站：$finalTag")
+        } else {
+            emitPinned(
+                EngineLogLevel.INFO,
+                "Mihomo 规则/直连模式已生效：mode=${if (newSession.config.contains(Regex("(?m)^\\s*mode\\s*:\\s*[\"']?direct"))) "direct" else "rule"} finalTag=${newSession.finalTag.ifBlank { "DIRECT" }}",
+            )
         }
         emit(EngineEvent.LogsCleared)
         MihomoSession.findTunInterfaceName()?.let { name -> emit(EngineEvent.TunRegistered(name)) }
@@ -363,8 +388,8 @@ class MihomoEngine internal constructor(
         )
     }
 
-    private suspend fun stopKernelOnly() {
-        EngineTrace.step("mihomo", "stopKernelOnly begin", "tunFd=$tunFd")
+    private suspend fun stopKernelOnly(closeTun: Boolean = true) {
+        EngineTrace.step("mihomo", "stopKernelOnly begin", "tunFd=$tunFd closeTun=$closeTun")
         val job = telemetryJob
         telemetryJob = null
         job?.cancel()
@@ -381,12 +406,12 @@ class MihomoEngine internal constructor(
         }
         EngineTrace.step("mihomo", "native stop after", "error=${stopError ?: "null"}")
         val engineHost = host
-        if (tunFd > 0) {
+        if (closeTun && tunFd > 0) {
             EngineTrace.step("mihomo", "closeTun before", "tunFd=$tunFd")
             runCatching { engineHost?.closeTun() }
             EngineTrace.step("mihomo", "closeTun after")
+            tunFd = 0
         }
-        tunFd = 0
         controllerAddress = ""
         lastUploadBps = 0L
         lastDownloadBps = 0L
@@ -442,7 +467,7 @@ class MihomoEngine internal constructor(
                             listOf(
                                 EngineLog(
                                     level = ClashApiParser.engineLogLevel(parsed.type),
-                                    message = LogRedactor.redact(parsed.payload),
+                                    message = LogRedactor.redact(NetworkLogClassifier.classify(parsed.payload)),
                                     seq = logSeq.incrementAndGet(),
                                     time = System.currentTimeMillis(),
                                 ),

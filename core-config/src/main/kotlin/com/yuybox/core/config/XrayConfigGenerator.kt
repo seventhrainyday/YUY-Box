@@ -834,6 +834,21 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 }
             }
         }
+        // 内置规则顺序：私有/局域网直连 → geosite:cn 直连 → geoip:cn 直连 → 用户规则 → MATCH 选中节点。
+        if (!isDirect && settings.bypassLan) {
+            val cidrs = PRIVATE_IPV4 + if (settings.ipv6Mode != Ipv6Mode.DISABLED) PRIVATE_IPV6 else emptyList()
+            routeRules += ruleObj({
+                putJsonArray("ip") { cidrs.forEach { add(JsonPrimitive(it)) } }
+            }, outboundTag = "direct", balancerTag = null)
+        }
+        if (isRule && settings.bypassCn) {
+            routeRules += ruleObj({
+                putJsonArray("domain") { add(JsonPrimitive("geosite:cn")) }
+            }, outboundTag = "direct", balancerTag = null)
+            routeRules += ruleObj({
+                putJsonArray("ip") { add(JsonPrimitive("geoip:cn")) }
+            }, outboundTag = "direct", balancerTag = null)
+        }
         if (isRule) {
             val enabledRules = rules.withIndex().filter { it.value.enabled }
                 .sortedWith(compareBy({ it.value.sortOrder }, { it.index }))
@@ -876,9 +891,11 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     RuleType.INBOUND -> {
                         { putJsonArray("inboundTag") { values.forEach { add(JsonPrimitive(it)) } } }
                     }
-                    RuleType.GEOSITE, RuleType.GEOIP -> {
-                        err("UNSUPPORTED_RULE", "$path.value", "Xray 需要 geo 数据文件（GEOSITE/GEOIP），当前未打包", "改用域名/IP 规则或切换到 sing-box/Mihomo")
-                        null
+                    RuleType.GEOSITE -> {
+                        { putJsonArray("domain") { values.forEach { add(JsonPrimitive("geosite:$it")) } } }
+                    }
+                    RuleType.GEOIP -> {
+                        { putJsonArray("ip") { values.forEach { add(JsonPrimitive("geoip:$it")) } } }
                     }
                     RuleType.PACKAGE, RuleType.UID -> {
                         err("UNSUPPORTED_RULE", "$path.type", "Xray 不支持按应用包名/UID 路由", "分应用 VPN 请在设置中启用；或改用其他内核")
@@ -888,15 +905,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 if (condition == null) continue
                 routeRules += ruleObj(condition, outboundTag = if (balancerTag != null) null else outboundTag, balancerTag = balancerTag)
             }
-        }
-        if (!isDirect && settings.bypassLan) {
-            val cidrs = PRIVATE_IPV4 + if (settings.ipv6Mode != Ipv6Mode.DISABLED) PRIVATE_IPV6 else emptyList()
-            routeRules += ruleObj({
-                putJsonArray("ip") { cidrs.forEach { add(JsonPrimitive(it)) } }
-            }, outboundTag = "direct", balancerTag = null)
-        }
-        if (isRule && settings.bypassCn) {
-            err("RULESET_MISSING", "settings.bypassCn", "Xray 不支持 sing-box 的 .srs 规则集，「绕过大陆」无法生成", "关闭绕过大陆，或改用 sing-box/Mihomo")
         }
         if (finalTag.isNotBlank()) {
             routeRules += ruleObj({ put("network", "tcp,udp") }, outboundTag = if (finalIsBalancer) null else finalTag, balancerTag = if (finalIsBalancer) finalTag else null)
@@ -956,8 +964,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                             err("INVALID_RULE", "$path.value", "规则集名称非法", "检查 DNS 规则")
                             emptyList()
                         } else {
-                            err("UNSUPPORTED_RULE", "$path.value", "Xray DNS 的 GEOSITE 需要 geo 数据文件，当前未打包", "改用普通域名规则或切换内核")
-                            emptyList()
+                            values.map { "geosite:$it" }
                         }
                     }
                 }
@@ -965,6 +972,13 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     DnsTarget.REMOTE -> remoteDomainRules += mapped
                     DnsTarget.DIRECT -> directDomainRules += mapped
                     DnsTarget.REJECT -> err("UNSUPPORTED_DNS_RULE", path, "Xray DNS 不支持 REJECT 目标", "改用其他目标或内核")
+                }
+            }
+            if (isRule && settings.bypassCn) {
+                if (settings.dns.direct.host.isBlank()) {
+                    err("UNSUPPORTED_DNS", "settings.bypassCn", "绕过大陆需要可用的直连 DNS（dns.direct）来解析国内域名", "配置直连 DNS 或关闭绕过大陆")
+                } else {
+                    directDomainRules += "geosite:cn"
                 }
             }
             val fakeIp = settings.dns.fakeIp
@@ -1082,7 +1096,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         val root = buildJsonObject {
             putJsonObject("log") {
                 put("loglevel", logLevel)
-                put("access", "none")
+                put("access", "${request.workingDir.trimEnd('/')}/xray-access.log")
                 put("error", "${request.workingDir.trimEnd('/')}/xray-error.log")
             }
             put("dns", dnsObj)

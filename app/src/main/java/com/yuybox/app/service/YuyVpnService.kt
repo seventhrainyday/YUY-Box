@@ -24,6 +24,7 @@ import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.DefaultInterfaceListener
 import com.yuybox.app.engine.Engine
 import com.yuybox.app.logging.EngineTrace
+import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLogSeqGate
@@ -339,6 +340,8 @@ class YuyVpnService : VpnService(), EngineHost {
             foregroundStarted = true
             notifyStatusNow()
             serviceLog(ServiceState.LEVEL_INFO, "tunnel started: tun=${tunnelNameNow()}, ${ServiceState.engineTag()}")
+            // 新引擎 VPN 已建立：清理切换期间的守卫 VPN（系统替换后通常已 onRevoke，这里兜底停止进程/通知）。
+            GuardVpnService.stop(this@YuyVpnService)
         } catch (t: Throwable) {
             Log.e(TAG, "start session failed: ${t.javaClass.simpleName}", t)
             onSessionFailure(humanizeError(t))
@@ -369,6 +372,16 @@ class YuyVpnService : VpnService(), EngineHost {
         val engineTrace = "service"
         EngineTrace.step(engineTrace, "startEngine begin", "engine=${meta.engine.wire} source=$source status=${ServiceState.status.value}")
         stopEngineInternal()
+        if (meta.engine == com.yuybox.core.model.KernelEngine.MIHOMO || meta.engine == com.yuybox.core.model.KernelEngine.XRAY) {
+            EngineTrace.step(engineTrace, "geodata ensure before", "engine=${meta.engine.wire}")
+            try {
+                com.yuybox.app.system.GeoDataProvisioner.ensure(applicationContext)
+                EngineTrace.step(engineTrace, "geodata ensure ok", "engine=${meta.engine.wire}")
+            } catch (t: Throwable) {
+                EngineTrace.error(engineTrace, "geodata ensure failed", "reason=${t.message ?: t.javaClass.name}")
+                throw t
+            }
+        }
         EngineTrace.step(engineTrace, "ensureInitialized before create", "engine=${meta.engine.wire}")
         try {
             com.yuybox.app.engine.EngineStartup.ensureForStart(meta.engine, this)
@@ -390,6 +403,7 @@ class YuyVpnService : VpnService(), EngineHost {
         try {
             engine.start(buildEngineSession(config, settings, meta), this@YuyVpnService)
             EngineTrace.step(engineTrace, "engine.start ok", "engine=${meta.engine.wire}")
+            serviceLog(ServiceState.LEVEL_INFO, ipv6ModeLogLine(settings))
         } catch (t: Throwable) {
             EngineTrace.error(engineTrace, "engine.start failed", "engine=${meta.engine.wire} reason=${t.message ?: t.javaClass.name}")
             throw t
@@ -510,6 +524,7 @@ class YuyVpnService : VpnService(), EngineHost {
             val newSession = buildEngineSession(newConfig, settings, meta)
             try {
                 engine.reload(newSession)
+                serviceLog(ServiceState.LEVEL_INFO, ipv6ModeLogLine(settings))
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
                 currentMeta = meta
@@ -686,6 +701,16 @@ class YuyVpnService : VpnService(), EngineHost {
         }
     }
 
+    /** IPv6 模式启动日志：关闭时明确是用户设置，不是静默屏蔽 AAAA。 */
+    private fun ipv6ModeLogLine(settings: AppSettings): String = when (settings.ipv6Mode) {
+        com.yuybox.core.model.Ipv6Mode.DISABLED ->
+            "IPv6 mode=disabled by setting: TUN IPv6 disabled; AAAA queries return empty NOERROR (user-selected, not silent)"
+        com.yuybox.core.model.Ipv6Mode.ENABLED ->
+            "IPv6 mode=enabled by setting: TUN IPv6 address/routes enabled; AAAA resolved normally"
+        com.yuybox.core.model.Ipv6Mode.PROXY_ONLY ->
+            "IPv6 mode=proxy-only by setting: public IPv6 proxied, LAN IPv6 bypassed"
+    }
+
     private fun humanizeError(t: Throwable): String {
         val raw = LogRedactor.redact(t.message ?: t.javaClass.simpleName)
         val lower = raw.lowercase()
@@ -810,11 +835,22 @@ class YuyVpnService : VpnService(), EngineHost {
     ): SocketOwner? {
         // Android 9 及以下没有 getConnectionOwnerUid：返回 null，由 sing-box 引擎走 libbox 自带实现。
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        val uid = connectivity.getConnectionOwnerUid(
-            ipProtocol,
-            InetSocketAddress(sourceAddress, sourcePort),
-            InetSocketAddress(destinationAddress, destinationPort),
-        )
+        var uid = runCatching {
+            connectivity.getConnectionOwnerUid(
+                ipProtocol,
+                InetSocketAddress(sourceAddress, sourcePort),
+                InetSocketAddress(destinationAddress, destinationPort),
+            )
+        }.getOrDefault(android.os.Process.INVALID_UID)
+        if (uid == android.os.Process.INVALID_UID) {
+            // Android 10+ getConnectionOwnerUid 对部分 TCP/UDP（尤其 TUN 源地址/非连接 UDP）返回无效；
+            // best-effort procfs 回退，成功时把 package 返回给 sing-box 的 PACKAGE/UID 路由。
+            uid = com.yuybox.app.util.ProcFsSocketOwner.findUid(ipProtocol, sourceAddress, sourcePort, destinationAddress, destinationPort)
+                ?: android.os.Process.INVALID_UID
+            if (uid != android.os.Process.INVALID_UID) {
+                PersistentLog.append("DEBUG", "[owner] procfs fallback matched uid=$uid proto=$ipProtocol $sourceAddress:$sourcePort -> $destinationAddress:$destinationPort")
+            }
+        }
         if (uid == android.os.Process.INVALID_UID) return null
         val packages = runCatching { packageManager.getPackagesForUid(uid)?.toList().orEmpty() }
             .getOrDefault(emptyList())
