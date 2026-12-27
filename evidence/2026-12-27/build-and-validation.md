@@ -170,3 +170,15 @@
 
 - 归档任何测试/构建原始日志前，先移除 SSH/连接提示中的开发主机 IP、端口、用户名、密钥路径与凭据字段（例如 `Warning: Permanently added '[host]:port'` 行）；`clean-clone-post-108.txt` 首行主机 IP+端口已删除。
 - 本仓库 evidence 只保存已脱敏结果；删除工作树行不等于清除 git 历史。
+
+## 14. 1.0.9：自动恢复、详细通知、新图标、Xray 应用层 URL 测速（真机待用户验收）
+
+- **干净 clone 验证 commit**：`aca2d9ff50cbc786314b9eece92060b6288080df`（分支 `fix/1.0.9`，新目录 `/workspace/clean109`；构建前后 `git status --porcelain`=0；复制三个被 gitignore 的 AAR 与 local.properties）。强制 `--no-build-cache --rerun-tasks`；`BUILD SUCCESSFUL in 9m 8s`（97 tasks executed）。
+- **全量单测 540 项**：core-link 104 / core-config 173（含 1 个门控 skip）/ core-backup 50 / app 213；0 failures / 0 errors / 1 skipped。原始日志 `evidence/2026-12-27/clean-clone-test-build-109.log`，验证输出 `clean-clone-post-109.txt`。
+- **签名 Release 1.0.9 / versionCode 10009（三 ABI）**：arm64-v8a 64,135,699 bytes（SHA256 `da672a0cd1e6ea4e6e1e99042096fb4cb2ef0c0619b7cb6982fdca1759b93274`）、armeabi-v7a 64,962,369 bytes（`1ccd898d5ef89a3a5975e520d2b7083bb78c484bf62effe28d00f8beaf856213`）、x86_64 68,117,792 bytes（`2baf25fc239350ef5eedee984fed46c59e3052a779d176c8b3f92575129e5031`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.9-arm64-v8a-release.apk`（手机 SHA 已核对）。
+- **官方解析（干净 clone）**：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境）；报告 `evidence/2026-12-27/kernel-config-validate-1.0.9.txt`。1.0.9 未改动配置生成器/DNS/FakeIP 逻辑，golden 与 1.0.8 一致。
+- **代码变更范围（相对 1.0.8）**：自动恢复/守卫交接（ProcessRestart、EngineRestartActivity、YuyVpnService、GuardVpnService、MainActivity、MainViewModel、RestoreHandoffPolicy+测试）；详细通知（YuyNotifications+ServiceState 状态源+YuyVpnService 切模式 action+测试）；图标资源（docs/assets/icon-1024.png、drawable-*/ic_launcher_foreground.png、ic_launcher_monochrome.png、drawable/ic_launcher_background.xml、mipmap-*/ic_launcher*.png、ic_stat_yuy.xml、ic_tile.xml、README 顶部）；Xray 应用层 URL 测速（XrayAppUrlTester、XrayEngine.urlTest、MainViewModel 错误/文案、Profiles/Dashboard 应用层标注+测试）。未改配置生成/DNS/FakeIP。
+- **上一轮清理**：`clean-clone-post-108.txt` 首行开发主机 IP+端口已删除；新增归档先脱敏规则；ACCEPTANCE 三处“1.0.8 未重跑 golden/官方解析”对齐为实际重跑结果。历史版本计数保留原值（231/410/421/433/452）；1.0.8 为 526；1.0.9 为 540。
+- **1.0.8 真机手动证据（用户设备，2026-12-28，导出日志未入库）**：手动连接后三核数据面可通（sing-box 全局/规则/直连+绕过大陆开、Mihomo 直连/规则/全局+绕过大陆开、Xray 全局均验证国外走节点/国内直走本机出口；具体节点/本地出口 IP 不写入证据）。两次切内核（01:49:12 Xray→Mihomo，02:10:56 Mihomo→Xray）日志显示：新进程已启动、守卫 VPN `still blocking after timeout`、主窗口未回前台、无 `startEngine begin`，手动打开 App 后才 `startEngine`/恢复；根因即 1.0.8 自动连接只在 `MainActivity.onCreate` 且被 `savedInstanceState==null` 门槛挡住，已由 1.0.9 修复。
+- **真机待用户验收**：ACCEPTANCE 3.11 全部 `待用户真机验收`（6 次连续切内核自动恢复/10 秒内有网/窗口自动回前台/单卡片/无直连/日志每次 startEngine 且无 guard still blocking 超时；守卫失败通知重试；通知三核详细内容/按钮/锁屏/渠道；新图标桌面/抽屉/最近任务/应用列表/通知小图标/圆形遮罩/主题；Xray URL 测速真实延迟进历史+断开明确失败+链式端到端+单测不回退；1.0.8→1.0.9 覆盖安装）。本环境 `mcp__phone__android_shell` 返回 disabled，无法自动覆盖安装；**1.0.9 没有任何真机通过证据**。
+

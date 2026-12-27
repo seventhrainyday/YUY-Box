@@ -282,3 +282,21 @@
 - **1.0.8 签名 Release APK（干净 clone）**：versionName 1.0.8 / versionCode 10008；arm64 63,371,943 bytes（SHA256 `69966bbe370ed6ba593b96f199aab122016785abf10070630e65de4ab862ca5a`）、armv7 64,198,613（`f41e388d048752c49e8031d314fedf2ecac7055bffd0eb2cde2f9eb2f904efa5`）、x86_64 67,354,036（`0669368e15b49c5f16c88c8df5208315af0eaf1402204016d35d7caf484f4c8a`）；apksigner v2 通过；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`。官方解析 13 PASS / 1 FAIL（旧 multi-protocol.json 缺 cronet 环境库）；1.0.8 AAR 沿用既有三内核 AAR，未重新构建；覆盖安装未验证。
 - **真机**：`ACCEPTANCE.md` 3.10 的 18 格（三内核 × 冷启动/绕过大陆开与关/国内直连与国外代理/DNS 不泄漏/UDP/按应用路由）与守卫 abort/超时、Xray `accepted`、sing-box 零 `invalid argument`、断网无 geodata 下载等补充项全部标为 `待用户真机验收`；**当前没有任何 1.0.8 真机通过证据**。
 - **文档脱敏**：全仓非二进制文本扫描未发现开发主机 IP/SSH 端口/`root@`/`sshpass`/实际 `storePass`、`keyPass` 值；历史出口 IP、第三方域名、本地 devsh 路径已脱敏/删除。删除工作树行不等于清除 git 历史。
+
+## 2026-12-28 1.0.9：切内核自动恢复、详细通知、新图标、Xray 应用层 URL 测速（真机待用户验收）
+
+> 分支 `fix/1.0.9`（从 1.0.8 文档提交 `9366834` 分出）；干净 clone 验证代码 commit `aca2d9f`；无真机通过证据。1.0.8 真机手动证据：三核手动连接后数据面可通，但两次切内核新进程已启动、守卫 VPN 持续黑洞、主窗口未回前台，手动打开 App 才 `startEngine`（日志时间 2026-12-28 01:49/01:53 与 02:10/02:12）——作为 1.0.9 根因修复输入。
+
+### 1.0.9 修复摘要
+- **自动恢复解耦**：`EngineRestartActivity` 确认旧进程退出后直接启 `YuyVpnService ACTION_START`（带目标引擎/切换前连接状态），不依赖 `MainActivity` 创建；服务先置 STARTING、校验 active meta 目标、成功启动/热重载才写 started/撤守卫；失败写 failed 并保留守卫+通知（内容点开 App、按钮重试）；主窗口以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 拉起，失败不影响已恢复连接；`MainActivity` 不再要求 `savedInstanceState==null` 消费自动重连标记；`MainViewModel` 延迟 1.2s 才判 guard blocking 误报；ACTION_START 幂等（sessionMutex+hash+状态），`RestoreHandoffPolicyTest`。
+- **详细通知**：节点标题、速度、展开总量/内核·路由·绕过大陆·时长（chronometer）/错误；断开+切换模式（build/persist/requestReload，失败回滚/展示原因）+重试；守卫阻断提示；STOPPED 无通知；私密锁屏+publicVersion；LOW；`YuyNotificationsTest`。
+- **图标**：`docs/assets/icon-1024.png` 原图；adaptive 前景 80dp 安全区、蓝紫渐变背景、round、mipmap mdpi~xxxhdpi、monochrome 剪影、通知/快捷方式盒+Y 单色、README 顶部；默认 splash 随 launcher 更新。
+- **Xray URL 测速**：应用层 HEAD 经本地 mixed 入口（已连接且当前链路），首字节耗时、延迟事件 `type=app` 进同一历史/曲线并标注应用层；链式端到端；未连接/非当前节点/未开混合明确失败「URL 测速失败：请先连接后测速/只能测当前链路」；不报假延迟、不影响现有连接；Xray 不支持逐跳；错误人话化并过滤 `p_...`；sing-box/Mihomo 不回退；`XrayAppUrlTesterTest`、XrayEngine urlTest 单测。
+- **上一轮清理**：evidence 首行开发主机 IP+端口删除并加归档脱敏规则；ACCEPTANCE 三处 golden/解析“1.0.8 未重跑”已对齐为实际重跑。
+
+### 1.0.9 验证状态（干净 clone）
+- **单元测试**：干净 clone（commit aca2d9f，`--no-build-cache --rerun-tasks`）全量 **540** 项（core-link 104 / core-config 173 含 1 skip / core-backup 50 / app 213），0 failures/errors；日志 `evidence/2026-12-27/clean-clone-test-build-109.log`、原始输出 `clean-clone-post-109.txt`。
+- **签名 Release APK（干净 clone commit aca2d9f）**：versionName 1.0.9 / versionCode 10009；arm64 64,135,699 bytes（SHA256 `da672a0cd1e6ea4e6e1e99042096fb4cb2ef0c0619b7cb6982fdca1759b93274`）、armv7 64,962,369（`1ccd898d5ef89a3a5975e520d2b7083bb78c484bf62effe28d00f8beaf856213`）、x86_64 68,117,792（`2baf25fc239350ef5eedee984fed46c59e3052a779d176c8b3f92575129e5031`）；apksigner v2 通过；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.9-arm64-v8a-release.apk`（手机 SHA 已核对）。
+- **官方解析**：13 PASS / 1 FAIL（旧 `multi-protocol.json` 缺 cronet 环境库）；报告 `evidence/2026-12-27/kernel-config-validate-1.0.9.txt`。
+- **真机待用户验收**：ACCEPTANCE 3.11（6 次连切内核自动恢复、通知、新图标、Xray URL 测速、1.0.8→1.0.9 覆盖安装）全部 `待用户真机验收`；本环境 `mcp__phone__android_shell` disabled，无法自动覆盖安装。覆盖安装未验证。
+

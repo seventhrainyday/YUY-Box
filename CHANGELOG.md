@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.0.9 (2026-12-28)
+
+- **切内核自动恢复（真机 1.0.8 根因修复）**：1.0.8 真机日志显示两次切内核新进程已启动、守卫 VPN 持续黑洞、主窗口未回前台、手动打开 App 才 `startEngine`。1.0.9 将自动恢复与 UI 解耦：可见 `EngineRestartActivity` 确认旧进程退出后直接启动 `YuyVpnService` `ACTION_START`（带目标引擎、切换前连接状态 extra），不依赖 `MainActivity` 创建；服务校验目标与 active meta 一致，启动成功才撤守卫；失败保持守卫阻断、通知点按可打开 App 或重试；主窗口 `CLEAR_TOP|SINGLE_TOP` 拉起，失败不影响已恢复连接；修复 `MainActivity` 仅在 `savedInstanceState==null` 消费自动重连标记导致永不恢复的问题；服务/UI 状态对齐，恢复中不误报 FAILED/blocked；ACTION_START 幂等防并发重复 startEngine。
+- **通知栏详细版**：当前节点标题（无节点 YUY-Box）；速度第一行；展开 BigText 显示会话总量、内核·路由模式·绕过大陆开/关·连接时长/失败原因；chronometer 由系统计时；按钮「断开」+「切换模式」（全局→规则→直连，走现有 build/persist/reload，失败回滚并显示原因）+ FAILED「重试」；守卫阻断通知显示「切换内核中，已阻断防直连」+重试；STOPPED 不驻留；`VISIBILITY_PRIVATE`+脱敏 publicVersion，锁屏不露节点名；渠道保持 LOW；补 `formatBytes`/内容单测。
+- **应用图标**：使用用户提供的 `yuy-box-icon-1024.png`（原图 `docs/assets/icon-1024.png`）：adaptive 前景 80dp 安全缩放 + 蓝紫渐变背景、`ic_launcher_round`、mdpi~xxxhdpi 旧版 mipmap 全部重生成；monochrome 猫耳耳机人物抱盒剪影；通知小图标/快捷方式 tile 换盒+Y 单色剪影；默认 splash 使用新 launcher 图标；README 顶部更新。
+- **Xray 应用层 URL 测速**：不再返回“内核不支持”：已连接且为当前链路时经本地 mixed 入口发 HEAD 到相同测速 URL、计首字节耗时、延迟事件 `type=app` 进同一延迟历史/曲线并标注应用层；链式测端到端；未连接/非当前节点/未开本地 mixed 明确报「URL 测速失败：原因」，不报假延迟；Xray 不支持逐跳 URL 测速；错误文案人话化、过滤 `p_...` 内部 ID；sing-box/Mihomo 不回退。
+- **证据/文档**：清理 evidence 首行开发主机 IP+端口并新增归档前脱敏规则；对齐 ACCEPTANCE 三处 golden/解析“未重跑”表述；版本 1.0.9 / versionCode 10009；**真机项全部待用户验收**（6 次连切内核、通知、图标、Xray URL 测速、覆盖安装 1.0.8→1.0.9），不声称通过。
+
 ## 1.0.8 (2026-12-27)
 
 - **1.0.8 复审补修（1e3dd45 审计）**：UI/service 幂等 hash 纳入 TUN 参数指纹，单独改 per-app/allowBypass 不再被静默吞掉（引擎明确拒绝并要求断开重连）；跳板 Activity 写 ready marker 旧进程确认后才退出，未确认不杀旧进程；守卫 marker 写失败时 onRevoke 将旧服务置 FAILED/阻断而非显示已连接；用户 FakeIP 段 IP-CIDR DIRECT 生成期拦截；FakeIP 关/直连残留假 IP 兜底（Xray 无条件 blackhole；Mihomo 仅 rule 模式 REJECT；sing-box 在 rule/global 模式把 REJECT 放在 bypassLan 之前；**Mihomo global/direct 因内核忽略 rules 无规则兜底、sing-box direct 不生成规则，残留假 IP 可能直连拨号失败或（Mihomo global）交给 GLOBAL/节点，属于明确限制，不宣称三内核兜底**）；Xray 源日志改为 1MiB 硬上限（超限即截断并记录 dropped）且异核清空清源文件；GLOBAL 根因改为未证实；IPv6 文案统一“需断开重连”；当前 1.0.8 测试数/APK 以干净 clone 复验结果为准；历史版本测试数保留原值，不统一改写。
