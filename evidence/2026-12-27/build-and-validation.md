@@ -151,12 +151,12 @@
 
 ### 12.2 本轮未验证与需主代理/用户补的项
 
-- **干净 clone 复验**：待填（此前非干净工作区的 520/526 结果已撤回；见最终节）。
-- **APK 构建/验签**：待干净 clone 重新构建后填入最终三 ABI 大小/SHA/手机路径（此前非干净构建数据已撤回）。1.0.8 未重建内核 AAR（沿用既有 libbox/libmihomo/libxray）。
-- **官方解析**：待干净 clone 复验重新生成报告（golden 已因 FakeIP 兜底/顺序变更重新生成）。
+- **干净 clone 复验（commit d97c43ad88f8b23035d4c485875b65f488f75910）**：全新 `git clone --branch fix/1.0.8`，构建前 `git status --porcelain` = 0；复制三个 AAR 与 local.properties（均被 gitignore，构建后 status=0）；`--no-build-cache --rerun-tasks` 全量单测 **526** 项（core-link 104 / core-config 173 含 1 个门控 skip / core-backup 50 / app 199；0 failures / 0 errors / 1 skipped）；原始日志归档 `evidence/2026-12-27/clean-clone-test-build-108.log`（`BUILD SUCCESSFUL in 8m 54s`，97 tasks executed）。
+- **APK 构建/验签（干净 clone）**：versionName 1.0.8 / versionCode 10008；arm64-v8a 63,371,943 bytes（SHA256 `69966bbe370ed6ba593b96f199aab122016785abf10070630e65de4ab862ca5a`）、armeabi-v7a 64,198,613 bytes（`f41e388d048752c49e8031d314fedf2ecac7055bffd0eb2cde2f9eb2f904efa5`）、x86_64 67,354,036 bytes（`0669368e15b49c5f16c88c8df5208315af0eaf1402204016d35d7caf484f4c8a`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`（手机 SHA 已核对）。1.0.8 未重建内核 AAR（沿用既有 libbox/libmihomo/libxray）。覆盖安装未验证。
+- **官方解析（干净 clone）**：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库环境；singbox/mihomo bypass-cn、mihomo global-mode、xray fakeip-dns/bypass-cn/chain/xhttp 等全 PASS；报告归档 `evidence/2026-12-27/kernel-config-validate-1.0.8.txt`。
 - **未执行真机验收**：`ACCEPTANCE.md` 3.10 的 18 格与补充项全部为 `待用户真机验收`；不得据此写成“已通过真机”。覆盖安装（1.0.7→1.0.8）未验证，仅同签名与 versionCode 10008 递增。
 - 并行子代理修改了代码/测试（Xray/Mihomo 生成器、guard 生命周期、B/C/D/E/F/G 与文档），主代理集成后已跑上述回归；`docs/1.0.8-audit-notes.md` 保留审计过程与残留清单。
-- **复审补修**：B 的 UI/service hash 纳入 TUN 指纹（单改 per-app/allowBypass 不再静默吞，进入服务/引擎明确拒绝并要求断开重连）；A 跳板 ready marker 未确认不杀旧进程、守卫 marker 写失败旧服务 onRevoke 置 FAILED/阻断；A0 用户 FakeIP 段 IP-CIDR DIRECT 拦截（`FAKEIP_RANGE_DIRECT`，含 FakeIP 关闭时）与残留下载兜底（Xray 无条件 blackhole；Mihomo 仅 rule 模式 FakeIP 关闭时 REJECT，global/direct 忽略 rules 无兜底；sing-box rule/global FakeIP 关闭时 reject 位于 bypassLan 之前，direct 不生成）；C 源日志 1MiB 硬上限（超限截断并记录 dropped）与异核清空清源文件；E 根因未证实；G 文案“需断开重连”；历史版本测试数保留原值；1.0.8 结果以干净 clone 最终节为准。
+- **复审补修（含 1e3dd45 与 c482d11 审计）**：B 的 UI/service hash 纳入 TUN 指纹（单改 per-app/allowBypass 不再静默吞，进入服务/引擎明确拒绝并要求断开重连）；A 跳板 ready marker 未确认不杀旧进程、守卫 marker 写失败旧服务 onRevoke 置 FAILED/阻断；A0 用户 FakeIP 段 IP-CIDR DIRECT 拦截（`FAKEIP_RANGE_DIRECT`，含 FakeIP 关闭时）与残留下载兜底（Xray 无条件 blackhole；Mihomo 仅 rule 模式 FakeIP 关闭时 REJECT，global/direct 忽略 rules 无兜底；sing-box rule/global FakeIP 关闭时 reject 位于 bypassLan 之前，direct 不生成）；C 源日志 1MiB 硬上限（超限截断并记录 dropped）与异核清空清源文件；E 根因未证实；G 文案“需断开重连”；历史版本测试数保留原值；1.0.8 结果以干净 clone 最终节为准。
 
 ### 12.3 敏感行扫描（仅工作树文本，不含二进制资产）
 

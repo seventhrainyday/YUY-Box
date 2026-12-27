@@ -59,10 +59,10 @@
 > 历史已验证的是代码 + 单元测试 + golden/配置解析（容器内 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug` 通过）；
 > 不把单测/golden/配置解析当作真机通过。
 
-> **1.0.8 状态（2026-12-27 文档审计时）**：分支 `fix/1.0.8`（HEAD `827c406`）。A0–G 修复只有代码/单测层面的说明，
-> **1.0.8 已在 yuybox-dev 容器完成全量单测、官方二进制配置解析与签名 Release 构建/验签；没有真机通过证据**。全量单测 520 项（core-link 104 / core-config 170（含 1 个门控 skip）/ core-backup 50 / app 196；0 failures/errors）。
+> **1.0.8 状态（2026-12-28）**：分支 `fix/1.0.8`，干净 clone 验证 commit `d97c43ad88f8b23035d4c485875b65f488f75910`（`git clone` 新目录，`--no-build-cache --rerun-tasks`）：全量单测 **526 项通过**（core-link 104 / core-config 173 含 1 个门控 skip / core-backup 50 / app 199；0 failures/errors），签名 Release 构建与 `apksigner verify` v2 通过，官方解析 13 PASS/1 FAIL（旧 multi-protocol 缺 cronet 环境库）。原始日志 `evidence/2026-12-27/clean-clone-test-build-108.log`。
+> **1.0.8 没有真机通过证据，覆盖安装未验证**。
 > 1.0.8 用户真机验收清单见 [ACCEPTANCE.md](ACCEPTANCE.md) 3.10（18 格 + 关键修复项，全部“待用户真机验收”）。
-> 本轮文档审计的敏感行扫描、占位符清单与待填项见 [docs/1.0.8-audit-notes.md](docs/1.0.8-audit-notes.md)。
+> 本轮文档审计的敏感行扫描与历史记录见 [docs/1.0.8-audit-notes.md](docs/1.0.8-audit-notes.md)。
 
 ## 1.0.8 变更摘要（代码+单测；真机待验收，不是通过记录）
 
@@ -301,13 +301,13 @@ Repository（StateFlow，后台线程）
 ./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 ```
 
-| 模块 | 数量（1.0.8 干净 clone 待填） | 覆盖 |
+| 模块 | 数量（1.0.8 干净 clone，commit d97c43a） | 覆盖 |
 |---|---:|---|
 | core-link | 104 | 逐协议链接解析/生成、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo、链式订阅回填/重映射等 |
-| core-config | 待填（含 1 个门控 skip） | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest`）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
+| core-config | 173（含 1 个门控 skip） | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest`）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
 | core-backup | 50 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
-| app | 待填 | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
-| **合计** | **待干净 clone 填** | 干净 clone 全量回归结果见 `evidence/2026-12-27/build-and-validation.md` 1.0.8 最终节 |
+| app | 199 | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
+| **合计** | **526** | 干净 clone（commit d97c43a）`--no-build-cache --rerun-tasks`：core-link 104 / core-config 173（含 1 个门控 skip）/ core-backup 50 / app 199；0 failures/errors；原始日志 `evidence/2026-12-27/clean-clone-test-build-108.log` |
 
 > 记录来源：`evidence/2026-12-27/build-and-validation.md`；**具体数字仍以主代理容器/CI 日志为准**（发版/后续合并后可能变化）；1.0.8 不得沿用旧版本测试数。
 > 注意：这些是单测/编译证据，不是真机数据面验收；真机证据见 `ACCEPTANCE.md`（当前全部未实测）。
@@ -324,7 +324,7 @@ Repository（StateFlow，后台线程）
   - `libxray.aar` 37,992,987 bytes，SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三个 ABI 的 `libxray.so` 分别为 35,873,200 / 34,720,576 / 38,287,376 bytes。
 - **APK 构建（yuybox-dev 容器，非真机）**：
   - Debug 分包：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so`；
-  - **1.0.8 签名 Release APK**：上一轮非干净构建的 APK/SHA 已在干净 clone 复验前撤回；待干净 clone 构建 + apksigner verify 后填入最终三 ABI 大小/SHA/手机路径。**1.0.8 APK 尚未在真机安装/运行。**
+  - **当前 1.0.8 签名 Release（干净 clone commit d97c43a 重新构建）**：arm64-v8a 63,371,943 bytes（SHA256 `69966bbe370ed6ba593b96f199aab122016785abf10070630e65de4ab862ca5a`）、armeabi-v7a 64,198,613 bytes（SHA256 `f41e388d048752c49e8031d314fedf2ecac7055bffd0eb2cde2f9eb2f904efa5`）、x86_64 67,354,036 bytes（SHA256 `0669368e15b49c5f16c88c8df5208315af0eaf1402204016d35d7caf484f4c8a`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so` 与 assets/geodata/geosite.dat+geoip.dat；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`。**1.0.8 APK 尚未在真机安装/运行，覆盖安装未验证。**
   - **历史 1.0.7 / versionCode 10007** 签名 Release 分包（含随包 geodata）：arm64-v8a 63,348,611 bytes、armeabi-v7a 64,175,281 bytes、x86_64 67,330,704 bytes；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`（并含 assets/geodata/geosite.dat + geoip.dat）；历史 arm64 包位于 `/sdcard/Download/DSH-Go/YUY-Box-1.0.7-arm64-v8a-release.apk`。
   - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行；1.0.6/1.0.7/1.0.8 仅同签名、versionCode 递增，覆盖安装未真机验证。**
 - **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。

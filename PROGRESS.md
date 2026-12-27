@@ -274,10 +274,11 @@
 - **F procfs/能力边界**：全量扫描最多 4 次/秒、查询缓存 5 秒（256 项）、owner 命中日志 5 秒限频、fakeip 缺记录日志 5 秒限频；现代 Android /proc 可读性/厂商限制下**能力未证实**。FakeIP 映射跨内核尤其 Xray 无持久化会缺失，不静默改错出站，真机待验证。
 - **G IPv6**：关闭/自动/开启三档日志明确；自动模式检测当前网络全局 IPv6 得到 effective，并把 configured/effective 写入 active meta，服务按 effective 构建配置与 TUN；`[ENGINE] active config prepared: ... ipv6Configured=... ipv6Effective=...`。
 
-### 1.0.8 验证状态（待补）
+### 1.0.8 验证状态（干净 clone 已验证）
 
 - **1e3dd45 复审补修**：B hash 纳入 TUN 指纹（per-app/allowBypass 不再被静默吞）；A 跳板 ready marker 未确认不杀旧进程、守卫 marker 写失败时 onRevoke 置 FAILED；A0 FakeIP 段用户 IP-CIDR DIRECT 拦截 + FakeIP 关/直连残留假 IP 兜底；C 1MiB 硬上限与异核清空源文件；E 根因未证实；G UI 文案“需断开重连”。
-- **单元测试**：干净克隆全量待填（见 evidence 1.0.8 最终节）。
-- **1.0.8 签名 Release APK**：versionName 1.0.8 / versionCode 10008；arm64 63,364,731 bytes（SHA256 `f2e183598921c4f8111f6dc709dd54432e92e3ea214620ac700d375224a0d6c6`）、armv7 64,191,401（`c79fd00d…586b`）、x86_64 67,346,824（`79a52bf7…4eb`）；apksigner v2 通过；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`。官方解析 13 PASS / 1 FAIL（旧 multi-protocol.json 缺 cronet 环境库）；1.0.8 AAR 沿用既有三内核 AAR，未重新构建。
+- **单元测试**：干净 clone（commit d97c43a，`--no-build-cache --rerun-tasks`）全量 526 项（core-link 104 / core-config 173 含 1 skip / core-backup 50 / app 199），0 failures/errors；原始日志 `evidence/2026-12-27/clean-clone-test-build-108.log`。
+
+- **1.0.8 签名 Release APK（干净 clone）**：versionName 1.0.8 / versionCode 10008；arm64 63,371,943 bytes（SHA256 `69966bbe370ed6ba593b96f199aab122016785abf10070630e65de4ab862ca5a`）、armv7 64,198,613（`f41e388d048752c49e8031d314fedf2ecac7055bffd0eb2cde2f9eb2f904efa5`）、x86_64 67,354,036（`0669368e15b49c5f16c88c8df5208315af0eaf1402204016d35d7caf484f4c8a`）；apksigner v2 通过；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`。官方解析 13 PASS / 1 FAIL（旧 multi-protocol.json 缺 cronet 环境库）；1.0.8 AAR 沿用既有三内核 AAR，未重新构建；覆盖安装未验证。
 - **真机**：`ACCEPTANCE.md` 3.10 的 18 格（三内核 × 冷启动/绕过大陆开与关/国内直连与国外代理/DNS 不泄漏/UDP/按应用路由）与守卫 abort/超时、Xray `accepted`、sing-box 零 `invalid argument`、断网无 geodata 下载等补充项全部标为 `待用户真机验收`；**当前没有任何 1.0.8 真机通过证据**。
 - **文档脱敏**：全仓非二进制文本扫描未发现开发主机 IP/SSH 端口/`root@`/`sshpass`/实际 `storePass`、`keyPass` 值；历史出口 IP、第三方域名、本地 devsh 路径已脱敏/删除。删除工作树行不等于清除 git 历史。

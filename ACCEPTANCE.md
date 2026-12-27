@@ -24,7 +24,7 @@
 | 项目 | 值 / 命令 |
 |---|---|
 | 钉版内核 | sing-box `1.14.11`、Mihomo `v1.19.0`、Xray `v26.9.30` |
-| 当前工作树 | 分支 `fix/1.0.8`，审计时 HEAD `827c406`（基于 1.0.7 `main`）；构建/测试只在开发主机 `yuybox-dev` 容器执行，手机 proot 不构建；**本轮文档审计未运行 Gradle** |
+| 当前工作树 | 分支 `fix/1.0.8`；干净 clone 验证代码 commit `d97c43ad88f8b23035d4c485875b65f488f75910`（其后仅文档提交，HEAD 以 `git log` 为准）；构建/测试只在开发主机 `yuybox-dev` 容器执行，手机 proot 不构建；**干净 clone 已运行全量 Gradle 单测/构建（见 1.1）** |
 | 单元测试（全量） | `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` |
 | Debug 构建 | `./gradlew :app:assembleDebug` |
 | 三内核 golden 测试 | `./gradlew :core-config:test --tests '*EngineGoldenTest*' --tests '*EngineSelectionTest*'` |
@@ -43,11 +43,11 @@
 | 验证项 | 结果 | 边界 |
 |---|---|---|
 | A/B/C/D/E/F/H 合并 | 历史（1.0.7 前）已合入 main；Mihomo/Xray 生成器、三内核引擎、矩阵校验、打包/CI 已合并；1.0.8 修复在本分支 | 不代表真机数据面 |
-| 单元测试 + Debug 构建 | 1.0.8 干净 clone 全量单测待填（见 evidence 1.0.8 最终节）；命令 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` | 仅证明代码/单测/编译；`core-config` 已含 `EngineCapabilitiesTest`、`EngineGoldenTest`/`EngineSelectionTest`；不代表真机 |
+| 单元测试 + Debug 构建 | 1.0.8 干净 clone（commit d97c43a，`--no-build-cache --rerun-tasks`）全量单测 526 项通过（core-link 104 / core-config 173 含 1 个门控 skip / core-backup 50 / app 199；0 failures/errors）；原始日志 `evidence/2026-12-27/clean-clone-test-build-108.log` | 仅证明代码/单测/编译；`core-config` 已含 `EngineCapabilitiesTest`、`EngineGoldenTest`/`EngineSelectionTest`；不代表真机 |
 | 三内核 golden | **历史结果，1.0.8 未重跑**：已生成 `golden/singbox/chain-two-hop.json`、`golden/mihomo/chain-two-hop.yaml`、`golden/mihomo/clash-import-ruleset.yaml`、`golden/xray/chain-two-hop.json`、`golden/xray/xhttp-vless-encryption.json`、`golden/xray/fakeip-dns.json`、`golden/{singbox,mihomo,xray}/bypass-cn.*`、`golden/mihomo/global-mode.yaml`；`EngineGoldenTest` 历史在容器通过 | 配置结构/golden 证据，不是连通性；1.0.8 生成的配置需重新 golden/官方解析 |
 | 三 ABI 内核 AAR | **历史构建（1.0.6/1.0.7）**：`libbox.aar` 85,780,246 bytes；`libmihomo.aar` 41,172,108 bytes（SHA256 `6cd6b8c727110c80e1ec238763506564875205fd0fc61f30f6a8b5bfaf8cb915`；三 ABI `.so` 40,000,360 / 37,486,852 / 42,734,952 bytes，1.0.6 TUN fd dup 修复后重建）；`libxray.aar` 37,992,987 bytes（SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三 ABI `.so` 35,873,200 / 34,720,576 / 38,287,376 bytes） | 历史构建证据；不证明运行可用；**1.0.8 沿用既有三内核 AAR（未重新构建）** |
 | Debug 分包 APK | **历史构建（1.0.6/1.0.7）**：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so` | 历史构建/打包证据；未安装真机；**1.0.8 未单独构建 Debug APK，1.0.8 签名 Release 见本表下一行** |
-| 签名 Release 分包 APK | 1.0.8 非干净构建成果已撤回；待干净 clone 重新构建/验签并填最终三 ABI 大小、SHA、手机路径 | **1.0.8 未真机安装/复测**；1.0.6/1.0.7/1.0.8 仅同签名、versionCode 递增，覆盖安装未真机验证 |
+| 签名 Release 分包 APK | **当前 1.0.8 / versionCode 10008（干净 clone commit d97c43a 重建）**：arm64-v8a 63,371,943 bytes（SHA256 `69966bbe370ed6ba593b96f199aab122016785abf10070630e65de4ab862ca5a`）、armeabi-v7a 64,198,613 bytes（`f41e388d048752c49e8031d314fedf2ecac7055bffd0eb2cde2f9eb2f904efa5`）、x86_64 67,354,036 bytes（`0669368e15b49c5f16c88c8df5208315af0eaf1402204016d35d7caf484f4c8a`），含 assets/geodata/geosite.dat+geoip.dat；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 包已复制手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk` | 构建/签名证据；**1.0.8 未真机安装/复测**；1.0.6/1.0.7/1.0.8 仅同签名、versionCode 递增，覆盖安装未真机验证 |
 | 官方二进制配置解析（开发容器，非真机） | 以下为 **1.0.7 历史结果，1.0.8 未重跑**：`sing-box check` 对 `singbox/chain-two-hop.json` 通过；`xray run -test` 对 `xray/chain-two-hop.json`、`xray/xhttp-vless-encryption.json`、`xray/fakeip-dns.json`（FakeIP 开启）、`xray/bypass-cn.json` 均 `Configuration OK`；Mihomo `bypass-cn.yaml`/`global-mode.yaml` 与 sing-box `bypass-cn.json` 也通过（`evidence/2026-12-27/kernel-config-validate-1.0.7.txt`）；`mihomo -t` 对两条链式/规则集 YAML 均 `test is successful`。证据记录见 `evidence/2026-12-27/build-and-validation.md` | 配置能被官方二进制解析；**不是连通性/真机通过**；1.0.8 的 `golden/*` 变更、Xray FakeIP/blackhole 配置尚未经官方二进制重跑 |
 | 真机数据面 | **未执行** | 阻塞原因见第 5 节；下表所有真机条目保持 `未实测` |
 
@@ -279,7 +279,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 
 | item-id | 场景 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
 |---|---|---|---|---|---|---|---|
-| UP-1 | 旧版本 → 1.0.8 覆盖安装 | 1) 设备先安装旧版签名 APK（1.0.6 或 1.0.7），构造并记录数据：节点（含凭据）、分组、CHAIN（如有）、规则、DNS、设置、订阅、应用锁 PIN、备份文件、日志/统计；2) 记录旧版 versionName/versionCode/APK SHA-256；3) 用**同签名** 1.0.8 APK 执行覆盖安装（`adb install -r` 或系统安装器，记录命令输出/截图）；4) 启动新版，逐项核对数据完整保留；5) 升级后可正常连接并生成配置；6) 记录升级前后版本与 APK 路径/ABI | 覆盖安装成功（签名校验通过、versionCode 递增）；旧数据完整保留；应用启动正常、连接可用（**目前未验证**） | 安装命令输出 + 升级前后数据页面截图 + 日志 + APK 清单（`apk-inventory.sh`） | 待用户真机验收 | `evidence/TBD/UP-1/` | 1.0.7 三 ABI APK 为历史已构建/验签包；1.0.8 APK 已构建并复制手机（`/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`），但未做真机覆盖安装；1.0.6/1.0.7/1.0.8 仅同签名、versionCode 递增，**覆盖安装未真机验证**；旧版数据与签名历史来自 v1.0.1 记录 |
+| UP-1 | 旧版本 → 1.0.8 覆盖安装 | 1) 设备先安装旧版签名 APK（1.0.6 或 1.0.7），构造并记录数据：节点（含凭据）、分组、CHAIN（如有）、规则、DNS、设置、订阅、应用锁 PIN、备份文件、日志/统计；2) 记录旧版 versionName/versionCode/APK SHA-256；3) 用**同签名** 1.0.8 APK 执行覆盖安装（`adb install -r` 或系统安装器，记录命令输出/截图）；4) 启动新版，逐项核对数据完整保留；5) 升级后可正常连接并生成配置；6) 记录升级前后版本与 APK 路径/ABI | 覆盖安装成功（签名校验通过、versionCode 递增）；旧数据完整保留；应用启动正常、连接可用（**目前未验证**） | 安装命令输出 + 升级前后数据页面截图 + 日志 + APK 清单（`apk-inventory.sh`） | 待用户真机验收 | `evidence/TBD/UP-1/` | 1.0.7 三 ABI APK 为历史已构建/验签包；1.0.8 APK 已由干净 clone（commit d97c43a）构建并复制手机（`/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`），但未做真机覆盖安装；1.0.6/1.0.7/1.0.8 仅同签名、versionCode 递增，**覆盖安装未真机验证**；旧版数据与签名历史来自 v1.0.1 记录 |
 | UP-2 | 旧版备份 → 新版恢复 | 1) 用旧版导出加密备份文件（记录路径/校验和）；2) 新版应用内执行恢复预览，核对差异与安全字段默认不导入策略；3) 确认恢复后节点/分组/规则/设置/订阅可用且备份文件未损坏 | 恢复预览准确列出差异；安全字段默认不导入；恢复后数据完整可用；不崩溃 | 恢复预览截图 + 恢复后数据截图 + 日志 | 未实测 | `evidence/TBD/UP-2/` | core-backup 单测；真机未测 |
 
 ### 3.9 三内核版本展示与日志头
@@ -349,8 +349,8 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 
 以下结果可作为合并门禁与回归证据，但**不得**用于把上表状态改为 `通过`：
 
-- 单元测试全量（1.0.8 干净 clone 结果待填）：`./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest`；1.0.8 未单独运行 `:app:assembleDebug`（Release 已构建）；
-  **1.0.8 干净 clone 单测结果待填**（来源 `evidence/2026-12-27/build-and-validation.md` 最终节）。
+- 单元测试全量（1.0.8 干净 clone commit d97c43a，`--no-build-cache --rerun-tasks`，526 项全通过；日志 `evidence/2026-12-27/clean-clone-test-build-108.log`）：`./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest`；1.0.8 未单独运行 `:app:assembleDebug`（Release 已构建）；
+  **526 项单测：0 failures / 0 errors / 1 skipped（core-config 的 LinuxSmokeConfigDumpTest 门控跳过）**（来源 `evidence/2026-12-27/clean-clone-test-build-108.log`）。
   `core-config` 含 `EngineCapabilitiesTest` + `EngineGoldenTest` + `EngineSelectionTest`；`app` 含 Mihomo/Xray 引擎、工厂、切换/回滚、链式 UI 等单测。
 - G 线 golden：`EngineGoldenTest`；sing-box 旧 golden 由 `ConfigGeneratorTest` 覆盖，`EngineGoldenTest.goldenSingboxReusesLegacyGolden` 验证新旧入口输出一致；Mihomo/Xray/链式新 golden 已生成（清单见 1.1）。
 - `EngineSelectionTest`（内核选择路由）。
