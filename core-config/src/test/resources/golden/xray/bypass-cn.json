@@ -36,6 +36,7 @@
                     "tls",
                     "quic"
                 ],
+                "metadataOnly": false,
                 "routeOnly": false
             }
         },
@@ -55,6 +56,7 @@
                     "tls",
                     "quic"
                 ],
+                "metadataOnly": false,
                 "routeOnly": false
             }
         }

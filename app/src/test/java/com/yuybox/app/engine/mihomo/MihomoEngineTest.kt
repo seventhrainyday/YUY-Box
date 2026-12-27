@@ -346,16 +346,19 @@ class MihomoEngineTest {
             assertEquals(bridge.startCalls[0].tunFd, bridge.startCalls[1].tunFd)
 
             bridge.failNextStart = true
-            var failed = false
+            var reloadError: Throwable? = null
             try {
                 engine.reload(old)
-            } catch (t: IllegalStateException) {
-                failed = true
+            } catch (t: Throwable) {
+                reloadError = t
             }
-            assertTrue("新配置失败必须抛错让服务感知", failed)
-            // 第 3 次是失败的新配置，第 4 次是自动恢复的旧配置。
-            assertEquals(4, bridge.startCalls.size)
-            assertEquals(newConfig, bridge.startCalls[3].configYaml)
+            assertTrue("新配置失败必须抛错让服务感知", reloadError != null)
+            val reloadException = reloadError as? com.yuybox.app.engine.EngineReloadException
+            assertNotNull("失败应标记旧配置已由引擎恢复，服务层不再二次 reload", reloadException)
+            assertTrue(reloadException!!.oldConfigRestored)
+            // 第 3 次是失败的新配置，第 3 次调用后引擎自动恢复旧配置（服务层不再追加第 4 次 reload）。
+            assertEquals(3, bridge.startCalls.size)
+            assertEquals(old.config, bridge.startCalls[2].configYaml)
 
             // 恢复后命令仍可用（client 指向恢复后的 controller）。
             bridge.api!!.requests.clear()

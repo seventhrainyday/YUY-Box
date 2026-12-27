@@ -15,6 +15,13 @@ class ProcFsSocketOwnerTest {
     }
 
     @Test
+    fun fullProcScanIsThrottledToAtMostFourPerSecond() {
+        assertTrue(ProcFsSocketOwner.canScanNow(0L, 100L))
+        assertTrue(ProcFsSocketOwner.canScanNow(1000L, 1250L))
+        assertFalse(ProcFsSocketOwner.canScanNow(1000L, 1249L))
+    }
+
+    @Test
     fun parsesProcIpv6WordsAndRejectsMalformed() {
         val parsed = ProcFsSocketOwner.parseProcAddress("00000000000000000000000000000001:01BB")
         assertNotNull(parsed)

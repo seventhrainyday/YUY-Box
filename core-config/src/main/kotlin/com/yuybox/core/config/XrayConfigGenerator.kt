@@ -788,10 +788,12 @@ object XrayConfigGenerator : EngineConfigGenerator {
             put("port", "53")
             put("outboundTag", "dns")
         }
-        if (!isDirect && settings.dns.fakeIp && finalTag.isNotBlank()) {
+        if (!isDirect && settings.dns.fakeIp) {
+            // FakeIP 必须在 sniffing 还原域名后匹配域名/真实 IP；若 fakeDNS 记录缺失（例如跨内核切换）
+            // sniffing 无法还原，这里直接 blackhole，绝不把 198.18/2001:2 假 IP 发给代理节点或直连。
             routeRules += ruleObj({
-                putJsonArray("ip") { add(JsonPrimitive("198.18.0.0/15")); add(JsonPrimitive("fc00::/18")) }
-            }, outboundTag = if (finalIsBalancer) null else finalTag, balancerTag = if (finalIsBalancer) finalTag else null)
+                putJsonArray("ip") { add(JsonPrimitive("198.18.0.0/15")); add(JsonPrimitive("fc00::/18")); add(JsonPrimitive("2001:2::/48")) }
+            }, outboundTag = "block", balancerTag = null)
         }
         fun resolveRuleRef(ref: String, path: String): Pair<String, Boolean>? {
             val r = ref.trim()
