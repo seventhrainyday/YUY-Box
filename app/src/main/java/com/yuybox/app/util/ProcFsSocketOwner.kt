@@ -42,9 +42,9 @@ object ProcFsSocketOwner {
         return null
     }
 
-    private data class ProcAddr(val address: ByteArray, val port: Int)
+    internal data class ProcAddr(val address: ByteArray, val port: Int)
 
-    private fun parseProcAddress(hex: String): ProcAddr? {
+    internal fun parseProcAddress(hex: String): ProcAddr? {
         val parts = hex.split(':')
         if (parts.size != 2) return null
         val addrHex = parts[0]
