@@ -202,7 +202,7 @@
 ### 1.0.6 修复（commit 范围见 fix/engine-isolation-1.0.6 → main）
 1. **内核进程隔离方案（评估后选用户允许的进程重启方案）**：完整「每内核独立进程 + IPC 传 TUN fd/控制指令」需要重写 VpnService/ServiceState/EngineCommands/UI 状态与日志桥，风险与改动量过大；采用用户允许的另一方案——**切内核强制重启 App 进程**：
    - `EngineRegistry` 记录当前进程已加载的内核原生库（`loadedEngine`），同进程禁止加载第二个内核，返回明确错误；`requiresProcessRestart(target)` 供所有连接/预览路径判断。
-   - `EngineProtocolPolicy`/`ProcessRestart` + 独立 `:restart` 进程跳板 `EngineRestartActivity`：保存新 active 配置（先向用户确认 VPN 授权若需要）→ 启动独立跳板 → 旧进程停止旧服务并结束 → 跳板拉起新进程 `MainActivity`；新进程只加载目标内核，并通过私有 `auto_connect_after_restart` 标记自动恢复连接。
+   - `EngineProcessPolicy`/`ProcessRestart` + 独立 `:restart` 进程跳板 `EngineRestartActivity`：保存新 active 配置（先向用户确认 VPN 授权若需要）→ 启动独立跳板 → 旧进程停止旧服务并结束 → 跳板拉起新进程 `MainActivity`；新进程只加载目标内核，并通过私有 `auto_connect_after_restart` 标记自动恢复连接。
    - `YuyBoxApp` 在 `:restart` 进程跳过数据库/日志/内核初始化；`MainActivity` 消费一次性标记，`MainViewModel` 在设置加载后自动 `connect()`。
    - 运行中切内核（Settings/节点覆盖/配置变更触发 reload）与「关闭代理后再切内核连接」都走重启；`ConnectionManager.build`/预览在目标内核与已加载内核不同时跳过该进程 native 初始化，交新进程加载，避免同进程多 runtime。
    - 注：切内核时会有一次进程重启/短暂断线并自动重连，不是无感无损热切换；真机需复测。

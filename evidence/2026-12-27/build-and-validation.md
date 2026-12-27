@@ -114,7 +114,7 @@
   - 内核进程隔离改选「切内核强制重启 App 进程」：`EngineRegistry.loadedEngine` 强制同进程只加载一个内核；`EngineProcessPolicy`/`ProcessRestart` + `:restart` 进程 `EngineRestartActivity`；`YuyBoxApp` 在 :restart 进程跳过初始化；`MainActivity`/`MainViewModel` 自动重连；`ConnectionManager.build`/预览/启动/连接全路径避免在旧进程初始化第二个内核。
   - 日志落盘：`PersistentLogCore`（files/logs，按天/2MB 轮转保留 3 份、每行 flush、PROCESS START 边界、崩溃堆栈、导出历史进程）；`UncaughtExceptionHandler`；`EngineTrace` 覆盖三内核 start/stop/reload/switch/native 调用前后。
   - Mihomo：`mihomo-jni` 启动 `syscall.Dup` TUN fd（原 fd 由 VpnService 单次关闭）；`MihomoEngine.stop` 幂等（AtomicBoolean）+ stop 前 cancelAndJoin Clash 遥测；JNI stop 重复调用守卫；trace 日志。
-  - 冷启动：`EngineStartup.ensureForStart/createForStart` 在 `YuyVBoxService.startEngine` create 前 ensureInitialized；`EngineStartupTest`。
+  - 冷启动：`EngineStartup.ensureForStart/createForStart` 在 `YuyVpnService.startEngine` create 前 ensureInitialized；`EngineStartupTest`。
   - Xray FakeIP：`fakeDns` 改为 ipPool/poolSize 数组（IPv4 `198.18.0.0/15` 65535；IPv6 `2001:2::/48` 32768，按 queryStrategy 输出）；新增 golden `xray/fakeip-dns.json` + IPv4-only 测试；官方 `xray run -test` 对 FakeIP 开/关配置均 Configuration OK。
   - Xray 启动错误分类透传（配置解析/FakeDNS/TUN/端口/原生）+ 完整错误进 UI serviceError 与日志。
 - 容器验证（yuybox-dev）：全量单测 433 项（core-link 104、core-config 145 含 1 门控 skip、core-backup 50、app 134；0 failures/errors）；Mihomo AAR 重建（SHA256 `6cd6b8c7…8cb915`；三 ABI so 40,000,360 / 37,486,852 / 42,734,952）；签名 Release 1.0.6 APK：arm64 56,010,481 bytes（SHA256 `a83fee3f…2d6c227`）、armv7 56,837,151 bytes（`54201ebf…b5911`）、x86_64 59,992,574 bytes（`aca860ea…a7847`）；copy `/sdcard/Download/DSH-Go/YUY-Box-1.0.6-arm64-v8a-release.apk`。
