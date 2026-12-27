@@ -569,8 +569,8 @@ internal object EngineMatrix {
         }
         RuleType.GEOSITE, RuleType.GEOIP -> when (engine) {
             KernelEngine.SING_BOX -> ok("本地 .srs rule_set", "rule_set binary")
-            KernelEngine.MIHOMO -> part("需内核自带 geosite/geoip 数据（geosite:/geoip:/rule-set），不能直接读取 .srs 缓存", "rules/parser.go, docs/config.yaml")
-            KernelEngine.XRAY -> part("geosite:/geoip: 匹配需 geodata 数据，不能直接读取 .srs 缓存", "infra/conf/router.go geodata")
+            KernelEngine.MIHOMO -> ok("GEOSITE/GEOIP 使用随 APK 打包的离线 geosite.dat/geoip.dat（geodata-mode:true），不能直接读取 .srs 缓存", "rules/parser.go, docs/config.yaml")
+            KernelEngine.XRAY -> ok("geosite:/geoip: 使用随 APK 打包的离线 geosite.dat/geoip.dat，不能直接读取 .srs 缓存", "infra/conf/router.go geodata")
         }
         RuleType.PACKAGE -> when (engine) {
             KernelEngine.SING_BOX -> ok("route rule package_name（Android）", "sing-box route rule")
