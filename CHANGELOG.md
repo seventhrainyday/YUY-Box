@@ -2,16 +2,19 @@
 
 ## 1.0.8 (2026-12-27)
 
+- **1.0.8 复审补修（1e3dd45 审计）**：UI/service 幂等 hash 纳入 TUN 参数指纹，单独改 per-app/allowBypass 不再被静默吞掉（引擎明确拒绝并要求断开重连）；跳板 Activity 写 ready marker 旧进程确认后才退出，未确认不杀旧进程；守卫 marker 写失败时 onRevoke 将旧服务置 FAILED/阻断而非显示已连接；用户 FakeIP 段 IP-CIDR DIRECT 生成期拦截；FakeIP 关/直连残留假 IP 三内核兜底（Xray 无条件 blackhole、Mihomo/sing-box REJECT）；Xray 源日志改为 1MiB 硬上限（超限即截断并记录 dropped）且异核清空清源文件；GLOBAL 根因改为未证实；IPv6 文案统一“需断开重连”；真实测试数 520，旧 410/433/452 等计数清除。
+
+
 > 状态：代码 + 单测层面；**不声称任何真机通过**。真机验收清单见 `ACCEPTANCE.md` 3.10，全部待用户真机验收。
 
 - **A0 Mihomo DIRECT DNS**：`bypassLan` 私有网段列表排除 `198.18.0.0/15`，避免 FakeIP 连接被 `DIRECT` 抢走；直连模式不启用 FakeIP、改用直连真实 DNS；`default-nameserver` 必须是纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap（不满足生成期报 `DNS_BOOTSTRAP_INVALID`）；解析代理服务器域名固定走直连 DNS；配置固定 `geo-auto-update: false`，离线 geodata 不自动在线更新。
-- **A0 Xray FakeIP 边界**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；启用 FakeIP 时强制开启 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly=false`（未开 sniff 时告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；路由把 `198.18.0.0/15`、`fc00::/18`（IPv6 开启时另含 `2001:2::/48`）指向 blackhole，fakeIP 记录缺失时黑洞丢弃，绝不把假 IP 发给节点或直连。
+- **A0 Xray FakeIP 边界**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；启用 FakeIP 时强制开启 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly=false`（未开 sniff 时告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；Xray 把 `198.18.0.0/15`、`fc00::/18`（IPv6 开启时另含 `2001:2::/48`）**无条件**指向 blackhole；Mihomo 仅在 FakeIP 关闭/直连时 REJECT 残留假 IP，开启时记录缺失不保证不发假 IP；用户 IP-CIDR 指 FakeIP 段且 DIRECT 生成期报 `FAKEIP_RANGE_DIRECT`。
 - **A0 切内核窗口**：`:restart` 跳板以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 置顶到原主任务并 `finish()`（不再使用 `finishAndRemoveTask()` / `CLEAR_TASK`）；新进程 `MainActivity` 以 `CLEAR_TOP|SINGLE_TOP` 复用原任务。切换期间仍有短暂断网，最近任务是否只剩一张卡片待真机验证。
 - **A 守卫与失败处理**：`:guard` 不再 30 秒自动停止；8 秒未被新引擎接替时只更新通知并继续黑洞阻断，由用户重试/手动停止或新 VPN 替换。服务启动失败时先尝试建立守卫 VPN；守卫失败则保留现有 TUN 继续阻断（不关闭唯一 TUN 造成静默直连），拒绝时通过 UI 失败回调显示原因。旧进程退出改为文件锁握手（`files/restart-old.lock`），跳板拿到锁才启动新进程，替代 PID 轮询。
 - **B reload/TUN 安全**：reload 前比较 TUN 参数指纹（MTU/IPv6/DNS/路由/分应用/excludeSelf 等），参数变化明确拒绝并要求断开重连，绝不静默复用旧 TUN；`EngineReloadException(oldConfigRestored=true)` 让服务层不再执行第二轮 reload；保留 `mihomo-jni` 启动时 `syscall.Dup` TUN fd 的 double-close 修复证据。
 - **C 日志上限/清空/导出**：Xray access/error 源日志单文件上限 1 MiB（`XrayLogFiles`，access+error 合计最多 2 MiB），仅在 tail 完整消费后原地截断；清空日志同步清源文件；导出包含历史进程日志与 `LOG FILE` 边界并继续脱敏（导出的是已 tail 入应用日志的行，不是源文件原文）。应用自身 `files/logs/` 仍为 2 MiB/份、按天/大小轮转、保留最近 3 份。
 - **D 防篡改/离线更新**：离线 geodata 每次启动前校验 SHA-256（随包资产与解压目标均校验），损坏/缺失拒绝启动；Mihomo `geo-auto-update: false`；`.gitattributes` 将 `*.dat` 标为 binary，避免文本转换破坏 geodata。
-- **E GLOBAL 根因结论**：1.0.6 首启显示 GLOBAL 是当时设置即为 global 的预期结果，不是 Mihomo 选错出站；保留显式 GLOBAL 组与 `PUT /proxies/GLOBAL`。Mihomo `store-selected: false` 会让 reload/重启后的组内手动选择回到配置顺序首节点，UI 已加提示，属于当前实现限制。
+- **E GLOBAL 根因（未证实）**：代码路径只能证明 `mode` 严格来自 `settings.routeMode`，无自动 GLOBAL→RULE 逻辑；1.0.6 日志无法反推启动与 reload 之间设置是否被改，根因未证实。新增 `active config prepared` 日志，保留显式 GLOBAL 组与 `PUT /proxies/GLOBAL`。Mihomo `store-selected: false` 会让 reload/重启后的组内手动选择回到配置顺序首节点，UI 已加提示，属于当前实现限制。
 - **F procfs/能力边界**：procfs 回退全量扫描最多 4 次/秒、查询结果缓存 5 秒、命中日志 5 秒限频；现代 Android 对 `/proc/net` 与其他进程 fd 的访问受厂商/版本限制，**能力未在真机证实**。FakeIP 映射跨内核切换（尤其 Xray 无持久化）可能缺失，相关日志 5 秒限频，缺失时不静默改走错误出站；真机待验证。
 - **G IPv6 自动模式**：关闭/自动/开启三档均写入启动日志；自动模式按当前网络是否有全局 IPv6 解析为 enabled/disabled，并把 configured/effective 固化到 active meta，服务启动/重载按 effective 值构建 TUN 与配置，避免配置与 TUN 不一致。
 - 版本 `1.0.8`；同签名、versionCode 递增，**1.0.8 覆盖安装未真机验证**（1.0.6/1.0.7 同样只满足同签名、versionCode 递增，覆盖安装未真机验证）。

@@ -132,7 +132,7 @@
 - **FakeIP 跨内核限制**：sing-box/Mihomo 有各自的持久化 FakeIP 缓存，Xray `fakeDns` 无持久化字段；跨内核切换后旧 FakeIP 映射可能缺失，缺失日志 5 秒限频，内核按丢弃/失败处理而不静默改走错误出站。真机未验证。
 - **守卫 VPN**：1.0.8 不再 30 秒自动停止；8 秒仅通知并持续阻断，直到用户重试/手动停止或新引擎替换。即使如此，VpnService 接管/替换时序由 Android 决定，**不能声称零直连窗口**；守卫失败、服务启动失败保留 TUN 等分支需真机验证。
 - **reload/TUN**：Mihomo 的 TUN 参数指纹变化会明确拒绝 reload，旧配置继续运行，需断开重连；未真机验证「拒绝后旧连接仍可用、无二次 reload 黑洞」。
-- **IPv6 AUTO**：自动模式按当前网络全局 IPv6 解析并写入 active meta，网络变化后需重载重新评估；真机各网络切换未验证。
+- **IPv6 AUTO**：自动模式按当前网络全局 IPv6 解析并写入 active meta，网络/模式变化导致 TUN 参数变化时需**断开重连**；UI 文案已改为“切换网络后需断开重连”，真机各网络切换未验证。
 - **日志**：Xray access/error 源文件上限 1 MiB（完整消费后截断）、清空同步清源文件；应用 `files/logs` 仍 2 MiB/3 份；导出内容含域名/IP，仍需人工脱敏检查。
 
 ### 6. 生成前校验与 code 约定
@@ -370,7 +370,7 @@
 | R6 | keystore 不入库/加密备份/verify/覆盖安装 | 完成（仅历史覆盖安装） | 备份在私有目录；v1.0.0 → v1.0.1 签名包覆盖安装验证（数据保留，v1.0.1 版本 1019eda/5077036）；1.0.6/1.0.7/1.0.8 仅同签名、versionCode 递增，**覆盖安装未真机验证** |
 | R7 | 导入→连接→出口 IP 变化→TCP/UDP/DNS | 完成（历史真机） | 真机 v1.0.1：规则模式「日本大阪」VLESS，浏览器 ipwho.is 出口 IP 已脱敏；日志 TUN TCP 294/DNS 86/outbound/vless 180；直连静置 60s 单次启动；1.0.8 未重新验证 |
 | R8 | 负向测试 | 完成 | 单元测试覆盖错误节点/404/规则集缺失/非法配置；应用不崩溃 |
-| R9 | 单元测试全过并汇报总数 | 待 1.0.8 容器/CI 填数 | 1.0.8 真实测试总数统一占位 `1.0.8_TEST_TOTAL_PLACEHOLDER`（旧测试数字已清除）；见 `evidence/2026-12-27/build-and-validation.md`（以主代理容器/CI 为准） |
+| R9 | 单元测试全过并汇报总数 | 完成（容器回归） | 1.0.8 全量单测 520 项（core-link 104 / core-config 170 含 1 skip / core-backup 50 / app 196），0 failures/errors；见 `evidence/2026-12-27/build-and-validation.md` |
 | R10 | 签名 Release APK、仓库、文档 | 完成 | GitHub Actions + Release |
 | R11 | 三内核 × 三模式 × IP/TCP/UDP/DNS 真机数据面 | 未实测 | `ACCEPTANCE.md` 3.1 共 36 项（SB/MH/XR × GL/RU/DI × IP/TCP/UDP/DNS）；当前无可用 APK 安装/真机自动化受限/容器无真实代理节点；已有单测/golden/配置解析不替代 |
 | R12 | 三内核两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集 | 未实测（真机） | `ACCEPTANCE.md` 3.2–3.4；生成器 + golden 已完成并在容器通过 `EngineGoldenTest`；真机服务端/节点缺失 |
@@ -397,14 +397,14 @@
 | S10 | 三内核构建脚本与 AAR 纪律 | 完成（脚本/CI 已合并；构建证据部分） | `scripts/build-libbox.sh`（sing-box gomobile）、`build-mihomo.sh`、`build-xray.sh` 唯一入口，钉版校验、禁止预编译二进制混入；`scripts/assert-kernel-versions.sh`、`assert-kernel-aars.sh`、`verify-apk-abis.sh`；CI 三内核分别缓存/构建，失败即红 |
 | S11 | 三内核版本展示与日志头（F 线） | 完成（代码+单测/脚本；真机未实测） | `BuildConfig.LIBBOX_VERSION/MIHOMO_VERSION/XRAY_VERSION`、`core-model` 常量；设置/关于页展示默认内核+三版本；日志 `engine=<wire> version=<version>`；`KernelVersionContractTest`、`assert-kernel-versions.sh`、CI 版本断言 |
 | S12 | 运行中切内核与失败回滚（B 线审计修复） | 完成（代码+单测；真机未实测） | 运行中 ACTION_START 恢复热重载、同引擎 `reload` 保留 TUN/旧会话；切内核/reload 失败以 `SessionRollbackSnapshot` 回滚内存与磁盘 active meta/config；`EngineSessionSwitchTest`、`SessionRollbackTest`、`ActiveSessionStoreTest`；真机切换未测 |
-| S13 | 打包/ABI 分包与 APK 校验 | 历史 1.0.7 有构建证据；1.0.8 待构建/填写 | 容器历史已构建三 ABI AAR（libbox 85,780,246 bytes 原有）；Debug 分包 APK：arm64 75,642,908 / armv7 76,731,702 / x86_64 80,458,117 bytes；**1.0.7 历史签名 Release 分包 APK**（含 geodata）：arm64 63,348,611 / armv7 64,175,281 / x86_64 67,330,704 bytes，`apksigner verify` v2 通过，每 APK 仅含对应 ABI 三内核 `.so`；arm64 包复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.7-arm64-v8a-release.apk`，但**未安装/未运行真机**。**1.0.8 APK 本轮未构建**：版本名 1.0.8、versionCode 预计 10008，大小/SHA-256/手机路径待主代理填入（占位 `1.0.8_APK_SHA256_PLACEHOLDER` / `1.0.8_APK_PATH_PLACEHOLDER`） |
-| S14 | G 线测试/验收资产 | 完成（文档/测试/脚本；真机取证未做） | `ACCEPTANCE.md`（全部真机数据面未实测）、`EngineFixtures`/`EngineGoldenTest`/`EngineSelectionTest`、`scripts/validate-kernel-configs.sh`（官方二进制解析校验，缺失 SKIP）、`scripts/acceptance/*`、`evidence/` 模板；**1.0.8 测试总数占位 `1.0.8_TEST_TOTAL_PLACEHOLDER`**（旧测试数字已清除，待主代理容器/CI 替换）；官方解析历史结果：sing-box check（chain-two-hop.json）通过、xray `Configuration OK`、mihomo `test is successful`——均为**非真机**、1.0.8 未重跑；详见 `evidence/2026-12-27/build-and-validation.md` |
+| S13 | 打包/ABI 分包与 APK 校验 | 完成（1.0.8 容器构建/验签） | **当前 1.0.8 / versionCode 10008** 签名 Release：arm64 63,364,731 / armv7 64,191,401 / x86_64 67,346,824 bytes，SHA256 arm64 `f2e183598921c4f8111f6dc709dd54432e92e3ea214620ac700d375224a0d6c6`，`apksigner verify` v2 通过，含 assets/geodata；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`，**未真机安装/运行**。1.0.7 历史数据保留在 README/evidence |
+| S14 | G 线测试/验收资产 | 完成（文档/测试/脚本；真机取证未做） | `ACCEPTANCE.md`（全部真机数据面未实测）、`EngineFixtures`/`EngineGoldenTest`/`EngineSelectionTest`、`scripts/validate-kernel-configs.sh`（官方二进制解析校验）、`scripts/acceptance/*`、`evidence/`；**1.0.8 单测 520 项**；1.0.8 官方解析 13 PASS / 1 FAIL（唯一 FAIL 是旧 `multi-protocol.json` 的 cronet 动态库环境缺失），新增 bypass/global/xray fakeip 等 golden 全 PASS；均为**非真机**；详见 `evidence/2026-12-27/build-and-validation.md` 与 `kernel-config-validate-1.0.8.txt` |
 | S15 | 1.0.7 绕过大陆（A 项） | 完成（代码+golden+官方解析；真机未实测） | sing-box 保持 geosite-cn/geoip-cn .srs 直连；Mihomo 生成 GEOSITE,cn,DIRECT + GEOIP,cn,DIRECT,no-resolve + geodata-mode:true + 国内域名 DNS 直连/fake-ip-filter；Xray 生成 geosite:cn/geoip:cn → direct + 国内域名 DNS 走直连；随包离线 geodata（Xray v26.9.30 geosite.dat/geoip.dat，校验 SHA256，脚本 fetch-geodata.sh）；三核 golden `golden/{singbox,mihomo,xray}/bypass-cn.*`；官方二进制校验通过 |
 | S16 | 1.0.7 日志/可观测性/切换防泄漏/生命周期（C-H 项） | 完成（代码+单测/golden；真机未实测） | 持久化日志 + 进程边界 + UncaughtExceptionHandler + 时序日志；Xray access/error 日志接入 + 流量 stats；sing-box CommandClient 生命周期收敛；procfs owner 回退/connection refused 分类；IPv6 模式显式日志；Mihomo reload 保留 TUN fd + 切内核守卫 VPN/进程重启/Wait + 单最近任务卡片**目标**（1.0.8 已改 `finish()` 与持续阻断，待真机验证） |
 | S17 | 1.0.8 Mihomo DIRECT DNS（A0） | 代码+单测；真机待验收 | `bypassLan` 排除 `198.18.0.0/15`；直连模式关闭 FakeIP、用直连 DNS；`default-nameserver` 纯 IP UDP/TCP 校验（`DNS_BOOTSTRAP_INVALID`）；代理域名解析走直连 DNS；`geo-auto-update: false`；`store-selected: false`（组内选择回退提示） |
 | S18 | 1.0.8 Xray FakeIP 边界（A0） | 代码+单测/golden；真机待验收 | 直连禁用（`FAKEIP_DISABLED_DIRECT`）；FakeIP 强制 sniffing/`metadataOnly=false`（`FAKEIP_FORCES_SNIFF`）；fakeIP 段 blackhole，缺失记录不发给节点/直连；IPv4 `198.18.0.0/15` + IPv6 `2001:2::/48` 池；**真机与记录缺失路径未验证** |
-| S19 | 1.0.8 切内核窗口/守卫持续阻断（A0/A） | 代码+单测；真机待验收 | 跳板 `NEW_TASK\|CLEAR_TOP\|SINGLE_TOP\|EXCLUDE_FROM_RECENTS` + 主 Activity `CLEAR_TOP\|SINGLE_TOP` + `finish()`；守卫 8 秒仅通知不自动停止；失败先守卫/保留 TUN；`restart-old.lock` 文件锁；UI `onFailure` 回调；**非零直连窗口，无真机通过证据** |
+| S19 | 1.0.8 切内核窗口/守卫持续阻断（A0/A） | 代码+单测；真机待验收 | 跳板 `NEW_TASK\|CLEAR_TOP\|SINGLE_TOP`（不再独立 taskAffinity/excludeFromRecents）+ 主 Activity `NEW_TASK\|CLEAR_TOP\|SINGLE_TOP` + `finish()`；守卫 8 秒仅通知不自动停止；失败先守卫/保留 TUN；`restart-old.lock` 文件锁；UI `onFailure` 回调；**非零直连窗口，无真机通过证据** |
 | S20 | 1.0.8 reload/TUN 安全（B） | 代码+单测；真机待验收 | `TunRequest.tunFingerprint()` 变化明确拒绝 reload；`EngineReloadException(oldConfigRestored=true)` 防二次 reload；`mihomo-jni` `syscall.Dup` fd 证据 |
 | S21 | 1.0.8 日志/防篡改（C/D） | 代码+单测；真机待验收 | Xray access/error 1 MiB 源文件上限、完整消费后截断、清空同步；导出含历史进程/边界；geodata 每次启动 SHA-256 校验；`geo-auto-update: false`；`.gitattributes` `*.dat binary` |
-| S22 | 1.0.8 GLOBAL 结论/FakeIP 边界/procfs（E/F） | 代码+单测；能力未证实 | GLOBAL 根因结论与 `store-selected=false` UI 提示；procfs 4 次/秒 + 5 秒缓存 + 日志 5 秒限频；fakeip 缺记录日志 5 秒限频；**procfs 能力未在真机证实，Xray FakeIP 无持久化、跨内核可能缺失** |
+| S22 | 1.0.8 GLOBAL 结论/FakeIP 边界/procfs（E/F） | 代码+单测；能力未证实 | GLOBAL 根因**未证实**（仅代码路径排除自动改 mode；日志无法反推当时设置），新增 active config prepared 日志；`store-selected=false` UI 提示；procfs 4 次/秒 + 5 秒缓存 + 日志 5 秒限频；fakeip 缺记录日志 5 秒限频；**procfs 能力未在真机证实，Xray FakeIP 无持久化、跨内核可能缺失** |
 | S23 | 1.0.8 IPv6 自动模式（G） | 代码+单测；真机待验收 | 关闭/自动/开启日志明确；自动模式检测全局 IPv6；configured/effective 写入 active meta 并按 effective 构建 TUN/配置；`[ENGINE] active config prepared: ... ipv6Configured=... ipv6Effective=...` |

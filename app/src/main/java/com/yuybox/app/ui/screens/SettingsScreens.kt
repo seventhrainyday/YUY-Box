@@ -238,7 +238,7 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     value = ui.settings.ipv6Mode.name,
                     options = buildList {
                         add(Ipv6Mode.DISABLED.name to tr("关：不分配 IPv6，DNS 屏蔽 AAAA", "Off: no IPv6, block AAAA"))
-                        add(Ipv6Mode.AUTO.name to tr("自动：当前网络有全局 IPv6 时启用，否则关闭（切换网络后需重载）", "Auto: enable when current network has global IPv6, otherwise off (reload after network change)"))
+                        add(Ipv6Mode.AUTO.name to tr("自动：当前网络有全局 IPv6 时启用，否则关闭（切换网络后需断开重连）", "Auto: enable when current network has global IPv6, otherwise off (reconnect after network change)"))
                         add(Ipv6Mode.ENABLED.name to tr("开：分配 IPv6 并代理全部 IPv6", "On: assign IPv6 and proxy it"))
                         if (ui.settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
                             add(Ipv6Mode.PROXY_ONLY.name to tr("仅代理（旧兼容）：公网 IPv6 走代理，局域网绕过", "Proxy-only (legacy): global IPv6 proxied, LAN bypassed"))

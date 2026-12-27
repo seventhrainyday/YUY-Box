@@ -1612,6 +1612,16 @@ private class Generator(private val request: ConfigRequest) {
                 put("action", "route")
                 put("outbound", finalTag.ifBlank { "direct" })
             }
+        } else {
+            // FakeIP 关闭/直连模式下残留的旧假 IP：明确 reject，绝不直连或发给节点。
+            jsonRules += buildJsonObject {
+                putJsonArray("ip_cidr") {
+                    add(JsonPrimitive("198.18.0.0/15"))
+                    add(JsonPrimitive("fc00::/18"))
+                    add(JsonPrimitive("2001:2::/48"))
+                }
+                put("action", "reject")
+            }
         }
         if (isRuleMode) {
             for ((ruleIndex, rule) in routeRules.withIndex()) {

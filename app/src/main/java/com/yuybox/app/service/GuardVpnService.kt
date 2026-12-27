@@ -154,8 +154,11 @@ class GuardVpnService : VpnService() {
             fd = established
             pfd = established
             // 不给守卫 VPN 读 TUN fd：只保留 fd 阻止系统回收，流量由内核路由到 TUN 后丢弃。
-            writeReadyMarker()
-            PersistentLog.append("INFO", "[guard] guard VPN established (traffic fail-closed during engine switch)")
+            if (writeReadyMarker()) {
+                PersistentLog.append("INFO", "[guard] guard VPN established (traffic fail-closed during engine switch)")
+            } else {
+                PersistentLog.append("ERROR", "[guard] guard VPN established but ready marker write failed; TUN remains blocking (fail-closed) and onRevoke will mark old service FAILED")
+            }
         } catch (t: Throwable) {
             runCatching { fd?.close() }
             if (pfd == null) releaseAliveLock()
@@ -163,11 +166,18 @@ class GuardVpnService : VpnService() {
         }
     }
 
-    private fun writeReadyMarker() {
-        runCatching { File(filesDir, READY_MARKER).writeText(System.currentTimeMillis().toString()) }
-            .onFailure {
-                PersistentLog.append("ERROR", "[guard] unable to write ready marker: ${it.javaClass.simpleName}")
-            }
+    private fun writeReadyMarker(): Boolean = runCatching {
+        val tmp = File(filesDir, READY_MARKER + ".tmp")
+        tmp.writeText(System.currentTimeMillis().toString())
+        if (File(filesDir, READY_MARKER).exists()) File(filesDir, READY_MARKER).delete()
+        if (!tmp.renameTo(File(filesDir, READY_MARKER))) {
+            tmp.copyTo(File(filesDir, READY_MARKER), overwrite = true)
+            tmp.delete()
+        }
+        File(filesDir, READY_MARKER).isFile
+    }.getOrElse {
+        PersistentLog.append("ERROR", "[guard] unable to write ready marker: ${it.javaClass.simpleName}: ${it.message}")
+        false
     }
 
     private fun acquireAliveLock(): Boolean {

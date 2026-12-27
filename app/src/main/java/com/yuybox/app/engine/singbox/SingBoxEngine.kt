@@ -193,7 +193,8 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         val previous = this.session
         if (previous != null) {
             if (previous.settings.serviceMode == ServiceMode.VPN && session.settings.serviceMode == ServiceMode.VPN &&
-                tunSettingsFingerprint(previous.settings) != tunSettingsFingerprint(session.settings)
+                com.yuybox.app.engine.TunFingerprint.singBox(previous.settings) !=
+                    com.yuybox.app.engine.TunFingerprint.singBox(session.settings)
             ) {
                 val msg = "TUN 参数已变化（MTU/IPv6/分应用/DNS/路由等），保留旧 TUN 无法生效；本次 reload 已拒绝，旧配置继续运行。请断开后重新连接以重建 TUN"
                 emitPinnedLog(EngineLogLevel.ERROR, msg)
@@ -569,19 +570,6 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             Log.w(TAG, "protect(fd) returned false")
         }
     }
-
-    /** sing-box 的 TUN 选项来自 libbox 回调而非配置构建；按所有影响 TUN 的 AppSettings 字段做保守指纹。 */
-    private fun tunSettingsFingerprint(settings: com.yuybox.core.model.AppSettings): String = listOf(
-        settings.serviceMode.name,
-        settings.tunMtu.toString(),
-        settings.ipv6Mode.name,
-        settings.allowBypass.toString(),
-        settings.perAppVpnEnabled.toString(),
-        settings.perAppVpnMode.name,
-        settings.perAppVpnPackages.filter { it.isNotBlank() }.sorted().joinToString(","),
-        settings.dns.fakeIp.toString(),
-        settings.dns.strategy.name,
-    ).joinToString("|")
 
     override fun openTun(options: TunOptions): Int {
         val host = host ?: throw IllegalStateException("sing-box 引擎尚未附加 EngineHost")

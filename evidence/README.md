@@ -6,7 +6,7 @@
 > 开发容器官方二进制解析（sing-box check / xray run -test / mihomo -t）已完成，但这些**不是真机证据**；
 > 真机数据面因手机操控未开启/android_shell disabled/无 Redroid/无真实代理服务端而全部未执行（阻塞见 `ACCEPTANCE.md` 第 5 节）。
 > 报告类文件（如 `kernel-config-validate.txt`、`apk-inventory.txt`）可作为补充证据归档，但不得用于把 `ACCEPTANCE.md` 条目改成 `通过`。
-> 现有构建/校验记录：`evidence/2026-12-27/build-and-validation.md`（单测 410、AAR/APK、官方二进制解析、真机阻塞）。
+> 现有构建/校验记录：`evidence/2026-12-27/build-and-validation.md`（1.0.8 单测 520、AAR/APK、官方二进制解析、真机阻塞）。
 
 ## 目录结构
 

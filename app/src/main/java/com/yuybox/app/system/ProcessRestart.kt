@@ -22,6 +22,9 @@ object ProcessRestart {
     const val KEY_AUTO_CONNECT = "auto_connect_after_restart"
     private const val GUARD_WAIT_INTERVAL_MS = 100L
     private const val GUARD_WAIT_ATTEMPTS = 24
+    const val TRAMPOLINE_READY_MARKER = "restart-trampoline-ready"
+    private const val TRAMPOLINE_WAIT_INTERVAL_MS = 50L
+    private const val TRAMPOLINE_WAIT_ATTEMPTS = 30
 
     fun markAutoConnect(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -139,6 +142,8 @@ object ProcessRestart {
             return
         }
         val oldPid = Process.myPid()
+        // 跳板必须写出 ready marker 才能确认 Activity 真正启动；未确认前绝不杀旧进程。
+        runCatching { java.io.File(app.filesDir, TRAMPOLINE_READY_MARKER).delete() }
         val launchRestart = runCatching {
             app.startActivity(
                 Intent(app, EngineRestartActivity::class.java)
@@ -167,12 +172,40 @@ object ProcessRestart {
             )
             return
         }
+        waitTrampolineReadyThenKill(app, attempt = 0, oldPid = oldPid, guardActive = guardActive, onFailure = onFailure)
+    }
+
+    private fun waitTrampolineReadyThenKill(
+        app: Context,
+        attempt: Int,
+        oldPid: Int,
+        guardActive: Boolean,
+        onFailure: ((String) -> Unit)?,
+    ) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
-            PersistentLog.append("INFO", "[ENGINE] killing old process for engine switch")
-            PersistentLog.flush()
-            Process.killProcess(oldPid)
-            kotlin.system.exitProcess(0)
-        }, 300L)
+            val ready = java.io.File(app.filesDir, TRAMPOLINE_READY_MARKER).isFile
+            if (ready && EngineSwitchGuardPolicy.shouldKillOldProcess(true)) {
+                PersistentLog.append("INFO", "[ENGINE] restart trampoline ready; killing old process for engine switch")
+                PersistentLog.flush()
+                handler.postDelayed({
+                    Process.killProcess(oldPid)
+                    kotlin.system.exitProcess(0)
+                }, 300L)
+                return@postDelayed
+            }
+            if (attempt < TRAMPOLINE_WAIT_ATTEMPTS) {
+                waitTrampolineReadyThenKill(app, attempt + 1, oldPid, guardActive, onFailure)
+            } else {
+                RestartExitLock.release()
+                abortRestart(
+                    app,
+                    "重启跳板未确认拉起（未写出 ready marker），已取消切内核且不杀旧进程" +
+                        if (guardActive) "；守卫 VPN 正在阻断网络，请重试或手动停止" else "；已保留旧连接",
+                    guardActive,
+                    onFailure,
+                )
+            }
+        }, TRAMPOLINE_WAIT_INTERVAL_MS)
     }
 }

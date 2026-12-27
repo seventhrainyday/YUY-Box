@@ -345,7 +345,12 @@ class YuyVpnService : VpnService(), EngineHost {
             return
         }
         // ACTION_START 幂等检查必须在 sessionMutex 锁内复查，避免并发 start/reload 竞态；hash 含 engine+format。
-        val startHash = ConfigHash.of(meta.engine, meta.format, config)
+        val startHash = ConfigHash.of(
+            meta.engine,
+            meta.format,
+            config,
+            com.yuybox.app.engine.TunFingerprint.of(meta.engine, resolveSessionSettings(settings, meta)),
+        )
         if (ServiceState.status.value == ConnectionStatus.STARTED && startHash == currentConfigHash) {
             serviceLog(ServiceState.LEVEL_DEBUG, "start ignored: already started with same config (source=$source)")
             return
@@ -517,9 +522,15 @@ class YuyVpnService : VpnService(), EngineHost {
         val oldConfig = currentConfig
         val oldMeta = currentMeta
         val oldSettings = currentSettings
-        val hash = ConfigHash.of(meta.engine, meta.format, newConfig)
-        // 同 hash 幂等：currentConfigHash 只在成功启动/重载后记录、失败/清理时清空，
-        // 因此「引擎在运行且 hash 相同」即可跳过（ACTION_START 在 ConnectionManager 先置 STARTING 的情况下也该跳过）。
+        val hash = ConfigHash.of(
+            meta.engine,
+            meta.format,
+            newConfig,
+            com.yuybox.app.engine.TunFingerprint.of(meta.engine, resolveSessionSettings(settings, meta)),
+        )
+        // 同 hash 幂等：hash 含 TUN 参数指纹，per-app/allowBypass/MTU/IPv6 变化会改变 hash，
+        // 不会被这里静默跳过；随后引擎指纹校验会明确拒绝并要求断开重连。
+        // currentConfigHash 只在成功启动/重载后记录、失败/清理时清空。
         if (hash == currentConfigHash) {
             serviceLog(ServiceState.LEVEL_DEBUG, "reload skipped: config hash unchanged (source=$source)")
             if (ServiceState.status.value != ConnectionStatus.STARTED) {
@@ -938,8 +949,25 @@ class YuyVpnService : VpnService(), EngineHost {
         // 把守卫阻断态覆盖成 STOPPED（甚至把 TUN 收掉）。
         val guardBlocking = runCatching { GuardVpnService.isBlocking(applicationContext) }.getOrDefault(false)
         val guardProcessAlive = runCatching { GuardVpnService.isGuardProcessAlive(applicationContext) }.getOrDefault(false)
-        if (guardTakeoverInProgress || guardBlocking || guardProcessAlive) {
-            serviceLog(ServiceState.LEVEL_WARN, "onRevoke observed during guard VPN takeover; keep FAILED/blocked state")
+        val outcome = if (guardTakeoverInProgress) {
+            com.yuybox.app.system.EngineSwitchGuardPolicy.RevokeOutcome.KEEP_BLOCKED
+        } else {
+            com.yuybox.app.system.EngineSwitchGuardPolicy.onRevokeDuringGuard(guardBlocking, guardProcessAlive)
+        }
+        if (outcome != com.yuybox.app.system.EngineSwitchGuardPolicy.RevokeOutcome.NORMAL_REVOKE) {
+            serviceLog(ServiceState.LEVEL_WARN, "onRevoke observed during guard VPN takeover (outcome=$outcome); UI must show FAILED/blocked, not connected")
+            // 守卫接管或守卫进程存活（即使 ready marker 写失败）时，旧 VPN 已被替换/撤销：
+            // 绝不能继续显示 STARTED；标记 FAILED 并保留守卫 TUN 阻断（由用户重试/手动停止）。
+            ServiceState.status.value = ConnectionStatus.FAILED
+            ServiceState.error.value = when (outcome) {
+                com.yuybox.app.system.EngineSwitchGuardPolicy.RevokeOutcome.KEEP_BLOCKED ->
+                    "内核切换中：旧连接已被守卫 VPN 接管，网络暂时阻断以防直连；请重试连接或手动停止代理"
+                else ->
+                    "守卫 VPN 已接管但状态确认失败（可能 marker 写入失败），网络保持阻断以防直连；请在应用中重试连接或手动停止代理"
+            }
+            if (!guardTakeoverInProgress) {
+                ioScope.launch { runCatching { stopEngineInternal(closeTun = false) } }
+            }
             return
         }
         Log.w(TAG, "VPN permission revoked by system")

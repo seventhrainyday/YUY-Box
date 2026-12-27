@@ -788,18 +788,16 @@ object XrayConfigGenerator : EngineConfigGenerator {
             put("port", "53")
             put("outboundTag", "dns")
         }
-        if (!isDirect && settings.dns.fakeIp) {
-            // FakeIP 必须在 sniffing 还原域名后匹配域名/真实 IP；若 fakeDNS 记录缺失（例如跨内核切换）
-            // sniffing 无法还原，这里直接 blackhole，绝不把 198.18/2001:2 假 IP 发给代理节点或直连。
-            // fc00::/18 同时兜住 sing-box FakeIP IPv6 池：跨内核切换后残留映射也不发给节点。
-            routeRules += ruleObj({
-                putJsonArray("ip") {
-                    add(JsonPrimitive("198.18.0.0/15"))
-                    add(JsonPrimitive("fc00::/18"))
-                    if (settings.ipv6Mode != Ipv6Mode.DISABLED) add(JsonPrimitive("2001:2::/48"))
-                }
-            }, outboundTag = "block", balancerTag = null)
-        }
+        // FakeIP 地址段兜底（FakeIP 开/关、直连/规则/全局都生效）：FakeIP 开启时若 sniffing 未能还原
+        // 域名（记录缺失/跨内核残留），或 FakeIP 关闭/直连模式下客户端仍缓存旧假 IP，一律 blackhole，
+        // 绝不把 198.18/fc00::/18/2001:2 假 IP 发给节点或直连。
+        routeRules += ruleObj({
+            putJsonArray("ip") {
+                add(JsonPrimitive("198.18.0.0/15"))
+                add(JsonPrimitive("fc00::/18"))
+                if (settings.ipv6Mode != Ipv6Mode.DISABLED) add(JsonPrimitive("2001:2::/48"))
+            }
+        }, outboundTag = "block", balancerTag = null)
         fun resolveRuleRef(ref: String, path: String): Pair<String, Boolean>? {
             val r = ref.trim()
             return when {

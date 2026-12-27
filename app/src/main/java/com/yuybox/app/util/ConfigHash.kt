@@ -8,6 +8,6 @@ import com.yuybox.core.model.KernelEngine
  * 服务端（YuyVpnService）与 ViewModel（reloadNow）必须使用同一算法。
  */
 object ConfigHash {
-    fun of(engine: KernelEngine, format: ConfigFormat, config: String): String =
-        Hashes.sha256Hex("${engine.wire}:${format.wire}:$config")
+    fun of(engine: KernelEngine, format: ConfigFormat, config: String, tunFingerprint: String = ""): String =
+        Hashes.sha256Hex("${engine.wire}:${format.wire}:$tunFingerprint:$config")
 }

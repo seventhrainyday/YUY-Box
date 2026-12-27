@@ -32,6 +32,19 @@ class EngineSwitchGuardPolicyTest {
     }
 
     @Test
+    fun trampolineMustBeVerifiedBeforeKillingOldProcess() {
+        assertEquals(false, EngineSwitchGuardPolicy.shouldKillOldProcess(trampolineReady = false))
+        assertEquals(true, EngineSwitchGuardPolicy.shouldKillOldProcess(trampolineReady = true))
+    }
+
+    @Test
+    fun revokeDuringGuardNeverShowsConnected() {
+        assertEquals(EngineSwitchGuardPolicy.RevokeOutcome.KEEP_BLOCKED, EngineSwitchGuardPolicy.onRevokeDuringGuard(true, true))
+        assertEquals(EngineSwitchGuardPolicy.RevokeOutcome.FAILED_NOT_CONNECTED, EngineSwitchGuardPolicy.onRevokeDuringGuard(false, true))
+        assertEquals(EngineSwitchGuardPolicy.RevokeOutcome.NORMAL_REVOKE, EngineSwitchGuardPolicy.onRevokeDuringGuard(false, false))
+    }
+
+    @Test
     fun abortMustClearUiBusyState() {
         assertEquals(EngineSwitchGuardPolicy.BlockedUiExit.CLEAR_BUSY_AND_SHOW_ERROR, EngineSwitchGuardPolicy.blockedUiExit(aborted = true))
         assertEquals(EngineSwitchGuardPolicy.BlockedUiExit.NONE, EngineSwitchGuardPolicy.blockedUiExit(aborted = false))

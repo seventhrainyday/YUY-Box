@@ -665,6 +665,15 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 else -> { err("MISSING_OUTBOUND", "$path.outbound", "不支持的规则出站「$ref」", "重新选择规则出站"); null }
             }
         }
+        // FakeIP 关闭/直连残留假 IP 兜底：客户端可能缓存了上次会话的假 IP；未启用 FakeIP 时直接 REJECT，
+        // 避免把 198.18/旧 IPv6 假 IP 交给代理节点或真实直连。
+        if (!fakeIpActive) {
+            ruleLines += "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
+            if (settings.ipv6Mode != Ipv6Mode.DISABLED) {
+                ruleLines += "IP-CIDR6,fc00::/18,REJECT,no-resolve"
+                ruleLines += "IP-CIDR6,2001:2::/48,REJECT,no-resolve"
+            }
+        }
         // 内置：绕过局域网（无论规则/全局模式都直连私网地址）
         if (!isDirect && settings.bypassLan) {
             for (cidr in BYPASS_LAN_IPV4) ruleLines += "IP-CIDR,$cidr,DIRECT,no-resolve"

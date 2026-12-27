@@ -614,8 +614,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is ConnectionManager.BuildOutcome.Success -> {
                         val latest = ServiceState.status.value
                         if (latest != ConnectionStatus.STARTED && latest != ConnectionStatus.STARTING) return@withLock
-                        // hash 必须纳入 engine+format：同一配置切换内核不能被幂等逻辑跳过。
-                        val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson)
+                        // hash 必须纳入 engine+format+TUN 参数指纹：同一配置文本但 per-app/allowBypass/MTU/IPv6
+                        // 等 TUN 参数变化，绝不能被幂等逻辑静默跳过（必须交给 service/引擎明确拒绝或重建）。
+                        val effectiveSettingsForHash = outcome.effectiveIpv6Mode?.let { mode ->
+                            runCatching { outcome.settings.copy(ipv6Mode = com.yuybox.core.model.Ipv6Mode.valueOf(mode)) }.getOrNull()
+                        } ?: outcome.settings
+                        val tunFingerprint = com.yuybox.app.engine.TunFingerprint.of(outcome.engine, effectiveSettingsForHash)
+                        val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson, tunFingerprint)
                         if (hash == lastReloadHash) {
                             _ui.update { it.copy(configWarnings = outcome.warnings) }
                             return@withLock
@@ -1487,6 +1492,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ======================= 日志 =======================
     fun clearLogs() {
+        // 即使当前内核不是 Xray（或服务层无当前引擎），也清 Xray access/error 源文件，避免异核清空后残留。
+        runCatching { com.yuybox.app.engine.xray.XrayLogFiles.clearAll(app.filesDir) }
         viewModelScope.launch { EngineCommands.clearLogs() }
     }
 

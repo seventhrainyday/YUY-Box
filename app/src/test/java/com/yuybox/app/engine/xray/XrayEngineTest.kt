@@ -360,8 +360,9 @@ class XrayEngineTest {
         val dir = Files.createTempDirectory("xray-log-rotate").toFile()
         val file = File(dir, "xray-access.log")
         java.io.RandomAccessFile(file, "rw").use { it.setLength(XrayLogFiles.MAX_BYTES + 10) }
-        assertEquals("未完整消费（offset<length）不得截断", XrayLogFiles.MAX_BYTES, XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES))
-        assertEquals("完整消费且超限时应截断并返回 0", 0L, XrayLogFiles.rotateIfNeeded(file, file.length()))
+        val hardCap = XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES)
+        assertEquals("硬上限下未消费也立即截断", 0L, hardCap.offset)
+        assertTrue("丢弃字节应被报告", hardCap.droppedBytes > 0L)
         assertEquals("截断后源文件必须为 0", 0L, file.length())
     }
 
@@ -386,36 +387,33 @@ class XrayEngineTest {
         val file = File(dir, "xray-access.log")
         val missing = File(dir, "missing.log")
 
-        assertEquals("缺失文件不改变 offset", 42L, XrayLogFiles.rotateIfNeeded(missing, 42L))
+        assertEquals("缺失文件不改变 offset", 42L, XrayLogFiles.rotateIfNeeded(missing, 42L).offset)
         assertFalse("缺失文件不得被创建", missing.exists())
         XrayLogFiles.clear(missing)
         assertFalse("清空缺失文件不得创建文件", missing.exists())
 
         java.io.RandomAccessFile(file, "rw").use { it.setLength(XrayLogFiles.MAX_BYTES) }
-        assertEquals(
-            "恰好 1 MiB 不截断",
-            XrayLogFiles.MAX_BYTES,
-            XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES),
-        )
+        val exact = XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES)
+        assertEquals("恰好 1 MiB 属于上限内，不截断", XrayLogFiles.MAX_BYTES, exact.offset)
+        assertEquals(0L, exact.droppedBytes)
         assertEquals(XrayLogFiles.MAX_BYTES, file.length())
 
         java.io.RandomAccessFile(file, "rw").use { it.setLength(XrayLogFiles.MAX_BYTES + 1) }
-        assertEquals(
-            "超限但未完整消费不截断",
-            XrayLogFiles.MAX_BYTES,
-            XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES),
-        )
-        assertEquals(XrayLogFiles.MAX_BYTES + 1, file.length())
-        assertEquals(
-            "完整消费且超限 1 字节即截断",
-            0L,
-            XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES + 1),
-        )
+        val over = XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES)
+        assertEquals("超过硬上限必须立即截断（即使 tail 未完全追上）", 0L, over.offset)
+        assertEquals("未读 1 字节计入 droppedBytes 供 WARN 日志", 1L, over.droppedBytes)
         assertEquals(0L, file.length())
 
         file.writeText("old log line\n")
         XrayLogFiles.clear(file)
         assertEquals("clear 原地截断到 0", 0L, file.length())
+
+        // 异核/停服清空：按 filesDir 同时清 access/error 源文件。
+        File(dir, "xray-access.log").writeText("a\n")
+        File(dir, "xray-error.log").writeText("b\n")
+        XrayLogFiles.clearAll(dir)
+        assertEquals(0L, File(dir, "xray-access.log").length())
+        assertEquals(0L, File(dir, "xray-error.log").length())
     }
 
     @Test

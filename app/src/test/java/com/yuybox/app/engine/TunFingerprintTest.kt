@@ -141,4 +141,33 @@ class TunFingerprintTest {
         val perAppEmpty = base.copy(perAppVpnEnabled = true, perAppVpnPackages = listOf(" "))
         assertEquals(baseMihomo, MihomoSession.buildTunRequest(perAppEmpty)!!.tunFingerprint())
     }
+
+    @Test
+    fun onlyPerAppOrAllowBypassChangeStillChangesReloadHashForEveryEngine() {
+        val base = AppSettings()
+        val perApp = base.copy(perAppVpnEnabled = true, perAppVpnMode = PerAppVpnMode.ALLOWLIST, perAppVpnPackages = listOf("com.example.app"))
+        val allowBypass = base.copy(allowBypass = true)
+        val formats = mapOf(
+            KernelEngine.SING_BOX to ConfigFormat.SING_BOX_JSON,
+            KernelEngine.MIHOMO to ConfigFormat.MIHOMO_YAML,
+            KernelEngine.XRAY to ConfigFormat.XRAY_JSON,
+        )
+        for ((engine, format) in formats) {
+            val baseFp = TunFingerprint.of(engine, base)
+            val perAppFp = TunFingerprint.of(engine, perApp)
+            val bypassFp = TunFingerprint.of(engine, allowBypass)
+            assertNotEquals("$engine per-app 指纹必须变化", baseFp, perAppFp)
+            assertNotEquals("$engine allowBypass 指纹必须变化", baseFp, bypassFp)
+            assertNotEquals(
+                "$engine 仅改 per-app 时 reload hash 必须变化，不能被去重吞掉",
+                ConfigHash.of(engine, format, "same-config", baseFp),
+                ConfigHash.of(engine, format, "same-config", perAppFp),
+            )
+            assertNotEquals(
+                "$engine 仅改 allowBypass 时 reload hash 必须变化",
+                ConfigHash.of(engine, format, "same-config", baseFp),
+                ConfigHash.of(engine, format, "same-config", bypassFp),
+            )
+        }
+    }
 }

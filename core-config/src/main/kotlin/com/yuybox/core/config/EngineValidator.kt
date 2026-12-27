@@ -764,6 +764,18 @@ internal class EngineValidator(
                 validateRuleValues(rule, values, path)
             }
             validateRuleOutbound(rule.outbound, "$path.outbound")
+            // FakeIP 段不能被用户 IP-CIDR 规则指向 DIRECT：假 IP 正式映射前/记录缺失时直连会失败或泄漏，
+            // 必须先经 sniffing 还原域名再走域名/真实 IP 规则。显式拦截而不是静默生成。
+            if (rule.type == RuleType.IP_CIDR && request.settings.dns.fakeIp && !isDirect &&
+                rule.outbound.trim() == OutboundRefs.DIRECT &&
+                values.any { FakeIpRangeGuard.overlapsFakeIpRange(it) }
+            ) {
+                addError(
+                    "FAKEIP_RANGE_DIRECT", "$path.value",
+                    "用户 IP-CIDR 规则命中 FakeIP 段（198.18.0.0/15 / fc00::/18 / 2001:2::/48）且出站为 direct；FakeIP 连接必须经 sniffing 还原域名后路由，不能直接直连假 IP",
+                    "把该规则改为域名/geosite/geoip 规则，或关闭 FakeIP 后使用真实 IP/CIDR 规则",
+                )
+            }
         }
     }
 

@@ -18,6 +18,13 @@ class EngineRestartActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 通知旧主进程：跳板 Activity 已被系统创建；旧进程只有看到该 marker 才会退出。
+        runCatching {
+            java.io.File(filesDir, ProcessRestart.TRAMPOLINE_READY_MARKER)
+                .writeText(System.currentTimeMillis().toString())
+        }.onFailure {
+            PersistentLog.append("ERROR", "[ENGINE] unable to write trampoline ready marker: ${it.javaClass.simpleName}: ${it.message}")
+        }
         waitOldProcessThenLaunch(attempt = 0)
     }
 
@@ -33,7 +40,10 @@ class EngineRestartActivity : Activity() {
             if (launched) return@postDelayed
             launched = true
             if (!oldExited) {
-                PersistentLog.append("ERROR", "[ENGINE] old process exit lock still held after wait; launching new activity anyway")
+                // 旧进程仍在：不得在旧进程里启动 MainActivity（会复用旧进程/旧内核）；跳板退出，保持 fail-closed。
+                PersistentLog.append("ERROR", "[ENGINE] old process exit lock still held after wait; trampoline exits without launching MainActivity")
+                finish()
+                return@postDelayed
             }
             val intent = Intent(this, MainActivity::class.java).apply {
                 // 跳板与主 Activity 同默认 taskAffinity；NEW_TASK 确保把原任务带到前台，
