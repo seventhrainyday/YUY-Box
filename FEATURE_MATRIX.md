@@ -72,8 +72,8 @@
 | PORT | ✅ | ✅ | ✅ |
 | PROTOCOL（嗅探协议） | ✅ | ❌ | 🟡 仅 http/tls/quic/bittorrent 且需 sniffing |
 | INBOUND（入站） | ✅ | 🟡 IN-TYPE/IN-NAME 近似 | ✅ inboundTag |
-| GEOSITE | ✅ 本地 .srs | 🟡 需内置 geosite 数据，不能读 .srs | 🟡 geodata |
-| GEOIP | ✅ 本地 .srs | 🟡 需内置 geoip 数据，不能读 .srs | 🟡 geodata |
+| GEOSITE | ✅ 本地 .srs | ✅ 随包离线 geosite.dat（geodata-mode:true），不读 .srs | ✅ 随包离线 geosite.dat，不读 .srs |
+| GEOIP | ✅ 本地 .srs | ✅ 随包离线 geoip.dat（geodata-mode:true），不读 .srs | ✅ 随包离线 geoip.dat，不读 .srs |
 | PACKAGE（Android 包名） | ✅ | 🟡 PROCESS-NAME 近似 | ❌ |
 | UID | ✅ | ✅（Android） | ❌ |
 | invert 取反 | ✅ | ✅ NOT | ❌ |
@@ -108,7 +108,7 @@
 | 远程 / 直连双 DNS | ✅ | ✅（nameserver / 代理后缀） | 🟡 模块自行直连查询，经代理需额外合成 |
 | DNS 规则 DOMAIN / DOMAIN_SUFFIX | ✅ | ✅ nameserver-policy | ✅ server domains |
 | DNS 规则 DOMAIN_KEYWORD | ✅ | ❌ | ✅ |
-| DNS 规则 GEOSITE | ✅ 本地 .srs | 🟡 内置 geosite | 🟡 geodata |
+| DNS 规则 GEOSITE | ✅ 本地 .srs | ✅ 随包离线 geosite.dat | ✅ 随包离线 geosite.dat |
 | DNS 规则 REJECT | ✅ | ✅ rcode:// 近似 | ❌ |
 | 关闭缓存 | ✅ | 🟡 内存缓存常开 | ✅ |
 | strategy PREFER_IPV4 | ✅ | ✅ 双栈近似 | 🟡 无严格 IPv4 优先 |
@@ -199,7 +199,7 @@
 |---|---|---|---|
 | E1 | 全局/规则/直连三种模式 | 完成（代码+单测；三内核真机未实测） | **三内核生成器均实现** GLOBAL/RULE/DIRECT 语义与生成期校验；全局不吞规则（有提示、ip_is_private 仍直连）；sing-box 旧真机证据仅有 v1.0.1，Mihomo/Xray 数据面未实测 |
 | E2 | 域名/后缀/关键词/正则/IP CIDR/端口/协议/入站 | 部分（按内核） | sing-box 全部支持；Mihomo 无 PROTOCOL 规则、INBOUND 用 IN-TYPE/IN-NAME 近似；Xray PROTOCOL 仅 http/tls/quic/bittorrent、INBOUND=inboundTag、无 invert；不支持项由矩阵 error 明确拒绝；单测覆盖；真机未实测 |
-| E3 | geosite/geoip 规则集 | 部分（按内核） | **sing-box：本地 `.srs`**，缺失时生成期报错（审计 12）；**Mihomo：需内置 geosite/geoip 数据（生成 `GEOSITE/GEOIP` 规则），不能读取 `.srs`**；**Xray：geodata（`geosite:`/`geoip:`），不能读取 `.srs`**；`.srs` 规则集在 Mihomo/Xray 由矩阵明确报错；真机未实测 |
+| E3 | geosite/geoip 规则集 | 完成（代码+golden+官方解析；真机未实测） | **sing-box：本地 `.srs`**，缺失时生成期报错；**Mihomo：生成 `GEOSITE/GEOIP`，使用随 APK 打包的离线 geosite.dat/geoip.dat（geodata-mode:true），不读 `.srs`**；**Xray：生成 `geosite:`/`geoip:`，使用随包离线 geodata，不读 `.srs`**；三核「绕过大陆」均映射为 geosite-cn/geoip-cn 直连，DNS 直线策略一致；见 README 三核语义表；真机未实测 |
 | E4 | 按应用（包名/UID）规则 | 部分（按内核） | sing-box PACKAGE/UID 均支持（旧真机日志确认 `found package name`）；**Mihomo：UID 支持、PACKAGE 用 PROCESS-NAME 近似（矩阵 PARTIAL）**；**Xray：PACKAGE/UID 均不支持（分应用只能走 VpnService 层）**，生成期 error；三内核真机数据面未实测 |
 | E5 | 规则排序/启停/任意出站或分组 | 完成 | RoutingScreen |
 | E6 | 规则集下载/缓存/失败保留旧缓存 | 完成 | RuleSetUpdater 原子替换 |
@@ -385,3 +385,5 @@
 | S12 | 运行中切内核与失败回滚（B 线审计修复） | 完成（代码+单测；真机未实测） | 运行中 ACTION_START 恢复热重载、同引擎 `reload` 保留 TUN/旧会话；切内核/reload 失败以 `SessionRollbackSnapshot` 回滚内存与磁盘 active meta/config；`EngineSessionSwitchTest`、`SessionRollbackTest`、`ActiveSessionStoreTest`；真机切换未测 |
 | S13 | 打包/ABI 分包与 APK 校验 | 完成（构建/打包证据；新三内核包真机未实测） | 容器已构建三 ABI AAR（libbox 85,780,246 bytes 原有）；Debug 分包 APK：arm64 75,642,908 / armv7 76,731,702 / x86_64 80,458,117 bytes；当前签名 Release 1.0.6 分包 APK：arm64 56,010,481 / armv7 56,837,151 / x86_64 59,992,574 bytes，`apksigner verify` v2 通过（证书 SHA-256 `64181674…4b965b0`），每 APK 仅含对应 ABI 三内核 `.so`；arm64 包复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.6-arm64-v8a-release.apk`（SHA256 `a83fee3f…c227`），但**未安装/未运行真机** |
 | S14 | G 线测试/验收资产 | 完成（文档/测试/脚本；真机取证未做） | `ACCEPTANCE.md`（全部真机数据面未实测）、`EngineFixtures`/`EngineGoldenTest`/`EngineSelectionTest`、`scripts/validate-kernel-configs.sh`（官方二进制解析校验，缺失 SKIP）、`scripts/acceptance/*`、`evidence/` 模板；开发容器 2026-12-27 当前全量单测 **433** 项（含 1 个门控 skip）（core-link 104 / core-config 136 / core-backup 50 / app 120，0 skip）；官方解析：sing-box check（chain-two-hop.json）通过、xray `Configuration OK`（chain-two-hop.json、xhttp-vless-encryption.json）、mihomo `test is successful`（chain-two-hop.yaml、clash-import-ruleset.yaml，含 GeoSite/MMDB）——均为**非真机**；报告待归档；详见 `evidence/2026-12-27/build-and-validation.md` |
+| S15 | 1.0.7 绕过大陆（A 项） | 完成（代码+golden+官方解析；真机未实测） | sing-box 保持 geosite-cn/geoip-cn .srs 直连；Mihomo 生成 GEOSITE,cn,DIRECT + GEOIP,cn,DIRECT,no-resolve + geodata-mode:true + 国内域名 DNS 直连/fake-ip-filter；Xray 生成 geosite:cn/geoip:cn → direct + 国内域名 DNS 走直连；随包离线 geodata（Xray v26.9.30 geosite.dat/geoip.dat，校验 SHA256，脚本 fetch-geodata.sh）；三核 golden `golden/{singbox,mihomo,xray}/bypass-cn.*`；官方二进制校验通过 |
+| S16 | 1.0.7 日志/可观测性/切换防泄漏/生命周期（C-H 项） | 完成（代码+单测/golden；真机未实测） | 持久化日志 + 进程边界 + UncaughtExceptionHandler + 时序日志；Xray access/error 日志接入 + 流量 stats；sing-box CommandClient 生命周期收敛；procfs owner 回退/connection refused 分类；IPv6 模式显式日志；Mihomo reload 保留 TUN fd + 切内核守卫 VPN/进程重启/Wait + 单最近任务卡片 |

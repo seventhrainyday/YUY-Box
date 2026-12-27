@@ -252,13 +252,13 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.RULE, "rule.geosite", "GEOSITE 规则",
-            ok("本地 .srs rule_set", SB), part("需内核自带 geosite 数据（geosite:/规则集），不能直接读取 .srs 缓存", MH),
-            part("geosite: 匹配需 geodata 数据，不能直接读取 .srs 缓存", XR),
+            ok("本地 .srs rule_set", SB), ok("GEOSITE 规则使用随 APK 打包的离线 geosite.dat（geodata-mode:true），不能直接读取 .srs 缓存", MH),
+            ok("geosite: 规则使用随 APK 打包的离线 geosite.dat（xray.location.asset=filesDir），不能直接读取 .srs 缓存", XR),
         ),
         row(
             CapabilityCategory.RULE, "rule.geoip", "GEOIP 规则",
-            ok("本地 .srs rule_set", SB), part("需内核自带 geoip/mmdb 数据，不能直接读取 .srs 缓存", MH),
-            part("geoip: 匹配需 geodata 数据，不能直接读取 .srs 缓存", XR),
+            ok("本地 .srs rule_set", SB), ok("GEOIP 规则使用随 APK 打包的离线 geoip.dat（geodata-mode:true），不能直接读取 .srs 缓存", MH),
+            ok("geoip: 规则使用随 APK 打包的离线 geoip.dat，不能直接读取 .srs 缓存", XR),
         ),
         row(
             CapabilityCategory.RULE, "rule.package", "PACKAGE（Android 包名）规则",
@@ -305,6 +305,12 @@ internal object EngineMatrix {
             CapabilityCategory.FEATURE, "feature.chain", "链式代理（节点 detour）",
             ok("outbound detour", SB), ok("proxy dialer-proxy", MH),
             ok("streamSettings.sockopt.dialerProxy（v26.9.30 移除了 outbound proxySettings）", XR),
+        ),
+        row(
+            CapabilityCategory.FEATURE, "feature.bypass_cn", "绕过大陆（bypassCn）",
+            ok("geosite-cn/geoip-cn 本地 .srs 直连", SB),
+            ok("GEOSITE,cn,DIRECT + GEOIP,cn,DIRECT,no-resolve（随包离线 geodata，geodata-mode:true；国内域名 DNS 走直连）", MH),
+            ok("geosite:cn/geoip:cn → direct（随包离线 geodata；国内域名 DNS 走直连）", XR),
         ),
         row(
             CapabilityCategory.FEATURE, "feature.chain_hop_group", "链式跳引用代理组",
@@ -442,8 +448,8 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.DNS, "dns.rule.geosite", "DNS 规则 GEOSITE",
-            ok("rule_set", SB), part("geosite: 需要内置 geosite 数据", MH),
-            part("geosite: 需要 geodata 数据", XR),
+            ok("rule_set", SB), ok("geosite: 使用随包离线 geosite.dat", MH),
+            ok("geosite: 使用随包离线 geosite.dat", XR),
         ),
         row(
             CapabilityCategory.DNS, "dns.rule.target_reject", "DNS 规则目标 REJECT",

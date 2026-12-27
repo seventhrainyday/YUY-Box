@@ -68,8 +68,8 @@
 | PORT | ✅ | ✅ | ✅ |
 | PROTOCOL（嗅探协议） | ✅ | ❌ | 🟡 仅 http/tls/quic/bittorrent 且需 sniffing |
 | INBOUND（入站） | ✅ | 🟡 IN-TYPE/IN-NAME 近似 | ✅ inboundTag |
-| GEOSITE | ✅ 本地 .srs | 🟡 需内置 geosite 数据，不能读 .srs | 🟡 geodata |
-| GEOIP | ✅ 本地 .srs | 🟡 需内置 geoip 数据，不能读 .srs | 🟡 geodata |
+| GEOSITE | ✅ 本地 .srs | ✅ 随包离线 geosite.dat（geodata-mode） | ✅ 随包离线 geosite.dat |
+| GEOIP | ✅ 本地 .srs | ✅ 随包离线 geoip.dat（geodata-mode） | ✅ 随包离线 geoip.dat |
 | PACKAGE（Android 包名） | ✅ | 🟡 PROCESS-NAME 近似 | ❌ |
 | UID | ✅ | ✅（Android） | ❌ |
 | invert 取反 | ✅ | ✅ NOT | ❌ |
@@ -100,7 +100,7 @@
 | 远程 / 直连双 DNS | ✅ | ✅（nameserver / 代理后缀） | 🟡 模块自行直连查询，经代理需额外合成 |
 | DNS 规则 DOMAIN / DOMAIN_SUFFIX | ✅ | ✅ nameserver-policy | ✅ server domains |
 | DNS 规则 DOMAIN_KEYWORD | ✅ | ❌ | ✅ |
-| DNS 规则 GEOSITE | ✅ 本地 .srs | 🟡 内置 geosite | 🟡 geodata |
+| DNS 规则 GEOSITE | ✅ 本地 .srs | ✅ 随包离线 geosite.dat | ✅ 随包离线 geosite.dat |
 | DNS 规则 REJECT | ✅ | ✅ rcode:// 近似 | ❌ |
 | 关闭缓存 | ✅ | 🟡 内存缓存常开 | ✅ |
 | strategy PREFER_IPV4 | ✅ | ✅ 双栈近似 | 🟡 无严格 IPv4 优先 |

@@ -581,13 +581,19 @@ class EngineCapabilitiesTest {
             availableRuleSets = setOf("geosite-gfw"),
         )
         assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(withCache, KernelEngine.SING_BOX)).isEmpty())
-        // Mihomo/Xray 用自带 geodata：warning（不能读 .srs）而不是阻断
+        // Mihomo/Xray 使用随 APK 打包的离线 geodata（geosite.dat/geoip.dat），v1.0.7 起矩阵为完整支持。
         val mh = EngineCapabilities.validate(base, KernelEngine.MIHOMO)
         assertTrue(EngineCapabilities.errorsOf(mh).isEmpty())
-        assertTrue(hasWarning(mh, EngineCapabilities.CODE_PARTIAL_FEATURE, "rules[0].type"))
+        assertTrue(EngineCapabilities.warningsOf(mh).none { it.path == "rules[0].type" })
         val xr = EngineCapabilities.validate(base, KernelEngine.XRAY)
         assertTrue(EngineCapabilities.errorsOf(xr).isEmpty())
-        assertTrue(hasWarning(xr, EngineCapabilities.CODE_PARTIAL_FEATURE, "rules[0].type"))
+        assertTrue(EngineCapabilities.warningsOf(xr).none { it.path == "rules[0].type" })
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.capability(KernelEngine.MIHOMO, "rule.geosite"))
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.capability(KernelEngine.XRAY, "rule.geosite"))
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.capability(KernelEngine.MIHOMO, "rule.geoip"))
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.capability(KernelEngine.XRAY, "rule.geoip"))
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.capability(KernelEngine.MIHOMO, "feature.bypass_cn"))
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.capability(KernelEngine.XRAY, "feature.bypass_cn"))
     }
 
     @Test
