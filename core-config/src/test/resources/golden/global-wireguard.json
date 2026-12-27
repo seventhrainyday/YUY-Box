@@ -116,10 +116,10 @@
             {
                 "ip_cidr": [
                     "198.18.0.0/15",
-                    "fc00::/18"
+                    "fc00::/18",
+                    "2001:2::/48"
                 ],
-                "action": "route",
-                "outbound": "p_wgglobal"
+                "action": "reject"
             },
             {
                 "ip_is_private": true,

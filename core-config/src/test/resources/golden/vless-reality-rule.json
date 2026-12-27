@@ -160,6 +160,14 @@
                 "action": "hijack-dns"
             },
             {
+                "ip_cidr": [
+                    "198.18.0.0/15",
+                    "fc00::/18",
+                    "2001:2::/48"
+                ],
+                "action": "reject"
+            },
+            {
                 "domain_suffix": [
                     "example.com"
                 ],
@@ -216,14 +224,6 @@
             {
                 "protocol": [
                     "quic"
-                ],
-                "action": "reject"
-            },
-            {
-                "ip_cidr": [
-                    "198.18.0.0/15",
-                    "fc00::/18",
-                    "2001:2::/48"
                 ],
                 "action": "reject"
             },
