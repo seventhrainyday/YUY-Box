@@ -83,4 +83,31 @@ class PersistentLogCoreTest {
         assertEquals(0, core.logFilesForTest().size)
         assertTrue(core.exportText().isEmpty())
     }
+
+    @Test
+    fun replayedConnectionLogIsPersistedOnceButDistinctConnectionsAndContentStay() {
+        val dir = tempDir()
+        val core = PersistentLogCore(dir, maxFiles = 3, maxBytes = 1_000_000, redact = { it })
+        core.start(1, "1.0.11", "test", 1_700_000_000_000)
+        val xray = "2026/12/27 00:00:01 [Warning] [123456] proxy/vless/outbound: connection refused"
+        val xrayReplay = "2026/12/27 00:00:02 [Warning] [123456] proxy/vless/outbound: connection refused"
+        val sameIdOtherContent = "2026/12/27 00:00:03 [Warning] [123456] proxy/vless/outbound: i/o timeout"
+        val otherIdSameContent = "2026/12/27 00:00:04 [Warning] [654321] proxy/vless/outbound: connection refused"
+        core.append("WARN", xray, 1_700_000_000_001)
+        // 内核重连后缓冲重放：落盘只记一次（内存日志是否清空不影响磁盘导出）。
+        core.append("WARN", xrayReplay, 1_700_000_000_002)
+        core.append("WARN", sameIdOtherContent, 1_700_000_000_003)
+        core.append("WARN", otherIdSameContent, 1_700_000_000_004)
+        // 无连接 ID 的普通日志不做去重，避免误删重复的周期日志。
+        core.append("INFO", "no-id periodic log", 1_700_000_000_005)
+        core.append("INFO", "no-id periodic log", 1_700_000_000_006)
+
+        val exported = core.exportText()
+        assertEquals(2, exported.split("proxy/vless/outbound: connection refused").size - 1)
+        assertEquals(1, exported.split("proxy/vless/outbound: i/o timeout").size - 1)
+        assertEquals(2, exported.split("no-id periodic log").size - 1)
+        // 123456：首次连接行 + 同连接不同内容（超时）各一条；重放行被去重。
+        assertEquals(2, exported.split("[123456]").size - 1)
+        assertEquals(1, exported.split("[654321]").size - 1)
+    }
 }

@@ -11,6 +11,7 @@ import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.SubscriptionRemap
+import com.yuybox.app.service.NodeTrafficStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
@@ -41,12 +42,17 @@ class YuyRepository(
     private val db: AppDatabase,
     private val cipher: SecretCipher,
     private val settingsRepository: SettingsRepository,
+    private val nodeTrafficStore: NodeTrafficStore? = null,
 ) {
     private val profileDao = db.profileDao()
     private val groupDao = db.groupDao()
     private val ruleDao = db.ruleDao()
     private val subscriptionDao = db.subscriptionDao()
     private val latencyDao = db.latencyDao()
+
+    /** 进程内节点流量库；兼容未通过构造注入的现有调用方，JVM 单测/初始化前返回 null。 */
+    private fun trafficStore(): NodeTrafficStore? =
+        nodeTrafficStore ?: runCatching { com.yuybox.app.YuyBoxApp.instance.nodeTrafficStore }.getOrNull()
 
     // ---------- 解密读取 ----------
     private fun decodeProfile(entity: ProfileEntity): ProxyProfile {
@@ -254,6 +260,7 @@ class YuyRepository(
         }
         clearSelectedIfDeleted(ids)
         clearDetoursIfDeleted(ids)
+        pruneNodeTraffic()
     }
 
     private suspend fun clearSelectedIfDeleted(deleted: Set<String>) {
@@ -300,6 +307,7 @@ class YuyRepository(
                 latencyDao.deleteByIds(duplicates)
             }
             clearSelectedIfDeleted(duplicates.toSet())
+            pruneNodeTraffic()
         }
         return duplicates.size
     }
@@ -424,6 +432,13 @@ class YuyRepository(
                 if (changedOthers.isNotEmpty()) profileDao.upsertAll(changedOthers.map(::profileEntity))
             }
         }
+        // 订阅刷新换确定性 id：累计流量随 idMap 迁移到新 id（旧键删除、目标键已有记录则合并），
+        // 刷新后消失的旧节点记录一并清理；手动节点/其他订阅记录不受影响。
+        val newIds = remapped.mapTo(HashSet()) { it.id }
+        val removedIds = oldIds - newIds
+        if (idMap.isNotEmpty() || removedIds.isNotEmpty()) {
+            trafficStore()?.remapProfileIds(idMap, removedIds)
+        }
         if (oldIds.isNotEmpty()) {
             val settings = settingsRepository.current()
             val selectedId = settings.selectedProfileId
@@ -464,6 +479,14 @@ class YuyRepository(
         }
         latencyDao.deleteOrphans()
         if (affectedIds.isNotEmpty()) clearSelectedIfDeleted(affectedIds)
+        pruneNodeTraffic()
+    }
+
+    /** 删除节点/订阅、去重后清理已不存在的 profileId 的累计流量记录。 */
+    private suspend fun pruneNodeTraffic() {
+        val store = trafficStore() ?: return
+        val valid = snapshotProfiles().map { it.id }.toSet()
+        store.prune(valid)
     }
 
     // ---------- 延迟 ----------

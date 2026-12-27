@@ -244,7 +244,18 @@ class YuyVpnService : VpnService(), EngineHost {
                     )
                 }
                 startForegroundNow()
-                ioScope.launch { launchSession(source = "ACTION_START") }
+                ioScope.launch {
+                    try {
+                        launchSession(source = "ACTION_START")
+                    } catch (t: Throwable) {
+                        // 任何未预期异常都必须写出 auto-restore 终态，不能让跳板/UI 永远等不到 started|failed。
+                        serviceLog(
+                            ServiceState.LEVEL_ERROR,
+                            "ACTION_START session failed: ${t.javaClass.simpleName}: ${t.message}",
+                        )
+                        signalRestoreFailed("action-start-exception")
+                    }
+                }
             }
             ACTION_RELOAD -> {
                 startForegroundNow()
@@ -652,6 +663,9 @@ class YuyVpnService : VpnService(), EngineHost {
     private fun attachEventCollector(engine: Engine) {
         engineEventsJob?.cancel()
         logSeqGate.reset()
+        // 新内核实例的连接 ID 可能复用旧值：落盘侧重放去重表也随新会话重置；
+        // 同一内核的 command client 重连重放不会走这里，仍保持去重。
+        PersistentLog.resetReplayDedup()
         engineEventsJob = ioScope.launch {
             engine.events
                 .catch { t -> serviceLog(ServiceState.LEVEL_WARN, "engine event stream failed: ${t.javaClass.simpleName}") }
@@ -786,16 +800,22 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 1) 磁盘 active 回滚到旧 meta/config（进程重建/重试仍指向旧会话/旧内核）。
                 val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
                 // 2) 旧引擎已被停：重建旧引擎会话（新引擎若启动到一半先停掉并关 TUN）。
+                var restoreError: String? = null
                 val restored = oldConfig.isNotBlank() && runCatching {
                     // 恢复期间继续保持 defer（stop 失败引擎/旧引擎时不得提前关闭仍有效的 TUN）。
                     deferTunCloseForFailure = tunPfd != null || oldSettings.serviceMode == ServiceMode.VPN
                     stopEngineInternal(closeTun = false)
                     startEngine(oldConfig, oldSettings, oldMeta, source = "restore")
+                    // 恢复旧引擎同样必须在 VPN 模式下确认 TUN 已建立：无 TUN 只能报失败，
+                    // 绝不能恢复 STARTED/已连接；defer 保持 true 交由 onEngineFailure 接管守卫/阻断。
+                    if (!RestoredSessionTunPolicy.restoreEstablished(oldSettings.serviceMode, tunPfd != null)) {
+                        throw IllegalStateException("恢复旧引擎后未建立 VPN TUN")
+                    }
                     if (oldSettings.serviceMode != ServiceMode.VPN) {
                         deferTunCloseForFailure = false
                         closeTunInternal()
                     }
-                }.isSuccess
+                }.onFailure { restoreError = humanizeError(it) }.isSuccess
                 if (restored) {
                     rollbackNotificationModeSettings(source, rollback)
                     deferTunCloseForFailure = false
@@ -819,7 +839,9 @@ class YuyVpnService : VpnService(), EngineHost {
                     currentConfig = oldConfig
                     currentMeta = oldMeta
                     onEngineFailure(
-                        "新内核/配置启动失败，且旧配置无法恢复：$message" + (diskError?.let { "（$it）" } ?: ""),
+                        "新内核/配置启动失败，且旧配置无法恢复：$message" +
+                            (restoreError?.let { "（恢复旧配置失败：$it）" } ?: "") +
+                            (diskError?.let { "（$it）" } ?: ""),
                     )
                 }
             }
@@ -842,6 +864,9 @@ class YuyVpnService : VpnService(), EngineHost {
                 }
                 logSessionSettings(settings, meta)
                 bindNodeTraffic(meta, resetBaseline = false)
+                // 同引擎 reload 时出站累计值可能连续（sing-box/Mihomo）或归零（Xray）：
+                // TrafficSplitTracker 会按 per-tag 计数回退识别新代次，这里不能强制 resetBaseline，
+                // 否则连续累计会被当成新代次重复计入。
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
                 currentMeta = meta
@@ -868,7 +893,14 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 2) 新配置失败时恢复旧配置，避免丢失已有连接（引擎保留旧 TUN/会话）。
                 //    若引擎已明确告知旧配置仍在运行（如 TUN 参数变化被拒绝），绝不再做第二轮 reload（避免双重黑洞）。
                 val alreadyRestored = (t as? com.yuybox.app.engine.EngineReloadException)?.oldConfigRestored == true
-                val restored = alreadyRestored || (oldConfig.isNotBlank() && runCatching { engine.reload(oldSession) }.isSuccess)
+                var restoreError: String? = null
+                val rawRestored = alreadyRestored || (oldConfig.isNotBlank() && runCatching { engine.reload(oldSession) }
+                    .onFailure { restoreError = humanizeError(it) }.isSuccess)
+                // 恢复旧配置后 VPN 模式必须确实有 TUN；否则不恢复 STARTED/已连接，
+                // 保持 defer 交由 onEngineFailure 决定守卫/现有 TUN 阻断并显示失败通知。
+                val missingTunAfterRestore = rawRestored &&
+                    !RestoredSessionTunPolicy.restoreEstablished(oldSettings.serviceMode, tunPfd != null)
+                val restored = rawRestored && !missingTunAfterRestore
                 // 恢复成功（含 oldConfigRestored）必须复位 defer；恢复失败时 VPN 模式保留 defer，
                 // 由 onEngineFailure 走守卫/现有 TUN 阻断（NORMAL_FAILURE/BLOCKED_BY_GUARD 会再复位）。
                 deferTunCloseForFailure = EngineSwitchGuardPolicy.deferredTunCloseAfterReload(reloadDefer, restored)
@@ -898,8 +930,14 @@ class YuyVpnService : VpnService(), EngineHost {
                     currentSettings = oldSettings
                     currentConfig = oldConfig
                     currentMeta = oldMeta
+                    val failureHead = if (missingTunAfterRestore) {
+                        "新配置启动失败，旧配置已恢复但未建立 VPN TUN：$message"
+                    } else {
+                        "新配置启动失败，且旧配置无法恢复：$message" +
+                            (restoreError?.let { "（恢复旧配置失败：$it）" } ?: "")
+                    }
                     onEngineFailure(
-                        "新配置启动失败，且旧配置无法恢复：$message" + (diskError?.let { "（$it）" } ?: ""),
+                        failureHead + (diskError?.let { "（$it）" } ?: ""),
                     )
                 }
             }
@@ -1568,4 +1606,13 @@ class YuyVpnService : VpnService(), EngineHost {
         private const val FAILURE_NOTIFICATION_ID = YuyNotifications.NOTIFICATION_ID + 1
         private const val RELOAD_DEBOUNCE_MS = 300L
     }
+}
+
+/**
+ * 恢复旧会话（旧引擎/旧配置）后的连通性判定：VPN 模式必须有本服务的 TUN 才能恢复已连接；
+ * 无 TUN 一律按失败处理，由 onEngineFailure 接管守卫/阻断并发出失败通知。
+ */
+internal object RestoredSessionTunPolicy {
+    fun restoreEstablished(serviceMode: ServiceMode, hasTun: Boolean): Boolean =
+        serviceMode != ServiceMode.VPN || hasTun
 }

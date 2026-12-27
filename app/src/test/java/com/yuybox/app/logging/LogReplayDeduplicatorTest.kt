@@ -1,0 +1,100 @@
+package com.yuybox.app.logging
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LogReplayDeduplicatorTest {
+    @Test
+    fun xraySameConnectionIdSameContentIsAcceptedOnce() {
+        val dedup = LogReplayDeduplicator()
+        val line = "2026/12/27 00:00:01.123456 [Warning] [123456] proxy/vless/outbound: connection refused"
+        assertTrue(dedup.accept(line))
+        // 完全相同的一行重放
+        assertFalse(dedup.accept(line))
+        // 同一连接 ID、同一正文但时间戳/级别前缀不同（Xray 重新编号重放）
+        assertFalse(
+            dedup.accept("2026/12/27 00:00:02.000000 [Warning] [123456] proxy/vless/outbound: connection refused"),
+        )
+    }
+
+    @Test
+    fun differentConnectionIdOrDifferentContentIsKept() {
+        val dedup = LogReplayDeduplicator()
+        assertTrue(dedup.accept("[Info] [1] proxy/vless/outbound: connection refused"))
+        assertTrue(dedup.accept("[Info] [1] proxy/vless/outbound: i/o timeout"))
+        assertTrue(dedup.accept("[Info] [2] proxy/vless/outbound: connection refused"))
+        assertEquals(3, dedup.sizeForTest())
+    }
+
+    @Test
+    fun singBoxReplayWithDifferentElapsedIsDeduplicated() {
+        val dedup = LogReplayDeduplicator()
+        val first = "2026-12-27 00:00:00 INFO[0000] [123456789 12ms] inbound/tun[tun-in]: inbound connection from 172.19.0.1:1234"
+        val replay = "2026-12-27 00:00:03 INFO[0003] [123456789 25ms] inbound/tun[tun-in]: inbound connection from 172.19.0.1:1234"
+        assertTrue(dedup.accept(first))
+        assertFalse(dedup.accept(replay))
+        assertTrue(
+            dedup.accept(
+                "2026-12-27 00:00:03 INFO[0003] [123456790 25ms] inbound/tun[tun-in]: inbound connection from 172.19.0.1:1234",
+            ),
+        )
+        assertTrue(
+            dedup.accept(
+                "2026-12-27 00:00:03 INFO[0003] [123456789 25ms] inbound/tun[tun-in]: inbound connection to 1.2.3.4:443",
+            ),
+        )
+    }
+
+    @Test
+    fun linesWithoutConnectionIdAreNeverDropped() {
+        val dedup = LogReplayDeduplicator()
+        val line = "2026/12/27 00:00:00 from 172.19.0.1:1 accepted tcp:example.com:443 [tun-in >> direct]"
+        assertTrue(dedup.accept(line))
+        assertTrue(dedup.accept(line))
+        assertTrue(dedup.accept("plain message"))
+        assertTrue(dedup.accept("plain message"))
+        assertEquals(0, dedup.sizeForTest())
+    }
+
+    @Test
+    fun cacheIsBoundedAndEvictsOldestEntry() {
+        val dedup = LogReplayDeduplicator(maxEntries = 2)
+        val a = "[Info] [1] alpha"
+        val b = "[Info] [2] beta"
+        val c = "[Info] [3] gamma"
+        assertTrue(dedup.accept(a))
+        assertTrue(dedup.accept(b))
+        assertEquals(2, dedup.sizeForTest())
+        assertFalse("容量内重复仍去重", dedup.accept(a))
+        assertTrue(dedup.accept(c))
+        assertEquals("超过容量必须淘汰旧条目，内存不增长", 2, dedup.sizeForTest())
+        assertFalse("剩余条目仍然去重", dedup.accept(c))
+        assertTrue("被淘汰的最旧条目可重新进入，避免永久黑名单", dedup.accept(a))
+        assertEquals(2, dedup.sizeForTest())
+    }
+
+    @Test
+    fun resetClearsSeenEntries() {
+        val dedup = LogReplayDeduplicator()
+        val line = "[Error] [42] proxy/vless/inbound: failed"
+        assertTrue(dedup.accept(line))
+        assertFalse(dedup.accept(line))
+        dedup.reset()
+        assertEquals(0, dedup.sizeForTest())
+        assertTrue(dedup.accept(line))
+    }
+
+    @Test
+    fun classifierPrefixStillAllowsReplayDeduplication() {
+        val dedup = LogReplayDeduplicator()
+        val raw = "2026/12/27 00:00:01 [Warning] [77] outbound/vless[p_a]: connection refused to example.com:443"
+        val replay = "2026/12/27 00:00:02 [Warning] [77] outbound/vless[p_a]: connection refused to example.com:443"
+        val first = NetworkLogClassifier.classify(raw)
+        val second = NetworkLogClassifier.classify(replay)
+        assertTrue(first.contains("；原始："))
+        assertTrue(dedup.accept(first))
+        assertFalse(dedup.accept(second))
+    }
+}

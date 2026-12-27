@@ -1,5 +1,7 @@
 package com.yuybox.app.engine
 
+import com.yuybox.app.logging.LogReplayDeduplicator
+
 /**
  * 统一日志级别。ordinal 与 ServiceState 的 LEVEL_* 常量一致（0 panic .. 6 trace）。
  */
@@ -161,11 +163,17 @@ class EngineTrafficTracker {
 }
 
 /**
- * 日志高水位去重：seq > 0 的条目只有大于当前高水位才放行；seq == 0 直接放行。
+ * 日志去重：
+ * - seq > 0 的条目只有大于当前高水位才放行；seq == 0 直接放行；
+ * - 重连重放时即使 seq 被引擎重新编号，只要连接 ID 与正文相同也只放行一次
+ *   （见 [LogReplayDeduplicator]；无连接 ID 的日志不受影响）。
  * 收到 LogsCleared 或切换引擎时调用 [reset]。
  */
-class EngineLogSeqGate {
+class EngineLogSeqGate(
+    replayDedupMaxEntries: Int = LogReplayDeduplicator.DEFAULT_MAX_ENTRIES,
+) {
     private var highWater = 0L
+    private val replayDedup = LogReplayDeduplicator(replayDedupMaxEntries)
 
     @Synchronized
     fun filter(entries: List<EngineLog>): List<EngineLog> {
@@ -175,6 +183,7 @@ class EngineLogSeqGate {
                 if (entry.seq <= highWater) continue
                 highWater = entry.seq
             }
+            if (!replayDedup.accept(entry.message)) continue
             out += entry
         }
         return out
@@ -183,5 +192,6 @@ class EngineLogSeqGate {
     @Synchronized
     fun reset() {
         highWater = 0L
+        replayDedup.reset()
     }
 }

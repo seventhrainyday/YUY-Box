@@ -34,6 +34,8 @@ class PersistentLogCore(
     private var currentDay: String = ""
     private var currentSize: Long = 0L
     private var fileCounter: Int = 0
+    /** 落盘侧重放去重：内核重连清空内存日志后重放同连接 ID 同内容，导出文件中只保留一次。 */
+    private val replayDedup = LogReplayDeduplicator()
 
     fun start(pid: Long, version: String, device: String, now: Long = System.currentTimeMillis()) {
         synchronized(lock) {
@@ -60,6 +62,7 @@ class PersistentLogCore(
             if (out == null) openNewFileLocked(time, dayKey(time))
             for (line in safe.split('\n', '\r')) {
                 if (line.isEmpty()) continue
+                if (!replayDedup.accept(line)) continue
                 val entry = formatTime(time) + " [" + level.lowercase(Locale.US) + "] " + line
                 val bytes = entry.toByteArray(Charsets.UTF_8).size + 1
                 val day = dayKey(time)
@@ -108,8 +111,14 @@ class PersistentLogCore(
             out = null
             currentFile = null
             currentSize = 0L
+            replayDedup.reset()
             for (file in logFilesLocked()) runCatching { file.delete() }
         }
+    }
+
+    /** 切换内核/新建会话时清空重放去重表：新连接即使复用了旧连接 ID 也是不同连接。 */
+    fun resetReplayDedup() {
+        synchronized(lock) { replayDedup.reset() }
     }
 
     internal fun currentFileForTest(): File? = currentFile
@@ -210,6 +219,10 @@ object PersistentLog {
 
     fun clear() {
         core?.clear()
+    }
+
+    fun resetReplayDedup() {
+        core?.resetReplayDedup()
     }
 
     /**

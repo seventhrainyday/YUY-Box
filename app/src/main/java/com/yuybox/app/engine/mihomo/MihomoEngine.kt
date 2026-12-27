@@ -382,7 +382,10 @@ class MihomoEngine internal constructor(
     }
 
     private fun isGlobalMode(config: String): Boolean =
-        Regex("""(?m)^\s*mode\s*:\s*["']?global["']?\s*(?:#.*)?$""").containsMatchIn(config)
+        Regex("""(?m)^\s*mode\s*:\s*["']?global["']?\s*(?:#.*)?$""").containsMatchIn(config) ||
+            // 1.0.11：Mihomo 所有模式统一写 mode: rule；global 以安全规则 + MATCH,GLOBAL 表达，
+            // 仍需启动时 PUT /proxies/GLOBAL 落地选中节点（显式 GLOBAL 组首项为 finalTag）。
+            Regex("""(?m)^\s*-\s*["']?MATCH,GLOBAL["']?\s*(?:#.*)?$""").containsMatchIn(config)
 
     private fun awaitApiReady(api: ClashApiClient) {
         val deadline = System.currentTimeMillis() + API_READY_TIMEOUT_MS

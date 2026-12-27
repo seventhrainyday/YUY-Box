@@ -1,6 +1,15 @@
 package com.yuybox.app.service
 
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.SubscriptionIds
+import com.yuybox.core.model.SubscriptionRemap
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -36,5 +45,89 @@ class NodeTrafficStoreTest {
         reloaded.addDeltas(mapOf("node-c" to Pair(7L, 8L)))
         reloaded.prune(setOf("node-a", "node-c"))
         assertEquals(setOf("node-a", "node-c"), reloaded.records.value.keys)
+    }
+
+    @Test
+    fun remapMigratesTotalsMergesExistingTargetAndDropsOldKeys() {
+        val dir = Files.createTempDirectory("node-traffic-remap").toFile()
+        val file = File(dir, "node-traffic.json")
+        val store = NodeTrafficStore(file, now = { 1000L })
+        store.addDeltas(
+            mapOf(
+                "old-a" to Pair(10L, 20L),
+                "new-a" to Pair(5L, 6L),
+                "old-b" to Pair(1L, 2L),
+                "keep" to Pair(3L, 4L),
+                "dropped" to Pair(7L, 8L),
+            ),
+        )
+        // new-a 自己也有累计（例如另一节点合并/目标键已有记录）：迁移必须累加而不是覆盖。
+        store.remapProfileIds(
+            idMap = mapOf("old-a" to "new-a", "old-b" to "new-b", "keep" to "keep"),
+            removedIds = setOf("dropped"),
+        )
+
+        assertEquals(setOf("new-a", "new-b", "keep"), store.records.value.keys)
+        assertNull(store.records.value["old-a"])
+        assertFalse(store.records.value.containsKey("dropped"))
+        val merged = store.records.value.getValue("new-a")
+        assertEquals("new-a", merged.profileId)
+        assertEquals(15L, merged.uploadTotal)
+        assertEquals(26L, merged.downloadTotal)
+        assertEquals(1L, store.records.value.getValue("new-b").uploadTotal)
+        assertEquals(2L, store.records.value.getValue("new-b").downloadTotal)
+        assertEquals(3L, store.records.value.getValue("keep").uploadTotal)
+
+        // 迁移结果落盘，重启后仍在；旧键不复活。
+        val reloaded = NodeTrafficStore(file, now = { 2000L })
+        assertEquals(setOf("new-a", "new-b", "keep"), reloaded.records.value.keys)
+        assertEquals(15L, reloaded.records.value.getValue("new-a").uploadTotal)
+        assertEquals(26L, reloaded.records.value.getValue("new-a").downloadTotal)
+    }
+
+    @Test
+    fun remapIsIdempotentAndEmptyInputKeepsRecords() {
+        val dir = Files.createTempDirectory("node-traffic-idem").toFile()
+        val store = NodeTrafficStore(File(dir, "node-traffic.json"), now = { 1000L })
+        store.addDeltas(mapOf("old-a" to Pair(9L, 10L)))
+        store.remapProfileIds(emptyMap(), emptySet())
+        assertEquals(setOf("old-a"), store.records.value.keys)
+        store.remapProfileIds(mapOf("old-a" to "new-a"))
+        val once = store.records.value
+        store.remapProfileIds(mapOf("old-a" to "new-a"))
+        assertEquals(once, store.records.value)
+        assertEquals(9L, store.records.value.getValue("new-a").uploadTotal)
+        assertEquals(10L, store.records.value.getValue("new-a").downloadTotal)
+    }
+
+    @Test
+    fun subscriptionRefreshMovesAccumulatedTrafficToNewDeterministicId() {
+        fun node(password: String) = ProxyProfile(
+            id = "tmp",
+            type = Protocols.SHADOWSOCKS,
+            name = "Front",
+            server = "front.example.com",
+            port = 8388,
+            fields = mapOf(FieldKeys.METHOD to "aes-256-gcm", FieldKeys.PASSWORD to password),
+        )
+        val subId = "sub-1"
+        val oldProfiles = SubscriptionIds.remapForSubscription(subId, listOf(node("old-password")))
+        val newProfiles = SubscriptionIds.remapForSubscription(subId, listOf(node("new-password")))
+        val oldId = oldProfiles.single().id
+        val newId = newProfiles.single().id
+        assertNotEquals("密码变化后订阅节点 id 必须改变", oldId, newId)
+        val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, newProfiles)
+        assertEquals(newId, idMap[oldId])
+
+        val dir = Files.createTempDirectory("node-traffic-sub").toFile()
+        val store = NodeTrafficStore(File(dir, "node-traffic.json"), now = { 1000L })
+        store.addDeltas(mapOf(oldId to Pair(111L, 222L)))
+        val newIds = newProfiles.map { it.id }.toSet()
+        store.remapProfileIds(idMap, removedIds = oldProfiles.map { it.id }.toSet() - newIds)
+
+        assertNull(store.records.value[oldId])
+        assertTrue(store.records.value.containsKey(newId))
+        assertEquals(111L, store.records.value.getValue(newId).uploadTotal)
+        assertEquals(222L, store.records.value.getValue(newId).downloadTotal)
     }
 }

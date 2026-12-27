@@ -444,6 +444,62 @@ class XrayEngineTest {
     }
 
     @Test
+    fun xrayLogLevelsFollowHeadersAndReplayedConnectionLinesAreDeduped() = runBlocking {
+        val dir = Files.createTempDirectory("xray-log-levels").toFile().absolutePath
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
+        val seen = CopyOnWriteArrayList<Pair<EngineLogLevel, String>>()
+        val collector = launch(Dispatchers.Default) {
+            engine.events.collect { ev ->
+                if (ev is EngineEvent.Logs) {
+                    for (entry in ev.entries) seen += entry.level to entry.message
+                }
+            }
+        }
+        try {
+            engine.start(session(workingDir = dir), host)
+            File(dir, "xray-access.log").appendText(
+                "2026/12/27 00:00:00 from 1.2.3.4:1 accepted tcp:access.example:443 [tun-in >> direct]\n",
+            )
+            File(dir, "xray-error.log").appendText(
+                "2026/12/27 00:00:01.000000 [Debug] [100] debug header line\n" +
+                    "2026/12/27 00:00:02.000000 [Info] [101] info header line\n" +
+                    "2026/12/27 00:00:03.000000 [Warning] [102] warning header line\n" +
+                    "2026/12/27 00:00:04.000000 [Error] [103] error header line\n" +
+                    "2026/12/27 00:00:05.000000 [Warning] [104] replayed error line\n" +
+                    "2026/12/27 00:00:06.000000 [Warning] [104] replayed error line\n",
+            )
+            withTimeout(6000) {
+                while (
+                    !(seen.any { it.second.contains("access.example:443") } &&
+                        seen.any { it.second.contains("debug header line") } &&
+                        seen.any { it.second.contains("error header line") })
+                ) {
+                    delay(10)
+                }
+            }
+            // 再多等一轮 tail，确认重复行若未被去重会进入收集列表。
+            delay(800)
+            fun levelOf(fragment: String): EngineLogLevel =
+                seen.first { it.second.contains(fragment) }.first
+            assertEquals("access 无级别头应默认 INFO", EngineLogLevel.INFO, levelOf("access.example:443"))
+            assertEquals("Xray [Debug] 应映射 DEBUG", EngineLogLevel.DEBUG, levelOf("debug header line"))
+            assertEquals("Xray [Info] 不得标成 WARN", EngineLogLevel.INFO, levelOf("info header line"))
+            assertEquals("Xray [Warning] 应映射 WARN", EngineLogLevel.WARN, levelOf("warning header line"))
+            assertEquals("Xray [Error] 应映射 ERROR", EngineLogLevel.ERROR, levelOf("error header line"))
+            assertEquals(
+                "同连接 ID 同内容重复行只应进入一次",
+                1,
+                seen.count { it.second.contains("replayed error line") },
+            )
+        } finally {
+            runCatching { engine.stop() }
+            collector.cancel()
+        }
+    }
+
+    @Test
     fun startFailureClosesTunAndDoesNotLeaveHalfState() = runBlocking {
         val bridge = FakeBridge().apply { startError = "boom" }
         val host = FakeHost()

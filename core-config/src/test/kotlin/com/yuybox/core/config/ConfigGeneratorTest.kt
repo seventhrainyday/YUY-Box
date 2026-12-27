@@ -448,24 +448,30 @@ class ConfigGeneratorTest {
         assertTrue(route["find_process"]!!.jsonPrimitive.boolean)
         assertEquals("dns-direct", route["default_domain_resolver"]!!.jsonPrimitive.content)
         val rules = route["rules"]!!.jsonArray
-        // 顺序：sniff（非终结动作）→ r-domain(10) r-ip(20) r-pkg(30) r-port(40) r-geo(50) r-kw(60) r-proto(70) → bypassLan → bypassCn×2
+        // 顺序：sniff（非终结动作）→ hijack-dns → FakeIP 段 REJECT（无条件，必须在用户规则之前）
+        // → r-domain(10) r-ip(20) r-pkg(30) r-port(40) r-geo(50) r-kw(60) r-proto(70) → bypassLan → bypassCn×2
         assertEquals(13, rules.size)
         assertEquals("sniff", rules[0].jsonObject["action"]!!.jsonPrimitive.content)
         // 审计要求：三种模式都必须无条件插入 hijack-dns（sniff 之后、用户规则之前），
         // 且必须带 protocol=dns 条件（否则会劫持所有 UDP 导致无网）。
         assertEquals("hijack-dns", rules[1].jsonObject["action"]!!.jsonPrimitive.content)
         assertEquals("dns", rules[1].jsonObject["protocol"]!!.jsonPrimitive.content)
-        assertEquals("example.com", rules[2].jsonObject["domain_suffix"]!!.jsonArray[0].jsonPrimitive.content)
-        assertEquals("g_grpselect", rules[2].jsonObject["outbound"]!!.jsonPrimitive.content)
-        assertEquals("direct", rules[3].jsonObject["outbound"]!!.jsonPrimitive.content)
-        assertEquals(listOf("com.example.app"), rules[4].jsonObject["package_name"]!!.jsonArray.map { it.jsonPrimitive.content })
-        assertEquals("p_trojan1", rules[4].jsonObject["outbound"]!!.jsonPrimitive.content)
+        // FakeIP 开启/关闭、三种模式都在用户规则之前兜底 REJECT 假 IP 段，绝不直连或发给节点。
+        assertEquals("reject", rules[2].jsonObject["action"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("198.18.0.0/15", "fc00::/18", "2001:2::/48"),
+            rules[2].jsonObject["ip_cidr"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertNull("FakeIP 段兜底规则不能带 outbound", rules[2].jsonObject["outbound"])
+        assertEquals("example.com", rules[3].jsonObject["domain_suffix"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("g_grpselect", rules[3].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals("direct", rules[4].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals(listOf("com.example.app"), rules[5].jsonObject["package_name"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("p_trojan1", rules[5].jsonObject["outbound"]!!.jsonPrimitive.content)
         // 混合端口 -> logical or
-        assertEquals("logical", rules[5].jsonObject["type"]!!.jsonPrimitive.content)
-        assertEquals("reject", rules[5].jsonObject["action"]!!.jsonPrimitive.content)
-        assertEquals(listOf("geosite-cn"), rules[6].jsonObject["rule_set"]!!.jsonArray.map { it.jsonPrimitive.content })
-        assertEquals("reject", rules[8].jsonObject["action"]!!.jsonPrimitive.content)
-        // FakeIP 关闭的兜底 reject 在 bypassLan 之前（防止 ip_is_private 先把 198.18/15 直连）。
+        assertEquals("logical", rules[6].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("reject", rules[6].jsonObject["action"]!!.jsonPrimitive.content)
+        assertEquals(listOf("geosite-cn"), rules[7].jsonObject["rule_set"]!!.jsonArray.map { it.jsonPrimitive.content })
         assertEquals("reject", rules[9].jsonObject["action"]!!.jsonPrimitive.content)
         assertTrue(rules[10].jsonObject["ip_is_private"]!!.jsonPrimitive.boolean)
         assertEquals("direct", rules[10].jsonObject["outbound"]!!.jsonPrimitive.content)
@@ -550,13 +556,14 @@ class ConfigGeneratorTest {
         assertEquals("g_grpauto", route["final"]!!.jsonPrimitive.content)
         assertEquals("dns-remote", route["default_domain_resolver"]!!.jsonPrimitive.content)
         val rules = route["rules"]!!.jsonArray
-        // sniff + 无条件 hijack-dns + FakeIP 豁免（在用户规则之前） + 4 条用户规则 = 7
+        // sniff + 无条件 hijack-dns + FakeIP 段 REJECT（在用户规则之前） + 4 条用户规则 = 7
         assertEquals(7, rules.size)
         assertEquals("sniff", rules[0].jsonObject["action"]!!.jsonPrimitive.content)
         assertEquals("hijack-dns", rules[1].jsonObject["action"]!!.jsonPrimitive.content)
         val fakeRule = rules[2].jsonObject
         assertEquals("198.18.0.0/15", fakeRule["ip_cidr"]!!.jsonArray[0].jsonPrimitive.content)
-        assertEquals("g_grpauto", fakeRule["outbound"]!!.jsonPrimitive.content)
+        assertEquals("reject", fakeRule["action"]!!.jsonPrimitive.content)
+        assertNull("FakeIP 段兜底规则不能带 outbound", fakeRule["outbound"])
         assertEquals("g_grpselect2", rules[3].jsonObject["outbound"]!!.jsonPrimitive.content)
         assertEquals("hijack-dns", rules[5].jsonObject["action"]!!.jsonPrimitive.content)
         assertTrue(rules[6].jsonObject["invert"]!!.jsonPrimitive.boolean)
@@ -587,13 +594,14 @@ class ConfigGeneratorTest {
         assertEquals("p_wgglobal", result.finalTag)
         val root = parse(result)
         val route = root["route"]!!.jsonObject
-        // GLOBAL：用户规则不生效，但 sniff、hijack-dns、FakeIP 豁免与内置 ip_is_private->direct 仍存在。
+        // GLOBAL：用户规则不生效，但 sniff、hijack-dns、FakeIP 段 REJECT 与内置 ip_is_private->direct 仍存在。
         val globalRules = route["rules"]!!.jsonArray
         assertEquals(4, globalRules.size)
         assertEquals("sniff", globalRules[0].jsonObject["action"]!!.jsonPrimitive.content)
         assertEquals("hijack-dns", globalRules[1].jsonObject["action"]!!.jsonPrimitive.content)
         assertEquals("198.18.0.0/15", globalRules[2].jsonObject["ip_cidr"]!!.jsonArray[0].jsonPrimitive.content)
-        assertEquals("p_wgglobal", globalRules[2].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals("reject", globalRules[2].jsonObject["action"]!!.jsonPrimitive.content)
+        assertNull("FakeIP 段兜底规则不能带 outbound", globalRules[2].jsonObject["outbound"])
         assertTrue(globalRules[3].jsonObject["ip_is_private"]!!.jsonPrimitive.boolean)
         assertEquals("direct", globalRules[3].jsonObject["outbound"]!!.jsonPrimitive.content)
         assertNull(route["rule_set"])
@@ -623,9 +631,11 @@ class ConfigGeneratorTest {
         assertNull(root["outbounds"]!!.jsonArray.firstOrNull { it.jsonObject["tag"]?.jsonPrimitive?.content == "yuy_auto" })
         val route = root["route"]!!.jsonObject
         assertEquals("direct", route["final"]!!.jsonPrimitive.content)
-        // 直连模式：FakeIP 开启时保留 sniff + hijack-dns + FakeIP 豁免（映射/嗅探），保证旧假 IP 可直连。
+        // 直连模式：FakeIP 开启时保留 sniff + hijack-dns + FakeIP 段 REJECT 兜底；
+        // 映射存在的旧假 IP 由 FakeIP store 还原成域名后走 final=direct，无映射假 IP 快速拒绝而非直连拨号。
         val actions = route["rules"]!!.jsonArray.map { it.jsonObject["action"]?.jsonPrimitive?.content }
-        assertEquals(listOf("sniff", "hijack-dns", "route"), actions)
+        assertEquals(listOf("sniff", "hijack-dns", "reject"), actions)
+        assertNull("FakeIP 段兜底规则不能带 outbound", route["rules"]!!.jsonArray[2].jsonObject["outbound"])
         val dns = root["dns"]!!.jsonObject
         assertEquals(2, dns["servers"]!!.jsonArray.size)
         assertTrue(dns["servers"]!!.jsonArray.any { it.jsonObject["type"]?.jsonPrimitive?.content == "fakeip" })
@@ -994,7 +1004,7 @@ class ConfigGeneratorTest {
         println("[perf] generate 1000 profiles + 200 rules + 10 groups: best=${best}ms")
         assertTrue("config generation took ${best}ms, target < 500ms", best < 500)
         val success = success(request)
-        assertEquals(204, parse(success)["route"]!!.jsonObject["rules"]!!.jsonArray.size) // 200 user rules + sniff + hijack-dns + bypassLan + FakeIP-off fallback reject
+        assertEquals(204, parse(success)["route"]!!.jsonObject["rules"]!!.jsonArray.size) // 200 user rules + sniff + hijack-dns + bypassLan + FakeIP 段兜底 reject
     }
 
     // ------------------------------------------------------------ 审计回归（2026-12 全仓审计）
@@ -1007,7 +1017,8 @@ class ConfigGeneratorTest {
         assertEquals("dns", hijack["protocol"]?.jsonPrimitive?.content)
         assertEquals("hijack-dns", ruleRules[1]["action"]?.jsonPrimitive?.content)
         assertEquals("dns", ruleRules[1]["protocol"]?.jsonPrimitive?.content)
-        assertTrue(ruleRules[2].containsKey("domain"))
+        assertEquals("reject", ruleRules[2]["action"]?.jsonPrimitive?.content)
+        assertTrue(ruleRules[3].containsKey("domain"))
 
         val globalRes = success(req(profiles = listOf(profile), settings = baseSettings(RouteMode.GLOBAL)))
         val globalRules = parse(globalRes)["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
@@ -1026,7 +1037,7 @@ class ConfigGeneratorTest {
     }
 
     @Test
-    fun auditFakeIpExemptedBeforeBypassLanAndCarvedOutOfRouteExclude() {
+    fun auditFakeIpRangeRejectedBeforeBypassLanAndCarvedOutOfRouteExclude() {
         val settings = baseSettings().copy(
             dns = baseSettings().dns.copy(fakeIp = true),
             ipv6Mode = Ipv6Mode.PROXY_ONLY,
@@ -1038,14 +1049,16 @@ class ConfigGeneratorTest {
             r["ip_cidr"]?.jsonArray?.map { it.jsonPrimitive.content }?.containsAll(listOf("198.18.0.0/15", "fc00::/18")) == true
         }
         val privateIndex = rules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.boolean == true }
-        assertTrue("FakeIP 豁免规则必须在 bypassLan 之前", fakeIndex >= 0 && privateIndex > fakeIndex)
-        assertEquals("p_ss1", rules[fakeIndex]["outbound"]!!.jsonPrimitive.content)
+        assertTrue("FakeIP 段 REJECT 规则必须在 bypassLan 之前", fakeIndex >= 0 && privateIndex > fakeIndex)
+        assertEquals("reject", rules[fakeIndex]["action"]!!.jsonPrimitive.content)
+        assertNull("FakeIP 段兜底规则不能带 outbound", rules[fakeIndex]["outbound"])
 
         val globalSettings = settings.copy(routeMode = RouteMode.GLOBAL)
         val globalRules = parse(success(req(profiles = listOf(ss(groupId = null)), settings = globalSettings)))["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
         val gFake = globalRules.indexOfFirst { it["ip_cidr"] != null }
         val gPrivate = globalRules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.boolean == true }
-        assertTrue("全局模式也要 FakeIP 豁免且在 bypassLan 前", gFake >= 0 && gPrivate > gFake)
+        assertTrue("全局模式也要 FakeIP 段 REJECT 且在 bypassLan 前", gFake >= 0 && gPrivate > gFake)
+        assertEquals("reject", globalRules[gFake]["action"]!!.jsonPrimitive.content)
 
         val tun = root["inbounds"]!!.jsonArray.map { it.jsonObject }.first { it["type"]!!.jsonPrimitive.content == "tun" }
         val exclude = tun["route_exclude_address"]!!.jsonArray.map { it.jsonPrimitive.content }
@@ -1053,6 +1066,61 @@ class ConfigGeneratorTest {
         assertFalse("不能整段排除 fc00::/7 把 FakeIP 也排除", exclude.contains("fc00::/7"))
         assertTrue(exclude.contains("fd00::/8"))
         assertTrue(exclude.contains("fe80::/10"))
+    }
+
+    @Test
+    fun fakeIpRangeRejectedBeforeUserRulesInEveryRouteModeAndFakeIpState() {
+        for (mode in RouteMode.values()) {
+            for (fakeIp in listOf(false, true)) {
+                val label = "sing-box $mode fakeIp=$fakeIp"
+                val base = baseSettings(mode)
+                val settings = base.copy(
+                    bypassLan = true,
+                    bypassCn = false,
+                    dns = base.dns.copy(fakeIp = fakeIp),
+                )
+                val userRule = rule("r-fake-proxy", RuleType.IP_CIDR, "198.18.0.0/15", OutboundRefs.PROXY)
+                val result = success(req(profiles = listOf(ss(groupId = null)), rules = listOf(userRule), settings = settings))
+                val rules = parse(result)["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+                val actions = rules.map { it["action"]?.jsonPrimitive?.content }
+                assertEquals("$label 规则顺序应为 sniff→hijack-dns→reject：$actions", listOf("sniff", "hijack-dns", "reject"), actions.take(3))
+                val rejectRule = rules[2]
+                assertTrue(
+                    "$label FakeIP 兜底必须覆盖三内核假 IP 段：$rejectRule",
+                    rejectRule["ip_cidr"]!!.jsonArray.map { it.jsonPrimitive.content }
+                        .containsAll(listOf("198.18.0.0/15", "fc00::/18", "2001:2::/48")),
+                )
+                assertNull("$label FakeIP 兜底规则不能带 outbound", rejectRule["outbound"])
+                val firstFakeMatch = rules.indexOfFirst { r ->
+                    r["ip_cidr"]?.jsonArray?.any { it.jsonPrimitive.content == "198.18.0.0/15" } == true
+                }
+                assertEquals("$label 第一条命中 198.18.0.0/15 的规则必须是兜底 REJECT", 2, firstFakeMatch)
+                if (mode == RouteMode.RULE) {
+                    // 用户 IP-CIDR 假 IP 段规则即使在后面，也不能抢在兜底 REJECT 前把假 IP 发给节点。
+                    assertTrue(
+                        "$label 用户规则应在兜底 REJECT 之后：$actions",
+                        rules.drop(3).any { r ->
+                            r["ip_cidr"]?.jsonArray?.any { it.jsonPrimitive.content == "198.18.0.0/15" } == true
+                        },
+                    )
+                } else {
+                    assertTrue(
+                        "$label 直连/全局模式不得生成用户假 IP 规则",
+                        rules.none { r ->
+                            r["ip_cidr"]?.jsonArray?.any { it.jsonPrimitive.content == "198.18.0.0/15" } == true &&
+                                r["outbound"] != null
+                        },
+                    )
+                }
+                if (fakeIp) {
+                    val dns = parse(result)["dns"]!!.jsonObject
+                    assertTrue(
+                        "$label FakeIP 开启时必须保留 fakeip DNS 服务（映射还原在规则匹配前完成，映射连接不会被 REJECT 误伤）",
+                        dns["servers"]!!.jsonArray.any { it.jsonObject["type"]?.jsonPrimitive?.content == "fakeip" },
+                    )
+                }
+            }
+        }
     }
 
     @Test

@@ -135,6 +135,35 @@ class ServiceEventMapperTest {
     }
 
     @Test
+    fun replayedConnectionLogsAreRecordedOnceButDistinctConnectionsAndContentStay() {
+        val xray = "2026/12/27 00:00:01 [Warning] [123456] proxy/vless/outbound: connection refused"
+        val xrayReplay = "2026/12/27 00:00:02 [Warning] [123456] proxy/vless/outbound: connection refused"
+        val sameIdOtherContent = "2026/12/27 00:00:03 [Warning] [123456] proxy/vless/outbound: i/o timeout"
+        val otherIdSameContent = "2026/12/27 00:00:04 [Warning] [654321] proxy/vless/outbound: connection refused"
+        apply(
+            EngineEvent.Logs(
+                listOf(
+                    EngineLog(level = EngineLogLevel.WARN, message = xray, seq = 1),
+                    // 重连重放会拿到新的 seq：seq 高水位拦不住，必须按连接 ID + 内容幂等去重。
+                    EngineLog(level = EngineLogLevel.WARN, message = xrayReplay, seq = 2),
+                    EngineLog(level = EngineLogLevel.WARN, message = sameIdOtherContent, seq = 3),
+                    EngineLog(level = EngineLogLevel.WARN, message = otherIdSameContent, seq = 4),
+                ),
+            ),
+        )
+        assertEquals(
+            listOf(xray, sameIdOtherContent, otherIdSameContent),
+            ServiceState.logs.value.map { it.message },
+        )
+
+        // 内核 clearLogs + 重放：内存先清后重放一次，不会在缓冲里出现两行。
+        apply(EngineEvent.LogsCleared)
+        apply(EngineEvent.Logs(listOf(EngineLog(level = EngineLogLevel.WARN, message = xray, seq = 1))))
+        apply(EngineEvent.Logs(listOf(EngineLog(level = EngineLogLevel.WARN, message = xrayReplay, seq = 2))))
+        assertEquals(listOf(xray), ServiceState.logs.value.map { it.message })
+    }
+
+    @Test
     fun engineSwitchKeepsTrafficContinuousResetsSessionAndDoesNotDuplicateLogs() {
         apply(EngineEvent.Traffic(EngineTraffic(uploadTotal = 100, downloadTotal = 200, connectionsIn = 3, connectionsOut = 4)))
         apply(

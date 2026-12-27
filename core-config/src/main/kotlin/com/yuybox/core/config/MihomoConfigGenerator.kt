@@ -616,6 +616,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
 
         // GLOBAL 模式：显式生成 GLOBAL 选择组并把 finalTag 放首位，保证流量进来前就选中目标节点，
         // 不依赖引擎启动后通过 Clash API 第二次切换（避免先落到默认节点再切换的窗口）。
+        // 1.0.11 起 GLOBAL 也写 mode: rule，流量通过 "MATCH,GLOBAL" 进入该组（组首项仍是 finalTag，
+        // 默认选中即选中节点；组本身保留，兼容 Clash API 选择语义）。
+        var globalGroupAdded = false
         if (settings.routeMode == RouteMode.GLOBAL && finalTag.isNotBlank() && finalTag != "DIRECT") {
             val names = LinkedHashSet<String>()
             names += finalTag
@@ -627,6 +630,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 "type" to "select",
                 "proxies" to names.toList(),
             ))
+            globalGroupAdded = true
         }
 
         // 规则
@@ -666,17 +670,22 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 else -> { err("MISSING_OUTBOUND", "$path.outbound", "不支持的规则出站「$ref」", "重新选择规则出站"); null }
             }
         }
-        // FakeIP 关闭/直连残留假 IP 兜底：客户端可能缓存了上次会话的假 IP；未启用 FakeIP 时直接 REJECT，
-        // 避免把 198.18/旧 IPv6 假 IP 交给代理节点或真实直连。
-        if (!fakeIpActive) {
-            ruleLines += "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
-            if (settings.ipv6Mode != Ipv6Mode.DISABLED) {
-                ruleLines += "IP-CIDR6,fc00::/18,REJECT,no-resolve"
-                ruleLines += "IP-CIDR6,2001:2::/48,REJECT,no-resolve"
-            }
+        // FakeIP 段快速拒绝（规则/全局/直连三种模式、FakeIP 开/关都生效，永远排在第一条）。
+        // 1.0.11：Mihomo 的 direct/global 模式会忽略 rules，所以 direct/global 也生成 mode: rule +
+        // 仅安全规则 + MATCH（见下方 mode 与 MATCH 生成），否则 FakeIP 关闭/映射缺失时旧 198.18/15 缓存
+        // 在 direct 下会被当真实 IP 直连拨号 5 秒超时、在 global 下会被交给 GLOBAL/节点。
+        // FakeIP 开启时映射存在的连接在 Mihomo preHandleMetadata（tunnel/tunnel.go）里已还原成域名并清空
+        // DstIP，本 IP 规则不会命中；映射缺失时内核直接返回 "fake DNS record missing" 快速失败
+        // （未开启 sniffer，嗅探恢复失败后放弃连接），也不会走到本规则；FakeIP 关闭（redir-host）或
+        // 跨内核残留的假 IP 则由本规则快速 REJECT，浏览器可重查 DNS。
+        ruleLines += "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
+        if (settings.ipv6Mode != Ipv6Mode.DISABLED) {
+            ruleLines += "IP-CIDR6,fc00::/18,REJECT,no-resolve"
+            ruleLines += "IP-CIDR6,2001:2::/48,REJECT,no-resolve"
         }
-        // 内置：绕过局域网（无论规则/全局模式都直连私网地址）
-        if (!isDirect && settings.bypassLan) {
+        // 内置：绕过局域网只在规则模式生效（全局模式语义是所有流量经 GLOBAL 组选中节点，不能因改用
+        // mode: rule 后让此前被忽略的 LAN 直连规则突然生效）。
+        if (isRule && settings.bypassLan) {
             for (cidr in BYPASS_LAN_IPV4) ruleLines += "IP-CIDR,$cidr,DIRECT,no-resolve"
             if (settings.ipv6Mode != Ipv6Mode.DISABLED) for (cidr in PRIVATE_IPV6) ruleLines += "IP-CIDR6,$cidr,DIRECT,no-resolve"
         }
@@ -720,7 +729,17 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 }
             }
         }
-        if (finalTag.isNotBlank()) ruleLines += "MATCH,$finalTag"
+        // 最终出站：规则模式用选中节点/组，直连模式 MATCH DIRECT（全直连），全局模式 MATCH GLOBAL
+        // （GLOBAL 组首项固定为选中出站，保留显式 GLOBAL 组及 Clash API 选择语义）。
+        when (settings.routeMode) {
+            RouteMode.DIRECT -> ruleLines += "MATCH,DIRECT"
+            RouteMode.GLOBAL -> if (globalGroupAdded) {
+                ruleLines += "MATCH,GLOBAL"
+            } else if (finalTag.isNotBlank()) {
+                ruleLines += "MATCH,$finalTag"
+            }
+            RouteMode.RULE -> if (finalTag.isNotBlank()) ruleLines += "MATCH,$finalTag"
+        }
 
         // DNS
         val dns = settings.dns
@@ -829,11 +848,11 @@ object MihomoConfigGenerator : EngineConfigGenerator {
 
         // 入站 / TUN
         val root = LinkedHashMap<String, Any?>()
-        root["mode"] = when (settings.routeMode) {
-            RouteMode.GLOBAL -> "global"
-            RouteMode.RULE -> "rule"
-            RouteMode.DIRECT -> "direct"
-        }
+        // 1.0.11：三种路由模式统一写 mode: rule。Mihomo 的 direct/global 模式会完全忽略 rules，
+        // 1.0.10 的 FakeIP 段 REJECT 在 direct/global 无法生效（旧缓存假 IP 直连 5 秒超时或被交给节点）。
+        // direct 用 MATCH,DIRECT 保持全直连语义，global 用 MATCH,GLOBAL 保持显式 GLOBAL 组/选中语义，
+        // 规则模式行为不变；安全规则（FakeIP 段 REJECT）在三种模式下都参与匹配。
+        root["mode"] = "rule"
         root["log-level"] = when (settings.logLevel.wire) {
             "warn" -> "warning"
             else -> if (settings.logLevel.wire == "debug") "debug" else if (settings.logLevel.wire == "error") "error" else "info"

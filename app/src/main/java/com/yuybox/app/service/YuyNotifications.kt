@@ -6,6 +6,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
+import android.view.View
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import com.yuybox.app.MainActivity
 import com.yuybox.app.R
@@ -16,15 +19,17 @@ import java.util.Locale
 
 /**
  * 常驻通知详细版（仿 NekoBox 信息密度）：
- * - 标题=当前节点名（无节点 YUY-Box）；第一行速度；展开后：总量 / 内核·路由·绕过大陆·时长 / 失败原因；
- * - 时长用系统 chronometer（setWhen=连接开始时间，不单独每秒重发）；
- * - 按钮：断开 + 切换模式（GLOBAL→RULE→DIRECT 走服务 reload），失败显示错误原因；
- * - VISIBILITY_PRIVATE + 脱敏 publicVersion，锁屏不显示节点名；渠道保持 IMPORTANCE_LOW。
+ * - 1.0.11：DecoratedCustomViewStyle + RemoteViews；
+ *   折叠只显示两行（代理/直连速度，或拆分不可用时显式总速度），展开显示总量 / meta / 失败原因；
+ * - 标题=当前节点名（无节点 YUY-Box）；时长用 Chronometer（setWhen/setUsesChronometer 保留，不每秒重发刷时长）；
+ * - 按钮：断开 + 切换模式（GLOBAL→RULE→DIRECT 走服务 reload）/ 失败重试，使用同一组 PendingIntent；
+ * - VISIBILITY_PRIVATE + 脱敏 publicVersion，锁屏不显示节点名/详情/速度；渠道保持 IMPORTANCE_LOW。
  */
 object YuyNotifications {
     const val CHANNEL_STATUS = "yuy_status"
     const val CHANNEL_MISC = "yuy_misc"
     const val NOTIFICATION_ID = 11001
+    const val PUBLIC_TITLE = "YUY-Box"
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -50,6 +55,22 @@ object YuyNotifications {
         val showChronometer: Boolean,
         val whenMs: Long,
         val isFailed: Boolean,
+        /** 折叠视图行：STARTED 拆分可用=代理/直连两行；不可用=一行「总速度」；其他状态=状态文案（可带总速度）。 */
+        val collapsedLines: List<String> = emptyList(),
+        /** 展开视图总量行：拆分可用=代理/直连总量；不可用=会话总量；无流量信息时为空。 */
+        val totalLines: List<String> = emptyList(),
+        /** 展开视图 meta 前缀（内核 · 路由 · 绕过大陆），时长由 Chronometer/静态文案接在后面。 */
+        val metaPrefix: String = "",
+        /** 展开视图失败原因行（"失败：..." / "Error: ..."）。 */
+        val errorLine: String? = null,
+        /** 展开视图节点行（FAILED 时显示）。 */
+        val nodeLabel: String? = null,
+        /** Chronometer 格式串（含 %s）；showChronometer=false 时为 null。 */
+        val chronometerFormat: String? = null,
+        /** 静态时长文案（"时长 01:05"），用于非 Chronometer 状态与 bigText。 */
+        val durationLabel: String = "",
+        /** RemoteViews Chronometer 的 base（SystemClock.elapsedRealtime 时基）；不显示时为 0。 */
+        val chronometerBaseMs: Long = 0L,
     )
 
     fun buildStatusContent(
@@ -64,6 +85,7 @@ object YuyNotifications {
         now: Long,
         isChinese: Boolean,
         split: TrafficSplit = TrafficSplit(),
+        elapsedRealtimeMs: Long = 0L,
     ): StatusContent {
         val node = profileName.trim().ifBlank { "YUY-Box" }
         val engineLabel = when (engine) {
@@ -78,13 +100,16 @@ object YuyNotifications {
         }
         val bypassLabel = if (bypassCn) (if (isChinese) "绕过大陆开" else "Bypass CN on") else (if (isChinese) "绕过大陆关" else "Bypass CN off")
         val speed = "↑ ${formatSpeed(traffic.uplinkBps)}  ↓ ${formatSpeed(traffic.downlinkBps)}"
+        val totalSpeed = (if (isChinese) "总速度 " else "Total ") + speed
         val totals = if (isChinese) {
             "会话总量 ↑ ${formatBytes(traffic.uploadTotal)} ↓ ${formatBytes(traffic.downloadTotal)}"
         } else {
             "Session ↑ ${formatBytes(traffic.uploadTotal)} ↓ ${formatBytes(traffic.downloadTotal)}"
         }
         // 1.0.10 B：有拆分数据时展示代理/直连两行速度与各自总量；拿不到拆分只显示总速度（绝不冒充代理）。
-        val splitSpeedLines: List<String>? = if (split.available) {
+        val splitSpeedLines: List<String>?
+        val splitTotalLines: List<String>?
+        if (split.available) {
             val proxySpeed = (if (isChinese) "代理 " else "Proxy ") +
                 "↑ ${formatSpeed(split.proxyUpBps)}  ↓ ${formatSpeed(split.proxyDownBps)}"
             val directSpeed = (if (isChinese) "直连 " else "Direct ") +
@@ -93,22 +118,38 @@ object YuyNotifications {
                 " ↑ ${formatBytes(split.proxyUploadTotal)} ↓ ${formatBytes(split.proxyDownloadTotal)}"
             val directTotal = (if (isChinese) "直连总量" else "Direct total") +
                 " ↑ ${formatBytes(split.directUploadTotal)} ↓ ${formatBytes(split.directDownloadTotal)}"
-            listOf(proxySpeed, directSpeed, proxyTotal, directTotal)
-        } else null
+            splitSpeedLines = listOf(proxySpeed, directSpeed)
+            splitTotalLines = listOf(proxyTotal, directTotal)
+        } else {
+            splitSpeedLines = null
+            splitTotalLines = null
+        }
         val firstLine = splitSpeedLines?.firstOrNull() ?: speed
         val durationMs = if (startedAt > 0) (now - startedAt).coerceAtLeast(0L) else 0L
         val durationLabel = if (durationMs > 0) {
             if (isChinese) "时长 ${formatDuration(durationMs)}" else "Duration ${formatDuration(durationMs)}"
         } else if (isChinese) "时长 00:00" else "Duration 00:00"
-        val meta = "$engineLabel · $routeLabel · $bypassLabel · $durationLabel"
+        val metaPrefix = "$engineLabel · $routeLabel · $bypassLabel"
+        val meta = "$metaPrefix · $durationLabel"
+        val whenMs = if (startedAt > 0) startedAt else now
+        val chronometerBase = if (startedAt > 0) {
+            if (elapsedRealtimeMs > 0) {
+                (elapsedRealtimeMs - durationMs).coerceAtLeast(0L)
+            } else {
+                // 纯 JVM 调用未给 elapsedRealtime 时退回 whenMs（生产路径始终传入 elapsedRealtime）。
+                whenMs
+            }
+        } else 0L
+        val chronometerFormat = if (isChinese) "时长 %s" else "Duration %s"
         val errorLine = error?.trim()?.takeIf { it.isNotEmpty() }?.let {
             (if (isChinese) "失败：" else "Error: ") + it.take(240)
         }
         return when (status) {
             ConnectionStatus.STARTED -> {
                 val lines = ArrayList<String>()
-                if (splitSpeedLines != null) {
+                if (splitSpeedLines != null && splitTotalLines != null) {
                     lines += splitSpeedLines
+                    lines += splitTotalLines
                 } else {
                     lines += speed
                     lines += totals
@@ -121,8 +162,15 @@ object YuyNotifications {
                     contentText = contentText.take(240),
                     bigText = lines.joinToString("\n"),
                     showChronometer = startedAt > 0,
-                    whenMs = if (startedAt > 0) startedAt else now,
+                    whenMs = whenMs,
                     isFailed = false,
+                    collapsedLines = splitSpeedLines ?: listOf(totalSpeed),
+                    totalLines = splitTotalLines ?: listOf(totals),
+                    metaPrefix = metaPrefix,
+                    errorLine = errorLine,
+                    chronometerFormat = if (startedAt > 0) chronometerFormat else null,
+                    durationLabel = durationLabel,
+                    chronometerBaseMs = chronometerBase,
                 )
             }
             ConnectionStatus.STARTING -> {
@@ -135,17 +183,30 @@ object YuyNotifications {
                     showChronometer = false,
                     whenMs = now,
                     isFailed = false,
+                    collapsedLines = listOf(text, totalSpeed),
+                    totalLines = listOf(totals),
+                    metaPrefix = metaPrefix,
+                    durationLabel = durationLabel,
                 )
             }
             ConnectionStatus.STOPPING -> {
                 val text = if (isChinese) "正在停止…" else "Stopping…"
-                StatusContent(node, text, text, showChronometer = false, whenMs = now, isFailed = false)
+                StatusContent(
+                    title = node,
+                    contentText = text,
+                    bigText = text,
+                    showChronometer = false,
+                    whenMs = now,
+                    isFailed = false,
+                    collapsedLines = listOf(text),
+                )
             }
             ConnectionStatus.FAILED -> {
                 val text = if (isChinese) "启动失败：${error.orEmpty()}" else "Failed: ${error.orEmpty()}"
+                val nodeLabel = if (isChinese) "节点：$node" else "Node: $node"
                 val lines = listOfNotNull(
                     text,
-                    (if (isChinese) "节点：$node" else "Node: $node"),
+                    nodeLabel,
                     meta,
                     errorLine,
                 ).distinct()
@@ -156,14 +217,31 @@ object YuyNotifications {
                     showChronometer = false,
                     whenMs = now,
                     isFailed = true,
+                    collapsedLines = listOf(text),
+                    metaPrefix = metaPrefix,
+                    errorLine = errorLine,
+                    nodeLabel = nodeLabel,
+                    durationLabel = durationLabel,
                 )
             }
             ConnectionStatus.STOPPED -> {
                 val text = if (isChinese) "未连接" else "Disconnected"
-                StatusContent(node, text, text, showChronometer = false, whenMs = now, isFailed = false)
+                StatusContent(
+                    title = node,
+                    contentText = text,
+                    bigText = text,
+                    showChronometer = false,
+                    whenMs = now,
+                    isFailed = false,
+                    collapsedLines = listOf(text),
+                )
             }
         }
     }
+
+    /** 锁屏脱敏文案（纯函数，便于单测确认不含节点/详情/速度）。 */
+    fun publicStatusText(isChinese: Boolean): String =
+        if (isChinese) "状态已隐藏（解锁查看）" else "Status hidden until unlocked"
 
     fun buildStatusNotification(context: Context): Notification {
         val status = ServiceState.status.value
@@ -188,6 +266,7 @@ object YuyNotifications {
             now = now,
             isChinese = isChinese,
             split = ServiceState.trafficSplit.value,
+            elapsedRealtimeMs = SystemClock.elapsedRealtime(),
         )
         val contentIntent = PendingIntent.getActivity(
             context,
@@ -216,16 +295,29 @@ object YuyNotifications {
         // 锁屏 publicVersion 永不出现节点名/错误细节（VISIBILITY_PRIVATE 之外再兜底一层）。
         val publicNotification = NotificationCompat.Builder(context, CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_stat_yuy)
-            .setContentTitle("YUY-Box")
-            .setContentText(if (isChinese) "状态已隐藏（解锁查看）" else "Status hidden until unlocked")
+            .setContentTitle(PUBLIC_TITLE)
+            .setContentText(publicStatusText(isChinese))
             .setOngoing(status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .build()
+        val collapsedViews = buildCollapsedRemoteViews(context, content, contentIntent)
+        val expandedViews = buildExpandedRemoteViews(
+            context = context,
+            content = content,
+            status = status,
+            isChinese = isChinese,
+            contentIntent = contentIntent,
+            stopIntent = stopIntent,
+            cycleIntent = cycleIntent,
+            retryIntent = retryIntent,
+        )
         val builder = NotificationCompat.Builder(context, CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_stat_yuy)
             .setContentTitle(content.title)
             .setContentText(content.contentText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(content.bigText))
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+            .setCustomContentView(collapsedViews)
+            .setCustomBigContentView(expandedViews)
             .setContentIntent(contentIntent)
             .setOngoing(status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING || status == ConnectionStatus.STOPPING)
             .setOnlyAlertOnce(true)
@@ -237,19 +329,135 @@ object YuyNotifications {
             .setPublicVersion(publicNotification)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setSilent(true)
-        when (status) {
-            ConnectionStatus.STARTED -> {
-                builder.addAction(0, if (isChinese) "断开" else "Disconnect", stopIntent)
-                builder.addAction(0, if (isChinese) "切换模式" else "Switch mode", cycleIntent)
-            }
-            ConnectionStatus.STARTING -> builder.addAction(0, if (isChinese) "断开" else "Disconnect", stopIntent)
-            ConnectionStatus.FAILED -> {
-                builder.addAction(0, if (isChinese) "重试" else "Retry", retryIntent)
-                builder.addAction(0, if (isChinese) "断开" else "Disconnect", stopIntent)
-            }
-            else -> Unit
-        }
         return builder.build()
+    }
+
+    private fun columnLines(content: StatusContent): List<String> =
+        content.collapsedLines.ifEmpty { listOf(content.contentText) }
+
+    private fun buildCollapsedRemoteViews(
+        context: Context,
+        content: StatusContent,
+        contentIntent: PendingIntent,
+    ): RemoteViews {
+        val views = RemoteViews(context.packageName, R.layout.notification_collapsed)
+        val lines = columnLines(content)
+        views.setTextViewText(R.id.notif_collapsed_line1, lines.first())
+        val second = lines.getOrNull(1)
+        if (second.isNullOrBlank()) {
+            views.setViewVisibility(R.id.notif_collapsed_line2, View.GONE)
+        } else {
+            views.setTextViewText(R.id.notif_collapsed_line2, second)
+            views.setViewVisibility(R.id.notif_collapsed_line2, View.VISIBLE)
+        }
+        views.setOnClickPendingIntent(R.id.notif_collapsed_root, contentIntent)
+        return views
+    }
+
+    private fun buildExpandedRemoteViews(
+        context: Context,
+        content: StatusContent,
+        status: ConnectionStatus,
+        isChinese: Boolean,
+        contentIntent: PendingIntent,
+        stopIntent: PendingIntent,
+        cycleIntent: PendingIntent,
+        retryIntent: PendingIntent,
+    ): RemoteViews {
+        val views = RemoteViews(context.packageName, R.layout.notification_expanded)
+        views.setTextViewText(R.id.notif_expanded_title, content.title)
+        val lines = columnLines(content)
+        views.setTextViewText(R.id.notif_expanded_line1, lines.first())
+        setOptionalText(views, R.id.notif_expanded_line2, lines.getOrNull(1))
+        setOptionalText(
+            views,
+            R.id.notif_expanded_totals,
+            content.totalLines.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+        )
+        if (content.metaPrefix.isBlank()) {
+            views.setViewVisibility(R.id.notif_expanded_meta, View.GONE)
+            views.setViewVisibility(R.id.notif_expanded_chronometer, View.GONE)
+        } else {
+            val chronometerFormat = content.chronometerFormat
+            if (content.showChronometer && chronometerFormat != null) {
+                // 时长交给 Chronometer 本地走秒，通知重建只刷新速度/状态；不额外每秒重发刷时长。
+                views.setTextViewText(R.id.notif_expanded_meta, "${content.metaPrefix} · ")
+                views.setChronometer(
+                    R.id.notif_expanded_chronometer,
+                    content.chronometerBaseMs,
+                    chronometerFormat,
+                    true,
+                )
+                views.setViewVisibility(R.id.notif_expanded_chronometer, View.VISIBLE)
+            } else {
+                views.setTextViewText(
+                    R.id.notif_expanded_meta,
+                    "${content.metaPrefix} · ${content.durationLabel}",
+                )
+                views.setViewVisibility(R.id.notif_expanded_chronometer, View.GONE)
+            }
+            views.setViewVisibility(R.id.notif_expanded_meta, View.VISIBLE)
+        }
+        setOptionalText(views, R.id.notif_expanded_node, content.nodeLabel)
+        setOptionalText(views, R.id.notif_expanded_error, content.errorLine)
+
+        val showDisconnect = status == ConnectionStatus.STARTED ||
+            status == ConnectionStatus.STARTING ||
+            status == ConnectionStatus.FAILED
+        val showCycle = status == ConnectionStatus.STARTED
+        val showRetry = status == ConnectionStatus.FAILED
+        bindAction(
+            views,
+            R.id.notif_action_disconnect,
+            showDisconnect,
+            if (isChinese) "断开" else "Disconnect",
+            stopIntent,
+        )
+        bindAction(
+            views,
+            R.id.notif_action_cycle,
+            showCycle,
+            if (isChinese) "切换模式" else "Switch mode",
+            cycleIntent,
+        )
+        bindAction(
+            views,
+            R.id.notif_action_retry,
+            showRetry,
+            if (isChinese) "重试" else "Retry",
+            retryIntent,
+        )
+        views.setViewVisibility(
+            R.id.notif_expanded_actions,
+            if (showDisconnect || showCycle || showRetry) View.VISIBLE else View.GONE,
+        )
+        views.setOnClickPendingIntent(R.id.notif_expanded_root, contentIntent)
+        return views
+    }
+
+    private fun setOptionalText(views: RemoteViews, viewId: Int, text: String?) {
+        if (text.isNullOrBlank()) {
+            views.setViewVisibility(viewId, View.GONE)
+        } else {
+            views.setTextViewText(viewId, text)
+            views.setViewVisibility(viewId, View.VISIBLE)
+        }
+    }
+
+    private fun bindAction(
+        views: RemoteViews,
+        viewId: Int,
+        visible: Boolean,
+        label: String,
+        pendingIntent: PendingIntent,
+    ) {
+        if (!visible) {
+            views.setViewVisibility(viewId, View.GONE)
+            return
+        }
+        views.setTextViewText(viewId, label)
+        views.setViewVisibility(viewId, View.VISIBLE)
+        views.setOnClickPendingIntent(viewId, pendingIntent)
     }
 
     fun formatSpeed(bytesPerSecond: Long): String {

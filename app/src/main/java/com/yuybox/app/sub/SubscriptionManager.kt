@@ -140,7 +140,8 @@ class SubscriptionManager(
         }
         try {
             // replaceSubscriptionProfiles 内部已把 CHAIN 组 members、规则 profile:<old>、选中节点
-            // 以及其他节点的 detour 引用重映射到新的确定性 id（selectedProfileId 为链组 id 时保持不变）。
+            // 以及其他节点的 detour 引用重映射到新的确定性 id（selectedProfileId 为链组 id 时保持不变），
+            // 并把 NodeTrafficStore 里旧 profileId 的累计流量迁移到新 id（旧键删除、目标键合并）。
             repository.replaceSubscriptionProfiles(sub.id, outcome.profiles, now)
             val warning = if (outcome.errors.isEmpty()) {
                 null

@@ -1602,17 +1602,25 @@ private class Generator(private val request: ConfigRequest) {
             put("protocol", "dns")
             put("action", "hijack-dns")
         }
-        // FakeIP 段（198.18.0.0/15、fc00::/18）豁免必须放在用户规则之前（规则/全局模式都要）：
-        // 否则用户 IP/CIDR 或 ip_is_private 规则会先命中假 IP，导致域名分流失效。
-        if (settings.dns.fakeIp) {
-            jsonRules += buildJsonObject {
-                putJsonArray("ip_cidr") {
-                    add(JsonPrimitive("198.18.0.0/15"))
-                    add(JsonPrimitive("fc00::/18"))
-                }
-                put("action", "route")
-                put("outbound", finalTag.ifBlank { "direct" })
+        // 三内核 FakeIP 段安全兜底（198.18.0.0/15、fc00::/18、2001:2::/48）：
+        // 放在 hijack-dns 之后、用户规则与 bypassLan/ip_is_private 之前，覆盖规则/全局/直连三种模式与
+        // FakeIP 开/关两种状态。假 IP 只能经 FakeIP 映射还原为域名后路由，绝不能直接拨号或发给节点。
+        //
+        // sing-box 1.14 语义（route/route.go prepareMatchMetadata）：
+        // - FakeIP 开启且映射存在：目标在进入规则匹配前已被 FakeIP store 还原成域名（Destination=Fqdn），
+        //   本规则的 ip_cidr 条件不会命中，域名规则/直连/节点仍按原样生效；
+        // - FakeIP 开启且映射缺失：FakeIP store 在规则匹配前直接返回 "missing fakeip record"，
+        //   连接快速失败（不会拨号/发往节点）；本规则是任何仍以假 IP 进入路由时的兜底 REJECT；
+        // - FakeIP 关闭或跨内核残留假 IP：store 不接管，本规则快速 REJECT（浏览器可重查 DNS），
+        //   避免落到 bypassLan 的 ip_is_private 直连或 MATCH 节点造成 5 秒超时/发给节点。
+        // 直连模式也必须保留：切直连后旧 FakeIP 缓存无法映射时同样快速 REJECT。
+        jsonRules += buildJsonObject {
+            putJsonArray("ip_cidr") {
+                add(JsonPrimitive("198.18.0.0/15"))
+                add(JsonPrimitive("fc00::/18"))
+                add(JsonPrimitive("2001:2::/48"))
             }
+            put("action", "reject")
         }
         if (isRuleMode) {
             for ((ruleIndex, rule) in routeRules.withIndex()) {
@@ -1639,18 +1647,6 @@ private class Generator(private val request: ConfigRequest) {
                 if (rule.invert) inverted["invert"] = JsonPrimitive(true)
                 for ((key, value) in actionObject(action)) inverted[key] = value
                 jsonRules += JsonObject(inverted)
-            }
-        }
-        // FakeIP 关闭（规则/全局模式）残留假 IP 兜底：必须在 bypassLan 之前 reject，否则 ip_is_private
-        // 会先命中 198.18/15 并直连假 IP。direct 模式不生成规则（残留假 IP 只能拨号失败，不发给节点）。
-        if (!settings.dns.fakeIp) {
-            jsonRules += buildJsonObject {
-                putJsonArray("ip_cidr") {
-                    add(JsonPrimitive("198.18.0.0/15"))
-                    add(JsonPrimitive("fc00::/18"))
-                    add(JsonPrimitive("2001:2::/48"))
-                }
-                put("action", "reject")
             }
         }
         // bypassLan 在全局/规则模式都生效（GLOBAL 下属于内置安全语义，不是用户规则）。

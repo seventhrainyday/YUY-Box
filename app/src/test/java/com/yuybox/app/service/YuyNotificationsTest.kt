@@ -4,6 +4,7 @@ import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -40,6 +41,7 @@ class YuyNotificationsTest {
             startedAt = 10_000L,
             now = 75_000L,
             isChinese = true,
+            elapsedRealtimeMs = 500_000L,
         )
         assertEquals("日本大阪", content.title)
         assertEquals("↑ 2.0 KB/s  ↓ 4.0 KB/s", content.contentText)
@@ -48,7 +50,15 @@ class YuyNotificationsTest {
         assertTrue(content.bigText.contains("sing-box · 规则 · 绕过大陆开 · 时长 01:05"))
         assertTrue(content.showChronometer)
         assertEquals(10_000L, content.whenMs)
+        assertEquals(435_000L, content.chronometerBaseMs)
         assertFalse(content.isFailed)
+        // 拆分不可用：折叠只显示一行显式总速度，不冒充代理。
+        assertEquals(listOf("总速度 ↑ 2.0 KB/s  ↓ 4.0 KB/s"), content.collapsedLines)
+        assertEquals(listOf("会话总量 ↑ 1.0 MB ↓ 5.0 MB"), content.totalLines)
+        assertEquals("sing-box · 规则 · 绕过大陆开", content.metaPrefix)
+        assertEquals("时长 01:05", content.durationLabel)
+        assertEquals("时长 %s", content.chronometerFormat)
+        assertFalse(content.collapsedLines.joinToString("\n").contains("代理"))
     }
 
     @Test
@@ -61,6 +71,11 @@ class YuyNotificationsTest {
         assertEquals("YUY-Box", starting.title)
         assertTrue(starting.contentText.startsWith("正在启动 · "))
         assertFalse(starting.showChronometer)
+        assertEquals(starting.contentText, starting.collapsedLines.first())
+        assertTrue(starting.collapsedLines[1].startsWith("总速度 "))
+        assertEquals("时长 00:00", starting.durationLabel)
+        assertTrue(starting.metaPrefix.startsWith("Xray · 全局 · 绕过大陆关"))
+        assertNull(starting.chronometerFormat)
 
         val failed = YuyNotifications.buildStatusContent(
             ConnectionStatus.FAILED, "日本大阪", KernelEngine.MIHOMO, RouteMode.DIRECT, false,
@@ -69,6 +84,12 @@ class YuyNotificationsTest {
         assertEquals("日本大阪", failed.title)
         assertTrue(failed.contentText.contains("TUN 参数已变化"))
         assertTrue(failed.isFailed)
+        assertTrue(failed.collapsedLines.single().startsWith("启动失败："))
+        assertEquals("节点：日本大阪", failed.nodeLabel)
+        assertEquals("失败：TUN 参数已变化，请断开后重新连接", failed.errorLine)
+        assertTrue(failed.bigText.contains("失败：TUN 参数已变化"))
+        assertFalse(failed.showChronometer)
+        assertNull(failed.chronometerFormat)
     }
 
     @Test
@@ -92,6 +113,8 @@ class YuyNotificationsTest {
             isChinese = true,
             split = TrafficSplit(
                 available = true,
+                directKnown = true,
+                proxyKnown = true,
                 proxyUpBps = 2048,
                 proxyDownBps = 4096,
                 directUpBps = 2048,
@@ -108,5 +131,160 @@ class YuyNotificationsTest {
         assertTrue("应显示代理总量: ${content.bigText}", content.bigText.contains("代理总量 ↑ 2.0 MB ↓ 6.0 MB"))
         assertTrue("应显示直连总量: ${content.bigText}", content.bigText.contains("直连总量 ↑ 1.0 MB ↓ 3.0 MB"))
         assertTrue("切模式失败原因应进 contentText: ${content.contentText}", content.contentText.contains("切换模式失败"))
+        // 折叠视图两行：代理速度 / 直连速度。
+        assertEquals(
+            listOf("代理 ↑ 2.0 KB/s  ↓ 4.0 KB/s", "直连 ↑ 2.0 KB/s  ↓ 4.0 KB/s"),
+            content.collapsedLines,
+        )
+        // 展开视图：代理/直连总量 + meta（时长走 Chronometer）+ 失败原因。
+        assertEquals(
+            listOf("代理总量 ↑ 2.0 MB ↓ 6.0 MB", "直连总量 ↑ 1.0 MB ↓ 3.0 MB"),
+            content.totalLines,
+        )
+        assertEquals("Xray · 全局 · 绕过大陆开", content.metaPrefix)
+        assertEquals("时长 %s", content.chronometerFormat)
+        assertEquals("时长 00:10", content.durationLabel)
+        assertEquals("失败：切换模式失败（direct）：配置校验失败", content.errorLine)
+        assertTrue(content.contentText.startsWith("代理 ↑ 2.0 KB/s"))
+        assertTrue(content.contentText.contains("失败：切换模式失败"))
+    }
+
+    @Test
+    fun splitUnavailableFallsBackToTotalSpeedWhenDirectDataMissing() {
+        val content = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.STARTED,
+            profileName = "日本大阪",
+            engine = KernelEngine.SING_BOX,
+            routeMode = RouteMode.RULE,
+            bypassCn = false,
+            error = null,
+            traffic = TrafficStats(
+                uplinkBps = 2048,
+                downlinkBps = 4096,
+                uploadTotal = 1024L * 1024L,
+                downloadTotal = 5L * 1024L * 1024L,
+                available = true,
+            ),
+            startedAt = 10_000L,
+            now = 20_000L,
+            isChinese = true,
+            split = TrafficSplit(
+                available = false,
+                directKnown = false,
+                proxyKnown = true,
+                proxyUpBps = 2048,
+                proxyDownBps = 4096,
+                proxyUploadTotal = 1024L * 1024L,
+                proxyDownloadTotal = 5L * 1024L * 1024L,
+            ),
+        )
+        assertEquals("↑ 2.0 KB/s  ↓ 4.0 KB/s", content.contentText)
+        assertFalse("缺 direct 数据时不能显示代理拆分: ${content.bigText}", content.bigText.contains("代理"))
+        assertFalse("缺 direct 数据时不能显示直连拆分: ${content.bigText}", content.bigText.contains("直连"))
+        assertTrue("应回退显示会话总量: ${content.bigText}", content.bigText.contains("会话总量 ↑ 1.0 MB ↓ 5.0 MB"))
+        assertEquals(listOf("总速度 ↑ 2.0 KB/s  ↓ 4.0 KB/s"), content.collapsedLines)
+        assertEquals(listOf("会话总量 ↑ 1.0 MB ↓ 5.0 MB"), content.totalLines)
+        val collapsed = content.collapsedLines.joinToString("\n")
+        assertFalse("折叠视图不能冒充代理: $collapsed", collapsed.contains("代理"))
+        assertFalse("折叠视图不能冒充直连: $collapsed", collapsed.contains("直连"))
+    }
+
+    @Test
+    fun englishStartedNotificationUsesEnglishLabelsAndDurationFormat() {
+        val content = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.STARTED,
+            profileName = "Tokyo",
+            engine = KernelEngine.XRAY,
+            routeMode = RouteMode.GLOBAL,
+            bypassCn = true,
+            error = "reload failed",
+            traffic = TrafficStats(
+                uplinkBps = 1024,
+                downlinkBps = 2048,
+                uploadTotal = 1024L,
+                downloadTotal = 2048L,
+                available = true,
+            ),
+            startedAt = 5_000L,
+            now = 15_000L,
+            isChinese = false,
+            split = TrafficSplit(
+                available = true,
+                directKnown = true,
+                proxyKnown = true,
+                proxyUpBps = 1024,
+                proxyDownBps = 2048,
+                directUpBps = 512,
+                directDownBps = 1024,
+                proxyUploadTotal = 1024L,
+                proxyDownloadTotal = 2048L,
+                directUploadTotal = 512L,
+                directDownloadTotal = 1024L,
+            ),
+        )
+        assertEquals(listOf("Proxy ↑ 1.0 KB/s  ↓ 2.0 KB/s", "Direct ↑ 512 B/s  ↓ 1.0 KB/s"), content.collapsedLines)
+        assertEquals(listOf("Proxy total ↑ 1.0 KB ↓ 2.0 KB", "Direct total ↑ 512 B ↓ 1.0 KB"), content.totalLines)
+        assertEquals("Xray · Global · Bypass CN on", content.metaPrefix)
+        assertEquals("Duration %s", content.chronometerFormat)
+        assertEquals("Duration 00:10", content.durationLabel)
+        assertEquals("Error: reload failed", content.errorLine)
+        assertTrue(content.contentText.contains("Error: reload failed"))
+    }
+
+    @Test
+    fun guardBlockedFailureKeepsGuardWordingAndFailureContentText() {
+        val guardMessage = "内核切换中：旧连接已被守卫 VPN 接管，网络暂时阻断以防直连；请重试连接或手动停止代理"
+        val content = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.FAILED,
+            profileName = "日本大阪",
+            engine = KernelEngine.SING_BOX,
+            routeMode = RouteMode.RULE,
+            bypassCn = true,
+            error = guardMessage,
+            traffic = TrafficStats(),
+            startedAt = 0L,
+            now = 1_000L,
+            isChinese = true,
+        )
+        assertTrue(content.isFailed)
+        assertEquals("日本大阪", content.title)
+        assertEquals("启动失败：$guardMessage", content.contentText)
+        assertEquals(content.contentText, content.collapsedLines.single())
+        assertEquals("失败：$guardMessage", content.errorLine)
+        assertEquals("节点：日本大阪", content.nodeLabel)
+        assertTrue(content.bigText.contains("守卫 VPN"))
+        assertTrue(content.totalLines.isEmpty())
+        assertFalse(content.showChronometer)
+    }
+
+    @Test
+    fun stoppedNotificationHasNoNodeMetaAndPublicVersionIsRedacted() {
+        val stopped = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.STOPPED,
+            profileName = "日本大阪",
+            engine = KernelEngine.SING_BOX,
+            routeMode = RouteMode.RULE,
+            bypassCn = true,
+            error = null,
+            traffic = TrafficStats(),
+            startedAt = 0L,
+            now = 1_000L,
+            isChinese = true,
+        )
+        assertEquals(listOf("未连接"), stopped.collapsedLines)
+        assertTrue(stopped.totalLines.isEmpty())
+        assertEquals("", stopped.metaPrefix)
+        assertTrue(stopped.bigText == "未连接")
+
+        val publicZh = YuyNotifications.publicStatusText(true)
+        val publicEn = YuyNotifications.publicStatusText(false)
+        assertEquals("状态已隐藏（解锁查看）", publicZh)
+        assertEquals("Status hidden until unlocked", publicEn)
+        for (text in listOf(publicZh, publicEn)) {
+            assertFalse(text.contains("日本"))
+            assertFalse(text.contains("KB/s"))
+            assertFalse(text.contains("↑"))
+        }
+        assertEquals("YUY-Box", YuyNotifications.PUBLIC_TITLE)
     }
 }

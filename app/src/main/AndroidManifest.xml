@@ -62,6 +62,7 @@
         <activity
             android:name=".system.EngineRestartActivity"
             android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
             android:noHistory="true"
             android:process=":restart"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />

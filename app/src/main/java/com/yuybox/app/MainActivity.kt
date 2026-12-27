@@ -10,6 +10,9 @@ import androidx.activity.viewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.system.ProcessRestart
+import com.yuybox.app.system.RestoreHandoffPolicy
 import com.yuybox.app.ui.YuyBoxAppUi
 import com.yuybox.app.ui.state.MainViewModel
 import kotlinx.coroutines.launch
@@ -35,8 +38,18 @@ class MainActivity : ComponentActivity() {
         // 切内核重启进程后，如果跳板未独立恢复连接（或恢复失败），在用户已授权 VPN 且设置加载后
         // 由 UI 触发一次自动恢复。不能以 savedInstanceState==null 为前提：进程重建/任务恢复时
         // 系统会带 saved state，否则 auto-connect 标记永远不会被消费（1.0.8 真机两次切内核无网根因）。
-        if (com.yuybox.app.system.ProcessRestart.consumeAutoConnect(applicationContext)) {
-            viewModel.autoConnectAfterEngineRestart()
+        if (ProcessRestart.consumeAutoConnect(applicationContext)) {
+            val restoreStatus = ProcessRestart.readRestoreStatus(applicationContext)
+            if (RestoreHandoffPolicy.shouldSkipUiAutoConnect(restoreStatus)) {
+                // 自动恢复已经明确失败：保持守卫阻断与失败通知，绝不由 UI 再自动重复 startEngine；
+                // 用户手动重试/停止仍可走正常连接流程。
+                PersistentLog.append(
+                    "WARN",
+                    "[ENGINE] auto-connect after restart skipped: auto-restore status=$restoreStatus (keeping guard VPN, no duplicate startEngine)",
+                )
+            } else {
+                viewModel.autoConnectAfterEngineRestart()
+            }
         }
         // 仅在首次创建时处理启动 Intent，避免屏幕旋转/配置变更导致深链接（如 toggle）被重复执行。
         if (savedInstanceState == null) handleIntent(intent)

@@ -3,6 +3,7 @@ package com.yuybox.app.engine.xray
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.Engine
 import com.yuybox.app.logging.EngineTrace
+import com.yuybox.app.logging.LogReplayDeduplicator
 import com.yuybox.app.logging.NetworkLogClassifier
 import com.yuybox.app.engine.EngineException
 import com.yuybox.app.engine.EngineDelay
@@ -99,6 +100,8 @@ class XrayEngine(
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val logSeq = AtomicLong(0L)
+    /** Xray 源日志行重放去重：相同连接 ID + 相同正文只记一次，容量有上限。 */
+    private val logReplayDedup = LogReplayDeduplicator()
     private val pollMutex = Mutex()
     private val statsAccumulator = XrayStatsAccumulator()
 
@@ -286,6 +289,9 @@ class XrayEngine(
                     EngineLogLevel.INFO,
                     "Xray 配置重新加载中（${if (fd >= 0) "复用 TUN fd=$fd" else "无 TUN"}，home=${session.workingDir}）",
                 )
+                // 新内核实例的连接 ID 可能从 1 重新计数：清掉上一次实例的重放去重表，
+                // 避免把新连接的同 ID/同内容日志误判为旧日志重放。
+                synchronized(logFileLock) { logReplayDedup.reset() }
                 val error = bridge.start(session.config, fd, session.workingDir)
                 if (error != null) throw EngineException("Xray 配置重载失败：$error")
                 this@XrayEngine.session = session
@@ -433,6 +439,7 @@ class XrayEngine(
                 XrayLogFiles.clear(error)
                 accessOffset = 0L
                 errorOffset = 0L
+                logReplayDedup.reset()
             }
             // 与 tail 的读取+发送共用同一把锁，保证清空后不会再有清空前的旧行冒出来。
             emit(EngineEvent.LogsCleared)
@@ -519,6 +526,7 @@ class XrayEngine(
                 logTailDir = dir
                 accessOffset = 0L
                 errorOffset = 0L
+                logReplayDedup.reset()
             }
             val generation = logTailGeneration
             logTailJob = scope.launch { logTailLoop(dir, generation) }
@@ -534,6 +542,7 @@ class XrayEngine(
             logTailDir = null
             accessOffset = 0L
             errorOffset = 0L
+            logReplayDedup.reset()
         }
     }
 
@@ -602,6 +611,7 @@ class XrayEngine(
             XrayLogFiles.clear(error)
             accessOffset = 0L
             errorOffset = 0L
+            logReplayDedup.reset()
         }
         startLogTail(session)
     }
@@ -636,11 +646,8 @@ class XrayEngine(
             for (line in text.split('\n')) {
                 val trimmed = line.trimEnd('\r')
                 if (trimmed.isBlank()) continue
-                val level = if (defaultLevel == EngineLogLevel.WARN && trimmed.contains("ERROR", ignoreCase = true)) {
-                    EngineLogLevel.ERROR
-                } else {
-                    defaultLevel
-                }
+                if (!logReplayDedup.accept(trimmed)) continue
+                val level = XrayLogParser.level(trimmed, defaultLevel)
                 out += EngineLog(
                     level = level,
                     message = LogRedactor.redact(NetworkLogClassifier.classify(trimmed)),

@@ -18,8 +18,44 @@ data class NodeTrafficRecord(
 )
 
 /**
+ * 订阅刷新换 id 时的累计流量迁移纯逻辑（可单测）：
+ * - idMap: oldProfileId -> newProfileId；旧键迁移到新键并删除旧键；
+ * - 目标键已有记录（如多个旧节点映射到同一新 id，或新 id 自身已有累计）时合并累加，
+ *   updatedAt 取较新值；
+ * - removedIds: 本次刷新后消失且没有映射目标的旧节点 id，清理其记录；
+ * - 未出现在 idMap/removedIds 的键（手动节点/其他订阅）原样保留。
+ */
+internal fun migrateNodeTrafficRecords(
+    records: Map<String, NodeTrafficRecord>,
+    idMap: Map<String, String>,
+    removedIds: Set<String> = emptySet(),
+): Map<String, NodeTrafficRecord> {
+    if (records.isEmpty() || (idMap.isEmpty() && removedIds.isEmpty())) return records
+    val updated = LinkedHashMap<String, NodeTrafficRecord>()
+    for ((id, rec) in records) {
+        val target = idMap[id]?.takeIf { it.isNotBlank() }
+        if (target == null && id in removedIds) continue
+        val destination = target ?: id
+        val source = if (rec.profileId == destination) rec else rec.copy(profileId = destination)
+        val existing = updated[destination]
+        updated[destination] = if (existing == null) {
+            source
+        } else {
+            NodeTrafficRecord(
+                profileId = destination,
+                uploadTotal = existing.uploadTotal + source.uploadTotal,
+                downloadTotal = existing.downloadTotal + source.downloadTotal,
+                updatedAt = maxOf(existing.updatedAt, source.updatedAt),
+            )
+        }
+    }
+    return updated
+}
+
+/**
  * 节点累计流量落盘（files/node-traffic.json），key=profileId：
- * 跨会话/重启/切内核保留，订阅更新或改名不丢，删节点时由 prune() 清理。
+ * 跨会话/重启/切内核保留，订阅更新或改名不丢：订阅刷新改确定性 id 时由
+ * [remapProfileIds] 把旧 profileId 的累计迁移到新 id；删节点/删订阅时由 prune() 清理。
  */
 class NodeTrafficStore(private val file: File, private val now: () -> Long = System::currentTimeMillis) {
     private val _records = MutableStateFlow<Map<String, NodeTrafficRecord>>(emptyMap())
@@ -72,6 +108,20 @@ class NodeTrafficStore(private val file: File, private val now: () -> Long = Sys
     fun prune(validProfileIds: Set<String>) {
         val updated = _records.value.filterKeys { it in validProfileIds }
         if (updated.size == _records.value.size) return
+        _records.value = updated
+        persist(updated)
+    }
+
+    /**
+     * 订阅刷新导致节点 profileId 变化时迁移累计流量：
+     * 旧键迁移/合并到新键后删除；removedIds 为刷新后消失的旧节点 id（清理）；
+     * 映射与清理均幂等，没有实际变化时不落盘。
+     */
+    @Synchronized
+    fun remapProfileIds(idMap: Map<String, String>, removedIds: Set<String> = emptySet()) {
+        if (idMap.isEmpty() && removedIds.isEmpty()) return
+        val updated = migrateNodeTrafficRecords(_records.value, idMap, removedIds)
+        if (updated == _records.value) return
         _records.value = updated
         persist(updated)
     }

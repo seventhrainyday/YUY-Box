@@ -60,6 +60,39 @@ class EngineTrafficAndLogTest {
         assertEquals(listOf("a", "b"), gate.filter(logs("a" to 1L, "b" to 2L)).map { it.message })
     }
 
+    @Test
+    fun logGateDeduplicatesReplayedConnectionLogsEvenWithNewSeq() {
+        val gate = EngineLogSeqGate()
+        val xray = "2026/12/27 00:00:01 [Warning] [123456] proxy/vless/outbound: connection refused"
+        val xrayReplay = "2026/12/27 00:00:02 [Warning] [123456] proxy/vless/outbound: connection refused"
+        val sameIdDifferentContent = "2026/12/27 00:00:03 [Warning] [123456] proxy/vless/outbound: i/o timeout"
+        val otherIdSameContent = "2026/12/27 00:00:04 [Warning] [654321] proxy/vless/outbound: connection refused"
+        val singBox = "2026-12-27 00:00:00 INFO[0000] [999 12ms] inbound/tun[tun-in]: inbound connection from 172.19.0.1:1"
+        val singBoxReplay = "2026-12-27 00:00:03 INFO[0003] [999 25ms] inbound/tun[tun-in]: inbound connection from 172.19.0.1:1"
+        val passThrough = "2026/12/27 00:00:05 from 172.19.0.1:1 accepted tcp:example.com:443 [tun-in >> direct]"
+
+        val accepted = gate.filter(
+            listOf(
+                EngineLog(EngineLogLevel.WARN, xray, seq = 1),
+                // 重放时引擎重新编号（seq 是新的），不能只靠 seq 高水位
+                EngineLog(EngineLogLevel.WARN, xrayReplay, seq = 2),
+                EngineLog(EngineLogLevel.WARN, sameIdDifferentContent, seq = 3),
+                EngineLog(EngineLogLevel.WARN, otherIdSameContent, seq = 4),
+                EngineLog(EngineLogLevel.INFO, singBox, seq = 5),
+                EngineLog(EngineLogLevel.INFO, singBoxReplay, seq = 6),
+                EngineLog(EngineLogLevel.INFO, passThrough, seq = 7),
+                EngineLog(EngineLogLevel.INFO, passThrough, seq = 8),
+            ),
+        )
+        // 同连接同内容只留一次；不同连接/同连接不同内容/无连接 ID 的行都保留。
+        assertEquals(
+            listOf(xray, sameIdDifferentContent, otherIdSameContent, singBox, passThrough, passThrough),
+            accepted.map { it.message },
+        )
+        gate.reset()
+        assertEquals("reset 后新会话重放可从 0 重新接收", 1, gate.filter(listOf(EngineLog(EngineLogLevel.WARN, xray, seq = 1))).size)
+    }
+
     private fun logs(vararg pairs: Pair<String, Long>): List<EngineLog> =
         pairs.map { (message, seq) -> EngineLog(level = EngineLogLevel.INFO, message = message, seq = seq) }
 }

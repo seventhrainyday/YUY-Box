@@ -72,6 +72,10 @@ data class OutboundTraffic(
 
 data class TrafficSplit(
     val available: Boolean = false,
+    /** 本代引擎出现过 direct 出站数据（直连累计可信）。 */
+    val directKnown: Boolean = false,
+    /** 本代引擎出现过非 direct 出站数据（代理拆分可信）。 */
+    val proxyKnown: Boolean = false,
     val proxyUpBps: Long = 0L,
     val proxyDownBps: Long = 0L,
     val directUpBps: Long = 0L,

@@ -24,27 +24,42 @@ object ProcessRestart {
     const val KEY_AUTO_CONNECT = "auto_connect_after_restart"
     const val KEY_TARGET_ENGINE = "target_engine"
     const val RESTORE_STATUS_FILE = "restore-status"
+    const val RESTORE_REQUEST_FILE = "restore-request"
     private const val RESTORE_WAIT_INTERVAL_MS = 100L
     private const val RESTORE_WAIT_ATTEMPTS = 80
     private const val GUARD_WAIT_INTERVAL_MS = 100L
     private const val GUARD_WAIT_ATTEMPTS = 24
     const val TRAMPOLINE_READY_MARKER = "restart-trampoline-ready"
     private const val TRAMPOLINE_WAIT_INTERVAL_MS = 50L
-    private const val TRAMPOLINE_WAIT_ATTEMPTS = 30
+    // :restart 进程可能是冷启动；等待跳板写出 ready marker 的时间放宽到 4 秒，
+    // 避免旧进程过早 abort 导致守卫已建立但新进程永不启动。
+    private const val TRAMPOLINE_WAIT_ATTEMPTS = 80
 
     fun markAutoConnect(context: Context, enabled: Boolean, targetEngine: String? = null) {
+        val normalizedTarget = targetEngine?.trim().orEmpty()
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AUTO_CONNECT, enabled)
-            .putString(KEY_TARGET_ENGINE, targetEngine.orEmpty())
+            .putString(KEY_TARGET_ENGINE, normalizedTarget)
             .commit()
-        writeRestoreStatus(context, if (enabled) RestoreHandoffPolicy.STATUS_STARTING else RestoreHandoffPolicy.STATUS_STARTED)
+        // :restart 跳板与本主进程的 SharedPreferences 缓存互相不可见，恢复参数必须走磁盘文件；
+        // prefs 仅保留给新主进程的 MainActivity consumeAutoConnect 兜底使用。
+        writeRestoreRequest(context, enabled, normalizedTarget)
+        writeRestoreStatus(
+            context,
+            if (enabled) RestoreHandoffPolicy.STATUS_REQUESTED else RestoreHandoffPolicy.STATUS_STARTED,
+        )
     }
 
     fun consumeAutoConnect(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val value = prefs.getBoolean(KEY_AUTO_CONNECT, false)
-        if (value) prefs.edit().remove(KEY_AUTO_CONNECT).commit()
+        if (value) {
+            prefs.edit()
+                .remove(KEY_AUTO_CONNECT)
+                .remove(KEY_TARGET_ENGINE)
+                .commit()
+        }
         return value
     }
 
@@ -53,6 +68,23 @@ object ProcessRestart {
 
     fun peekTargetEngine(context: Context): String? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_TARGET_ENGINE, null)?.takeIf { it.isNotBlank() }
+
+    private fun writeRestoreRequest(context: Context, enabled: Boolean, targetEngine: String?) {
+        runCatching {
+            val file = java.io.File(context.filesDir, RESTORE_REQUEST_FILE)
+            val tmp = java.io.File(context.filesDir, RESTORE_REQUEST_FILE + ".tmp")
+            tmp.writeText(RestoreHandoffPolicy.encodeRestoreRequest(enabled, targetEngine))
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
+    /** 每次直接读磁盘（不走 SharedPreferences 缓存），供 :restart 跳板读取最新恢复请求/取消标记。 */
+    fun readRestoreRequestText(context: Context): String? =
+        runCatching { java.io.File(context.filesDir, RESTORE_REQUEST_FILE).readText() }.getOrNull()
 
     fun writeRestoreStatus(context: Context, status: String) {
         runCatching {
@@ -179,6 +211,12 @@ object ProcessRestart {
         val oldPid = Process.myPid()
         // 跳板必须写出 ready marker 才能确认 Activity 真正启动；未确认前绝不杀旧进程。
         runCatching { java.io.File(app.filesDir, TRAMPOLINE_READY_MARKER).delete() }
+        val restoreAfterSwitch = peekAutoConnect(app)
+        val targetEngine = peekTargetEngine(app)
+        PersistentLog.append(
+            "INFO",
+            "[ENGINE] launching restart trampoline restore=$restoreAfterSwitch target=${targetEngine ?: "active"}",
+        )
         val launchRestart = runCatching {
             app.startActivity(
                 Intent(app, EngineRestartActivity::class.java)
@@ -190,8 +228,8 @@ object ProcessRestart {
                             Intent.FLAG_ACTIVITY_CLEAR_TOP or
                             Intent.FLAG_ACTIVITY_SINGLE_TOP,
                     )
-                    .putExtra(EXTRA_RESTORE_AFTER_SWITCH, peekAutoConnect(app))
-                    .putExtra(EXTRA_TARGET_ENGINE, peekTargetEngine(app).orEmpty())
+                    .putExtra(EXTRA_RESTORE_AFTER_SWITCH, restoreAfterSwitch)
+                    .putExtra(EXTRA_TARGET_ENGINE, targetEngine.orEmpty())
             )
         }
         if (launchRestart.isFailure) {
@@ -199,7 +237,6 @@ object ProcessRestart {
                 "ERROR",
                 "[ENGINE] unable to launch restart trampoline: ${launchRestart.exceptionOrNull()?.message}",
             )
-            RestartExitLock.release()
             abortRestart(
                 app,
                 "无法拉起重启跳板 Activity：" + (launchRestart.exceptionOrNull()?.message ?: "unknown") +
@@ -207,6 +244,9 @@ object ProcessRestart {
                 guardActive,
                 onFailure,
             )
+            // abort 必须先把 restore-request 写成 enabled=false，再释放退出握手锁：
+            // 否则跳板可能在锁释放后立刻读到旧的 enabled=true，在仍存活的旧进程里启动恢复。
+            RestartExitLock.release()
             return
         }
         waitTrampolineReadyThenKill(app, attempt = 0, oldPid = oldPid, guardActive = guardActive, onFailure = onFailure)
@@ -234,7 +274,6 @@ object ProcessRestart {
             if (attempt < TRAMPOLINE_WAIT_ATTEMPTS) {
                 waitTrampolineReadyThenKill(app, attempt + 1, oldPid, guardActive, onFailure)
             } else {
-                RestartExitLock.release()
                 abortRestart(
                     app,
                     "重启跳板未确认拉起（未写出 ready marker），已取消切内核且不杀旧进程" +
@@ -242,6 +281,8 @@ object ProcessRestart {
                     guardActive,
                     onFailure,
                 )
+                // 先写取消标记（markAutoConnect(false)）再释放锁，避免跳板抢跑启动恢复。
+                RestartExitLock.release()
             }
         }, TRAMPOLINE_WAIT_INTERVAL_MS)
     }
@@ -249,18 +290,15 @@ object ProcessRestart {
     /**
      * 跳板（EngineRestartActivity，:restart 进程）确认旧进程退出后调用：
      * 只在本进程为前台 Activity 的时间窗内启动 YuyVpnService ACTION_START，不依赖 MainActivity 创建。
+     * 恢复参数由跳板从 Intent extras / restore-request 文件解析后显式传入，绝不在此重新读
+     * SharedPreferences（:restart 进程缓存可能停留在上一次切内核的旧值）。
      */
-    fun startRestoreServiceFromTrampoline(context: Context) {
-        val app = context.applicationContext
-        val target = peekTargetEngine(app)
-        if (!peekAutoConnect(app)) {
-            PersistentLog.append("INFO", "[ENGINE] auto-restore skipped: wasConnected prefs=false")
-            return
-        }
+    fun startRestoreServiceFromTrampoline(context: Context, targetEngine: String?): Boolean {
+        val app = context.applicationContext ?: context
         val intent = Intent(app, com.yuybox.app.service.YuyVpnService::class.java)
             .setAction(com.yuybox.app.service.YuyVpnService.ACTION_START)
             .putExtra(EXTRA_RESTORE_AFTER_SWITCH, true)
-            .putExtra(EXTRA_TARGET_ENGINE, target.orEmpty())
+            .putExtra(EXTRA_TARGET_ENGINE, targetEngine.orEmpty())
         val started = runCatching {
             androidx.core.content.ContextCompat.startForegroundService(app, intent)
         }
@@ -270,11 +308,13 @@ object ProcessRestart {
                 "[ENGINE] auto-restore startForegroundService failed: ${started.exceptionOrNull()?.javaClass?.simpleName}: ${started.exceptionOrNull()?.message}",
             )
             writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("service-start-failed"))
+            return false
         } else {
             PersistentLog.append(
                 "INFO",
-                "[ENGINE] auto-restore service ACTION_START requested from trampoline target=${target ?: "active"}",
+                "[ENGINE] auto-restore service ACTION_START requested from trampoline target=${targetEngine?.takeIf { it.isNotBlank() } ?: "active"}",
             )
+            return true
         }
     }
 }

@@ -7,6 +7,7 @@ import com.yuybox.app.engine.EngineGroup
 import com.yuybox.app.engine.EngineLog
 import com.yuybox.app.engine.EngineLogSeqGate
 import com.yuybox.app.engine.EngineTrafficTracker
+import com.yuybox.app.logging.PersistentLog
 import com.yuybox.core.config.LogRedactor
 
 /**
@@ -158,6 +159,8 @@ object EngineSwitchPolicy {
     fun prepareEngineSwitch(gate: EngineLogSeqGate) {
         ServiceState.clearLogs(keepPinned = true)
         gate.reset()
+        // 新内核的连接 ID 可能复用旧值：清掉落盘侧重放去重表，避免把新连接日志当成旧日志重放。
+        PersistentLog.resetReplayDedup()
         ServiceState.resetEngineSession()
     }
 }
