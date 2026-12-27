@@ -429,6 +429,7 @@ class EngineGoldenTest {
             profiles = listOf(node),
             groups = listOf(group),
             selectedProfileId = group.id,
+            settings = base.settings.copy(selectedProfileId = group.id),
         )
         val result = generateSuccess(request, KernelEngine.MIHOMO)
         val tag = result.groupTags["grp-global"]
