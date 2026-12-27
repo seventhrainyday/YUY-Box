@@ -160,6 +160,14 @@
                 "ip_is_private": true,
                 "action": "route",
                 "outbound": "direct"
+            },
+            {
+                "ip_cidr": [
+                    "198.18.0.0/15",
+                    "fc00::/18",
+                    "2001:2::/48"
+                ],
+                "action": "reject"
             }
         ],
         "final": "c_chainmain_1",

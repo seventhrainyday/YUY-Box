@@ -32,6 +32,9 @@ proxies:
     tls: true
     servername: "edge.example.com"
 rules:
+  - "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
+  - "IP-CIDR6,fc00::/18,REJECT,no-resolve"
+  - "IP-CIDR6,2001:2::/48,REJECT,no-resolve"
   - "IP-CIDR,0.0.0.0/8,DIRECT,no-resolve"
   - "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
   - "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
