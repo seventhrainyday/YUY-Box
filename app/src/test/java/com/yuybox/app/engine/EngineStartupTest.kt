@@ -36,14 +36,20 @@ class EngineStartupTest {
             private set
         var initializeCalls = 0
             private set
+        private var initialized = false
 
         override fun initialize(context: Context) {
             initializeCalls++
             initError = failure
+            initialized = failure == null
         }
 
-        override fun create(): Engine = FakeEngine()
-        override fun validateConfig(config: String): String? = null
+        override fun create(): Engine {
+            check(initialized) { "FakeXray 尚未初始化" }
+            return FakeEngine()
+        }
+
+        override fun validateConfig(config: String): String? = initError
     }
 
     @Test

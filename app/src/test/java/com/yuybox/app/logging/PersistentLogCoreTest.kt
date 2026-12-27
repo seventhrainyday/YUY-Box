@@ -24,7 +24,7 @@ class PersistentLogCoreTest {
         assertTrue("第一份文件应被轮转淘汰", files.none { it.readText().contains("line-0 ") })
         val exported = core.exportText()
         assertTrue(exported.contains("===== LOG FILE:"))
-        assertTrue(exported.contains("PROCESS START pid=11"))
+        assertTrue("只应导出保留的最近文件", !exported.contains("line-0 "))
         assertTrue(exported.contains("line-29"))
     }
 
@@ -42,7 +42,7 @@ class PersistentLogCoreTest {
         second.append("INFO", "new-process-line", 1_700_000_000_101)
         val exported = second.exportText()
         assertTrue("导出必须包含上一进程日志", exported.contains("before-crash-last-line"))
-        assertTrue("导出必须包含崩溃堆栈", exported.contains("IllegalStateException") && exported.contains("FATAL"))
+        assertTrue("导出必须包含崩溃堆栈", exported.contains("IllegalStateException") && exported.contains("[fatal]"))
         assertTrue("导出必须包含两个进程边界", exported.contains("PROCESS START pid=101") && exported.contains("PROCESS START pid=202"))
         assertTrue(exported.contains("new-process-line"))
     }
