@@ -538,8 +538,7 @@ class MihomoEngine internal constructor(
                 }
                 // 已消失的连接：保留累计值（最终字节可能在下一次 poll 前丢失，属 /connections 快照语义）。
                 connectionTotals.keys.retainAll(activeIds)
-                for (tag in changedTags) {
-                    val total = outboundCumulative[tag] ?: continue
+                for ((tag, total) in outboundCumulative) {
                     emit(EngineEvent.OutboundTraffic(tag = tag, uplinkTotal = total.first, downloadTotal = total.second))
                 }
                 emitTraffic()
