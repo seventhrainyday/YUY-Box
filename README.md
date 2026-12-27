@@ -287,7 +287,7 @@ Repository（StateFlow，后台线程）
 | core-config | 136 | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest` 38 项）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
 | core-backup | 50 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
 | app | 120 | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
-| **合计** | **410** | 2026-12-27 yuybox-dev 容器 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 全部通过（failures/errors/skipped 均为 0）；`./gradlew :app:assembleDebug` 通过 |
+| **合计** | **433** | 2026-12-27 yuybox-dev 容器 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 全部通过（failures/errors/skipped 均为 0）；`./gradlew :app:assembleDebug` 通过 |
 
 > 记录来源：`evidence/2026-12-27/build-and-validation.md`；**具体数字仍以 CI 日志为准**（发版/后续合并后可能变化）。
 > 注意：这些是单测/编译证据，不是真机数据面验收；真机证据见 `ACCEPTANCE.md`（当前全部未实测）。
@@ -307,7 +307,7 @@ Repository（StateFlow，后台线程）
   - **当前签名 Release 1.0.6 / versionCode 10006** 分包：arm64-v8a 56,010,481 bytes（SHA256 `a83fee3fc767d1b46d6deeab1ee5adb1e965d61726a9eb12150aa684f2d6c227`）、armeabi-v7a 56,837,151 bytes（SHA256 `54201ebf8f65b799f47975823f995aceb9c885413760349931e26f52b5ab5911`）、x86_64 59,992,574 bytes（SHA256 `aca860ea6c224e06abcaee58ca9ab9080d10babec1a28b5fd67a509e2c2a7847`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.6-arm64-v8a-release.apk`。
   - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行。**
 - **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。
-- 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测 410、AAR/APK、官方解析、阻塞原因）。
+- 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测 433、AAR/APK、官方解析、阻塞原因）。
 
 ### 真机验证（历史：Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 sing-box）
 

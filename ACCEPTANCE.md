@@ -294,7 +294,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 以下结果可作为合并门禁与回归证据，但**不得**用于把上表状态改为 `通过`：
 
 - 单元测试全量（yuybox-dev 容器已通过）：`./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest`；`./gradlew :app:assembleDebug`；
-  **410 tests / 0 failures / 0 errors / 0 skipped**（core-link 104、core-config 142、core-backup 50、app 125；来源 `evidence/2026-12-27/build-and-validation.md`，以 CI 输出为准）。
+  **433 tests / 0 failures / 0 errors / 0 skipped**（core-link 104、core-config 145 含 1 skip、core-backup 50、app 134；来源 `evidence/2026-12-27/build-and-validation.md`，以 CI 输出为准）。
   `core-config` 含 `EngineCapabilitiesTest` 38 项 + `EngineGoldenTest` + `EngineSelectionTest`；`app` 含 Mihomo/Xray 引擎、工厂、切换/回滚、链式 UI 等单测。
 - G 线 golden：`EngineGoldenTest`；sing-box 旧 golden 由 `ConfigGeneratorTest` 覆盖，`EngineGoldenTest.goldenSingboxReusesLegacyGolden` 验证新旧入口输出一致；Mihomo/Xray/链式新 golden 已生成（清单见 1.1）。
 - `EngineSelectionTest`（内核选择路由）。

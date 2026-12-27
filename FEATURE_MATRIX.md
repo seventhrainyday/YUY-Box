@@ -356,7 +356,7 @@
 | R6 | keystore 不入库/加密备份/verify/覆盖安装 | 完成 | 备份在私有目录；v1.0.0 → v1.0.1 签名包覆盖安装验证（数据保留，v1.0.1 版本 1019eda/5077036） |
 | R7 | 导入→连接→出口 IP 变化→TCP/UDP/DNS | 完成 | 真机 v1.0.1：规则模式「日本大阪」VLESS，浏览器 ipwho.is 出口 103.204.172.80；日志 TUN TCP 294/DNS 86/outbound/vless 180；直连静置 60s 单次启动 |
 | R8 | 负向测试 | 完成 | 单元测试覆盖错误节点/404/规则集缺失/非法配置；应用不崩溃 |
-| R9 | 单元测试全过并汇报总数 | 完成 | 2026-12-27 yuybox-dev 容器：core-link 104 + core-config 136 + core-backup 50 + app 120 = 410，0 failures/errors/skipped；见 `evidence/2026-12-27/build-and-validation.md`（以 CI 为准） |
+| R9 | 单元测试全过并汇报总数 | 完成 | 2026-12-27 yuybox-dev 容器：core-link 104 + core-config 145 含 1 skip + core-backup 50 + app 134 = 433（含 1 个门控 skip），0 failures/errors；见 `evidence/2026-12-27/build-and-validation.md`（以 CI 为准） |
 | R10 | 签名 Release APK、仓库、文档 | 完成 | GitHub Actions + Release |
 | R11 | 三内核 × 三模式 × IP/TCP/UDP/DNS 真机数据面 | 未实测 | `ACCEPTANCE.md` 3.1 共 36 项（SB/MH/XR × GL/RU/DI × IP/TCP/UDP/DNS）；当前无可用 APK 安装/真机自动化受限/容器无真实代理节点；已有单测/golden/配置解析不替代 |
 | R12 | 三内核两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集 | 未实测（真机） | `ACCEPTANCE.md` 3.2–3.4；生成器 + golden 已完成并在容器通过 `EngineGoldenTest`；真机服务端/节点缺失 |
