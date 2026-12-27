@@ -70,6 +70,18 @@ data class OutboundTraffic(
     val downlinkTotal: Long = 0L,
 )
 
+data class TrafficSplit(
+    val available: Boolean = false,
+    val proxyUpBps: Long = 0L,
+    val proxyDownBps: Long = 0L,
+    val directUpBps: Long = 0L,
+    val directDownBps: Long = 0L,
+    val proxyUploadTotal: Long = 0L,
+    val proxyDownloadTotal: Long = 0L,
+    val directUploadTotal: Long = 0L,
+    val directDownloadTotal: Long = 0L,
+)
+
 data class GroupView(
     val tag: String,
     val type: String,

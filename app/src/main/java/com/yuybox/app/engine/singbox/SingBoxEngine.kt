@@ -500,7 +500,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             val upsert = ArrayList<com.yuybox.app.engine.EngineConnection>()
             val closedIds = ArrayList<String>()
             val changedTags = LinkedHashSet<String>()
-            fun account(conn: Libbox.Connection) {
+            fun account(conn: Connection) {
                 val id = conn.getID() ?: return
                 val view = conn.toView()
                 val targets = (if (view.chain.isEmpty()) listOf(view.outbound) else view.chain)
