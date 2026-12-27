@@ -2,7 +2,10 @@ package com.yuybox.app.engine
 
 import com.yuybox.app.engine.mihomo.MihomoSession
 import com.yuybox.app.engine.xray.buildXrayTunRequest
+import com.yuybox.app.util.ConfigHash
+import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.PerAppVpnMode
 import org.junit.Assert.assertEquals
