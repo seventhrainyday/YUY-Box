@@ -427,9 +427,11 @@ class MihomoEngineTest {
             assertEquals(bridge.startCalls[0].tunFd, bridge.startCalls[1].tunFd)
 
             bridge.failNextStart = true
+            val failingConfig = "mode: rule\nrules:\n  - MATCH,p_exit\n# failing\n"
+            val failingSession = old.copy(config = failingConfig)
             var reloadError: Throwable? = null
             try {
-                engine.reload(newSession)
+                engine.reload(failingSession)
             } catch (t: Throwable) {
                 reloadError = t
             }
@@ -440,8 +442,8 @@ class MihomoEngineTest {
             // 第 3 次是失败的新配置启动；引擎内部恢复旧配置时还会再调用一次 native start（第 4 次），
             // 之后抛 EngineReloadException(oldConfigRestored=true)，服务层不再追加第 5 次 reload。
             assertEquals("失败恢复需要一次失败启动 + 一次恢复启动", 4, bridge.startCalls.size)
-            assertEquals(newConfig, bridge.startCalls[2].configYaml)
-            assertEquals(old.config, bridge.startCalls[3].configYaml)
+            assertEquals(failingConfig, bridge.startCalls[2].configYaml)
+            assertEquals("恢复的应是失败前的当前会话（newConfig）", newConfig, bridge.startCalls[3].configYaml)
             // 失败启动与恢复启动都复用同一个 TUN fd，恢复过程不关闭/重建 TUN。
             assertEquals(bridge.startCalls[0].tunFd, bridge.startCalls[2].tunFd)
             assertEquals(bridge.startCalls[0].tunFd, bridge.startCalls[3].tunFd)
