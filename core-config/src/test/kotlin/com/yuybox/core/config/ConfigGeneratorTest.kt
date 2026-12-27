@@ -465,10 +465,12 @@ class ConfigGeneratorTest {
         assertEquals("reject", rules[5].jsonObject["action"]!!.jsonPrimitive.content)
         assertEquals(listOf("geosite-cn"), rules[6].jsonObject["rule_set"]!!.jsonArray.map { it.jsonPrimitive.content })
         assertEquals("reject", rules[8].jsonObject["action"]!!.jsonPrimitive.content)
-        assertTrue(rules[9].jsonObject["ip_is_private"]!!.jsonPrimitive.boolean)
-        assertEquals("direct", rules[9].jsonObject["outbound"]!!.jsonPrimitive.content)
-        assertEquals("geosite-cn", rules[10].jsonObject["rule_set"]!!.jsonArray[0].jsonPrimitive.content)
-        assertEquals("geoip-cn", rules[11].jsonObject["rule_set"]!!.jsonArray[0].jsonPrimitive.content)
+        // FakeIP 关闭的兜底 reject 在 bypassLan 之前（防止 ip_is_private 先把 198.18/15 直连）。
+        assertEquals("reject", rules[9].jsonObject["action"]!!.jsonPrimitive.content)
+        assertTrue(rules[10].jsonObject["ip_is_private"]!!.jsonPrimitive.boolean)
+        assertEquals("direct", rules[10].jsonObject["outbound"]!!.jsonPrimitive.content)
+        assertEquals("geosite-cn", rules[11].jsonObject["rule_set"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals("geoip-cn", rules[12].jsonObject["rule_set"]!!.jsonArray[0].jsonPrimitive.content)
         val ruleSets = route["rule_set"]!!.jsonArray
         assertEquals(2, ruleSets.size)
         assertEquals("local", ruleSets[0].jsonObject["type"]!!.jsonPrimitive.content)

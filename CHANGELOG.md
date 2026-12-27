@@ -2,7 +2,7 @@
 
 ## 1.0.8 (2026-12-27)
 
-- **1.0.8 复审补修（1e3dd45 审计）**：UI/service 幂等 hash 纳入 TUN 参数指纹，单独改 per-app/allowBypass 不再被静默吞掉（引擎明确拒绝并要求断开重连）；跳板 Activity 写 ready marker 旧进程确认后才退出，未确认不杀旧进程；守卫 marker 写失败时 onRevoke 将旧服务置 FAILED/阻断而非显示已连接；用户 FakeIP 段 IP-CIDR DIRECT 生成期拦截；FakeIP 关/直连残留假 IP 三内核兜底（Xray 无条件 blackhole、Mihomo/sing-box REJECT）；Xray 源日志改为 1MiB 硬上限（超限即截断并记录 dropped）且异核清空清源文件；GLOBAL 根因改为未证实；IPv6 文案统一“需断开重连”；真实测试数 520，旧 410/433/452 等计数清除。
+- **1.0.8 复审补修（1e3dd45 审计）**：UI/service 幂等 hash 纳入 TUN 参数指纹，单独改 per-app/allowBypass 不再被静默吞掉（引擎明确拒绝并要求断开重连）；跳板 Activity 写 ready marker 旧进程确认后才退出，未确认不杀旧进程；守卫 marker 写失败时 onRevoke 将旧服务置 FAILED/阻断而非显示已连接；用户 FakeIP 段 IP-CIDR DIRECT 生成期拦截；FakeIP 关/直连残留假 IP 兜底（Xray 无条件 blackhole；Mihomo 仅 rule 模式 REJECT；sing-box 在 rule/global 模式把 REJECT 放在 bypassLan 之前；**Mihomo global/direct 因内核忽略 rules 无规则兜底、sing-box direct 不生成规则，残留假 IP 可能直连拨号失败或（Mihomo global）交给 GLOBAL/节点，属于明确限制，不宣称三内核兜底**）；Xray 源日志改为 1MiB 硬上限（超限即截断并记录 dropped）且异核清空清源文件；GLOBAL 根因改为未证实；IPv6 文案统一“需断开重连”；真实测试数 520，旧 410/433/452 等计数清除。
 
 
 > 状态：代码 + 单测层面；**不声称任何真机通过**。真机验收清单见 `ACCEPTANCE.md` 3.10，全部待用户真机验收。

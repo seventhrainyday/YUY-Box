@@ -1640,6 +1640,18 @@ private class Generator(private val request: ConfigRequest) {
                 jsonRules += JsonObject(inverted)
             }
         }
+        // FakeIP 关闭（规则/全局模式）残留假 IP 兜底：必须在 bypassLan 之前 reject，否则 ip_is_private
+        // 会先命中 198.18/15 并直连假 IP。direct 模式不生成规则（残留假 IP 只能拨号失败，不发给节点）。
+        if (!isDirectMode && !settings.dns.fakeIp) {
+            jsonRules += buildJsonObject {
+                putJsonArray("ip_cidr") {
+                    add(JsonPrimitive("198.18.0.0/15"))
+                    add(JsonPrimitive("fc00::/18"))
+                    add(JsonPrimitive("2001:2::/48"))
+                }
+                put("action", "reject")
+            }
+        }
         // bypassLan 在全局/规则模式都生效（GLOBAL 下属于内置安全语义，不是用户规则）。
         if (!isDirectMode && settings.bypassLan) {
             jsonRules += buildJsonObject {
@@ -1668,18 +1680,6 @@ private class Generator(private val request: ConfigRequest) {
                         )
                     }
                 }
-            }
-        }
-        if (!isDirectMode && !settings.dns.fakeIp) {
-            // FakeIP 关闭（规则/全局模式）残留假 IP 兜底；direct 模式不生成用户规则/兜底（内核不评价规则，
-            // 假 IP 只能被拨号失败，不发给节点）。放在末尾，不改变用户/绕过规则的既有顺序。
-            jsonRules += buildJsonObject {
-                putJsonArray("ip_cidr") {
-                    add(JsonPrimitive("198.18.0.0/15"))
-                    add(JsonPrimitive("fc00::/18"))
-                    add(JsonPrimitive("2001:2::/48"))
-                }
-                put("action", "reject")
             }
         }
         return jsonRules
