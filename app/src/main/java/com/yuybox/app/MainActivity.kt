@@ -32,8 +32,10 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent { YuyBoxAppUi(viewModel) }
-        // 切内核重启进程后，如果重启前处于连接状态，则在用户已授权 VPN 且设置加载后自动恢复连接。
-        if (savedInstanceState == null && com.yuybox.app.system.ProcessRestart.consumeAutoConnect(applicationContext)) {
+        // 切内核重启进程后，如果跳板未独立恢复连接（或恢复失败），在用户已授权 VPN 且设置加载后
+        // 由 UI 触发一次自动恢复。不能以 savedInstanceState==null 为前提：进程重建/任务恢复时
+        // 系统会带 saved state，否则 auto-connect 标记永远不会被消费（1.0.8 真机两次切内核无网根因）。
+        if (com.yuybox.app.system.ProcessRestart.consumeAutoConnect(applicationContext)) {
             viewModel.autoConnectAfterEngineRestart()
         }
         // 仅在首次创建时处理启动 Intent，避免屏幕旋转/配置变更导致深链接（如 toggle）被重复执行。

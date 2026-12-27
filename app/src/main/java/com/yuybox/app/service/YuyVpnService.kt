@@ -83,6 +83,12 @@ class YuyVpnService : VpnService(), EngineHost {
     @Volatile
     private var guardTakeoverInProgress: Boolean = false
 
+    /** 跳板直接启动 ACTION_START 自动恢复：等待服务给出终态后跳板才拉起 UI。 */
+    @Volatile
+    private var pendingRestoreSignal: Boolean = false
+    @Volatile
+    private var pendingRestoreTarget: String? = null
+
     @Volatile
     private var ownerFallbackLogAt: Long = 0L
     private var ownerFallbackSuppressed: Int = 0
@@ -187,10 +193,30 @@ class YuyVpnService : VpnService(), EngineHost {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                signalRestoreFailed("user-stop")
                 ioScope.launch { stopEverything(stopSelf = true) }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                val restore = intent.getBooleanExtra(com.yuybox.app.system.ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, false)
+                if (restore) {
+                    pendingRestoreSignal = true
+                    pendingRestoreTarget = intent.getStringExtra(com.yuybox.app.system.ProcessRestart.EXTRA_TARGET_ENGINE)
+                        ?.takeIf { it.isNotBlank() }
+                    com.yuybox.app.system.ProcessRestart.writeRestoreStatus(
+                        applicationContext,
+                        com.yuybox.app.system.RestoreHandoffPolicy.STATUS_STARTING,
+                    )
+                    // 服务层先同步置 STARTING：UI 并发打开时不会把守卫阻断误报成 FAILED，也不会重复 startEngine。
+                    if (ServiceState.status.value == ConnectionStatus.STOPPED || ServiceState.status.value == ConnectionStatus.FAILED) {
+                        ServiceState.status.value = ConnectionStatus.STARTING
+                        ServiceState.error.value = null
+                    }
+                    serviceLog(
+                        ServiceState.LEVEL_INFO,
+                        "auto-restore ACTION_START received target=${pendingRestoreTarget ?: "active"}",
+                    )
+                }
                 startForegroundNow()
                 ioScope.launch { launchSession(source = "ACTION_START") }
             }
@@ -276,6 +302,20 @@ class YuyVpnService : VpnService(), EngineHost {
         when (val load = activeStore().load()) {
             is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
             is ActiveLoadResult.Ready -> {
+                val target = pendingRestoreTarget
+                if (pendingRestoreSignal &&
+                    !com.yuybox.app.system.RestoreHandoffPolicy.targetMatches(target, load.meta.engine.wire)
+                ) {
+                    val msg = "自动恢复目标内核(${target ?: "?"})与 active 配置(${load.meta.engine.wire})不一致，拒绝启动（fail-closed）"
+                    serviceLog(ServiceState.LEVEL_ERROR, msg)
+                    signalRestoreFailed("target-mismatch")
+                    if (currentEngine == null) {
+                        ServiceState.status.value = ConnectionStatus.FAILED
+                        postFailureNotification(msg)
+                    }
+                    ServiceState.error.value = msg
+                    return
+                }
                 when (SessionEntryPolicy.mode(currentEngine != null)) {
                     SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSession(load.config, settings, load.meta, source)
                     SessionEntryPolicy.Mode.COLD_START -> startSession(load.config, settings, load.meta, source)
@@ -292,6 +332,7 @@ class YuyVpnService : VpnService(), EngineHost {
         serviceLog(ServiceState.LEVEL_ERROR, message)
         if (currentEngine != null) {
             ServiceState.error.value = message
+            signalRestoreStarted()
         } else if (hasDeferredTunBlocking()) {
             // 保留现有 TUN 的阻断态下（例如 active 文件损坏）不能走 onSessionFailure 关闭唯一 TUN。
             enterExistingTunBlocked(
@@ -353,6 +394,7 @@ class YuyVpnService : VpnService(), EngineHost {
         )
         if (ServiceState.status.value == ConnectionStatus.STARTED && startHash == currentConfigHash) {
             serviceLog(ServiceState.LEVEL_DEBUG, "start ignored: already started with same config (source=$source)")
+            signalRestoreStarted()
             return
         }
         if (EngineRegistry.requiresProcessRestart(meta.engine)) {
@@ -362,6 +404,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 applicationContext,
                 wasConnected = true,
                 vpnMode = settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN,
+                targetEngine = meta.engine.wire,
                 onFailure = { msg ->
                     // 未重启时新引擎也未启动：明确进入 FAILED（UI 据此清 busy），若仍有延迟关闭的 TUN 则保持阻断。
                     ioScope.launch {
@@ -399,8 +442,10 @@ class YuyVpnService : VpnService(), EngineHost {
             // VPN 模式下若没有本服务的 TUN（异常），不能停掉守卫，否则会直接放行。
             if (settings.serviceMode != ServiceMode.VPN || tunPfd != null) {
                 GuardVpnService.stop(this@YuyVpnService)
+                signalRestoreStarted()
             } else {
                 serviceLog(ServiceState.LEVEL_WARN, "VPN engine started without tun; keeping guard VPN active (fail-closed)")
+                signalRestoreFailed("no-tun")
             }
         } catch (t: Throwable) {
             Log.e(TAG, "start session failed: ${t.javaClass.simpleName}", t)
@@ -537,6 +582,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 ServiceState.status.value = ConnectionStatus.STARTED
                 notifyStatusNow()
             }
+            signalRestoreStarted()
             return
         }
         // 失败回滚快照：必须在任何状态变更之前捕获（ServiceState 元数据 / 内存配置 / 旧 hash）。
@@ -561,6 +607,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     applicationContext,
                     wasConnected = true,
                     vpnMode = settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN,
+                    targetEngine = meta.engine.wire,
                     onFailure = { msg ->
                         // 未执行进程重启：旧引擎仍在运行。回滚内存/磁盘旧会话并恢复 STARTED，
                         // 绝不能让 ServiceState 卡在 STARTING（UI 会一直 busy）。
@@ -611,6 +658,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     ServiceState.LEVEL_INFO,
                     "${EngineRegistry.displayName(meta.engine)} reload finished: source=$source, tunnel=(${tunnelNameNow()})",
                 )
+                signalRestoreStarted()
             } catch (t: Throwable) {
                 Log.e(TAG, "engine switch failed", t)
                 serviceLog(ServiceState.LEVEL_WARN, "engine switch failed: source=$source, reason=${t.javaClass.simpleName}")
@@ -641,6 +689,7 @@ class YuyVpnService : VpnService(), EngineHost {
                         if (diskError != null) append("（$diskError）")
                     }
                     notifyStatusNow()
+                    signalRestoreStarted()
                 } else {
                     // 无法恢复：明确失败并清理，不留半状态；磁盘已回滚到旧会话。
                     // 按旧会话模式评估防护（仍在运行的旧/新 TUN 不能被当普通失败关闭）。
@@ -680,6 +729,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     ServiceState.LEVEL_INFO,
                     "${EngineRegistry.displayName(meta.engine)} reload finished: source=$source, tunnel=(${tunnelNameNow()})",
                 )
+                signalRestoreStarted()
             } catch (t: Throwable) {
                 Log.e(TAG, "reload failed", t)
                 serviceLog(
@@ -712,6 +762,7 @@ class YuyVpnService : VpnService(), EngineHost {
                         if (diskError != null) append("（$diskError）")
                     }
                     notifyStatusNow()
+                    signalRestoreStarted()
                 } else {
                     // 失败时清空 hash，确保修复后同样的新配置可以重试；无法恢复则明确失败并清理。
                     currentConfigHash = ""
@@ -783,6 +834,28 @@ class YuyVpnService : VpnService(), EngineHost {
      *   守卫也失败时保留现有 TUN 黑洞和服务，绝不直接关闭唯一 TUN 造成静默直连。
      * - 无 TUN/非 VPN 模式才走普通失败清理。
      */
+    private fun signalRestoreStarted() {
+        if (!pendingRestoreSignal) return
+        pendingRestoreSignal = false
+        pendingRestoreTarget = null
+        com.yuybox.app.system.ProcessRestart.writeRestoreStatus(
+            applicationContext,
+            com.yuybox.app.system.RestoreHandoffPolicy.STATUS_STARTED,
+        )
+        serviceLog(ServiceState.LEVEL_INFO, "auto-restore status=started")
+    }
+
+    private fun signalRestoreFailed(reason: String) {
+        if (!pendingRestoreSignal) return
+        pendingRestoreSignal = false
+        pendingRestoreTarget = null
+        com.yuybox.app.system.ProcessRestart.writeRestoreStatus(
+            applicationContext,
+            com.yuybox.app.system.RestoreHandoffPolicy.failedStatus(reason),
+        )
+        serviceLog(ServiceState.LEVEL_WARN, "auto-restore status=failed (${reason.take(80)})")
+    }
+
     private suspend fun onEngineFailure(message: String) {
         val tunActive = tunPfd != null
         val vpnMode = currentSettings.serviceMode == ServiceMode.VPN
@@ -834,11 +907,13 @@ class YuyVpnService : VpnService(), EngineHost {
         ServiceState.status.value = ConnectionStatus.FAILED
         ServiceState.error.value = message
         ServiceState.resetSessionMetadata()
+        signalRestoreFailed("blocked-existing-tun")
         runCatching { notifyStatusNow() }
         postFailureNotification(message)
     }
 
     private suspend fun onSessionFailure(message: String) {
+        signalRestoreFailed(message)
         deferTunCloseForFailure = false
         guardTakeoverInProgress = false
         // 先置 stopping，避免 cleanup 里的 closeService 回调把状态覆盖成 STOPPED 或触发重连。
@@ -907,6 +982,12 @@ class YuyVpnService : VpnService(), EngineHost {
                 Intent(this, MainActivity::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+            val retryIntent = PendingIntent.getForegroundService(
+                this,
+                91,
+                Intent(this, YuyVpnService::class.java).setAction(ACTION_START),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
             val notification = NotificationCompat.Builder(this, YuyNotifications.CHANNEL_MISC)
                 .setSmallIcon(R.drawable.ic_stat_yuy)
                 .setContentTitle("YUY-Box")
@@ -914,6 +995,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 .setStyle(NotificationCompat.BigTextStyle().bigText(message.take(800)))
                 .setAutoCancel(true)
                 .setContentIntent(contentIntent)
+                .addAction(0, "重试连接", retryIntent)
                 .build()
             notificationManager.notify(FAILURE_NOTIFICATION_ID, notification)
         }
@@ -979,6 +1061,7 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     override fun onDestroy() {
+        signalRestoreFailed("service-destroyed")
         stopping = true
         deferTunCloseForFailure = false
         guardTakeoverInProgress = false

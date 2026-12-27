@@ -18,19 +18,27 @@ import com.yuybox.app.service.GuardVpnService
  */
 object ProcessRestart {
     const val EXTRA_AUTO_CONNECT = "com.yuybox.app.extra.AUTO_CONNECT_AFTER_RESTART"
+    const val EXTRA_RESTORE_AFTER_SWITCH = "com.yuybox.app.extra.RESTORE_AFTER_SWITCH"
+    const val EXTRA_TARGET_ENGINE = "com.yuybox.app.extra.TARGET_ENGINE"
     const val PREFS = "process_restart"
     const val KEY_AUTO_CONNECT = "auto_connect_after_restart"
+    const val KEY_TARGET_ENGINE = "target_engine"
+    const val RESTORE_STATUS_FILE = "restore-status"
+    private const val RESTORE_WAIT_INTERVAL_MS = 100L
+    private const val RESTORE_WAIT_ATTEMPTS = 80
     private const val GUARD_WAIT_INTERVAL_MS = 100L
     private const val GUARD_WAIT_ATTEMPTS = 24
     const val TRAMPOLINE_READY_MARKER = "restart-trampoline-ready"
     private const val TRAMPOLINE_WAIT_INTERVAL_MS = 50L
     private const val TRAMPOLINE_WAIT_ATTEMPTS = 30
 
-    fun markAutoConnect(context: Context, enabled: Boolean) {
+    fun markAutoConnect(context: Context, enabled: Boolean, targetEngine: String? = null) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AUTO_CONNECT, enabled)
+            .putString(KEY_TARGET_ENGINE, targetEngine.orEmpty())
             .commit()
+        writeRestoreStatus(context, if (enabled) RestoreHandoffPolicy.STATUS_STARTING else RestoreHandoffPolicy.STATUS_STARTED)
     }
 
     fun consumeAutoConnect(context: Context): Boolean {
@@ -38,6 +46,32 @@ object ProcessRestart {
         val value = prefs.getBoolean(KEY_AUTO_CONNECT, false)
         if (value) prefs.edit().remove(KEY_AUTO_CONNECT).commit()
         return value
+    }
+
+    fun peekAutoConnect(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CONNECT, false)
+
+    fun peekTargetEngine(context: Context): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_TARGET_ENGINE, null)?.takeIf { it.isNotBlank() }
+
+    fun writeRestoreStatus(context: Context, status: String) {
+        runCatching {
+            val file = java.io.File(context.filesDir, RESTORE_STATUS_FILE)
+            val tmp = java.io.File(context.filesDir, RESTORE_STATUS_FILE + ".tmp")
+            tmp.writeText(status)
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
+    fun readRestoreStatus(context: Context): String? =
+        runCatching { java.io.File(context.filesDir, RESTORE_STATUS_FILE).readText().trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
+
+    fun clearRestoreStatus(context: Context) {
+        runCatching { java.io.File(context.filesDir, RESTORE_STATUS_FILE).delete() }
     }
 
     /**
@@ -49,6 +83,7 @@ object ProcessRestart {
         context: Context,
         wasConnected: Boolean,
         vpnMode: Boolean = true,
+        targetEngine: String? = null,
         onFailure: ((String) -> Unit)? = null,
     ) {
         val app = context.applicationContext
@@ -58,14 +93,14 @@ object ProcessRestart {
         )
         PersistentLog.flush()
         if (!wasConnected || !vpnMode) {
-            markAutoConnect(app, wasConnected)
+            markAutoConnect(app, wasConnected, targetEngine)
             launchTrampolineAndKill(app, guardActive = false, onFailure = onFailure)
             return
         }
         // 守卫已经接管（含上一次失败留下的阻断）：不要再重启服务/删除 marker，直接走文件锁握手。
         if (GuardVpnService.isBlocking(app)) {
             PersistentLog.append("INFO", "[ENGINE] guard VPN already blocking; proceeding with process restart")
-            markAutoConnect(app, true)
+            markAutoConnect(app, true, targetEngine)
             launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
             return
         }
@@ -79,25 +114,25 @@ object ProcessRestart {
             abortRestart(app, "无法启动防泄漏守卫 VPN：${started.exceptionOrNull()?.message}", guardActive = false, onFailure = onFailure)
             return
         }
-        waitGuardReady(app, attempt = 0, onFailure = onFailure)
+        waitGuardReady(app, attempt = 0, targetEngine = targetEngine, onFailure = onFailure)
     }
 
-    private fun waitGuardReady(app: Context, attempt: Int, onFailure: ((String) -> Unit)?) {
+    private fun waitGuardReady(app: Context, attempt: Int, targetEngine: String?, onFailure: ((String) -> Unit)?) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
             // 必须做存活校验（marker + :guard 进程文件锁），不能只看 marker 文件：守卫进程死亡后
             // 残留 marker 会把「没有 VPN」误判为「守卫已阻断」，随后杀旧进程就会造成直连。
             if (GuardVpnService.isBlocking(app)) {
                 PersistentLog.append("INFO", "[ENGINE] guard VPN ready; proceeding with process restart")
-                markAutoConnect(app, true)
+                markAutoConnect(app, true, targetEngine)
                 launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
             } else if (attempt < GUARD_WAIT_ATTEMPTS) {
-                waitGuardReady(app, attempt + 1, onFailure)
+                waitGuardReady(app, attempt + 1, targetEngine, onFailure)
             } else {
                 // 超时最后一刻再确认一次：守卫可能恰好在超时瞬间接管，此时必须继续重启而不是取消。
                 if (GuardVpnService.isBlocking(app)) {
                     PersistentLog.append("INFO", "[ENGINE] guard VPN became ready at timeout; proceeding with process restart")
-                    markAutoConnect(app, true)
+                    markAutoConnect(app, true, targetEngine)
                     launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
                 } else {
                     abortRestart(app, "守卫 VPN 未在等待时间内就绪，已取消切内核并保留旧连接", guardActive = false, onFailure = onFailure)
@@ -155,6 +190,8 @@ object ProcessRestart {
                             Intent.FLAG_ACTIVITY_CLEAR_TOP or
                             Intent.FLAG_ACTIVITY_SINGLE_TOP,
                     )
+                    .putExtra(EXTRA_RESTORE_AFTER_SWITCH, peekAutoConnect(app))
+                    .putExtra(EXTRA_TARGET_ENGINE, peekTargetEngine(app).orEmpty())
             )
         }
         if (launchRestart.isFailure) {
@@ -207,5 +244,37 @@ object ProcessRestart {
                 )
             }
         }, TRAMPOLINE_WAIT_INTERVAL_MS)
+    }
+
+    /**
+     * 跳板（EngineRestartActivity，:restart 进程）确认旧进程退出后调用：
+     * 只在本进程为前台 Activity 的时间窗内启动 YuyVpnService ACTION_START，不依赖 MainActivity 创建。
+     */
+    fun startRestoreServiceFromTrampoline(context: Context) {
+        val app = context.applicationContext
+        val target = peekTargetEngine(app)
+        if (!peekAutoConnect(app)) {
+            PersistentLog.append("INFO", "[ENGINE] auto-restore skipped: wasConnected prefs=false")
+            return
+        }
+        val intent = Intent(app, com.yuybox.app.service.YuyVpnService::class.java)
+            .setAction(com.yuybox.app.service.YuyVpnService.ACTION_START)
+            .putExtra(EXTRA_RESTORE_AFTER_SWITCH, true)
+            .putExtra(EXTRA_TARGET_ENGINE, target.orEmpty())
+        val started = runCatching {
+            androidx.core.content.ContextCompat.startForegroundService(app, intent)
+        }
+        if (started.isFailure) {
+            PersistentLog.append(
+                "ERROR",
+                "[ENGINE] auto-restore startForegroundService failed: ${started.exceptionOrNull()?.javaClass?.simpleName}: ${started.exceptionOrNull()?.message}",
+            )
+            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("service-start-failed"))
+        } else {
+            PersistentLog.append(
+                "INFO",
+                "[ENGINE] auto-restore service ACTION_START requested from trampoline target=${target ?: "active"}",
+            )
+        }
     }
 }

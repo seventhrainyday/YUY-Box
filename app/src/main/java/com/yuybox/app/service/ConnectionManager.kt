@@ -287,6 +287,7 @@ object ConnectionManager {
                 app,
                 wasConnected = true,
                 vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
+                targetEngine = outcome.engine.wire,
                 onFailure = { msg ->
                     ServiceState.status.value = ConnectionStatus.FAILED
                     ServiceState.error.value = "切内核失败：$msg"

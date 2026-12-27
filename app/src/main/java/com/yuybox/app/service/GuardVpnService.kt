@@ -111,12 +111,19 @@ class GuardVpnService : VpnService() {
             Intent().setClassName(packageName, "$packageName.MainActivity"),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val retryIntent = PendingIntent.getForegroundService(
+            this,
+            92,
+            Intent(this, YuyVpnService::class.java).setAction(YuyVpnService.ACTION_START),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_yuy)
             .setContentTitle("YUY-Box 已阻断网络以防直连")
             .setContentText("内核切换未完成；请打开 YUY-Box 重试连接或手动停止代理")
             .setOngoing(true)
             .setContentIntent(contentIntent)
+            .addAction(0, "重试连接", retryIntent)
             .build()
         runCatching { nm.notify(NOTIFICATION_ID, notification) }
     }

@@ -165,3 +165,8 @@
 - 历史文档中的真实节点出口 IP、第三方域名（1.0.1 真机日志）、本地 `devsh` 路径/“SSH 主机凭据”措辞已脱敏或删除（README、FEATURE_MATRIX、PROGRESS、本文件）。
 - 代码中出现的 `storePass`/`keyPass` 仅是 `scripts/build-release.sh` 读取私有 properties 的字段名，`YUYBOX_KEYSTORE_PASSWORD`/`YUYBOX_KEY_PASSWORD` 是环境变量名/占位，不是凭据值；`build.gradle.kts` 仅读取环境变量。
 - **删除工作树中的行不等于清除 git 历史**：已被提交过的历史内容仍存在于 git 对象中；如需彻底消除，需评估重写历史并轮换相关凭据。本轮未改写 git 历史，也未做提交/推送。
+
+## 13. 归档脱敏规则
+
+- 归档任何测试/构建原始日志前，先移除 SSH/连接提示中的开发主机 IP、端口、用户名、密钥路径与凭据字段（例如 `Warning: Permanently added '[host]:port'` 行）；`clean-clone-post-108.txt` 首行主机 IP+端口已删除。
+- 本仓库 evidence 只保存已脱敏结果；删除工作树行不等于清除 git 历史。

@@ -77,6 +77,7 @@ import com.yuybox.core.model.XRAY_VERSION
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -279,11 +280,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ),
             )
         }
-        if (com.yuybox.app.service.GuardVpnService.isBlocking(app)) {
-            // 上次切内核/启动失败后守卫 VPN 仍在阻断网络：明确告知用户，不把它伪装成已连接。
-            ServiceState.status.value = ConnectionStatus.FAILED
-            ServiceState.error.value = "上次内核切换未完成，网络已被守卫 VPN 阻断以防直连；请重试连接或点击断开以恢复直连。"
-            PersistentLog.append("WARN", "[ENGINE] startup detected active guard VPN block; UI set to FAILED/blocked")
+        // 守卫阻断提示必须延迟到服务自动恢复有机会接管之后：跳板会先启动 YuyVpnService ACTION_START，
+        // 服务把状态置为 STARTING/STARTED。1.0.8 这里在 init 立即判 guard blocking 导致 UI 误报
+        // FAILED/blocked，即使服务随后已恢复。只有 1.2s 后仍为 STOPPED 且守卫仍在阻断时才报告。
+        viewModelScope.launch {
+            delay(1200)
+            if (com.yuybox.app.service.GuardVpnService.isBlocking(app) &&
+                ServiceState.status.value == ConnectionStatus.STOPPED
+            ) {
+                ServiceState.status.value = ConnectionStatus.FAILED
+                ServiceState.error.value = "上次内核切换未完成，网络已被守卫 VPN 阻断以防直连；请重试连接或点击断开以恢复直连。"
+                PersistentLog.append("WARN", "[ENGINE] delayed startup check: guard VPN still blocking with no active service; UI set FAILED/blocked")
+            }
         }
         collectData()
         collectServiceState()
@@ -467,6 +475,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun maybeAutoConnectAfterRestart() {
         if (!autoConnectAfterRestart || !_ui.value.settingsLoaded) return
         autoConnectAfterRestart = false
+        val status = ServiceState.status.value
+        if (status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING) {
+            // 跳板已直接启动服务并恢复/正在恢复连接：UI 只同步真实状态，不重复 startEngine。
+            PersistentLog.append("INFO", "[ENGINE] auto-connect after restart skipped: service already $status")
+            return
+        }
         note("已切换内核并重启应用进程，正在恢复连接…")
         connect()
     }
@@ -514,6 +528,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     app,
                                     wasConnected = true,
                                     vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
+                                    targetEngine = outcome.engine.wire,
                                     onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
                                 )
                             }
@@ -547,6 +562,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     app,
                     wasConnected = true,
                     vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
+                    targetEngine = outcome.engine.wire,
                     onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
                 )
                 return
@@ -640,6 +656,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 app,
                                 wasConnected = true,
                                 vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
+                                targetEngine = outcome.engine.wire,
                                 onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
                             )
                             return@withLock
