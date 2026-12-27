@@ -385,6 +385,27 @@ class EngineGoldenTest {
     }
 
     @Test
+    fun xrayFakeIpForcesSniffingAndMetadataRestore() {
+        val result = generateSuccess(EngineFixtures.bypassCnScenario(fakeIp = true), KernelEngine.XRAY)
+        val root = parseJson(result.content)
+        val tun = root["inbounds"]!!.jsonArray.first { it.jsonObject["tag"]?.jsonPrimitive?.content == "tun-in" }.jsonObject
+        val sniffing = tun["sniffing"]?.jsonObject
+        assertNotNull("Xray FakeIP 必须带 sniffing", sniffing)
+        assertEquals("true", sniffing!!["enabled"]?.jsonPrimitive?.content)
+        assertEquals("true", sniffing["metadataOnly"]?.jsonPrimitive?.content)
+        assertTrue(sniffing["destOverride"]!!.jsonArray.any { it.jsonPrimitive.content == "fakedns" })
+        assertTrue("FakeIP 配置必须生成 fakeDns 池", root["fakeDns"] != null)
+    }
+
+    @Test
+    fun mihomoFakeIpBypassRulesNeverSendFakeIpRangeDirect() {
+        val result = generateSuccess(EngineFixtures.bypassCnScenario(fakeIp = true), KernelEngine.MIHOMO)
+        val yaml = (result as EngineConfigResult.Success).content
+        assertTrue("bypassLan 不得把 FakeIP 段 198.18.0.0/15 直连：\n$yaml", !yaml.contains("IP-CIDR,198.18.0.0/15,DIRECT"))
+        assertTrue("direct DNS bootstrap 必须是纯 IP UDP/TCP", yaml.contains("default-nameserver") && yaml.contains("udp://223.5.5.5:53"))
+    }
+
+    @Test
     fun bypassCnOffEmitsNoGeoDirectRulesForAnyEngine() {
         val req = EngineFixtures.bypassCnScenario(bypassCn = false)
         val sb = (EngineConfigs.generate(req, KernelEngine.SING_BOX) as EngineConfigResult.Success).content
