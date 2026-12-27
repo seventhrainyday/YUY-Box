@@ -392,7 +392,8 @@ class EngineGoldenTest {
         val sniffing = tun["sniffing"]?.jsonObject
         assertNotNull("Xray FakeIP 必须带 sniffing", sniffing)
         assertEquals("true", sniffing!!["enabled"]?.jsonPrimitive?.content)
-        assertEquals("true", sniffing["metadataOnly"]?.jsonPrimitive?.content)
+        val metadataOnly = sniffing["metadataOnly"]?.jsonPrimitive?.content
+        assertTrue("FakeIP 必须使用 metadataOnly=false 以保留内容嗅探/明确覆盖语义，实际=$metadataOnly", metadataOnly == "false" || metadataOnly == null)
         assertTrue(sniffing["destOverride"]!!.jsonArray.any { it.jsonPrimitive.content == "fakedns" })
         assertTrue("FakeIP 配置必须生成 fakeDns 池", root["fakeDns"] != null)
     }

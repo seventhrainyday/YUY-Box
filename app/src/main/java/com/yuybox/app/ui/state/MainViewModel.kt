@@ -607,6 +607,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 configErrors = outcome.errors,
                                 configWarnings = emptyList(),
                                 actionError = "配置未生效，当前连接保持不变：${summarize(outcome.errors)}",
+                                busy = false,
                             )
                         }
                     }
@@ -688,6 +689,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 note("已在分组内切换节点")
                             }
                             return@launch
+                        }
+                        if (ServiceState.engine.value == KernelEngine.MIHOMO) {
+                            note("内核内切换分组节点失败，已改为重载配置（Mihomo 的 store-selected=false：reload/重启后组内手动选择会回到配置顺序首节点）：$error")
                         }
                     }
                 }
@@ -1533,6 +1537,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update { it.copy(configPreview = ConfigPreviewState(loading = true)) }
             val state = withContext(Dispatchers.Default) {
                 val settings = settingsRepository.current()
+                val ipv6Available = ConnectionManager.hasGlobalIpv6(app)
                 val request = ConfigRequest(
                     profiles = repository.snapshotProfiles(),
                     groups = repository.snapshotGroups(),
@@ -1542,7 +1547,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ruleSetDir = app.ruleSetUpdater.directoryPath(),
                     availableRuleSets = app.ruleSetUpdater.cachedTags(),
                     workingDir = app.filesDir.absolutePath,
-                    platform = ConfigPlatform(isAndroid = true, tunAvailable = true),
+                    // 与连接路径使用同一 IPv6 检测，AUTO 模式预览/实连配置一致。
+                    platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available),
                 )
                 // 预览与连接使用同一套选择/生成/校验逻辑：按 EngineSelection 选内核，按对应工厂校验。
                 val engine = EngineSelection.resolve(request)

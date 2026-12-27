@@ -3,6 +3,8 @@ package com.yuybox.app.service
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.yuybox.app.YuyBoxApp
@@ -28,6 +30,7 @@ import com.yuybox.core.model.RuleType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.InetAddress
 import java.net.Inet6Address
 
 /**
@@ -56,15 +59,53 @@ object ConnectionManager {
         data class Failure(val errors: List<ConfigMessage>) : BuildOutcome
     }
 
-    /** 当前活动网络是否有全局 IPv6 地址（AUTO 模式用；无法读取时按无 IPv6 处理并明确告警）。 */
-    private fun hasGlobalIpv6(app: Context): Boolean = runCatching {
+    /**
+     * 当前活动网络是否有全局 IPv6 地址（AUTO 模式用；无法读取时按无 IPv6 处理并明确告警）。
+     *
+     * 注意：VPN 运行时 ConnectivityManager.activeNetwork 是本应用自己的 TUN，
+     * 它的 LinkProperties 只有 TUN 内网地址（fdfe:... ULA），不能用来判断底层网络能力；
+     * 因此活动网络是 VPN 时回退到非 VPN 的 INTERNET 网络再判断。
+     */
+    fun hasGlobalIpv6(app: Context): Boolean = runCatching {
         val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching false
-        val lp = cm.getLinkProperties(cm.activeNetwork) ?: return@runCatching false
-        lp.linkAddresses.any { link ->
-            val address = link.address
-            address is Inet6Address && !address.isLoopbackAddress && !address.isLinkLocalAddress && !address.isMulticastAddress
+        val active = cm.activeNetwork
+        val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
+        if (active != null && activeCaps != null && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            return@runCatching networkHasGlobalIpv6(cm, active)
         }
+        cm.allNetworks.any { network -> networkHasGlobalIpv6(cm, network) }
     }.getOrDefault(false)
+
+    private fun networkHasGlobalIpv6(cm: ConnectivityManager, network: Network): Boolean {
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        val link = cm.getLinkProperties(network) ?: return false
+        return link.linkAddresses.any { isGlobalIpv6Address(it.address) }
+    }
+
+    /**
+     * 是否为可用于 AUTO 判定的全局单播 IPv6 地址：排除回环、链路本地、组播、未指定、站点本地、
+     * ULA（fc00::/7，含本应用 TUN 的 fdfe:...）以及 IPv4-mapped/IPv4-compatible 地址。
+     */
+    internal fun isGlobalIpv6Address(address: InetAddress): Boolean {
+        if (address !is Inet6Address) return false
+        if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
+            address.isSiteLocalAddress || address.isMulticastAddress
+        ) {
+            return false
+        }
+        val bytes = address.address
+        // ULA fc00::/7：家用路由器的 fd00:: 与本应用 TUN 自用的 fdfe:... 都不是公网可路由 IPv6。
+        if (bytes.isNotEmpty() && (bytes[0].toInt() and 0xFE) == 0xFC) return false
+        // IPv4-mapped ::ffff:0:0/96 与 IPv4-compatible ::/96 不算全局 IPv6。
+        if (bytes.size == 16 && (0 until 10).all { bytes[it].toInt() == 0 }) {
+            val b10 = bytes[10].toInt() and 0xFF
+            val b11 = bytes[11].toInt() and 0xFF
+            if ((b10 == 0xFF && b11 == 0xFF) || (b10 == 0 && b11 == 0)) return false
+        }
+        return true
+    }
 
     private fun activeDir(app: YuyBoxApp): File = File(app.filesDir, YuyVpnService.ACTIVE_DIR).apply { mkdirs() }
 

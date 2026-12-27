@@ -61,13 +61,12 @@
         <!-- 切内核进程重启跳板：独立 :restart 进程，旧主进程退出后拉起新进程 MainActivity。 -->
         <activity
             android:name=".system.EngineRestartActivity"
-            android:excludeFromRecents="true"
             android:exported="false"
             android:noHistory="true"
             android:process=":restart"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
-        <!-- 切内核防直连泄漏守卫 VPN（独立 :guard 进程，短暂黑洞 TUN，最长 30 秒）。 -->
+        <!-- 切内核防直连泄漏守卫 VPN（独立 :guard 进程；新引擎未接替时持续黑洞阻断，不自动放行）。 -->
         <service
             android:name=".service.GuardVpnService"
             android:exported="false"
