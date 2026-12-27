@@ -1519,11 +1519,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 // 预览与连接使用同一套选择/生成/校验逻辑：按 EngineSelection 选内核，按对应工厂校验。
                 val engine = EngineSelection.resolve(request)
-                val restartRequired = EngineRegistry.requiresProcessRestart(engine)
-                if (!restartRequired) {
-                    EngineRegistry.ensureInitialized(engine, app)
-                }
-                val initError = EngineRegistry.initError(engine).takeIf { !restartRequired }
+                // 配置预览只在已初始化时做内核级校验；绝不为预览加载内核原生库（否则会把当前进程
+                // 绑定到旧内核，随后连接另一内核时被迫重启进程，也增加多 runtime/崩溃面）。
+                val initError = EngineRegistry.initError(engine)
                 if (initError != null) {
                     return@withContext ConfigPreviewState(
                         errors = listOf(
@@ -1540,8 +1538,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 when (val result = EngineConfigs.generate(request, engine)) {
                     is EngineConfigResult.Failure -> ConfigPreviewState(errors = result.errors, engine = engine)
                     is EngineConfigResult.Success -> {
-                        val kernelError = if (restartRequired) null else EngineRegistry.validateConfig(engine, result.content)
-                            ?.let { ConnectionManager.humanizeKernelError(it) }
+                        val kernelError = if (EngineRegistry.isInitialized(engine)) {
+                            EngineRegistry.validateConfig(engine, result.content)
+                                ?.let { ConnectionManager.humanizeKernelError(it) }
+                        } else {
+                            null
+                        }
                         val redacted = when (result.format) {
                             ConfigFormat.SING_BOX_JSON, ConfigFormat.XRAY_JSON -> ConfigRedactor.redactJson(result.content)
                             ConfigFormat.MIHOMO_YAML -> ConfigRedactor.redactText(result.content)

@@ -1,7 +1,7 @@
 {
     "log": {
         "loglevel": "info",
-        "access": "none",
+        "access": "/data/user/0/com.yuybox.app/files/xray-access.log",
         "error": "/data/user/0/com.yuybox.app/files/xray-error.log"
     },
     "dns": {
@@ -192,20 +192,6 @@
             },
             {
                 "type": "field",
-                "domain": [
-                    "domain:example.com"
-                ],
-                "outboundTag": "c_chainmain_1"
-            },
-            {
-                "type": "field",
-                "ip": [
-                    "203.0.113.0/24"
-                ],
-                "outboundTag": "direct"
-            },
-            {
-                "type": "field",
                 "ip": [
                     "0.0.0.0/8",
                     "10.0.0.0/8",
@@ -225,6 +211,20 @@
                     "fc00::/7",
                     "fe80::/10",
                     "ff00::/8"
+                ],
+                "outboundTag": "direct"
+            },
+            {
+                "type": "field",
+                "domain": [
+                    "domain:example.com"
+                ],
+                "outboundTag": "c_chainmain_1"
+            },
+            {
+                "type": "field",
+                "ip": [
+                    "203.0.113.0/24"
                 ],
                 "outboundTag": "direct"
             },

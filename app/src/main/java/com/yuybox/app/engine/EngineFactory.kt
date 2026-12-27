@@ -93,6 +93,9 @@ object EngineRegistry {
     /** 当前进程已加载的内核（用于切换内核时判断是否需要重启进程）；未加载返回 null。 */
     fun loadedEngine(): KernelEngine? = loadedEngine
 
+    /** 该内核是否已在当前进程初始化（不触发懒加载）。 */
+    fun isInitialized(engine: KernelEngine): Boolean = initialized.contains(engine)
+
     /** 是否必须重启进程才能安全使用 [target]（该进程已加载了另一个内核的原生库）。 */
     fun requiresProcessRestart(target: KernelEngine): Boolean {
         val loaded = loadedEngine ?: return false

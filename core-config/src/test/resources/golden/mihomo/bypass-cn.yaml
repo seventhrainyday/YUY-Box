@@ -1,0 +1,63 @@
+mode: "rule"
+log-level: "info"
+ipv6: true
+geodata-mode: true
+profile:
+  store-selected: false
+  store-fake-ip: false
+mixed-port: 2080
+allow-lan: false
+bind-address: "127.0.0.1"
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: "redir-host"
+  nameserver:
+    - "https://1.1.1.1:443/dns-query#p_bypassnode"
+  proxy-server-nameserver:
+    - "udp://223.5.5.5:53"
+  default-nameserver:
+    - "udp://223.5.5.5:53"
+  nameserver-policy:
+    "geosite:cn":
+      - "udp://223.5.5.5:53"
+proxies:
+  - name: "p_bypassnode"
+    server: "example.com"
+    port: 443
+    type: "vless"
+    uuid: "11111111-2222-3333-4444-555555555555"
+    udp: true
+    tls: true
+    servername: "edge.example.com"
+rules:
+  - "IP-CIDR,0.0.0.0/8,DIRECT,no-resolve"
+  - "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+  - "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
+  - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
+  - "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"
+  - "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
+  - "IP-CIDR,192.0.0.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,192.0.2.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,192.88.99.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"
+  - "IP-CIDR,198.18.0.0/15,DIRECT,no-resolve"
+  - "IP-CIDR,198.51.100.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,203.0.113.0/24,DIRECT,no-resolve"
+  - "IP-CIDR,224.0.0.0/3,DIRECT,no-resolve"
+  - "IP-CIDR6,::/127,DIRECT,no-resolve"
+  - "IP-CIDR6,fc00::/7,DIRECT,no-resolve"
+  - "IP-CIDR6,fe80::/10,DIRECT,no-resolve"
+  - "IP-CIDR6,ff00::/8,DIRECT,no-resolve"
+  - "GEOSITE,cn,DIRECT"
+  - "GEOIP,cn,DIRECT,no-resolve"
+  - "MATCH,p_bypassnode"
+tun:
+  enable: true
+  stack: "mixed"
+  auto-route: false
+  auto-detect-interface: false
+  mtu: 9000
+  dns-hijack:
+    - "any:53"
+  file-descriptor: 0

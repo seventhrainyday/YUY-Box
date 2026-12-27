@@ -403,7 +403,7 @@ class YuyVpnService : VpnService(), EngineHost {
         try {
             engine.start(buildEngineSession(config, settings, meta), this@YuyVpnService)
             EngineTrace.step(engineTrace, "engine.start ok", "engine=${meta.engine.wire}")
-            serviceLog(ServiceState.LEVEL_INFO, ipv6ModeLogLine(settings))
+            serviceLog(ServiceState.LEVEL_INFO, sessionSettingsLogLine(settings))
         } catch (t: Throwable) {
             EngineTrace.error(engineTrace, "engine.start failed", "engine=${meta.engine.wire} reason=${t.message ?: t.javaClass.name}")
             throw t
@@ -524,7 +524,7 @@ class YuyVpnService : VpnService(), EngineHost {
             val newSession = buildEngineSession(newConfig, settings, meta)
             try {
                 engine.reload(newSession)
-                serviceLog(ServiceState.LEVEL_INFO, ipv6ModeLogLine(settings))
+                serviceLog(ServiceState.LEVEL_INFO, sessionSettingsLogLine(settings))
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
                 currentMeta = meta
@@ -701,14 +701,17 @@ class YuyVpnService : VpnService(), EngineHost {
         }
     }
 
-    /** IPv6 模式启动日志：关闭时明确是用户设置，不是静默屏蔽 AAAA。 */
-    private fun ipv6ModeLogLine(settings: AppSettings): String = when (settings.ipv6Mode) {
-        com.yuybox.core.model.Ipv6Mode.DISABLED ->
-            "IPv6 mode=disabled by setting: TUN IPv6 disabled; AAAA queries return empty NOERROR (user-selected, not silent)"
-        com.yuybox.core.model.Ipv6Mode.ENABLED ->
-            "IPv6 mode=enabled by setting: TUN IPv6 address/routes enabled; AAAA resolved normally"
-        com.yuybox.core.model.Ipv6Mode.PROXY_ONLY ->
-            "IPv6 mode=proxy-only by setting: public IPv6 proxied, LAN IPv6 bypassed"
+    /** 启动/重载时记录用户显式设置：路由模式、绕过大陆、IPv6（关闭时明确是用户选择，不是静默屏蔽 AAAA）。 */
+    private fun sessionSettingsLogLine(settings: AppSettings): String {
+        val ipv6 = when (settings.ipv6Mode) {
+            com.yuybox.core.model.Ipv6Mode.DISABLED ->
+                "IPv6 mode=disabled by setting: TUN IPv6 disabled; AAAA queries return empty NOERROR (user-selected, not silent)"
+            com.yuybox.core.model.Ipv6Mode.ENABLED ->
+                "IPv6 mode=enabled by setting: TUN IPv6 address/routes enabled; AAAA resolved normally"
+            com.yuybox.core.model.Ipv6Mode.PROXY_ONLY ->
+                "IPv6 mode=proxy-only by setting: public IPv6 proxied, LAN IPv6 bypassed"
+        }
+        return "settings: routeMode=${settings.routeMode.name.lowercase()} bypassCn=${settings.bypassCn} bypassLan=${settings.bypassLan} $ipv6"
     }
 
     private fun humanizeError(t: Throwable): String {

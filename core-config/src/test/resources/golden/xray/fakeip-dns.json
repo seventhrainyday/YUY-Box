@@ -1,7 +1,7 @@
 {
     "log": {
         "loglevel": "info",
-        "access": "none",
+        "access": "/data/user/0/com.yuybox.app/files/xray-access.log",
         "error": "/data/user/0/com.yuybox.app/files/xray-error.log"
     },
     "dns": {
