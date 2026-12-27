@@ -11,13 +11,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import android.content.ContextWrapper
 
 /** EngineRegistry 的注册/不可用错误暴露/配置校验路由（不触碰原生内核）。 */
-    private class TestContext : ContextWrapper(null) {
-        override fun getApplicationContext(): android.content.Context? = null
-    }
-
 class EngineRegistryTest {
     private class FakeEngine(override val id: KernelEngine) : Engine {
         override val version: String = "fake-1"

@@ -1,7 +1,6 @@
 package com.yuybox.app.engine
 
 import android.content.Context
-import android.content.ContextWrapper
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.KernelEngine
 import kotlinx.coroutines.flow.Flow
@@ -12,10 +11,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 冷启动恢复回归：YuyVpnService.startEngine 使用 EngineStartup，必须先 ensureInitialized。 */
-    private class TestContext : ContextWrapper(null) {
-        override fun getApplicationContext(): android.content.Context? = null
-    }
-
 class EngineStartupTest {
     private class FakeEngine : Engine {
         override val id: KernelEngine = KernelEngine.XRAY
