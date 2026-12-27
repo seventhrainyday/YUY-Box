@@ -1,9 +1,9 @@
 # 功能矩阵（FEATURE_MATRIX）
 
-> 状态以 2026-12 全仓审计修复后的 `fix/1.0.10` 为准（干净 clone 验证代码 commit `3641d23`；其后仅文档提交，HEAD 以 `git log` 为准）；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
+> 状态以 2026-12 全仓审计修复后的 `fix/1.0.11` 为准（干净 clone 验证代码 commit `f3a2d92`；其后仅文档提交，HEAD 以 `git log` 为准）；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
 > 状态含义：**完成** = 代码 + 单测；**部分** = 有实现但有已知限制/缺实测；**未做/未验证** = 尚未实现或未做真机验证。
 > 参考对象仅限 NekoBox 公开界面结构与 sing-box 官方文档；不复制其代码/素材/商标。
-> **1.0.10 真机状态**：1.0.9 真机反馈全局/规则切直连后旧 FakeIP 连接 5 秒超时（已按 A 项修复）；1.0.10 的 FakeIP 持久映射/快速拒绝、通知代理/直连拆分、节点累计流量与重置、审计回滚/无 TUN 失败处理、覆盖安装 1.0.9→1.0.10 全部为「待用户真机验收」（ACCEPTANCE 3.12），不得写成“已通过真机”。
+> **1.0.11 真机状态**：1.0.10 真机反馈 Mihomo→Xray 自动恢复 8.6 秒超时（守卫阻塞、无 auto-restore 日志）；1.0.11 修复跳板 SharedPreferences 旧值/日志未初始化/等待过短/abort 竞态，并补折叠两行通知、FakeIP 快速拒绝、归因、订阅迁移、恢复 TUN 检查、日志去重/级别。1.0.11 全部真机项与覆盖安装 1.0.10→1.0.11 待用户验收（ACCEPTANCE 3.13），不得写成“已通过真机”。
 
 > **三内核阶段的严格区分**：本文的「完成」只表示代码 + 单测/配置解析（含 golden）已完成，**不代表真机通过**；
 > 三内核（sing-box / Mihomo / Xray）与链式增强的真机数据面验收见 `ACCEPTANCE.md`，当前该文件全部数据面条目仍为「未实测」。
@@ -18,7 +18,7 @@
 > **以下「支持」均指代码/生成器/单测/配置 golden 层面；三内核真机数据面全部未实测，不得当作通过。**
 > 生成前校验：Mihomo/Xray 生成器先调用 `EngineCapabilities.validate(request, engine)`；带 `ERROR_` 前缀的消息阻断生成并返回 Failure，
 > 未引用节点产生 `PROFILE_SKIPPED` warning；被选中/链跳/规则引用的不支持项必须是 error。sing-box 生成器仍沿用既有 `validateProfile`/字段校验
-> （保持旧行为零回归；矩阵代码已提供单测，数量以 1.0.10 实测 545 项为准）。以上均不代表真机通过。
+> （保持旧行为零回归；矩阵代码已提供单测，数量以 1.0.11 实测 591 项为准）。以上均不代表真机通过。
 
 ### 1. 协议（出站）
 
@@ -388,7 +388,7 @@
 | S1 | Engine 抽象 + 三内核注册/工厂 | 完成（代码+单测；真机未实测） | `Engine`/`EngineSession`/`EngineHost`/`EngineEvent`/`EngineFactory`/`EngineRegistry`；`SingBoxFactory`/`MihomoFactory`/`XrayFactory` 注册；单内核初始化失败隔离；`EngineRegistryTest`、`EngineTrafficAndLogTest` 通过 |
 | S2 | 默认内核 + 节点级 `engineOverride` | 完成（代码+单测；真机未实测） | `AppSettings.defaultEngine`、`ProxyProfile.engineOverride`；`EngineSelection`/`EngineConfigs` 路由；`EngineSelectionTest`；UI 设置页/节点编辑入口 |
 | S3 | 三内核配置生成器（统一入口） | 完成（代码+单测/配置解析；真机未实测） | `EngineConfigs.generate(request, engine)` → `SingBoxConfigGenerator`(JSON)/`MihomoConfigGenerator`(YAML)/`XrayConfigGenerator`(JSON)；`EngineConfigResult.Success/Failure`、`format`、`profileTags/groupTags/finalTag/chainHopTags` 统一；Mihomo/Xray 生成器先跑 `EngineCapabilities.validate`，sing-box 保留既有 `validateProfile` 字段校验 |
-| S4 | 功能矩阵与生成前校验（E 线） | 完成（代码+矩阵单测；真机未实测） | `EngineCapabilities`/`EngineCapabilityMatrix`/`EngineValidator`；`EngineCapabilitiesTest`（数量以 1.0.10 实测 545 项为准）；error/warning 约定；文档 `core-config/src/test/resources/engine-capability-matrix.md`；Mihomo/Xray 生成器已接入；sing-box 保留既有校验；`core-config:test` 历史通过 |
+| S4 | 功能矩阵与生成前校验（E 线） | 完成（代码+矩阵单测；真机未实测） | `EngineCapabilities`/`EngineCapabilityMatrix`/`EngineValidator`；`EngineCapabilitiesTest`（数量以 1.0.11 实测 591 项为准）；error/warning 约定；文档 `core-config/src/test/resources/engine-capability-matrix.md`；Mihomo/Xray 生成器已接入；sing-box 保留既有校验；`core-config:test` 历史通过 |
 | S5 | 链式构建器与订阅重映射（A 线） | 完成（代码+单测；真机未实测） | `ChainBuilderScreen`、`ChainDraft`、主页链路全貌、整链/逐跳测速；订阅刷新在落库事务内重映射 CHAIN members/规则/选中项；`ChainConfigGeneratorTest`、`ChainSubscriptionRefreshTest`、`ChainUiLogicTest` |
 | S6 | Mihomo YAML 生成器（C 线） | 完成（代码+单测/golden；真机未实测） | `MihomoConfigGenerator`：协议映射/链式 `dialer-proxy`/select+url-test/规则映射/DNS/FakeIP/TUN 占位；拒绝 AnyTLS/Naive/XHTTP 等；golden `mihomo/chain-two-hop.yaml`、`mihomo/clash-import-ruleset.yaml` 已生成并通过 `EngineGoldenTest` |
 | S7 | Xray JSON 生成器（D 线） | 完成（代码+单测/golden；真机未实测） | `XrayConfigGenerator`：VLESS（flow/encryption/xhttp/ws/grpc/httpupgrade/kcp/reality+tls）、VMess/Trojan/SS/SOCKS/HTTP/WireGuard/Hysteria2；链式 `streamSettings.sockopt.dialerProxy`；规则/DNS/FakeDNS/TUN `tun-in`+mixed+stats；不支持字段显式报错；golden `xray/chain-two-hop.json`、`xray/xhttp-vless-encryption.json` |
@@ -397,7 +397,7 @@
 | S10 | 三内核构建脚本与 AAR 纪律 | 完成（脚本/CI 已合并；构建证据部分） | `scripts/build-libbox.sh`（sing-box gomobile）、`build-mihomo.sh`、`build-xray.sh` 唯一入口，钉版校验、禁止预编译二进制混入；`scripts/assert-kernel-versions.sh`、`assert-kernel-aars.sh`、`verify-apk-abis.sh`；CI 三内核分别缓存/构建，失败即红 |
 | S11 | 三内核版本展示与日志头（F 线） | 完成（代码+单测/脚本；真机未实测） | `BuildConfig.LIBBOX_VERSION/MIHOMO_VERSION/XRAY_VERSION`、`core-model` 常量；设置/关于页展示默认内核+三版本；日志 `engine=<wire> version=<version>`；`KernelVersionContractTest`、`assert-kernel-versions.sh`、CI 版本断言 |
 | S12 | 运行中切内核与失败回滚（B 线审计修复） | 完成（代码+单测；真机未实测） | 运行中 ACTION_START 恢复热重载、同引擎 `reload` 保留 TUN/旧会话；切内核/reload 失败以 `SessionRollbackSnapshot` 回滚内存与磁盘 active meta/config；`EngineSessionSwitchTest`、`SessionRollbackTest`、`ActiveSessionStoreTest`；真机切换未测 |
-| S13 | 打包/ABI 分包与 APK 校验 | 完成（干净 clone commit `3641d23` 构建/验签） | **当前 1.0.10 / versionCode 10010** 签名 Release：arm64 64,141,439 / armv7 64,968,109 / x86_64 68,123,532 bytes，SHA256 arm64 `4300fc84a91bc872c5e1e2eb86318042f212032f6220b7e30d7c8dfcd8ade7b7`，`apksigner verify` v2 通过，含 assets/geodata；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.10-arm64-v8a-release.apk`，**未真机安装/运行/覆盖安装**。1.0.8/1.0.9 历史数据保留在 README/evidence |
+| S13 | 打包/ABI 分包与 APK 校验 | 完成（干净 clone commit f3a2d92 构建/验签） | **当前 1.0.11 / versionCode 10011** 签名 Release：arm64 64,152,927 / armv7 64,979,597 / x86_64 68,135,020 bytes，SHA256 arm64 `fd104748aa089a9afc4c42ed7c6765dae052d06036dd753a947c22f4c7c9ee1f`，`apksigner verify` v2 通过，含 assets/geodata；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.11-arm64-v8a-release.apk`，**未真机安装/运行/覆盖安装**。1.0.8~1.0.10 历史数据保留在 README/evidence |
 | S14 | G 线测试/验收资产 | 完成（历史基线；真机取证未做） | `ACCEPTANCE.md`（全部真机数据面未实测）、`EngineFixtures`/`EngineGoldenTest`/`EngineSelectionTest`、`scripts/validate-kernel-configs.sh`（官方二进制解析校验，缺失 SKIP）、`scripts/acceptance/*`、`evidence/` 模板；开发容器 2026-12-27 历史全量单测 **452** 项（含 1 个门控 skip）（core-link 104 / core-config 136 / core-backup 50 / app 120，0 skip）；官方解析：sing-box check（chain-two-hop.json）通过、xray `Configuration OK`（chain-two-hop.json、xhttp-vless-encryption.json）、mihomo `test is successful`（chain-two-hop.yaml、clash-import-ruleset.yaml，含 GeoSite/MMDB）——均为**非真机**；报告待归档；详见 `evidence/2026-12-27/build-and-validation.md` |
 | S15 | 1.0.7 绕过大陆（A 项） | 完成（代码+golden+官方解析；真机未实测） | sing-box 保持 geosite-cn/geoip-cn .srs 直连；Mihomo 生成 GEOSITE,cn,DIRECT + GEOIP,cn,DIRECT,no-resolve + geodata-mode:true + 国内域名 DNS 直连/fake-ip-filter；Xray 生成 geosite:cn/geoip:cn → direct + 国内域名 DNS 走直连；随包离线 geodata（Xray v26.9.30 geosite.dat/geoip.dat，校验 SHA256，脚本 fetch-geodata.sh）；三核 golden `golden/{singbox,mihomo,xray}/bypass-cn.*`；官方二进制校验通过 |
 | S16 | 1.0.7 日志/可观测性/切换防泄漏/生命周期（C-H 项） | 完成（代码+单测/golden；真机未实测） | 持久化日志 + 进程边界 + UncaughtExceptionHandler + 时序日志；Xray access/error 日志接入 + 流量 stats；sing-box CommandClient 生命周期收敛；procfs owner 回退/connection refused 分类；IPv6 模式显式日志；Mihomo reload 保留 TUN fd + 切内核守卫 VPN/进程重启/Wait + 单最近任务卡片**目标**（1.0.8 已改 `finish()` 与持续阻断，待真机验证） |
@@ -419,3 +419,10 @@
 | S32 | 1.0.10 节点累计流量 | 完成（代码+单测；真机待验收） | `NodeTrafficStore` 落盘 files/node-traffic.json（profileId 键），`NodeTrafficAccumulator` 正增量（含链式每跳 tag→profile map）；卡片右下角 `↑ ↓` 无数据显示「—」；长按单节点重置、设置全部重置；删除 prune；格式复用通知 formatBytes；单测；**真机待验收** |
 | S33 | 1.0.10 审计修复（C/D） | 完成（代码+单测；真机待验收） | 通知切模式失败回滚 routeMode/bypassCn（SessionRollbackSnapshot 字段+设置/服务回滚）；引擎成功但 VPN 无 TUN 置 FAILED+通知、守卫保持阻断；失败通知 VISIBILITY_PRIVATE+脱敏 publicVersion；切模式错误进 contentText；monochrome 缩进 66dp 安全圆 |
 | S34 | 1.0.10 最终干净 clone 验证 | 完成（commit `3641d23`） | 全新 clone + `--no-build-cache --rerun-tasks`：单测 545 项（104/173 含 1 skip/50/218）；签名 Release 三 ABI、apksigner v2、官方解析 13 PASS/1 FAIL；日志 `clean-clone-test-build-1010.log`/`clean-clone-post-1010.txt`/`kernel-config-validate-1.0.10.txt`；**真机/覆盖安装待用户验收** |
+| S35 | 1.0.11 自动恢复超时根因修复 | 完成（代码+单测；真机待验收） | `files/restore-request` 原子文件（extra 兜底）、跳板 :restart 初始化 PersistentLog、显式 target、marker 等待 4s、abort 先写 disabled 再放锁、ACTION_START 异常写 failed、failed 时 UI 不重复 connect、服务 ack 即拉 UI；`RestoreHandoffPolicyTest`；**6 次连切三核自动恢复待真机验收** |
+| S36 | 1.0.11 通知折叠两行 RemoteViews | 完成（代码/布局/单测；真机待验收） | DecoratedCustomViewStyle + notification_collapsed/expanded.xml；折叠/锁屏两行代理/直连或总速度；展开总量/meta/chronometer/错误/按钮；publicVersion 脱敏；`YuyNotificationLayoutTest`；**折叠高度/按钮/锁屏待真机验收** |
+| S37 | 1.0.11 FakeIP 快速拒绝补齐 | 完成（代码+单测/golden；真机待验收） | sing-box 无条件假 IP 段 reject（fakeip store 有映射先还原）；Mihomo 三模式 mode:rule（direct REJECT+MATCH,DIRECT；global REJECT+MATCH,GLOBAL；MihomoEngine 识别 MATCH,GLOBAL 并 PUT 选中）；Xray blackhole；golden 6 项更新；**真机切直连待验收** |
+| S38 | 1.0.11 通知归因/拆分一致性 | 完成（代码+单测；真机待验收） | TrafficSplitTracker directKnown/proxyKnown 双源才 available，仅代理不冒充；resetBaseline 保留会话累计，reload 由计数回退识别新代；快照以总流量钳制 direct；`TrafficSplitTrackerTest` |
+| S39 | 1.0.11 订阅流量迁移/恢复 TUN 检查 | 完成（代码+单测；真机待验收） | NodeTrafficStore.remapProfileIds 随 replaceSubscriptionProfiles idMap 迁移/合并/清理，删除 prune；恢复旧引擎/旧配置路径 VPN 无 TUN 检查（RestoredSessionTunPolicy）→ FAILED+通知，守卫阻断；测试 |
+| S40 | 1.0.11 日志去重/Xray 级别 | 完成（代码+单测；真机待验收） | LogReplayDeduplicator 连接 ID+正文去重（容量 512）接入 Xray tail/EngineLogSeqGate/PersistentLogCore；XrayLogParser 映射 Debug/Info/Warning/Warn/Error/Fatal/Panic，access 默认 INFO；测试 |
+| S41 | 1.0.11 最终干净 clone 验证 | 完成（commit f3a2d92） | 单测 591（104/176 含 1 skip/50/261）；签名 Release 三 ABI、apksigner v2、官方解析 13 PASS/1 FAIL；日志 `clean-clone-test-build-1011.log`/`clean-clone-post-1011.txt`/`kernel-config-validate-1.0.11.txt`；**真机/覆盖安装待验收** |

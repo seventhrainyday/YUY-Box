@@ -14,14 +14,14 @@
 >
 > **状态取值**：`未实测`（默认） / `通过` / `部分` / `失败` / `环境限制`
 >
-> **当前结论（2026-12-28，1.0.10）**：1.0.9 真机反馈：全局/规则切直连后浏览器缓存的旧 FakeIP（198.18.x）连接因 reload 清空映射被当真实 IP 直连 5 秒超时（sing-box/Mihomo 均有，Xray 同查）。1.0.10 按 A 项修复三核 FakeIP 持久化/直连保留/无映射快速拒绝，并完成通知拆分、节点累计流量、切模式失败回滚、无 TUN 失败处理等审计项。1.0.10 代码/单测/签名构建已由干净 clone 验证（545 项，见 1.1）；**1.0.10 所有真机项与覆盖安装均未执行，保持 `待用户真机验收`**（3.12）；1.0.9/1.0.10 均不得写成真机通过。
+> **当前结论（2026-12-28，1.0.11）**：1.0.10 真机反馈 Mihomo→Xray 切内核自动恢复 8.6 秒超时（守卫阻塞、无 auto-restore 日志）；根因为跳板 :restart 长期存活读到旧 SharedPreferences、跳板日志未初始化、marker 等待过短、abort 竞态及 ACTION_START 异常无终态。1.0.11 修复自动恢复并补齐折叠两行 RemoteViews 通知、sing-box/Mihomo FakeIP 快速拒绝、通知归因、订阅 id 流量迁移、恢复路径 TUN 检查、日志去重/Xray 级别。1.0.11 代码/单测/签名构建已由干净 clone 验证（591 项，见 1.1）；**1.0.11 所有真机项与覆盖安装均未执行，保持 `待用户真机验收`**（3.13）；1.0.11 不得写成真机通过。
 
 ## 1. 基线、构建与运行入口
 
 | 项目 | 值 / 命令 |
 |---|---|
 | 钉版内核 | sing-box `1.14.11`、Mihomo `v1.19.0`、Xray `v26.9.30` |
-| 当前工作树 | 分支 `fix/1.0.10`；干净 clone 验证代码 commit `3641d23a814813bdcd1e77f5b893a20aa90f5655`（其后仅文档提交，HEAD 以 `git log` 为准）；构建/测试只在开发主机 `yuybox-dev` 容器执行，手机 proot 不构建；**干净 clone 已运行全量 Gradle 单测/构建（见 1.1）** |
+| 当前工作树 | 分支 `fix/1.0.11`；干净 clone 验证代码 commit `f3a2d92a06de318fa01cd7ebfcaeb1490149e9ed`（其后仅文档提交，HEAD 以 `git log` 为准）；构建/测试只在开发主机 `yuybox-dev` 容器执行，手机 proot 不构建；**干净 clone 已运行全量 Gradle 单测/构建（见 1.1）** |
 | 单元测试（全量） | `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` |
 | Debug 构建 | `./gradlew :app:assembleDebug` |
 | 三内核 golden 测试 | `./gradlew :core-config:test --tests '*EngineGoldenTest*' --tests '*EngineSelectionTest*'` |
@@ -40,13 +40,13 @@
 | 验证项 | 结果 | 边界 |
 |---|---|---|
 | A/B/C/D/E/F/H 合并 | 历史（1.0.7 前）已合入 main；Mihomo/Xray 生成器、三内核引擎、矩阵校验、打包/CI 已合并；1.0.8 修复在本分支 | 不代表真机数据面 |
-| 单元测试 + Debug 构建 | **1.0.10 干净 clone（commit `3641d23`，`--no-build-cache --rerun-tasks`）全量单测 545 项通过**（core-link 104 / core-config 173 含 1 个门控 skip / core-backup 50 / app 218；0 failures/errors）；原始日志 `evidence/2026-12-27/clean-clone-test-build-1010.log` | 仅证明代码/单测/编译；含 `TrafficSplitTracker`/`NodeTrafficAccumulator`/`NodeTrafficStoreTest`、`YuyNotificationsTest`、FakeIP direct 持久测试；不代表真机 |
+| 单元测试 + Debug 构建 | **1.0.11 干净 clone（commit `f3a2d92`，`--no-build-cache --rerun-tasks`）全量单测 591 项通过**（core-link 104 / core-config 176 含 1 个门控 skip / core-backup 50 / app 261；0 failures/errors）；原始日志 `evidence/2026-12-27/clean-clone-test-build-1011.log` | 仅证明代码/单测/编译；含 RestoreHandoff/TrafficSplit/NodeTraffic/migration/log dedup/XrayLogParser/RemoteViews layout 测试；不代表真机 |
 | 1.0.8 历史干净 clone | 1.0.8 commit d97c43a：全量单测 526 项（104/173 含 1 skip/50/199）；日志 `clean-clone-test-build-108.log` | 历史证据；1.0.9 为 540、1.0.10 为 545 |
 | 三内核 golden | **1.0.9 已在干净 clone（commit aca2d9f）重跑并通过**（1.0.8 commit d97c43a 亦已重跑）：已生成 `golden/singbox/chain-two-hop.json`、`golden/mihomo/chain-two-hop.yaml`、`golden/mihomo/clash-import-ruleset.yaml`、`golden/xray/chain-two-hop.json`、`golden/xray/xhttp-vless-encryption.json`、`golden/xray/fakeip-dns.json`、`golden/{singbox,mihomo,xray}/bypass-cn.*`、`golden/mihomo/global-mode.yaml`；`EngineGoldenTest` 与 `ConfigGeneratorTest.golden*` 在干净 clone 通过；1.0.9 官方解析见下 | 配置结构/golden 证据，不是连通性；1.0.8/1.0.9 均已重新 golden/官方解析（13 PASS/1 FAIL，唯一 FAIL 为旧 multi-protocol 缺 cronet） |
 | 三 ABI 内核 AAR | **历史构建（1.0.6/1.0.7）**：`libbox.aar` 85,780,246 bytes；`libmihomo.aar` 41,172,108 bytes（SHA256 `6cd6b8c727110c80e1ec238763506564875205fd0fc61f30f6a8b5bfaf8cb915`；三 ABI `.so` 40,000,360 / 37,486,852 / 42,734,952 bytes，1.0.6 TUN fd dup 修复后重建）；`libxray.aar` 37,992,987 bytes（SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三 ABI `.so` 35,873,200 / 34,720,576 / 38,287,376 bytes） | 历史构建证据；不证明运行可用；**1.0.8 沿用既有三内核 AAR（未重新构建）** |
 | Debug 分包 APK | **历史构建（1.0.6/1.0.7）**：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so` | 历史构建/打包证据；未安装真机；**1.0.8 未单独构建 Debug APK，1.0.8 签名 Release 见本表下一行** |
-| 签名 Release 分包 APK | **当前 1.0.10 / versionCode 10010（干净 clone commit `3641d23` 重建）**：arm64-v8a 64,141,439 bytes（SHA256 `4300fc84a91bc872c5e1e2eb86318042f212032f6220b7e30d7c8dfcd8ade7b7`）、armeabi-v7a 64,968,109 bytes（`16aaaf669648d393fe4ad7a73d7bc572d1f000e95f1826d869ddea357f768ecc`）、x86_64 68,123,532 bytes（`abb67fead6f6ac6e1a9735e64e70ed7935ad1ae47ec4e4cb4c3cc20031120965`），含 assets/geodata/geosite.dat+geoip.dat；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 包已复制手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.10-arm64-v8a-release.apk`；历史 1.0.8/1.0.9 包仍在手机存储 | 构建/签名证据；**1.0.10 未真机安装/复测，覆盖安装 1.0.9→1.0.10 未验证**；1.0.6~1.0.10 仅同签名、versionCode 递增 |
-| 官方二进制配置解析（开发容器，非真机） | **1.0.10 已在干净 clone 重跑**：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；`sing-box check` 对 `chain-two-hop.json`、`bypass-cn.json`、`vless-reality-rule.json` 等通过；`xray run -test` 对 `chain-two-hop.json`、`xhttp-vless-encryption.json`、`fakeip-dns.json`、`bypass-cn.json` 均 `Configuration OK`；Mihomo 4 个 golden 均 `test is successful`；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境问题）。报告 `evidence/2026-12-27/kernel-config-validate-1.0.10.txt`，原始日志 `clean-clone-test-build-1010.log`；1.0.8/1.0.9 报告保留 | 配置能被官方二进制解析；**不是连通性/真机通过**；1.0.8/1.0.9/1.0.10 均已重跑 |
+| 签名 Release 分包 APK | **当前 1.0.11 / versionCode 10011（干净 clone commit `f3a2d92` 重建）**：arm64-v8a 64,152,927 bytes（SHA256 `fd104748aa089a9afc4c42ed7c6765dae052d06036dd753a947c22f4c7c9ee1f`）、armeabi-v7a 64,979,597 bytes（`e8296c8342ffe1ecf553afb091d906b4258acef3fe50109127abd405c4bcd4b0`）、x86_64 68,135,020 bytes（`84d3def0e70cc50294c9bbb078e13f82b6f31b993e2e3a6d48a2ab454bf680b6`），含 assets/geodata/geosite.dat+geoip.dat；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 包已复制手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.11-arm64-v8a-release.apk`；历史 1.0.8~1.0.10 包仍在手机存储 | 构建/签名证据；**1.0.11 未真机安装/复测，覆盖安装 1.0.10→1.0.11 未验证**；1.0.6~1.0.11 仅同签名、versionCode 递增 |
+| 官方二进制配置解析（开发容器，非真机） | **1.0.11 已在干净 clone 重跑**：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；`sing-box check` 对 `chain-two-hop.json`、`bypass-cn.json`、`vless-reality-rule.json` 等通过；`xray run -test` 对 `chain-two-hop.json`、`xhttp-vless-encryption.json`、`fakeip-dns.json`、`bypass-cn.json` 均 `Configuration OK`；Mihomo 4 个 golden 均 `test is successful`；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境问题）。报告 `evidence/2026-12-27/kernel-config-validate-1.0.11.txt`，原始日志 `clean-clone-test-build-1011.log`；1.0.8/1.0.9/1.0.10 报告保留 | 配置能被官方二进制解析；**不是连通性/真机通过**；1.0.8~1.0.11 均已重跑 |
 | 真机数据面 | **未执行** | 阻塞原因见第 5 节；下表所有真机条目保持 `未实测` |
 
 ## 2. 证据要求（所有条目通用）
@@ -371,6 +371,19 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | AU-1010 | 审计修复 | 通知栏切模式 reload 失败时设置/通知/实际运行模式均回滚（不假成功）；引擎起来但无 TUN 时置 FAILED+失败通知且守卫保持阻断；失败通知锁屏不露详情；monochrome 图标在 66dp 安全圆内 | 待用户真机验收 |
 | IC-1010 | 图标/主题补充 | 圆形/圆角/水滴遮罩下脸和盒子不被裁；主题 monochrome 轮廓可辨；桌面/抽屉/最近任务/设置列表/通知小图标均为新图标 | 待用户真机验收 |
 | UP-1010 | 1.0.9→1.0.10 覆盖安装 | 从已安装 1.0.9 同签名覆盖安装 1.0.10（versionCode 10010），旧数据/节点/设置/应用锁/节点累计流量保留、启动正常、可连接 | 待用户真机验收 |
+
+### 3.13 1.0.11 用户真机验收清单（全部 `待用户真机验收`，不得写成通过）
+
+> **本节不是通过记录**。1.0.10 真机反馈：Mihomo→Xray 切内核自动恢复 8.6 秒超时/守卫 still blocking/无 auto-restore 日志；1.0.11 已修复。`mcp__phone__android_shell` disabled，无法自动覆盖安装。
+
+| item-id | 项目 | 步骤/期望 | 状态 |
+|---|---|---|---|
+| AR-1011 | 连续切内核自动恢复 | 连切 sing-box→Mihomo→Xray→sing-box… 共 6 次，全程不手动打开 App；每次 10 秒内自动恢复有网、窗口自动弹回、单卡片、无直连；日志每次有 trampoline auto-restore ACTION_START→auto-restore status=started，无 guard still blocking 超时 | 待用户真机验收 |
+| NT-1011 | 折叠两行/展开通知 | 三核各连一次：折叠/锁屏直接显示代理/直连两行速度（拆分不可用只显示总速度）；展开显示总量/meta/时长/节点/错误；断开/切换模式/重试按钮可点；锁屏 publicVersion 不露节点名/详情；LOW 静默 | 待用户真机验收 |
+| FP-1011 | FakeIP 快速拒绝 | 三核：全局/规则打开 iplark.com 切直连旧页面继续加载/刷新；无映射 198.18/15 快速拒绝（不 5 秒直连）；Mihomo direct/global 也拒绝不存在映射；sing-box reject 规则不误伤有映射连接 | 待用户真机验收 |
+| AT-1011 | 通知归因/拆分一致性 | 仅代理流量/直连无流量时只显示总速度（不把总流量算代理）；双方都有数据才显示两行；reload/切内核后代理+直连总量≤会话总量且无负值/跳变 | 待用户真机验收 |
+| TR-1011 | 订阅换 ID 迁移/日志 | 订阅刷新导致节点 ID 变化后累计流量随 idMap 保留/合并，旧 ID 清理；恢复旧会话路径无 TUN 置 FAILED+通知且守卫阻断；Xray 日志 Info/Debug 不标 WARN；同连接同内容重放只记一次，不同连接/内容保留 | 待用户真机验收 |
+| UP-1011 | 1.0.10→1.0.11 覆盖安装 | 从已安装 1.0.10 同签名覆盖安装 1.0.11（versionCode 10011），旧数据/节点/设置/应用锁/节点累计流量保留、启动正常、可连接 | 待用户真机验收 |
 
 ## 4. 补充验证（不能替代真机实测）
 

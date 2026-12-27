@@ -193,3 +193,11 @@
 - **1.0.9 真机反馈**：全局/规则切直连后浏览器缓存的旧 FakeIP（198.18.x）连接因 reload 清空映射被当真实 IP 直连 5 秒超时（sing-box/Mihomo 均有；Xray 同查）；已作为 A 项修复，1.0.10 真机项全部待用户验收（ACCEPTANCE 3.12）。
 - **环境限制**：`mcp__phone__android_shell` disabled，无法自动覆盖安装 1.0.9→1.0.10；**1.0.10 没有任何真机通过证据**。
 
+## 16. 1.0.11：自动恢复超时、折叠两行通知、FakeIP 快速拒绝、归因/迁移/日志（真机待验收）
+
+- **干净 clone 验证 commit**：`f3a2d92a06de318fa01cd7ebfcaeb1490149e9ed`（分支 `fix/1.0.11`）；`--no-build-cache --rerun-tasks`；`BUILD SUCCESSFUL in 8m 49s`。
+- **全量单测 591 项**：core-link 104 / core-config 176（含 1 个门控 skip）/ core-backup 50 / app 261；0 failures / 0 errors / 1 skipped。原始日志 `clean-clone-test-build-1011.log`、`clean-clone-post-1011.txt`。
+- **签名 Release 1.0.11 / versionCode 10011**：arm64 64,152,927 bytes（SHA256 `fd104748aa089a9afc4c42ed7c6765dae052d06036dd753a947c22f4c7c9ee1f`）、armv7 64,979,597（`e8296c8342ffe1ecf553afb091d906b4258acef3fe50109127abd405c4bcd4b0`）、x86_64 68,135,020（`84d3def0e70cc50294c9bbb078e13f82b6f31b993e2e3a6d48a2ab454bf680b6`）；apksigner v2 通过；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.11-arm64-v8a-release.apk`。
+- **官方解析**：13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.11.txt`；golden 6 项更新（sing-box 假 IP reject、Mihomo global mode:rule）。
+- **内容**：自动恢复 root cause（跳板 SharedPreferences 旧值/日志未初始化/1.5s/abort 竞态/ACTION_START 异常）与修复（restore-request 文件、target 显式、日志初始化、4s、ack 拉 UI、failed 不重复 connect）；DecoratedCustomViewStyle RemoteViews 折叠两行；sing-box/Mihomo FakeIP 快速拒绝 + Mihomo mode:rule direct/global + MihomoEngine global 检测；TrafficSplitTracker 双源 available/总量钳制；NodeTrafficStore 订阅 idMap 迁移；恢复旧会话 TUN 检查；LogReplayDeduplicator + XrayLogParser 级别。
+- **真机待用户验收**：ACCEPTANCE 3.13 全部项（6 次自动恢复、通知折叠/展开、FakeIP、归因、迁移/日志、1.0.10→1.0.11 覆盖安装）；`mcp__phone__android_shell` disabled，无法自动覆盖安装；**1.0.11 没有真机通过证据**。

@@ -1,5 +1,15 @@
 # 更新日志
 
+## 1.0.11 (2026-12-28)
+
+- **自动恢复超时根因修复（Mihomo→Xray 真机 8.6 秒）**：跳板 :restart 使用 SharedPreferences 读到上一轮旧值、且 :restart 未初始化 PersistentLog 导致 auto-restore 日志丢失；旧进程等 marker 1.5s 过短、abort 先放锁再写取消存在竞态、ACTION_START 异常无终态。改为 disk `files/restore-request` 原子文件（extra 仅兜底）、跳板进程初始化日志、显式 target、marker 等 4s、abort 先写 disabled 再放锁、服务 action 异常写 failed、UI 在 failed 时不再自动 connect、等待服务 ack 即拉 UI。修复后需连切三核 6 次不手动/10 秒内恢复/日志 auto-restore→started；真机待验收。
+- **通知栏折叠两行自定义布局**：DecoratedCustomViewStyle + notification_collapsed/expanded RemoteViews；折叠/锁屏显示代理/直连两行速度（拆分不可用只显示总速度）；展开显示各自总量、内核/路由/绕过大陆/时长/节点/错误；按钮（断开/切换模式/重试）在展开视图；chronometer 用 elapsedRealtime；publicVersion 脱敏、LOW/静默不变。
+- **FakeIP 快速拒绝补齐**：sing-box 改为无条件假 IP 段 reject（在 sniff/hijack-dns 后、用户规则/bypassLan 前；fakeip store 有映射先还原域名，无映射/关闭/残留快速拒绝）；Mihomo 三模式统一 mode:rule（direct=假 IP REJECT+MATCH,DIRECT；global=假 IP REJECT+MATCH,GLOBAL；显式 GLOBAL 组保留，MihomoEngine 按 MATCH,GLOBAL 继续 PUT 选中出站）；Xray 已无条件 blackhole；不再夸大“三核都有应用层持久化映射”（Xray-core fakeDns 无原生持久化字段）。
+- **通知归因**：TrafficSplitTracker 分开 directKnown/proxyKnown，available 需双方+total 可用；只有代理数据不再把总量算代理；resetBaseline 保留会话累计并清 per-tag 基线；snapshot 以总流量钳制 direct，proxy=total-direct（proxy+direct≤total）。
+- **订阅 id 迁移/恢复 TUN 检查**：NodeTrafficStore.migrateNodeTrafficRecords/remapProfileIds 随订阅 refresh idMap 迁移（合并/清旧键/清理下架），YuyRepository.replaceSubscriptionProfiles 调用；删除/去重/删订阅 prune；恢复旧引擎/旧配置两条路径补 VPN 无 TUN 检查，置 FAILED+通知且守卫保持阻断。
+- **日志**：LogReplayDeduplicator 按连接 ID+正文去重（容量 512，保留不同连接/内容/无 ID 行），接入 Xray tail/EngineLogSeqGate/PersistentLogCore；XrayLogParser 正确映射 [Debug]/[Info]/[Warning]/[Warn]/[Error]/[Fatal]/[Panic]，access 默认 INFO、无头 error 回退 WARN，不再把 Info/Debug 标 WARN。
+- **版本/验证**：1.0.11 / versionCode 10011；干净 clone 单测 591 项、签名 Release 三 ABI、apksigner v2、官方解析 13 PASS/1 FAIL；**真机与 1.0.10→1.0.11 覆盖安装全部待用户验收**。
+
 ## 1.0.10 (2026-12-28)
 
 - **A. FakeIP 跨 reload/切模式持久化与快速拒绝**：sing-box/Mihomo 直连模式保留 FakeIP 与 cache/store-fake-ip，Xray direct 保留 fakeDns+强制 sniffing；切模式/同核 reload 不主动清映射，旧 198.18/15 假 IP（缓存页面连接）经映射/嗅探还原域名后继续直连；无映射假 IP 走 Xray blackhole、Mihomo/sing-box REJECT/快速拒绝，不再 5 秒直连拨号超时。Xray-core fakeDns 无原生持久化字段，依赖嗅探还原，无法嗅探的由 blackhole 快速拒绝。
