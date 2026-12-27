@@ -365,8 +365,8 @@ class XrayEngine(
             synchronized(logFileLock) {
                 val access = File(dir, "xray-access.log")
                 val error = File(dir, "xray-error.log")
-                runCatching { if (access.exists()) RandomAccessFile(access, "rw").use { it.setLength(0) } }
-                runCatching { if (error.exists()) RandomAccessFile(error, "rw").use { it.setLength(0) } }
+                XrayLogFiles.clear(access)
+                XrayLogFiles.clear(error)
                 accessOffset = 0L
                 errorOffset = 0L
             }
@@ -437,7 +437,7 @@ class XrayEngine(
     /**
      * 接入 Xray 原生 access/error 日志文件：连接目标与 direct/proxy 路由命中（inbound >> outbound）
      * 实时进入落盘日志。注意：不含 DNS 查询明细（Xray access/error 日志不记录每次 DNS 解析）。
-     * 源文件每个上限 [MAX_SOURCE_LOG_BYTES]（1 MiB），tail 在完整消费后原地截断（Xray O_APPEND 写入）。
+     * 源文件每个上限 [XrayLogFiles.MAX_BYTES]（1 MiB），tail 在完整消费后原地截断（Xray O_APPEND 写入）。
      */
     private fun startLogTail(session: EngineSession) {
         if (logTailJob != null) return
@@ -461,8 +461,8 @@ class XrayEngine(
                         repeat(4) {
                             readNewLines(File(dir, "xray-access.log"), accessOffset, now, EngineLogLevel.INFO, entries) { accessOffset = it }
                             readNewLines(File(dir, "xray-error.log"), errorOffset, now, EngineLogLevel.WARN, entries) { errorOffset = it }
-                            rotateIfNeeded(File(dir, "xray-access.log"), accessOffset) { accessOffset = it }
-                            rotateIfNeeded(File(dir, "xray-error.log"), errorOffset) { errorOffset = it }
+                            accessOffset = XrayLogFiles.rotateIfNeeded(File(dir, "xray-access.log"), accessOffset)
+                            errorOffset = XrayLogFiles.rotateIfNeeded(File(dir, "xray-error.log"), errorOffset)
                         }
                     }
                 } catch (_: Throwable) {
@@ -479,23 +479,12 @@ class XrayEngine(
         synchronized(logFileLock) {
             val access = File(dir, "xray-access.log")
             val error = File(dir, "xray-error.log")
-            runCatching { if (access.exists()) RandomAccessFile(access, "rw").use { it.setLength(0) } }
-            runCatching { if (error.exists()) RandomAccessFile(error, "rw").use { it.setLength(0) } }
+            XrayLogFiles.clear(access)
+            XrayLogFiles.clear(error)
             accessOffset = 0L
             errorOffset = 0L
         }
         startLogTail(session)
-    }
-
-    /** 仅当该文件已完整消费（offset == length）且超过上限时，原地截断并重置 offset；不丢未消费的完整行。 */
-    private fun rotateIfNeeded(file: File, offset: Long, resetOffset: (Long) -> Unit) {
-        if (!file.isFile) return
-        val length = file.length()
-        if (length <= MAX_SOURCE_LOG_BYTES || offset != length) return
-        runCatching {
-            RandomAccessFile(file, "rw").use { it.setLength(0) }
-            resetOffset(0L)
-        }
     }
 
     private fun readNewLines(
@@ -593,7 +582,6 @@ class XrayEngine(
     }
 
     companion object {
-        internal const val MAX_SOURCE_LOG_BYTES = 1_048_576L
         const val DEFAULT_POLL_INTERVAL_MS: Long = 1000L
         private const val NO_TUN_FD = -1
     }
