@@ -146,7 +146,11 @@ class A0MihomoDnsTest {
                 val rules = block(yaml, "rules")
                 val dns = block(yaml, "dns")
                 assertTrue("$label 必须生成 GLOBAL 组:\n$yaml", yaml.contains("name: \"GLOBAL\""))
-                assertTrue("$label 全局模式不得生成用户规则:\n$rules", !rules.contains("user-rule.example") && !rules.contains("198.18.0.0/15"))
+                assertTrue("$label 全局模式不得生成用户规则:\n$rules", !rules.contains("user-rule.example"))
+                assertTrue(
+                    "$label 全局模式不得把 FakeIP 段直连或发往节点:\n$rules",
+                    !rules.contains("198.18.0.0/15,DIRECT") && !rules.contains("198.18.0.0/15, final"),
+                )
                 assertTrue("$label 全局模式不得生成 bypassCn 路由:\n$rules", !rules.contains("GEOSITE,cn,DIRECT") && !rules.contains("GEOIP,cn,DIRECT"))
                 assertTrue("$label 全局模式不得生成 bypassCn DNS policy:\n$dns", !dns.contains("nameserver-policy:"))
                 assertTrue("$label 全局模式不得生成 fake-ip-filter:\n$dns", !dns.contains("fake-ip-filter:"))

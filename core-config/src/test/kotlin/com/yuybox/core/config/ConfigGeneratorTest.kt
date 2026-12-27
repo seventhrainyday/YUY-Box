@@ -623,10 +623,12 @@ class ConfigGeneratorTest {
         assertNull(root["outbounds"]!!.jsonArray.firstOrNull { it.jsonObject["tag"]?.jsonPrimitive?.content == "yuy_auto" })
         val route = root["route"]!!.jsonObject
         assertEquals("direct", route["final"]!!.jsonPrimitive.content)
-        // 直连模式仍无条件插入 hijack-dns，保证 DNS 一定被接管。
-        assertEquals(listOf("hijack-dns"), route["rules"]!!.jsonArray.map { it.jsonObject["action"]?.jsonPrimitive?.content })
+        // 直连模式：FakeIP 开启时保留 sniff + hijack-dns + FakeIP 豁免（映射/嗅探），保证旧假 IP 可直连。
+        val actions = route["rules"]!!.jsonArray.map { it.jsonObject["action"]?.jsonPrimitive?.content }
+        assertEquals(listOf("sniff", "hijack-dns", "route"), actions)
         val dns = root["dns"]!!.jsonObject
-        assertEquals(1, dns["servers"]!!.jsonArray.size)
+        assertEquals(2, dns["servers"]!!.jsonArray.size)
+        assertTrue(dns["servers"]!!.jsonArray.any { it.jsonObject["type"]?.jsonPrimitive?.content == "fakeip" })
         assertEquals("dns-direct", dns["final"]!!.jsonPrimitive.content)
         assertEquals("ipv4_only", dns["strategy"]!!.jsonPrimitive.content)
         assertEquals("AAAA", dns["rules"]!!.jsonArray[0].jsonObject["query_type"]!!.jsonArray[0].jsonPrimitive.content)
@@ -929,7 +931,9 @@ class ConfigGeneratorTest {
         val result = success(req(profiles = emptyList(), rules = listOf(rule("bad", RuleType.DOMAIN, "example.com", OutboundRefs.profile("missing"))), selected = null, settings = settings))
         assertEquals("direct", result.finalTag)
         val rules = parse(result)["route"]!!.jsonObject["rules"]!!.jsonArray
-        assertEquals(listOf("hijack-dns"), rules.map { it.jsonObject["action"]?.jsonPrimitive?.content })
+        val actions = rules.map { it.jsonObject["action"]?.jsonPrimitive?.content }
+        assertEquals("hijack-dns", actions.first())
+        assertTrue("直连模式下用户规则被忽略，但可保留 FakeIP 快速拒绝兜底: $actions", actions.drop(1).all { it == "reject" })
     }
 
     @Test
@@ -1010,7 +1014,9 @@ class ConfigGeneratorTest {
 
         val directRes = success(req(profiles = emptyList(), selected = null, settings = baseSettings(RouteMode.DIRECT)))
         val directRules = parse(directRes)["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
-        assertEquals(listOf("hijack-dns"), directRules.map { it["action"]?.jsonPrimitive?.content })
+        val directActions = directRules.map { it["action"]?.jsonPrimitive?.content }
+        assertEquals("hijack-dns", directActions.first())
+        assertTrue("direct 可追加 FakeIP 快速拒绝兜底: $directActions", directActions.drop(1).all { it == "reject" })
     }
 
     @Test
