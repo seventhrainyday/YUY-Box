@@ -15,6 +15,7 @@ import com.yuybox.app.data.LatencyRecord
 import com.yuybox.app.data.ReloadHashTracker
 import com.yuybox.app.data.RepoSnapshot
 import com.yuybox.app.engine.EngineRegistry
+import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.security.PinHasher
 import com.yuybox.app.ui.theme.maskUrl
 import com.yuybox.app.service.ConnectionManager
@@ -372,6 +373,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (first && !enabled) unlockedInSession = true
                 scheduleWorkersIfNeeded(s)
+                maybeAutoConnectAfterRestart()
             }
         }
     }
@@ -444,6 +446,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ======================= 连接 =======================
+    fun isSettingsLoaded(): Boolean = _ui.value.settingsLoaded
+
+    private var autoConnectAfterRestart = false
+
+    /** 切内核重启进程后自动恢复连接（仅当重启前处于连接状态时由 MainActivity 调用）。 */
+    fun autoConnectAfterEngineRestart() {
+        autoConnectAfterRestart = true
+        maybeAutoConnectAfterRestart()
+    }
+
+    private fun maybeAutoConnectAfterRestart() {
+        if (!autoConnectAfterRestart || !_ui.value.settingsLoaded) return
+        autoConnectAfterRestart = false
+        note("已切换内核并重启应用进程，正在恢复连接…")
+        connect()
+    }
+
     fun connect() {
         if (ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING) return
         connectionJob?.cancel()
@@ -470,6 +489,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is ConnectionManager.BuildOutcome.Success -> {
                         _ui.update { it.copy(configWarnings = outcome.warnings) }
                         val consent = if (outcome.settings.serviceMode == ServiceMode.VPN) VpnService.prepare(app) else null
+                        if (EngineRegistry.requiresProcessRestart(outcome.engine)) {
+                            // 本进程此前已加载过其它内核原生库（如关闭代理后再切内核连接），必须重启进程。
+                            // 重启前先走 VPN 授权（若需要）；授权结果由 onVpnPermissionResult 再次检测并重启。
+                            if (consent != null) {
+                                pendingOutcome = outcome
+                                _vpnConsent.trySend(consent)
+                            } else {
+                                ConnectionManager.persistActive(app, outcome)
+                                _ui.update { it.copy(busy = true) }
+                                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true)
+                            }
+                            return@withLock
+                        }
                         if (consent != null) {
                             pendingOutcome = outcome
                             _vpnConsent.trySend(consent)
@@ -487,6 +519,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val outcome = pendingOutcome
         pendingOutcome = null
         if (granted && outcome != null) {
+            if (EngineRegistry.requiresProcessRestart(outcome.engine)) {
+                ConnectionManager.persistActive(app, outcome)
+                _ui.update { it.copy(busy = true) }
+                com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true)
+                return
+            }
             ConnectionManager.startService(app, outcome)
             _ui.update { it.copy(busy = false) }
         } else {
@@ -553,6 +591,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson)
                         if (hash == lastReloadHash) {
                             _ui.update { it.copy(configWarnings = outcome.warnings) }
+                            return@withLock
+                        }
+                        // 运行中切换内核：同一进程不能加载第二个内核原生库，必须重启进程（新进程只加载目标内核）。
+                        if (com.yuybox.app.engine.EngineProcessPolicy.requiresRestart(
+                                current = ServiceState.engine.value,
+                                target = outcome.engine,
+                                loadedEngine = EngineRegistry.loadedEngine(),
+                            ) || EngineRegistry.requiresProcessRestart(outcome.engine)
+                        ) {
+                            lastReloadHash = null
+                            com.yuybox.app.logging.PersistentLog.append("INFO", "[ENGINE] running engine switch ${ServiceState.engine.value.wire} -> ${outcome.engine.wire}: restarting app process")
+                            ConnectionManager.persistActive(app, outcome)
+                            _ui.update { it.copy(configWarnings = outcome.warnings, busy = true) }
+                            com.yuybox.app.system.ProcessRestart.restartForEngineSwitch(app, wasConnected = true)
                             return@withLock
                         }
                         ConnectionManager.startService(app, outcome, reload = true)
@@ -1425,10 +1477,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL}, Android SDK ${Build.VERSION.SDK_INT}")
             appendLine("exportedAt: ${sdf.format(Date())}")
             appendLine("note: credentials, UUIDs, subscription links and tokens are redacted automatically.")
+            appendLine("persistentLogs: files/logs (recent 3 files, rotated by day/size; PROCESS START marks process boundaries)")
             appendLine("---")
         }
-        val body = logsFlow.value.joinToString("\n") { line ->
-            "${sdf.format(Date(line.time))} [${line.levelName}] ${line.message}"
+        // 导出包含历史进程日志（files/logs 实时落盘）；若落盘不可用则退回内存日志。
+        val persistent = PersistentLog.exportText()
+        val body = if (persistent.isNotBlank()) {
+            persistent
+        } else {
+            logsFlow.value.joinToString("\n") { line ->
+                "${sdf.format(Date(line.time))} [${line.levelName}] ${line.message}"
+            }
         }
         return LogRedactor.redact(header + body)
     }
@@ -1452,8 +1511,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 // 预览与连接使用同一套选择/生成/校验逻辑：按 EngineSelection 选内核，按对应工厂校验。
                 val engine = EngineSelection.resolve(request)
-                EngineRegistry.ensureInitialized(engine, app)
-                val initError = EngineRegistry.initError(engine)
+                val restartRequired = EngineRegistry.requiresProcessRestart(engine)
+                if (!restartRequired) {
+                    EngineRegistry.ensureInitialized(engine, app)
+                }
+                val initError = EngineRegistry.initError(engine).takeIf { !restartRequired }
                 if (initError != null) {
                     return@withContext ConfigPreviewState(
                         errors = listOf(
@@ -1470,7 +1532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 when (val result = EngineConfigs.generate(request, engine)) {
                     is EngineConfigResult.Failure -> ConfigPreviewState(errors = result.errors, engine = engine)
                     is EngineConfigResult.Success -> {
-                        val kernelError = EngineRegistry.validateConfig(engine, result.content)
+                        val kernelError = if (restartRequired) null else EngineRegistry.validateConfig(engine, result.content)
                             ?.let { ConnectionManager.humanizeKernelError(it) }
                         val redacted = when (result.format) {
                             ConfigFormat.SING_BOX_JSON, ConfigFormat.XRAY_JSON -> ConfigRedactor.redactJson(result.content)

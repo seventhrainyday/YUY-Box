@@ -58,6 +58,16 @@
             </intent-filter>
         </activity>
 
+        <!-- 切内核进程重启跳板：独立 :restart 进程，旧主进程退出后拉起新进程 MainActivity。 -->
+        <activity
+            android:name=".system.EngineRestartActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:process=":restart"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".service.YuyVpnService"
             android:exported="false"

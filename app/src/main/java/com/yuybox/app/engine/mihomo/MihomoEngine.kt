@@ -1,6 +1,7 @@
 package com.yuybox.app.engine.mihomo
 
 import com.yuybox.app.engine.Engine
+import com.yuybox.app.logging.EngineTrace
 import com.yuybox.app.engine.EngineDelay
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
@@ -27,6 +28,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicLong
 
@@ -76,6 +78,9 @@ class MihomoEngine internal constructor(
 
     @Volatile
     private var stopping = false
+
+    /** stop 幂等：重复调用只执行一次 native stop/closeTun，避免 double-free/重复关闭 TUN。 */
+    private val stopRequested = AtomicBoolean(false)
 
     @Volatile
     private var client: ClashApiClient? = null
@@ -145,14 +150,18 @@ class MihomoEngine internal constructor(
 
     override suspend fun start(session: EngineSession, host: EngineHost) {
         stopping = false
+        stopRequested.set(false)
         this.host = host
         this.session = session
         this.settings = session.settings
         this.groupTags = session.groupTags.values.toSet()
+        EngineTrace.step("mihomo", "start begin", "mode=${session.settings.serviceMode}")
         withContext(Dispatchers.IO) {
             try {
                 startKernel(session)
+                EngineTrace.step("mihomo", "start ok", "tunFd=$tunFd")
             } catch (t: Throwable) {
+                EngineTrace.error("mihomo", "start failed", "reason=${t.message ?: t.javaClass.name}")
                 stopKernelOnly()
                 this@MihomoEngine.host = null
                 this@MihomoEngine.session = null
@@ -172,6 +181,7 @@ class MihomoEngine internal constructor(
      */
     override suspend fun reload(session: EngineSession) {
         val old = this.session ?: throw IllegalStateException("Mihomo 引擎尚未启动")
+        EngineTrace.step("mihomo", "reload begin", "oldFd=$tunFd")
         withContext(Dispatchers.IO) {
             emitPinned(
                 EngineLogLevel.WARN,
@@ -206,12 +216,19 @@ class MihomoEngine internal constructor(
     }
 
     override suspend fun stop() {
+        val first = stopRequested.compareAndSet(false, true)
         stopping = true
-        withContext(Dispatchers.IO) { stopKernelOnly() }
+        EngineTrace.step("mihomo", "stop begin", "first=$first")
+        if (first) {
+            withContext(Dispatchers.IO) { stopKernelOnly() }
+            EngineTrace.step("mihomo", "stop ok")
+        }
         host = null
         session = null
-        scope.cancel()
-        eventChannel.close()
+        if (first) {
+            scope.cancel()
+            eventChannel.close()
+        }
     }
 
     override suspend fun selectOutbound(groupTag: String, outboundTag: String) {
@@ -283,16 +300,19 @@ class MihomoEngine internal constructor(
         val tunRequest = MihomoSession.buildTunRequest(newSession.settings)
         val fd = if (tunRequest != null) engineHost.openTun(tunRequest) else 0
         tunFd = fd
+        EngineTrace.step("mihomo", "openTun done", "fd=$fd")
         if (tunRequest != null && fd <= 0) {
             throw IllegalStateException("Mihomo 创建 TUN 失败（fd=$fd）")
         }
         val controller = MihomoSession.newController(random)
         controllerAddress = controller.address
         val homeDir = File(newSession.workingDir, "mihomo").apply { mkdirs() }.absolutePath
+        EngineTrace.step("mihomo", "native start before", "fd=$fd controller=${controller.address}")
         val error = bridge.start(newSession.config, fd, homeDir, controller.address, controller.secret)
+        EngineTrace.step("mihomo", "native start after", "error=${error ?: "null"}")
         if (!error.isNullOrBlank()) {
             runCatching { bridge.stop() }
-            runCatching { engineHost.closeTun() }
+            if (fd > 0) runCatching { engineHost.closeTun() }
             tunFd = 0
             throw IllegalStateException("Mihomo 启动失败：${error.trim()}")
         }
@@ -343,14 +363,24 @@ class MihomoEngine internal constructor(
     }
 
     private fun stopKernelOnly() {
+        EngineTrace.step("mihomo", "stopKernelOnly begin", "tunFd=$tunFd")
         telemetryJob?.cancel()
         telemetryJob = null
         val api = client
         client = null
         runCatching { api?.close() }
-        runCatching { bridge.stop() }
+        EngineTrace.step("mihomo", "native stop before")
+        val stopError = runCatching { bridge.stop() }.getOrElse { t ->
+            EngineTrace.error("mihomo", "native stop threw", "reason=${t.message ?: t.javaClass.name}")
+            null
+        }
+        EngineTrace.step("mihomo", "native stop after", "error=${stopError ?: "null"}")
         val engineHost = host
-        runCatching { engineHost?.closeTun() }
+        if (tunFd > 0) {
+            EngineTrace.step("mihomo", "closeTun before", "tunFd=$tunFd")
+            runCatching { engineHost?.closeTun() }
+            EngineTrace.step("mihomo", "closeTun after")
+        }
         tunFd = 0
         controllerAddress = ""
         lastUploadBps = 0L

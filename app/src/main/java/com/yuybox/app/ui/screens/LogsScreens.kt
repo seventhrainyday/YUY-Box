@@ -128,8 +128,8 @@ fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modif
         }
         InfoBanner(
             tr(
-                "日志默认自动脱敏（密码、UUID、私钥、订阅链接与令牌会打码）；仅保留最近 ${ui.settings.logMaxLines} 行。${if (paused) " 已暂停显示。" else ""}",
-                "Logs are redacted automatically (passwords, UUIDs, keys, subscription links, tokens); only the latest ${ui.settings.logMaxLines} lines are kept.${if (paused) " Display paused." else ""}",
+                "日志自动脱敏并实时落盘到 files/logs/（按天/大小轮转保留最近 3 份，重启不清空）；导出包含历史进程日志与进程边界；界面仅保留最近 ${ui.settings.logMaxLines} 行。${if (paused) " 已暂停显示。" else ""}",
+                "Logs are redacted and persisted to files/logs/ (recent 3 files, rotated by day/size; survives restart). Exports include previous-process logs and process boundaries; the screen keeps the latest ${ui.settings.logMaxLines} lines.${if (paused) " Display paused." else ""}",
             ),
             modifier = Modifier.padding(horizontal = 16.dp),
             tone = BannerTone.INFO,

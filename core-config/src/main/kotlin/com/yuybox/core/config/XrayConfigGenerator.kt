@@ -996,11 +996,22 @@ object XrayConfigGenerator : EngineConfigGenerator {
             put("queryStrategy", queryStrategy)
             if (!settings.dns.cache) put("disableCache", true)
         }
-        val fakeDnsObj: JsonObject? = if (settings.dns.fakeIp) buildJsonObject {
-            putJsonArray("pools") {
+        // Xray v26.9.30 的 top-level fakeDns 格式是 FakeDNSConfig：对象 {"ipPool","poolSize"} 或
+        // 该对象的数组（不是 {"pools":[...]}；写错会被解析成空池，报 invalid fakeDNS setting）。
+        // ipPool/poolSize 约束：poolSize 必须 >0 且 log2(poolSize) < 前缀可用位数（198.18.0.0/15 最大 131071）。
+        val fakeDnsArr: JsonArray? = if (settings.dns.fakeIp) buildJsonArray {
+            val ipv4Enabled = queryStrategy != "UseIPv6"
+            val ipv6Enabled = queryStrategy != "UseIPv4"
+            if (ipv4Enabled) {
                 add(buildJsonObject {
                     put("ipPool", "198.18.0.0/15")
                     put("poolSize", 65535)
+                })
+            }
+            if (ipv6Enabled) {
+                add(buildJsonObject {
+                    put("ipPool", "2001:2::/48")
+                    put("poolSize", 32768)
                 })
             }
         } else null
@@ -1075,7 +1086,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 put("error", "${request.workingDir.trimEnd('/')}/xray-error.log")
             }
             put("dns", dnsObj)
-            if (fakeDnsObj != null) put("fakeDns", fakeDnsObj)
+            if (fakeDnsArr != null) put("fakeDns", fakeDnsArr)
             putJsonArray("inbounds") { inbounds.forEach { add(it) } }
             putJsonArray("outbounds") { outbounds.forEach { add(it) } }
             put("routing", routing)

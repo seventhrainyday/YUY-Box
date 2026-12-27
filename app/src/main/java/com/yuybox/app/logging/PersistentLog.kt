@@ -1,0 +1,238 @@
+package com.yuybox.app.logging
+
+import android.content.Context
+import android.os.Build
+import android.os.Process
+import com.yuybox.app.BuildConfig
+import com.yuybox.core.config.LogRedactor
+import java.io.File
+import java.io.FileOutputStream
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 实时落盘日志（files/logs/）：
+ * - 每行写入后立即 flush，进程崩溃/被杀不会丢掉已写行；
+ * - 按天/大小轮转，仅保留最近 [maxFiles] 份文件；
+ * - 每个进程启动写 PROCESS START 边界，导出时按文件时间拼接历史进程日志；
+ * - Java 未捕获异常由 [installUncaughtExceptionHandler] 写入 FATAL 堆栈后再交给默认处理器退出。
+ *
+ * 不依赖 Android Context 的 [PersistentLogCore] 可直接在 JVM 单测中验证轮转/保留/导出。
+ */
+class PersistentLogCore(
+    private val dir: File,
+    private val maxFiles: Int = MAX_FILES,
+    private val maxBytes: Long = MAX_FILE_BYTES,
+    private val redact: (String) -> String = { it },
+) {
+    private val lock = Any()
+    private var out: FileOutputStream? = null
+    private var currentFile: File? = null
+    private var currentDay: String = ""
+    private var currentSize: Long = 0L
+    private var fileCounter: Int = 0
+
+    fun start(pid: Long, version: String, device: String, now: Long = System.currentTimeMillis()) {
+        synchronized(lock) {
+            dir.mkdirs()
+            val existing = logFilesLocked()
+            val day = dayKey(now)
+            val latest = existing.lastOrNull()
+            if (latest != null && latest.name.startsWith("yuybox-$day-") && latest.length() < maxBytes) {
+                openAppendLocked(latest, day)
+            } else {
+                openNewFileLocked(now, day)
+            }
+            writeRawLocked(
+                formatTime(now) +
+                    " ===== PROCESS START pid=$pid version=$version device=$device previousLogFiles=${existing.size} =====",
+            )
+            pruneLocked()
+        }
+    }
+
+    fun append(level: String, message: String, time: Long = System.currentTimeMillis()) {
+        val safe = redact(message)
+        synchronized(lock) {
+            if (out == null) openNewFileLocked(time, dayKey(time))
+            for (line in safe.split('\n', '\r')) {
+                if (line.isEmpty()) continue
+                val entry = formatTime(time) + " [" + level.lowercase(Locale.US) + "] " + line
+                val bytes = entry.toByteArray(Charsets.UTF_8).size + 1
+                val day = dayKey(time)
+                if (day != currentDay || currentSize + bytes > maxBytes) {
+                    openNewFileLocked(time, day)
+                }
+                writeRawLocked(entry)
+            }
+        }
+    }
+
+    fun appendThrowable(tag: String, throwable: Throwable, time: Long = System.currentTimeMillis()) {
+        val sw = StringWriter()
+        throwable.printStackTrace(PrintWriter(sw))
+        append("FATAL", "$tag: ${throwable.javaClass.name}: ${throwable.message}", time)
+        for (line in sw.toString().split('\n')) {
+            if (line.isNotBlank()) append("FATAL", "  $line", time)
+        }
+    }
+
+    fun flush() {
+        synchronized(lock) {
+            runCatching { out?.flush() }
+        }
+    }
+
+    fun exportText(): String {
+        synchronized(lock) {
+            runCatching { out?.flush() }
+            val files = logFilesLocked()
+            if (files.isEmpty()) return ""
+            val builder = StringBuilder()
+            for (file in files) {
+                builder.append("===== LOG FILE: ").append(file.name).append(" =====\n")
+                runCatching { builder.append(file.readText()) }
+                    .onFailure { builder.append("<unreadable: ").append(it.javaClass.simpleName).append(">\n") }
+                if (builder.isNotEmpty() && builder.last() != '\n') builder.append('\n')
+            }
+            return builder.toString()
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            runCatching { out?.close() }
+            out = null
+            currentFile = null
+            currentSize = 0L
+            for (file in logFilesLocked()) runCatching { file.delete() }
+        }
+    }
+
+    internal fun currentFileForTest(): File? = currentFile
+
+    internal fun logFilesForTest(): List<File> = synchronized(lock) { logFilesLocked() }
+
+    private fun openAppendLocked(file: File, day: String) {
+        runCatching { out?.close() }
+        out = FileOutputStream(file, true)
+        currentFile = file
+        currentDay = day
+        currentSize = file.length()
+    }
+
+    private fun openNewFileLocked(now: Long, day: String) {
+        runCatching { out?.close() }
+        dir.mkdirs()
+        var candidate: File
+        do {
+            fileCounter += 1
+            candidate = File(dir, "yuybox-$day-$now-$fileCounter.log")
+        } while (candidate.exists())
+        out = FileOutputStream(candidate, true)
+        currentFile = candidate
+        currentDay = day
+        currentSize = 0L
+        pruneLocked()
+    }
+
+    private fun writeRawLocked(line: String) {
+        val stream = out ?: return
+        runCatching {
+            stream.write((line + "\n").toByteArray(Charsets.UTF_8))
+            stream.flush()
+            currentSize += line.toByteArray(Charsets.UTF_8).size + 1
+        }
+    }
+
+    private fun pruneLocked() {
+        val files = logFilesLocked()
+        if (files.size <= maxFiles) return
+        files.dropLast(maxFiles).forEach { file ->
+            if (file != currentFile) runCatching { file.delete() }
+        }
+    }
+
+    private fun logFilesLocked(): List<File> =
+        (dir.listFiles() ?: emptyArray())
+            .filter { it.isFile && it.name.startsWith("yuybox-") && it.name.endsWith(".log") }
+            .sortedBy { it.name }
+
+    private fun formatTime(time: Long): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(time))
+
+    private fun dayKey(time: Long): String =
+        SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(time))
+
+    companion object {
+        const val MAX_FILES = 3
+        const val MAX_FILE_BYTES = 2L * 1024 * 1024
+    }
+}
+
+object PersistentLog {
+    @Volatile
+    private var core: PersistentLogCore? = null
+
+    fun init(context: Context) {
+        val dir = File(context.filesDir, "logs").apply { mkdirs() }
+        val c = PersistentLogCore(dir)
+        c.start(
+            pid = Process.myPid().toLong(),
+            version = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+            device = "${Build.MANUFACTURER} ${Build.MODEL}, Android SDK ${Build.VERSION.SDK_INT}",
+        )
+        core = c
+    }
+
+    internal fun initForTest(dir: File, maxFiles: Int = PersistentLogCore.MAX_FILES, maxBytes: Long = PersistentLogCore.MAX_FILE_BYTES) {
+        val c = PersistentLogCore(dir, maxFiles, maxBytes) { LogRedactor.redact(it) }
+        c.start(1L, "test", "jvm")
+        core = c
+    }
+
+    fun append(level: String, message: String, time: Long = System.currentTimeMillis()) {
+        core?.append(level, message, time)
+    }
+
+    fun appendThrowable(tag: String, throwable: Throwable) {
+        core?.appendThrowable(tag, throwable)
+    }
+
+    fun flush() {
+        core?.flush()
+    }
+
+    fun exportText(): String = core?.exportText().orEmpty()
+
+    fun clear() {
+        core?.clear()
+    }
+
+    /**
+     * 安装 Java 未捕获异常处理器：先同步写入 FATAL 堆栈并 flush，再交给上一个处理器（通常是
+     * Android 默认崩溃处理器）终止进程。native 崩溃不会走这里，依赖 native 调用前的时序日志。
+     */
+    fun installUncaughtExceptionHandler() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                core?.appendThrowable(
+                    "UncaughtException thread=${thread.name}",
+                    throwable,
+                )
+                core?.append("FATAL", "===== PROCESS CRASH pid=${Process.myPid()} thread=${thread.name} =====")
+                core?.flush()
+            }
+            if (previous != null) {
+                previous.uncaughtException(thread, throwable)
+            } else {
+                Process.killProcess(Process.myPid())
+                kotlin.system.exitProcess(10)
+            }
+        }
+    }
+}

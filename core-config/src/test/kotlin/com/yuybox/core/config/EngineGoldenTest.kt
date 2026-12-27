@@ -1,6 +1,7 @@
 package com.yuybox.core.config
 
 import com.yuybox.core.model.AppJson
+import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.Protocols
 import kotlinx.serialization.json.JsonObject
@@ -259,6 +260,56 @@ class EngineGoldenTest {
         assertTrue("Xray 配置应保留 Vision flow", result.content.contains("xtls-rprx-vision"))
         assertGolden("xray", "xhttp-vless-encryption", "json", result.content)
         dumpSample("xray", "xhttp-vless-encryption", "json", result.content)
+    }
+
+    @Test
+    fun goldenXrayFakeIpEnabled() {
+        val settings = EngineFixtures.baseSettings().let { base ->
+            base.copy(dns = base.dns.copy(fakeIp = true))
+        }
+        val node = EngineFixtures.profile(
+            id = "fakeip-node",
+            type = Protocols.VLESS,
+            port = 443,
+            fields = mapOf(
+                FieldKeys.UUID to EngineFixtures.FAKE_UUID,
+                FieldKeys.TLS to "true",
+                FieldKeys.SNI to "edge.example.com",
+            ),
+            name = "FakeIP Node",
+        )
+        val request = EngineFixtures.request(listOf(node), selected = node.id, settings = settings)
+        val result = generateSuccess(request, KernelEngine.XRAY)
+        assertCommon(result, KernelEngine.XRAY, ConfigFormat.XRAY_JSON)
+        val root = parseJson(result.content)
+        val fakeDns = root["fakeDns"]?.jsonArray
+            ?: error("Xray FakeIP 开启时必须输出 top-level fakeDns 数组")
+        val pools = fakeDns.map { it.jsonObject }
+        assertTrue("fakeDns 应包含 IPv4 池：$pools", pools.any { it["ipPool"]?.jsonPrimitive?.content == "198.18.0.0/15" && it["poolSize"]?.jsonPrimitive?.content == "65535" })
+        assertTrue("fakeDns 应包含 IPv6 池：$pools", pools.any { it["ipPool"]?.jsonPrimitive?.content == "2001:2::/48" && it["poolSize"]?.jsonPrimitive?.content == "32768" })
+        assertGolden("xray", "fakeip-dns", "json", result.content)
+        dumpSample("xray", "fakeip-dns", "json", result.content)
+    }
+
+    @Test
+    fun xrayFakeIpUsesOnlyIpv4PoolWhenIpv6Disabled() {
+        val base = EngineFixtures.baseSettings()
+        val settings = base.copy(
+            ipv6Mode = com.yuybox.core.model.Ipv6Mode.DISABLED,
+            dns = base.dns.copy(fakeIp = true, strategy = com.yuybox.core.model.IpStrategy.IPV4_ONLY),
+        )
+        val node = EngineFixtures.profile(
+            id = "fakeip-v4",
+            type = Protocols.VLESS,
+            port = 443,
+            fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID, FieldKeys.TLS to "true", FieldKeys.SNI to "edge.example.com"),
+        )
+        val request = EngineFixtures.request(listOf(node), selected = node.id, settings = settings)
+        val result = generateSuccess(request, KernelEngine.XRAY)
+        val root = parseJson(result.content)
+        val pools = root["fakeDns"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(1, pools.size)
+        assertEquals("198.18.0.0/15", pools[0]["ipPool"]?.jsonPrimitive?.content)
     }
 
     // ------------------------------------------------------------ 不支持组合：必须明确失败，不能静默生成

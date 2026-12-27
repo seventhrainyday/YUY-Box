@@ -1,6 +1,7 @@
 package com.yuybox.app.service
 
 import com.yuybox.app.engine.Engine
+import com.yuybox.app.logging.PersistentLog
 
 /**
  * Activity 与运行中的内核之间的命令桥（同一进程）。
@@ -42,6 +43,8 @@ object EngineCommands {
     suspend fun clearLogs() {
         runCatching { engine?.clearLogs() }
         ServiceState.clearLogs()
+        PersistentLog.clear()
+        PersistentLog.append("INFO", "[process] logs cleared by user (in-memory + persisted files)")
     }
 
     fun reload() {

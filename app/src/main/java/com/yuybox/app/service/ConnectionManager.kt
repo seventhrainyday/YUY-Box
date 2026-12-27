@@ -5,6 +5,8 @@ import android.content.Intent
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.system.ProcessRestart
 import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.ConfigMessage
@@ -100,23 +102,28 @@ object ConnectionManager {
             platform = ConfigPlatform(isAndroid = true, tunAvailable = true),
         )
         val engine = EngineSelection.resolve(request)
-        EngineRegistry.ensureInitialized(engine, app)
-        EngineRegistry.initError(engine)?.let { initError ->
-            return@withContext BuildOutcome.Failure(
-                listOf(
-                    ConfigMessage(
-                        "KERNEL_UNAVAILABLE",
-                        "engine.${engine.wire}",
-                        initError,
-                        "所选内核不可用；请在设置中更换默认内核或移除该节点的内核覆盖",
+        // 本进程已加载另一个内核原生库时不能在此加载新内核（会触发多 Go runtime 崩溃）；
+        // 构建阶段只做生成校验，真正的内核初始化留给新进程的 service（切内核走进程重启）。
+        val restartRequired = EngineRegistry.requiresProcessRestart(engine)
+        if (!restartRequired) {
+            EngineRegistry.ensureInitialized(engine, app)
+            EngineRegistry.initError(engine)?.let { initError ->
+                return@withContext BuildOutcome.Failure(
+                    listOf(
+                        ConfigMessage(
+                            "KERNEL_UNAVAILABLE",
+                            "engine.${engine.wire}",
+                            initError,
+                            "所选内核不可用；请在设置中更换默认内核或移除该节点的内核覆盖",
+                        ),
                     ),
-                ),
-            )
+                )
+            }
         }
         when (val result = EngineConfigs.generate(request, engine)) {
             is EngineConfigResult.Failure -> BuildOutcome.Failure(result.errors)
             is EngineConfigResult.Success -> {
-                if (kernelCheck) {
+                if (kernelCheck && !restartRequired) {
                     val kernelError = EngineRegistry.validateConfig(engine, result.content)
                     if (kernelError != null) {
                         Log.w(TAG, "kernel rejected config (${engine.wire}): ${kernelError.take(500)}")
@@ -187,6 +194,12 @@ object ConnectionManager {
         if (!reload) {
             ServiceState.status.value = ConnectionStatus.STARTING
             ServiceState.error.value = null
+        }
+        // 兜底：本进程已加载其它内核时，启动服务前必须重启进程（同进程多 Go runtime 会崩溃）。
+        if (EngineRegistry.requiresProcessRestart(outcome.engine)) {
+            PersistentLog.append("INFO", "[ENGINE] startService blocked: loaded=${EngineRegistry.loadedEngine()?.wire} target=${outcome.engine.wire}; restarting process")
+            ProcessRestart.restartForEngineSwitch(app, wasConnected = true)
+            return
         }
         val action = if (reload) YuyVpnService.ACTION_RELOAD else YuyVpnService.ACTION_START
         ContextCompat.startForegroundService(

@@ -40,6 +40,8 @@ object EngineRegistry {
     private val factories = ConcurrentHashMap<KernelEngine, EngineFactory>()
     private val registryErrors = ConcurrentHashMap<KernelEngine, String>()
     private val initialized = ConcurrentHashMap.newKeySet<KernelEngine>()
+    @Volatile
+    private var loadedEngine: KernelEngine? = null
 
     init {
         register(SingBoxFactory)
@@ -65,7 +67,16 @@ object EngineRegistry {
         val factory = factories[engine] ?: return null
         val appContext = context.applicationContext ?: context
         synchronized(lock) {
+            // 同一进程只允许加载一个内核原生库：libbox/libmihomo/libxray 各带独立 Go runtime，
+            // 真机实测同进程加载两个会在切换/关闭时原生崩溃（1.0.4/1.0.5）。切换内核必须重启进程。
+            val loaded = loadedEngine
+            if (loaded != null && loaded != engine) {
+                registryErrors[engine] =
+                    "当前进程已加载 ${engineDisplayName(loaded)} 内核，不能在同一进程加载 ${engineDisplayName(engine)}；需要重启应用进程后再切换内核"
+                return factory
+            }
             if (initialized.add(engine)) {
+                loadedEngine = engine
                 try {
                     factory.initialize(appContext)
                 } catch (t: Throwable) {
@@ -77,6 +88,15 @@ object EngineRegistry {
         }
         factory.initError?.let { registryErrors.putIfAbsent(engine, it) }
         return factory
+    }
+
+    /** 当前进程已加载的内核（用于切换内核时判断是否需要重启进程）；未加载返回 null。 */
+    fun loadedEngine(): KernelEngine? = loadedEngine
+
+    /** 是否必须重启进程才能安全使用 [target]（该进程已加载了另一个内核的原生库）。 */
+    fun requiresProcessRestart(target: KernelEngine): Boolean {
+        val loaded = loadedEngine ?: return false
+        return loaded != target
     }
 
     /** 初始化所有已注册内核；每个失败都被隔离，只记录错误。 */
@@ -119,6 +139,7 @@ object EngineRegistry {
         synchronized(lock) {
             initialized.clear()
             registryErrors.clear()
+            loadedEngine = null
         }
     }
 

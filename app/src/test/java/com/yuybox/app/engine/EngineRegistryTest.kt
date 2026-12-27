@@ -11,6 +11,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import android.test.mock.MockContext
 
 /** EngineRegistry 的注册/不可用错误暴露/配置校验路由（不触碰原生内核）。 */
 class EngineRegistryTest {
@@ -98,5 +99,39 @@ class EngineRegistryTest {
     @Test
     fun singBoxFactoryIsRegisteredByDefault() {
         assertSame(com.yuybox.app.engine.singbox.SingBoxFactory, EngineRegistry.factory(KernelEngine.SING_BOX))
+    }
+
+    @Test
+    fun onlyOneNativeEngineMayBeLoadedPerProcessAndSwitchRequiresRestart() {
+        val previousMihomo = EngineRegistry.factory(KernelEngine.MIHOMO)
+        val previousXray = EngineRegistry.factory(KernelEngine.XRAY)
+        val mihomo = FakeFactory(id = KernelEngine.MIHOMO, initError = null)
+        val xray = FakeFactory(id = KernelEngine.XRAY, initError = null)
+        try {
+            EngineRegistry.resetInitializationState()
+            EngineRegistry.register(mihomo)
+            EngineRegistry.register(xray)
+            EngineRegistry.ensureInitialized(KernelEngine.MIHOMO, MockContext())
+            assertEquals(KernelEngine.MIHOMO, EngineRegistry.loadedEngine())
+            assertFalse(EngineRegistry.requiresProcessRestart(KernelEngine.MIHOMO))
+            assertTrue(EngineRegistry.requiresProcessRestart(KernelEngine.XRAY))
+            // 同进程尝试加载第二个内核原生库：不调用 initialize，记录明确错误。
+            EngineRegistry.ensureInitialized(KernelEngine.XRAY, MockContext())
+            assertEquals(0, xray.initializeCalls)
+            assertTrue(EngineRegistry.initError(KernelEngine.XRAY).orEmpty().contains("重启"))
+        } finally {
+            EngineRegistry.resetInitializationState()
+            if (previousMihomo != null) EngineRegistry.register(previousMihomo) else EngineRegistry.unregisterForTest(KernelEngine.MIHOMO)
+            if (previousXray != null) EngineRegistry.register(previousXray) else EngineRegistry.unregisterForTest(KernelEngine.XRAY)
+        }
+    }
+
+    @Test
+    fun engineProcessPolicyRequiresRestartOnlyOnCrossEngineSwitch() {
+        assertFalse(EngineProcessPolicy.requiresRestart(null, KernelEngine.XRAY, loadedEngine = null))
+        assertFalse(EngineProcessPolicy.requiresRestart(KernelEngine.SING_BOX, KernelEngine.SING_BOX, KernelEngine.SING_BOX))
+        assertTrue(EngineProcessPolicy.requiresRestart(KernelEngine.SING_BOX, KernelEngine.MIHOMO, KernelEngine.SING_BOX))
+        assertTrue(EngineProcessPolicy.requiresRestart(KernelEngine.MIHOMO, KernelEngine.SING_BOX, loadedEngine = KernelEngine.MIHOMO))
+        assertFalse(EngineProcessPolicy.requiresRestart(KernelEngine.XRAY, KernelEngine.XRAY, loadedEngine = KernelEngine.XRAY))
     }
 }

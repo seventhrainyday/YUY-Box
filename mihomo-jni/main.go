@@ -68,6 +68,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -138,6 +139,9 @@ func GoMihomoStop() (ret *C.char) {
 	}()
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
+	// Idempotent: only tear down when this wrapper actually started an instance.
+	// Repeated Stop calls (Kotlin stop + close + service teardown) must be no-ops;
+	// calling executor.Shutdown / route.ReCreateServer twice on a torn-down hub is unsafe.
 	if running || activeControllerAddr != "" {
 		teardownLocked()
 	}
@@ -183,8 +187,30 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	mihomoC.SetHomeDir(absHome)
 	mihomoC.SetConfig(filepath.Join(absHome, "config.yaml"))
 
+	// Duplicate the TUN fd before handing it to sing-tun: sing-tun wraps the fd in os.NewFile and
+	// closes it in NativeTun.Close(); Android VpnService/ParcelFileDescriptor also owns and closes
+	// the original fd. Passing the same fd directly caused double-close / native crash on stop
+	// (1.0.5 real-device report). The dup'ed fd is closed by sing-tun; the original stays valid for
+	// the Kotlin host to close exactly once.
+	ownsTunFD := false
+	if tunFD > 0 {
+		dupFD, dupErr := syscall.Dup(tunFD)
+		if dupErr != nil {
+			return fmt.Errorf("dup tun fd %d: %w", tunFD, dupErr)
+		}
+		_ = syscall.CloseOnExec(dupFD)
+		tunFD = dupFD
+		ownsTunFD = true
+	}
+	closeDupOnFailure := func() {
+		if ownsTunFD {
+			_ = syscall.Close(tunFD)
+			ownsTunFD = false
+		}
+	}
 	patched, tunRequested, err := prepareConfig([]byte(configYAML), tunFD)
 	if err != nil {
+		closeDupOnFailure()
 		return fmt.Errorf("prepare config: %w", err)
 	}
 
@@ -201,18 +227,24 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	running = true
 	if err := hub.Parse(patched, options...); err != nil {
 		teardownLocked()
+		closeDupOnFailure()
 		return fmt.Errorf("mihomo config error: %w", err)
 	}
 
 	if tunRequested {
 		if got := listener.GetTunConf(); !got.Enable {
 			teardownLocked()
+			closeDupOnFailure()
 			return errors.New("mihomo TUN listener failed to start (check tun.file-descriptor / tun config)")
 		}
+	} else {
+		// No TUN requested: nothing else owns the duplicated fd.
+		closeDupOnFailure()
 	}
 
 	if err := waitTCPListening(controllerAddr, 2*time.Second); err != nil {
 		teardownLocked()
+		closeDupOnFailure()
 		return fmt.Errorf("mihomo external controller not listening at %s: %w", controllerAddr, err)
 	}
 	return nil

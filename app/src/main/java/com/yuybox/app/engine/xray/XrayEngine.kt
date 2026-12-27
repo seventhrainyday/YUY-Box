@@ -2,6 +2,7 @@ package com.yuybox.app.engine.xray
 
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.Engine
+import com.yuybox.app.logging.EngineTrace
 import com.yuybox.app.engine.EngineException
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
@@ -152,18 +153,22 @@ class XrayEngine(
         stopping = false
         var fd = NO_TUN_FD
         var opened = false
+        EngineTrace.step("xray", "start begin", "mode=${session.settings.serviceMode}")
         try {
             withContext(ioDispatcher) {
                 if (session.settings.serviceMode == ServiceMode.VPN) {
                     fd = host.openTun(buildXrayTunRequest(session.settings))
                     opened = true
                 }
+                EngineTrace.step("xray", "openTun done", "fd=$fd opened=$opened")
                 emitPinnedLog(
                     EngineLogLevel.INFO,
                     "Xray 内核启动中（${if (opened) "TUN fd=$fd" else "无 TUN，仅本地代理"}，home=${session.workingDir}）",
                 )
+                EngineTrace.step("xray", "native start before", "fd=$fd home=${session.workingDir}")
                 val error = bridge.start(session.config, fd, session.workingDir)
-                if (error != null) throw EngineException("Xray 内核启动失败：$error")
+                EngineTrace.step("xray", "native start after", "error=${error ?: "null"}")
+                if (error != null) throw EngineException(classifyStartError(error))
                 this@XrayEngine.host = host
                 this@XrayEngine.session = session
                 tunFd = fd
@@ -189,6 +194,7 @@ class XrayEngine(
                 startPollLoop()
             }
         } catch (t: Throwable) {
+            EngineTrace.error("xray", "start failed", "reason=${t.message ?: t.javaClass.name}")
             if (opened) runCatching { host.closeTun() }
             this.host = null
             this.session = null
@@ -265,14 +271,17 @@ class XrayEngine(
 
     override suspend fun stop() {
         stopping = true
+        EngineTrace.step("xray", "stop begin", "nativeRunning=$nativeRunning tunFd=$tunFd")
         running = false
         pollJob?.cancelAndJoin()
         pollJob = null
         val wasAttached = host != null || nativeRunning
         if (nativeRunning) {
+            EngineTrace.step("xray", "native stop before")
             val stopError = withContext(ioDispatcher) {
                 runCatching { bridge.stop() }.getOrNull()
             }
+            EngineTrace.step("xray", "native stop after", "error=${stopError ?: "null"}")
             nativeRunning = false
             if (stopError != null) {
                 emitPinnedLog(EngineLogLevel.WARN, "Xray 内核停止返回错误：$stopError")
@@ -283,7 +292,11 @@ class XrayEngine(
         session = null
         tunFd = NO_TUN_FD
         statsConfigured = false
-        runCatching { h?.closeTun() }
+        if (tunFd >= 0 || wasAttached) {
+            EngineTrace.step("xray", "closeTun before", "tunFd=$tunFd")
+            runCatching { h?.closeTun() }
+            EngineTrace.step("xray", "closeTun after")
+        }
         if (wasAttached) emitPinnedLog(EngineLogLevel.INFO, "Xray 内核已停止")
         scope.cancel()
         eventChannel.close()
@@ -402,7 +415,23 @@ class XrayEngine(
 
     private fun startFailureMessage(t: Throwable): String = when (t) {
         is EngineException -> t.message ?: "Xray 内核启动失败"
-        else -> "Xray 内核启动失败：${errorText(t)}"
+        else -> classifyStartError(errorText(t))
+    }
+
+    /** 把 Xray 原生/配置错误归类，便于 UI 与日志直接看出失败环节（不只有一个「启动失败」）。 */
+    private fun classifyStartError(raw: String): String {
+        val text = LogRedactor.redact(raw).trim()
+        val lower = text.lowercase()
+        val kind = when {
+            lower.contains("load config") || lower.contains("json") || lower.contains("unknown field") ||
+                lower.contains("failed to build") || lower.contains("invalid fake") || lower.contains("fakedns") ||
+                lower.contains("invalid ") -> "配置解析/生成校验失败"
+            lower.contains("tun") || lower.contains("xray.tun.fd") -> "TUN 初始化失败"
+            lower.contains("address already in use") || lower.contains("bind") -> "端口/监听失败"
+            lower.contains("stats") -> "统计配置失败"
+            else -> "原生启动失败"
+        }
+        return "Xray 内核启动失败（$kind）：$text"
     }
 
     private fun reloadFailureMessage(t: Throwable): String = when (t) {

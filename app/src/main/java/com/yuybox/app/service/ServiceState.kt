@@ -1,6 +1,7 @@
 package com.yuybox.app.service
 
 import com.yuybox.app.BuildConfig
+import com.yuybox.app.logging.PersistentLog
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.ServiceMode
@@ -169,6 +170,8 @@ object ServiceState {
                         .let { if (force) it.copy(pinned = true) else it }
                     logBuffer.addLast(line)
                     enforceBoundsLocked()
+                    // 实时落盘（每条 flush）；导出时可包含上一进程日志与进程边界。
+                    PersistentLog.append(line.levelName, line.message, line.time)
                 }
             }
             logs.value = logBuffer.toList()

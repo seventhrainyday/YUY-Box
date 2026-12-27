@@ -23,6 +23,7 @@ import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.DefaultInterfaceListener
 import com.yuybox.app.engine.Engine
+import com.yuybox.app.logging.EngineTrace
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLogSeqGate
@@ -359,10 +360,24 @@ class YuyVpnService : VpnService(), EngineHost {
             groupTags = meta.groupTags,
         )
 
-    /** 锁内启动（新）引擎：先停旧引擎并关 TUN（Builder.establish 同时只能有一个），再创建新引擎并附加事件收集。 */
+    /**
+     * 锁内启动（新）引擎：先停旧引擎并关 TUN（Builder.establish 同时只能有一个），再创建新引擎并附加事件收集。
+     * 冷启动恢复（系统重建服务/BootReceiver）也必须先 ensureInitialized：此前只依赖 UI/预览触发初始化，
+     * 直接冷启动会报「内核尚未初始化」。
+     */
     private suspend fun startEngine(config: String, settings: AppSettings, meta: ActiveMeta, source: String) {
+        val engineTrace = "service"
+        EngineTrace.step(engineTrace, "startEngine begin", "engine=${meta.engine.wire} source=$source status=${ServiceState.status.value}")
         stopEngineInternal()
-        val engine = EngineRegistry.create(meta.engine)
+        EngineTrace.step(engineTrace, "ensureInitialized before create", "engine=${meta.engine.wire}")
+        try {
+            com.yuybox.app.engine.EngineStartup.ensureForStart(meta.engine, this)
+        } catch (t: Throwable) {
+            EngineTrace.error(engineTrace, "engine init failed", "engine=${meta.engine.wire} error=${t.message ?: t.javaClass.name}")
+            throw t
+        }
+        EngineTrace.step(engineTrace, "create engine", "engine=${meta.engine.wire}")
+        val engine = com.yuybox.app.engine.EngineStartup.createForStart(meta.engine, this)
         currentEngine = engine
         currentMeta = meta
         currentSettings = settings
@@ -371,7 +386,14 @@ class YuyVpnService : VpnService(), EngineHost {
         EngineCommands.engine = engine
         attachEventCollector(engine)
         serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} started: source=$source")
-        engine.start(buildEngineSession(config, settings, meta), this@YuyVpnService)
+        EngineTrace.step(engineTrace, "engine.start before", "engine=${meta.engine.wire} version=${engine.version} mode=${settings.serviceMode}")
+        try {
+            engine.start(buildEngineSession(config, settings, meta), this@YuyVpnService)
+            EngineTrace.step(engineTrace, "engine.start ok", "engine=${meta.engine.wire}")
+        } catch (t: Throwable) {
+            EngineTrace.error(engineTrace, "engine.start failed", "engine=${meta.engine.wire} reason=${t.message ?: t.javaClass.name}")
+            throw t
+        }
     }
 
     private fun attachEventCollector(engine: Engine) {
@@ -433,6 +455,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 ServiceState.LEVEL_INFO,
                 "engine switch: ${oldMeta.engine.wire} -> ${meta.engine.wire}: source=$source",
             )
+            EngineTrace.step("service", "engine switch begin", "${oldMeta.engine.wire} -> ${meta.engine.wire} source=$source")
             try {
                 // 运行中切内核：锁内停旧引擎 → closeTun → 清非 pinned 日志/重置会话状态 → 创建新引擎 → start。
                 stopEngineInternal()
@@ -539,16 +562,23 @@ class YuyVpnService : VpnService(), EngineHost {
 
     /** 停掉当前引擎并关闭 TUN；幂等。只在 sessionMutex 内或销毁时调用。 */
     private suspend fun stopEngineInternal() {
+        EngineTrace.step("service", "stopEngine begin", "engine=${currentEngine?.id?.wire ?: "none"}")
         engineEventsJob?.cancel()
         engineEventsJob = null
         val engine = currentEngine
         currentEngine = null
         if (EngineCommands.engine === engine) EngineCommands.engine = null
         if (engine != null) {
-            runCatching { engine.stop() }
-                .onFailure { Log.w(TAG, "engine stop failed: ${it.javaClass.simpleName}") }
+            try {
+                engine.stop()
+                EngineTrace.step("service", "engine.stop ok", "engine=${engine.id.wire}")
+            } catch (t: Throwable) {
+                Log.w(TAG, "engine stop failed: ${it.javaClass.simpleName}")
+                EngineTrace.error("service", "engine.stop failed", "engine=${engine.id.wire} reason=${t.message ?: t.javaClass.name}")
+            }
         }
         closeTunInternal()
+        EngineTrace.step("service", "stopEngine end", "engine=${engine?.id?.wire ?: "none"}")
     }
 
     private fun closeTunInternal() {

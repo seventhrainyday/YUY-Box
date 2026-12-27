@@ -9,6 +9,7 @@ import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.engine.mihomo.MihomoFactory
 import com.yuybox.app.engine.singbox.SingBoxFactory
 import com.yuybox.app.engine.xray.XrayFactory
+import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.service.YuyNotifications
 import com.yuybox.app.sub.RuleSetUpdater
 import com.yuybox.app.sub.SubscriptionManager
@@ -46,7 +47,14 @@ class YuyBoxApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // 切内核重启跳板运行在独立 :restart 进程，只做 Activity 跳转，不初始化数据库/日志/内核。
+        val processName = runCatching { android.app.Application.getProcessName() }.getOrNull().orEmpty()
+        if (processName.endsWith(":restart")) return
         instance = this
+        // 日志优先初始化：实时落盘 + Java 崩溃堆栈；必须在其它启动逻辑之前。
+        PersistentLog.init(this)
+        PersistentLog.installUncaughtExceptionHandler()
+        PersistentLog.append("INFO", "[app] YuyBoxApp.onCreate start version=${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         cipher = SecretCipher(this)
         database = AppDatabase.build(this)
         settingsRepository = SettingsRepository(this, cipher)
@@ -60,7 +68,9 @@ class YuyBoxApp : Application() {
         // 引擎在连接/预览/选择内核时由 EngineRegistry.ensureInitialized 按需初始化，失败只记录 initError。
         EngineRegistry.register(XrayFactory)
         EngineRegistry.register(MihomoFactory)
+        PersistentLog.append("INFO", "[app] engine factories registered (lazy init); scheduling subscription worker")
         SubscriptionScheduler.ensureScheduled(this, 24)
+        PersistentLog.append("INFO", "[app] YuyBoxApp.onCreate complete")
     }
 
     companion object {

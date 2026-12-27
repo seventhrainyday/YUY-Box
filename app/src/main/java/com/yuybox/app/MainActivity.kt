@@ -32,6 +32,10 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent { YuyBoxAppUi(viewModel) }
+        // 切内核重启进程后，如果重启前处于连接状态，则在用户已授权 VPN 且设置加载后自动恢复连接。
+        if (savedInstanceState == null && com.yuybox.app.system.ProcessRestart.consumeAutoConnect(applicationContext)) {
+            viewModel.autoConnectAfterEngineRestart()
+        }
         // 仅在首次创建时处理启动 Intent，避免屏幕旋转/配置变更导致深链接（如 toggle）被重复执行。
         if (savedInstanceState == null) handleIntent(intent)
     }
