@@ -4,6 +4,7 @@ import com.yuybox.app.BuildConfig
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
+import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.ArrayDeque
@@ -97,6 +98,9 @@ object ServiceState {
     val error = MutableStateFlow<String?>(null)
     val warnings = MutableStateFlow<List<String>>(emptyList())
     val serviceMode = MutableStateFlow(ServiceMode.VPN)
+    /** 当前生效的路由模式/绕过大陆（供通知栏展示；由服务在读取设置时同步）。 */
+    val routeMode = MutableStateFlow(RouteMode.RULE)
+    val bypassCn = MutableStateFlow(false)
     /** 当前运行内核（默认 sing-box）；由引擎层在启动/切换内核时写入，UI 与日志只读。 */
     val engine = MutableStateFlow(KernelEngine.SING_BOX)
     /** 当前内核报告/写入的版本；为空时按 [engine] 回退到构建期固定版本。 */

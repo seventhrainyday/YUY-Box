@@ -73,6 +73,7 @@ class YuyVpnService : VpnService(), EngineHost {
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionMutex = Mutex()
+    private val modeCycleMutex = Mutex()
     private val tunLock = Any()
 
     /** 引擎启动失败时服务层接管：先启动守卫 VPN，再清理/保留 TUN。 */
@@ -188,6 +189,25 @@ class YuyVpnService : VpnService(), EngineHost {
                     }
                 }
         }
+        // 引擎/路由/绕过大陆/错误摘要变化时立即刷新通知（不等下一个 1s 速度 tick）。
+        ioScope.launch {
+            kotlinx.coroutines.flow.merge(
+                ServiceState.engine.map { Unit },
+                ServiceState.routeMode.map { Unit },
+                ServiceState.bypassCn.map { Unit },
+                ServiceState.error.map { Unit },
+            ).conflate().collect {
+                delay(100)
+                if (foregroundStarted && !stopping) {
+                    runCatching {
+                        notificationManager.notify(
+                            YuyNotifications.NOTIFICATION_ID,
+                            YuyNotifications.buildStatusNotification(this@YuyVpnService),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -223,6 +243,10 @@ class YuyVpnService : VpnService(), EngineHost {
             ACTION_RELOAD -> {
                 startForegroundNow()
                 ioScope.launch { requestReload(source = "ACTION_RELOAD") }
+            }
+            ACTION_CYCLE_MODE -> {
+                startForegroundNow()
+                ioScope.launch { cycleRouteMode() }
             }
             null -> {
                 // 系统重建服务（START_STICKY）：有上次配置则尝试恢复连接（已在运行则热重载）。
@@ -298,6 +322,8 @@ class YuyVpnService : VpnService(), EngineHost {
         val settings = app.settingsRepository.current()
         ServiceState.configureLogs(settings.logMaxLines, ServiceState.thresholdFor(settings.logLevel))
         ServiceState.serviceMode.value = settings.serviceMode
+        ServiceState.routeMode.value = settings.routeMode
+        ServiceState.bypassCn.value = settings.bypassCn
         stopping = false
         when (val load = activeStore().load()) {
             is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
@@ -316,6 +342,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     ServiceState.error.value = msg
                     return
                 }
+                ServiceState.connectedProfileName.value = load.meta.profileName
                 when (SessionEntryPolicy.mode(currentEngine != null)) {
                     SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSession(load.config, settings, load.meta, source)
                     SessionEntryPolicy.Mode.COLD_START -> startSession(load.config, settings, load.meta, source)
@@ -350,6 +377,43 @@ class YuyVpnService : VpnService(), EngineHost {
             deferTunCloseForFailure
 
     /** 300ms 合并的 reload 入口：同一时间窗口内只执行最后一次请求（active 文件已在请求前写盘）。 */
+    /** 通知栏「切换模式」：GLOBAL→RULE→DIRECT→GLOBAL，走与 UI 相同的 build/persist/requestReload 路径。 */
+    private suspend fun cycleRouteMode() {
+        modeCycleMutex.withLock {
+            val app = application as YuyBoxApp
+            val current = app.settingsRepository.current()
+            val next = when (current.routeMode) {
+                com.yuybox.core.model.RouteMode.GLOBAL -> com.yuybox.core.model.RouteMode.RULE
+                com.yuybox.core.model.RouteMode.RULE -> com.yuybox.core.model.RouteMode.DIRECT
+                com.yuybox.core.model.RouteMode.DIRECT -> com.yuybox.core.model.RouteMode.GLOBAL
+            }
+            serviceLog(ServiceState.LEVEL_INFO, "notification cycle route mode: ${current.routeMode} -> $next")
+            runCatching { app.settingsRepository.update { it.copy(routeMode = next) } }
+                .onFailure {
+                    ServiceState.error.value = "切换模式失败：无法保存设置（${it.javaClass.simpleName}）"
+                    runCatching { notifyStatusNow() }
+                    return@withLock
+                }
+            ServiceState.routeMode.value = next
+            when (val outcome = ConnectionManager.build(app)) {
+                is ConnectionManager.BuildOutcome.Failure -> {
+                    val reason = outcome.errors.joinToString("；") { it.message }.ifBlank { "配置校验失败" }
+                    ServiceState.error.value = "切换模式失败（${next.name.lowercase()}）：$reason"
+                    serviceLog(ServiceState.LEVEL_WARN, "notification cycle mode failed: $reason")
+                    // 切模式构建失败：回滚设置与展示模式，当前连接不变；通知显示失败原因（不静默假成功）。
+                    runCatching { app.settingsRepository.update { it.copy(routeMode = current.routeMode) } }
+                    ServiceState.routeMode.value = current.routeMode
+                    runCatching { notifyStatusNow() }
+                }
+                is ConnectionManager.BuildOutcome.Success -> {
+                    ServiceState.error.value = null
+                    ConnectionManager.persistActive(app, outcome)
+                    requestReload(source = "NOTIFICATION_CYCLE_MODE")
+                }
+            }
+        }
+    }
+
     private suspend fun requestReload(source: String) {
         serviceLog(ServiceState.LEVEL_INFO, "reload requested: source=$source")
         pendingReloadSource = source
@@ -359,9 +423,12 @@ class YuyVpnService : VpnService(), EngineHost {
             val src = pendingReloadSource
             val app = application as YuyBoxApp
             val settings = app.settingsRepository.current()
+            ServiceState.routeMode.value = settings.routeMode
+            ServiceState.bypassCn.value = settings.bypassCn
             when (val load = activeStore().load()) {
                 is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
                 is ActiveLoadResult.Ready -> {
+                    ServiceState.connectedProfileName.value = load.meta.profileName
                     when (SessionEntryPolicy.mode(currentEngine != null)) {
                         SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSession(load.config, settings, load.meta, source = src)
                         SessionEntryPolicy.Mode.COLD_START -> startSession(load.config, settings, load.meta, source = src)
@@ -1003,6 +1070,7 @@ class YuyVpnService : VpnService(), EngineHost {
 
     private fun notifyStatusNow() {
         if (!foregroundStarted) return
+        if (ServiceState.status.value == ConnectionStatus.STOPPED) return
         runCatching {
             notificationManager.notify(
                 YuyNotifications.NOTIFICATION_ID,
@@ -1404,6 +1472,7 @@ class YuyVpnService : VpnService(), EngineHost {
     companion object {
         private const val TAG = "YuyVpnService"
         const val ACTION_START = "com.yuybox.app.action.START"
+        const val ACTION_CYCLE_MODE = "com.yuybox.app.action.CYCLE_MODE"
         const val ACTION_RELOAD = "com.yuybox.app.action.RELOAD"
         const val ACTION_STOP = "com.yuybox.app.action.STOP"
         const val ACTIVE_DIR = "active"

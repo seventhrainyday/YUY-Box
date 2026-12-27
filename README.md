@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/icon-1024.png" width="128" alt="YUY-Box icon"></p>
+
 # YUY-Box
 
 > 支持 **sing-box 1.14.11 / Mihomo v1.19.0 / Xray v26.9.30** 三内核的 Android 代理客户端，从零实现的全新项目（不基于 NekoBox 代码）。
