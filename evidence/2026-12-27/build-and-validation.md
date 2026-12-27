@@ -106,3 +106,17 @@
 - 1.0.4 真机安装后闪退（用户反馈）；代码定位为 `YuyBoxApp.onCreate` 的 `EngineRegistry.initializeAll` 在三内核进程启动时同时加载 libbox/libxray/libmihomo 三个 Go runtime，改为仅注册工厂、按需 `ensureInitialized`（commit f40f909）。
 - 版本 1.0.5 / versionCode 10005；容器全量单测 421 通过，`:app:assembleRelease` 成功；Release 1.0.5：arm64-v8a 56,003,725 bytes（SHA256 `3e6cd9f465ad04e4a350bc6f247cf124ca711193f8313e7b19aed849d7a76a8d`）、armeabi-v7a 56,830,007 bytes（SHA256 `f0352428ae17ba7d36c2302425ca7da193ccacd8627051b7d7c2332888d7fb01`）、x86_64 59,985,518 bytes（SHA256 `8e87056aef27eb15f0de4c6287e5488aafcb31103f9d39c468f0feb868ea3770`）；apksigner v2 通过；arm64 包复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.5-arm64-v8a-release.apk`。
 - 真机启动验证仍未完成（手机操控无障碍未开/android_shell disabled），不能标记“真机已修复”；若仍闪退需 logcat/tombstone，或将内核原生库隔离到独立进程再验证。
+
+## 10. 2026-12-27 1.0.5 真机问题与 1.0.6 修复证据（真机待复测）
+
+- 真机 1.0.5 反馈（用户，小米 14 Ultra）：sing-box 正常；运行中切 Mihomo App 闪退；重开 App 后开启代理可用但关闭代理闪退；Xray 启动失败日志 `xray: start instance: app/dns/fakedns: invalid fakeDNS setting`。
+- 1.0.6 修复项：
+  - 内核进程隔离改选「切内核强制重启 App 进程」：`EngineRegistry.loadedEngine` 强制同进程只加载一个内核；`EngineProcessPolicy`/`ProcessRestart` + `:restart` 进程 `EngineRestartActivity`；`YuyBoxApp` 在 :restart 进程跳过初始化；`MainActivity`/`MainViewModel` 自动重连；`ConnectionManager.build`/预览/启动/连接全路径避免在旧进程初始化第二个内核。
+  - 日志落盘：`PersistentLogCore`（files/logs，按天/2MB 轮转保留 3 份、每行 flush、PROCESS START 边界、崩溃堆栈、导出历史进程）；`UncaughtExceptionHandler`；`EngineTrace` 覆盖三内核 start/stop/reload/switch/native 调用前后。
+  - Mihomo：`mihomo-jni` 启动 `syscall.Dup` TUN fd（原 fd 由 VpnService 单次关闭）；`MihomoEngine.stop` 幂等（AtomicBoolean）+ stop 前 cancelAndJoin Clash 遥测；JNI stop 重复调用守卫；trace 日志。
+  - 冷启动：`EngineStartup.ensureForStart/createForStart` 在 `YuyVBoxService.startEngine` create 前 ensureInitialized；`EngineStartupTest`。
+  - Xray FakeIP：`fakeDns` 改为 ipPool/poolSize 数组（IPv4 `198.18.0.0/15` 65535；IPv6 `2001:2::/48` 32768，按 queryStrategy 输出）；新增 golden `xray/fakeip-dns.json` + IPv4-only 测试；官方 `xray run -test` 对 FakeIP 开/关配置均 Configuration OK。
+  - Xray 启动错误分类透传（配置解析/FakeDNS/TUN/端口/原生）+ 完整错误进 UI serviceError 与日志。
+- 容器验证（yuybox-dev）：全量单测 433 项（core-link 104、core-config 145 含 1 门控 skip、core-backup 50、app 134；0 failures/errors）；Mihomo AAR 重建（SHA256 `6cd6b8c7…8cb915`；三 ABI so 40,000,360 / 37,486,852 / 42,734,952）；签名 Release 1.0.6 APK：arm64 56,010,481 bytes（SHA256 `a83fee3f…2d6c227`）、armv7 56,837,151 bytes（`54201ebf…b5911`）、x86_64 59,992,574 bytes（`aca860ea…a7847`）；copy `/sdcard/Download/DSH-Go/YUY-Box-1.0.6-arm64-v8a-release.apk`。
+- 官方解析：Xray `fakeip-dns.json` Configuration OK；Xray `chain-two-hop.json`、`xhttp-vless-encryption.json` 均 Configuration OK；Mihomo/sing-box golden PASS（汇总 8 PASS/2 FAIL：旧版 sing-box golden 缺 cronet 动态库/Android ruleset 路径，与本次改动无关）。
+- **真机尚未复测 1.0.6**：需用户安装后验证切内核不闪退、Mihomo 关闭不闪退、Xray FakeIP 可启动，并通过导出日志（files/logs）确认 dsh 落盘时序。

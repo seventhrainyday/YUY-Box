@@ -304,7 +304,7 @@ Repository（StateFlow，后台线程）
   - `libxray.aar` 37,992,987 bytes，SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三个 ABI 的 `libxray.so` 分别为 35,873,200 / 34,720,576 / 38,287,376 bytes。
 - **APK 构建（yuybox-dev 容器，非真机）**：
   - Debug 分包：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so`；
-  - **当前签名 Release 1.0.5 / versionCode 10005** 分包：arm64-v8a 56,003,725 bytes（SHA256 `3e6cd9f465ad04e4a350bc6f247cf124ca711193f8313e7b19aed849d7a76a8d`）、armeabi-v7a 56,830,007 bytes（SHA256 `f0352428ae17ba7d36c2302425ca7da193ccacd8627051b7d7c2332888d7fb01`）、x86_64 59,985,518 bytes（SHA256 `8e87056aef27eb15f0de4c6287e5488aafcb31103f9d39c468f0feb868ea3770`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.5-arm64-v8a-release.apk`。
+  - **当前签名 Release 1.0.6 / versionCode 10006** 分包：arm64-v8a 56,010,481 bytes（SHA256 `a83fee3fc767d1b46d6deeab1ee5adb1e965d61726a9eb12150aa684f2d6c227`）、armeabi-v7a 56,837,151 bytes（SHA256 `54201ebf8f65b799f47975823f995aceb9c885413760349931e26f52b5ab5911`）、x86_64 59,992,574 bytes（SHA256 `aca860ea6c224e06abcaee58ca9ab9080d10babec1a28b5fd67a509e2c2a7847`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.6-arm64-v8a-release.apk`。
   - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行。**
 - **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。
 - 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测 410、AAR/APK、官方解析、阻塞原因）。
@@ -349,6 +349,11 @@ Repository（StateFlow，后台线程）
 - **Mihomo reload 直连窗口**：Mihomo v1.19.0 的 cmfa 构建禁用 Clash API `/configs`、`/restart`，当前 reload 使用 stop→start，TUN 会短暂关闭（存在短暂直连窗口）；引擎日志明确 WARN，后续方案是 mihomo-jni 增加 `hub.Parse` 进程内热重载并复用 TUN fd。
 - **Mihomo GLOBAL / Xray DNS 路由**：GLOBAL 模式启动后显式 `PUT /proxies/GLOBAL {"name": finalTag}` 落地选中节点；Xray remote DNS 通过 `inboundTag=dns-remote/dns-direct` 显式路由到最终出站/直连，防 DNS 泄漏。
 - **证书 pin 与链式组跳**：Mihomo/Xray 的 SPKI pin 语义与内核 DER pin 不兼容，矩阵标不支持且生成期报错；Mihomo 生成器链式组跳仅接受节点（矩阵同步标不支持）。
+- **内核进程隔离（1.0.6）**：同一进程只加载一个内核原生库（`EngineRegistry` 强制）；切内核采用「保存 active 配置 → 启动独立 `:restart` 跳板 Activity → 结束旧进程 → 新进程只加载目标内核并自动恢复连接」的进程重启方案（未采用跨进程传 TUN fd/控制 IPC 的完整多进程服务方案，评估见 PROGRESS 1.0.6 节）。切内核时会有一次进程重启/短暂断线，之后自动重连；不得在同一进程内直接切换内核。
+- **日志（1.0.6）**：所有服务/内核日志实时落盘 `files/logs/`（每行 flush、按天/大小轮转、保留最近 3 份），每次进程启动写 `PROCESS START` 边界；Java 未捕获异常由 `UncaughtExceptionHandler` 写入完整堆栈；导出日志包含历史进程日志与进程边界。内核 start/stop/reload/switch 及 native 调用前后均有 `[ENGINE]` 时序日志。
+- **Mihomo stop/TUN fd（1.0.6）**：JNI 启动时 dup TUN fd 交给 sing-tun（原 fd 只由 VpnService 关闭，避免 double-close），stop 幂等（Kotlin AtomicBoolean + JNI running 守卫），停 Clash API 遥测并等待退出后再 native stop；真机复测仍以用户导出日志为准。
+- **Xray FakeIP（1.0.6）**：`fakeDns` 改为 Xray 26.9.30 合法格式（`ipPool`/`poolSize` 对象数组，按 queryStrategy 输出 IPv4/IPv6 池）；新增 `golden/xray/fakeip-dns.json` 并纳入官方 `xray run -test`（FakeIP 开/关均通过）。Xray 启动失败会分类显示配置解析/FakeDNS/TUN/端口等原因并写入日志。
+- **真机 1.0.5 观察（用户反馈）**：sing-box 可正常启动；运行中切 Mihomo 闪退；重开 App 后 Mihomo 可启动但关闭代理闪退；Xray 启动失败（fakeDNS 配置错误）。1.0.6 已针对这些路径修复，真机复测由用户进行，尚不能标记通过。
 - 在 arm64 Linux 宿主机上本地构建时需要 aapt2（x86_64）的包装执行方式；普通 x86_64 构建机与 GitHub Runner 无此问题。
 
 ## 常见问题

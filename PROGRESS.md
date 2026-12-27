@@ -192,3 +192,38 @@
 - 版本：默认 versionName 1.0.4 → **1.0.5**（versionCode **10005**）。
 - 容器验证（yuybox-dev）：全量单测通过（core-link 104 / core-config 142 / core-backup 50 / app 125 = 421）；`:app:assembleRelease` 成功，签名 1.0.5 APK：arm64-v8a 56,003,725 bytes（SHA256 `3e6cd9f465ad04e4a350bc6f247cf124ca711193f8313e7b19aed849d7a76a8d`）、armeabi-v7a 56,830,007 bytes（`f0352428…fb01`）、x86_64 59,985,518 bytes（`8e87056a…3770`）；apksigner v2 验签通过；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.5-arm64-v8a-release.apk`。
 - 未实测声明：启动修复需用户在真机覆盖安装 1.0.5 后验证；当前手机无障碍“DSH 手机操控”仍未开启、`android_shell` disabled、`mcp__phone__open` 被停止，无法自动安装/启动验证。若 1.0.5 仍崩溃，需要提供 logcat/tombstone 或开启手机操控权限后再定位（可能需进一步把内核原生库隔离到独立进程）；不能把“代码已改为按需加载”写成真机已通过。审计项 1-6 的代码/单测/构建证据见上一节；真机数据面继续未实测。
+
+## 2026-12-27 1.0.5 真机复测反馈与 1.0.6 修复（真机待用户复测）
+
+### 用户 1.0.5 真机反馈（小米 14 Ultra）
+- sing-box 正常；运行中切换到 Mihomo 时 App 闪退；重新打开后开启代理（Mihomo）可用，但关闭代理时闪退；Xray 内核启动失败，日志实锤：`xray: start instance: app/dns/fakedns: invalid fakeDNS setting`。
+- 结论：懒加载只把崩溃延后；单进程同时加载多个 Go runtime（libbox/libmihomo/libxray）在切换时仍崩；Mihomo stop 有 TUN fd 双关/重复 stop/遥测竞态问题；Xray FakeIP 生成格式不符合 26.9.30。
+
+### 1.0.6 修复（commit 范围见 fix/engine-isolation-1.0.6 → main）
+1. **内核进程隔离方案（评估后选用户允许的进程重启方案）**：完整「每内核独立进程 + IPC 传 TUN fd/控制指令」需要重写 VpnService/ServiceState/EngineCommands/UI 状态与日志桥，风险与改动量过大；采用用户允许的另一方案——**切内核强制重启 App 进程**：
+   - `EngineRegistry` 记录当前进程已加载的内核原生库（`loadedEngine`），同进程禁止加载第二个内核，返回明确错误；`requiresProcessRestart(target)` 供所有连接/预览路径判断。
+   - `EngineProtocolPolicy`/`ProcessRestart` + 独立 `:restart` 进程跳板 `EngineRestartActivity`：保存新 active 配置（先向用户确认 VPN 授权若需要）→ 启动独立跳板 → 旧进程停止旧服务并结束 → 跳板拉起新进程 `MainActivity`；新进程只加载目标内核，并通过私有 `auto_connect_after_restart` 标记自动恢复连接。
+   - `YuyBoxApp` 在 `:restart` 进程跳过数据库/日志/内核初始化；`MainActivity` 消费一次性标记，`MainViewModel` 在设置加载后自动 `connect()`。
+   - 运行中切内核（Settings/节点覆盖/配置变更触发 reload）与「关闭代理后再切内核连接」都走重启；`ConnectionManager.build`/预览在目标内核与已加载内核不同时跳过该进程 native 初始化，交新进程加载，避免同进程多 runtime。
+   - 注：切内核时会有一次进程重启/短暂断线并自动重连，不是无感无损热切换；真机需复测。
+2. **实时日志落盘（优先完成）**：新增 `logging/PersistentLog.kt`（`PersistentLogCore` 可 JVM 单测）：
+   - 所有经 `ServiceState.appendLogs` 的日志实时写入 `files/logs/`，**每行写入并 flush**；按天/大小（2MB）轮转，仅保留最近 3 份；重启不清空；
+   - 每次进程启动写 `===== PROCESS START pid=... version=... device=... previousLogFiles=N =====` 进程边界；导出日志（`buildLogExportText`）读取全部保留文件并带文件/进程边界，包含上一进程最后日志，便于 native 崩溃后下次启动导出；
+   - `YuyBoxApp.onCreate` 安装 `UncaughtExceptionHandler`：Java 崩溃堆栈同步写入 `[fatal]` 日志并 flush 后再交默认处理器；
+   - 内核 start/stop/reload/switch 时序日志 `EngineTrace`：service startEngine/stopEngine/switch、Mihomo/Xray 每个 native 调用前后与返回值、SingBox Libbox commandServer/startOrReloadService/closeService；native 崩溃可从最后一行定位死在哪一步；
+   - 日志页/导出说明更新；用户手动清空同时清理落盘文件；`PersistentLogCoreTest` 覆盖轮转保留 3 份、跨天、跨进程边界/崩溃堆栈导出、脱敏、清空。
+3. **冷启动恢复漏初始化**：`YuyVpnService.startEngine` 在 create 前通过 `EngineStartup.ensureForStart` 调 `EngineRegistry.ensureInitialized` 并检查 initError（之前冷启动/system 重建服务直接 create 会报「尚未初始化」）；`EngineStartupTest` 覆盖先初始化再 create 与失败原因透传。
+4. **Mihomo stop 闪退排查/修复**：
+   - 根因之一：mihomo 的 sing-tun 对传入 `file-descriptor` 用 `os.NewFile` 并在关闭时关闭该 fd；原实现把 VpnService 的 fd 直接传入，VpnService/服务层又关闭同一 fd → double-close。`mihomo-jni` 现在启动时 `syscall.Dup` 一份交给 sing-tun，原 fd 只由 Android VpnService 关闭；
+   - `MihomoEngine.stop` 用 `AtomicBoolean` 幂等，重复 stop 不再二次执行 native stop/closeTun；JNI `GoMihomoStop` 仅在 running/controller 活跃时 teardown，重复调用无操作；
+   - stop 前先取消/关闭 Clash API 流并 `cancelAndJoin` 遥测协程，再 native stop，避免 Go route handler 在 teardown 后回调/竞态；
+   - start/stop/reload 全链路 `[ENGINE][mihomo]` 时序日志（含 openTun/native start/stop 前后、返回值）。
+5. **Xray FakeIP 修复**：`XrayConfigGenerator` 的 `fakeDns` 从非法 `{"pools":[...]}` 改为 Xray 26.9.30 接受的 `ipPool`/`poolSize` 对象数组；按 queryStrategy 输出 IPv4 池 `198.18.0.0/15`（poolSize 65535）和/或 IPv6 池 `2001:2::/48`（32768），满足 poolSize 约束；新增 `golden/xray/fakeip-dns.json` 与 FakeIP IPv4-only 单测；`xray run -test` 对 FakeIP 开启 golden 与既有 chain/xhttp（关闭）全部 `Configuration OK`（官方 Xray 26.9.30 b26a91d）。
+6. **Xray 启动失败透传**：`XrayEngine` 将 native 错误分类为配置解析/FakeDNS/TUN/端口/原生等前缀（含原始错误），pinned ERROR 事件 + 服务 `serviceError` 展示完整原因（不再只有「启动失败」），并写入落盘日志；`XrayEngineTest` 既有断言通过。
+
+### 1.0.6 容器验证结果（yuybox-dev，非真机）
+- 全量单测：core-link 104 + core-config 145（含 1 个 `LinuxSmokeConfigDumpTest` 门控 skip）+ core-backup 50 + app 134 = **433 项，0 failures/0 errors，1 skipped**。
+- 三 ABI AAR：`libmihomo.aar` 重建为 41,172,108 bytes（SHA256 `6cd6b8c727110c80e1ec238763506564875205fd0fc61f30f6a8b5bfaf8cb915`；三 ABI so 40,000,360 / 37,486,852 / 42,734,952）；`libbox.aar` 85,780,246、`libxray.aar` 37,992,987 沿用。
+- 官方配置解析：Xray `fakeip-dns.json`（FakeIP 开）`Configuration OK`；`chain-two-hop.json`、`xhttp-vless-encryption.json`（FakeIP 关）均 `Configuration OK`；Mihomo `chain-two-hop.yaml`/`clash-import-ruleset.yaml`、sing-box `singbox/chain-two-hop.json` PASS；`scripts/validate-kernel-configs.sh --golden` 汇总 8 PASS/2 FAIL（2 个旧版 sing-box golden 因容器缺少 cronet 动态库 / Android rulesets 文件路径而失败，与本次改动无关；Xray 目标配置全部 PASS）。
+- 签名 Release **1.0.6 / versionCode 10006** 三 ABI APK：arm64-v8a 56,010,481 bytes（SHA256 `a83fee3fc767d1b46d6deeab1ee5adb1e965d61726a9eb12150aa684f2d6c227`）、armeabi-v7a 56,837,151 bytes（`54201ebf8f65b799f47975823f995aceb9c885413760349931e26f52b5ab5911`）、x86_64 59,992,574 bytes（`aca860ea6c224e06abcaee58ca9ab9080d10babec1a28b5fd67a509e2c2a7847`）；apksigner v2 通过；每包仅含对应 ABI 三内核 so；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.6-arm64-v8a-release.apk`。
+- 真机复测：待用户安装 1.0.6 后验证（切内核重启、Mihomo 关闭、Xray FakeIP 启动、日志落盘导出）；主线不声称真机已通过。
