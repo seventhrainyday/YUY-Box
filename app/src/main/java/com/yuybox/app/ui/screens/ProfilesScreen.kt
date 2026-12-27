@@ -711,13 +711,14 @@ private fun ProfileCard(
                         }
                     }
                 }
-                ui.nodeTraffic[profile.id]?.let { traffic ->
-                    Text(
-                        "↑ ${YuyNotifications.formatBytes(traffic.uploadTotal)} ↓ ${YuyNotifications.formatBytes(traffic.downloadTotal)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                val nodeTraffic = ui.nodeTraffic[profile.id]
+                Text(
+                    nodeTraffic?.let {
+                        "↑ ${YuyNotifications.formatBytes(it.uploadTotal)} ↓ ${YuyNotifications.formatBytes(it.downloadTotal)}"
+                    } ?: "—",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

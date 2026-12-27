@@ -944,6 +944,8 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     private suspend fun cleanupSession() {
+        trafficSplitTracker.reset()
+        ServiceState.trafficSplit.value = TrafficSplit()
         reloadDebounceJob?.cancel()
         reloadDebounceJob = null
         stopEngineInternal()
