@@ -29,6 +29,8 @@ object GeoDataProvisioner {
             val filesDir = context.filesDir
             val mihomoDir = File(filesDir, "mihomo")
             val marker = File(filesDir, ".geodata-version")
+            val xrayGeoSite = File(filesDir, "geosite.dat")
+            val xrayGeoIp = File(filesDir, "geoip.dat")
             val targets = listOf(
                 File(filesDir, "geosite.dat"),
                 File(filesDir, "geoip.dat"),
@@ -46,8 +48,6 @@ object GeoDataProvisioner {
                 return
             }
             val assets = context.assets
-            val xrayGeoSite = File(filesDir, "geosite.dat")
-            val xrayGeoIp = File(filesDir, "geoip.dat")
             try {
                 copyAssetAtomically(assets, GEOSITE_ASSET, xrayGeoSite)
                 copyAssetAtomically(assets, GEOIP_ASSET, xrayGeoIp)

@@ -461,8 +461,8 @@ class XrayEngine(
                         repeat(4) {
                             readNewLines(File(dir, "xray-access.log"), accessOffset, now, EngineLogLevel.INFO, entries) { accessOffset = it }
                             readNewLines(File(dir, "xray-error.log"), errorOffset, now, EngineLogLevel.WARN, entries) { errorOffset = it }
-                            rotateIfNeeded(File(dir, "xray-access.log")) { accessOffset == it } { accessOffset = 0L }
-                            rotateIfNeeded(File(dir, "xray-error.log")) { errorOffset == it } { errorOffset = 0L }
+                            rotateIfNeeded(File(dir, "xray-access.log"), accessOffset) { accessOffset = it }
+                            rotateIfNeeded(File(dir, "xray-error.log"), errorOffset) { errorOffset = it }
                         }
                     }
                 } catch (_: Throwable) {
@@ -488,13 +488,13 @@ class XrayEngine(
     }
 
     /** 仅当该文件已完整消费（offset == length）且超过上限时，原地截断并重置 offset；不丢未消费的完整行。 */
-    private inline fun rotateIfNeeded(file: File, consumedAll: (Long) -> Boolean, resetOffset: () -> Unit) {
+    private fun rotateIfNeeded(file: File, offset: Long, resetOffset: (Long) -> Unit) {
         if (!file.isFile) return
         val length = file.length()
-        if (length <= MAX_SOURCE_LOG_BYTES || !consumedAll(length)) return
+        if (length <= MAX_SOURCE_LOG_BYTES || offset != length) return
         runCatching {
             RandomAccessFile(file, "rw").use { it.setLength(0) }
-            resetOffset()
+            resetOffset(0L)
         }
     }
 
