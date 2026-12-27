@@ -42,4 +42,16 @@ object EngineSwitchGuardPolicy {
     /** 失败决策后是否继续保持 defer：只有「保留现有 TUN 阻断」需要保持到用户停止或重试成功。 */
     fun failureKeepsDeferredTunClose(outcome: FailureOutcome): Boolean =
         outcome == FailureOutcome.BLOCKED_BY_EXISTING_TUN
+
+    /** 跳板 Activity 必须写出 ready marker 才能确认已拉起；未确认时绝不杀旧进程。 */
+    fun shouldKillOldProcess(trampolineReady: Boolean): Boolean = trampolineReady
+
+    /** onRevoke 发生在守卫接管/守卫存活期间时，UI 必须显示阻断/失败，绝不显示已连接。 */
+    fun onRevokeDuringGuard(guardBlocking: Boolean, guardAlive: Boolean): RevokeOutcome = when {
+        guardBlocking -> RevokeOutcome.KEEP_BLOCKED
+        guardAlive -> RevokeOutcome.FAILED_NOT_CONNECTED
+        else -> RevokeOutcome.NORMAL_REVOKE
+    }
+
+    enum class RevokeOutcome { KEEP_BLOCKED, FAILED_NOT_CONNECTED, NORMAL_REVOKE }
 }

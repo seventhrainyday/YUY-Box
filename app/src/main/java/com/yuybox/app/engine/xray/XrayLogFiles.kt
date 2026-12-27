@@ -17,20 +17,31 @@ import java.io.RandomAccessFile
 internal object XrayLogFiles {
     const val MAX_BYTES = 1_048_576L
 
-    /** 完整消费且超限时截断并返回新 offset=0；否则原样返回 offset。 */
-    fun rotateIfNeeded(file: File, offset: Long): Long {
-        if (!file.isFile) return offset
+    data class Rotation(val offset: Long, val droppedBytes: Long = 0L)
+
+    /**
+     * 硬上限：源文件一旦超过 1 MiB，即使 tail 尚未追上也必须截断，绝不让源文件无限增长。
+     * 未消费的尾部字节作为 droppedBytes 返回，由调用方写 WARN 日志（极端突发流量下的可见丢弃）。
+     */
+    fun rotateIfNeeded(file: File, offset: Long): Rotation {
+        if (!file.isFile) return Rotation(offset)
         val length = file.length()
-        if (length <= MAX_BYTES || offset != length) return offset
+        if (length <= MAX_BYTES) return Rotation(offset)
+        val dropped = (length - offset).coerceAtLeast(0L)
         return runCatching {
             RandomAccessFile(file, "rw").use { raf ->
-                // 打开后再核对一次：检查与截断之间文件若被追加/截断，本轮放弃，下一轮再处理。
                 val currentLength = raf.length()
-                if (currentLength <= MAX_BYTES || offset != currentLength) return@use offset
+                if (currentLength <= MAX_BYTES) return@use Rotation(offset)
+                val actuallyDropped = (currentLength - offset).coerceAtLeast(0L).coerceAtMost(currentLength)
                 raf.setLength(0)
-                0L
+                Rotation(0L, actuallyDropped)
             }
-        }.getOrDefault(offset)
+        }.getOrDefault(Rotation(offset, dropped))
+    }
+
+    fun clearAll(filesDir: File) {
+        clear(File(filesDir, "xray-access.log"))
+        clear(File(filesDir, "xray-error.log"))
     }
 
     fun clear(file: File) {

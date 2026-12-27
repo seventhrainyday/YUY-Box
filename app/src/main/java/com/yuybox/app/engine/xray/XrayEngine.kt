@@ -502,8 +502,28 @@ class XrayEngine(
                     repeat(4) {
                         readNewLines(access, accessOffset, now, EngineLogLevel.INFO, entries) { accessOffset = it }
                         readNewLines(error, errorOffset, now, EngineLogLevel.WARN, entries) { errorOffset = it }
-                        accessOffset = XrayLogFiles.rotateIfNeeded(access, accessOffset)
-                        errorOffset = XrayLogFiles.rotateIfNeeded(error, errorOffset)
+                        val accessRot = XrayLogFiles.rotateIfNeeded(access, accessOffset)
+                        accessOffset = accessRot.offset
+                        if (accessRot.droppedBytes > 0L) {
+                            entries += EngineLog(
+                                level = EngineLogLevel.WARN,
+                                message = "Xray access 源日志超过 1 MiB 硬上限，已截断并丢弃未读尾部 ${accessRot.droppedBytes} bytes",
+                                seq = logSeq.incrementAndGet(),
+                                time = now,
+                                pinned = true,
+                            )
+                        }
+                        val errorRot = XrayLogFiles.rotateIfNeeded(error, errorOffset)
+                        errorOffset = errorRot.offset
+                        if (errorRot.droppedBytes > 0L) {
+                            entries += EngineLog(
+                                level = EngineLogLevel.WARN,
+                                message = "Xray error 源日志超过 1 MiB 硬上限，已截断并丢弃未读尾部 ${errorRot.droppedBytes} bytes",
+                                seq = logSeq.incrementAndGet(),
+                                time = now,
+                                pinned = true,
+                            )
+                        }
                     }
                 } catch (_: Throwable) {
                     // 日志文件可能暂时不存在/被截断：下一轮重试，不影响内核。
