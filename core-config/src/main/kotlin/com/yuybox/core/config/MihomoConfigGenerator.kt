@@ -84,6 +84,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
 
         val isDirect = settings.routeMode == RouteMode.DIRECT
         val isRule = settings.routeMode == RouteMode.RULE
+        val fakeIpActive = settings.dns.fakeIp && !isDirect
         val selectedId = request.selectedProfileId?.trim().orEmpty()
         var selectedProfile: ProxyProfile? = null
         var selectedGroup: ProxyGroup? = null
@@ -785,7 +786,6 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 policy["geosite:cn"] = directList
             }
         }
-        val fakeIpActive = dns.fakeIp && !isDirect
         if (dns.fakeIp && isDirect) {
             warn("FAKEIP_DISABLED_DIRECT", "settings.dns.fakeIp", "Mihomo 直连模式不使用 FakeIP，已改用真实 DNS（避免 FakeIP 直连失效）")
         }
