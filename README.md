@@ -67,7 +67,7 @@
 ## 1.0.8 变更摘要（代码+单测；真机待验收，不是通过记录）
 
 - **A0 Mihomo DIRECT DNS**：`bypassLan` 私有网段排除 `198.18.0.0/15`（FakeIP 段不被 DIRECT 抢走）；直连模式关闭 FakeIP、改用直连 DNS；`default-nameserver` 必须是纯 IP 的 UDP/TCP 直连 DNS 作 bootstrap（否则 `DNS_BOOTSTRAP_INVALID`）；解析代理域名固定走直连 DNS；`geo-auto-update: false`。
-- **A0 Xray FakeIP**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly: true`（未开 sniff 则告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；`fakeDns` 用 `ipPool/poolSize` 数组；fakeIP 段路由到 blackhole，记录缺失时不把假 IP 发给节点/直连。
+- **A0 Xray FakeIP**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly=false`（未开 sniff 则告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；`fakeDns` 用 `ipPool/poolSize` 数组；fakeIP 段路由到 blackhole，记录缺失时不把假 IP 发给节点/直连。
 - **A0 切内核窗口**：`:restart` 跳板用 `NEW_TASK|CLEAR_TOP|SINGLE_TOP|EXCLUDE_FROM_RECENTS` 置顶原主任务，新主 Activity 用 `CLEAR_TOP|SINGLE_TOP` 复用任务，跳板 `finish()` 而非 `finishAndRemoveTask()`（不再 `CLEAR_TASK`）。最近任务单卡片仍待真机验证，切换期间仍有短暂断网。
 - **A 守卫与失败处理**：`:guard` 不再 30 秒自动停止；8 秒后只更新通知并继续黑洞阻断，须用户重试/手动停止或新引擎替换。服务失败时先启守卫 VPN；守卫失败则保留现有 TUN 继续阻断（不关闭唯一 TUN 造成静默直连），并通过 UI 失败回调提示。旧进程退出改为 `files/restart-old.lock` 文件锁握手，替代 PID 轮询。
 - **B reload/TUN**：reload 前比较 TUN 参数指纹，MTU/IPv6/DNS/路由/分应用等变化明确拒绝 reload、要求断开重连，旧配置继续运行；`EngineReloadException(oldConfigRestored=true)` 防服务层二次 reload；`mihomo-jni` 启动时 `syscall.Dup` TUN fd 的 double-close 修复证据保留。
@@ -366,7 +366,7 @@ Repository（StateFlow，后台线程）
 ### 1.0.8 DNS / FakeIP / 切内核边界
 
 - **Mihomo DIRECT DNS**：`bypassLan` 的私有网段不包含 `198.18.0.0/15`；直连模式关闭 FakeIP（`FAKEIP_DISABLED_DIRECT`）并使用直连 DNS；`default-nameserver` 必须为纯 IP 的 UDP/TCP 直连 DNS（否则生成期 `DNS_BOOTSTRAP_INVALID`）；代理服务器域名解析固定走直连 DNS，`resolveProxyDomainsVia=REMOTE` 只对普通 DNS 生效并有 `DNS_PROXY_RESOLVE_DIRECT` 提示。
-- **Xray FakeIP**：直连模式禁用；FakeIP 启用时强制 sniffing（未开则 `FAKEIP_FORCES_SNIFF` 并自动启用）、`destOverride` 含 `fakedns`、`metadataOnly: true`；`fakeDns` 为 `ipPool/poolSize` 数组；fakeIP 段（`198.18.0.0/15`、`fc00::/18`，IPv6 开时含 `2001:2::/48`）路由到 blackhole，记录缺失时丢弃，不把假 IP 发给节点/直连。真机尚未验证。
+- **Xray FakeIP**：直连模式禁用；FakeIP 启用时强制 sniffing（未开则 `FAKEIP_FORCES_SNIFF` 并自动启用）、`destOverride` 含 `fakedns`、`metadataOnly=false`；`fakeDns` 为 `ipPool/poolSize` 数组；fakeIP 段（`198.18.0.0/15`、`fc00::/18`，IPv6 开时含 `2001:2::/48`）路由到 blackhole，记录缺失时丢弃，不把假 IP 发给节点/直连。真机尚未验证。
 - **切内核窗口**：1.0.8 改变的是任务复用、守卫持续阻断与失败处理（见上），不能据此声称“零直连窗口”。VpnService 接管/替换时序由 Android 决定，切内核仍有短暂断网；1.0.8 守卫 8 秒仅通知继续阻断，由用户重试/手动停止或新引擎替换。
 
 ## 已知限制

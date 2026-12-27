@@ -264,7 +264,7 @@
 ### 1.0.8 修复摘要
 
 - **A0 Mihomo DIRECT DNS**：`bypassLan` 排除 `198.18.0.0/15`；直连模式关闭 FakeIP、改用直连 DNS；`default-nameserver` 必须为纯 IP UDP/TCP 直连 DNS 作 bootstrap（否则 `DNS_BOOTSTRAP_INVALID`）；代理域名 DNS 固定直连；`geo-auto-update: false`。
-- **A0 Xray FakeIP**：直连禁用并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制启用 sniffing、`destOverride` 含 `fakedns`、`metadataOnly: true`（否则 `FAKEIP_FORCES_SNIFF` 并自动启用）；`fakeDns` 使用 `ipPool/poolSize` 数组；路由把 FakeIP 段指向 blackhole，记录缺失不把假 IP 发给节点/直连。
+- **A0 Xray FakeIP**：直连禁用并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制启用 sniffing、`destOverride` 含 `fakedns`、`metadataOnly=false`（否则 `FAKEIP_FORCES_SNIFF` 并自动启用）；`fakeDns` 使用 `ipPool/poolSize` 数组；路由把 FakeIP 段指向 blackhole，记录缺失不把假 IP 发给节点/直连。
 - **A0 切内核窗口**：跳板以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP|EXCLUDE_FROM_RECENTS` 进入原主任务；新主 Activity 以 `CLEAR_TOP|SINGLE_TOP` 复用任务；跳板 `finish()` 而非 `finishAndRemoveTask()`，不再 `CLEAR_TASK`。最近任务单卡片仍待真机确认。
 - **A 守卫/失败处理**：`:guard` 8 秒后只更新通知继续黑洞阻断，**不再 30 秒自动停止**；服务启动失败先启守卫 VPN，守卫失败保留现有 TUN 继续阻断；旧进程退出用 `files/restart-old.lock` 文件锁握手，跳板拿到锁才拉起新进程；`ProcessRestart` 失败通过 `onFailure` 回传 UI（`actionError`），守卫已就绪时绝不停止守卫。
 - **B reload/TUN**：reload 前比较 `TunRequest.tunFingerprint()`，TUN 参数变化明确拒绝并要求重连；`EngineReloadException(oldConfigRestored=true)` 防服务层二次 reload；`mihomo-jni` 的 `syscall.Dup` TUN fd 证据保留（原 fd 仍由 VpnService 单次关闭）。

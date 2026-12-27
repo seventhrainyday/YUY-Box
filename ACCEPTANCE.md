@@ -307,7 +307,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | 1. 冷启动 | 强制停止应用后打开并连接；保持 60 秒不改配置；导出日志 | 有 `===== PROCESS START pid=` 与 `engine=<wire> version=<version>`；有 `tunnel started: tun=`；60 秒内无重复 `reload requested`/`sing-box reload finished` 风暴；**无 `invalid fakeDNS setting`、无 `get default log level: invalid argument`**（详见补充项） |
 | 2. 绕过大陆 开/关 | 规则模式先开 bypassCn 连接，再关 bypassCn 重载；分别访问国内直连目标与国外代理目标；查看配置预览 | 开启时配置预览/命中日志出现 `geosite:cn`/`GEOSITE,cn`/`GEOIP,cn` 与 `bypass-cn` 语义；关闭后不再生成这些绕过规则；大陆流量直连、国外流量走节点；无回退直连 |
 | 3. 国内直连 / 国外代理 | 开启 bypassCn，分别用国内直连域名和国外域名对比出口 IP（ipwho.is/受控探测）；记录日志出站 | 国内目标出口=本地直连、国外目标出口=节点；规则命中/出站行可定位；配置预览没有把 FakeIP 或国内域名误送代理 |
-| 4. DNS 不泄漏 | 开启 FakeIP 与 bypassCn，访问国外域名与国内域名；导出日志与配置预览 | 国外域名经代理 DNS/按配置，国内域名走直连 DNS；直接域名 DNS 不出现走代理泄漏；Mihomo 无 `DNS_BOOTSTRAP_INVALID`，`default-nameserver` 为纯 IP UDP/TCP；Xray FakeIP 配置有 `sniffing`、`metadataOnly: true`；出现 `route(dns-fakeip)` 属正常，缺失 FakeIP 不应把 `198.18/2001:2` 发给节点 |
+| 4. DNS 不泄漏 | 开启 FakeIP 与 bypassCn，访问国外域名与国内域名；导出日志与配置预览 | 国外域名经代理 DNS/按配置，国内域名走直连 DNS；直接域名 DNS 不出现走代理泄漏；Mihomo 无 `DNS_BOOTSTRAP_INVALID`，`default-nameserver` 为纯 IP UDP/TCP；Xray FakeIP 配置有 `sniffing`、`metadataOnly=false`；出现 `route(dns-fakeip)` 属正常，缺失 FakeIP 不应把 `198.18/2001:2` 发给节点 |
 | 5. UDP | 经 VPN 做 QUIC/HTTP3 或 DNS over UDP 探测；导出日志 | UDP 转发/直连成功；有对应 UDP 入站与出站日志；Xray 原生 `tun` inbound 路径下仍可用 |
 | 6. 按应用路由 | 按内核能力配置 PACKAGE/UID 或 PROCESS-NAME 规则；用命中/未命中 App 访问并对比；Xray 额外测试“不支持组合” | sing-box 日志 `found package name`/命中出站正确；Mihomo UID 生效、PACKAGE 近似标注 PARTIAL；**Xray 生成期明确报错 `UNSUPPORTED_RULE`（PACKAGE/UID），不启动、不回退直连**；若 `procfs` 回退未命中，应记录“能力未证实”，不得写成通过 |
 
@@ -333,11 +333,11 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | E-RELOAD | 同内核 reload | 保持连接切路由模式/规则/DNS（TUN 参数不变）触发 reload；记录隧道/流量/日志 | `reload requested: source=ACTION_RELOAD`、`reload finished: source=ACTION_RELOAD, tunnel=(tun...)`；TUN 保持、会话流量连续、无 reload 自激/日志重复；Mihomo reload 期间不出现本机直连出口 | 待用户真机验收 |
 | E-STOP | 停止代理 | 三内核各连接后手动停止，再重新连接；查看通知/最近任务/日志 | 状态 `STOPPED`、TUN/守卫/前台通知释放、无闪退；无残留 `guard` 阻断；再次连接可恢复且不使用旧 TUN | 待用户真机验收 |
 | B-FP | TUN 参数变化明确拒绝 reload | 保持 VPN 连接，修改 MTU、IPv6 模式、分应用或 DNS 后触发 reload | 日志/UI 出现 `TUN 参数已变化...本次 reload 已拒绝，旧配置继续运行。请断开后重新连接以重建 TUN`；旧连接仍可用；**无第二轮 reload**；断开重连后新参数生效 | 待用户真机验收 |
-| XR-ACCEPT | Xray 启动/access 日志 | 用 Xray 连接并访问受控目标，导出日志 | 无 `invalid fakeDNS setting`；access tail 出现 `accepted` 或 `[tun-in >>` 路由/连接行；stats 流量增长；FakeIP 开时配置含 `metadataOnly: true` | 待用户真机验收 |
+| XR-ACCEPT | Xray 启动/access 日志 | 用 Xray 连接并访问受控目标，导出日志 | 无 `invalid fakeDNS setting`；access tail 出现 `accepted` 或 `[tun-in >>` 路由/连接行；stats 流量增长；FakeIP 开时配置含 `metadataOnly=false` | 待用户真机验收 |
 | SB-NOINVAL | sing-box 控制通道零 `invalid argument` | sing-box 连续 3 次冷启动 + 2 次 reload，导出日志 | `get default log level: invalid argument` 出现 0 次；`context canceled` 不再触发重新连接/重复 reload；每次启动 `tunnel started` 合理出现，无 reload 风暴 | 待用户真机验收 |
 | GEO-OFFLINE | 断网/飞行模式无 geodata 下载 | 飞行模式下（或阻断网络）冷启动/重载 Mihomo/Xray 并开 bypassCn；另检查配置预览 | 不尝试在线下载 geodata；首次日志 `[geodata] provisioned offline geodata`，后续不再需要下载；配置含 `geo-auto-update: false`；若资产损坏则 `[geodata] failed to provision bundled geodata` 并拒绝启动、不静默直连 | 待用户真机验收 |
 | GEO-WRONG | geodata 损坏 fail-closed | 在开发构建/受控环境篡改 `files/geosite.dat` 后启动 | 日志 `离线 geodata SHA256 校验失败：...拒绝以损坏数据启动...`；Mihomo/Xray 不启动；不得回退直连 | 待用户真机验收 |
-| XR-FAKEIP | Xray FakeIP 与缺失记录 | 开启 FakeIP 连续连接；再切到其他内核/重启后观察旧 fakeIP 域名访问；导出日志 | 配置：`fakeDns` 的 `ipPool/poolSize`、sniffing、`metadataOnly: true`、fakeIP 段 blackhole；缺记录日志限频（5 秒）且不把假 IP 发给节点/直连；无 `invalid fakeDNS setting`；**未证实项不得写通过** | 待用户真机验收 |
+| XR-FAKEIP | Xray FakeIP 与缺失记录 | 开启 FakeIP 连续连接；再切到其他内核/重启后观察旧 fakeIP 域名访问；导出日志 | 配置：`fakeDns` 的 `ipPool/poolSize`、sniffing、`metadataOnly=false`、fakeIP 段 blackhole；缺记录日志限频（5 秒）且不把假 IP 发给节点/直连；无 `invalid fakeDNS setting`；**未证实项不得写通过** | 待用户真机验收 |
 | F-PROCFS | procfs 能力未证实 | 在目标 Android 版本上启用 sing-box 按应用规则，制造 getConnectionOwnerUid 失败；观察 owner 日志与路由命中 | 有 `[owner] procfs fallback matched uid=...` 或明确未命中；按应用命中与日志一致；若 /proc 受限则记为“能力未证实/环境限制”，不得据此宣称通过 | 待用户真机验收 |
 | F-FAKEIP-X | FakeIP 跨内核限制 | FakeIP 开启下 Xray→sing-box/Mihomo 切换后访问旧域名，导出日志 | 旧 fakeIP 缺记录日志 5 秒限频（带 `suppressed=`），不静默改走错误出站、不直连；连接失败可重试；Xray 无持久化如实记录 | 待用户真机验收 |
 | G-IPV6 | IPv6 关/自动/开 | 分别在 IPv6 关、自动（在仅有 IPv4 的 Wi-Fi 与有全局 IPv6 的网络各一次）、开三档连接并导出日志/配置预览 | 关闭：`IPv6 mode=disabled by setting...AAAA queries return empty NOERROR`；自动：`IPv6 mode=auto (configured, effective=enabled 或 disabled...)`，`[ENGINE] active config prepared: ... ipv6Configured=auto ipv6Effective=...`；开启：`IPv6 mode=enabled by setting...`；TUN 地址/路由与 effective 一致 | 待用户真机验收 |

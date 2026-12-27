@@ -48,7 +48,7 @@
                     "quic",
                     "fakedns"
                 ],
-                "metadataOnly": true,
+                "metadataOnly": false,
                 "routeOnly": false
             }
         },
@@ -69,7 +69,7 @@
                     "quic",
                     "fakedns"
                 ],
-                "metadataOnly": true,
+                "metadataOnly": false,
                 "routeOnly": false
             }
         }

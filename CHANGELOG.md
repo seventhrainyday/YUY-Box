@@ -5,7 +5,7 @@
 > 状态：代码 + 单测层面；**不声称任何真机通过**。真机验收清单见 `ACCEPTANCE.md` 3.10，全部待用户真机验收。
 
 - **A0 Mihomo DIRECT DNS**：`bypassLan` 私有网段列表排除 `198.18.0.0/15`，避免 FakeIP 连接被 `DIRECT` 抢走；直连模式不启用 FakeIP、改用直连真实 DNS；`default-nameserver` 必须是纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap（不满足生成期报 `DNS_BOOTSTRAP_INVALID`）；解析代理服务器域名固定走直连 DNS；配置固定 `geo-auto-update: false`，离线 geodata 不自动在线更新。
-- **A0 Xray FakeIP 边界**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；启用 FakeIP 时强制开启 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly: true`（未开 sniff 时告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；路由把 `198.18.0.0/15`、`fc00::/18`（IPv6 开启时另含 `2001:2::/48`）指向 blackhole，fakeIP 记录缺失时黑洞丢弃，绝不把假 IP 发给节点或直连。
+- **A0 Xray FakeIP 边界**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；启用 FakeIP 时强制开启 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly=false`（未开 sniff 时告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；路由把 `198.18.0.0/15`、`fc00::/18`（IPv6 开启时另含 `2001:2::/48`）指向 blackhole，fakeIP 记录缺失时黑洞丢弃，绝不把假 IP 发给节点或直连。
 - **A0 切内核窗口**：`:restart` 跳板以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 置顶到原主任务并 `finish()`（不再使用 `finishAndRemoveTask()` / `CLEAR_TASK`）；新进程 `MainActivity` 以 `CLEAR_TOP|SINGLE_TOP` 复用原任务。切换期间仍有短暂断网，最近任务是否只剩一张卡片待真机验证。
 - **A 守卫与失败处理**：`:guard` 不再 30 秒自动停止；8 秒未被新引擎接替时只更新通知并继续黑洞阻断，由用户重试/手动停止或新 VPN 替换。服务启动失败时先尝试建立守卫 VPN；守卫失败则保留现有 TUN 继续阻断（不关闭唯一 TUN 造成静默直连），拒绝时通过 UI 失败回调显示原因。旧进程退出改为文件锁握手（`files/restart-old.lock`），跳板拿到锁才启动新进程，替代 PID 轮询。
 - **B reload/TUN 安全**：reload 前比较 TUN 参数指纹（MTU/IPv6/DNS/路由/分应用/excludeSelf 等），参数变化明确拒绝并要求断开重连，绝不静默复用旧 TUN；`EngineReloadException(oldConfigRestored=true)` 让服务层不再执行第二轮 reload；保留 `mihomo-jni` 启动时 `syscall.Dup` TUN fd 的 double-close 修复证据。

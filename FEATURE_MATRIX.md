@@ -84,7 +84,7 @@
 
 | 能力 | sing-box | Mihomo | Xray |
 |---|---|---|---|
-| FakeIP | ✅ dns fakeip | ✅ enhanced-mode: fake-ip | ✅ fakeDns + sniffing destOverride fakedns+others（**需 sniffing；1.0.8 生成器强制 `metadataOnly: true`，缺失 fakeIP 走 blackhole；真机未验证**） |
+| FakeIP | ✅ dns fakeip | ✅ enhanced-mode: fake-ip | ✅ fakeDns + sniffing destOverride fakedns+others（**需 sniffing；1.0.8 生成器强制 `metadataOnly=false`，缺失 fakeIP 走 blackhole；真机未验证**） |
 | 按应用 VPN 白名单/黑名单 | ✅ VpnService 层，与内核无关 | ✅ VpnService 层，与内核无关 | ✅ VpnService 层，与内核无关 |
 | 路由规则 PACKAGE | ✅ | 🟡 PROCESS-NAME 近似 | ❌（分应用只能走 VpnService 层） |
 | 路由规则 UID | ✅ | ✅ | ❌ |
@@ -127,7 +127,7 @@
 > 1.0.7 已支持的 GEOSITE/GEOIP（Mihomo/Xray 离线 geodata、sing-box `.srs`）与三核 bypassCn 语义保持不变；本节只追加 1.0.8 的限制，不把未验证项写成通过。
 
 - **Mihomo DIRECT DNS**：`bypassLan` 私有网段不包含 `198.18.0.0/15`（FakeIP 段不得被 DIRECT 抢走）；直连模式不启用 FakeIP、改用直连 DNS；`default-nameserver` 必须是纯 IP 的 UDP/TCP 直连 DNS，否则生成期 `DNS_BOOTSTRAP_INVALID`；代理服务器域名解析固定走直连 DNS（`DNS_PROXY_RESOLVE_DIRECT` 提示）。配置固定 `geo-auto-update: false`，`.dat` 随包离线、运行时不下载，仍以真机断网验证为准。
-- **Xray FakeIP**：直连模式禁用并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制 sniffing、`destOverride` 含 `fakedns`、`metadataOnly: true`（未开 sniff 会自动启用并告警 `FAKEIP_FORCES_SNIFF`）；fakeIP 段路由到 blackhole，记录缺失不发给节点/直连。**Xray FakeIP 的 sniffing 前提、metadataOnly 行为与真机数据面均未在真机验证**；`ipPool/poolSize` 只是配置与官方解析层面证据。
+- **Xray FakeIP**：直连模式禁用并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制 sniffing、`destOverride` 含 `fakedns`、`metadataOnly=false`（未开 sniff 会自动启用并告警 `FAKEIP_FORCES_SNIFF`）；fakeIP 段路由到 blackhole，记录缺失不发给节点/直连。**Xray FakeIP 的 sniffing 前提、metadataOnly 行为与真机数据面均未在真机验证**；`ipPool/poolSize` 只是配置与官方解析层面证据。
 - **procfs 进程归属**：`ProcFsSocketOwner` 最多 4 次/秒全扫、5 秒查询缓存、日志 5 秒限频；现代 Android 可能限制 `/proc/net` 与其他进程 fd 读取，**该回退是否真正可用未在真机证实**。sing-box PACKAGE/UID 的真机命中仍以旧 v1.0.1 日志为历史证据，1.0.8 未重新验证。
 - **FakeIP 跨内核限制**：sing-box/Mihomo 有各自的持久化 FakeIP 缓存，Xray `fakeDns` 无持久化字段；跨内核切换后旧 FakeIP 映射可能缺失，缺失日志 5 秒限频，内核按丢弃/失败处理而不静默改走错误出站。真机未验证。
 - **守卫 VPN**：1.0.8 不再 30 秒自动停止；8 秒仅通知并持续阻断，直到用户重试/手动停止或新引擎替换。即使如此，VpnService 接管/替换时序由 Android 决定，**不能声称零直连窗口**；守卫失败、服务启动失败保留 TUN 等分支需真机验证。
@@ -402,7 +402,7 @@
 | S15 | 1.0.7 绕过大陆（A 项） | 完成（代码+golden+官方解析；真机未实测） | sing-box 保持 geosite-cn/geoip-cn .srs 直连；Mihomo 生成 GEOSITE,cn,DIRECT + GEOIP,cn,DIRECT,no-resolve + geodata-mode:true + 国内域名 DNS 直连/fake-ip-filter；Xray 生成 geosite:cn/geoip:cn → direct + 国内域名 DNS 走直连；随包离线 geodata（Xray v26.9.30 geosite.dat/geoip.dat，校验 SHA256，脚本 fetch-geodata.sh）；三核 golden `golden/{singbox,mihomo,xray}/bypass-cn.*`；官方二进制校验通过 |
 | S16 | 1.0.7 日志/可观测性/切换防泄漏/生命周期（C-H 项） | 完成（代码+单测/golden；真机未实测） | 持久化日志 + 进程边界 + UncaughtExceptionHandler + 时序日志；Xray access/error 日志接入 + 流量 stats；sing-box CommandClient 生命周期收敛；procfs owner 回退/connection refused 分类；IPv6 模式显式日志；Mihomo reload 保留 TUN fd + 切内核守卫 VPN/进程重启/Wait + 单最近任务卡片**目标**（1.0.8 已改 `finish()` 与持续阻断，待真机验证） |
 | S17 | 1.0.8 Mihomo DIRECT DNS（A0） | 代码+单测；真机待验收 | `bypassLan` 排除 `198.18.0.0/15`；直连模式关闭 FakeIP、用直连 DNS；`default-nameserver` 纯 IP UDP/TCP 校验（`DNS_BOOTSTRAP_INVALID`）；代理域名解析走直连 DNS；`geo-auto-update: false`；`store-selected: false`（组内选择回退提示） |
-| S18 | 1.0.8 Xray FakeIP 边界（A0） | 代码+单测/golden；真机待验收 | 直连禁用（`FAKEIP_DISABLED_DIRECT`）；FakeIP 强制 sniffing/`metadataOnly`（`FAKEIP_FORCES_SNIFF`）；fakeIP 段 blackhole，缺失记录不发给节点/直连；IPv4 `198.18.0.0/15` + IPv6 `2001:2::/48` 池；**真机与记录缺失路径未验证** |
+| S18 | 1.0.8 Xray FakeIP 边界（A0） | 代码+单测/golden；真机待验收 | 直连禁用（`FAKEIP_DISABLED_DIRECT`）；FakeIP 强制 sniffing/`metadataOnly=false`（`FAKEIP_FORCES_SNIFF`）；fakeIP 段 blackhole，缺失记录不发给节点/直连；IPv4 `198.18.0.0/15` + IPv6 `2001:2::/48` 池；**真机与记录缺失路径未验证** |
 | S19 | 1.0.8 切内核窗口/守卫持续阻断（A0/A） | 代码+单测；真机待验收 | 跳板 `NEW_TASK\|CLEAR_TOP\|SINGLE_TOP\|EXCLUDE_FROM_RECENTS` + 主 Activity `CLEAR_TOP\|SINGLE_TOP` + `finish()`；守卫 8 秒仅通知不自动停止；失败先守卫/保留 TUN；`restart-old.lock` 文件锁；UI `onFailure` 回调；**非零直连窗口，无真机通过证据** |
 | S20 | 1.0.8 reload/TUN 安全（B） | 代码+单测；真机待验收 | `TunRequest.tunFingerprint()` 变化明确拒绝 reload；`EngineReloadException(oldConfigRestored=true)` 防二次 reload；`mihomo-jni` `syscall.Dup` fd 证据 |
 | S21 | 1.0.8 日志/防篡改（C/D） | 代码+单测；真机待验收 | Xray access/error 1 MiB 源文件上限、完整消费后截断、清空同步；导出含历史进程/边界；geodata 每次启动 SHA-256 校验；`geo-auto-update: false`；`.gitattributes` `*.dat binary` |
