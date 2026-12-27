@@ -12,6 +12,7 @@
 ## 目录
 
 - [功能概览](#功能概览)
+- [1.0.8 变更摘要（代码+单测；真机待验收，不是通过记录）](#108-变更摘要代码单测真机待验收不是通过记录)
 - [安装](#安装)
 - [使用说明](#使用说明)
 - [构建](#构建)
@@ -55,8 +56,27 @@
 更细的逐项状态与验收证据见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md)（含三内核能力矩阵章节）与 [ACCEPTANCE.md](ACCEPTANCE.md)。
 
 > **重要声明**：三内核与链式增强的**真机数据面验收尚未执行**（`ACCEPTANCE.md` 全部数据面条目为「未实测」）。
-> 当前已验证的是代码 + 单元测试 + golden/配置解析（容器内 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug` 通过）；
+> 历史已验证的是代码 + 单元测试 + golden/配置解析（容器内 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug` 通过）；
 > 不把单测/golden/配置解析当作真机通过。
+
+> **1.0.8 状态（2026-12-27 文档审计时）**：分支 `fix/1.0.8`（HEAD `827c406`）。A0–G 修复只有代码/单测层面的说明，
+> **1.0.8 尚未在本轮重新构建/验签，也没有真机通过证据**；测试总数统一为占位符 `1.0.8_TEST_TOTAL_PLACEHOLDER`，待主代理容器运行后替换。
+> 1.0.8 用户真机验收清单见 [ACCEPTANCE.md](ACCEPTANCE.md) 3.10（18 格 + 关键修复项，全部“待用户真机验收”）。
+> 本轮文档审计的敏感行扫描、占位符清单与待填项见 [docs/1.0.8-audit-notes.md](docs/1.0.8-audit-notes.md)。
+
+## 1.0.8 变更摘要（代码+单测；真机待验收，不是通过记录）
+
+- **A0 Mihomo DIRECT DNS**：`bypassLan` 私有网段排除 `198.18.0.0/15`（FakeIP 段不被 DIRECT 抢走）；直连模式关闭 FakeIP、改用直连 DNS；`default-nameserver` 必须是纯 IP 的 UDP/TCP 直连 DNS 作 bootstrap（否则 `DNS_BOOTSTRAP_INVALID`）；解析代理域名固定走直连 DNS；`geo-auto-update: false`。
+- **A0 Xray FakeIP**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly: true`（未开 sniff 则告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；`fakeDns` 用 `ipPool/poolSize` 数组；fakeIP 段路由到 blackhole，记录缺失时不把假 IP 发给节点/直连。
+- **A0 切内核窗口**：`:restart` 跳板用 `NEW_TASK|CLEAR_TOP|SINGLE_TOP|EXCLUDE_FROM_RECENTS` 置顶原主任务，新主 Activity 用 `CLEAR_TOP|SINGLE_TOP` 复用任务，跳板 `finish()` 而非 `finishAndRemoveTask()`（不再 `CLEAR_TASK`）。最近任务单卡片仍待真机验证，切换期间仍有短暂断网。
+- **A 守卫与失败处理**：`:guard` 不再 30 秒自动停止；8 秒后只更新通知并继续黑洞阻断，须用户重试/手动停止或新引擎替换。服务失败时先启守卫 VPN；守卫失败则保留现有 TUN 继续阻断（不关闭唯一 TUN 造成静默直连），并通过 UI 失败回调提示。旧进程退出改为 `files/restart-old.lock` 文件锁握手，替代 PID 轮询。
+- **B reload/TUN**：reload 前比较 TUN 参数指纹，MTU/IPv6/DNS/路由/分应用等变化明确拒绝 reload、要求断开重连，旧配置继续运行；`EngineReloadException(oldConfigRestored=true)` 防服务层二次 reload；`mihomo-jni` 启动时 `syscall.Dup` TUN fd 的 double-close 修复证据保留。
+- **C 日志**：Xray access/error 源文件单文件上限 1 MiB（合计最多 2 MiB），完整消费后才原地截断；清空日志同步清源文件；导出含历史进程日志与 `LOG FILE` 边界并脱敏（导出的是已 tail 入应用日志的行，不是源文件原文）。应用 `files/logs/` 仍为 2 MiB/份、按天/大小轮转、保留 3 份。
+- **D 防篡改/离线更新**：离线 geodata 每次启动前校验 SHA-256（随包资产与解压目标），损坏/缺失拒绝启动；Mihomo `geo-auto-update: false`；`.gitattributes` 将 `*.dat` 标为 binary。
+- **E GLOBAL 根因**：1.0.6 首启显示 GLOBAL 是当时设置为 global 的预期行为，不是 Mihomo 选错出站；保留显式 GLOBAL 组与 `PUT /proxies/GLOBAL`。`store-selected: false` 使 Mihomo 组内手动选择在 reload/重启后回到配置顺序首节点，UI 已提示。
+- **F procfs/边界**：procfs 回退最多 4 次/秒全扫、查询缓存 5 秒、命中日志 5 秒限频；现代 Android 的 `/proc` 可读性受限，**能力未在真机证实**。跨内核（尤其 Xray 无持久化）FakeIP 记录可能缺失，日志限频，不静默改错出站。
+- **G IPv6 自动**：关闭/自动/开启三档日志明确；自动模式按当前网络是否有全局 IPv6 解析为 enabled/disabled，configured/effective 固化到 active meta，服务按 effective 构建配置与 TUN。
+- 版本 `1.0.8`；同签名、versionCode 递增，**1.0.8 覆盖安装未真机验证**（1.0.6/1.0.7 同样未验证覆盖安装）。
 
 ## 安装
 
@@ -281,21 +301,21 @@ Repository（StateFlow，后台线程）
 ./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 ```
 
-| 模块 | 数量（2026-12-27 容器） | 覆盖 |
+| 模块 | 数量（1.0.8 待主代理填） | 覆盖 |
 |---|---:|---|
-| core-link | 104 | 逐协议链接解析/生成、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo、链式订阅回填/重映射等 |
-| core-config | 136 | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest` 38 项）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
-| core-backup | 50 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
-| app | 120 | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
-| **合计** | **433** | 2026-12-27 yuybox-dev 容器 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 全部通过（failures/errors/skipped 均为 0）；`./gradlew :app:assembleDebug` 通过 |
+| core-link | `1.0.8_TEST_TOTAL_PLACEHOLDER` | 逐协议链接解析/生成、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo、链式订阅回填/重映射等 |
+| core-config | `1.0.8_TEST_TOTAL_PLACEHOLDER` | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest`）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
+| core-backup | `1.0.8_TEST_TOTAL_PLACEHOLDER` | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
+| app | `1.0.8_TEST_TOTAL_PLACEHOLDER` | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
+| **合计** | **`1.0.8_TEST_TOTAL_PLACEHOLDER`** | 1.0.8 真实测试数未在本次文档审计中运行（旧测试数字已清除）；待主代理在 yuybox-dev 容器执行 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 后替换；历史记录见 `evidence/2026-12-27/build-and-validation.md` |
 
-> 记录来源：`evidence/2026-12-27/build-and-validation.md`；**具体数字仍以 CI 日志为准**（发版/后续合并后可能变化）。
+> 记录来源：`evidence/2026-12-27/build-and-validation.md`；**具体数字仍以主代理容器/CI 日志为准**（发版/后续合并后可能变化）；1.0.8 不得沿用旧版本测试数。
 > 注意：这些是单测/编译证据，不是真机数据面验收；真机证据见 `ACCEPTANCE.md`（当前全部未实测）。
 
 ### 三内核 golden、配置解析与构建证据
 
 - **已生成并提交的三内核 golden**：`core-config/src/test/resources/golden/{singbox/chain-two-hop.json, mihomo/chain-two-hop.yaml, mihomo/clash-import-ruleset.yaml, xray/chain-two-hop.json, xray/xhttp-vless-encryption.json}`；旧 sing-box golden 仍由 `ConfigGeneratorTest` 覆盖，`EngineGoldenTest.goldenSingboxReusesLegacyGolden` 验证 `EngineConfigs` 新旧入口输出逐字节一致。`EngineGoldenTest` 在容器内通过（C/D/A 生成器合并后已无待生成项）。
-- **生成器**：`MihomoConfigGenerator`（YAML，链式 `dialer-proxy`、规则映射、DNS/FakeIP/TUN 占位）与 `XrayConfigGenerator`（JSON，XHTTP/VLESS Encryption/REALITY、`sockopt.dialerProxy`、原生 TUN `tun-in`）已合并；`EngineCapabilities` 矩阵校验（38 单测）已合并。
+- **生成器**：`MihomoConfigGenerator`（YAML，链式 `dialer-proxy`、规则映射、DNS/FakeIP/TUN 占位）与 `XrayConfigGenerator`（JSON，XHTTP/VLESS Encryption/REALITY、`sockopt.dialerProxy`、原生 TUN `tun-in`）已合并；`EngineCapabilities` 矩阵校验（矩阵单测，数量以 1.0.8 测试结果为准）已合并。
 - **官方二进制配置解析校验（`scripts/validate-kernel-configs.sh`）**：脚本已提供（`sing-box check -c` / `mihomo -t -f` / `xray run -test -c`，缺失二进制明确 SKIP 且退出码非 0）。
   **开发容器已执行**（非真机）：`sing-box check` 对 `singbox/chain-two-hop.json` 通过；`xray run -test` 对 `xray/chain-two-hop.json` 与 `xray/xhttp-vless-encryption.json` 均 `Configuration OK`（Xray 26.9.30 b26a91d）；`mihomo -t` 对 `mihomo/chain-two-hop.yaml` 与 `mihomo/clash-import-ruleset.yaml` 均 `test is successful`（v1.19.0，含 GeoSite/MMDB）。**这只能证明配置可被官方二进制解析，不是连通性/真机通过**；脚本报告文件尚待归档到 `evidence/<run-id>/kernel-config-validate.txt`。详见 `evidence/2026-12-27/build-and-validation.md`。
 - **AAR 构建（yuybox-dev 容器，三 ABI 全部成功）**：
@@ -304,21 +324,22 @@ Repository（StateFlow，后台线程）
   - `libxray.aar` 37,992,987 bytes，SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三个 ABI 的 `libxray.so` 分别为 35,873,200 / 34,720,576 / 38,287,376 bytes。
 - **APK 构建（yuybox-dev 容器，非真机）**：
   - Debug 分包：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so`；
-  - **当前签名 Release 1.0.7 / versionCode 10007** 分包（含随包 geodata）：arm64-v8a 63,348,611 bytes（SHA256 `fb07cd4287851632ac100bf81e3b4172057be34c91b418fc002f125d4de1dd05`）、armeabi-v7a 64,175,281 bytes（SHA256 `4dd1f23c60ed868d1c6abaedad6165b8fcdcee3943350ca4e3de7a1c93a04fa5`）、x86_64 67,330,704 bytes（SHA256 `d568a14eb44fce92673fde356f17447d6405fce9bbee39b64ec7deed74b4440e`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`（并含 assets/geodata/geosite.dat + geoip.dat）；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.7-arm64-v8a-release.apk`。
-  - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行。**
+  - **1.0.8 Release APK（待主代理构建/填写）**：本轮文档审计未构建、未验签；版本名代码默认 `1.0.8`，versionCode 以 tag/Versioning 为准（预计 `10008`）；各 ABI 大小/SHA-256/手机路径待填（`1.0.8_APK_SHA256_PLACEHOLDER`、`1.0.8_APK_PATH_PLACEHOLDER`）。**1.0.8 APK 尚未在真机安装/运行。**
+  - **历史 1.0.7 / versionCode 10007** 签名 Release 分包（含随包 geodata）：arm64-v8a 63,348,611 bytes、armeabi-v7a 64,175,281 bytes、x86_64 67,330,704 bytes；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`（并含 assets/geodata/geosite.dat + geoip.dat）；历史 arm64 包位于 `/sdcard/Download/DSH-Go/YUY-Box-1.0.7-arm64-v8a-release.apk`。
+  - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行；1.0.6/1.0.7/1.0.8 仅同签名、versionCode 递增，覆盖安装未真机验证。**
 - **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。
-- 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测 433、AAR/APK、官方解析、阻塞原因）。
+- 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测 `1.0.8_TEST_TOTAL_PLACEHOLDER`、AAR/APK、官方解析、阻塞原因、1.0.8 审计）。
 
 ### 真机验证（历史：Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 sing-box）
 
 - 覆盖安装签名 Release APK（v1.0.0 → v1.0.1，数据保留）。
 - 直连模式静置 60 秒（v1.0.1，导出日志 21:34:13–21:36:52）：`sing-box started: source=ACTION_START` 仅 1 次、`tun interface registered: tun0`、`tunnel started: tun=tun0`、无 reload、无 tun1；508 条 TUN inbound、799 条进程命中；浏览器打开 example.com 正常。
-- 规则模式走「日本大阪」VLESS：浏览器 `ipwho.is` 返回出口 `103.204.172.80`；日志 430 条 TUN inbound、691 条进程命中、68 条 `outbound/vless`、362 条 `outbound/direct`。
+- 规则模式走「日本大阪」VLESS：浏览器 `ipwho.is` 返回节点出口（公网出口 IP 已脱敏，不复述）；日志 430 条 TUN inbound、691 条进程命中、68 条 `outbound/vless`、362 条 `outbound/direct`。
 - 切模式触发 reload：日志 `reload requested: source=ACTION_RELOAD`、`sing-box reload finished: source=ACTION_RELOAD, tunnel=(tun1)`，隧道保持、计时与流量连续。
 - FakeIP 开启后日志出现 `route(dns-fakeip)`、`198.18.0.2`、`found fakeip domain: ...`。
 - 第三方 App 广播与 detour 失效真机验证未完成（工具/环境限制），仅有清单与配置生成单测覆盖，详见 `PROGRESS.md`。
 - **以上均为三内核改造之前的 sing-box 历史证据，不适用于三内核/链式新数据面。**
-- **三内核与链式增强的真机数据面尚未执行**：三内核 × 三模式 × IP/TCP/UDP/DNS、两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集、运行中切内核、三内核分应用/FakeIP/绕过局域网、新包覆盖安装、三内核版本展示/日志头等，见 [ACCEPTANCE.md](ACCEPTANCE.md)（当前全部“未实测”）。阻塞原因：手机无障碍“DSH 手机操控”未开启、`mcp__phone__android_shell` disabled、`mcp__phone__open` 被停止，无法自动安装/操作新 APK；无 Redroid；开发容器无真实代理服务端（尤其 XHTTP/VLESS Encryption/REALITY 与两跳链式服务端）。arm64 Release APK 已复制到手机 `/sdcard/Download/DSH-Go/`，但尚未安装/执行真机数据面。
+- **三内核与链式增强的真机数据面尚未执行**：三内核 × 三模式 × IP/TCP/UDP/DNS、两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集、运行中切内核、三内核分应用/FakeIP/绕过局域网、新包覆盖安装、三内核版本展示/日志头等，见 [ACCEPTANCE.md](ACCEPTANCE.md)（当前全部“未实测”）。阻塞原因：手机无障碍“DSH 手机操控”未开启、`mcp__phone__android_shell` disabled、`mcp__phone__open` 被停止，无法自动安装/操作新 APK；无 Redroid；开发容器无真实代理服务端（尤其 XHTTP/VLESS Encryption/REALITY 与两跳链式服务端）。1.0.7 历史 arm64 Release APK 已复制到手机 `/sdcard/Download/DSH-Go/`，但尚未安装/执行真机数据面；**1.0.8 APK 尚未构建/复制，也没有任何 1.0.8 真机通过证据**。
 
 ## 发版检查清单
 
@@ -340,34 +361,40 @@ Repository（StateFlow，后台线程）
 | 默认出站 | 最后 `MATCH` → 选中出站/组 | 最后 `MATCH` → 选中出站（规则模式）；`GLOBAL` 模式显式 GLOBAL 组首项即选中节点 | 最后 `network: tcp,udp` → 选中出站/balancer |
 | geodata / 规则集来源 | `RuleSetUpdater` 下载 `.srs` 到 `files/rulesets`（缺失生成期报错，失败保留旧缓存） | **随 APK 离线打包** Xray v26.9.30 官方 `geosite.dat`/`geoip.dat`（解压到 `files/mihomo/`；`geodata-mode: true`，不触发运行时下载） | **随 APK 离线打包**同一套 `geosite.dat`/`geoip.dat`（解压到 `files/`；`xray.location.asset=filesDir`） |
 
-**离线 geodata 策略（1.0.7）**：`app/src/main/assets/geodata/{geosite.dat,geoip.dat}` 来自 Xray-core `v26.9.30` 官方 Linux 发布包（SHA256 分别 `51211fde…2c2d2` / `3cf2236c…1fc2a`，脚本 `scripts/fetch-geodata.sh` 固定版本并校验）。运行时不下载；首次使用由 `GeoDataProvisioner` 原子解压到 `files/` 和 `files/mihomo/`，标记 `files/.geodata-version`；资产缺失/解压失败会在启动 Mihomo/Xray 前明确报错（fail-closed，不静默直连）。升级 Xray 版本或更新 geodata 时执行 `bash scripts/fetch-geodata.sh` 并递增 `GeoDataProvisioner.VERSION`。
+**离线 geodata 策略（1.0.7/1.0.8）**：`app/src/main/assets/geodata/{geosite.dat,geoip.dat}` 来自 Xray-core `v26.9.30` 官方 Linux 发布包（SHA256 分别 `51211fde…2c2d2` / `3cf2236c…1fc2a`，脚本 `scripts/fetch-geodata.sh` 固定版本并校验）。运行时不下载（Mihomo `geo-auto-update: false`）；首次使用由 `GeoDataProvisioner` 原子解压到 `files/` 和 `files/mihomo/`，标记 `files/.geodata-version`；**1.0.8 起每次启动都重新校验 geosite/geoip 的 SHA-256（即使版本标记匹配）**，资产/解压目标缺失或损坏会在启动 Mihomo/Xray 前明确报错（fail-closed，不静默直连）；`.gitattributes` 将 `*.dat` 标为 binary，避免文本转换破坏资产。升级 Xray 版本或更新 geodata 时执行 `bash scripts/fetch-geodata.sh` 并递增 `GeoDataProvisioner.VERSION`。
+
+### 1.0.8 DNS / FakeIP / 切内核边界
+
+- **Mihomo DIRECT DNS**：`bypassLan` 的私有网段不包含 `198.18.0.0/15`；直连模式关闭 FakeIP（`FAKEIP_DISABLED_DIRECT`）并使用直连 DNS；`default-nameserver` 必须为纯 IP 的 UDP/TCP 直连 DNS（否则生成期 `DNS_BOOTSTRAP_INVALID`）；代理服务器域名解析固定走直连 DNS，`resolveProxyDomainsVia=REMOTE` 只对普通 DNS 生效并有 `DNS_PROXY_RESOLVE_DIRECT` 提示。
+- **Xray FakeIP**：直连模式禁用；FakeIP 启用时强制 sniffing（未开则 `FAKEIP_FORCES_SNIFF` 并自动启用）、`destOverride` 含 `fakedns`、`metadataOnly: true`；`fakeDns` 为 `ipPool/poolSize` 数组；fakeIP 段（`198.18.0.0/15`、`fc00::/18`，IPv6 开时含 `2001:2::/48`）路由到 blackhole，记录缺失时丢弃，不把假 IP 发给节点/直连。真机尚未验证。
+- **切内核窗口**：1.0.8 改变的是任务复用、守卫持续阻断与失败处理（见上），不能据此声称“零直连窗口”。VpnService 接管/替换时序由 Android 决定，切内核仍有短暂断网；1.0.8 守卫 8 秒仅通知继续阻断，由用户重试/手动停止或新引擎替换。
 
 ## 已知限制
 
 - **XHTTP / SplitHTTP 传输**：Xray v26.9.30 支持（配置生成+golden `xray/xhttp-vless-encryption.json`）；**sing-box 1.14.11 与 Mihomo v1.19.0 不支持**。sing-box 链接解析会保留节点并标注 `unsupportedReason`，生成配置时明确报错（不会伪装成其他传输）；Mihomo 由矩阵校验报错。
 - **tsubasa endpoint**：仅预留类型，尚未从私有分支移植；解析后标记不支持。
 - **Naive 出站 / AnyTLS**：仅 sing-box 支持；Mihomo v1.19.0 与 Xray v26.9.30 无对应出站（矩阵/生成期明确报错）。
-- **规则集**：sing-box 依赖 SagerNet 规则集仓库在线下载 `.srs`，无网络时仅使用本地缓存；**Mihomo 使用内置 `GEOSITE/GEOIP` 数据（不读取 `.srs`，`.srs` 规则集由矩阵报错）**；Xray 使用 geodata（`geosite:`/`geoip:`），同样不读取 `.srs`。
+- **规则集**：sing-box 依赖 SagerNet 规则集仓库在线下载 `.srs`，无网络时仅使用本地缓存；**Mihomo 使用随 APK 离线打包的 `GEOSITE/GEOIP` geosite.dat/geoip.dat（不读取 `.srs`，`.srs` 规则集由矩阵报错）**；Xray 使用同一套离线 geodata（`geosite:`/`geoip:`），同样不读取 `.srs`。
 - **出口 IP 实测**：本机无法在没有节点凭据的情况下验证「出口 IP = 节点 IP」；应用内提供「出口 IP 与地区」检测按钮（`https://ipwho.is/`）。
-- **按应用规则命中**：依赖 Android 进程查找（`getConnectionOwnerUid`，API 29+）；旧版 sing-box 真机日志已确认 `found package name` 命中，但未逐条验证 PACKAGE/UID 路由结果；**Xray 无 PACKAGE/UID 路由规则（只能走 VpnService 分应用），Mihomo PACKAGE 为 PROCESS-NAME 近似**。
+- **按应用规则命中**：依赖 Android 进程查找（`getConnectionOwnerUid`，API 29+）；旧版 sing-box 真机日志已确认 `found package name` 命中，但未逐条验证 PACKAGE/UID 路由结果；**Xray 无 PACKAGE/UID 路由规则（只能走 VpnService 分应用），Mihomo PACKAGE 为 PROCESS-NAME 近似**。1.0.8 的 procfs 回退限制为最多 4 次/秒全扫、查询缓存 5 秒、命中日志 5 秒限频；现代 Android 对 `/proc/net`/他进程 fd 的访问可能受限，**该能力未在真机证实**。
 - **通知栏 PendingIntent 在 Android 12+**：S+ 上 `PendingIntent` 可变性已按 `IMMUTABLE` 处理，部分系统可能不显示快捷断开。
 - **WebDAV** 仅实现了基本 GET/PUT/PROPFIND/MKCOL；未实现断点续传与冲突合并。
 - **应用锁** 为 PIN（PBKDF2）而非生物识别。
 - **按内核能力差异**：Xray 无原生 selector（生成时固定为当前选中成员）、URLTest 用 balancer+observatory 近似、无连接列表/连接级出站信息（stats 只有流量计数）、不支持 PACKAGE/UID/invert/TUIC/AnyTLS/Naive/SSH/Hysteria1；Mihomo 无 PROTOCOL 规则、无 XHTTP/ECH/AnyTLS/Naive、`.srs` 规则集；sing-box 无 XHTTP/VLESS Encryption/REALITY 后量子。完整差异见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md) 三内核能力矩阵与 `core-config/src/test/resources/engine-capability-matrix.md`。
 - **三内核真实数据面未验证**：Mihomo/Xray 引擎与配置生成、链式展开、会话切换/回滚目前只有容器内单测/配置解析/golden 证据；**真机上的 TUN/出口 IP/TCP/UDP/DNS、Xray 原生 TUN 的 UDP、Mihomo Clash API 遥测、切换内核流量连续性均未实测**。
-- **Xray/Mihomo 构建状态**：三 ABI 的 `libmihomo.aar`/`libxray.aar` 已在 yuybox-dev 容器全部构建成功（体积/SHA-256 见上）；仓库不存 AAR；Debug/签名 Release 分包 APK 已构建并验签，但真机未安装验证。
+- **Xray/Mihomo 构建状态**：三 ABI 的 `libmihomo.aar`/`libxray.aar` 已历史构建成功（体积/SHA-256 见上）；仓库不存 AAR；Debug/签名 Release 分包 APK 已有历史构建/验签，但真机未安装验证。**1.0.8 AAR/APK 本轮未构建、未验签、未复制手机（待主代理）**。
 - 原生库 `libbox.aar` / `libmihomo.aar` / `libxray.aar` 需在构建前由脚本从钉版源码生成（CI 分别缓存并重新编译），仓库不存二进制，不接受来源不明的预编译包。
 - **Xray 原生 TUN 已取代 tun2socks**：Xray 通过原生 `tun` inbound + `xray.tun.fd` 接线；tun2socks 不再使用。
 - **Mihomo/Xray 自身流量**：宿主 `excludeSelf` 在 ALLOWLIST 下仅不把自身加入 allowed（不混用 allowed/disallowed），在 DENYLIST/无 perApp 下显式 addDisallowedApplication，失败即中止 TUN 建立并记录错误；因此应用内自身发起的出口 IP 检测/订阅更新等流量不走 VPN，出口检测显示直连出口。原生 JNI protect(fd) 回调未实现，真机待验证并按需补齐。
-- **FakeIP 持久化（1.0.7）**：sing-box `experimental.cache_file`（`store_fakeip=true`，`files/cache.db`）；Mihomo `profile.store-fake-ip: true`（`files/mihomo/` 缓存）；Xray 的 fakeDns 无持久化字段（原生限制），重启/重载后仍可能出现旧 fakeip 记录缺失（矩阵如实标注，不静默降级）。
+- **FakeIP 持久化与跨内核限制（1.0.7/1.0.8）**：sing-box `experimental.cache_file`（`store_fakeip=true`，`files/cache.db`）；Mihomo `profile.store-fake-ip: true`（`files/mihomo/` 缓存）；Xray 的 fakeDns 无持久化字段（原生限制），重启/重载或跨内核切换后旧 fakeip 记录可能缺失（日志 5 秒限频，内核按丢弃/失败处理，不静默改走错误出站）；矩阵如实标注，不静默降级。真机未验证。
 - **日志与可观测性（1.0.7）**：`files/logs` 实时落盘/轮转/进程边界/UncaughtExceptionHandler + 三内核时序日志；Xray `log.access/xray-access.log` 与 `xray-error.log` 被 XrayEngine 实时 tail 进应用日志（脱敏），stats 流量计数保留；sing-box CommandClient 生命周期收敛（先启动服务再订阅、重载先 retire、忽略旧/重复断连，仅重连 client 不重载隧道）；`FindConnectionOwner` 增加 procfs fallback；`connection refused`/超时分类带 outbound/target；IPv6 模式启动日志显式打印（关闭=用户设置，AAAA 空答）。
-- **Mihomo reload / 切内核防直连（1.0.7）**：Mihomo v1.19.0 cmfa 仍禁用 Clash API 热重载，reload 为 stop→start，但 **VPN 模式保留同一 TUN fd**（stop 只停内核不关 VpnService TUN），间隔期间新连接失败/丢弃而不绕过 TUN 直连；sing-box/Xray reload 本身保留 TUN/热重载。切内核由 `:guard` 守卫 VPN 黑洞 TUN 承接，新引擎建立 VPN 后替换守卫（守卫 30 秒超时兜底）；真机仍需验证出口 IP 不出现本机直连。
+- **Mihomo reload / 切内核防直连（1.0.7/1.0.8，非零窗口）**：Mihomo v1.19.0 cmfa 仍禁用 Clash API 热重载，reload 为 stop→start，但 **VPN 模式保留同一 TUN fd**（stop 只停内核不关 VpnService TUN），间隔期间新连接失败/丢弃而不绕过 TUN 直连；sing-box/Xray reload 本身保留 TUN/热重载。1.0.8 增加 TUN 参数指纹比较：reload 时若 MTU/IPv6/DNS/路由/分应用等改变，明确拒绝并要求断开重连，旧配置继续运行，服务层不再做第二次 reload。切内核由 `:guard` 守卫 VPN 黑洞 TUN 承接，新引擎建立 VPN 后替换守卫；1.0.8 守卫不再 30 秒自动退出，8 秒未接替时仅通知并持续阻断。真机仍需验证出口 IP 不出现本机直连；不能声称零直连窗口。
 - **Mihomo GLOBAL / Xray DNS 路由**：GLOBAL 模式启动后显式 `PUT /proxies/GLOBAL {"name": finalTag}` 落地选中节点；Xray remote DNS 通过 `inboundTag=dns-remote/dns-direct` 显式路由到最终出站/直连，防 DNS 泄漏。
 - **证书 pin 与链式组跳**：Mihomo/Xray 的 SPKI pin 语义与内核 DER pin 不兼容，矩阵标不支持且生成期报错；Mihomo 生成器链式组跳仅接受节点（矩阵同步标不支持）。
-- **内核进程隔离（1.0.6/1.0.7）**：同一进程只加载一个内核原生库（`EngineRegistry` 强制）；切内核采用「保存 active 配置 → 启动独立 `:guard` 进程守卫 VPN（短暂黑洞 TUN，fail-closed）→ 启动独立 `:restart` 跳板 Activity → 结束旧进程 → 新进程只加载目标内核并自动恢复连接 → 新 VPN 替换守卫」的进程重启方案；跳板 `excludeFromRecents+noHistory`、独立 taskAffinity、等旧进程退出后以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 复用原主任务并 `finishAndRemoveTask()`，最近任务只保留一张卡片。切内核仍有短暂断网（期间流量被守卫 TUN 丢弃，不直连），之后自动重连。
+- **内核进程隔离（1.0.6/1.0.7/1.0.8）**：同一进程只加载一个内核原生库（`EngineRegistry` 强制）；切内核采用「保存 active 配置 → 启动独立 `:guard` 进程守卫 VPN（短暂黑洞 TUN，fail-closed）→ 启动独立 `:restart` 跳板 Activity → 结束旧进程 → 新进程只加载目标内核并自动恢复连接 → 新 VPN 替换守卫」的进程重启方案；跳板 `excludeFromRecents+noHistory`、独立 taskAffinity。1.0.8 用 `files/restart-old.lock` 文件锁握手确认旧进程退出（不再 PID 轮询），跳板以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP|EXCLUDE_FROM_RECENTS` 置顶原任务、`finish()` 而非 `finishAndRemoveTask()`；新主 Activity 以 `CLEAR_TOP|SINGLE_TOP` 复用原任务。是否只保留一张最近任务卡片待真机验证；切内核仍有短暂断网（期间流量被守卫 TUN 丢弃，不直连），之后自动重连；守卫失败或新引擎失败时按 fail-closed 阻断并提示，不会自动放行直连。
 - **日志（1.0.6）**：所有服务/内核日志实时落盘 `files/logs/`（每行 flush、按天/大小轮转、保留最近 3 份），每次进程启动写 `PROCESS START` 边界；Java 未捕获异常由 `UncaughtExceptionHandler` 写入完整堆栈；导出日志包含历史进程日志与进程边界。内核 start/stop/reload/switch 及 native 调用前后均有 `[ENGINE]` 时序日志。
-- **Mihomo stop/TUN fd（1.0.6）**：JNI 启动时 dup TUN fd 交给 sing-tun（原 fd 只由 VpnService 关闭，避免 double-close），stop 幂等（Kotlin AtomicBoolean + JNI running 守卫），停 Clash API 遥测并等待退出后再 native stop；真机复测仍以用户导出日志为准。
-- **Xray FakeIP（1.0.6）**：`fakeDns` 改为 Xray 26.9.30 合法格式（`ipPool`/`poolSize` 对象数组，按 queryStrategy 输出 IPv4/IPv6 池）；新增 `golden/xray/fakeip-dns.json` 并纳入官方 `xray run -test`（FakeIP 开/关均通过）。Xray 启动失败会分类显示配置解析/FakeDNS/TUN/端口等原因并写入日志。
+- **Mihomo stop/TUN fd（1.0.6/1.0.8 证据）**：`mihomo-jni/main.go` 启动时 `syscall.Dup` TUN fd 交给 sing-tun（原 fd 只由 VpnService 关闭，避免 double-close），stop 幂等（Kotlin AtomicBoolean + JNI running 守卫），停 Clash API 遥测并等待退出后再 native stop；真机复测仍以用户导出日志为准。
+- **Xray FakeIP（1.0.6/1.0.8）**：`fakeDns` 改为 Xray 26.9.30 合法格式（`ipPool`/`poolSize` 对象数组，按 queryStrategy 输出 IPv4/IPv6 池）；新增 `golden/xray/fakeip-dns.json` 并纳入官方 `xray run -test`（历史通过）。1.0.8 追加 sniffing/metadataOnly 强制、直连禁用与 fakeIP 段 blackhole（详见 1.0.8 摘要）；真机未验证。Xray 启动失败会分类显示配置解析/FakeDNS/TUN/端口等原因并写入日志。
 - **真机 1.0.5 观察（用户反馈）**：sing-box 可正常启动；运行中切 Mihomo 闪退；重开 App 后 Mihomo 可启动但关闭代理闪退；Xray 启动失败（fakeDNS 配置错误）。1.0.6 已针对这些路径修复，真机复测由用户进行，尚不能标记通过。
 - 在 arm64 Linux 宿主机上本地构建时需要 aapt2（x86_64）的包装执行方式；普通 x86_64 构建机与 GitHub Runner 无此问题。
 

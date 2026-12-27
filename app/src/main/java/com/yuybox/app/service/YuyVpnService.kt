@@ -41,6 +41,8 @@ import com.yuybox.app.util.ConfigHash
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.PerAppVpnMode
+import com.yuybox.core.model.ServiceMode
+import com.yuybox.app.system.EngineSwitchGuardPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -290,10 +292,21 @@ class YuyVpnService : VpnService(), EngineHost {
         serviceLog(ServiceState.LEVEL_ERROR, message)
         if (currentEngine != null) {
             ServiceState.error.value = message
+        } else if (hasDeferredTunBlocking()) {
+            // 保留现有 TUN 的阻断态下（例如 active 文件损坏）不能走 onSessionFailure 关闭唯一 TUN。
+            enterExistingTunBlocked(
+                message + "；为防止直连，已保留现有 TUN 阻断网络；请重试连接或手动停止代理",
+            )
         } else {
             onSessionFailure(message)
         }
     }
+
+    /** 当前是否处于「VPN 模式、唯一 TUN 必须保留」的阻断态。 */
+    private fun hasDeferredTunBlocking(): Boolean =
+        tunPfd != null &&
+            currentSettings.serviceMode == ServiceMode.VPN &&
+            deferTunCloseForFailure
 
     /** 300ms 合并的 reload 入口：同一时间窗口内只执行最后一次请求（active 文件已在请求前写盘）。 */
     private suspend fun requestReload(source: String) {
@@ -344,7 +357,21 @@ class YuyVpnService : VpnService(), EngineHost {
                 applicationContext,
                 wasConnected = true,
                 vpnMode = settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN,
-                onFailure = { msg -> ServiceState.error.value = msg },
+                onFailure = { msg ->
+                    // 未重启时新引擎也未启动：明确进入 FAILED（UI 据此清 busy），若仍有延迟关闭的 TUN 则保持阻断。
+                    ioScope.launch {
+                        sessionMutex.withLock {
+                            val blockedMessage = "切内核失败：$msg"
+                            if (hasDeferredTunBlocking()) {
+                                enterExistingTunBlocked(
+                                    blockedMessage + "；已保留现有 TUN 阻断网络；请重试连接或手动停止代理",
+                                )
+                            } else {
+                                onSessionFailure(blockedMessage)
+                            }
+                        }
+                    }
+                },
             )
             return
         }
@@ -364,7 +391,12 @@ class YuyVpnService : VpnService(), EngineHost {
             notifyStatusNow()
             serviceLog(ServiceState.LEVEL_INFO, "tunnel started: tun=${tunnelNameNow()}, ${ServiceState.engineTag()}")
             // 新引擎 VPN 已建立：清理切换期间的守卫 VPN（系统替换后通常已 onRevoke，这里兜底停止进程/通知）。
-            GuardVpnService.stop(this@YuyVpnService)
+            // VPN 模式下若没有本服务的 TUN（异常），不能停掉守卫，否则会直接放行。
+            if (settings.serviceMode != ServiceMode.VPN || tunPfd != null) {
+                GuardVpnService.stop(this@YuyVpnService)
+            } else {
+                serviceLog(ServiceState.LEVEL_WARN, "VPN engine started without tun; keeping guard VPN active (fail-closed)")
+            }
         } catch (t: Throwable) {
             Log.e(TAG, "start session failed: ${t.javaClass.simpleName}", t)
             onEngineFailure(humanizeError(t))
@@ -408,6 +440,10 @@ class YuyVpnService : VpnService(), EngineHost {
      */
     private suspend fun startEngine(config: String, settings: AppSettings, meta: ActiveMeta, source: String) {
         val engineTrace = "service"
+        val vpnMode = settings.serviceMode == ServiceMode.VPN
+        // 关键：必须在停止旧引擎/创建新引擎之前就设置延迟关闭 TUN。
+        // 旧引擎 stop() 或新引擎 start() 失败都可能回调 closeTun；提前设置保证唯一 TUN 不会被提前关闭。
+        deferTunCloseForFailure = EngineSwitchGuardPolicy.deferTunCloseForEngineStart(vpnMode)
         EngineTrace.step(engineTrace, "startEngine begin", "engine=${meta.engine.wire} source=$source status=${ServiceState.status.value}")
         stopEngineInternal(closeTun = false)
         if (meta.engine == com.yuybox.core.model.KernelEngine.MIHOMO || meta.engine == com.yuybox.core.model.KernelEngine.XRAY) {
@@ -438,8 +474,6 @@ class YuyVpnService : VpnService(), EngineHost {
         attachEventCollector(engine)
         serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} started: source=$source")
         EngineTrace.step(engineTrace, "engine.start before", "engine=${meta.engine.wire} version=${engine.version} mode=${settings.serviceMode}")
-        // 引擎 start 失败路径不要直接关闭刚建立的 TUN：先由服务层启动守卫 VPN 接管，避免失败瞬间直连。
-        deferTunCloseForFailure = settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN
         try {
             engine.start(buildEngineSession(config, settings, meta), this@YuyVpnService)
             deferTunCloseForFailure = false
@@ -516,16 +550,43 @@ class YuyVpnService : VpnService(), EngineHost {
                     applicationContext,
                     wasConnected = true,
                     vpnMode = settings.serviceMode == com.yuybox.core.model.ServiceMode.VPN,
-                    onFailure = { msg -> ServiceState.error.value = msg },
+                    onFailure = { msg ->
+                        // 未执行进程重启：旧引擎仍在运行。回滚内存/磁盘旧会话并恢复 STARTED，
+                        // 绝不能让 ServiceState 卡在 STARTING（UI 会一直 busy）。
+                        ioScope.launch {
+                            sessionMutex.withLock {
+                                currentSettings = oldSettings
+                                currentConfig = oldConfig
+                                currentMeta = oldMeta
+                                currentConfigHash = rollback.configHash
+                                val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
+                                SessionRollback.restoreState(rollback)
+                                ServiceState.status.value = ConnectionStatus.STARTED
+                                ServiceState.error.value = buildString {
+                                    append("切内核失败：$msg；已保留当前连接")
+                                    if (diskError != null) append("（$diskError）")
+                                }
+                                runCatching { notifyStatusNow() }
+                            }
+                        }
+                    },
                 )
                 return
             }
             EngineTrace.step("service", "engine switch begin", "${oldMeta.engine.wire} -> ${meta.engine.wire} source=$source")
             try {
-                // 运行中切内核：锁内停旧引擎 → closeTun → 清非 pinned 日志/重置会话状态 → 创建新引擎 → start。
-                stopEngineInternal()
+                // 运行中切内核：VPN 相关模式下先延迟 closeTun，再停旧引擎；旧 TUN 保持到新引擎 openTun
+                // 原子替换（或失败时由 onEngineFailure 交给守卫/保留现有 TUN），避免切换窗口直连。
+                val keepDeferred = tunPfd != null ||
+                    settings.serviceMode == ServiceMode.VPN ||
+                    oldSettings.serviceMode == ServiceMode.VPN
+                deferTunCloseForFailure = EngineSwitchGuardPolicy.deferTunCloseForEngineStart(keepDeferred)
+                stopEngineInternal(closeTun = false)
                 EngineSwitchPolicy.prepareEngineSwitch(logSeqGate)
                 startEngine(newConfig, settings, meta, source)
+                // 新引擎已成功：非 VPN 模式清掉切换前可能保留的旧 TUN；VPN 模式由 openTun 替换。
+                deferTunCloseForFailure = false
+                if (settings.serviceMode != ServiceMode.VPN) closeTunInternal()
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
                 currentMeta = meta
@@ -547,10 +608,17 @@ class YuyVpnService : VpnService(), EngineHost {
                 val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
                 // 2) 旧引擎已被停：重建旧引擎会话（新引擎若启动到一半先停掉并关 TUN）。
                 val restored = oldConfig.isNotBlank() && runCatching {
-                    stopEngineInternal()
+                    // 恢复期间继续保持 defer（stop 失败引擎/旧引擎时不得提前关闭仍有效的 TUN）。
+                    deferTunCloseForFailure = tunPfd != null || oldSettings.serviceMode == ServiceMode.VPN
+                    stopEngineInternal(closeTun = false)
                     startEngine(oldConfig, oldSettings, oldMeta, source = "restore")
+                    if (oldSettings.serviceMode != ServiceMode.VPN) {
+                        deferTunCloseForFailure = false
+                        closeTunInternal()
+                    }
                 }.isSuccess
                 if (restored) {
+                    deferTunCloseForFailure = false
                     SessionRollback.restoreState(rollback)
                     currentConfig = oldConfig
                     currentMeta = oldMeta
@@ -564,6 +632,10 @@ class YuyVpnService : VpnService(), EngineHost {
                     notifyStatusNow()
                 } else {
                     // 无法恢复：明确失败并清理，不留半状态；磁盘已回滚到旧会话。
+                    // 按旧会话模式评估防护（仍在运行的旧/新 TUN 不能被当普通失败关闭）。
+                    currentSettings = oldSettings
+                    currentConfig = oldConfig
+                    currentMeta = oldMeta
                     onEngineFailure(
                         "新内核/配置启动失败，且旧配置无法恢复：$message" + (diskError?.let { "（$it）" } ?: ""),
                     )
@@ -573,8 +645,16 @@ class YuyVpnService : VpnService(), EngineHost {
             serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} reload: source=$source")
             val oldSession = buildEngineSession(oldConfig, oldSettings, oldMeta)
             val newSession = buildEngineSession(newConfig, settings, meta)
+            // 同引擎 reload 也可能在失败/回滚中调用 closeTun（Mihomo restore 失败等），
+            // VPN 相关模式必须在 reload 前设置 defer，恢复成功后复位，恢复失败留给 onEngineFailure。
+            val reloadDefer = tunPfd != null ||
+                settings.serviceMode == ServiceMode.VPN ||
+                oldSettings.serviceMode == ServiceMode.VPN
+            deferTunCloseForFailure = EngineSwitchGuardPolicy.deferTunCloseForReload(reloadDefer)
             try {
                 engine.reload(newSession)
+                deferTunCloseForFailure = false
+                if (settings.serviceMode != ServiceMode.VPN) closeTunInternal()
                 logSessionSettings(settings, meta)
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
@@ -602,10 +682,14 @@ class YuyVpnService : VpnService(), EngineHost {
                 //    若引擎已明确告知旧配置仍在运行（如 TUN 参数变化被拒绝），绝不再做第二轮 reload（避免双重黑洞）。
                 val alreadyRestored = (t as? com.yuybox.app.engine.EngineReloadException)?.oldConfigRestored == true
                 val restored = alreadyRestored || (oldConfig.isNotBlank() && runCatching { engine.reload(oldSession) }.isSuccess)
+                // 恢复成功（含 oldConfigRestored）必须复位 defer；恢复失败时 VPN 模式保留 defer，
+                // 由 onEngineFailure 走守卫/现有 TUN 阻断（NORMAL_FAILURE/BLOCKED_BY_GUARD 会再复位）。
+                deferTunCloseForFailure = EngineSwitchGuardPolicy.deferredTunCloseAfterReload(reloadDefer, restored)
                 if (restored) {
                     if (alreadyRestored) {
                         serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} reload rejected without second reload (old session kept)")
                     }
+                    if (oldSettings.serviceMode != ServiceMode.VPN) closeTunInternal()
                     SessionRollback.restoreState(rollback)
                     currentConfig = oldConfig
                     currentMeta = oldMeta
@@ -620,6 +704,10 @@ class YuyVpnService : VpnService(), EngineHost {
                 } else {
                     // 失败时清空 hash，确保修复后同样的新配置可以重试；无法恢复则明确失败并清理。
                     currentConfigHash = ""
+                    // 磁盘已回滚旧会话：按旧会话模式评估防护，避免把旧 VPN TUN 当普通失败关闭。
+                    currentSettings = oldSettings
+                    currentConfig = oldConfig
+                    currentMeta = oldMeta
                     onEngineFailure(
                         "新配置启动失败，且旧配置无法恢复：$message" + (diskError?.let { "（$it）" } ?: ""),
                     )
@@ -648,7 +736,13 @@ class YuyVpnService : VpnService(), EngineHost {
                 EngineTrace.error("service", "engine.stop failed", "engine=${engine.id.wire} reason=${t.message ?: t.javaClass.name}")
             }
         }
-        if (closeTun) closeTunInternal()
+        if (closeTun) {
+            if (deferTunCloseForFailure) {
+                serviceLog(ServiceState.LEVEL_WARN, "closeTun deferred: engine failure handoff to guard VPN / existing TUN")
+            } else {
+                closeTunInternal()
+            }
+        }
         EngineTrace.step("service", "stopEngine end", "engine=${engine?.id?.wire ?: "none"}")
     }
 
@@ -680,45 +774,57 @@ class YuyVpnService : VpnService(), EngineHost {
      */
     private suspend fun onEngineFailure(message: String) {
         val tunActive = tunPfd != null
-        val vpnMode = currentSettings.serviceMode == com.yuybox.core.model.ServiceMode.VPN
-        val guardReady = runCatching {
+        val vpnMode = currentSettings.serviceMode == ServiceMode.VPN
+        val guardAlreadyBlocking = vpnMode && runCatching {
+            GuardVpnService.isBlocking(applicationContext)
+        }.getOrDefault(false)
+        val guardReady = if (guardAlreadyBlocking) true else runCatching {
             if (vpnMode && tunActive) {
                 guardTakeoverInProgress = true
-                com.yuybox.app.service.GuardVpnService.startAndWait(applicationContext)
+                GuardVpnService.startAndWait(applicationContext)
             } else false
         }.getOrDefault(false)
-        val decision = com.yuybox.app.system.EngineSwitchGuardPolicy.evaluateEngineFailure(vpnMode, tunActive, guardReady)
+        guardTakeoverInProgress = false
+        val decision = EngineSwitchGuardPolicy.evaluateEngineFailure(vpnMode, tunActive, guardReady)
+        // NORMAL_FAILURE / BLOCKED_BY_GUARD 复位 false；BLOCKED_BY_EXISTING_TUN 保持 true。
+        // 必须在任何 engine.stop()/cleanupSession() 之前设置，否则 stop 会关闭唯一 TUN。
+        deferTunCloseForFailure = EngineSwitchGuardPolicy.failureKeepsDeferredTunClose(decision)
         when (decision) {
-            com.yuybox.app.system.EngineSwitchGuardPolicy.FailureOutcome.NORMAL_FAILURE -> {
-                guardTakeoverInProgress = false
+            EngineSwitchGuardPolicy.FailureOutcome.NORMAL_FAILURE -> {
                 onSessionFailure(message)
             }
-            com.yuybox.app.system.EngineSwitchGuardPolicy.FailureOutcome.BLOCKED_BY_GUARD -> {
-                guardTakeoverInProgress = false
+            EngineSwitchGuardPolicy.FailureOutcome.BLOCKED_BY_GUARD -> {
                 // 守卫已接管 VPN：先停止失败引擎/关闭旧 TUN（已被守卫替换），再进入 FAILED/阻断。
                 deferTunCloseForFailure = false
                 onSessionFailure(message + "；内核启动失败，已启用守卫 VPN 阻断网络以防直连；请重试连接或手动停止代理")
             }
-            com.yuybox.app.system.EngineSwitchGuardPolicy.FailureOutcome.BLOCKED_BY_EXISTING_TUN -> {
-                guardTakeoverInProgress = false
+            EngineSwitchGuardPolicy.FailureOutcome.BLOCKED_BY_EXISTING_TUN -> {
                 // 守卫未就绪：保留现有 TUN（无内核读取，黑洞阻断）与服务，禁止关闭唯一 VPN。
-                stopping = true
-                engineEventsJob?.cancel()
-                engineEventsJob = null
-                val engine = currentEngine
-                currentEngine = null
-                if (EngineCommands.engine === engine) EngineCommands.engine = null
-                engine?.let { runCatching { it.stop() } }
-                deferTunCloseForFailure = true
-                currentConfigHash = ""
-                ServiceState.status.value = ConnectionStatus.FAILED
-                ServiceState.error.value = message + "；内核启动失败且守卫 VPN 未能启动，已保留 TUN 阻断网络；请重试连接或手动停止代理"
-                ServiceState.resetSessionMetadata()
-                runCatching { notifyStatusNow() }
-                postFailureNotification(ServiceState.error.value.orEmpty())
-                // 保持服务存活以保留 tunPfd（不得 stopSelf/closeTun）；用户点停止会走 stopEverything 关闭。
+                enterExistingTunBlocked(
+                    message + "；内核启动失败且守卫 VPN 未能启动，已保留 TUN 阻断网络；请重试连接或手动停止代理",
+                )
             }
         }
+    }
+
+    /**
+     * 进入「保留现有 TUN 黑洞」终态（不 stopSelf、不 closeTun）。
+     * 调用前/内必须确保 deferTunCloseForFailure = true 早于任何 engine.stop()。
+     */
+    private suspend fun enterExistingTunBlocked(message: String) {
+        deferTunCloseForFailure = true
+        guardTakeoverInProgress = false
+        // 保留 tunPfd 与服务存活；stopping 阻止后续事件/重试自动关闭，用户手动停止会走 stopEverything。
+        stopping = true
+        reloadDebounceJob?.cancel()
+        reloadDebounceJob = null
+        stopEngineInternal(closeTun = false)
+        currentConfigHash = ""
+        ServiceState.status.value = ConnectionStatus.FAILED
+        ServiceState.error.value = message
+        ServiceState.resetSessionMetadata()
+        runCatching { notifyStatusNow() }
+        postFailureNotification(message)
     }
 
     private suspend fun onSessionFailure(message: String) {
@@ -749,6 +855,8 @@ class YuyVpnService : VpnService(), EngineHost {
         ServiceState.connectedProfileName.value = ""
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         foregroundStarted = false
+        // 用户主动停止是唯一允许恢复直连的路径之一：同时强制停止守卫 VPN，避免守卫 TUN 残留继续阻断。
+        if (stopSelf) runCatching { GuardVpnService.stop(applicationContext) }
         if (stopSelf) stopSelf()
     }
 
@@ -825,14 +933,20 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     override fun onRevoke() {
-        if (guardTakeoverInProgress) {
+        // 守卫接管期间系统会用守卫 VPN 替换本服务的 TUN 并触发本回调；这不是权限撤销，
+        // 必须保持 FAILED/阻断状态。除布尔窗口外再用存活校验兜底，避免回调晚于窗口关闭时
+        // 把守卫阻断态覆盖成 STOPPED（甚至把 TUN 收掉）。
+        val guardBlocking = runCatching { GuardVpnService.isBlocking(applicationContext) }.getOrDefault(false)
+        val guardProcessAlive = runCatching { GuardVpnService.isGuardProcessAlive(applicationContext) }.getOrDefault(false)
+        if (guardTakeoverInProgress || guardBlocking || guardProcessAlive) {
             serviceLog(ServiceState.LEVEL_WARN, "onRevoke observed during guard VPN takeover; keep FAILED/blocked state")
             return
         }
         Log.w(TAG, "VPN permission revoked by system")
         ioScope.launch {
-            ServiceState.error.value = "VPN 权限已被系统或其他应用撤销"
             stopEverything(stopSelf = true)
+            // stopEverything 会清空 error；撤销原因必须在停止完成后回写，UI 才能看到。
+            ServiceState.error.value = "VPN 权限已被系统或其他应用撤销"
         }
     }
 

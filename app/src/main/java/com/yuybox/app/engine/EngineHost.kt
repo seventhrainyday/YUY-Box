@@ -43,24 +43,34 @@ data class TunRequest(
 /**
  * 建 TUN 参数指纹：reload 复用同一 TUN fd 前必须比较；任何影响 VpnService.Builder 的参数
  * （MTU、IPv6 地址、DNS 服务器、路由、per-app、allowBypass、excludeSelf 等）变化都不得静默复用。
+ *
+ * 每个字段用「字段名=长度:值」编码，避免用分隔符拼接时字符串内容包含分隔符导致的字段串位；
+ * [TunRequest] 新增字段时必须同步加入这里，否则 reload 会静默沿用旧 TUN。
  */
-fun TunRequest.tunFingerprint(): String = listOf(
-    sessionName,
-    mtu.toString(),
-    ipv4Addresses.joinToString(","),
-    ipv6Addresses.joinToString(","),
-    dnsServers.joinToString(","),
-    addDnsServers.toString(),
-    autoRoute.toString(),
-    ipv4Routes.joinToString(","),
-    ipv6Routes.joinToString(","),
-    ipv4ExcludeRoutes.joinToString(","),
-    ipv6ExcludeRoutes.joinToString(","),
-    allowBypass.toString(),
-    metered.toString(),
-    perApp?.let { "${it.mode}:${it.packages.sorted().joinToString(",")}" } ?: "all",
-    excludeSelf.toString(),
-).joinToString("|")
+fun TunRequest.tunFingerprint(): String = buildString {
+    fun field(name: String, value: String) {
+        append(name).append('=').append(value.length).append(':').append(value).append('\n')
+    }
+    fun cidrs(values: List<Cidr>): String = values.joinToString(",") { "${it.address}/${it.prefix}" }
+
+    // 编码版本：编码方式变化时递增，保证新旧指纹不会偶然相等。
+    field("format", "2")
+    field("sessionName", sessionName)
+    field("mtu", mtu.toString())
+    field("ipv4Addresses", cidrs(ipv4Addresses))
+    field("ipv6Addresses", cidrs(ipv6Addresses))
+    field("dnsServers", dnsServers.joinToString(","))
+    field("addDnsServers", addDnsServers.toString())
+    field("autoRoute", autoRoute.toString())
+    field("ipv4Routes", cidrs(ipv4Routes))
+    field("ipv6Routes", cidrs(ipv6Routes))
+    field("ipv4ExcludeRoutes", cidrs(ipv4ExcludeRoutes))
+    field("ipv6ExcludeRoutes", cidrs(ipv6ExcludeRoutes))
+    field("allowBypass", allowBypass.toString())
+    field("metered", metered.toString())
+    field("perApp", perApp?.let { "${it.mode}:${it.packages.sorted().joinToString(",")}" } ?: "all")
+    field("excludeSelf", excludeSelf.toString())
+}
 
 /** 连接所属进程；[packages] 为 Android 包名列表（可能为空）。 */
 data class SocketOwner(

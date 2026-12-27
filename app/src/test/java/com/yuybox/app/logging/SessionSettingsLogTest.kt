@@ -38,4 +38,19 @@ class SessionSettingsLogTest {
             SessionSettingsLog.describe(AppSettings(ipv6Mode = Ipv6Mode.PROXY_ONLY)).contains("IPv6 mode=proxy-only by setting"),
         )
     }
+
+    @Test
+    fun noModeEverLogsTheLegacyUserSelectedWording() {
+        for (mode in Ipv6Mode.values()) {
+            val text = SessionSettingsLog.describe(AppSettings(ipv6Mode = mode), mode, mode)
+            assertTrue("IPv6=$mode 日志不应再出现 user-selected：$text", !text.contains("user-selected"))
+        }
+    }
+
+    @Test
+    fun autoWithoutResolvedEffectiveModeDoesNotPretendDisabled() {
+        val text = SessionSettingsLog.describe(AppSettings(ipv6Mode = Ipv6Mode.AUTO), Ipv6Mode.AUTO, Ipv6Mode.AUTO)
+        assertTrue(text.contains("IPv6 mode=auto (configured, effective=auto"))
+        assertTrue(!text.contains("effective=disabled"))
+    }
 }

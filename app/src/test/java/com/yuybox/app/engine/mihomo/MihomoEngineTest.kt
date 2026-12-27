@@ -11,7 +11,9 @@ import com.yuybox.app.engine.SocketOwner
 import com.yuybox.app.engine.TunRequest
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.PerAppVpnMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -321,6 +323,84 @@ class MihomoEngineTest {
     }
 
     @Test
+    fun reloadRejectsEveryTunRelevantSettingsChange() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(bridge = bridge, connectionsPollMs = 60_000, proxiesPollMs = 60_000, random = SecureRandom())
+        val workingDir = Files.createTempDirectory("mihomo-tun-settings").toFile().absolutePath
+        val base = sampleSession(workingDir)
+        try {
+            engine.start(base, host)
+            assertEquals(1, bridge.startCalls.size)
+            val variants = listOf(
+                "MTU" to base.settings.copy(tunMtu = 1400),
+                "IPv6 关闭" to base.settings.copy(ipv6Mode = Ipv6Mode.DISABLED),
+                "IPv6 仅代理" to base.settings.copy(ipv6Mode = Ipv6Mode.PROXY_ONLY),
+                "allowBypass" to base.settings.copy(allowBypass = true),
+                "per-app 开启" to base.settings.copy(
+                    perAppVpnEnabled = true,
+                    perAppVpnPackages = listOf("com.example.a"),
+                ),
+                "per-app 模式" to base.settings.copy(
+                    perAppVpnEnabled = true,
+                    perAppVpnMode = PerAppVpnMode.ALLOWLIST,
+                    perAppVpnPackages = listOf("com.example.a"),
+                ),
+                "per-app 包列表" to base.settings.copy(
+                    perAppVpnEnabled = true,
+                    perAppVpnMode = PerAppVpnMode.ALLOWLIST,
+                    perAppVpnPackages = listOf("com.example.b"),
+                ),
+            )
+            for ((name, changedSettings) in variants) {
+                val error = runCatching {
+                    engine.reload(base.copy(settings = changedSettings))
+                }.exceptionOrNull()
+                val reloadException = error as? com.yuybox.app.engine.EngineReloadException
+                assertNotNull("$name 变化必须明确拒绝而非静默复用旧 TUN：$error", reloadException)
+                assertTrue("$name 被拒绝时旧配置必须仍在运行", reloadException!!.oldConfigRestored)
+                assertEquals("$name 拒绝后不得重启内核", 1, bridge.startCalls.size)
+            }
+            assertEquals("拒绝后不得关闭/重建 TUN", 1, host.tunRequests.size)
+            assertEquals(0, host.closeTunCalls.get())
+            // 连续拒绝后旧会话仍可用。
+            bridge.api!!.requests.clear()
+            engine.selectOutbound("g_sel", "p_exit")
+            assertTrue(bridge.api!!.requests.any { it.method == "PUT" })
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
+    @Test
+    fun reloadAllowsNonTunSettingsChangeWhileReusingTun() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(bridge = bridge, connectionsPollMs = 60_000, proxiesPollMs = 60_000, random = SecureRandom())
+        val workingDir = Files.createTempDirectory("mihomo-non-tun-settings").toFile().absolutePath
+        val old = sampleSession(workingDir)
+        try {
+            engine.start(old, host)
+            val oldFd = bridge.startCalls[0].tunFd
+            // 路由/规则/DNS 设置不改 VpnService.Builder 参数，内核会以新配置重启，必须允许并复用 TUN。
+            val changed = old.copy(
+                settings = old.settings.copy(
+                    bypassLan = !old.settings.bypassLan,
+                    routeMode = com.yuybox.core.model.RouteMode.DIRECT,
+                    dns = old.settings.dns.copy(cache = false),
+                ),
+            )
+            engine.reload(changed)
+            assertEquals(2, bridge.startCalls.size)
+            assertEquals(oldFd, bridge.startCalls[1].tunFd)
+            assertEquals("非 TUN 参数变化不应重建 TUN", 1, host.tunRequests.size)
+            assertEquals(0, host.closeTunCalls.get())
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
+    @Test
     fun reloadRestartsAndRestoresOldSessionOnFailure() = runBlocking {
         val bridge = FakeBridge()
         val host = FakeHost()
@@ -330,10 +410,11 @@ class MihomoEngineTest {
         val workingDir = Files.createTempDirectory("mihomo-engine-reload-test").toFile().absolutePath
         val old = sampleSession(workingDir)
         val newConfig = "mode: rule\nrules:\n  - MATCH,p_exit\n# new\n"
+        val newSession = old.copy(config = newConfig)
         try {
             engine.start(old, host)
             assertEquals(1, bridge.startCalls.size)
-            engine.reload(old.copy(config = newConfig))
+            engine.reload(newSession)
             assertEquals(2, bridge.startCalls.size)
             assertEquals(newConfig, bridge.startCalls[1].configYaml)
             assertNotEquals(
@@ -348,7 +429,7 @@ class MihomoEngineTest {
             bridge.failNextStart = true
             var reloadError: Throwable? = null
             try {
-                engine.reload(old)
+                engine.reload(newSession)
             } catch (t: Throwable) {
                 reloadError = t
             }
@@ -356,9 +437,16 @@ class MihomoEngineTest {
             val reloadException = reloadError as? com.yuybox.app.engine.EngineReloadException
             assertNotNull("失败应标记旧配置已由引擎恢复，服务层不再二次 reload", reloadException)
             assertTrue(reloadException!!.oldConfigRestored)
-            // 第 3 次是失败的新配置，第 3 次调用后引擎自动恢复旧配置（服务层不再追加第 4 次 reload）。
-            assertEquals(3, bridge.startCalls.size)
-            assertEquals(old.config, bridge.startCalls[2].configYaml)
+            // 第 3 次是失败的新配置启动；引擎内部恢复旧配置时还会再调用一次 native start（第 4 次），
+            // 之后抛 EngineReloadException(oldConfigRestored=true)，服务层不再追加第 5 次 reload。
+            assertEquals("失败恢复需要一次失败启动 + 一次恢复启动", 4, bridge.startCalls.size)
+            assertEquals(newConfig, bridge.startCalls[2].configYaml)
+            assertEquals(old.config, bridge.startCalls[3].configYaml)
+            // 失败启动与恢复启动都复用同一个 TUN fd，恢复过程不关闭/重建 TUN。
+            assertEquals(bridge.startCalls[0].tunFd, bridge.startCalls[2].tunFd)
+            assertEquals(bridge.startCalls[0].tunFd, bridge.startCalls[3].tunFd)
+            assertEquals("恢复过程不得重建 TUN", 1, host.tunRequests.size)
+            assertEquals("恢复过程不得关闭 TUN", 0, host.closeTunCalls.get())
 
             // 恢复后命令仍可用（client 指向恢复后的 controller）。
             bridge.api!!.requests.clear()

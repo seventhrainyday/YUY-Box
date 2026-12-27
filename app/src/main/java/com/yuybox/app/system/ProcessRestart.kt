@@ -8,7 +8,6 @@ import android.os.Process
 import androidx.core.content.ContextCompat
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.service.GuardVpnService
-import java.io.File
 
 /**
  * 内核切换时的进程重启跳板：
@@ -21,7 +20,8 @@ object ProcessRestart {
     const val EXTRA_AUTO_CONNECT = "com.yuybox.app.extra.AUTO_CONNECT_AFTER_RESTART"
     const val PREFS = "process_restart"
     const val KEY_AUTO_CONNECT = "auto_connect_after_restart"
-    const val EXTRA_OLD_PID = "old_pid"
+    private const val GUARD_WAIT_INTERVAL_MS = 100L
+    private const val GUARD_WAIT_ATTEMPTS = 24
 
     fun markAutoConnect(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -59,8 +59,13 @@ object ProcessRestart {
             launchTrampolineAndKill(app, guardActive = false, onFailure = onFailure)
             return
         }
-        val marker = File(app.filesDir, GuardVpnService.READY_MARKER)
-        runCatching { marker.delete() }
+        // 守卫已经接管（含上一次失败留下的阻断）：不要再重启服务/删除 marker，直接走文件锁握手。
+        if (GuardVpnService.isBlocking(app)) {
+            PersistentLog.append("INFO", "[ENGINE] guard VPN already blocking; proceeding with process restart")
+            markAutoConnect(app, true)
+            launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
+            return
+        }
         val started = runCatching {
             ContextCompat.startForegroundService(
                 app,
@@ -77,25 +82,49 @@ object ProcessRestart {
     private fun waitGuardReady(app: Context, attempt: Int, onFailure: ((String) -> Unit)?) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
-            if (File(app.filesDir, GuardVpnService.READY_MARKER).exists()) {
+            // 必须做存活校验（marker + :guard 进程文件锁），不能只看 marker 文件：守卫进程死亡后
+            // 残留 marker 会把「没有 VPN」误判为「守卫已阻断」，随后杀旧进程就会造成直连。
+            if (GuardVpnService.isBlocking(app)) {
                 PersistentLog.append("INFO", "[ENGINE] guard VPN ready; proceeding with process restart")
                 markAutoConnect(app, true)
                 launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
-            } else if (attempt < 24) {
+            } else if (attempt < GUARD_WAIT_ATTEMPTS) {
                 waitGuardReady(app, attempt + 1, onFailure)
             } else {
-                // 未收到 ready 说明守卫未接管 VPN；旧连接仍在，停止守卫并恢复 UI busy。
-                abortRestart(app, "守卫 VPN 未在 2.5 秒内就绪，已取消切内核并保留旧连接", guardActive = false, onFailure = onFailure)
+                // 超时最后一刻再确认一次：守卫可能恰好在超时瞬间接管，此时必须继续重启而不是取消。
+                if (GuardVpnService.isBlocking(app)) {
+                    PersistentLog.append("INFO", "[ENGINE] guard VPN became ready at timeout; proceeding with process restart")
+                    markAutoConnect(app, true)
+                    launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
+                } else {
+                    abortRestart(app, "守卫 VPN 未在等待时间内就绪，已取消切内核并保留旧连接", guardActive = false, onFailure = onFailure)
+                }
             }
-        }, 100L)
+        }, GUARD_WAIT_INTERVAL_MS)
     }
 
     private fun abortRestart(app: Context, reason: String, guardActive: Boolean, onFailure: ((String) -> Unit)?) {
+        // 即使调用方认为守卫未就绪，也要再按存活校验确认一次：绝不停止已经接管 TUN 的守卫。
+        val guardBlocking = guardActive || GuardVpnService.isBlocking(app)
         PersistentLog.append("ERROR", "[ENGINE] engine switch aborted: $reason")
         markAutoConnect(app, false)
-        if (!guardActive) GuardVpnService.stop(app)
-        // guardActive=true 时绝不停止守卫（否则直接放行），保持黑洞阻断并通知用户。
-        runCatching { onFailure?.invoke(reason) }
+        if (EngineSwitchGuardPolicy.shouldStopGuardOnAbort(guardBlocking)) {
+            // 让 :guard 进程自己串行判断：只有尚未建立 TUN 才停止，已接管则忽略停止请求；
+            // 避免「本进程检查时未就绪、stopService 到达时刚好接管」的竞态把 VPN 关掉。
+            GuardVpnService.cancelStartIfNotBlocking(app)
+        } else {
+            PersistentLog.append("WARN", "[ENGINE] guard VPN still owns tunnel; keeping it active on abort (fail-closed)")
+        }
+        // abort 必须回调 UI 清 busy 并展示错误；守卫仍阻断时在文案里明确提示。
+        val uiExit = EngineSwitchGuardPolicy.blockedUiExit(aborted = true)
+        if (uiExit == EngineSwitchGuardPolicy.BlockedUiExit.CLEAR_BUSY_AND_SHOW_ERROR) {
+            val message = if (guardBlocking) {
+                "$reason（守卫 VPN 仍在阻断网络，请重试连接或手动停止代理）"
+            } else {
+                reason
+            }
+            runCatching { onFailure?.invoke(message) }
+        }
     }
 
     private fun launchTrampolineAndKill(app: Context, guardActive: Boolean, onFailure: ((String) -> Unit)?) {
@@ -103,7 +132,7 @@ object ProcessRestart {
         if (!RestartExitLock.hold(app)) {
             abortRestart(
                 app,
-                "无法建立进程退出握手锁；已取消切内核（" + if (guardActive) "守卫 VPN 正在阻断网络，请重试或手动停止" else "保留旧连接" + "）",
+                "无法建立进程退出握手锁；已取消切内核并保留旧连接",
                 guardActive,
                 onFailure,
             )
@@ -113,15 +142,14 @@ object ProcessRestart {
         val launchRestart = runCatching {
             app.startActivity(
                 Intent(app, EngineRestartActivity::class.java)
-                    // 与主 Activity 同 taskAffinity：把跳板放进原主任务并置顶，保证后台拉起新进程的
-                    // MainActivity 能自动回到前台且不产生第二张最近任务卡片。
+                    // 与主 Activity 默认 taskAffinity 相同：把跳板放进原主任务并置顶，保证后台拉起
+                    // 新进程的 MainActivity 能复用原任务并自动回到前台且不产生第二张最近任务卡片。
+                    // 注意：不要加 FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS，它会把已有任务从最近任务里隐藏。
                     .addFlags(
                         Intent.FLAG_ACTIVITY_NEW_TASK or
                             Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS,
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
                     )
-                    .putExtra(EXTRA_OLD_PID, oldPid),
             )
         }
         if (launchRestart.isFailure) {
@@ -129,7 +157,7 @@ object ProcessRestart {
                 "ERROR",
                 "[ENGINE] unable to launch restart trampoline: ${launchRestart.exceptionOrNull()?.message}",
             )
-            RestartExitLock.releaseForTest()
+            RestartExitLock.release()
             abortRestart(
                 app,
                 "无法拉起重启跳板 Activity：" + (launchRestart.exceptionOrNull()?.message ?: "unknown") +

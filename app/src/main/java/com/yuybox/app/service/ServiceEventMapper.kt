@@ -64,33 +64,20 @@ object ServiceEventMapper {
     }
 
     /** 内核日志 → ServiceState：seq 高水位去重；pinned 行强制保留（内核 clearLogs 不清）。 */
-    private const val FAKEIP_MISSING_LOG_INTERVAL_MS = 5_000L
-    @Volatile
-    private var lastFakeIpMissingLogAt: Long = 0L
-    private var fakeIpMissingSuppressed: Int = 0
+    internal const val FAKEIP_MISSING_LOG_INTERVAL_MS = 5_000L
+    private val fakeIpMissingGate = LogRateLimitGate(FAKEIP_MISSING_LOG_INTERVAL_MS)
 
     fun applyLogs(entries: List<EngineLog>, gate: EngineLogSeqGate) {
         val now = System.currentTimeMillis()
         // 跨内核切换后旧 FakeIP 记录缺失可能每个连接刷一条；限频为每 5 秒一条（带 suppressed 计数），
         // 且连接不会因为缺记录被静默改走错误出站（内核按错误丢弃/失败）。
         val filtered = entries.mapNotNull { entry ->
-            val isFakeIpMissing = entry.message.contains("fakeip record", ignoreCase = true) ||
-                entry.message.contains("fake dns record", ignoreCase = true) ||
-                entry.message.contains("fakeip", ignoreCase = true) && entry.message.contains("missing", ignoreCase = true)
-            if (!isFakeIpMissing) return@mapNotNull entry
-            val allow = synchronized(this) {
-                if (now - lastFakeIpMissingLogAt >= FAKEIP_MISSING_LOG_INTERVAL_MS) {
-                    lastFakeIpMissingLogAt = now
-                    true
-                } else {
-                    fakeIpMissingSuppressed++
-                    false
-                }
-            }
-            if (!allow) null else {
-                val suppressed = synchronized(this) { val s = fakeIpMissingSuppressed; fakeIpMissingSuppressed = 0; s }
-                entry.copy(message = entry.message + if (suppressed > 0) " (suppressed=$suppressed)" else "")
-            }
+            if (!isFakeIpMissingLog(entry.message)) return@mapNotNull entry
+            val verdict = fakeIpMissingGate.check(now)
+            if (!verdict.allowed) return@mapNotNull null
+            entry.copy(
+                message = entry.message + if (verdict.suppressed > 0) " (suppressed=${verdict.suppressed})" else "",
+            )
         }
         val accepted = gate.filter(filtered)
         if (accepted.isEmpty()) return
@@ -172,5 +159,45 @@ object EngineSwitchPolicy {
         ServiceState.clearLogs(keepPinned = true)
         gate.reset()
         ServiceState.resetEngineSession()
+    }
+}
+
+/**
+ * 跨内核切换后 FakeIP 记录缺失/找不到会按连接刷日志。识别 sing-box/Mihomo/Xray 的
+ * "fakeip record / fake dns record / fake-ip ... not found|missing" 一类失败日志；
+ * 普通 fakeip 配置/启动日志不匹配，避免误限频。
+ */
+internal fun isFakeIpMissingLog(message: String): Boolean {
+    val lower = message.lowercase()
+    if (lower.contains("fakeip record") || lower.contains("fake dns record") || lower.contains("fake-ip record")) {
+        return true
+    }
+    val mentionsFakeIp = lower.contains("fakeip") || lower.contains("fake ip") ||
+        lower.contains("fake-ip") || lower.contains("fake dns") || lower.contains("fake-dns")
+    if (!mentionsFakeIp) return false
+    return lower.contains("missing") || lower.contains("not found") ||
+        lower.contains("no record") || lower.contains("not exist")
+}
+
+/**
+ * 同一类日志的间隔限频器：首条放行，窗口内的后续日志只累计 suppressed；
+ * 下次放行时一次性带上累计条数（纯逻辑，便于 JVM 单测）。
+ */
+internal class LogRateLimitGate(private val intervalMs: Long) {
+    data class Verdict(val allowed: Boolean, val suppressed: Int = 0)
+
+    private var lastAt = 0L
+    private var suppressed = 0
+
+    @Synchronized
+    fun check(now: Long): Verdict {
+        if (lastAt <= 0L || now < lastAt || now - lastAt >= intervalMs) {
+            val carried = suppressed
+            suppressed = 0
+            lastAt = now
+            return Verdict(allowed = true, suppressed = carried)
+        }
+        suppressed++
+        return Verdict(allowed = false)
     }
 }

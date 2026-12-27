@@ -791,6 +791,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         if (!isDirect && settings.dns.fakeIp) {
             // FakeIP 必须在 sniffing 还原域名后匹配域名/真实 IP；若 fakeDNS 记录缺失（例如跨内核切换）
             // sniffing 无法还原，这里直接 blackhole，绝不把 198.18/2001:2 假 IP 发给代理节点或直连。
+            // fc00::/18 同时兜住 sing-box FakeIP IPv6 池：跨内核切换后残留映射也不发给节点。
             routeRules += ruleObj({
                 putJsonArray("ip") {
                     add(JsonPrimitive("198.18.0.0/15"))
@@ -1061,7 +1062,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 if (sniffingEnabled) putJsonObject("sniffing") {
                     put("enabled", true)
                     put("destOverride", destOverride)
-                    put("metadataOnly", fakeIpActive)
+                    // metadataOnly=false：Xray 仍会读取 payload 嗅探 TLS/HTTP 后执行 override；
+                    // fakedns 元数据嗅探先命中，FakeDNS 记录缺失时也能靠内容嗅探还原域名。
+                    put("metadataOnly", false)
                     put("routeOnly", false)
                 }
             }
@@ -1092,7 +1095,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 if (sniffingEnabled) putJsonObject("sniffing") {
                     put("enabled", true)
                     put("destOverride", destOverride)
-                    put("metadataOnly", fakeIpActive)
+                    // metadataOnly=false：Xray 仍会读取 payload 嗅探 TLS/HTTP 后执行 override；
+                    // fakedns 元数据嗅探先命中，FakeDNS 记录缺失时也能靠内容嗅探还原域名。
+                    put("metadataOnly", false)
                     put("routeOnly", false)
                 }
             }

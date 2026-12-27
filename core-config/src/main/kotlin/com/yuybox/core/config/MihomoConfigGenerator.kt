@@ -717,7 +717,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         val remoteProxy = if (!isDirect) finalTag.takeIf { it.isNotBlank() && it != "DIRECT" } else null
         fun dnsServer(server: DnsServerConfig, detourProxy: String?): String? {
             if (server.host.isBlank()) return null
-            val host = server.host.trim()
+            val host = server.host.trim().removePrefix("[").removeSuffix("]")
+            // URL 里的 IPv6 必须带方括号，否则 Mihomo 解析 udp://2400:...:53 会报端口错误。
+            val urlHost = if (host.contains(':')) "[$host]" else host
             val scheme = when (server.protocol) {
                 DnsProtocol.UDP -> "udp"
                 DnsProtocol.TCP -> "tcp"
@@ -732,15 +734,16 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             }
             val base = if (server.protocol == DnsProtocol.HTTPS) {
                 val path = server.path.ifBlank { "/dns-query" }
-                "https://$host:${server.port}$path"
-            } else "$scheme://$host:${server.port}"
+                "https://$urlHost:${server.port}$path"
+            } else "$scheme://$urlHost:${server.port}"
             val withDefaults = base
             val suffix = detourProxy?.let { "#$it" } ?: ""
             return withDefaults + suffix
         }
         val remoteDns = dnsServer(dns.remote, if (dns.remote.detour.name == "PROXY") remoteProxy else null)
         val directDns = dnsServer(dns.direct, null)
-        val remoteList = listOfNotNull(remoteDns)
+        // 直连模式不得引用远程 DNS（包括用户 DNS 规则里的 REMOTE 目标）；统一落到直连 DNS。
+        val remoteList = if (isDirect) emptyList() else listOfNotNull(remoteDns)
         val directList = listOfNotNull(directDns)
         val policy = LinkedHashMap<String, Any?>()
         for ((index, rule) in dns.rules.withIndex()) {
@@ -749,7 +752,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             val values = split(rule.value)
             if (values.isEmpty()) { err("INVALID_RULE", "$path.value", "DNS 规则值为空", "填写域名或规则集名称"); continue }
             val servers = when (rule.target) {
-                DnsTarget.REMOTE -> remoteList
+                DnsTarget.REMOTE -> if (isDirect) directList else remoteList
                 DnsTarget.DIRECT -> directList
                 DnsTarget.REJECT -> { err("UNSUPPORTED_DNS_RULE", path, "Mihomo DNS 规则不支持 REJECT 目标", "改用其他目标或内核"); emptyList() }
             }
@@ -778,17 +781,16 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             warn("FAKEIP_DISABLED_DIRECT", "settings.dns.fakeIp", "Mihomo 直连模式不使用 FakeIP，已改用真实 DNS（避免 FakeIP 直连失效）")
         }
         // DIRECT 目标域名解析不能依赖走不通的远程 DoH；default-nameserver 必须用纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap。
-        if (isRule || isDirect) {
-            val bootstrapHost = dns.direct.host.trim()
-            val bootstrapOk = (dns.direct.protocol == DnsProtocol.UDP || dns.direct.protocol == DnsProtocol.TCP) && isIp(bootstrapHost)
-            if (!bootstrapOk) {
-                err(
-                    "DNS_BOOTSTRAP_INVALID",
-                    "settings.dns.direct",
-                    "Mihomo 的 default-nameserver 必须是纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap（当前 dns.direct=${dns.direct.protocol.name} ${dns.direct.host}）",
-                    "把直连 DNS 改为如 udp://223.5.5.5:53，或关闭 DNS/改用其他内核",
-                )
-            }
+        // 三种路由模式都会生成 default-nameserver，因此 GLOBAL 也要校验，否则会在内核启动时才失败。
+        val bootstrapHost = dns.direct.host.trim()
+        val bootstrapOk = (dns.direct.protocol == DnsProtocol.UDP || dns.direct.protocol == DnsProtocol.TCP) && isIp(bootstrapHost)
+        if (!bootstrapOk) {
+            err(
+                "DNS_BOOTSTRAP_INVALID",
+                "settings.dns.direct",
+                "Mihomo 的 default-nameserver 必须是纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap（当前 dns.direct=${dns.direct.protocol.name} ${dns.direct.host}）",
+                "把直连 DNS 改为如 udp://223.5.5.5:53，或关闭 DNS/改用其他内核",
+            )
         }
         if (dns.resolveProxyDomainsVia == DnsTarget.REMOTE && remoteList.isNotEmpty()) {
             warn("DNS_PROXY_RESOLVE_DIRECT", "settings.dns.resolveProxyDomainsVia", "Mihomo 解析代理服务器域名使用直连 DNS(bootstrap) 以避免循环依赖，REMOTE 设置仅对普通 DNS 生效")

@@ -19,14 +19,22 @@ object ProcFsSocketOwner {
     private val cache = LinkedHashMap<String, Cached>()
     private var lastScanAt = 0L
 
-    /** 纯逻辑：距上次全扫不足 250ms 则跳过（返回 false），保证最坏 <=4 次/秒。 */
-    internal fun canScanNow(lastScanAt: Long, now: Long): Boolean = lastScanAt <= 0L || now - lastScanAt >= MIN_SCAN_INTERVAL_MS
+    /**
+     * 纯逻辑：距上次全扫不足 250ms 则跳过（返回 false），保证最坏 <=4 次/秒。
+     * 系统时间回拨时 [now] 小于 [lastScanAt]，不能把扫描永久锁死，按需要重新扫描（最多多出一次）。
+     */
+    internal fun canScanNow(lastScanAt: Long, now: Long): Boolean =
+        lastScanAt <= 0L || now < lastScanAt || now - lastScanAt >= MIN_SCAN_INTERVAL_MS
+
+    /** 正/负缓存都在同一 TTL 内命中；系统时间回拨视为失效，避免旧结果被无限复用。 */
+    internal fun isCacheFresh(cachedAt: Long, now: Long): Boolean =
+        now >= cachedAt && now - cachedAt < CACHE_TTL_MS
 
     @Synchronized
     fun findUid(protocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int): Int? {
         val now = System.currentTimeMillis()
         val key = "$protocol|$sourceAddress:$sourcePort|$destinationAddress:$destinationPort"
-        cache[key]?.let { if (now - it.at < CACHE_TTL_MS) return it.uid }
+        cache[key]?.let { if (isCacheFresh(it.at, now)) return it.uid }
         if (!canScanNow(lastScanAt, now)) return null
         lastScanAt = now
         val uid = scan(protocol, sourceAddress, sourcePort, destinationAddress, destinationPort)

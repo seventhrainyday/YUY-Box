@@ -68,7 +68,8 @@ private object JniXrayBridge : XrayBridge {
  * 与 sing-box 的差异：
  * - Xray 无 CommandServer/CommandClient，没有分组选择、连接列表、内核 URL 测速；
  *   这些操作明确抛 [EngineException]，绝不伪造成功或假数据；
- * - 日志由配置里的 log.error 文件输出，JNI 不回调 Kotlin；本引擎只发少量生命周期日志；
+ * - access/error 日志由 Xray 写入配置指定的文件，JNI 不回调 Kotlin；本引擎除少量生命周期日志外，
+ *   还 tail 这两个源文件（不含 DNS 查询明细，Xray access/error 不记录每次 DNS 解析）；
  * - 流量统计靠周期 [XrayBridge.queryStats]（依赖配置里的 stats/policy），
  *   轮询失败只降级遥测，不停止/重启内核，也不发 [EngineEvent.Failed]；
  * - 同引擎 reload 采用 JNI stop + start：保留 host 与已有 TUN fd（仅在需要在无 TUN 与
@@ -130,6 +131,17 @@ class XrayEngine(
 
     @Volatile
     private var logTailJob: Job? = null
+
+    @Volatile
+    private var logTailDir: String? = null
+
+    /** 最近一次挂过 tail 的日志目录：停止后 session 已清空，清空日志仍可截断遗留源文件。 */
+    @Volatile
+    private var lastLogDir: String? = null
+
+    /** tail 代次：清空/停止/失败启动/切换目录后递增，使旧循环在下一轮直接退出。 */
+    @Volatile
+    private var logTailGeneration: Long = 0L
 
     @Volatile
     private var accessOffset: Long = 0L
@@ -214,6 +226,9 @@ class XrayEngine(
             }
         } catch (t: Throwable) {
             EngineTrace.error("xray", "start failed", "reason=${t.message ?: t.javaClass.name}")
+            // 启动失败必须撤掉本次启动前挂好的 tail job 并复位 offset/代次，
+            // 否则遗留 job 会在同一 engine 重试 start 后继续读旧目录/旧 offset。
+            stopLogTail()
             if (opened) runCatching { host.closeTun() }
             this.host = null
             this.session = null
@@ -304,8 +319,7 @@ class XrayEngine(
     override suspend fun stop() {
         stopping = true
         EngineTrace.step("xray", "stop begin", "nativeRunning=$nativeRunning tunFd=$tunFd")
-        logTailJob?.cancel()
-        logTailJob = null
+        stopLogTail()
         running = false
         pollJob?.cancelAndJoin()
         pollJob = null
@@ -360,9 +374,9 @@ class XrayEngine(
     }
 
     override suspend fun clearLogs() {
-        val dir = session?.workingDir
-        if (dir != null) {
-            synchronized(logFileLock) {
+        synchronized(logFileLock) {
+            val dir = session?.workingDir ?: lastLogDir
+            if (dir != null) {
                 val access = File(dir, "xray-access.log")
                 val error = File(dir, "xray-error.log")
                 XrayLogFiles.clear(access)
@@ -370,8 +384,9 @@ class XrayEngine(
                 accessOffset = 0L
                 errorOffset = 0L
             }
+            // 与 tail 的读取+发送共用同一把锁，保证清空后不会再有清空前的旧行冒出来。
+            emit(EngineEvent.LogsCleared)
         }
-        emit(EngineEvent.LogsCleared)
     }
 
     // ===================== 遥测 =====================
@@ -440,35 +455,63 @@ class XrayEngine(
      * 源文件每个上限 [XrayLogFiles.MAX_BYTES]（1 MiB），tail 在完整消费后原地截断（Xray O_APPEND 写入）。
      */
     private fun startLogTail(session: EngineSession) {
-        if (logTailJob != null) return
         val dir = session.workingDir
         synchronized(logFileLock) {
-            val access = File(dir, "xray-access.log")
-            val error = File(dir, "xray-error.log")
-            // 首次挂 tail：从 0 开始（prepareFreshLogTail 已清空旧文件）；重载路径复用既有 job/offset。
-            accessOffset = if (access.exists() && access.length() > 0 && !running) 0L else if (access.exists()) access.length() else 0L
-            errorOffset = if (error.exists() && error.length() > 0 && !running) 0L else if (error.exists()) error.length() else 0L
+            lastLogDir = dir
+            val existing = logTailJob
+            if (existing != null && existing.isActive && logTailDir == dir) return
+            // 上一次 job 已结束、或 reload 换了 workingDir：先让旧循环失效，避免它继续读旧目录。
+            logTailGeneration++
+            existing?.cancel()
+            logTailJob = null
+            if (logTailDir != dir) {
+                // 新目录的源日志尚未读过：从 0 开始，确保内核启动最初的行不被跳过。
+                logTailDir = dir
+                accessOffset = 0L
+                errorOffset = 0L
+            }
+            val generation = logTailGeneration
+            logTailJob = scope.launch { logTailLoop(dir, generation) }
         }
-        logTailJob = scope.launch {
-            while (isActive && !stopping) {
-                delay(500L)
-                if (!running) continue
+    }
+
+    /** 取消当前 tail job 并递增代次，使仍在跑的一轮读到代次不匹配后直接退出。 */
+    private fun stopLogTail() {
+        synchronized(logFileLock) {
+            logTailGeneration++
+            logTailJob?.cancel()
+            logTailJob = null
+            logTailDir = null
+            accessOffset = 0L
+            errorOffset = 0L
+        }
+    }
+
+    private suspend fun CoroutineScope.logTailLoop(dir: String, generation: Long) {
+        val access = File(dir, "xray-access.log")
+        val error = File(dir, "xray-error.log")
+        while (isActive && !stopping) {
+            delay(500L)
+            if (!running) continue
+            val now = System.currentTimeMillis()
+            synchronized(logFileLock) {
+                if (generation != logTailGeneration || !running || stopping) return
                 val entries = ArrayList<EngineLog>()
-                val now = System.currentTimeMillis()
                 try {
-                    synchronized(logFileLock) {
-                        // 每轮最多 4×256KiB，快速追上并触发轮转。
-                        repeat(4) {
-                            readNewLines(File(dir, "xray-access.log"), accessOffset, now, EngineLogLevel.INFO, entries) { accessOffset = it }
-                            readNewLines(File(dir, "xray-error.log"), errorOffset, now, EngineLogLevel.WARN, entries) { errorOffset = it }
-                            accessOffset = XrayLogFiles.rotateIfNeeded(File(dir, "xray-access.log"), accessOffset)
-                            errorOffset = XrayLogFiles.rotateIfNeeded(File(dir, "xray-error.log"), errorOffset)
-                        }
+                    // 每轮最多 4×256KiB，快速追上并触发轮转。
+                    repeat(4) {
+                        readNewLines(access, accessOffset, now, EngineLogLevel.INFO, entries) { accessOffset = it }
+                        readNewLines(error, errorOffset, now, EngineLogLevel.WARN, entries) { errorOffset = it }
+                        accessOffset = XrayLogFiles.rotateIfNeeded(access, accessOffset)
+                        errorOffset = XrayLogFiles.rotateIfNeeded(error, errorOffset)
                     }
                 } catch (_: Throwable) {
                     // 日志文件可能暂时不存在/被截断：下一轮重试，不影响内核。
                 }
-                if (entries.isNotEmpty()) emit(EngineEvent.Logs(entries))
+                // 在锁内发送：与 clearLogs 的 LogsCleared 严格有序，清空后才不会冒出清空前的旧行。
+                if (entries.isNotEmpty() && generation == logTailGeneration) {
+                    emit(EngineEvent.Logs(entries))
+                }
             }
         }
     }
@@ -477,6 +520,12 @@ class XrayEngine(
     private fun prepareFreshLogTail(session: EngineSession) {
         val dir = session.workingDir
         synchronized(logFileLock) {
+            lastLogDir = dir
+            // 同一 engine 若上次启动失败遗留 tail job，必须先使其失效并复位 offset。
+            logTailGeneration++
+            logTailJob?.cancel()
+            logTailJob = null
+            logTailDir = dir
             val access = File(dir, "xray-access.log")
             val error = File(dir, "xray-error.log")
             XrayLogFiles.clear(access)
@@ -501,14 +550,18 @@ class XrayEngine(
         if (length <= offset) return
         RandomAccessFile(file, "r").use { raf ->
             raf.seek(offset)
-            val bytes = ByteArray((length - offset).coerceAtMost(256 * 1024L).toInt())
+            val toRead = (length - offset).coerceAtMost(256 * 1024L).toInt()
+            if (toRead <= 0) return
+            val bytes = ByteArray(toRead)
             val read = raf.read(bytes)
             if (read <= 0) return
-            var end = read
             // 只消费完整行，最后未换行的部分留到下一轮继续读（不移动偏移）。
-            val lastNl = bytes.indexOfLast { it == '\n'.code.toByte() }
+            var lastNl = -1
+            for (i in 0 until read) {
+                if (bytes[i] == '\n'.code.toByte()) lastNl = i
+            }
             if (lastNl < 0) return
-            end = lastNl + 1
+            val end = lastNl + 1
             val text = String(bytes, 0, end, Charsets.UTF_8)
             for (line in text.split('\n')) {
                 val trimmed = line.trimEnd('\r')

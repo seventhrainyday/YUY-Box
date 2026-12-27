@@ -1,21 +1,38 @@
 # 更新日志
 
+## 1.0.8 (2026-12-27)
+
+> 状态：代码 + 单测层面；**不声称任何真机通过**。真机验收清单见 `ACCEPTANCE.md` 3.10，全部待用户真机验收。
+
+- **A0 Mihomo DIRECT DNS**：`bypassLan` 私有网段列表排除 `198.18.0.0/15`，避免 FakeIP 连接被 `DIRECT` 抢走；直连模式不启用 FakeIP、改用直连真实 DNS；`default-nameserver` 必须是纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap（不满足生成期报 `DNS_BOOTSTRAP_INVALID`）；解析代理服务器域名固定走直连 DNS；配置固定 `geo-auto-update: false`，离线 geodata 不自动在线更新。
+- **A0 Xray FakeIP 边界**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；启用 FakeIP 时强制开启 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly: true`（未开 sniff 时告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；路由把 `198.18.0.0/15`、`fc00::/18`（IPv6 开启时另含 `2001:2::/48`）指向 blackhole，fakeIP 记录缺失时黑洞丢弃，绝不把假 IP 发给节点或直连。
+- **A0 切内核窗口**：`:restart` 跳板以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 置顶到原主任务并 `finish()`（不再使用 `finishAndRemoveTask()` / `CLEAR_TASK`）；新进程 `MainActivity` 以 `CLEAR_TOP|SINGLE_TOP` 复用原任务。切换期间仍有短暂断网，最近任务是否只剩一张卡片待真机验证。
+- **A 守卫与失败处理**：`:guard` 不再 30 秒自动停止；8 秒未被新引擎接替时只更新通知并继续黑洞阻断，由用户重试/手动停止或新 VPN 替换。服务启动失败时先尝试建立守卫 VPN；守卫失败则保留现有 TUN 继续阻断（不关闭唯一 TUN 造成静默直连），拒绝时通过 UI 失败回调显示原因。旧进程退出改为文件锁握手（`files/restart-old.lock`），跳板拿到锁才启动新进程，替代 PID 轮询。
+- **B reload/TUN 安全**：reload 前比较 TUN 参数指纹（MTU/IPv6/DNS/路由/分应用/excludeSelf 等），参数变化明确拒绝并要求断开重连，绝不静默复用旧 TUN；`EngineReloadException(oldConfigRestored=true)` 让服务层不再执行第二轮 reload；保留 `mihomo-jni` 启动时 `syscall.Dup` TUN fd 的 double-close 修复证据。
+- **C 日志上限/清空/导出**：Xray access/error 源日志单文件上限 1 MiB（`XrayLogFiles`，access+error 合计最多 2 MiB），仅在 tail 完整消费后原地截断；清空日志同步清源文件；导出包含历史进程日志与 `LOG FILE` 边界并继续脱敏（导出的是已 tail 入应用日志的行，不是源文件原文）。应用自身 `files/logs/` 仍为 2 MiB/份、按天/大小轮转、保留最近 3 份。
+- **D 防篡改/离线更新**：离线 geodata 每次启动前校验 SHA-256（随包资产与解压目标均校验），损坏/缺失拒绝启动；Mihomo `geo-auto-update: false`；`.gitattributes` 将 `*.dat` 标为 binary，避免文本转换破坏 geodata。
+- **E GLOBAL 根因结论**：1.0.6 首启显示 GLOBAL 是当时设置即为 global 的预期结果，不是 Mihomo 选错出站；保留显式 GLOBAL 组与 `PUT /proxies/GLOBAL`。Mihomo `store-selected: false` 会让 reload/重启后的组内手动选择回到配置顺序首节点，UI 已加提示，属于当前实现限制。
+- **F procfs/能力边界**：procfs 回退全量扫描最多 4 次/秒、查询结果缓存 5 秒、命中日志 5 秒限频；现代 Android 对 `/proc/net` 与其他进程 fd 的访问受厂商/版本限制，**能力未在真机证实**。FakeIP 映射跨内核切换（尤其 Xray 无持久化）可能缺失，相关日志 5 秒限频，缺失时不静默改走错误出站；真机待验证。
+- **G IPv6 自动模式**：关闭/自动/开启三档均写入启动日志；自动模式按当前网络是否有全局 IPv6 解析为 enabled/disabled，并把 configured/effective 固化到 active meta，服务启动/重载按 effective 值构建 TUN 与配置，避免配置与 TUN 不一致。
+- 版本 `1.0.8`；同签名、versionCode 递增，**1.0.8 覆盖安装未真机验证**（1.0.6/1.0.7 同样只满足同签名、versionCode 递增，覆盖安装未真机验证）。
+
 ## 1.0.7 (2026-12-27)
 
 - **绕过大陆三核等价（A）**：Mihomo 生成 `GEOSITE,cn,DIRECT`/`GEOIP,cn,DIRECT,no-resolve` 与 `geodata-mode: true`；Xray 生成 `geosite:cn`/`geoip:cn` 直连路由并支持 GEOSITE/GEOIP 路由与 DNS 规则；sing-box 保持 `.srs`。三内核均随 APK 打包离线 `geosite.dat`/`geoip.dat`（Xray v26.9.30 官方，SHA256 校验），新增 `scripts/fetch-geodata.sh`，离线优先；Mihomo/Xray 国内域名 DNS 走直连（Mihomo 同时设置 fake-ip-filter geosite:cn）；规则顺序统一为局域网 → 绕过大陆 → 用户规则 → MATCH。新增三内核 `golden/.../bypass-cn.*` 与 `mihomo/global-mode.yaml`，官方 sing-box/xray/mihomo 解析校验通过。
 - **Mihomo 模式/选中节点确定性（B）**：GLOBAL 模式显式生成 GLOBAL 组且首项为选中节点，规则模式不操作 GLOBAL；启动日志打印真实 mode/finalTag，GLOBAL 落地后记录选中出站；reload/冷启动/重启路径配置模式一致。
-- **最近任务单卡片（C）**：`:restart` 跳板 `excludeFromRecents + noHistory + 独立 taskAffinity`，等旧进程退出后以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 复用主任务并 `finishAndRemoveTask()`。
+- **最近任务单卡片（C，目标）**：`:restart` 跳板 `excludeFromRecents + noHistory + 独立 taskAffinity`，等旧进程退出后以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 复用主任务并 `finishAndRemoveTask()`；该 `finishAndRemoveTask()` 实现已于 1.0.8 改为 `finish()`（保留主任务），效果待真机验证。
 - **Xray 可观测性（D）**：开启 `log.access`，XrayEngine 实时 tail `xray-access.log`/`xray-error.log` 进入应用日志（脱敏、分级）；stats 流量计数照常；不支持操作仍明确报错。
 - **sing-box 控制通道（E）**：先启动/重载服务再订阅 CommandClient，reload 先 retire 旧 client；旧 epoch/重复/停止中的断连不再告警或重复重连，只重连 client，绝不重载隧道；新增 CommandClientPolicy 测试。
 - **进程归属/FakeIP/连接拒绝（F）**：`FindConnectionOwner` 增加 procfs 回退，未知 owner 返回空 owner（不再刷 failed to search process）；sing-box FakeIP 持久化 cache_file 校验，Mihomo `store-fake-ip: true`；连接拒绝/超时日志分类带 outbound/target。
 - **IPv6 显式化（G）**：设置/启动日志显式打印 IPv6 模式；关闭时明确为 “disabled by setting”，AAAA 空答是用户知情行为，默认值保持不变。
-- **无直连泄漏窗口（H）**：Mihomo reload 保留 TUN fd（stop 不再关闭 VpnService TUN）；切内核先用独立 `:guard` 进程守卫 VPN 建立黑洞 TUN（fail-closed，30s 超时兜底），再结束旧进程/启动新内核；跳板等待旧进程真正退出。
-- 版本 `1.0.7` / versionCode `10007`；签名 Release 三 ABI APK 通过 apksigner verify，可覆盖安装 1.0.6。
+- **降低切内核直连窗口（H，非零窗口）**：Mihomo reload 保留 TUN fd（stop 不再关闭 VpnService TUN）；切内核先用独立 `:guard` 进程守卫 VPN 建立黑洞 TUN（fail-closed，30s 超时兜底），再结束旧进程/启动新内核；跳板等待旧进程真正退出。此处的 30 秒自动退出已在 1.0.8 改为持续阻断；VpnService 接管/替换时序由系统决定，不能据此声称不存在直连窗口，真机未验证。
+- 版本 `1.0.7` / versionCode `10007`；签名 Release 三 ABI APK 通过 apksigner verify；同签名、versionCode 递增，**覆盖安装未真机验证**。
 
 ## 1.0.6 (2026-12-27)
 
 - 持久化日志（files/logs，轮转 3 份、每行 flush、进程边界、UncaughtExceptionHandler、导出历史进程日志）、三内核 native 时序日志。
 - 切内核进程重启方案（`:restart` 跳板）、冷启动 `ensureInitialized`、Mihomo TUN fd dup/stop 幂等 + Clash 遥测 stop 前退出、Xray `fakeDns` 格式修复与错误分类透传、Xray 显式 DNS 路由、证书 pin/链式组跳矩阵修正。
+- 版本 `1.0.6`；同签名、versionCode 递增，**覆盖安装未真机验证**。
 
 ## 1.0.5 (2026-12-27)
 

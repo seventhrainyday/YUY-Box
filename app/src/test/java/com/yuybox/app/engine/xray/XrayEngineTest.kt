@@ -39,6 +39,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * 纯 JVM 测试：用 FakeBridge/FakeHost 验证 XrayEngine 的启动、TUN 请求、遥测、
@@ -225,6 +226,81 @@ class XrayEngineTest {
     }
 
     @Test
+    fun failedStartCancelsTailSoRetryReadsFirstLineFromZero() = runBlocking {
+        val failedDir = Files.createTempDirectory("xray-log-failed-start").toFile().absolutePath
+        val retryDir = Files.createTempDirectory("xray-log-retry-start").toFile().absolutePath
+        val bridge = FakeBridge().apply { startError = "boom" }
+        val host = FakeHost()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
+        val seen = CopyOnWriteArrayList<String>()
+        val collector = launch(Dispatchers.Default) {
+            engine.events.collect { ev ->
+                if (ev is EngineEvent.Logs) seen += ev.entries.map { it.message }
+            }
+        }
+        var firstAttempt = true
+        bridge.onStart = {
+            val dir = if (firstAttempt) failedDir else retryDir
+            val line = if (firstAttempt) {
+                "2026/12/27 00:00:00 from 172.19.0.1:9 accepted tcp:failed.example:443 [tun-in >> direct]\n"
+            } else {
+                "2026/12/27 00:00:01 from 172.19.0.1:10 accepted tcp:retry.example:443 [tun-in >> direct]\n"
+            }
+            File(dir, "xray-access.log").appendText(line)
+        }
+        try {
+            val first = runCatching { engine.start(session(workingDir = failedDir), host) }
+            assertTrue("首次启动应失败", first.isFailure)
+            firstAttempt = false
+            bridge.startError = null
+            engine.start(session(workingDir = retryDir), host)
+
+            withTimeout(5000) {
+                while (seen.none { it.contains("retry.example:443") }) delay(10)
+            }
+            // 再多等一轮 tail，确认失败启动留下的 job 不会把旧目录日志重放进来。
+            delay(800)
+            assertTrue("重试启动后必须从新目录 offset=0 读到首行", seen.any { it.contains("retry.example:443") })
+            assertTrue("失败启动遗留的 tail 不得读旧目录", seen.none { it.contains("failed.example:443") })
+        } finally {
+            runCatching { engine.stop() }
+            collector.cancel()
+        }
+    }
+
+    @Test
+    fun xrayTailKeepsIncompleteTrailingLineUntilComplete() = runBlocking {
+        val dir = Files.createTempDirectory("xray-log-partial").toFile().absolutePath
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
+        val seen = CopyOnWriteArrayList<String>()
+        val collector = launch(Dispatchers.Default) {
+            engine.events.collect { ev ->
+                if (ev is EngineEvent.Logs) seen += ev.entries.map { it.message }
+            }
+        }
+        try {
+            engine.start(session(workingDir = dir), host)
+            val access = File(dir, "xray-access.log")
+            val partial = "2026/12/27 00:00:00 from 1.2.3.4:1 accepted tcp:half.example:443 [tun-in >> direct]"
+            access.appendText(partial)
+            delay(1200)
+            assertTrue("没有换行符的半行不得提前消费", seen.none { it.contains("half.example:443") })
+            assertEquals("未完整消费的半行不得被截断", partial.toByteArray().size.toLong(), access.length())
+
+            access.appendText("\n")
+            withTimeout(5000) {
+                while (seen.none { it.contains("half.example:443") }) delay(10)
+            }
+            assertTrue("补齐换行后整行必须正常进入日志", seen.any { it.contains("half.example:443") })
+        } finally {
+            runCatching { engine.stop() }
+            collector.cancel()
+        }
+    }
+
+    @Test
     fun xrayClearLogsTruncatesSourceFilesAndDoesNotReplayOldLines() = runBlocking {
         val dir = Files.createTempDirectory("xray-log-clear").toFile().absolutePath
         val bridge = FakeBridge()
@@ -237,28 +313,41 @@ class XrayEngineTest {
             File(dir, "xray-access.log").appendText("2026/12/27 00:00:00 from 1.2.3.4:1 accepted tcp:old.example:443 [tun-in >> direct]\n")
             File(dir, "xray-error.log").appendText("2026/12/27 00:00:01 [Error] old error\n")
             withTimeout(5000) {
-                var got = false
-                while (!got) {
+                var gotAccess = false
+                var gotError = false
+                while (!(gotAccess && gotError)) {
                     val ev = events.receive()
-                    if (ev is EngineEvent.Logs) got = ev.entries.any { it.message.contains("old.example:443") }
+                    if (ev is EngineEvent.Logs) {
+                        gotAccess = gotAccess || ev.entries.any { it.message.contains("old.example:443") }
+                        gotError = gotError || ev.entries.any { it.message.contains("old error") }
+                    }
                 }
             }
             engine.clearLogs()
             assertEquals(0L, File(dir, "xray-access.log").length())
             assertEquals(0L, File(dir, "xray-error.log").length())
             File(dir, "xray-access.log").appendText("2026/12/27 00:00:02 from 1.2.3.4:2 accepted tcp:new.example:443 [tun-in >> p_a]\n")
-            var newSeen = false
+            File(dir, "xray-error.log").appendText("2026/12/27 00:00:02 [Error] new error\n")
+            var newAccess = false
+            var newError = false
             var oldReplayed = false
             withTimeout(5000) {
-                while (!newSeen) {
+                while (!(newAccess && newError)) {
                     val ev = events.receive()
                     if (ev is EngineEvent.Logs) {
-                        newSeen = ev.entries.any { it.message.contains("new.example:443") }
-                        if (ev.entries.any { it.message.contains("old.example:443") }) oldReplayed = true
+                        for (entry in ev.entries) {
+                            val message = entry.message
+                            if (message.contains("new.example:443")) newAccess = true
+                            if (message.contains("new error")) newError = true
+                            if (message.contains("old.example:443") || message.contains("old error")) {
+                                oldReplayed = true
+                            }
+                        }
                     }
                 }
             }
-            assertTrue("清空后新行必须正常 tail", newSeen)
+            assertTrue("清空后 access 新行必须正常 tail", newAccess)
+            assertTrue("清空后 error 新行必须正常 tail", newError)
             assertTrue("清空后旧行不得重放", !oldReplayed)
         } finally {
             runCatching { engine.stop() }
@@ -274,6 +363,59 @@ class XrayEngineTest {
         assertEquals("未完整消费（offset<length）不得截断", XrayLogFiles.MAX_BYTES, XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES))
         assertEquals("完整消费且超限时应截断并返回 0", 0L, XrayLogFiles.rotateIfNeeded(file, file.length()))
         assertEquals("截断后源文件必须为 0", 0L, file.length())
+    }
+
+    @Test
+    fun xrayClearLogsAfterStopStillTruncatesLastSourceFiles() = runBlocking {
+        val dir = Files.createTempDirectory("xray-log-clear-after-stop").toFile().absolutePath
+        val engine = XrayEngine(bridge = FakeBridge(), pollIntervalMs = 60_000L)
+        engine.start(session(workingDir = dir), FakeHost())
+        engine.stop()
+        val access = File(dir, "xray-access.log")
+        val error = File(dir, "xray-error.log")
+        access.writeText("stale access\n")
+        error.writeText("stale error\n")
+        engine.clearLogs()
+        assertEquals("停止后清空仍应截断 access 源文件", 0L, access.length())
+        assertEquals("停止后清空仍应截断 error 源文件", 0L, error.length())
+    }
+
+    @Test
+    fun xrayLogFileRotationAndClearBoundaries() {
+        val dir = Files.createTempDirectory("xray-log-boundary").toFile()
+        val file = File(dir, "xray-access.log")
+        val missing = File(dir, "missing.log")
+
+        assertEquals("缺失文件不改变 offset", 42L, XrayLogFiles.rotateIfNeeded(missing, 42L))
+        assertFalse("缺失文件不得被创建", missing.exists())
+        XrayLogFiles.clear(missing)
+        assertFalse("清空缺失文件不得创建文件", missing.exists())
+
+        java.io.RandomAccessFile(file, "rw").use { it.setLength(XrayLogFiles.MAX_BYTES) }
+        assertEquals(
+            "恰好 1 MiB 不截断",
+            XrayLogFiles.MAX_BYTES,
+            XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES),
+        )
+        assertEquals(XrayLogFiles.MAX_BYTES, file.length())
+
+        java.io.RandomAccessFile(file, "rw").use { it.setLength(XrayLogFiles.MAX_BYTES + 1) }
+        assertEquals(
+            "超限但未完整消费不截断",
+            XrayLogFiles.MAX_BYTES,
+            XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES),
+        )
+        assertEquals(XrayLogFiles.MAX_BYTES + 1, file.length())
+        assertEquals(
+            "完整消费且超限 1 字节即截断",
+            0L,
+            XrayLogFiles.rotateIfNeeded(file, XrayLogFiles.MAX_BYTES + 1),
+        )
+        assertEquals(0L, file.length())
+
+        file.writeText("old log line\n")
+        XrayLogFiles.clear(file)
+        assertEquals("clear 原地截断到 0", 0L, file.length())
     }
 
     @Test

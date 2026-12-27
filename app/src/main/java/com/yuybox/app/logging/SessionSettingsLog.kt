@@ -13,8 +13,10 @@ object SessionSettingsLog {
             Ipv6Mode.AUTO -> when (effectiveMode) {
                 Ipv6Mode.ENABLED ->
                     "IPv6 mode=auto (configured, effective=enabled: current network has global IPv6; TUN IPv6 address/routes enabled; AAAA resolved normally)"
-                else ->
+                Ipv6Mode.DISABLED ->
                     "IPv6 mode=auto (configured, effective=disabled: current network has no global IPv6; TUN IPv6 disabled; AAAA queries return empty NOERROR)"
+                else ->
+                    "IPv6 mode=auto (configured, effective=${effectiveMode.name.lowercase()}: effective mode was not resolved for this session)"
             }
             Ipv6Mode.DISABLED ->
                 "IPv6 mode=disabled by setting: TUN IPv6 disabled; AAAA queries return empty NOERROR"

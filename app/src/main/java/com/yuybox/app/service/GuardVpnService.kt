@@ -11,23 +11,32 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.app.ServiceCompat
 import com.yuybox.app.R
 import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.system.EngineSwitchGuardPolicy
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 
 /**
  * 内核切换/重启期间的防泄漏守卫 VPN（独立 :guard 进程）：
  * - 旧进程在退出前启动本服务建立一个只丢弃数据的 TUN，先接管 VPN；
  * - 旧进程退出/新进程尚未启动引擎期间，所有流量进入守卫 TUN 被丢弃（失败允许、直连禁止）；
  * - 新进程引擎调用 VpnService.Builder.establish 成功后由系统替换守卫 VPN，守卫 onRevoke/stop 退出；
- * - 最长 30 秒自动退出，避免新引擎启动失败时永久断网（此时主进程显示失败，用户可手动重连）。
+ * - 不自动退出：超过 8 秒仅更新通知提醒用户重试/手动停止，绝不关闭 TUN 放行直连。
  */
 class GuardVpnService : VpnService() {
-    private var pfd: android.os.ParcelFileDescriptor? = null
+    private var pfd: ParcelFileDescriptor? = null
     private val handler = Handler(Looper.getMainLooper())
+    /** 守卫存活锁：:guard 进程持有，进程死亡时由内核释放，用于识别残留的 ready marker。 */
+    private var aliveChannel: FileChannel? = null
+    private var aliveLock: FileLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,12 +46,25 @@ class GuardVpnService : VpnService() {
                 shutdown()
                 return START_NOT_STICKY
             }
+            ACTION_STOP_IF_IDLE -> {
+                // 只取消「尚未建立 TUN」的启动；已接管时必须忽略，避免超时/取消竞态把 VPN 关掉。
+                if (pfd == null) shutdown()
+                return START_NOT_STICKY
+            }
             else -> {
                 startGuardForeground()
                 establishGuard()
+                if (pfd == null) {
+                    PersistentLog.append("ERROR", "[guard] establish failed; stopping guard service without tunnel")
+                    shutdown()
+                    return START_NOT_STICKY
+                }
                 // 不自动放行：若新引擎迟迟未接替守卫，更新通知持续阻断，由用户重试或手动停止。
+                handler.removeCallbacksAndMessages(null)
                 handler.postDelayed({
-                    if (pfd != null) {
+                    if (EngineSwitchGuardPolicy.guardTimeoutAction(pfd != null) ==
+                        EngineSwitchGuardPolicy.GuardTimeoutAction.NOTIFY_KEEP_BLOCKING
+                    ) {
                         notifyBlockedAfterTimeout()
                         PersistentLog.append(
                             "WARN",
@@ -102,10 +124,19 @@ class GuardVpnService : VpnService() {
     private fun establishGuard() {
         if (pfd != null) {
             // 已在阻断：重写 ready marker（startAndWait/重试可能刚删除过 marker）。
-            runCatching { File(filesDir, READY_MARKER).writeText(System.currentTimeMillis().toString()) }
+            writeReadyMarker()
             return
         }
+        // 清理可能残留的旧 marker：本次建立成功并且拿到存活锁后再写入。
+        runCatching { File(filesDir, READY_MARKER).delete() }
+        var fd: ParcelFileDescriptor? = null
         try {
+            // 存活锁必须早于 Builder.establish() 获取：系统替换旧 VPN 触发旧服务 onRevoke 时，
+            // 旧服务靠这把锁判断「是守卫正在接管」，而不是权限被撤销/需要停止守卫。
+            if (!acquireAliveLock()) {
+                PersistentLog.append("ERROR", "[guard] unable to acquire guard alive lock; refusing to establish guard VPN")
+                return
+            }
             val builder = Builder()
                 .setSession("YUY-Box guard")
                 .setMtu(9000)
@@ -114,19 +145,63 @@ class GuardVpnService : VpnService() {
                 .addAddress("fdfe:dcba:9876::1", 126)
                 .addRoute("::", 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
-            val fd = builder.establish()
-            if (fd == null) {
+            val established = builder.establish()
+            if (established == null) {
                 PersistentLog.append("ERROR", "[guard] VpnService.Builder.establish returned null; guard VPN not active")
+                releaseAliveLock()
                 return
             }
-            pfd = fd
+            fd = established
+            pfd = established
             // 不给守卫 VPN 读 TUN fd：只保留 fd 阻止系统回收，流量由内核路由到 TUN 后丢弃。
-            val marker = File(filesDir, READY_MARKER)
-            marker.writeText(System.currentTimeMillis().toString())
+            writeReadyMarker()
             PersistentLog.append("INFO", "[guard] guard VPN established (traffic fail-closed during engine switch)")
         } catch (t: Throwable) {
+            runCatching { fd?.close() }
+            if (pfd == null) releaseAliveLock()
             PersistentLog.append("ERROR", "[guard] failed to establish guard VPN: ${t.javaClass.name}: ${t.message}")
         }
+    }
+
+    private fun writeReadyMarker() {
+        runCatching { File(filesDir, READY_MARKER).writeText(System.currentTimeMillis().toString()) }
+            .onFailure {
+                PersistentLog.append("ERROR", "[guard] unable to write ready marker: ${it.javaClass.simpleName}")
+            }
+    }
+
+    private fun acquireAliveLock(): Boolean {
+        releaseAliveLock()
+        var channel: FileChannel? = null
+        return try {
+            val ch = FileOutputStream(File(filesDir, ALIVE_LOCK), true).channel
+            channel = ch
+            val lock = try {
+                ch.tryLock()
+            } catch (_: OverlappingFileLockException) {
+                null
+            }
+            if (lock == null) {
+                runCatching { ch.close() }
+                false
+            } else {
+                aliveChannel = channel
+                aliveLock = lock
+                true
+            }
+        } catch (_: Throwable) {
+            runCatching { channel?.close() }
+            false
+        }
+    }
+
+    private fun releaseAliveLock() {
+        val lock = aliveLock
+        val channel = aliveChannel
+        aliveLock = null
+        aliveChannel = null
+        runCatching { lock?.release() }
+        runCatching { channel?.close() }
     }
 
     override fun onRevoke() {
@@ -139,14 +214,17 @@ class GuardVpnService : VpnService() {
         handler.removeCallbacksAndMessages(null)
         runCatching { pfd?.close() }
         pfd = null
+        releaseAliveLock()
         runCatching { File(filesDir, READY_MARKER).delete() }
         stopForegroundCompat()
         super.onDestroy()
     }
 
     private fun shutdown() {
+        handler.removeCallbacksAndMessages(null)
         runCatching { pfd?.close() }
         pfd = null
+        releaseAliveLock()
         runCatching { File(filesDir, READY_MARKER).delete() }
         stopForegroundCompat()
         stopSelf()
@@ -159,39 +237,133 @@ class GuardVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.yuybox.app.action.GUARD_START"
         const val ACTION_STOP = "com.yuybox.app.action.GUARD_STOP"
+        const val ACTION_STOP_IF_IDLE = "com.yuybox.app.action.GUARD_STOP_IF_IDLE"
         const val READY_MARKER = "guard-ready"
+        private const val ALIVE_LOCK = "guard-alive.lock"
         private const val CHANNEL_ID = "yuy_guard"
         private const val NOTIFICATION_ID = 0x4755
         private const val TIMEOUT_NOTIFY_MS = 8_000L
 
-        fun isBlocking(context: Context): Boolean = File(context.filesDir, READY_MARKER).isFile
+        /**
+         * 守卫是否真的在阻断：要求 ready marker 存在，并且 :guard 进程仍持有 guard-alive.lock。
+         * 守卫进程死亡/被系统杀掉后内核释放文件锁，残留 marker 会被清理并返回 false，
+         * 避免把 stale marker 当成有效阻断而放行切内核。
+         */
+        fun isBlocking(context: Context): Boolean {
+            val app = context.applicationContext ?: context
+            val marker = File(app.filesDir, READY_MARKER)
+            if (!marker.isFile) return false
+            val aliveFile = File(app.filesDir, ALIVE_LOCK)
+            var channel: FileChannel? = null
+            return try {
+                val ch = FileOutputStream(aliveFile, true).channel
+                channel = ch
+                val lock = try {
+                    ch.tryLock()
+                } catch (_: OverlappingFileLockException) {
+                    // 同一进程（守卫自身）持锁：仍视为阻断中
+                    return true
+                }
+                if (lock == null) {
+                    // 其它进程（:guard）持有存活锁 -> 守卫 TUN 有效
+                    true
+                } else {
+                    // 无人持锁：marker 是守卫进程死亡后的残留，先删 marker 再释放探测锁。
+                    runCatching { marker.delete() }
+                    runCatching { lock.release() }
+                    false
+                }
+            } catch (_: Throwable) {
+                // 无法验证存活锁时不要把 marker 当成有效阻断：按「未确认阻断」处理，
+                // 调用方会保留旧连接/现有 TUN 或重试守卫，而不是据此杀掉旧进程。
+                false
+            } finally {
+                runCatching { channel?.close() }
+            }
+        }
 
+        /**
+         * :guard 进程是否存活（不论 ready marker 是否已写出）。守卫在 Builder.establish() 之前就持有
+         * guard-alive.lock，因此旧 VPN 服务的 onRevoke 可用它识别「守卫正在接管 VPN」而不是权限撤销。
+         */
+        fun isGuardProcessAlive(context: Context): Boolean {
+            val app = context.applicationContext ?: context
+            val aliveFile = File(app.filesDir, ALIVE_LOCK)
+            var channel: FileChannel? = null
+            return try {
+                val ch = FileOutputStream(aliveFile, true).channel
+                channel = ch
+                val lock = try {
+                    ch.tryLock()
+                } catch (_: OverlappingFileLockException) {
+                    return true
+                }
+                if (lock == null) {
+                    true
+                } else {
+                    runCatching { lock.release() }
+                    false
+                }
+            } catch (_: Throwable) {
+                // 无法判定时保守认为守卫仍在（避免旧服务误把自己的 onRevoke 当成权限撤销并停掉守卫）。
+                true
+            } finally {
+                runCatching { channel?.close() }
+            }
+        }
+
+        /** 用户主动停止代理时使用：删除 marker 并强制停止守卫服务（唯一允许恢复直连的路径之一）。 */
         fun stop(context: Context) {
             runCatching { File(context.filesDir, READY_MARKER).delete() }
             runCatching { context.stopService(Intent(context, GuardVpnService::class.java)) }
         }
 
         /**
+         * 取消尚未接管 TUN 的守卫启动。真正是否停止由 :guard 进程主线程串行判断：
+         * 已建立 TUN（pfd != null）会忽略请求并继续阻断，避免检查/停止之间的竞态。
+         */
+        fun cancelStartIfNotBlocking(context: Context) {
+            val app = context.applicationContext ?: context
+            if (isBlocking(app)) return
+            runCatching {
+                app.startService(
+                    Intent(app, GuardVpnService::class.java).setAction(ACTION_STOP_IF_IDLE),
+                )
+            }.onFailure {
+                PersistentLog.append("WARN", "[guard] cancel start request failed: ${it.javaClass.simpleName}")
+            }
+        }
+
+        /**
          * 启动守卫 VPN 并等待其建立（阻塞，仅可在 IO 线程调用）。返回 true 表示黑洞 TUN 已生效。
          * 失败/超时不会触碰旧 VPN；调用方必须根据 false 保持旧连接或保留既有 TUN 阻断，不得直接放行。
+         * 主线程调用时绝不 sleep（防 ANR）：只触发启动并立即按当前状态返回，后续守卫接管也仍是 fail-closed。
          */
         fun startAndWait(context: Context, timeoutMs: Long = 3000L): Boolean {
-            val app = context.applicationContext
-            val marker = File(app.filesDir, READY_MARKER)
-            runCatching { marker.delete() }
+            val app = context.applicationContext ?: context
+            if (isBlocking(app)) return true
             val started = runCatching {
                 ContextCompat.startForegroundService(
                     app,
                     Intent(app, GuardVpnService::class.java).setAction(ACTION_START),
                 )
             }.isSuccess
-            if (!started) return false
-            val deadline = System.currentTimeMillis() + timeoutMs
-            while (System.currentTimeMillis() < deadline) {
-                if (marker.isFile) return true
-                Thread.sleep(50L)
+            if (!started) return isBlocking(app)
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                PersistentLog.append("WARN", "[guard] startAndWait called on main thread; refusing to block (fail-closed)")
+                return isBlocking(app)
             }
-            return marker.isFile
+            val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
+            while (System.currentTimeMillis() < deadline) {
+                if (isBlocking(app)) return true
+                try {
+                    Thread.sleep(50L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return isBlocking(app)
+                }
+            }
+            return isBlocking(app)
         }
     }
 }
