@@ -139,9 +139,10 @@
                 "type": "field",
                 "ip": [
                     "198.18.0.0/15",
-                    "fc00::/18"
+                    "fc00::/18",
+                    "2001:2::/48"
                 ],
-                "outboundTag": "p_fakeipnode"
+                "outboundTag": "block"
             },
             {
                 "type": "field",
