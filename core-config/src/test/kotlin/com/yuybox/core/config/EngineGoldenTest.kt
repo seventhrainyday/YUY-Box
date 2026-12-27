@@ -374,6 +374,17 @@ class EngineGoldenTest {
     }
 
     @Test
+    fun singboxFakeIpEnablesPersistentCacheFile() {
+        val result = generateSuccess(EngineFixtures.bypassCnScenario(fakeIp = true), KernelEngine.SING_BOX)
+        val root = parseJson(result.content)
+        val cache = root["experimental"]?.jsonObject?.get("cache_file")?.jsonObject
+        assertNotNull("sing-box FakeIP 应启用 experimental.cache_file 持久化映射", cache)
+        assertEquals("true", cache!!["enabled"]?.jsonPrimitive?.content)
+        assertEquals("true", cache["store_fakeip"]?.jsonPrimitive?.content)
+        assertTrue(cache["path"]?.jsonPrimitive?.content.orEmpty().endsWith("cache.db"))
+    }
+
+    @Test
     fun bypassCnOffEmitsNoGeoDirectRulesForAnyEngine() {
         val req = EngineFixtures.bypassCnScenario(bypassCn = false)
         val sb = (EngineConfigs.generate(req, KernelEngine.SING_BOX) as EngineConfigResult.Success).content

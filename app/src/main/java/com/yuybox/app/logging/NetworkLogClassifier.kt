@@ -2,8 +2,8 @@ package com.yuybox.app.logging
 
 /** 把内核/连接错误消息归类，补上出站名/目标（能解析时），方便区分目标拒绝与代理握手失败。 */
 object NetworkLogClassifier {
-    private val outboundRegex = Regex("""outbound/[A-Za-z0-9_-]+\\[([^\\]]+)]""")
-    private val targetRegex = Regex("""(?i)(?:to |--> )([A-Za-z0-9_.\\-\\[\\]:]+:\\d{1,5})""")
+    private val outboundRegex = Regex("""outbound/[A-Za-z0-9_-]+\[([^\]]+)]""")
+    private val targetRegex = Regex("""(?i)(?:to |--> )([A-Za-z0-9_.\-\[\]:]+:\d{1,5})""")
     private val refusedRegex = Regex("""(?i)connection refused|connect: connection refused|握手.*refused""")
     private val timeoutRegex = Regex("""(?i)i/o timeout|context deadline exceeded|timed out""")
 

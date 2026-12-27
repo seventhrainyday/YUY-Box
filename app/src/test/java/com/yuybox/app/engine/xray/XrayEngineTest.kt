@@ -20,6 +20,8 @@ import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.ServiceMode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
@@ -35,6 +37,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 /**
  * 纯 JVM 测试：用 FakeBridge/FakeHost 验证 XrayEngine 的启动、TUN 请求、遥测、
@@ -188,6 +192,33 @@ class XrayEngineTest {
         assertEquals(-1, bridge.startCalls.single().tunFd)
         engine.stop()
         assertEquals(1, host.closeCount)
+    }
+
+    @Test
+    fun xrayAccessAndErrorLogsAreTailoredIntoEngineLogs() = runBlocking {
+        val dir = Files.createTempDirectory("xray-log-tail").toFile().absolutePath
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
+        val events = Channel<EngineEvent>(Channel.UNLIMITED)
+        val collector = launch(Dispatchers.Default) { engine.events.collect { events.trySend(it) } }
+        try {
+            engine.start(session(workingDir = dir), host)
+            File(dir, "xray-access.log").appendText("2026/12/27 00:00:00 from 172.19.0.1:1234 accepted tcp:example.com:443 [tun-in >> direct]\n")
+            File(dir, "xray-error.log").appendText("2026/12/27 00:00:01 [Error] outbound/vless[p_a]: connection refused to example.com:443\n")
+            val seen = ArrayList<String>()
+            withTimeout(6000) {
+                while (!(seen.any { it.contains("accepted tcp:example.com:443") } && seen.any { it.contains("连接被拒绝") })) {
+                    val ev = events.receive()
+                    if (ev is EngineEvent.Logs) seen += ev.entries.map { it.message }
+                }
+            }
+            assertTrue("Xray access 日志应进入应用日志", seen.any { it.contains("[tun-in >> direct]") })
+            assertTrue("Xray error/classifier 应带出站/目标", seen.any { it.contains("outbound=p_a") || it.contains("target=example.com:443") })
+        } finally {
+            runCatching { engine.stop() }
+            collector.cancel()
+        }
     }
 
     @Test

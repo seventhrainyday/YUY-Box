@@ -274,6 +274,23 @@ class MihomoEngineTest {
     }
 
     @Test
+    fun ruleModeDoesNotSelectGlobalOutbound() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(bridge = bridge, connectionsPollMs = 60_000, proxiesPollMs = 60_000, random = SecureRandom())
+        val workingDir = Files.createTempDirectory("mihomo-rule-mode").toFile().absolutePath
+        try {
+            engine.start(sampleSession(workingDir, "mode: rule\nrules:\n  - MATCH,p_exit\n"), host)
+            val api = bridge.api
+            assertNotNull(api)
+            val globalPuts = api!!.requests.filter { it.method == "PUT" && it.path == "/proxies/GLOBAL" }
+            assertTrue("规则模式不应通过 GLOBAL 组选择节点：${api.requests.map { it.method + ' ' + it.path }}", globalPuts.isEmpty())
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
+    @Test
     fun reloadRestartsAndRestoresOldSessionOnFailure() = runBlocking {
         val bridge = FakeBridge()
         val host = FakeHost()
@@ -293,6 +310,10 @@ class MihomoEngineTest {
                 bridge.startCalls[0].secret + bridge.startCalls[0].controllerAddr,
                 bridge.startCalls[1].secret + bridge.startCalls[1].controllerAddr,
             )
+            // H 项：Mihomo reload 必须保留同一 TUN fd，reload 期间不关闭 TUN（避免直连泄漏窗口）。
+            assertEquals("reload 期间不得关闭 TUN", 0, host.closeTunCalls.get())
+            assertEquals("reload 应复用同一 TUN fd", 1, host.tunRequests.size)
+            assertEquals(bridge.startCalls[0].tunFd, bridge.startCalls[1].tunFd)
 
             bridge.failNextStart = true
             var failed = false

@@ -701,18 +701,9 @@ class YuyVpnService : VpnService(), EngineHost {
         }
     }
 
-    /** 启动/重载时记录用户显式设置：路由模式、绕过大陆、IPv6（关闭时明确是用户选择，不是静默屏蔽 AAAA）。 */
-    private fun sessionSettingsLogLine(settings: AppSettings): String {
-        val ipv6 = when (settings.ipv6Mode) {
-            com.yuybox.core.model.Ipv6Mode.DISABLED ->
-                "IPv6 mode=disabled by setting: TUN IPv6 disabled; AAAA queries return empty NOERROR (user-selected, not silent)"
-            com.yuybox.core.model.Ipv6Mode.ENABLED ->
-                "IPv6 mode=enabled by setting: TUN IPv6 address/routes enabled; AAAA resolved normally"
-            com.yuybox.core.model.Ipv6Mode.PROXY_ONLY ->
-                "IPv6 mode=proxy-only by setting: public IPv6 proxied, LAN IPv6 bypassed"
-        }
-        return "settings: routeMode=${settings.routeMode.name.lowercase()} bypassCn=${settings.bypassCn} bypassLan=${settings.bypassLan} $ipv6"
-    }
+    /** 启动/重载时记录用户显式设置：路由模式、绕过大陆、IPv6。 */
+    private fun sessionSettingsLogLine(settings: AppSettings): String =
+        com.yuybox.app.logging.SessionSettingsLog.describe(settings)
 
     private fun humanizeError(t: Throwable): String {
         val raw = LogRedactor.redact(t.message ?: t.javaClass.simpleName)
