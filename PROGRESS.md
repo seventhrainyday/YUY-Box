@@ -300,3 +300,20 @@
 - **官方解析**：13 PASS / 1 FAIL（旧 `multi-protocol.json` 缺 cronet 环境库）；报告 `evidence/2026-12-27/kernel-config-validate-1.0.9.txt`。
 - **真机待用户验收**：ACCEPTANCE 3.11（6 次连切内核自动恢复、通知、新图标、Xray URL 测速、1.0.8→1.0.9 覆盖安装）全部 `待用户真机验收`；本环境 `mcp__phone__android_shell` disabled，无法自动覆盖安装。覆盖安装未验证。
 
+## 2026-12-28 1.0.10：FakeIP 直连持久化、通知拆分、节点累计流量、审计修复（真机待用户验收）
+
+> 分支 `fix/1.0.10`（基于 1.0.9 提交）；干净 clone 验证代码 commit `3641d23a814813bdcd1e77f5b893a20aa90f5655`；**无真机通过证据**。1.0.9 真机反馈：全局/规则切直连后浏览器旧 FakeIP（198.18/15）连接因 reload 清空映射被当真实 IP 直连 5 秒超时（sing-box/Mihomo 均有，Xray 同查）。
+
+### 1.0.10 修复摘要
+- **A FakeIP 持久化/快速拒绝**：sing-box/Mihomo/Xray 直连模式保留 FakeIP（cache store/store-fake-ip/fakeDns+sniffing）；切模式/同核 reload 不清映射，旧假 IP 经映射或嗅探还原域名后继续直连；无映射假 IP 走 Xray blackhole、Mihomo/sing-box REJECT/快速拒绝，不 5 秒超时。Xray-core fakeDns 无原生持久化，重载后依赖嗅探；已如实写入文档/矩阵。
+- **B 通知代理/直连拆分**：三引擎 OutboundTraffic 改为按 tag 累计（sing-box 连接+链式每跳、Mihomo /connections chains、Xray stats outbound），`TrafficSplitTracker` 产出代理/直连 bps 与总量；通知两行速度+展开各自总量；拆分不可用只显示总速度（不冒充代理速度）。
+- **节点累计流量**：`NodeTrafficStore` 落盘 files/node-traffic.json；profileId 键跨会话/重启/切内核累计，改名/订阅更新不丢，删除 prune；`NodeTrafficAccumulator` 只加正增量并映射链式每跳；卡片右下角 `↑↓`（无数据「—」）；长按单节点重置、设置重置全部；格式复用 formatBytes。
+- **C 审计**：通知切模式 reload 失败回滚 routeMode/bypassCn（SessionRollbackSnapshot 字段+settings/ServiceState 恢复）；引擎成功但 VPN 无 TUN 置 FAILED+失败通知、守卫保持阻断。
+- **D 细节**：失败通知 VISIBILITY_PRIVATE+脱敏 publicVersion；切模式错误进 contentText；monochrome 缩进 66dp 安全圆；版本 1.0.10/10010。
+
+### 1.0.10 验证状态（干净 clone）
+- **单元测试**：干净 clone（commit `3641d23a814813bdcd1e77f5b893a20aa90f5655`，`--no-build-cache --rerun-tasks`）全量 **545** 项（core-link 104 / core-config 173 含 1 skip / core-backup 50 / app 218），0 failures/errors；日志 `evidence/2026-12-27/clean-clone-test-build-1010.log`、输出 `clean-clone-post-1010.txt`。
+- **签名 Release APK**：versionName 1.0.10 / versionCode 10010；arm64 64,141,439（SHA256 `4300fc84a91bc872c5e1e2eb86318042f212032f6220b7e30d7c8dfcd8ade7b7`）、armv7 64,968,109（`16aaaf669648d393fe4ad7a73d7bc572d1f000e95f1826d869ddea357f768ecc`）、x86_64 68,123,532（`abb67fead6f6ac6e1a9735e64e70ed7935ad1ae47ec4e4cb4c3cc20031120965`）；apksigner v2 通过；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.10-arm64-v8a-release.apk`。
+- **官方解析**：13 PASS / 1 FAIL（旧 multi-protocol.json 缺 cronet）；报告 `evidence/2026-12-27/kernel-config-validate-1.0.10.txt`。
+- **真机待用户验收**：ACCEPTANCE 3.12（FakeIP iplark 切直连三核、通知拆分、节点累计/重置/重命名/删除/重启、审计回滚/无 TUN、图标安全圆、1.0.9→1.0.10 覆盖安装）；本环境 `mcp__phone__android_shell` disabled，覆盖安装未验证。
+

@@ -1,5 +1,14 @@
 # 更新日志
 
+## 1.0.10 (2026-12-28)
+
+- **A. FakeIP 跨 reload/切模式持久化与快速拒绝**：sing-box/Mihomo 直连模式保留 FakeIP 与 cache/store-fake-ip，Xray direct 保留 fakeDns+强制 sniffing；切模式/同核 reload 不主动清映射，旧 198.18/15 假 IP（缓存页面连接）经映射/嗅探还原域名后继续直连；无映射假 IP 走 Xray blackhole、Mihomo/sing-box REJECT/快速拒绝，不再 5 秒直连拨号超时。Xray-core fakeDns 无原生持久化字段，依赖嗅探还原，无法嗅探的由 blackhole 快速拒绝。
+- **B. 通知栏代理/直连拆分**：OutboundTraffic 改为三引擎按 tag 累计（sing-box 连接+链式每跳、Mihomo /connections chains、Xray stats outbound）；通知正文两行「代理 ↑↓ / 直连 ↑↓」，展开加代理/直连各自会话总量；拆分数据不可用时明确只显示总速度，不冒充代理速度。
+- **节点流量累计**：节点卡片右下角累计 `↑ ↓`（无数据「—」），落盘 files/node-traffic.json，profileId 为键跨会话/重启/切内核累加，订阅更新/改名不丢，删节点 prune；长按单节点「重置流量统计」、设置「重置全部节点流量统计」；格式复用通知 formatBytes；Mihomo 快照丢最终增量等限制在功能矩阵注明。
+- **C. 审计修复**：通知切模式 reload 失败回滚 routeMode/bypassCn（纳入 SessionRollbackSnapshot），通知/设置不再显示假新模式；引擎启动/重载成功但 VPN 无 TUN 置 FAILED+失败通知，守卫保持阻断，不再误报已连接。
+- **D. 细节**：失败通知加 VISIBILITY_PRIVATE+脱敏 publicVersion；monochrome 图标缩进 66dp 安全圆；切模式失败原因进通知 contentText；版本 1.0.10 / versionCode 10010。
+- **验证**：干净 clone（commit 3641d23）单测 545 项、签名 Release 三 ABI、apksigner v2、官方解析 13 PASS/1 FAIL；**真机项与覆盖安装 1.0.9→1.0.10 全部待用户验收**。
+
 ## 1.0.9 (2026-12-28)
 
 - **切内核自动恢复（真机 1.0.8 根因修复）**：1.0.8 真机日志显示两次切内核新进程已启动、守卫 VPN 持续黑洞、主窗口未回前台、手动打开 App 才 `startEngine`。1.0.9 将自动恢复与 UI 解耦：可见 `EngineRestartActivity` 确认旧进程退出后直接启动 `YuyVpnService` `ACTION_START`（带目标引擎、切换前连接状态 extra），不依赖 `MainActivity` 创建；服务校验目标与 active meta 一致，启动成功才撤守卫；失败保持守卫阻断、通知点按可打开 App 或重试；主窗口 `CLEAR_TOP|SINGLE_TOP` 拉起，失败不影响已恢复连接；修复 `MainActivity` 仅在 `savedInstanceState==null` 消费自动重连标记导致永不恢复的问题；服务/UI 状态对齐，恢复中不误报 FAILED/blocked；ACTION_START 幂等防并发重复 startEngine。

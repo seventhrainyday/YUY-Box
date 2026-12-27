@@ -1,11 +1,6 @@
-CLEAN_HEAD=14f925773126c0db78aa971c4bf453003ceae73a
+CLEAN_HEAD=3641d23a814813bdcd1e77f5b893a20aa90f5655
 CLEAN_STATUS_BEFORE=0
 CLEAN_STATUS_SETUP=0
-> Task :app:mergeReleaseJavaResource
-> Task :app:mergeReleaseStartupProfile
-> Task :app:minifyReleaseWithR8
-> Task :app:produceReleaseComposeMapping
-> Task :app:reportReleaseComposeMappingErrors
 > Task :app:mergeReleaseComposeMapping
 > Task :app:compileReleaseArtProfile
 > Task :app:generateReleaseAssets UP-TO-DATE
@@ -28,7 +23,7 @@ CLEAN_STATUS_SETUP=0
 
 [Incubating] Problems report is available at: file:///workspace/clean1010/build/reports/problems/problems-report.html
 
-BUILD SUCCESSFUL in 8m 46s
+BUILD SUCCESSFUL in 8m 43s
 97 actionable tasks: 97 executed
 Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.7.0/userguide/configuration_cache_enabling.html
 GRADLE_EXIT=0
@@ -36,33 +31,18 @@ core-link: tests=104 failures=0 errors=0 skipped=0
 core-config: tests=173 failures=0 errors=0 skipped=1
 core-backup: tests=50 failures=0 errors=0 skipped=0
 app: tests=218 failures=0 errors=0 skipped=0
--rw-r--r-- 1 root root 64141375 Dec 27 21:35 app/build/outputs/apk/release/app-arm64-v8a-release.apk
--rw-r--r-- 1 root root 64968045 Dec 27 21:34 app/build/outputs/apk/release/app-armeabi-v7a-release.apk
--rw-r--r-- 1 root root 68123468 Dec 27 21:35 app/build/outputs/apk/release/app-x86_64-release.apk
-703c5ea6e31855b37df842e30988451f56658349801e53c60306657b7390fc2d  app/build/outputs/apk/release/app-arm64-v8a-release.apk
-3facf87fae3249df1120ed92c0ea73dad4b4c4ea83cb77a17d546da222f16e8c  app/build/outputs/apk/release/app-armeabi-v7a-release.apk
-7dc2c47fc354a6d4f254790ac79daf633534d7dc007cd384275bfa21bd99d1f3  app/build/outputs/apk/release/app-x86_64-release.apk
+-rw-r--r-- 1 root root 64141439 Dec 27 21:46 app/build/outputs/apk/release/app-arm64-v8a-release.apk
+-rw-r--r-- 1 root root 64968109 Dec 27 21:46 app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+-rw-r--r-- 1 root root 68123532 Dec 27 21:46 app/build/outputs/apk/release/app-x86_64-release.apk
+4300fc84a91bc872c5e1e2eb86318042f212032f6220b7e30d7c8dfcd8ade7b7  app/build/outputs/apk/release/app-arm64-v8a-release.apk
+16aaaf669648d393fe4ad7a73d7bc572d1f000e95f1826d869ddea357f768ecc  app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+abb67fead6f6ac6e1a9735e64e70ed7935ad1ae47ec4e4cb4c3cc20031120965  app/build/outputs/apk/release/app-x86_64-release.apk
   public static final int VERSION_CODE = 10010;
   public static final String VERSION_NAME = "1.0.10";
 Verifies
 Verified using v2 scheme (APK Signature Scheme v2): true
 V2 Signer: certificate SHA-256 digest: 64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0
 V2 Signer: public key SHA-256 digest: 38ff9b05ce46de5411094aa38e2ad615caf63ba7ada57529325f0426153ffe0c
-PASS singbox file=/workspace/clean1010/core-config/src/test/resources/golden/direct-proxy-only.json sha256=9a58515fca4473dda88375c998b12ed300208009d34f757032bff891c67b9f39
-PASS singbox file=/workspace/clean1010/core-config/src/test/resources/golden/global-wireguard.json sha256=40b64441f94079eb9196bda0b7ede41474e4d27ae1721ade65f7fa6b3f044100
-FAIL singbox file=/workspace/clean1010/core-config/src/test/resources/golden/multi-protocol.json sha256=09fdfb95ff76aaade68d334056d6a39a1e1b62fe0c788977f544a7e5908637f7 exit=1
-  | [31mFATAL[0m[0000] initialize outbound[10]: cronet: library not found
-PASS singbox file=/workspace/clean1010/core-config/src/test/resources/golden/vless-reality-rule.json sha256=7b49d8a43489dc0dc98653baa9f18a3fa1c39c782f1d8e71853b305f788a6a62
-PASS singbox file=/workspace/clean1010/core-config/src/test/resources/golden/singbox/bypass-cn.json sha256=ee5f6309b154ef64aa1636f499829d602e4b8372a26dc57ad38c298eced1625a
-PASS singbox file=/workspace/clean1010/core-config/src/test/resources/golden/singbox/chain-two-hop.json sha256=87aa5b1dc1e6d5a6c9659219b9bb12a7624911ec488a7904f1b7257e31c409bd
-VERSION mihomo OK expected=v1.19.0 actual=Mihomo Meta v1.19.0 linux amd64 with go1.23.3 Mon Dec  9 09:51:53 UTC 2024 bin=/tmp/kbin/mihomo
-PASS mihomo file=/workspace/clean1010/core-config/src/test/resources/golden/mihomo/bypass-cn.yaml sha256=2cb2b141015c5105a9ba56dc7ab67a11516be50712855a2398b9b42859fdad88
-PASS mihomo file=/workspace/clean1010/core-config/src/test/resources/golden/mihomo/chain-two-hop.yaml sha256=da29ab78c38ef236f773ba80c84caf7c5dd823fd77ebb80bf93846e2104eb3a0
-PASS mihomo file=/workspace/clean1010/core-config/src/test/resources/golden/mihomo/clash-import-ruleset.yaml sha256=5eb7d22454d4159be3fc02d04dcd8f58ed5951c3bb3e397c070771107fdf8755
-PASS mihomo file=/workspace/clean1010/core-config/src/test/resources/golden/mihomo/global-mode.yaml sha256=eeac63850be4539cd405d6d8859aa28057063848215db63d87409bb90f8fcc9c
-VERSION xray OK expected=v26.9.30 actual=Xray 26.9.30 (Xray, Penetrates Everything.) b26a91d (go1.27.1 linux/amd64) bin=/tmp/kbin/xray
-PASS xray file=/workspace/clean1010/core-config/src/test/resources/golden/xray/bypass-cn.json sha256=5713120320af716e8e01023d01d21c43bbceb0f55a0d9f70ca75eba45871dba0
-PASS xray file=/workspace/clean1010/core-config/src/test/resources/golden/xray/chain-two-hop.json sha256=9122e278e9766f62bf3568a8ea367e702821e62e4bf9e1420955f6848a0e14c2
 PASS xray file=/workspace/clean1010/core-config/src/test/resources/golden/xray/fakeip-dns.json sha256=98812bd0f9ebb95668ff7d86cbb1efa7ace072e10d85b9d2c85ad8ca36e2892d
 PASS xray file=/workspace/clean1010/core-config/src/test/resources/golden/xray/xhttp-vless-encryption.json sha256=939987685cf713fe01fc35b09017958d90387fea0faf381cc08bd5183008685c
 

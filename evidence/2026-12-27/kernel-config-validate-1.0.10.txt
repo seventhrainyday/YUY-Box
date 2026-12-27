@@ -1,5 +1,5 @@
 YUY-Box 三内核配置外部校验（只做解析校验，不是真机连通性验收）
-time=2026-12-27T21:35:16Z mode=golden root=/workspace/clean1010
+time=2026-12-27T21:46:55Z mode=golden root=/workspace/clean1010
 pinned: sing-box=1.14.11 mihomo=v1.19.0 xray=v26.9.30
 samples_dir=/workspace/clean1010/core-config/build/kernel-config-samples
 geodata: /workspace/clean1010/app/src/main/assets/geodata (bundled offline geodata)
