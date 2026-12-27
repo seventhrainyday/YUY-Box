@@ -227,3 +227,31 @@
 - 官方配置解析：Xray `fakeip-dns.json`（FakeIP 开）`Configuration OK`；`chain-two-hop.json`、`xhttp-vless-encryption.json`（FakeIP 关）均 `Configuration OK`；Mihomo `chain-two-hop.yaml`/`clash-import-ruleset.yaml`、sing-box `singbox/chain-two-hop.json` PASS；`scripts/validate-kernel-configs.sh --golden` 汇总 8 PASS/2 FAIL（2 个旧版 sing-box golden 因容器缺少 cronet 动态库 / Android rulesets 文件路径而失败，与本次改动无关；Xray 目标配置全部 PASS）。
 - 签名 Release **1.0.6 / versionCode 10006** 三 ABI APK：arm64-v8a 56,010,481 bytes（SHA256 `a83fee3fc767d1b46d6deeab1ee5adb1e965d61726a9eb12150aa684f2d6c227`）、armeabi-v7a 56,837,151 bytes（`54201ebf8f65b799f47975823f995aceb9c885413760349931e26f52b5ab5911`）、x86_64 59,992,574 bytes（`aca860ea6c224e06abcaee58ca9ab9080d10babec1a28b5fd67a509e2c2a7847`）；apksigner v2 通过；每包仅含对应 ABI 三内核 so；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.6-arm64-v8a-release.apk`。
 - 真机复测：待用户安装 1.0.6 后验证（切内核重启、Mihomo 关闭、Xray FakeIP 启动、日志落盘导出）；主线不声称真机已通过。
+
+## 2026-12-27 1.0.7：1.0.6 真机日志驱动的 A–H 修复（真机复测待用户）
+
+### 1.0.6 真机日志分析结论（Xiaomi 24031PN0DC，4367 行）
+- **Mihomo 首启 GLOBAL**：日志 08:59:03 明确打印 `Mihomo GLOBAL 模式已落地选中出站：p_...`，随后连接 using GLOBAL；08:59:48 reload 后变为 `match Match using p_...`。该首启 YAML 由当时设置生成，`mode` 为 global（引擎按配置执行；不是默认 global 或 selectOutbound 未落地）；reload 后设置/配置为 rule。已改为 GLOBAL 模式显式生成 `GLOBAL` select 组且首项=finalTag（规则模式不操作 GLOBAL），并在启动日志打印真实 mode/finalTag，四路径可核对。
+- **sing-box command client**：每次启动先 connect CommandClient 再 `startOrReloadService`，导致 `get default log level: invalid argument`；reload 后旧 client 的多个 stream `context canceled` 回调被逐个当成 disconnected 排重连。已改为服务先就绪再订阅、reload 先 retire 旧 client、旧/重复/停止中的 disconnected 不告警不重连，只重连 client。
+- **Xray FakeIP**：1.0.6 已修 `fakeDns` 格式；1.0.6 日志 Xray 首启成功但无连接日志，1.0.7 开启 access/error 文件并 tail 进应用日志。
+- **FakeIP 记录缺失**：sing-box `router: missing fakeip record` 出现 1 次（在从 Xray 切到 sing-box 后，旧 Xray fake IP 无法映射）；Mihomo reload 后 `fake DNS record missing` 多次（store-fake-ip 未启用）。已启用 Mihomo `profile.store-fake-ip: true`，sing-box `experimental.cache_file.store_fakeip=true` 保持并加测试；Xray fakeDns 无持久化字段（原生限制，矩阵如实标注）。
+- **进程归属**：`failed to search process: android: connection owner not found` 15 次；已加 procfs 回退，未找到时返回空 owner（不再刷错误；按应用规则对未知 owner fail-closed）。
+- **09:00:19 进程启动无引擎 / 09:00:37 wasConnected=true 重启**：09:00:19 是关闭代理后打开 App 的正常空进程；09:00:37 是配置预览在此进程初始化过内核后连接另一内核触发重启。已让预览不再为预览加载内核原生库；连接分支补 loaded/target 日志。
+- **IPv6**：日志中 AAAA 被 `predefined(NOERROR)` 空答，说明当时设置为 IPv6=关；已在启动/重载日志明确打印 `IPv6 mode=disabled by setting`（用户选择，不静默）并保留默认值。
+- **单卡片/双卡片**：1.0.6 跳板 Activity 已 excludeFromRecents/noHistory 但用 NEW_TASK|CLEAR_TASK 拉起 MainActivity，产生第二张卡片；1.0.7 改 NEW_TASK|CLEAR_TOP|SINGLE_TOP + finishAndRemoveTask，并保持独立 taskAffinity。
+
+### 1.0.7 逐项修复（A–H）
+- **A 绕过大陆**：Mihomo 生成 `GEOSITE,cn,DIRECT` + `GEOIP,cn,DIRECT,no-resolve` + `geodata-mode:true`；Xray 生成 `geosite:cn`/`geoip:cn` 直连并支持 GEOSITE/GEOIP 路由/DNS 规则；sing-box 保持 `.srs`；规则顺序 LAN→绕过大陆→用户规则→MATCH；Mihomo 国内域名 DNS 走直连并设 `fake-ip-filter: [geosite:cn]`，Xray 直连 DNS 注入 `geosite:cn`；新增 `GeoDataProvisioner`（随 APK 打包 Xray v26.9.30 官方 geosite.dat/geoip.dat，SHA256 校验，离线解压到 files/ 与 files/mihomo/；缺失明确报错）、`scripts/fetch-geodata.sh`、三内核 `bypass-cn` golden + 官方校验（新 golden 全 PASS）。矩阵/README 三核语义表已同步。
+- **B Mihomo 模式/选中节点**：GLOBAL 显式组首项 finalTag；规则模式无 GLOBAL PUT（新增测试）；启动日志 `Mihomo 规则/直连模式已生效…` / `GLOBAL 模式已落地选中出站`；服务启动日志记录 settings routeMode/bypassCn。`mihomo/global-mode.yaml` golden 通过官方 mihomo -t。
+- **C 最近任务**：见上；跳板独立任务并 finishAndRemoveTask，等旧 pid 退出后复用主任务。
+- **D Xray 可观测性**：`log.access` 写 `files/xray-access.log`；`XrayEngine` 每 500ms tail access/error（只读完整行、脱敏、分级、连接/路由 `[tun-in >> direct]` 入日志），新增 XrayLogTail 测试；stats 流量计数保持；不支持出站切换/测速/连接列表仍明确抛 EngineException 并在矩阵标注。
+- **E sing-box 控制通道**：先 startOrReloadService 再订阅 CommandClient；reload 前 retireClient；ClientHandler 仅在当前 epoch+未停止+connected 时处理首个 disconnected（CommandClientPolicy 测试），重连只重建 client 不碰隧道。
+- **F 进程归属/FakeIP/拒绝**：`ProcFsSocketOwner` 回退 + 解析测试；未知 owner 返回空（不再刷 failed to search process）；sing-box cache_file 单测、Mihomo store-fake-ip golden 断言；`NetworkLogClassifier` 对 connection refused/超时附加 outbound/target 并测试（接入 sing-box/Mihomo/Xray 日志）。
+- **G IPv6 显式**：`SessionSettingsLog` 启动日志输出 routeMode/bypassCn/bypassLan/IPv6 模式；关闭时明确 `IPv6 mode=disabled by setting… user-selected, not silent`；设置页原有 IPv6 三档入口保留，默认 ENABLED 不变；单测覆盖。
+- **H 防直连窗口**：Mihomo reload 保留 TUN fd（stop 不关 VpnService TUN，失败恢复复用同一 fd；新增单测）；Xray/sing-box reload 原本保留 TUN；切内核前在独立 `:guard` 进程启动守卫 VPN（黑洞 TUN，fail-closed，30s 超时；`GeoDataProvisioner` 与 guard 均失败显式报错不直连），守卫就绪后 `:restart` 跳板等旧进程退出再启动新进程；新引擎建 VPN 后替换/停止守卫。
+
+### 1.0.7 验证结果（yuybox-dev 容器）
+- 全量单测：core-link 104 + core-config 153（含 1 个门控 skip）+ core-backup 50 + app 145 = **452 项，0 failures/errors，1 skipped**。
+- 官方二进制解析校验（`scripts/validate-kernel-configs.sh --golden`，使用随包离线 geodata + 本地 sing-box `.srs`）：**13 PASS / 1 FAIL**；新增 `singbox/bypass-cn.json`、`mihomo/bypass-cn.yaml`、`mihomo/global-mode.yaml`、`xray/bypass-cn.json` 全部 PASS；唯一 FAIL 为旧版 `multi-protocol.json` 缺少 Linux cronet 动态库（环境问题，与 1.0.7 改动无关）。报告：`evidence/2026-12-27/kernel-config-validate-1.0.7.txt`。
+- 签名 Release **1.0.7 / versionCode 10007** 三 ABI APK：arm64-v8a 63,348,611 bytes（SHA256 `fb07cd4287851632ac100bf81e3b4172057be34c91b418fc002f125d4de1dd05`）、armeabi-v7a 64,175,281 bytes（`4dd1f23c60ed868d1c6abaedad6165b8fcdcee3943350ca4e3de7a1c93a04fa5`）、x86_64 67,330,704 bytes（`d568a14eb44fce92673fde356f17447d6405fce9bbee39b64ec7deed74b4440e`）；apksigner v2 通过；每包含对应 ABI 三内核 so 与 assets/geodata/geosite.dat+geoip.dat；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.7-arm64-v8a-release.apk`。
+- **真机未实测项（待用户复测，不声称通过）**：三核×（冷启动、绕过大陆开/关、国内直连/国外代理、DNS 不泄漏、UDP、按应用路由、切节点、切内核、reload、停止、最近任务单卡片）、Xray access/error 日志与 stats、sing-box 连续冷启动/reload 控制通道、FakeIP 重启、Mihomo 模式四路径、守卫 VPN 实测出口 IP 无直连。操作步骤/预期日志关键字见 evidence 1.0.7 节与 README。

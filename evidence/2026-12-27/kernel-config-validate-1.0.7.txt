@@ -1,0 +1,26 @@
+YUY-Box 三内核配置外部校验（只做解析校验，不是真机连通性验收）
+time=2026-12-27T02:15:22Z mode=golden root=/workspace/repo
+pinned: sing-box=1.14.11 mihomo=v1.19.0 xray=v26.9.30
+samples_dir=/workspace/repo/core-config/build/kernel-config-samples
+geodata: /workspace/repo/app/src/main/assets/geodata (bundled offline geodata)
+
+VERSION singbox OK expected=1.14.11 actual=sing-box version 1.14.11 bin=/tmp/kbin/sing-box
+PASS singbox file=/workspace/repo/core-config/src/test/resources/golden/direct-proxy-only.json sha256=8c18d73eae5bfa6b38424f76711ca6756a639c6c2851f0a17d514edb30c7d414
+PASS singbox file=/workspace/repo/core-config/src/test/resources/golden/global-wireguard.json sha256=40b64441f94079eb9196bda0b7ede41474e4d27ae1721ade65f7fa6b3f044100
+FAIL singbox file=/workspace/repo/core-config/src/test/resources/golden/multi-protocol.json sha256=09fdfb95ff76aaade68d334056d6a39a1e1b62fe0c788977f544a7e5908637f7 exit=1
+  | [31mFATAL[0m[0000] initialize outbound[10]: cronet: library not found
+PASS singbox file=/workspace/repo/core-config/src/test/resources/golden/vless-reality-rule.json sha256=c26780fed2fadf64396715ac7a7de11a77153ebbaae77a56e15f1dd45a6752eb
+PASS singbox file=/workspace/repo/core-config/src/test/resources/golden/singbox/bypass-cn.json sha256=3fb6e3574bcbad641bbd7a0f5fefaa0c285965e169e42f487401f765c5b4f5d4
+PASS singbox file=/workspace/repo/core-config/src/test/resources/golden/singbox/chain-two-hop.json sha256=bf75f0b0ba76706322f6833c4cb6cd083fe24c90a0a2a1fddcd8053f847d3f66
+VERSION mihomo OK expected=v1.19.0 actual=Mihomo Meta v1.19.0 linux amd64 with go1.23.3 Mon Dec  9 09:51:53 UTC 2024 bin=/tmp/kbin/mihomo
+PASS mihomo file=/workspace/repo/core-config/src/test/resources/golden/mihomo/bypass-cn.yaml sha256=1d3610604e3dfa183229ded955180ef2c35d26128b66dc99ba7ab64ed42fca38
+PASS mihomo file=/workspace/repo/core-config/src/test/resources/golden/mihomo/chain-two-hop.yaml sha256=573ede2d26d0d58a176d161b8c76ce165b3d3ea659b0623a820e6babe64b7cef
+PASS mihomo file=/workspace/repo/core-config/src/test/resources/golden/mihomo/clash-import-ruleset.yaml sha256=a96004709230db670851fb87a2f7360ab455b6c3f1a255804295546ca4be28d9
+PASS mihomo file=/workspace/repo/core-config/src/test/resources/golden/mihomo/global-mode.yaml sha256=b41ecc18eb2cab53220519727c410cc307049bbbb17f5c33c4e6f53a3f991222
+VERSION xray OK expected=v26.9.30 actual=Xray 26.9.30 (Xray, Penetrates Everything.) b26a91d (go1.27.1 linux/amd64) bin=/tmp/kbin/xray
+PASS xray file=/workspace/repo/core-config/src/test/resources/golden/xray/bypass-cn.json sha256=af5177c1bd0a5aea20f898b2a7f51740725dcac6135e83585ecf70cd4b0151c4
+PASS xray file=/workspace/repo/core-config/src/test/resources/golden/xray/chain-two-hop.json sha256=c14ec96ab9c677206b5ab7afd14d45aebdbbdf12a26190f1d7449728063fd879
+PASS xray file=/workspace/repo/core-config/src/test/resources/golden/xray/fakeip-dns.json sha256=5d449290bcead663b898a2ee1f8341856ccea2d2e000894e428d441e42b666e7
+PASS xray file=/workspace/repo/core-config/src/test/resources/golden/xray/xhttp-vless-encryption.json sha256=3c6e4323dcd5dea2664149f37a84b83cbb823e655d3ab1593075826434f1b41f
+
+SUMMARY pass=13 fail=1 skip=0 version_mismatch=0 require_all=0 require_pinned=0
