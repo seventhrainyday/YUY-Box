@@ -7,9 +7,8 @@ import java.io.RandomAccessFile
  * Xray access/error 源日志轮转与清空。
  *
  * Xray 以 O_APPEND 打开日志文件，因此原地截断（setLength(0)）后下一次写入仍从文件末尾（偏移 0）
- * 开始，不会留下空洞。只有在 tail 已完整消费到文件末尾（offset == length）时才原地截断：
- * 未消费的完整行与末尾半行都保留在文件里，由下一轮继续读取。单文件超过 1 MiB（1,048,576 字节）
- * 才截断，access 与 error 合计最多约 2 MiB。
+ * 开始，不会留下空洞。单文件硬上限 1 MiB（1,048,576 字节）：一旦超过上限立即截断，即使 tail
+ * 尚未追上（未读尾部按 droppedBytes 返回并写 WARN），access 与 error 合计最多约 2 MiB。
  *
  * 与内核追加写入并发时，检查长度和 setLength(0) 之间不是原子操作：极窄窗口内刚追加的行可能被
  * 这一次截断丢掉；截断后的后续行仍由 O_APPEND 正常追加，不会写到旧偏移形成空洞。
@@ -36,7 +35,7 @@ internal object XrayLogFiles {
                 raf.setLength(0)
                 Rotation(0L, actuallyDropped)
             }
-        }.getOrDefault(Rotation(offset, dropped))
+        }.getOrDefault(Rotation(offset, 0L)) // 截断失败绝不能误报 dropped>0
     }
 
     fun clearAll(filesDir: File) {

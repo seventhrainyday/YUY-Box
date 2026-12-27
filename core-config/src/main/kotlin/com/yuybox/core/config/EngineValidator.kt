@@ -766,7 +766,7 @@ internal class EngineValidator(
             validateRuleOutbound(rule.outbound, "$path.outbound")
             // FakeIP 段不能被用户 IP-CIDR 规则指向 DIRECT：假 IP 正式映射前/记录缺失时直连会失败或泄漏，
             // 必须先经 sniffing 还原域名再走域名/真实 IP 规则。显式拦截而不是静默生成。
-            if (rule.type == RuleType.IP_CIDR && request.settings.dns.fakeIp && !isDirect &&
+            if (rule.type == RuleType.IP_CIDR && !isDirect &&
                 rule.outbound.trim() == OutboundRefs.DIRECT &&
                 values.any { FakeIpRangeGuard.overlapsFakeIpRange(it) }
             ) {

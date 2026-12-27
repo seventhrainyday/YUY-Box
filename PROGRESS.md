@@ -14,7 +14,7 @@
 ## v1.0.3 启动闪退修复
 
 - 根因：`MainViewModel` 在 `init` 中启动 `collectServiceState()`，`ServiceState.status` 的首个 `STOPPED` 值会同步进入收集器并执行 `lastReloadHash = null`；该属性的 setter 访问 `reloadHashes`，而 `reloadHashes` 当时声明在 init 之后尚未初始化，导致启动时 NPE 闪退。已把 `reloadHashes` 初始化移到 init 之前。
-- 回归：`HashesTest`、`ReloadHashTrackerTest`、全部 `520` 个单测通过；lint、`assembleDebug` 通过；CI `build`（含签名 Release、tag 版本/versionCode 断言）与 release job 通过。（历史版本记录；测试数占位符待 1.0.8 主代理统一替换。）
+- 回归：`HashesTest`、`ReloadHashTrackerTest`、全部 231 个单测通过；lint、`assembleDebug` 通过；CI `build`（含签名 Release、tag 版本/versionCode 断言）与 release job 通过。
 
 ## 2026-12 残留修复（v1.0.2）
 
@@ -28,7 +28,7 @@
 
 ## 测试与验证（v1.0.1）
 
-- 单元测试（开发容器内 `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 通过）：**520**（1.0.8 当前全量回归；历史旧分项数字已清除）；Android lint 与 `assembleDebug` 通过。
+- 单元测试（开发容器内 `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` 通过）：core-link 102、core-config 51、core-backup 47、app 31，共 **231** 全部通过；Android lint 与 `assembleDebug` 通过。
 - GitHub Actions（v1.0.1 标签）：`build`（libbox 源码构建/缓存 → 单测 → lint → 签名 Release → 版本断言 → apksigner verify）与 `release`（挂载三个 ABI APK 到 Release）均成功。
 - 真机（Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 签名包覆盖安装、数据保留）：
   - 直连模式静置 60 秒（最终版日志 `/sdcard/yuybox-logs-1798292212253.txt`，21:34:13–21:36:52）：
@@ -74,7 +74,7 @@
 
 ### 未开始/阻塞
 - 第 1 部分链式代理 UI/模型/生成器/测速/回归测试：未开始。
-- 第 2 部分 Engine 抽象与 Sing-box 迁移：未开始（需先抽接口再迁移，保证现有 `520` 单测+真机行为零回归）。
+- 第 2 部分 Engine 抽象与 Sing-box 迁移：未开始（需先抽接口再迁移，保证现有 231 单测+真机行为零回归）。
 - 第 3 部分 Mihomo AAR 构建/YAML 生成/TUN/Clash API/随机 secret 遥测：未开始；需先克隆钉版源码并验证 gomobile 构建（ClashMetaForAndroid core 集成方式）。
 - 第 4 部分 Xray AAR 构建/JSON 生成/XHTTP/REALITY/MLKEM/Vision/tun2socks/stats API：未开始；注意 Xray 无稳定 Android TUN，需 hev-socks5-tunnel 或等效方案并做 UDP 实测。
 - 第 5 部分三内核打包/ABI 分包/CI 三内核版本断言/版本展示：未开始。
@@ -83,7 +83,7 @@
 
 ### 续做顺序建议
 1. 先定 `Engine`/`ProxyProfile.engineOverride`/`AppSettings.defaultEngine`/`ProxyGroup.CHAIN` 契约并编译通过（不改现有行为）。
-2. 迁移 SingBoxEngine + 回归 `520` 单测 + 真机直连/规则模式复测。
+2. 迁移 SingBoxEngine + 回归 231 单测 + 真机直连/规则模式复测。
 3. 链式组与 UI（主页/节点页入口、增删拖拽恢复、整链/逐跳测速、主页链路全貌）。
 4. 并行 Mihomo、Xray AAR 构建与配置生成器；每内核单独 golden + 生成前矩阵校验。
 5. 打包/CI/版本展示/事件流；最后逐项真机验收，未实测项如实列明。
@@ -116,7 +116,7 @@
 - 引擎：`app/engine/xray/*`（XrayNative、XrayEngine 原生 TUN fd 经 env、stats 轮询、不支持 selectOutbound/urlTest/connections 明确抛错不造假、reload 复用 TUN 失败回滚；XrayFactory 版本/初始化隔离），`YuyBoxApp` 已注册 XrayFactory；原生 TUN 取代 tun2socks（TCP/UDP/ICMP 由 Xray proxy/tun + gVisor 提供），真机 UDP 待实测。
 
 ### E 线（line-e-matrix）功能矩阵与生成前校验
-- 状态：已合并 main（e0c8af5）；yuybox-dev 容器 `:core-config:test` 历史通过（1.0.8 当前全量回归 520 项，旧计数已清除）。
+- 状态：已合并 main（e0c8af5）；yuybox-dev 容器 `:core-config:test` 通过（89 tests，随后含 golden 共 136 tests 通过）。
 - 内容：EngineCapabilities/EngineCapabilityMatrix/EngineValidator；矩阵校验测试（数量以 1.0.8 测试结果为准）；按协议/传输/TLS/规则/能力/DNS 分列三内核支持/部分/不支持与证据；生成器集成方式 errorsOf/warningsOf；矩阵摘要 core-config/src/test/resources/engine-capability-matrix.md（待同步 FEATURE_MATRIX.md）；sing-box 生成器尚未直接调用矩阵（保持原有 validateProfile 行为）。
 
 ### F 线（line-f-packaging）打包/CI
@@ -152,7 +152,7 @@
 - 主线补充：VLESS Encryption 格式校验（按 Xray 源码）、Mihomo udpOverTcp 默认值修正、生成器内核归属语义、MihomoFactory/XrayFactory 注册、Mihomo/Xray 自身流量 excludeSelf（无 protect 回调）、golden 回填。
 
 ### 构建/测试证据（yuybox-dev 容器，详见 evidence/2026-12-27/build-and-validation.md）
-- main 全量单测（历史）：**520** tests，0 failures/errors/skipped。
+- main 全量单测：core-link 104 + core-config 136 + core-backup 50 + app 120 = **410 tests，0 failures/errors/skipped**。
 - AAR：libbox 85,780,246（已有）；libmihomo 41,172,660（SHA256 f214f2ed…）；libxray 37,992,987（SHA256 257ec2c9…）；均为三 ABI，自建脚本分别从钉版源码构建（`mihomo-jni`/`xray-jni` 为 JNI c-shared，规避 libbox 的 go.Seq 重复类）。
 - Debug 分包 APK：arm64 75,642,908；armeabi-v7a 76,731,702；x86_64 80,458,117 字节，各仅含对应 ABI 的 libbox/libmihomo/libxray。
 - 签名 Release 分包 APK：arm64 56,001,241；armeabi-v7a 56,827,523；x86_64 59,983,034 字节；apksigner v2 验证通过，证书 SHA-256 64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.3-arm64-v8a-release.apk`（SHA256 b6229f5f…）。
@@ -179,7 +179,7 @@
    - 矩阵与 FEATURE_MATRIX：Mihomo/Xray 证书 pin 改为不支持（SPKI pin 无法安全转换为 DER 证书 pin，生成器/矩阵报错），Mihomo 链式组跳改为不支持（生成器只接受节点跳，报 `CHAIN_HOP_UNSUPPORTED`），与生成器一致；`EngineCapabilitiesTest` 同步。
 
 ### 验证结果（yuybox-dev 容器）
-- 全量单测：**520**，0 失败/0 错误/0 skip（历史记录，分项数字已清除）。
+- 全量单测：core-link 104 + core-config 142 + core-backup 50 + app 125 = **421，0 失败/0 错误/0 skip**（审计前 410，新增 11 个回归用例）。
 - 官方二进制配置解析复测：sing-box `check` 通过；Xray 26.9.30 `run -test` 对更新后的 chain-two-hop.json 与 xhttp-vless-encryption.json 均 `Configuration OK`；Mihomo v1.19.0 `-t` 对 chain-two-hop.yaml `test is successful`。
 - 真机/Redroid 数据面仍未实测（手机无障碍未开、android_shell disabled、phone open 被取消、无 Redroid、无真实代理服务端），验收矩阵保持“未实测”。
 
@@ -190,7 +190,7 @@
 - 定位：`YuyBoxApp.onCreate` 原先调用 `EngineRegistry.initializeAll(this)`，会在进程启动时依次初始化三个内核工厂并加载 `libbox.so`（gomobile）+ `libxray.so`/`libmihomo.so`（自建 c-shared Go runtime）；三个独立 Go runtime 在同一进程启动阶段同时加载触发原生崩溃。命令行/单测无法覆盖 Android 进程启动，因此此前未暴露。
 - 修复（commit f40f909）：`YuyBoxApp.onCreate` 只注册 `SingBoxFactory`/`XrayFactory`/`MihomoFactory`，不再调用 `initializeAll`；各引擎原生库改为按需加载——在连接/配置预览/切换内核时由 `EngineRegistry.ensureInitialized(engine, context)` 初始化，失败仍只记录 `initError` 不拖垮 App。默认 sing-box 路径、设置页版本展示（回退常量）与预览/连接校验保持原有接口。
 - 版本：默认 versionName 1.0.4 → **1.0.5**（versionCode **10005**）。
-- 容器验证（yuybox-dev）：全量单测通过（合计 **520**）；`:app:assembleRelease` 成功，签名 1.0.5 APK：arm64-v8a 56,003,725 bytes（SHA256 `3e6cd9f465ad04e4a350bc6f247cf124ca711193f8313e7b19aed849d7a76a8d`）、armeabi-v7a 56,830,007 bytes（`f0352428…fb01`）、x86_64 59,985,518 bytes（`8e87056a…3770`）；apksigner v2 验签通过；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.5-arm64-v8a-release.apk`。
+- 容器验证（yuybox-dev）：全量单测通过（core-link 104 / core-config 142 / core-backup 50 / app 125 = 421）；`:app:assembleRelease` 成功，签名 1.0.5 APK：arm64-v8a 56,003,725 bytes（SHA256 `3e6cd9f465ad04e4a350bc6f247cf124ca711193f8313e7b19aed849d7a76a8d`）、armeabi-v7a 56,830,007 bytes（`f0352428…fb01`）、x86_64 59,985,518 bytes（`8e87056a…3770`）；apksigner v2 验签通过；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.5-arm64-v8a-release.apk`。
 - 未实测声明：启动修复需用户在真机覆盖安装 1.0.5 后验证；当前手机无障碍“DSH 手机操控”仍未开启、`android_shell` disabled、`mcp__phone__open` 被停止，无法自动安装/启动验证。若 1.0.5 仍崩溃，需要提供 logcat/tombstone 或开启手机操控权限后再定位（可能需进一步把内核原生库隔离到独立进程）；不能把“代码已改为按需加载”写成真机已通过。审计项 1-6 的代码/单测/构建证据见上一节；真机数据面继续未实测。
 
 ## 2026-12-27 1.0.5 真机复测反馈与 1.0.6 修复（真机待用户复测）
@@ -222,7 +222,7 @@
 6. **Xray 启动失败透传**：`XrayEngine` 将 native 错误分类为配置解析/FakeDNS/TUN/端口/原生等前缀（含原始错误），pinned ERROR 事件 + 服务 `serviceError` 展示完整原因（不再只有「启动失败」），并写入落盘日志；`XrayEngineTest` 既有断言通过。
 
 ### 1.0.6 容器验证结果（yuybox-dev，非真机）
-- 全量单测：**520** 项，0 failures/0 errors（历史记录，分项数字已清除）。
+- 全量单测：core-link 104 + core-config 145（含 1 个 `LinuxSmokeConfigDumpTest` 门控 skip）+ core-backup 50 + app 134 = **433 项，0 failures/0 errors，1 skipped**。
 - 三 ABI AAR：`libmihomo.aar` 重建为 41,172,108 bytes（SHA256 `6cd6b8c727110c80e1ec238763506564875205fd0fc61f30f6a8b5bfaf8cb915`；三 ABI so 40,000,360 / 37,486,852 / 42,734,952）；`libbox.aar` 85,780,246、`libxray.aar` 37,992,987 沿用。
 - 官方配置解析：Xray `fakeip-dns.json`（FakeIP 开）`Configuration OK`；`chain-two-hop.json`、`xhttp-vless-encryption.json`（FakeIP 关）均 `Configuration OK`；Mihomo `chain-two-hop.yaml`/`clash-import-ruleset.yaml`、sing-box `singbox/chain-two-hop.json` PASS；`scripts/validate-kernel-configs.sh --golden` 汇总 8 PASS/2 FAIL（2 个旧版 sing-box golden 因容器缺少 cronet 动态库 / Android rulesets 文件路径而失败，与本次改动无关；Xray 目标配置全部 PASS）。
 - 签名 Release **1.0.6 / versionCode 10006** 三 ABI APK：arm64-v8a 56,010,481 bytes（SHA256 `a83fee3fc767d1b46d6deeab1ee5adb1e965d61726a9eb12150aa684f2d6c227`）、armeabi-v7a 56,837,151 bytes（`54201ebf8f65b799f47975823f995aceb9c885413760349931e26f52b5ab5911`）、x86_64 59,992,574 bytes（`aca860ea6c224e06abcaee58ca9ab9080d10babec1a28b5fd67a509e2c2a7847`）；apksigner v2 通过；每包仅含对应 ABI 三内核 so；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.6-arm64-v8a-release.apk`。
@@ -251,7 +251,7 @@
 - **H 防直连窗口（1.0.7 状态，非零窗口）**：Mihomo reload 保留 TUN fd（stop 不关 VpnService TUN，失败恢复复用同一 fd；新增单测）；Xray/sing-box reload 原本保留 TUN；切内核前在独立 `:guard` 进程启动守卫 VPN（黑洞 TUN，fail-closed，30s 超时；`GeoDataProvisioner` 与 guard 均失败显式报错不直连），守卫就绪后 `:restart` 跳板等旧进程退出再启动新进程；新引擎建 VPN 后替换/停止守卫。**1.0.8 已将守卫 30 秒自动退出改为持续阻断（8 秒仅通知）**；VpnService 接管时序由系统决定，仍有短暂断网/非零窗口，真机未验证。
 
 ### 1.0.7 验证结果（yuybox-dev 容器）
-- 全量单测：**520** 项，0 failures/errors（历史记录，分项数字已清除）。
+- 全量单测：core-link 104 + core-config 153（含 1 个门控 skip）+ core-backup 50 + app 145 = **452 项，0 failures/errors，1 skipped**。
 - 官方二进制解析校验（`scripts/validate-kernel-configs.sh --golden`，使用随包离线 geodata + 本地 sing-box `.srs`）：**13 PASS / 1 FAIL**；新增 `singbox/bypass-cn.json`、`mihomo/bypass-cn.yaml`、`mihomo/global-mode.yaml`、`xray/bypass-cn.json` 全部 PASS；唯一 FAIL 为旧版 `multi-protocol.json` 缺少 Linux cronet 动态库（环境问题，与 1.0.7 改动无关）。报告：`evidence/2026-12-27/kernel-config-validate-1.0.7.txt`。
 - 签名 Release **1.0.7 / versionCode 10007** 三 ABI APK：arm64-v8a 63,348,611 bytes（SHA256 `fb07cd4287851632ac100bf81e3b4172057be34c91b418fc002f125d4de1dd05`）、armeabi-v7a 64,175,281 bytes（`4dd1f23c60ed868d1c6abaedad6165b8fcdcee3943350ca4e3de7a1c93a04fa5`）、x86_64 67,330,704 bytes（`d568a14eb44fce92673fde356f17447d6405fce9bbee39b64ec7deed74b4440e`）；apksigner v2 通过；每包含对应 ABI 三内核 so 与 assets/geodata/geosite.dat+geoip.dat；arm64 包已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.7-arm64-v8a-release.apk`。
 - **真机未实测项（待用户复测，不声称通过）**：三核×（冷启动、绕过大陆开/关、国内直连/国外代理、DNS 不泄漏、UDP、按应用路由、切节点、切内核、reload、停止、最近任务单卡片）、Xray access/error 日志与 stats、sing-box 连续冷启动/reload 控制通道、FakeIP 重启、Mihomo 模式四路径、守卫 VPN 实测出口 IP 无直连。操作步骤/预期日志关键字见 evidence 1.0.7 节与 README。
@@ -277,7 +277,7 @@
 ### 1.0.8 验证状态（待补）
 
 - **1e3dd45 复审补修**：B hash 纳入 TUN 指纹（per-app/allowBypass 不再被静默吞）；A 跳板 ready marker 未确认不杀旧进程、守卫 marker 写失败时 onRevoke 置 FAILED；A0 FakeIP 段用户 IP-CIDR DIRECT 拦截 + FakeIP 关/直连残留假 IP 兜底；C 1MiB 硬上限与异核清空源文件；E 根因未证实；G UI 文案“需断开重连”。
-- **单元测试**：yuybox-dev 容器全量 520 项（core-link 104 / core-config 170 含 1 skip / core-backup 50 / app 196），0 failures/errors。
+- **单元测试**：干净克隆全量待填（见 evidence 1.0.8 最终节）。
 - **1.0.8 签名 Release APK**：versionName 1.0.8 / versionCode 10008；arm64 63,364,731 bytes（SHA256 `f2e183598921c4f8111f6dc709dd54432e92e3ea214620ac700d375224a0d6c6`）、armv7 64,191,401（`c79fd00d…586b`）、x86_64 67,346,824（`79a52bf7…4eb`）；apksigner v2 通过；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`。官方解析 13 PASS / 1 FAIL（旧 multi-protocol.json 缺 cronet 环境库）；1.0.8 AAR 沿用既有三内核 AAR，未重新构建。
 - **真机**：`ACCEPTANCE.md` 3.10 的 18 格（三内核 × 冷启动/绕过大陆开与关/国内直连与国外代理/DNS 不泄漏/UDP/按应用路由）与守卫 abort/超时、Xray `accepted`、sing-box 零 `invalid argument`、断网无 geodata 下载等补充项全部标为 `待用户真机验收`；**当前没有任何 1.0.8 真机通过证据**。
 - **文档脱敏**：全仓非二进制文本扫描未发现开发主机 IP/SSH 端口/`root@`/`sshpass`/实际 `storePass`、`keyPass` 值；历史出口 IP、第三方域名、本地 devsh 路径已脱敏/删除。删除工作树行不等于清除 git 历史。

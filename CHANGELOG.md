@@ -2,13 +2,13 @@
 
 ## 1.0.8 (2026-12-27)
 
-- **1.0.8 复审补修（1e3dd45 审计）**：UI/service 幂等 hash 纳入 TUN 参数指纹，单独改 per-app/allowBypass 不再被静默吞掉（引擎明确拒绝并要求断开重连）；跳板 Activity 写 ready marker 旧进程确认后才退出，未确认不杀旧进程；守卫 marker 写失败时 onRevoke 将旧服务置 FAILED/阻断而非显示已连接；用户 FakeIP 段 IP-CIDR DIRECT 生成期拦截；FakeIP 关/直连残留假 IP 兜底（Xray 无条件 blackhole；Mihomo 仅 rule 模式 REJECT；sing-box 在 rule/global 模式把 REJECT 放在 bypassLan 之前；**Mihomo global/direct 因内核忽略 rules 无规则兜底、sing-box direct 不生成规则，残留假 IP 可能直连拨号失败或（Mihomo global）交给 GLOBAL/节点，属于明确限制，不宣称三内核兜底**）；Xray 源日志改为 1MiB 硬上限（超限即截断并记录 dropped）且异核清空清源文件；GLOBAL 根因改为未证实；IPv6 文案统一“需断开重连”；真实测试数 520，旧 410/433/452 等计数清除。
+- **1.0.8 复审补修（1e3dd45 审计）**：UI/service 幂等 hash 纳入 TUN 参数指纹，单独改 per-app/allowBypass 不再被静默吞掉（引擎明确拒绝并要求断开重连）；跳板 Activity 写 ready marker 旧进程确认后才退出，未确认不杀旧进程；守卫 marker 写失败时 onRevoke 将旧服务置 FAILED/阻断而非显示已连接；用户 FakeIP 段 IP-CIDR DIRECT 生成期拦截；FakeIP 关/直连残留假 IP 兜底（Xray 无条件 blackhole；Mihomo 仅 rule 模式 REJECT；sing-box 在 rule/global 模式把 REJECT 放在 bypassLan 之前；**Mihomo global/direct 因内核忽略 rules 无规则兜底、sing-box direct 不生成规则，残留假 IP 可能直连拨号失败或（Mihomo global）交给 GLOBAL/节点，属于明确限制，不宣称三内核兜底**）；Xray 源日志改为 1MiB 硬上限（超限即截断并记录 dropped）且异核清空清源文件；GLOBAL 根因改为未证实；IPv6 文案统一“需断开重连”；当前 1.0.8 测试数/APK 以干净 clone 复验结果为准；历史版本测试数保留原值，不统一改写。
 
 
 > 状态：代码 + 单测层面；**不声称任何真机通过**。真机验收清单见 `ACCEPTANCE.md` 3.10，全部待用户真机验收。
 
 - **A0 Mihomo DIRECT DNS**：`bypassLan` 私有网段列表排除 `198.18.0.0/15`，避免 FakeIP 连接被 `DIRECT` 抢走；直连模式不启用 FakeIP、改用直连真实 DNS；`default-nameserver` 必须是纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap（不满足生成期报 `DNS_BOOTSTRAP_INVALID`）；解析代理服务器域名固定走直连 DNS；配置固定 `geo-auto-update: false`，离线 geodata 不自动在线更新。
-- **A0 Xray FakeIP 边界**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；启用 FakeIP 时强制开启 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly=false`（未开 sniff 时告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；Xray 把 `198.18.0.0/15`、`fc00::/18`（IPv6 开启时另含 `2001:2::/48`）**无条件**指向 blackhole；Mihomo 仅在 FakeIP 关闭/直连时 REJECT 残留假 IP，开启时记录缺失不保证不发假 IP；用户 IP-CIDR 指 FakeIP 段且 DIRECT 生成期报 `FAKEIP_RANGE_DIRECT`。
+- **A0 Xray FakeIP 边界**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；启用 FakeIP 时强制开启 sniffing、`destOverride` 含 `fakedns` 且 `metadataOnly=false`（未开 sniff 时告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；Xray 把 `198.18.0.0/15`、`fc00::/18`（IPv6 开启时另含 `2001:2::/48`）**无条件**指向 blackhole；Mihomo 仅 rule 模式且 FakeIP 关闭时 REJECT 残留假 IP，global/direct 内核忽略 rules 无规则兜底；sing-box 在 rule/global 且 FakeIP 关闭时把 reject 放在 bypassLan 之前（direct 不生成兜底）；用户 IP-CIDR 指 FakeIP 段且 DIRECT 无论 FakeIP 开关生成期报 `FAKEIP_RANGE_DIRECT`。
 - **A0 切内核窗口**：`:restart` 跳板以 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 置顶到原主任务并 `finish()`（不再使用 `finishAndRemoveTask()` / `CLEAR_TASK`）；新进程 `MainActivity` 以 `CLEAR_TOP|SINGLE_TOP` 复用原任务。切换期间仍有短暂断网，最近任务是否只剩一张卡片待真机验证。
 - **A 守卫与失败处理**：`:guard` 不再 30 秒自动停止；8 秒未被新引擎接替时只更新通知并继续黑洞阻断，由用户重试/手动停止或新 VPN 替换。服务启动失败时先尝试建立守卫 VPN；守卫失败则保留现有 TUN 继续阻断（不关闭唯一 TUN 造成静默直连），拒绝时通过 UI 失败回调显示原因。旧进程退出改为文件锁握手（`files/restart-old.lock`），跳板拿到锁才启动新进程，替代 PID 轮询。
 - **B reload/TUN 安全**：reload 前比较 TUN 参数指纹（MTU/IPv6/DNS/路由/分应用/excludeSelf 等），参数变化明确拒绝并要求断开重连，绝不静默复用旧 TUN；`EngineReloadException(oldConfigRestored=true)` 让服务层不再执行第二轮 reload；保留 `mihomo-jni` 启动时 `syscall.Dup` TUN fd 的 double-close 修复证据。

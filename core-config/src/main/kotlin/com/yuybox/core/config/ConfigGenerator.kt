@@ -1621,7 +1621,7 @@ private class Generator(private val request: ConfigRequest) {
                     addError("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
                     continue
                 }
-                if (rule.type == RuleType.IP_CIDR && settings.dns.fakeIp && !isDirectMode &&
+                if (rule.type == RuleType.IP_CIDR && !isDirectMode &&
                     rule.outbound.trim() == OutboundRefs.DIRECT &&
                     values.any { FakeIpRangeGuard.overlapsFakeIpRange(it) }
                 ) {

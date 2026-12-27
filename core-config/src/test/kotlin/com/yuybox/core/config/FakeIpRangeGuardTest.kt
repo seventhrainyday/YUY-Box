@@ -23,20 +23,22 @@ class FakeIpRangeGuardTest {
     }
 
     @Test
-    fun userFakeIpCidrDirectRuleIsRejectedOnAllEngines() {
-        val base = EngineFixtures.bypassCnScenario(bypassCn = false, fakeIp = true)
+    fun userFakeIpCidrDirectRuleIsRejectedOnAllEnginesWithFakeIpOnAndOff() {
+        for (fakeIp in listOf(true, false)) {
+            val base = EngineFixtures.bypassCnScenario(bypassCn = false, fakeIp = fakeIp)
         val conflict = RouteRule(
             id = "r1", type = RuleType.IP_CIDR, value = "198.18.0.0/15",
             outbound = OutboundRefs.DIRECT, sortOrder = 0,
         )
         val request = base.copy(rules = listOf(conflict))
-        for (engine in com.yuybox.core.model.KernelEngine.values()) {
-            val result = EngineConfigs.generate(request, engine)
-            assertTrue("$engine 应拦截 FakeIP 段 DIRECT 用户规则：$result", result is EngineConfigResult.Failure)
-            assertTrue(
-                "$engine 错误码应为 FAKEIP_RANGE_DIRECT：${(result as EngineConfigResult.Failure).errors}",
-                result.errors.any { it.code.endsWith("FAKEIP_RANGE_DIRECT") },
-            )
+            for (engine in com.yuybox.core.model.KernelEngine.values()) {
+                val result = EngineConfigs.generate(request, engine)
+                assertTrue("$engine(fakeIp=$fakeIp) 应拦截 FakeIP 段 DIRECT 用户规则：$result", result is EngineConfigResult.Failure)
+                assertTrue(
+                    "$engine(fakeIp=$fakeIp) 错误码应为 FAKEIP_RANGE_DIRECT：${(result as EngineConfigResult.Failure).errors}",
+                    result.errors.any { it.code.endsWith("FAKEIP_RANGE_DIRECT") },
+                )
+            }
         }
     }
 

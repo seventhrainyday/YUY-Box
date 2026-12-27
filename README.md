@@ -67,7 +67,7 @@
 ## 1.0.8 变更摘要（代码+单测；真机待验收，不是通过记录）
 
 - **A0 Mihomo DIRECT DNS**：`bypassLan` 私有网段排除 `198.18.0.0/15`（FakeIP 段不被 DIRECT 抢走）；直连模式关闭 FakeIP、改用直连 DNS；`default-nameserver` 必须是纯 IP 的 UDP/TCP 直连 DNS 作 bootstrap（否则 `DNS_BOOTSTRAP_INVALID`）；解析代理域名固定走直连 DNS；`geo-auto-update: false`。
-- **A0 Xray FakeIP**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制 sniffing、`destOverride` 含 `fakedns`、`routeOnly=false`、`metadataOnly=false`（未开 sniff 则告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；`fakeDns` 用 `ipPool/poolSize` 数组；Xray 对 FakeIP 段（`198.18.0.0/15`、`fc00::/18`、IPv6 开时 `2001:2::/48`）无条件路由到 blackhole（FakeIP 开时若 sniffing 未还原也丢弃；关/直连时兜底残留假 IP）。Mihomo 仅 rule 模式 FakeIP 关闭时对假 IP 段 REJECT；global/direct 模式内核不评价/忽略 rules，**无规则兜底**（global 下残留假 IP 可能交给 GLOBAL 节点，direct 下拨号失败）；FakeIP 开启且记录缺失时也不能保证不发假 IP。**不宣称三内核兜底/绝不发假 IP**。用户 IP-CIDR 规则若与 FakeIP 段重叠且出站为 DIRECT，生成期报 `FAKEIP_RANGE_DIRECT` 拦截。
+- **A0 Xray FakeIP**：直连模式禁用 FakeIP 并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制 sniffing、`destOverride` 含 `fakedns`、`routeOnly=false`、`metadataOnly=false`（未开 sniff 则告警 `FAKEIP_FORCES_SNIFF` 并自动启用）；`fakeDns` 用 `ipPool/poolSize` 数组；Xray 对 FakeIP 段（`198.18.0.0/15`、`fc00::/18`、IPv6 开时 `2001:2::/48`）无条件路由到 blackhole（FakeIP 开时若 sniffing 未还原也丢弃；关/直连时兜底残留假 IP）。Mihomo 仅 rule 模式 FakeIP 关闭时对假 IP 段 REJECT；global/direct 模式内核不评价/忽略 rules，**无规则兜底**（global 下残留假 IP 可能交给 GLOBAL 节点，direct 下拨号失败）；FakeIP 开启且记录缺失时也不能保证不发假 IP。**不宣称三内核兜底/绝不发假 IP**。用户 IP-CIDR 规则若与 FakeIP 段重叠且出站为 DIRECT，无论 FakeIP 开关，生成期报 `FAKEIP_RANGE_DIRECT` 拦截（sing-box FakeIP 关时同样拦截）。
 - **A0 切内核窗口**：`:restart` 跳板用 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 置顶原主任务（不再使用独立 `taskAffinity` 或 `excludeFromRecents`），跳板在 onCreate 写 `restart-trampoline-ready` marker，旧进程确认 marker 后才杀自己（未确认则取消且不杀旧进程）；新主 Activity 用 `NEW_TASK|CLEAR_TOP|SINGLE_TOP` 复用任务，跳板 `finish()` 而非 `finishAndRemoveTask()`（不再 `CLEAR_TASK`）。守卫 marker 写失败时保留黑洞 TUN 且旧服务 `onRevoke` 置 FAILED/阻断（不显示已连接）；最近任务单卡片仍待真机验证，切换期间仍有短暂断网。
 - **A 守卫与失败处理**：`:guard` 不再 30 秒自动停止；8 秒后只更新通知并继续黑洞阻断，须用户重试/手动停止或新引擎替换。服务失败时先启守卫 VPN；守卫失败则保留现有 TUN 继续阻断（不关闭唯一 TUN 造成静默直连），并通过 UI 失败回调提示。旧进程退出改为 `files/restart-old.lock` 文件锁握手，替代 PID 轮询。
 - **B reload/TUN**：reload 前比较 TUN 参数指纹，MTU/IPv6/DNS/路由/分应用/allowBypass 等变化明确拒绝 reload、要求断开重连，旧配置继续运行；UI/service 的幂等 hash 已纳入 TUN 指纹，**单独改 per-app/allowBypass 不再被 hash 去重静默吞掉**（会进入服务/引擎并明确提示 `TUN 参数已变化...请断开后重新连接`）；`EngineReloadException(oldConfigRestored=true)` 防服务层二次 reload；`mihomo-jni` 启动时 `syscall.Dup` TUN fd 的 double-close 修复证据保留。
@@ -301,13 +301,13 @@ Repository（StateFlow，后台线程）
 ./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 ```
 
-| 模块 | 数量（1.0.8 容器实测） | 覆盖 |
+| 模块 | 数量（1.0.8 干净 clone 待填） | 覆盖 |
 |---|---:|---|
 | core-link | 104 | 逐协议链接解析/生成、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo、链式订阅回填/重映射等 |
-| core-config | 170（含 1 个门控 skip） | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest`）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
+| core-config | 待填（含 1 个门控 skip） | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest`）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
 | core-backup | 50 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
-| app | 196 | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
-| **合计** | **520** | 容器全量回归：core-link 104 / core-config 170（含 1 个门控 skip）/ core-backup 50 / app 196；0 failures/errors；历史记录见 `evidence/2026-12-27/build-and-validation.md` |
+| app | 待填 | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
+| **合计** | **待干净 clone 填** | 干净 clone 全量回归结果见 `evidence/2026-12-27/build-and-validation.md` 1.0.8 最终节 |
 
 > 记录来源：`evidence/2026-12-27/build-and-validation.md`；**具体数字仍以主代理容器/CI 日志为准**（发版/后续合并后可能变化）；1.0.8 不得沿用旧版本测试数。
 > 注意：这些是单测/编译证据，不是真机数据面验收；真机证据见 `ACCEPTANCE.md`（当前全部未实测）。
@@ -324,11 +324,11 @@ Repository（StateFlow，后台线程）
   - `libxray.aar` 37,992,987 bytes，SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三个 ABI 的 `libxray.so` 分别为 35,873,200 / 34,720,576 / 38,287,376 bytes。
 - **APK 构建（yuybox-dev 容器，非真机）**：
   - Debug 分包：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so`；
-  - **当前签名 Release 1.0.8 / versionCode 10008** 分包（含 geodata）：arm64-v8a 63,364,731 bytes（SHA256 `f2e183598921c4f8111f6dc709dd54432e92e3ea214620ac700d375224a0d6c6`）、armeabi-v7a 64,191,401 bytes（SHA256 `c79fd00d6b103a77cc5cb412827a6525aa6e3e87187b752447b889b4c576586b`）、x86_64 67,346,824 bytes（SHA256 `79a52bf763c09dfbee18f7a639a2ebf282794261a87caae234358f24772ab4eb`）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so` 与 assets/geodata/geosite.dat+geoip.dat；arm64 包已复制到手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.8-arm64-v8a-release.apk`。**1.0.8 APK 尚未在真机安装/运行。**
+  - **1.0.8 签名 Release APK**：上一轮非干净构建的 APK/SHA 已在干净 clone 复验前撤回；待干净 clone 构建 + apksigner verify 后填入最终三 ABI 大小/SHA/手机路径。**1.0.8 APK 尚未在真机安装/运行。**
   - **历史 1.0.7 / versionCode 10007** 签名 Release 分包（含随包 geodata）：arm64-v8a 63,348,611 bytes、armeabi-v7a 64,175,281 bytes、x86_64 67,330,704 bytes；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`（并含 assets/geodata/geosite.dat + geoip.dat）；历史 arm64 包位于 `/sdcard/Download/DSH-Go/YUY-Box-1.0.7-arm64-v8a-release.apk`。
   - **以上只是构建/打包/签名证据；新 APK 尚未在真机安装/运行；1.0.6/1.0.7/1.0.8 仅同签名、versionCode 递增，覆盖安装未真机验证。**
 - **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。
-- 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测 `520`、AAR/APK、官方解析、阻塞原因、1.0.8 审计）。
+- 完整证据记录：`evidence/2026-12-27/build-and-validation.md`（容器版本、单测、AAR/APK、官方解析、阻塞原因、1.0.8 审计）。
 
 ### 真机验证（历史：Xiaomi 24031PN0DC / Android SDK 37，v1.0.1 sing-box）
 
@@ -366,7 +366,7 @@ Repository（StateFlow，后台线程）
 ### 1.0.8 DNS / FakeIP / 切内核边界
 
 - **Mihomo DIRECT DNS**：`bypassLan` 的私有网段不包含 `198.18.0.0/15`；直连模式关闭 FakeIP（`FAKEIP_DISABLED_DIRECT`）并使用直连 DNS；`default-nameserver` 必须为纯 IP 的 UDP/TCP 直连 DNS（否则生成期 `DNS_BOOTSTRAP_INVALID`）；代理服务器域名解析固定走直连 DNS，`resolveProxyDomainsVia=REMOTE` 只对普通 DNS 生效并有 `DNS_PROXY_RESOLVE_DIRECT` 提示。
-- **Xray FakeIP**：直连模式禁用；FakeIP 启用时强制 sniffing（未开则 `FAKEIP_FORCES_SNIFF` 并自动启用）、`destOverride` 含 `fakedns`、`metadataOnly=false`；`fakeDns` 为 `ipPool/poolSize` 数组；FakeIP 段（`198.18.0.0/15`、`fc00::/18`，IPv6 开时含 `2001:2::/48`）**无条件**路由到 blackhole，记录缺失时丢弃；用户 IP-CIDR 指 FakeIP 段且 DIRECT 会被 `FAKEIP_RANGE_DIRECT` 拦截。Mihomo 关闭/直连时 REJECT 残留假 IP，开启且记录缺失时不能保证不发假 IP；真机尚未验证。
+- **Xray FakeIP**：直连模式禁用；FakeIP 启用时强制 sniffing（未开则 `FAKEIP_FORCES_SNIFF` 并自动启用）、`destOverride` 含 `fakedns`、`metadataOnly=false`；`fakeDns` 为 `ipPool/poolSize` 数组；FakeIP 段（`198.18.0.0/15`、`fc00::/18`，IPv6 开时含 `2001:2::/48`）**无条件**路由到 blackhole，记录缺失时丢弃；用户 IP-CIDR 指 FakeIP 段且 DIRECT 会被 `FAKEIP_RANGE_DIRECT` 拦截。Mihomo 仅 rule 模式且 FakeIP 关闭时在 rules 中 REJECT 残留假 IP；global/direct 模式内核忽略 rules，**无规则兜底**（global 下可能交给 GLOBAL/节点，direct 下拨号失败；FakeIP 开启且记录缺失也不保证不发假 IP）。sing-box 在 rule/global 模式且 FakeIP 关闭时把 reject 放在 bypassLan 之前（FakeIP 开启不生成该兜底）。真机尚未验证。
 - **切内核窗口**：1.0.8 改变的是任务复用、守卫持续阻断与失败处理（见上），不能据此声称“零直连窗口”。VpnService 接管/替换时序由 Android 决定，切内核仍有短暂断网；1.0.8 守卫 8 秒仅通知继续阻断，由用户重试/手动停止或新引擎替换。
 
 ## 已知限制

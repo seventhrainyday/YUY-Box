@@ -185,7 +185,7 @@ object ProcessRestart {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
             val ready = java.io.File(app.filesDir, TRAMPOLINE_READY_MARKER).isFile
-            if (ready && EngineSwitchGuardPolicy.shouldKillOldProcess(true)) {
+            if (ready && EngineSwitchGuardPolicy.shouldKillOldProcess(ready)) {
                 PersistentLog.append("INFO", "[ENGINE] restart trampoline ready; killing old process for engine switch")
                 PersistentLog.flush()
                 handler.postDelayed({
