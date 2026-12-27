@@ -48,7 +48,11 @@ class YuyBoxApp : Application() {
     override fun onCreate() {
         super.onCreate()
         // 切内核重启跳板运行在独立 :restart 进程，只做 Activity 跳转，不初始化数据库/日志/内核。
-        val processName = runCatching { android.app.Application.getProcessName() }.getOrNull().orEmpty()
+        val processName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            runCatching { android.app.Application.getProcessName() }.getOrNull().orEmpty()
+        } else {
+            ""
+        }
         if (processName.endsWith(":restart")) return
         instance = this
         // 日志优先初始化：实时落盘 + Java 崩溃堆栈；必须在其它启动逻辑之前。
