@@ -11,9 +11,13 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import android.test.mock.MockContext
+import android.content.ContextWrapper
 
 /** EngineRegistry 的注册/不可用错误暴露/配置校验路由（不触碰原生内核）。 */
+    private class TestContext : ContextWrapper(null) {
+        override fun getApplicationContext(): android.content.Context? = null
+    }
+
 class EngineRegistryTest {
     private class FakeEngine(override val id: KernelEngine) : Engine {
         override val version: String = "fake-1"
@@ -111,12 +115,12 @@ class EngineRegistryTest {
             EngineRegistry.resetInitializationState()
             EngineRegistry.register(mihomo)
             EngineRegistry.register(xray)
-            EngineRegistry.ensureInitialized(KernelEngine.MIHOMO, MockContext())
+            EngineRegistry.ensureInitialized(KernelEngine.MIHOMO, TestContext())
             assertEquals(KernelEngine.MIHOMO, EngineRegistry.loadedEngine())
             assertFalse(EngineRegistry.requiresProcessRestart(KernelEngine.MIHOMO))
             assertTrue(EngineRegistry.requiresProcessRestart(KernelEngine.XRAY))
             // 同进程尝试加载第二个内核原生库：不调用 initialize，记录明确错误。
-            EngineRegistry.ensureInitialized(KernelEngine.XRAY, MockContext())
+            EngineRegistry.ensureInitialized(KernelEngine.XRAY, TestContext())
             assertEquals(0, xray.initializeCalls)
             assertTrue(EngineRegistry.initError(KernelEngine.XRAY).orEmpty().contains("重启"))
         } finally {

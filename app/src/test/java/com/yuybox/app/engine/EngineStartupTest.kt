@@ -1,7 +1,7 @@
 package com.yuybox.app.engine
 
 import android.content.Context
-import android.test.mock.MockContext
+import android.content.ContextWrapper
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.KernelEngine
 import kotlinx.coroutines.flow.Flow
@@ -12,6 +12,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 冷启动恢复回归：YuyVpnService.startEngine 使用 EngineStartup，必须先 ensureInitialized。 */
+    private class TestContext : ContextWrapper(null) {
+        override fun getApplicationContext(): android.content.Context? = null
+    }
+
 class EngineStartupTest {
     private class FakeEngine : Engine {
         override val id: KernelEngine = KernelEngine.XRAY
@@ -55,7 +59,7 @@ class EngineStartupTest {
             EngineRegistry.resetInitializationState()
             EngineRegistry.register(fake)
             assertFalse("未初始化时直接 create 应失败（旧回归）", runCatching { EngineRegistry.create(KernelEngine.XRAY) }.isSuccess)
-            val engine = EngineStartup.createForStart(KernelEngine.XRAY, MockContext())
+            val engine = EngineStartup.createForStart(KernelEngine.XRAY, TestContext())
             assertEquals(KernelEngine.XRAY, engine.id)
             assertEquals(1, fake.initializeCalls)
         } finally {
@@ -71,7 +75,7 @@ class EngineStartupTest {
         try {
             EngineRegistry.resetInitializationState()
             EngineRegistry.register(fake)
-            val thrown = runCatching { EngineStartup.createForStart(KernelEngine.XRAY, MockContext()) }.exceptionOrNull()
+            val thrown = runCatching { EngineStartup.createForStart(KernelEngine.XRAY, TestContext()) }.exceptionOrNull()
             assertTrue(thrown is IllegalStateException)
             assertTrue(thrown!!.message.orEmpty().contains("libxray.so missing"))
             assertEquals(1, fake.initializeCalls)
