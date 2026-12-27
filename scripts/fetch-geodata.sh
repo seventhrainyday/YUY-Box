@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="v26.9.30"
 URL="https://github.com/XTLS/Xray-core/releases/download/${TAG}/Xray-linux-64.zip"
-EXPECT_GEOSITE="51211fde21696bbde5d1102f47f586261e98987a3cae23f7dd1cd742c62c2d2"
+EXPECT_GEOSITE="51211fde21696bbde05d1102f47f586261e98987a3cae23f7dd1cd742c62c2d2"
 EXPECT_GEOIP="3cf2236c19063c1c80803368cca5ff589c5033129fdf9ba154230c689b81fc2a"
 OUT="$ROOT/app/src/main/assets/geodata"
 TMP="$(mktemp -d)"
