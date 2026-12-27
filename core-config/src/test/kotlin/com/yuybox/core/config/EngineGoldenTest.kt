@@ -396,6 +396,15 @@ class EngineGoldenTest {
     }
 
     @Test
+    fun goldenMihomoGlobalMode() {
+        val result = generateSuccess(EngineFixtures.globalRouteScenario(), KernelEngine.MIHOMO)
+        assertCommon(result, KernelEngine.MIHOMO, ConfigFormat.MIHOMO_YAML)
+        assertTrue("GLOBAL 模式 YAML 应包含 GLOBAL 选择组", result.content.contains("name: \"GLOBAL\""))
+        assertGolden("mihomo", "global-mode", "yaml", result.content)
+        dumpSample("mihomo", "global-mode", "yaml", result.content)
+    }
+
+    @Test
     fun mihomoGlobalModePinsSelectedNodeInExplicitGlobalGroup() {
         val result = generateSuccess(EngineFixtures.globalRouteScenario(), KernelEngine.MIHOMO)
         val yaml = (result as EngineConfigResult.Success).content
