@@ -1,6 +1,7 @@
 package com.yuybox.app.sub
 
 import android.util.Log
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.RuleSetDefinition
 import com.yuybox.core.model.RuleSetKind
 import com.yuybox.core.model.RuleSets
@@ -95,7 +96,7 @@ class RuleSetUpdater(
                 .build()
             http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    Log.w(TAG, "ruleset ${definition.tag} HTTP ${response.code}")
+                    Log.w(TAG, LogRedactor.redact("ruleset ${definition.tag} HTTP ${response.code}"))
                     tmp.delete()
                     return false
                 }
@@ -105,7 +106,7 @@ class RuleSetUpdater(
                     return false
                 }
                 if (bytes.size > MAX_RULESET_BYTES) {
-                    Log.w(TAG, "ruleset ${definition.tag} too large: ${bytes.size}")
+                    Log.w(TAG, LogRedactor.redact("ruleset ${definition.tag} too large: ${bytes.size}"))
                     tmp.delete()
                     return false
                 }
@@ -120,11 +121,11 @@ class RuleSetUpdater(
                 } catch (t: Throwable) {
                     Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
                 }
-                Log.i(TAG, "ruleset ${definition.tag} updated (${bytes.size} bytes)")
+                Log.i(TAG, LogRedactor.redact("ruleset ${definition.tag} updated (${bytes.size} bytes)"))
                 true
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "ruleset ${definition.tag} download failed: ${t.javaClass.simpleName}")
+            Log.w(TAG, LogRedactor.redact("ruleset ${definition.tag} download failed: ${t.javaClass.simpleName}"))
             runCatching { tmp.delete() }
             false
         }

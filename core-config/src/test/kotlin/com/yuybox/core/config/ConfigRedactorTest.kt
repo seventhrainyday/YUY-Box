@@ -434,4 +434,114 @@ class ConfigRedactorTest {
             "PrefixedTokValue0123456789",
         ).forEach { assertFalse("文本 camelCase/短名凭据不得漏出（$it）: $textOut", textOut.contains(it)) }
     }
+
+    @Test
+    fun redactTextCoversJsonStringValuesForPasswordAndHeaders() {
+        // 1.0.16 第五轮追加审计 (b)：JSON 字符串值形态（"password":"xxx"、headers 内的
+        // Authorization/Cookie/X-Api-Key）必须脱敏，且不能把同行后续正常字段一起打掉。
+        val password = "json-string-password-9101"
+        val bearer = "JsonBearerToken-9102-abcdef"
+        val cookie = "sid=json-cookie-secret-9103; theme=dark"
+        val apiKey = "json-x-api-key-9104"
+        val setCookie = "sess=json-set-cookie-9105"
+        val text = buildString {
+            appendLine("""{"password":"$password"}""")
+            appendLine("""headers: { Authorization: "Bearer $bearer", "Cookie": "$cookie", "X-Api-Key": "$apiKey", "X-Test": "visible" } tail=visible""")
+            appendLine("""{"Set-Cookie":"$setCookie"}""")
+            appendLine("normal: value remains")
+        }
+        val out = ConfigRedactor.redactText(text)
+        listOf(password, bearer, "json-cookie-secret-9103", apiKey, setCookie).forEach {
+            assertFalse("JSON 字符串值形态凭据不得漏出（$it）: $out", out.contains(it))
+        }
+        assertTrue("password JSON 字符串值应保留键与引号只替换值: $out", out.contains("\"password\":\"***\""))
+        assertTrue("headers 内 Authorization 应保留引号形态: $out", out.contains("Authorization: \"***\""))
+        assertTrue("headers 内 Cookie 应脱敏: $out", out.contains("\"Cookie\": \"***\""))
+        assertTrue("headers 内 X-Api-Key 应脱敏: $out", out.contains("\"X-Api-Key\": \"***\""))
+        assertTrue("headers 内非敏感头应保留: $out", out.contains("\"X-Test\": \"visible\""))
+        assertTrue("Set-Cookie 字符串值应脱敏: $out", out.contains("\"Set-Cookie\":\"***\""))
+        assertTrue("同行后续正常字段不得被一起打掉: $out", out.contains("tail=visible"))
+        assertTrue("普通文本保留: $out", out.contains("normal: value remains"))
+    }
+
+    @Test
+    fun redactJsonMasksAdditionalSensitiveHeaders() {
+        // 1.0.16 第五轮追加审计 (b)：headers 敏感头补齐（X-Api-Key / X-Auth-Token / X-Access-Token / api-key 等），
+        // 非敏感头（X-Request-Id / Content-Type / X-Test）保持原样。
+        val json = """
+            {
+              "http": {
+                "headers": {
+                  "Authorization": "Bearer header-bearer-9401",
+                  "Proxy-Authorization": "Basic dXNlcjpwYXNz",
+                  "Cookie": "sid=header-cookie-9402",
+                  "Set-Cookie": "sid=header-setcookie-9403",
+                  "X-Api-Key": "header-xapikey-9404",
+                  "X-Auth-Token": "header-xauthtoken-9405",
+                  "X-Access-Token": "header-xaccesstoken-9406",
+                  "api-key": "header-apikey-9407",
+                  "X-Request-Id": "req-9408",
+                  "Content-Type": "application/json",
+                  "X-Test": "visible"
+                }
+              }
+            }
+        """.trimIndent()
+        val out = ConfigRedactor.redactJson(json)
+        listOf(
+            "header-bearer-9401", "dXNlcjpwYXNz", "header-cookie-9402", "header-setcookie-9403",
+            "header-xapikey-9404", "header-xauthtoken-9405", "header-xaccesstoken-9406", "header-apikey-9407",
+        ).forEach { assertFalse("headers 敏感头值不得漏出（$it）: $out", out.contains(it)) }
+        listOf("req-9408", "application/json", "visible").forEach {
+            assertTrue("非敏感头应保留（$it）: $out", out.contains(it))
+        }
+        val headers = AppJson.parseToJsonElement(out).jsonObject["http"]!!.jsonObject["headers"]!!.jsonObject
+        assertEquals("***", headers["X-Auth-Token"]!!.jsonPrimitive.content)
+        assertEquals("req-9408", headers["X-Request-Id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun redactTextColonBranchStopsAtValueEndWithoutMaskingLineTail() {
+        // 1.0.16 第五轮追加审计 (c)：上一轮 N3 的行中冒号分支整行脱敏会把同行后续正常内容打掉；
+        // 现在只打码到该 token/值结束（到空白/& 或闭合引号），行尾正常内容保留可读。
+        val pwd = "colon-tail-password-9501"
+        val tok = "colon-tail-token-9502"
+        val line = "WARN upstream failed: password: $pwd, retry=3 backoff=500ms and token: $tok next=ok"
+        val out = ConfigRedactor.redactText(line)
+        assertFalse(out.contains(pwd))
+        assertFalse(out.contains(tok))
+        assertTrue("敏感值应打码并保留键名: $out", out.contains("password: ***"))
+        assertTrue("第二个敏感值也应打码: $out", out.contains("token: ***"))
+        assertTrue("同行后续正常字段不得被打掉: $out", out.contains("retry=3 backoff=500ms"))
+        assertTrue("敏感值之后的后续字段不得被打掉: $out", out.contains("next=ok"))
+    }
+
+    @Test
+    fun redactTextMasksOnlySensitiveValuesInMultiKeyValueLine() {
+        // 1.0.16 第五轮追加审计 (c)：同一行多个 key=value 只打码敏感值（保留到空白/& 的等号形态）。
+        val token = "multi-token-9601"
+        val password = "multi-password-9602"
+        val apiKey = "multi-apikey-9603"
+        val line = "INFO token=$token host=api.example.com retry=3 password=$password mode=rule api_key=$apiKey keep=visible"
+        val out = ConfigRedactor.redactText(line)
+        listOf(token, password, apiKey).forEach { assertFalse("敏感 key 值不得漏出（$it）: $out", out.contains(it)) }
+        assertTrue(out.contains("token=***"))
+        assertTrue(out.contains("password=***"))
+        assertTrue(out.contains("api_key=***"))
+        listOf("host=api.example.com", "retry=3", "mode=rule", "keep=visible").forEach {
+            assertTrue("同一行非敏感 key=value 不得被打码（$it）: $out", out.contains(it))
+        }
+    }
+
+    @Test
+    fun logRedactorRedactsThrowableWithoutStackTrace() {
+        // 1.0.16 第五轮追加审计 (d)：logcat 异常出口只记类名/脱敏消息，不打印 message/stack 原文。
+        val t = IllegalStateException("connect failed password=throwable-secret-9701 token=throwable-token-9702")
+        val out = LogRedactor.redactThrowable(t)
+        assertTrue("保留异常类名: $out", out.startsWith("IllegalStateException: "))
+        assertFalse(out.contains("throwable-secret-9701"))
+        assertFalse(out.contains("throwable-token-9702"))
+        assertFalse("异常输出不得包含换行/堆栈: $out", out.contains("\n"))
+        assertEquals("NullPointerException", LogRedactor.redactThrowable(NullPointerException()))
+    }
 }

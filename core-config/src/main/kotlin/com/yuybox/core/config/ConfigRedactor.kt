@@ -29,7 +29,15 @@ object ConfigRedactor {
     )
     private val SENSITIVE_HEADER_KEYS = setOf(
         "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "authentication",
+        // 1.0.16 第五轮追加审计 (b)：常见自定义鉴权头补齐（X-Auth-Token / X-Access-Token / X-Api-Token…）。
+        // isSensitiveKey 也参与判断，`-key`/`-token`/`-secret`/`-session` 结尾的头名一并覆盖。
+        "x-auth-token", "x-access-token", "x-session-token", "x-api-token", "api-key",
+        "x-goog-api-key", "x-amz-security-token", "x-csrf-token",
     )
+
+    /** headers 对象里的头名：显式敏感头 ∪ 与敏感键名同规则（x-api-key / x-auth-token / token…）。 */
+    private fun isSensitiveHeader(lower: String): Boolean =
+        lower in SENSITIVE_HEADER_KEYS || isSensitiveKey(lower)
 
     /**
      * 1.0.16 第四轮追加审计 (a)：JSON 结构脱敏也认带下划线/连字符前缀的变量名
@@ -61,7 +69,7 @@ object ConfigRedactor {
                     val lower = key.lowercase()
                     when {
                         parentKey == "headers" || parentKey == "extra_headers" ->
-                            if (lower in SENSITIVE_HEADER_KEYS) out[key] = JsonPrimitive("***")
+                            if (isSensitiveHeader(lower)) out[key] = JsonPrimitive("***")
                             else out[key] = redactElement(value, lower)
                         // 1.0.16 #4：Mihomo/Clash 入站的 authentication 是 `user:pass` 列表（可来自订阅/手写配置），
                         // 逐项打码但保留列表结构，避免整段凭据出现在预览/导出里。
@@ -101,10 +109,26 @@ object ConfigRedactor {
     private val JSON_KV_REGEX = Regex(
         """(?i)(["]?\b(?:$TEXT_SECRET_KEYS)\b["']?[ \t]*[:=][ \t]*)(["'])([^\r\n]*?)\2""",
     )
-    // 冒号形式（HTTP 头/日志）：Authorization: Basic xxx、Cookie: a=b
-    private val COLON_KV_REGEX = Regex(
-        """(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*([^\r\n]+)""",
+    // 1.0.16 第五轮追加审计 (b)(c)：冒号形式（HTTP 头/日志）不能整行吃到行尾：
+    // - Authorization / Proxy-Authorization 只打码凭据本身（Bearer/Basic 后单 token、裸 token 或引号串），
+    //   同行后续字段（X-Api-Key/URL/正常文本）保留；
+    // - Cookie / Set-Cookie 未加引号时值可含 `a=b; c=d` 与空格，仍打到行尾；JSON 引号形态只到闭合引号。
+    private val AUTH_HEADER_REGEX = Regex(
+        """(?i)\b(authorization|proxy-authorization)[ \t]*:[ \t]*("[^"\r\n]*"|'[^'\r\n]*'|(?:bearer|basic)\s+[^\s,;]+|[^\s,;]+)""",
     )
+    private val COOKIE_HEADER_REGEX = Regex(
+        """(?i)\b(cookie|set-cookie)[ \t]*:[ \t]*("[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)""",
+    )
+
+    private fun maskHeaderValue(match: MatchResult): String {
+        val raw = match.groupValues[2]
+        val masked = when {
+            raw.startsWith("\"") && raw.endsWith("\"") -> "\"***\""
+            raw.startsWith("'") && raw.endsWith("'") -> "'***'"
+            else -> "***"
+        }
+        return "${match.groupValues[1]}: $masked"
+    }
     // YAML 配置（Mihomo）的 `password: xxx` / `private-key: xxx` 等冒号键值形式（键名可带引号、可带列表 "- " 前缀）。
     private val YAML_KV_REGEX = Regex(
         """(?mi)^([ \t]*-?[ \t]*["']?(?:$TEXT_SECRET_KEYS)["']?[ \t]*:[ \t]*)(.+)$""",
@@ -112,8 +136,13 @@ object ConfigRedactor {
     // 1.0.16 第四轮追加审计 (a)：行中冒号形与等号形的裸参数（旧规则只认行首 YAML 冒号与等号，
     // `WARN upstream password: xxx` 这类行中冒号形态会整段漏出；`key=` / `access_token=` / `api_key=`
     // 等也不在旧 KV 列表里）。键名可带引号，值可为引号串或到空白/& 为止；保留键名与分隔符，只替换值。
+    //
+    // 1.0.16 第五轮追加审计 (c)：上一轮 N3 的冒号分支 `([^\r\n]+)` 会把行中 `password: xxx` 之后的
+    // 整行内容（同行后续字段/正常文本）一起打掉；现在冒号与等号都只打码到该 token/值结束（引号串
+    // 到闭合引号，裸值到空白/&），同一行多个 key=value 只替换敏感值，行尾正常内容保持可读。
+    private const val KV_VALUE_PATTERN = """["][^"\r\n]*["]|['][^'\r\n]*[']|[^\s"'&]+"""
     private val PARAM_KV_REGEX = Regex(
-        """(?i)\b($TEXT_SECRET_KEYS)(?:(["']?[ \t]*=[ \t]*)(?:["][^"\r\n]*["]|['][^'\r\n]*[']|[^\s"'&]+)|(["']?[ \t]*:[ \t]*)([^\r\n]+))""",
+        """(?i)\b($TEXT_SECRET_KEYS)(?:(["']?[ \t]*=[ \t]*)($KV_VALUE_PATTERN)|(["']?[ \t]*:[ \t]*)($KV_VALUE_PATTERN))""",
     )
     // Reality / WireGuard 裸密钥：单行 32/43/44 字符 base64（含 URL-safe）或 64 位 hex，
     // 出现在 private_key/public_key/peer_public_key/private_key_passphrase 等键后面时由 KV 规则处理；
@@ -204,12 +233,22 @@ object ConfigRedactor {
             val quote = match.groupValues[2]
             "$prefix$quote***$quote"
         }
-        out = COLON_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}: ***" }
+        out = AUTH_HEADER_REGEX.replace(out) { maskHeaderValue(it) }
+        out = COOKIE_HEADER_REGEX.replace(out) { maskHeaderValue(it) }
         out = YAML_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}***" }
         out = PARAM_KV_REGEX.replace(out) { m ->
             val key = m.groupValues[1]
             val eqSep = m.groupValues[2]
-            if (eqSep.isNotEmpty()) "$key$eqSep***" else "$key${m.groupValues[3]}***"
+            val isEquals = eqSep.isNotEmpty()
+            val sep = if (isEquals) eqSep else m.groupValues[4]
+            val value = if (isEquals) m.groupValues[3] else m.groupValues[5]
+            // 引号串保留原有引号形态（JSON/文本里的 `"password":"xxx"` → `"password":"***"`），只替换值。
+            val quote = when {
+                value.startsWith("\"") && value.endsWith("\"") -> "\""
+                value.startsWith("'") && value.endsWith("'") -> "'"
+                else -> ""
+            }
+            "$key$sep$quote***$quote"
         }
         out = BARE_KEY_REGEX.replace(out) { m -> m.value.replace(m.groupValues[1], "***") }
         out = LONG_BLOB_REGEX.replace(out, "[REDACTED-BLOB]")
@@ -220,6 +259,16 @@ object ConfigRedactor {
 object LogRedactor {
     /** 日志/诊断/通知文本脱敏的唯一入口；实现见 [ConfigRedactor.redactText]。 */
     fun redact(line: String): String = ConfigRedactor.redactText(line)
+
+    /**
+     * 1.0.16 第五轮追加审计 (d)：logcat 异常出口统一用这个——只保留异常类名与脱敏后的 message，
+     * 绝不输出 stack trace（Throwable 直接传给 Log.e 会把 message/堆栈原样打到 logcat）。
+     */
+    fun redactThrowable(throwable: Throwable): String {
+        val message = throwable.message
+        return if (message.isNullOrBlank()) throwable.javaClass.simpleName
+        else "${throwable.javaClass.simpleName}: ${redact(message)}"
+    }
 
     /** 日志导出/入口兜底：只移除 ANSI 转义序列，不改动其他文本（脱敏由 [redact] 负责）。 */
     fun stripAnsi(text: String): String = ConfigRedactor.stripAnsi(text)

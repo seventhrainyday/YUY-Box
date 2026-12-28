@@ -1,5 +1,15 @@
 package com.yuybox.core.model
 
+/** 1.0.16 第五轮：存量 LEGACY detour 的一键迁移动作；见 [SubscriptionRefreshPolicy.migrateLegacyDetour]。 */
+enum class LegacyDetourAction {
+    /** 采用上游：之后刷新跟随订阅下发的 detour（含上游清除）。 */
+    FOLLOW_UPSTREAM,
+    /** 标记为本地手动：保留当前链目标，刷新不被远端覆盖。 */
+    MARK_LOCAL,
+    /** 清除链目标：刷新后不复活。 */
+    CLEAR,
+}
+
 /**
  * 订阅刷新（SubscriptionManager / YuyRepository）的纯逻辑规则，便于单测：
  * - 响应大小上限与 HTTPS→HTTP 重定向降级拦截；
@@ -149,19 +159,72 @@ object SubscriptionRefreshPolicy {
      * - 选了/换了 detour 目标 → [DetourSource.LOCAL]（本地手动，刷新保留）；
      * - 清空 detour → [DetourSource.CLEARED]（用户显式清空，刷新不复活）；
      * - detour 未变 → 保持原来源（不改订阅下发的 UPSTREAM 语义）。
+     * - 1.0.16 第五轮：用户通过「采用上游 / 标记为本地」一键迁移显式改变了来源（[editedSource]
+     *   与 [existingSource] 不同）且 detour 目标未变 → 采用用户选择；目标改变仍以目标变化为准。
      */
     fun detourSourceAfterUserEdit(
         existingDetourId: String?,
         existingSource: DetourSource,
         editedDetourId: String?,
+        editedSource: DetourSource? = null,
     ): DetourSource {
         val previous = existingDetourId?.trim()?.takeIf { it.isNotEmpty() }
         val edited = editedDetourId?.trim()?.takeIf { it.isNotEmpty() }
-        return when {
-            edited == previous -> existingSource
-            edited == null -> DetourSource.CLEARED
-            else -> DetourSource.LOCAL
+        if (edited != previous) {
+            return if (edited == null) DetourSource.CLEARED else DetourSource.LOCAL
         }
+        if (editedSource != null && editedSource != existingSource) return editedSource
+        return existingSource
+    }
+
+    /**
+     * 1.0.16 第五轮：存量 LEGACY detour 解冻路径（最小可用）。
+     * LEGACY 表示旧数据/来源未知，刷新时保守冻结（远端改链不生效）。用户可在编辑页一键迁移：
+     * - [LegacyDetourAction.FOLLOW_UPSTREAM]：采用上游（source=UPSTREAM），若已知远端目标则一并采用；
+     * - [LegacyDetourAction.MARK_LOCAL]：把当前链目标标记为本地手动（source=LOCAL，刷新保留）；
+     * - [LegacyDetourAction.CLEAR]：清除链目标（source=CLEARED，刷新不复活）。
+     */
+    fun migrateLegacyDetour(
+        profile: ProxyProfile,
+        action: LegacyDetourAction,
+        remoteDetourId: String? = null,
+    ): ProxyProfile = when (action) {
+        LegacyDetourAction.FOLLOW_UPSTREAM -> {
+            val remote = remoteDetourId?.trim()?.takeIf { it.isNotEmpty() }
+            profile.copy(
+                detourProfileId = remote ?: profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() },
+                detourSource = DetourSource.UPSTREAM,
+            )
+        }
+        LegacyDetourAction.MARK_LOCAL -> profile.copy(detourSource = DetourSource.LOCAL)
+        LegacyDetourAction.CLEAR -> profile.copy(detourProfileId = null, detourSource = DetourSource.CLEARED)
+    }
+
+    /** 是否需要展示「旧版本地链可迁移」提示。 */
+    fun legacyDetourNeedsMigration(profile: ProxyProfile): Boolean =
+        profile.detourSource == DetourSource.LEGACY &&
+            !profile.detourProfileId.isNullOrBlank()
+
+    /**
+     * 刷新时检测：本地 LEGACY detour 仍指向本订阅存在节点，但上游本次下发的 detour 已经不同
+     * （上游改链因 LEGACY 冻结而未生效）→ 返回可迁移提示；否则 null（不打扰）。
+     */
+    fun legacyDetourMigrationHint(
+        old: ProxyProfile,
+        remote: ProxyProfile,
+        idMap: Map<String, String> = emptyMap(),
+        newIds: Set<String> = emptySet(),
+    ): String? {
+        if (old.detourSource != DetourSource.LEGACY) return null
+        val oldDetour = old.detourProfileId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val remappedOld = idMap[oldDetour] ?: oldDetour
+        // 本地链指向订阅外手动节点/其他订阅：远端 detour 与本地无关，不提示。
+        if (remappedOld !in newIds) return null
+        val remoteDetour = remote.detourProfileId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (remoteDetour == remappedOld) return null
+        val name = old.name.ifBlank { remote.name }
+        return "节点「$name」的上游链式代理已更新，当前仍按旧版本地设置固定；" +
+            "可在编辑页选择「采用上游 / 标记为本地 / 清除」"
     }
 
     /** fetch 前后用于并发版本校验的快照（URL/ETag/Last-Modified/更新时间）；任一变化说明期间被改动。 */

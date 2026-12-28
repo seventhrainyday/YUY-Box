@@ -252,7 +252,7 @@ object ConnectionManager {
         if (ensureRuleSets && needed.isNotEmpty()) {
             val failed = app.ruleSetUpdater.ensureAvailable(needed)
             if (failed.isNotEmpty()) {
-                Log.w(TAG, "rule sets unavailable (old cache kept): $failed")
+                Log.w(TAG, LogRedactor.redact("rule sets unavailable (old cache kept): $failed"))
             }
         }
         val request = ConfigRequest(

@@ -300,4 +300,120 @@ class SubscriptionUpgradeRefreshTest {
         assertNull("用户清空 detour 后刷新不复活", mergedCleared.detourProfileId)
         assertEquals(DetourSource.CLEARED, mergedCleared.detourSource)
     }
+
+    @Test
+    fun credentialRotationMigratesLocalCustomizationAndSelectedId() {
+        // 1.0.16 第五轮：上游轮换 UUID/密码后节点仍应识别为同一节点，本地改名/禁用/分组/标签/
+        // 内核覆盖/detour 全部保留，selectedProfileId、CHAIN 成员、defaultMemberId 同步迁移。
+        val subId = "sub-rotate"
+        val oldFront = node(
+            "legacy-front",
+            "我的改名",
+            "us.example.com",
+            443,
+            mapOf(FieldKeys.UUID to "11111111-2222-3333-4444-555555555555"),
+        ).copy(
+            subscriptionId = subId,
+            source = ProfileSource.SUBSCRIPTION,
+            enabled = false,
+            groupId = "g-main",
+            tags = listOf("常用"),
+            engineOverride = KernelEngine.MIHOMO,
+            detourProfileId = "legacy-back",
+        )
+        val oldBack = node(
+            "legacy-back",
+            "入口",
+            "front.example.com",
+            1080,
+            mapOf(FieldKeys.PASSWORD to "old-password"),
+            Protocols.SOCKS,
+        ).copy(subscriptionId = subId, source = ProfileSource.SUBSCRIPTION)
+        val parsed = listOf(
+            node(
+                "random-front",
+                "美国 01",
+                "us.example.com",
+                443,
+                mapOf(FieldKeys.UUID to "99999999-8888-7777-6666-555555555555"),
+            ),
+            node(
+                "random-back",
+                "入口",
+                "front.example.com",
+                1080,
+                mapOf(FieldKeys.PASSWORD to "new-password"),
+                Protocols.SOCKS,
+            ),
+        )
+        val remapped = SubscriptionIds.remapForSubscription(subId, parsed)
+        val newFront = remapped.first { it.name == "美国 01" }
+        val newBack = remapped.first { it.name == "入口" }
+        val oldProfiles = listOf(oldFront, oldBack)
+        val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, remapped)
+        assertEquals("轮换 UUID 仍迁移 Front", newFront.id, idMap[oldFront.id])
+        assertEquals("轮换密码仍迁移 Back", newBack.id, idMap[oldBack.id])
+
+        val oldById = oldProfiles.associateBy { it.id }
+        val oldIdByNewId = idMap.entries.associate { (oldId, newId) -> newId to oldId }
+        val newIds = remapped.mapTo(HashSet()) { it.id }
+        val merged = remapped.map { remote ->
+            SubscriptionRefreshPolicy.mergeLocalCustomization(
+                remote,
+                oldIdByNewId[remote.id]?.let(oldById::get),
+                idMap,
+                newIds,
+            )
+        }
+        val mergedFront = merged.first { it.id == newFront.id }
+        assertEquals("我的改名", mergedFront.name)
+        assertFalse(mergedFront.enabled)
+        assertEquals("g-main", mergedFront.groupId)
+        assertEquals(listOf("常用"), mergedFront.tags)
+        assertEquals(KernelEngine.MIHOMO, mergedFront.engineOverride)
+        assertEquals("detour 目标随 idMap 迁移", newBack.id, mergedFront.detourProfileId)
+
+        // selectedProfileId 用 idMap 迁移，不当作「已删除」回退到首个节点。
+        val selected = SubscriptionRemap.remapSelected(
+            selectedProfileId = oldFront.id,
+            idMap = idMap,
+            replacedOldIds = oldProfiles.map { it.id }.toSet(),
+            fallbackId = newBack.id,
+        )
+        assertEquals(newFront.id, selected)
+        // CHAIN 成员 / defaultMemberId 同步迁移。
+        val groups = listOf(
+            ProxyGroup(id = "chain", name = "链路", type = GroupType.CHAIN, members = listOf(oldFront.id, oldBack.id)),
+            ProxyGroup(id = "sel", name = "选择", type = GroupType.SELECTOR, defaultMemberId = oldFront.id),
+        )
+        val remappedGroups = SubscriptionRemap.remapChainGroups(groups, idMap)
+        assertEquals(listOf(newFront.id, newBack.id), remappedGroups[0].members)
+        assertEquals(newFront.id, remappedGroups[1].defaultMemberId)
+        // 其他节点（手动节点）指向旧订阅节点的 detour 也随 idMap 迁移。
+        val manual = node(
+            "manual-1",
+            "手动入口",
+            "manual.example.com",
+            1080,
+            mapOf(FieldKeys.PASSWORD to "manual-pw"),
+            Protocols.SOCKS,
+        ).copy(detourProfileId = oldFront.id)
+        assertEquals(
+            newFront.id,
+            SubscriptionRemap.remapProfileDetours(listOf(manual), idMap).single().detourProfileId,
+        )
+
+        // 轮换凭据已映射到新 id → 不算被删：引用清理不得报「选中节点已删除」。
+        val removedOldIds = oldProfiles.map { it.id }.toSet() - idMap.keys
+        assertTrue("凭据轮换不应产生被删旧节点", removedOldIds.isEmpty())
+        val cleaned = SubscriptionReferenceCleanup.clean(
+            removedProfileIds = removedOldIds,
+            groups = remappedGroups,
+            rules = emptyList(),
+            profiles = merged,
+            selectedProfileId = oldFront.id,
+        )
+        assertFalse("凭据轮换不得误报选中节点已删除", cleaned.selectedChanged)
+        assertTrue("凭据轮换不应产生任何清理/删除报告: ${cleaned.reports}", cleaned.reports.isEmpty())
+    }
 }

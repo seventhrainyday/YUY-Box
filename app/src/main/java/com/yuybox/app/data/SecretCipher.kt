@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import com.yuybox.core.config.LogRedactor
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -30,7 +31,7 @@ class SecretCipher(context: Context) {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             (keyStore.getKey(KEY_ALIAS, null) as? SecretKey) ?: generateKeystoreKey()
         } catch (t: Throwable) {
-            Log.w(TAG, "Keystore unavailable, using app-private fallback key: ${t.javaClass.simpleName}")
+            Log.w(TAG, LogRedactor.redact("Keystore unavailable, using app-private fallback key: ${t.javaClass.simpleName}"))
             fallbackUsed = true
             val stored = prefs.getString(FALLBACK_KEY, null) ?: Base64.encodeToString(
                 ByteArray(32).also { SecureRandom().nextBytes(it) },

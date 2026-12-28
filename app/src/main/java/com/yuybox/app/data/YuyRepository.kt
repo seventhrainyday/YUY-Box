@@ -2,6 +2,7 @@ package com.yuybox.app.data
 
 import android.util.Log
 import androidx.room.withTransaction
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.OutboundRefs
@@ -82,7 +83,7 @@ class YuyRepository(
         return try {
             AppJson.decodeFromString(ProxyProfile.serializer(), cipher.decrypt(entity.payload))
         } catch (t: Throwable) {
-            Log.w(TAG, "profile ${entity.id} unreadable: ${t.javaClass.simpleName}")
+            Log.w(TAG, LogRedactor.redact("profile ${entity.id} unreadable: ${t.javaClass.simpleName}"))
             ProxyProfile(
                 id = entity.id,
                 type = entity.type,
@@ -97,7 +98,7 @@ class YuyRepository(
         try {
             AppJson.decodeFromString(ProxyProfile.serializer(), cipher.decrypt(entity.payload))
         } catch (t: Throwable) {
-            Log.w(TAG, "profile ${entity.id} unreadable: ${t.javaClass.simpleName}")
+            Log.w(TAG, LogRedactor.redact("profile ${entity.id} unreadable: ${t.javaClass.simpleName}"))
             null
         }
 
@@ -126,7 +127,7 @@ class YuyRepository(
         return try {
             AppJson.decodeFromString(RouteRule.serializer(), cipher.decrypt(entity.payload))
         } catch (t: Throwable) {
-            Log.w(TAG, "rule ${entity.id} unreadable: ${t.javaClass.simpleName}")
+            Log.w(TAG, LogRedactor.redact("rule ${entity.id} unreadable: ${t.javaClass.simpleName}"))
             RouteRule(
                 id = entity.id,
                 type = RuleType.DOMAIN_SUFFIX,
@@ -540,7 +541,7 @@ class YuyRepository(
         val existing = ruleDao.getAll().firstOrNull { it.id == rule.id }
         if (existing != null && decodeRule(existing).unreadable) {
             // 占位规则（解码失败）绝不能被保存覆盖原密文。
-            Log.w(TAG, "refusing to overwrite unreadable rule ${rule.id}")
+            Log.w(TAG, LogRedactor.redact("refusing to overwrite unreadable rule ${rule.id}"))
             return
         }
         ruleDao.upsert(ruleEntity(rule))
@@ -629,6 +630,12 @@ class YuyRepository(
             val old = oldIdByNewId[remote.id]?.let { oldById[it] }
             SubscriptionRefreshPolicy.mergeLocalCustomization(remote, old, idMap, newIds, removedOldIds)
         }
+        // 1.0.16 第五轮：存量 LEGACY detour 被保守冻结时，若远端 detour 已与本地不同，
+        // 产出可迁移提示（编辑页可一键「采用上游 / 标记为本地 / 清除」）。
+        val legacyDetourReports = remapped.mapNotNull { remote ->
+            val old = oldIdByNewId[remote.id]?.let { oldById[it] } ?: return@mapNotNull null
+            SubscriptionRefreshPolicy.legacyDetourMigrationHint(old, remote, idMap, newIds)
+        }
         // 消失的旧节点：扫描规则/链/detour/选中引用并在事务内改指/移除/报告。
         val otherProfilesSnapshot = snapshotProfiles().filter { it.subscriptionId != subscriptionId }
         val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, merged, otherProfilesSnapshot.map { it.sortOrder })
@@ -691,7 +698,7 @@ class YuyRepository(
             if (removedOldIds.isNotEmpty()) latencyDao.deleteByIds(removedOldIds.toList())
             selectedAfter = cleanup.selectedProfileId
             selectedChanged = cleanup.selectedChanged
-            report = cleanup.reports
+            report = cleanup.reports + legacyDetourReports
         }
         if (selectedChanged) {
             settingsRepository.update { it.copy(selectedProfileId = selectedAfter) }

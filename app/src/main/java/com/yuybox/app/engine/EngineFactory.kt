@@ -83,7 +83,7 @@ object EngineRegistry {
                     // 1.0.16 第三轮：内核初始化错误原文（UI 错误 + logcat）统一脱敏。
                     val reason = com.yuybox.core.config.LogRedactor.redact(t.message ?: t.javaClass.simpleName)
                     registryErrors[engine] = "${factory.displayName} 内核初始化失败：$reason"
-                    Log.e(TAG, "engine init failed: ${engine.wire}: $reason")
+                    Log.e(TAG, com.yuybox.core.config.LogRedactor.redact("engine init failed: ${engine.wire}: $reason"))
                 }
             }
         }

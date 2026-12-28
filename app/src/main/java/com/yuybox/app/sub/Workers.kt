@@ -13,6 +13,7 @@ import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.system.GeoDataProvisioner
 import com.yuybox.app.system.GeoDataState
+import com.yuybox.core.config.LogRedactor
 import java.util.concurrent.TimeUnit
 
 /** 订阅自动更新（WorkManager，最少 15 分钟；间隔来自设置）。失败只写 lastError，旧节点保留。 */
@@ -46,7 +47,8 @@ class SubscriptionUpdateWorker(
             Result.success()
         }.getOrElse {
             val reason = "定时订阅更新异常：${it.message ?: it.javaClass.simpleName}（旧节点已保留）"
-            Log.e(TAG, "subscription worker error", it)
+            // 1.0.16 第五轮追加审计 (d)：异常只记类名/脱敏消息，不把 Throwable 直接交给 Log.e（会打印原始 message/stack）。
+            Log.e(TAG, "subscription worker error: ${LogRedactor.redactThrowable(it)}")
             PersistentLog.append("ERROR", "[SUB] scheduled worker error: $reason")
             runCatching {
                 val settings = app.settingsRepository.current()
@@ -54,7 +56,7 @@ class SubscriptionUpdateWorker(
                     SubscriptionNotifier.notifyWorkerError(applicationContext, reason)
                 }
             }.onFailure { notifyError ->
-                Log.w(TAG, "subscription worker error notification failed: ${notifyError.javaClass.simpleName}")
+                Log.w(TAG, LogRedactor.redact("subscription worker error notification failed: ${notifyError.javaClass.simpleName}"))
             }
             Result.retry()
         }
@@ -80,7 +82,7 @@ class RuleSetUpdateWorker(
             BackgroundUpdateReload.afterDataUpdate(app, "ruleset-worker", dataChanged = summary.updated > 0)
             Result.success()
         }.getOrElse {
-            Log.e(TAG, "ruleset worker error", it)
+            Log.e(TAG, "ruleset worker error: ${LogRedactor.redactThrowable(it)}")
             Result.retry()
         }
     }
@@ -109,13 +111,13 @@ class GeoDataUpdateWorker(
                 // 只有数据真的变了（SHA256 边车确认 changed）才触发 reload；无连接只落盘。
                 BackgroundUpdateReload.afterDataUpdate(app, "geodata-worker", dataChanged = summary.changed)
             } else {
-                Log.w(TAG, "geodata worker failed (old data kept): ${summary.message}")
+                Log.w(TAG, LogRedactor.redact("geodata worker failed (old data kept): ${summary.message}"))
             }
             val usable = !summary.success &&
                 GeoDataProvisioner.status(app.filesDir, verifySha = true).state == GeoDataState.READY
             if (summary.success || usable) Result.success() else Result.retry()
         }.getOrElse {
-            Log.e(TAG, "geodata worker error", it)
+            Log.e(TAG, "geodata worker error: ${LogRedactor.redactThrowable(it)}")
             Result.retry()
         }
     }

@@ -102,24 +102,24 @@ class NodeTrafficStoreTest {
 
     @Test
     fun subscriptionRefreshMovesAccumulatedTrafficToNewDeterministicId() {
-        fun node(name: String) = ProxyProfile(
+        fun node(name: String, password: String) = ProxyProfile(
             id = "tmp",
             type = Protocols.SHADOWSOCKS,
             name = name,
             server = "front.example.com",
             port = 8388,
-            fields = mapOf(FieldKeys.METHOD to "aes-256-gcm", FieldKeys.PASSWORD to "stable-password"),
+            fields = mapOf(FieldKeys.METHOD to "aes-256-gcm", FieldKeys.PASSWORD to password),
         )
         val subId = "sub-1"
-        // 上游改名（连接指纹不变）→ 确定性 id 变化并可按连接指纹迁移；
-        // 1.0.16 第四轮：同名但 fields 变化视作不同连接，不再按名称错配迁移。
-        val oldProfiles = SubscriptionIds.remapForSubscription(subId, listOf(node("Front")))
-        val newProfiles = SubscriptionIds.remapForSubscription(subId, listOf(node("Front 2")))
+        // 1.0.16 第五轮恢复原场景：同名改密码（上游轮换凭据）→ 确定性 id 变化，
+        // 但仍按名称 + 非凭据连接指纹识别为同一节点，累计流量随 idMap 迁移到新 id。
+        val oldProfiles = SubscriptionIds.remapForSubscription(subId, listOf(node("Front", "old-password")))
+        val newProfiles = SubscriptionIds.remapForSubscription(subId, listOf(node("Front", "new-password")))
         val oldId = oldProfiles.single().id
         val newId = newProfiles.single().id
-        assertNotEquals("上游改名后订阅节点 id 必须改变", oldId, newId)
+        assertNotEquals("同名改密码后订阅节点 id 必须改变", oldId, newId)
         val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, newProfiles)
-        assertEquals(newId, idMap[oldId])
+        assertEquals("同名改密码仍必须迁移累计流量键", newId, idMap[oldId])
 
         val dir = Files.createTempDirectory("node-traffic-sub").toFile()
         val store = NodeTrafficStore(File(dir, "node-traffic.json"), now = { 1000L })

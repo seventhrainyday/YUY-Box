@@ -99,12 +99,15 @@ import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.DetourSource
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.LegacyDetourAction
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.SubscriptionRefreshPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -1381,8 +1384,35 @@ private fun ProfileEditorSheet(
                     label = tr("链式代理（先经由）", "Chain via (dialer proxy)"),
                     value = draft.detourProfileId.orEmpty(),
                     options = detourOptions,
-                    onSelect = { draft = draft.copy(detourProfileId = it.ifBlank { null }) },
+                    onSelect = {
+                        // 重选 detour 视为本地手动（1.0.16 第五轮）：LEGACY/UPSTREAM 也会解冻为 LOCAL。
+                        draft = draft.copy(
+                            detourProfileId = it.ifBlank { null },
+                            detourSource = if (it.isBlank()) draft.detourSource else DetourSource.LOCAL,
+                        )
+                    },
                 )
+                if (SubscriptionRefreshPolicy.legacyDetourNeedsMigration(draft)) {
+                    Spacer(Modifier.height(6.dp))
+                    InfoBanner(
+                        tr(
+                            "远端链可能已更新，当前按旧版设置固定。点此采用上游，或标记为本地 / 清除。",
+                            "Remote chain may have changed; it is currently frozen by legacy settings. Follow upstream, mark local, or clear it.",
+                        ),
+                        tone = BannerTone.INFO,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = {
+                            draft = SubscriptionRefreshPolicy.migrateLegacyDetour(draft, LegacyDetourAction.FOLLOW_UPSTREAM)
+                        }) { Text(tr("采用上游", "Follow upstream")) }
+                        TextButton(onClick = {
+                            draft = SubscriptionRefreshPolicy.migrateLegacyDetour(draft, LegacyDetourAction.MARK_LOCAL)
+                        }) { Text(tr("标记为本地", "Mark local")) }
+                        TextButton(onClick = {
+                            draft = SubscriptionRefreshPolicy.migrateLegacyDetour(draft, LegacyDetourAction.CLEAR)
+                        }) { Text(tr("清除", "Clear")) }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 LabeledField(tagsText, { tagsText = it }, tr("标签（逗号分隔）", "Tags (comma separated)"))
                 Spacer(Modifier.height(8.dp))

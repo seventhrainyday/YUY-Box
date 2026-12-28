@@ -65,7 +65,7 @@ object XrayFactory : EngineFactory {
             // 1.0.16 第三轮：内核初始化错误原文进 UI/logcat 前统一脱敏。
             val reason = com.yuybox.core.config.LogRedactor.redact(t.message ?: t.javaClass.simpleName)
             failure = "Xray 内核初始化失败：$reason"
-            runCatching { Log.e(TAG, "xray native init failed: $reason") }
+            runCatching { Log.e(TAG, com.yuybox.core.config.LogRedactor.redact("xray native init failed: $reason")) }
         }
     }
 

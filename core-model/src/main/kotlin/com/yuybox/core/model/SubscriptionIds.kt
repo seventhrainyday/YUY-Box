@@ -7,7 +7,9 @@ import java.util.UUID
  * 任何字段变化都会得到新 id，避免不同节点因只比较 uuid/password 而撞 id 互相覆盖。
  * 名称纳入哈希：同一连接但不同名称的两条节点不再被静默合并成同一条（各自保留，UI 可见）。
  * 旧版 id 不含名称：升级首刷的旧 id → 新 id 迁移由 [SubscriptionRemap.buildProfileIdMap]
- * 按连接指纹（协议 + 服务器 + 端口 + fields，忽略名称）完成，保住本地定制。
+ * 按连接指纹（协议 + 服务器 + 端口 + 非凭据 fields，忽略名称）完成，保住本地定制。
+ * 1.0.16 第五轮：上游轮换 password/uuid/psk 等凭据时确定性 id 会变，但连接指纹不含凭据，
+ * 仍按唯一候选把旧 id 迁移到新 id（selected/groups/defaultMember/detour/traffic 一起迁移）。
  */
 object SubscriptionIds {
     /**

@@ -9,67 +9,130 @@ package com.yuybox.core.model
  */
 object SubscriptionRemap {
     /**
-     * 计算旧订阅节点 id → 新确定性 id 的映射。
-     * 1. 新节点 id 与旧 id 相同（节点内容未变，确定性 id 稳定）时直接保持；
-     * 2. 1.0.16 第四轮：按名称匹配时必须叠加**连接指纹**（协议 + 服务器 + 端口 + 全部 fields）核对，
-     *    不只是协议/服务器/端口。两个节点改名互换/撞名时，同名候选的连接指纹不同 → 不匹配；
-     *    同名且连接指纹一致（如旧版 id 升级首刷）才映射，多个候选仍无法唯一确定则不映射；
-     * 3. 仍匹配不上的旧节点按连接指纹（忽略名称；用户改过名或上游改名）匹配尚未被认领的新节点，
-     *    只有唯一候选才迁移，保住 enabled/groupId/tags/改名/engineOverride/detour 等本地定制；
-     *    同一连接指纹有多个候选且名称也无法区分时不迁移，避免把本地定制错配到别的节点；
-     * 4. 仍无法唯一匹配则不做映射（保持旧 id，让配置生成报错而不是悄悄指向别的节点）。
-     *    注意：同名但 fields（密码/UUID 等）已变的节点视为不同连接，不会按名称迁移本地定制。
+     * 凭据类字段（密码/UUID/PSK/私钥等）：上游轮换凭据时节点仍是同一服务器上的同一节点，
+     * 不能因为凭据变化就把本地改名/禁用/分组/标签/链组引用/选中/traffic 全丢掉。
+     * 连接身份按「协议 + 服务器 + 端口 + 非凭据 fields」判定；凭据字段不参与连接指纹。
+     */
+    private val CREDENTIAL_FIELDS_NORMALIZED = setOf(
+        "password", "passwd", "uuid", "psk", "key", "secret", "token", "auth",
+        "obfspassword", "privatekey", "publickey", "peerpublickey",
+        "presharedkey", "sshprivatekey", "sshprivatekeypassphrase",
+        "hostkey", "shortid",
+    )
+
+    /** 字段键是否属于凭据（password/uuid/psk/private_key/key 等，忽略大小写与 `_`/`-`）。 */
+    fun isCredentialField(key: String): Boolean {
+        val normalized = key.trim().lowercase().replace("_", "").replace("-", "")
+        if (normalized.isEmpty()) return false
+        if (normalized in CREDENTIAL_FIELDS_NORMALIZED) return true
+        return normalized.contains("password") ||
+            normalized.contains("passwd") ||
+            normalized.contains("passphrase") ||
+            normalized.contains("secret") ||
+            normalized.contains("token") ||
+            normalized.contains("uuid") ||
+            normalized.contains("psk") ||
+            normalized.endsWith("key") ||
+            normalized == "auth"
+    }
+
+    /** 非凭据字段（连接指纹的一部分）。 */
+    fun nonCredentialFields(fields: Map<String, String>): Map<String, String> =
+        fields.filterKeys { !isCredentialField(it) }
+
+    /**
+     * 计算旧订阅节点 id → 新确定性 id 的映射。1.0.16 第五轮：按分级匹配，凭据轮换仍迁移本地定制。
+     * 1. id 相同（内容未变）直接保持；
+     * 2. 同名 + 完整连接指纹（协议 + 服务器 + 端口 + 全部 fields）唯一候选 → 映射；
+     * 3. 同名 + 非凭据连接指纹（协议 + 服务器 + 端口 + 非凭据 fields）唯一候选 → 映射
+     *    （上游轮换 password/uuid/psk 等凭据，名称未变）；
+     * 4. 忽略名称 + 完整连接指纹唯一候选 → 映射（旧版 id 首刷 / 上游改名，凭据未变）；
+     * 5. 忽略名称 + 非凭据连接指纹唯一候选 → 映射（上游改名且轮换凭据）；
+     * 6. 任一阶段有多个候选（改名互换/同名不同服务器/同名重复节点）都宁可跳过不映射，避免错配。
+     *    连接指纹不含凭据，但仍含协议 + 服务器 + 端口 + 非凭据 fields：同名不同服务器、改名互换
+     *    （非凭据字段不同）仍然不会误配。
      */
     fun buildProfileIdMap(oldProfiles: List<ProxyProfile>, newProfiles: List<ProxyProfile>): Map<String, String> {
         if (oldProfiles.isEmpty() || newProfiles.isEmpty()) return emptyMap()
         val result = LinkedHashMap<String, String>()
         val newById = newProfiles.associateBy { it.id }
         val claimedNewIds = HashSet<String>()
-        val unmatchedOld = ArrayList<ProxyProfile>()
+        var pending = ArrayList<ProxyProfile>()
         for (old in oldProfiles) {
             val same = newById[old.id]
             if (same != null) {
                 result[old.id] = same.id
                 claimedNewIds += same.id
             } else {
-                unmatchedOld += old
+                pending += old
             }
         }
-        // 剩余旧节点按名称匹配尚未被认领的新节点；必须同时核对完整连接指纹（协议/服务器/端口/fields）。
         val remainingNew = newProfiles.filter { it.id !in claimedNewIds }.toMutableList()
-        val stillUnmatched = ArrayList<ProxyProfile>()
-        for (old in unmatchedOld) {
-            // 1.0.16 第四轮：名称匹配必须叠加完整连接指纹，避免改名互换/撞名时错配到另一个节点。
-            val nameAndFingerprint = remainingNew.filter {
-                it.name == old.name && it.name.isNotBlank() && sameConnectionIgnoringName(it, old)
+
+        fun claimUnique(
+            olds: List<ProxyProfile>,
+            matches: (old: ProxyProfile, new: ProxyProfile) -> Boolean,
+        ): ArrayList<ProxyProfile> {
+            val still = ArrayList<ProxyProfile>()
+            // 先算本阶段每个旧节点的候选；只有「旧节点唯一候选且该新节点也只被这一个旧节点匹配」
+            // 才迁移，避免多个旧节点争同一个新节点时按遍历顺序任意认领。
+            val candidatesByOld = olds.associateWith { old -> remainingNew.filter { matches(old, it) } }
+            val matchCountByNew = HashMap<String, Int>()
+            for ((_, candidates) in candidatesByOld) {
+                for (candidate in candidates) {
+                    matchCountByNew[candidate.id] = (matchCountByNew[candidate.id] ?: 0) + 1
+                }
             }
-            if (nameAndFingerprint.size == 1) {
-                val chosen = nameAndFingerprint.single()
-                result[old.id] = chosen.id
-                remainingNew.remove(chosen)
-                continue
+            val claimedInTier = HashSet<String>()
+            for (old in olds) {
+                val candidates = candidatesByOld[old].orEmpty().filter { it.id !in claimedInTier }
+                val chosen = candidates.singleOrNull()
+                if (chosen != null && matchCountByNew[chosen.id] == 1) {
+                    result[old.id] = chosen.id
+                    claimedInTier += chosen.id
+                    remainingNew.remove(chosen)
+                } else {
+                    still += old
+                }
             }
-            stillUnmatched += old
+            return still
         }
-        // 3. 忽略名称，按连接指纹（协议+服务器+端口+全部 fields）匹配（旧版 id / 改名场景）；
-        //    同一指纹有多个候选时无法确定归属（名称匹配也未能区分），宁可不迁移，避免错配。
-        for (old in stillUnmatched) {
-            val candidates = remainingNew.filter { sameConnectionIgnoringName(it, old) }
-            if (candidates.size != 1) continue
-            val chosen = candidates.single()
-            result[old.id] = chosen.id
-            remainingNew.remove(chosen)
+
+        // 1. 同名 + 完整连接指纹（1.0.16 第四轮：避免改名互换/撞名错配到另一个节点）。
+        pending = claimUnique(pending) { old, new ->
+            new.name == old.name && new.name.isNotBlank() && sameFullConnectionIgnoringName(new, old)
         }
+        // 2. 同名 + 非凭据连接指纹（上游轮换密码/UUID/PSK 后仍是同一节点，必须迁移本地定制）。
+        pending = claimUnique(pending) { old, new ->
+            new.name == old.name && new.name.isNotBlank() && sameConnectionIgnoringName(new, old)
+        }
+        // 3. 忽略名称 + 完整连接指纹（旧版 id 升级首刷 / 上游改名，凭据未变）。
+        pending = claimUnique(pending) { old, new -> sameFullConnectionIgnoringName(new, old) }
+        // 4. 忽略名称 + 非凭据连接指纹（上游同时改名并轮换凭据）；仅唯一候选才迁移。
+        pending = claimUnique(pending) { old, new -> sameConnectionIgnoringName(new, old) }
         // 旧 id 与新 id 相同的条目无需改写，但保留映射以统一处理。
         return result
     }
 
-    /** 连接指纹是否一致：协议 + 服务器 + 端口 + 全部 fields，忽略名称（旧版 id 哈希不含名称）。 */
-    fun sameConnectionIgnoringName(a: ProxyProfile, b: ProxyProfile): Boolean =
+    private fun sameEndpoint(a: ProxyProfile, b: ProxyProfile): Boolean =
         a.type.trim().lowercase() == b.type.trim().lowercase() &&
             a.server.trim().lowercase() == b.server.trim().lowercase() &&
-            a.port == b.port &&
-            a.fields == b.fields
+            a.port == b.port
+
+    /** 完整连接指纹（含凭据）：协议 + 服务器 + 端口 + 全部 fields，忽略名称（凭据未变时使用）。 */
+    fun sameFullConnectionIgnoringName(a: ProxyProfile, b: ProxyProfile): Boolean =
+        sameEndpoint(a, b) && a.fields == b.fields
+
+    /**
+     * 连接指纹（不含凭据）：协议 + 服务器 + 端口 + 非凭据 fields，忽略名称与 password/uuid/psk 等凭据。
+     * 1.0.16 第五轮：订阅轮换凭据后仍识别为同一节点并迁移本地定制（改名/禁用/分组/标签/链组引用/选中/traffic）。
+     */
+    fun sameConnectionIgnoringName(a: ProxyProfile, b: ProxyProfile): Boolean =
+        sameEndpoint(a, b) && nonCredentialFields(a.fields) == nonCredentialFields(b.fields)
+
+    /** [sameConnectionIgnoringName] 的显式别名（连接指纹不含凭据）。 */
+    fun sameConnectionIgnoringNameAndCredentials(a: ProxyProfile, b: ProxyProfile): Boolean =
+        sameConnectionIgnoringName(a, b)
 
     /**
      * 通过旧 id 映射 CHAIN 组的 members（保留 `profile:` / `group:` 前缀；组引用不变），

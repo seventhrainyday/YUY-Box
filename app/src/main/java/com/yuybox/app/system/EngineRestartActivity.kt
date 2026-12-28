@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import com.yuybox.app.logging.PersistentLog
+import com.yuybox.core.config.LogRedactor
 
 /**
  * 独立 :restart 进程里的重启跳板（无 UI，与主 Activity 同默认 taskAffinity）。
@@ -285,7 +286,8 @@ class EngineRestartActivity : Activity() {
         if (logReady) return
         logReady = true
         runCatching { PersistentLog.init(applicationContext) }.onFailure {
-            android.util.Log.e(TAG, "unable to init restart trampoline log", it)
+            // 1.0.16 第五轮追加审计 (d)：异常只记类名/脱敏消息，不把 Throwable 直接交给 logcat。
+            android.util.Log.e(TAG, "unable to init restart trampoline log: ${LogRedactor.redactThrowable(it)}")
         }
     }
 

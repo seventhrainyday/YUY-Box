@@ -57,12 +57,16 @@ class ChainSubscriptionRefreshTest {
     @Test
     fun subscriptionRefreshKeepsChainMembersRulesAndSelectedChain() {
         val subId = "sub-chain"
-        // 旧订阅节点是升级前落库的旧版 id（不含名称），连接内容与本次上游一致。
-        // 1.0.16 第四轮：同名但 fields 变化视为不同连接，不再按名称错配，所以这里用「连接未变、
-        // 只有 id 变化」的升级首刷场景验证引用迁移。
-        val oldProfiles = listOf(
-            node("legacy-old-front", "Front", "front.example.com", "front-password"),
-            node("legacy-old-back", "Back", "back.example.com", "back-password"),
+        // 1.0.16 第五轮恢复原场景：上游在同一订阅里轮换了密码（同名改密码），节点仍应按
+        // 名称 + 非凭据连接指纹识别为同一节点，CHAIN.members / 规则 / 选中引用全部迁移，
+        // 本地定制不得丢失，fallback 也不得误报「选中节点已删除」。
+        // 旧订阅节点是轮换前的确定性 id（密码为旧值），连接端点与本次上游一致。
+        val oldProfiles = SubscriptionIds.remapForSubscription(
+            subId,
+            listOf(
+                node("seed-front", "Front", "front.example.com", "front-password"),
+                node("seed-back", "Back", "back.example.com", "back-password"),
+            ),
         )
         val oldFront = oldProfiles.first { it.name == "Front" }
         val oldBack = oldProfiles.first { it.name == "Back" }
@@ -85,21 +89,21 @@ class ChainSubscriptionRefreshTest {
         )
         val persistedSettings = AppSettings(routeMode = RouteMode.RULE, selectedProfileId = "chain-1")
 
-        // 订阅刷新：连接内容未变，旧版 id 换成新版确定性 id。
+        // 订阅刷新：上游轮换密码（连接凭据变化）→ 新确定性 id 变化。
         val parsed = listOf(
-            node("random-new-front", "Front", "front.example.com", "front-password"),
-            node("random-new-back", "Back", "back.example.com", "back-password"),
+            node("random-new-front", "Front", "front.example.com", "front-password-rotated"),
+            node("random-new-back", "Back", "back.example.com", "back-password-rotated"),
         )
         val remapped = SubscriptionIds.remapForSubscription(subId, parsed)
         val newFront = remapped.first { it.name == "Front" }
         val newBack = remapped.first { it.name == "Back" }
-        assertNotEquals("升级前旧 id 与新版确定性 id 不同", oldFront.id, newFront.id)
+        assertNotEquals("轮换密码后旧 id 与新版确定性 id 不同", oldFront.id, newFront.id)
         assertNotEquals(oldBack.id, newBack.id)
 
-        // Repository.replaceSubscriptionProfiles 内部逻辑：
+        // Repository.replaceSubscriptionProfiles 内部逻辑：凭据轮换（password 变化）仍迁移旧 id → 新 id。
         val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, remapped)
-        assertEquals(newFront.id, idMap[oldFront.id])
-        assertEquals(newBack.id, idMap[oldBack.id])
+        assertEquals("同名改密码仍必须迁移 Front", newFront.id, idMap[oldFront.id])
+        assertEquals("同名改密码仍必须迁移 Back", newBack.id, idMap[oldBack.id])
 
         val remappedGroup = payloadRoundTripGroup(
             SubscriptionRemap.remapChainGroups(listOf(persistedGroup), idMap).first(),

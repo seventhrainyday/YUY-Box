@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.AppSettings
 import kotlinx.coroutines.Dispatchers
@@ -33,7 +34,7 @@ class SettingsRepository(
         val parsed = try {
             AppJson.decodeFromString(AppSettings.serializer(), raw)
         } catch (t: Throwable) {
-            Log.w(TAG, "settings JSON corrupted, using defaults: ${t.javaClass.simpleName}")
+            Log.w(TAG, LogRedactor.redact("settings JSON corrupted, using defaults: ${t.javaClass.simpleName}"))
             return AppSettings()
         }
         return try {
@@ -42,7 +43,7 @@ class SettingsRepository(
                 lanPassword = cipher.decrypt(parsed.lanPassword),
             )
         } catch (t: Throwable) {
-            Log.w(TAG, "settings secrets undecryptable, using defaults")
+            Log.w(TAG, LogRedactor.redact("settings secrets undecryptable, using defaults"))
             AppSettings()
         }
     }

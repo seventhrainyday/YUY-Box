@@ -1,6 +1,10 @@
 package com.yuybox.app.sub
 
 import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.SubscriptionIds
+import com.yuybox.core.model.SubscriptionRemap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -224,5 +228,51 @@ class BackgroundSelectionFallbackPolicyTest {
             idMap = mapOf("old-id" to "gone-new-id"),
         )
         assertNotNull("当前选中不是 remap 后的同一节点时必须通知", noticeMismatch)
+    }
+
+    @Test
+    fun credentialRotationRemapDoesNotProduceDeletedNodeNotice() {
+        // 1.0.16 第五轮：上游轮换密码/UUID 后同一节点确定性 id 改变，idMap 仍要给出旧→新映射，
+        // fallback 判定用迁移后的 id 比较，绝不能误弹「选中节点已删除」。
+        fun node(password: String) = ProxyProfile(
+            id = "tmp",
+            type = Protocols.SHADOWSOCKS,
+            name = "Front",
+            server = "front.example.com",
+            port = 8388,
+            fields = mapOf(FieldKeys.METHOD to "aes-256-gcm", FieldKeys.PASSWORD to password),
+        )
+        val oldProfiles = SubscriptionIds.remapForSubscription("sub-1", listOf(node("old-password")))
+        val newProfiles = SubscriptionIds.remapForSubscription("sub-1", listOf(node("new-password")))
+        val oldId = oldProfiles.single().id
+        val newId = newProfiles.single().id
+        assertTrue("凭据轮换后 id 必须变化", oldId != newId)
+        val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, newProfiles)
+        assertEquals("同名改密码仍必须迁移旧 id → 新 id", mapOf(oldId to newId), idMap)
+        assertNull(
+            "凭据轮换是同一节点，不得误报被删改选",
+            BackgroundSelectionFallbackPolicy.resolve(
+                source = "subscription-worker",
+                previousSelectedId = oldId,
+                previousSelectedName = "Front",
+                currentSelectedId = newId,
+                profiles = newProfiles,
+                idMap = idMap,
+            ),
+        )
+        var notified = 0
+        val logs = ArrayList<Pair<String, String>>()
+        val handled = BackgroundSelectionFallbackPolicy.handle(
+            source = "subscription-worker",
+            previousSelectedId = oldId,
+            previousSelectedName = "Front",
+            currentSelectedId = newId,
+            profiles = newProfiles,
+            notificationsEnabled = true,
+            log = { level, message -> logs += level to message },
+            notify = { notified++ },
+            idMap = idMap,
+        )
+        assertTrue("凭据轮换不得触发改选通知/日志", !handled && notified == 0 && logs.isEmpty())
     }
 }

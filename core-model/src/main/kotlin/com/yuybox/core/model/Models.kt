@@ -30,6 +30,7 @@ data class ProxyProfile(
     /**
      * 链式代理 detour 的来源，供订阅刷新区分「上游下发 / 本地手动 / 用户清空」：
      * - [DetourSource.LEGACY]（默认，旧数据/无历史）：保守处理——已有 detour 保留，没有才采用远端；
+     *   1.0.16 第五轮：编辑页可一键迁移为 UPSTREAM/LOCAL/CLEARED，刷新时远端 detour 不同会给出提示；
      * - [DetourSource.UPSTREAM]：跟随订阅上游，远端 detour 变化（含上游清除）直接更新；
      * - [DetourSource.LOCAL]：用户手动设置，刷新保留本地目标（目标被删才回落远端）；
      * - [DetourSource.CLEARED]：用户显式清空，刷新后保持为空、不复活。
@@ -57,7 +58,10 @@ data class ProxyProfile(
 /** 链式代理 detour 的来源；见 [ProxyProfile.detourSource]。 */
 @Serializable
 enum class DetourSource {
-    /** 旧数据/来源未知：按保守规则处理（见 [SubscriptionRefreshPolicy.mergeLocalCustomization]）。 */
+    /**
+     * 旧数据/来源未知：按保守规则处理（见 [SubscriptionRefreshPolicy.mergeLocalCustomization]）。
+     * 解冻路径：编辑页重选 detour、或一键迁移 [SubscriptionRefreshPolicy.migrateLegacyDetour]。
+     */
     LEGACY,
     /** 订阅上游下发：跟随上游更新（含上游清空）。 */
     UPSTREAM,

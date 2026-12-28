@@ -10,6 +10,14 @@ import kotlinx.coroutines.channels.Channel
  *  - ACTION_STOP 刚入队、ACTION_START 先拿到锁 → START 被 stopInProgress 拒绝，或被随后 STOP 反杀；
  *  - START 先跑把 stopInProgress/stopping 清掉，pending STOP 反而停掉刚启动的新会话。
  * 现在所有控制命令在调用线程同步入队，单消费者严格按到达顺序逐个执行。
+ *
+ * 1.0.16 第五轮追加审计：
+ *  - stopFlow 与 reload/引擎失败/IPv6 跟随/守卫接管共用同一把 sessionMutex（见 YuyVpnService.stopEverything），
+ *    队列消费者执行 STOP 时若 reload 正在挂起，必须等它结束，不能并发停引擎/关 TUN；
+ *  - 切模式（ACTION_CYCLE_MODE）也进同一 FIFO 队列，不再 ioScope.launch 绕过队列；
+ *  - EngineEvent.StopRequested 必须同时验会话代次与引擎代次（expectedGeneration / expectedEngineGeneration），
+ *    只验 expectedEngine 挡不住旧代次/同引擎跨 reload 的迟到事件；
+ *  - onDestroy 排空队列必须保留 STOP（见 SessionDestroyDrainPolicy），不能只 drain START 把 STOP 丢掉。
  */
 sealed interface SessionControlCommand {
     val source: String
@@ -27,6 +35,12 @@ sealed interface SessionControlCommand {
         val startId: Int = 0,
     ) : SessionControlCommand
 
+    /** 1.0.16 第五轮追加审计：通知栏切模式与 start/reload/stop 同队列串行（不再 ioScope.launch 绕过队列）。 */
+    data class CycleMode(
+        override val source: String,
+        val requestGeneration: Long,
+    ) : SessionControlCommand
+
     data class Stop(
         override val source: String,
         /** null = 执行时再推进 generation（EngineEvent.StopRequested）。 */
@@ -35,6 +49,10 @@ sealed interface SessionControlCommand {
         val stopStartId: Int? = null,
         /** 非空时只在引擎仍为当前引擎时执行（旧引擎在途的 StopRequested 不得停掉新会话）。 */
         val expectedEngine: Any? = null,
+        /** 非空时：事件提交时的会话代次；执行时会话已换代 → 旧事件丢弃，不得停新会话。 */
+        val expectedGeneration: Long? = null,
+        /** 非空时：事件提交时的引擎代次；期间同引擎已 reload → 旧事件丢弃。 */
+        val expectedEngineGeneration: Long? = null,
         /** 停止完成（返回 true）后回写 ServiceState.error（onRevoke 原因）。 */
         val postErrorMessage: String? = null,
     ) : SessionControlCommand
@@ -68,12 +86,45 @@ class SessionControlQueue {
     fun hasPending(): Boolean = synchronized(lock) { pending.isNotEmpty() }
 
     /**
-     * 1.0.16 第四轮追加审计：onDestroy 兜底——取出尚未执行的 START 命令（正常已被 stopSelf(startId)
-     * 语义挡住；系统杀服务等剩余窗口兜底）供重新派发，绝不静默吞掉启动请求。
+     * 1.0.16 第五轮追加审计：onDestroy 按 FIFO 顺序排空全部尚未执行的控制命令。
+     * 旧实现 drainPendingStarts 只取 START 并 removeAll(START)，排在其后的 STOP 会被随服务销毁静默丢弃；
+     * 由 [SessionDestroyDrainPolicy] 决定哪些 STOP 必须先执行、哪些 START 才允许重派。
      */
-    fun drainPendingStarts(): List<SessionControlCommand.Start> = synchronized(lock) {
-        val starts = pending.filterIsInstance<SessionControlCommand.Start>()
-        if (starts.isNotEmpty()) pending.removeAll { it is SessionControlCommand.Start }
-        starts
+    fun drainPending(): List<SessionControlCommand> = synchronized(lock) {
+        val all = pending.toList()
+        pending.clear()
+        all
+    }
+}
+
+/** 1.0.16 第五轮追加审计：onDestroy 排空控制队列后要按 FIFO 顺序执行的动作。 */
+sealed interface SessionDestroyDrainAction {
+    data class ExecuteStop(val command: SessionControlCommand.Stop) : SessionDestroyDrainAction
+    data class RedispatchStart(val command: SessionControlCommand.Start) : SessionDestroyDrainAction
+}
+
+/**
+ * 1.0.16 第五轮追加审计：onDestroy 的队列排空顺序。
+ * - 队列里没有 STOP：待执行 START 全部重新派发（原第四轮语义）；
+ * - 队列里最后一个 STOP 之前（含该 STOP 前面的 START）都已被该 STOP 取代：
+ *   [START, STOP] 的终态是「已停止」，绝不能把 START 越过 STOP 重派（否则服务销毁后复活连接），
+ *   而 STOP 本身必须保留并先执行（守卫确认/状态终态/错误回写不能随销毁丢失）；
+ * - 最后一个 STOP 之后才入队的 START 是用户在停止之后的新连接请求，先执行 STOP 再重新派发这些 START。
+ * - 排空时仍在队列中的 Reload/CycleMode 不做重派（服务已销毁，用户停止标记/新代次会让它们失效）。
+ */
+object SessionDestroyDrainPolicy {
+    fun plan(pending: List<SessionControlCommand>): List<SessionDestroyDrainAction> {
+        val lastStopIndex = pending.indexOfLast { it is SessionControlCommand.Stop }
+        if (lastStopIndex < 0) {
+            return pending.filterIsInstance<SessionControlCommand.Start>()
+                .map { SessionDestroyDrainAction.RedispatchStart(it) }
+        }
+        val stops = pending.take(lastStopIndex + 1)
+            .filterIsInstance<SessionControlCommand.Stop>()
+            .map { SessionDestroyDrainAction.ExecuteStop(it) }
+        val trailingStarts = pending.drop(lastStopIndex + 1)
+            .filterIsInstance<SessionControlCommand.Start>()
+            .map { SessionDestroyDrainAction.RedispatchStart(it) }
+        return stops + trailingStarts
     }
 }

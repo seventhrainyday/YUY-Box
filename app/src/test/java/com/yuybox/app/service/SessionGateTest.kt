@@ -3,6 +3,8 @@ package com.yuybox.app.service
 import com.yuybox.core.model.ServiceMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -225,5 +227,67 @@ class SessionGateTest {
         )
         assertEquals(SessionStartCommitPolicy.Decision.USER_STOPPED, decision)
         assertFalse(SessionStartCommitPolicy.allowsStarted(decision))
+    }
+
+    // ===== 1.0.16 第五轮追加审计：StopRequested 必须验代次，不只验引擎身份 =====
+
+    @Test
+    fun stopRequestedStaleEventReasonChecksGenerationAndEngineIdentity() {
+        val engine = Any()
+        // 全部一致才允许执行
+        assertNull(
+            StopRequestPolicy.staleEventReason(
+                expectedEngine = engine,
+                currentEngine = engine,
+                expectedGeneration = 7L,
+                currentGeneration = 7L,
+                expectedEngineGeneration = 3L,
+                currentEngineGeneration = 3L,
+            ),
+        )
+        // 旧引擎实例：即使会话代次仍是当前值也丢弃
+        assertNotNull(
+            StopRequestPolicy.staleEventReason(
+                expectedEngine = Any(),
+                currentEngine = engine,
+                expectedGeneration = 7L,
+                currentGeneration = 7L,
+                expectedEngineGeneration = 3L,
+                currentEngineGeneration = 3L,
+            ),
+        )
+        // 旧会话代次：事件提交后会话已换代（新的停止/启动推进 generation）→ 丢弃
+        assertNotNull(
+            StopRequestPolicy.staleEventReason(
+                expectedEngine = engine,
+                currentEngine = engine,
+                expectedGeneration = 7L,
+                currentGeneration = 8L,
+                expectedEngineGeneration = 3L,
+                currentEngineGeneration = 3L,
+            ),
+        )
+        // 同引擎跨 reload（引擎代次前进）的迟到事件 → 丢弃
+        assertNotNull(
+            StopRequestPolicy.staleEventReason(
+                expectedEngine = engine,
+                currentEngine = engine,
+                expectedGeneration = 7L,
+                currentGeneration = 7L,
+                expectedEngineGeneration = 3L,
+                currentEngineGeneration = 4L,
+            ),
+        )
+        // ACTION_STOP/onRevoke 不带以上字段：照常放行
+        assertNull(
+            StopRequestPolicy.staleEventReason(
+                expectedEngine = null,
+                currentEngine = engine,
+                expectedGeneration = null,
+                currentGeneration = 7L,
+                expectedEngineGeneration = null,
+                currentEngineGeneration = null,
+            ),
+        )
     }
 }

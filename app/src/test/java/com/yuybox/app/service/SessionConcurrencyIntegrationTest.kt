@@ -1,6 +1,10 @@
 package com.yuybox.app.service
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -22,8 +26,16 @@ import org.junit.Test
  *  - stopSelf/onDestroy 后队列里残留 START 被 drain 并重新派发；
  *  - 状态已 STOPPED 但引擎停止未确认时仍派发 ACTION_STOP 真实收尾。
  * 断言最终状态与引擎/TUN/守卫调用次数。
+ *
+ * 1.0.16 第五轮追加审计：新增「reload 中途停止」并发窗口（真实 SessionStopFlow + 队列 + sessionMutex +
+ * 可控挂起的 fake 引擎/TUN/守卫），以及 StopRequested 代次校验与 onDestroy 排空保留 STOP。
  */
 class SessionConcurrencyIntegrationTest {
+
+    /** 可控 fake 引擎：按实例区身份、按 generation 区 reload 代次。 */
+    private class FakeEngine {
+        var generation: Long = 1L
+    }
 
     /**
      * 模拟 YuyVpnService 控制面 + 运行态（引擎/TUN/守卫），实现 SessionStopFlow.Effects。
@@ -32,13 +44,22 @@ class SessionConcurrencyIntegrationTest {
      */
     private class FakeSession(
         val generation: SessionGeneration = SessionGeneration(1L),
+        private val reloadScope: CoroutineScope? = null,
     ) : SessionStopFlow.Effects {
         val queue = SessionControlQueue()
         val stopFlow = SessionStopFlow(generation, this)
+        /** 与生产代码 YuyVpnService.sessionMutex 等价的串行锁（stopFlow 与 reload 必须共用）。 */
+        val sessionMutex = Mutex()
 
         // --- 运行态 ---
         var status = ConnectionStatus.STOPPED
+            set(value) {
+                field = value
+                statusHistory += value
+            }
+        val statusHistory = mutableListOf<ConnectionStatus>()
         var error: String? = null
+        var currentEngine: FakeEngine? = null
         var engineRunning = false
         var tunOpen = false
         var guardBlocking = false
@@ -64,6 +85,18 @@ class SessionConcurrencyIntegrationTest {
         var persistedGeneration = 0L
         val logs = mutableListOf<String>()
 
+        // --- 1.0.16 第五轮：reload 挂起/代次校验计数 ---
+        var reloadStarted = CompletableDeferred<Unit>()
+        var reloadGate = CompletableDeferred<Unit>()
+        var engineReloadCalls = 0
+        var reloadCommitted = 0
+        var reloadDiscarded = 0
+        var supersededCleanups = 0
+        var cycleModeCommands = 0
+        var staleStopEngineIgnored = 0
+        var staleStopGenerationIgnored = 0
+        var staleStopEngineGenerationIgnored = 0
+
         // --- 控制面状态（对应 YuyVpnService 字段；命名避开 Effects 的 isStopInProgress()/setStopping()）---
         var stopInProgressFlag = false
         var stoppingFlag = false
@@ -71,6 +104,7 @@ class SessionConcurrencyIntegrationTest {
         var sessionStartCommandId = 0
 
         fun seedRunning(guardBlocking: Boolean = false, guardAlive: Boolean = false) {
+            currentEngine = FakeEngine()
             engineRunning = true
             tunOpen = true
             status = ConnectionStatus.STARTED
@@ -133,13 +167,21 @@ class SessionConcurrencyIntegrationTest {
             )
         }
 
-        fun submitStopRequested(startId: Int) {
+        fun submitStopRequested(
+            startId: Int,
+            expectedGeneration: Long? = generation.current(),
+            expectedEngineGeneration: Long? = currentEngine?.generation,
+            expectedEngine: Any? = currentEngine,
+        ) {
             queue.submit(
                 SessionControlCommand.Stop(
                     source = "EngineEvent.StopRequested",
                     stopGeneration = null,
                     userStop = false,
                     stopStartId = startId,
+                    expectedEngine = expectedEngine,
+                    expectedGeneration = expectedGeneration,
+                    expectedEngineGeneration = expectedEngineGeneration,
                 ),
             )
         }
@@ -151,17 +193,81 @@ class SessionConcurrencyIntegrationTest {
         private suspend fun handle(command: SessionControlCommand) {
             when (command) {
                 is SessionControlCommand.Start -> handleStart(command)
-                is SessionControlCommand.Reload -> Unit
-                is SessionControlCommand.Stop -> {
-                    val handled = stopFlow.run(
-                        stopGeneration = command.stopGeneration,
-                        userStop = command.userStop,
-                        stopSelf = true,
-                        stopStartId = command.stopStartId,
-                    )
-                    val postError = command.postErrorMessage
-                    if (handled && postError != null) error = postError
+                is SessionControlCommand.Reload -> handleReloadCommand(command)
+                is SessionControlCommand.CycleMode -> cycleModeCommands++
+                is SessionControlCommand.Stop -> handleStop(command)
+            }
+        }
+
+        /**
+         * 对应 YuyVpnService.executeStopCommand：StopRequested 必须同时验引擎身份 + 会话代次 + 引擎代次。
+         * 通过后的 stopFlow 与 reload 共用 sessionMutex（对应 stopEverything 取 sessionMutex）。
+         */
+        private suspend fun handleStop(command: SessionControlCommand.Stop) {
+            val staleReason = StopRequestPolicy.staleEventReason(
+                expectedEngine = command.expectedEngine,
+                currentEngine = currentEngine,
+                expectedGeneration = command.expectedGeneration,
+                currentGeneration = generation.current(),
+                expectedEngineGeneration = command.expectedEngineGeneration,
+                currentEngineGeneration = currentEngine?.generation,
+            )
+            if (staleReason != null) {
+                when {
+                    command.expectedEngine != null && command.expectedEngine !== currentEngine ->
+                        staleStopEngineIgnored++
+                    command.expectedGeneration != null && command.expectedGeneration != generation.current() ->
+                        staleStopGenerationIgnored++
+                    else -> staleStopEngineGenerationIgnored++
                 }
+                logs += "stale stop ignored: $staleReason"
+                return
+            }
+            val handled = sessionMutex.withLock {
+                stopFlow.run(
+                    stopGeneration = command.stopGeneration,
+                    userStop = command.userStop,
+                    stopSelf = true,
+                    stopStartId = command.stopStartId,
+                )
+            }
+            val postError = command.postErrorMessage
+            if (handled && postError != null) error = postError
+        }
+
+        /** onDestroy 排空时执行保留下来的 STOP（与队列消费者同一执行体）。 */
+        suspend fun executeDrainedStop(command: SessionControlCommand.Stop) = handleStop(command)
+
+        /** 对应 YuyVpnService.requestReload：队列只调度 debounce job，实际 reload 在 sessionMutex 内挂起执行。 */
+        private fun handleReloadCommand(command: SessionControlCommand.Reload) {
+            val scope = reloadScope ?: return
+            reloadStarted = CompletableDeferred()
+            reloadGate = CompletableDeferred()
+            scope.launch { performReload(command) }
+        }
+
+        /** 模拟 reloadSessionLocked：挂起在 engine.reload；恢复后复验代次，被取代则真正停引擎/关 TUN，绝不写 STARTED。 */
+        private suspend fun performReload(command: SessionControlCommand.Reload) {
+            sessionMutex.withLock {
+                if (stopInProgressFlag || stoppingFlag || command.requestGeneration != generation.current()) {
+                    reloadDiscarded++
+                    return@withLock
+                }
+                val token = generation.current()
+                status = ConnectionStatus.STARTING
+                reloadStarted.complete(Unit)
+                reloadGate.await()
+                if (stopInProgressFlag || stoppingFlag || generation.current() != token) {
+                    // settleSupersededSession：引擎/TUN 真实收尾，状态按 SessionSupersededPolicy 写终态。
+                    val stopOk = cleanupEngineAndSession()
+                    supersededCleanups++
+                    status = SessionSupersededPolicy.terminalStatus(status, engineStillRunning = !stopOk)
+                    return@withLock
+                }
+                currentEngine?.let { it.generation += 1 }
+                engineReloadCalls++
+                reloadCommitted++
+                status = ConnectionStatus.STARTED
             }
         }
 
@@ -184,6 +290,7 @@ class SessionConcurrencyIntegrationTest {
                     stopInProgressFlag = false
                     stoppingFlag = false
                     engineStartCalls++
+                    currentEngine = FakeEngine()
                     engineRunning = true
                     engineStopConfirmed = false
                     tunOpen = true
@@ -208,6 +315,7 @@ class SessionConcurrencyIntegrationTest {
         }
 
         override suspend fun cleanupEngineAndSession(): Boolean {
+            if (currentEngine != null) currentEngine = null
             if (engineRunning) {
                 engineStopCalls++
                 engineRunning = false
@@ -434,7 +542,8 @@ class SessionConcurrencyIntegrationTest {
         // stopSelf 后服务销毁（onDestroy 取消消费循环）：停止后立刻点连接，START 入队但尚未执行
         consumer.cancel()
         s.onActionStart(startId = 4, userInitiated = true)
-        val drained = s.queue.drainPendingStarts()
+        val drainPlan = SessionDestroyDrainPolicy.plan(s.queue.drainPending())
+        val drained = drainPlan.filterIsInstance<SessionDestroyDrainAction.RedispatchStart>().map { it.command }
         assertEquals(1, drained.size)
         assertEquals(4, drained.first().startId)
         assertFalse(s.queue.hasPending())
@@ -503,5 +612,182 @@ class SessionConcurrencyIntegrationTest {
         assertNotNull(s.error)
         assertFalse(s.stopInProgressFlag)
         assertEquals(1, s.engineStopCalls)
+    }
+
+    // ======================= 1.0.16 第五轮追加测试 =======================
+
+    /**
+     * 「reload 中途停止」窗口：真实 SessionControlQueue + SessionStopFlow + sessionMutex，
+     * fake 引擎 reload 挂在 CompletableDeferred 上；停止在挂起期间插入。
+     * - STOP 必须等 sessionMutex（reload 未释放前绝不并发停引擎/TUN/守卫）；
+     * - reload 恢复后发现代次已被停止取代：真正停引擎/关 TUN，绝不写 STARTED；
+     * - 最终状态/引擎/TUN/守卫调用一致。
+     */
+    @Test
+    fun reloadSuspendedMidwayThenStopSerializesThroughSessionMutexAndNeverReportsStarted() = runTest {
+        val s = FakeSession(reloadScope = backgroundScope)
+        s.seedRunning()
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+
+        s.queue.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = s.generation.current(),
+                startId = 1,
+            ),
+        )
+        yield()
+        advanceUntilIdle()
+        assertTrue("reload 应已进入挂起点", s.reloadStarted.isCompleted)
+        assertEquals(ConnectionStatus.STARTING, s.status)
+        assertEquals(0, s.engineReloadCalls)
+
+        // reload 挂在 engine.reload 时用户点停止：入口同步推进代次 + 入队 STOP
+        s.onActionStop(startId = 2)
+        yield()
+        advanceUntilIdle()
+
+        // STOP 被 sessionMutex 挡住：不得绕过锁并发停引擎/关 TUN/停守卫
+        assertEquals(0, s.engineStopCalls)
+        assertEquals(0, s.tunCloseCalls)
+        assertEquals(0, s.guardStopCalls)
+        assertEquals(0, s.supersededCleanups)
+        assertEquals(ConnectionStatus.STARTING, s.status)
+
+        // reload 恢复：发现停止代次已推进 → 走被取代收尾，真正停引擎并关闭 TUN
+        s.reloadGate.complete(Unit)
+        yield()
+        advanceUntilIdle()
+
+        assertEquals(1, s.supersededCleanups)
+        assertEquals(0, s.reloadCommitted)
+        assertEquals(1, s.engineStopCalls)
+        assertEquals(1, s.tunCloseCalls)
+        assertEquals(1, s.guardStopCalls) // 用户停止必须确认守卫消失
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertFalse("reload 中途被停止绝不能报 STARTED", s.statusHistory.contains(ConnectionStatus.STARTED))
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+        assertFalse(s.stopInProgressFlag)
+        assertEquals(listOf<Int?>(2), s.stopSelfCalls)
+    }
+
+    /**
+     * StopRequested 必须验代次（会话代次 + 引擎代次），不只验引擎身份：
+     * - 提交时捕获代次，执行前会话已换代 → 丢弃（不得停新会话）；
+     * - 旧引擎实例事件（即使会话代次是当前值）→ 丢弃（不得停新引擎）。
+     */
+    @Test
+    fun stopRequestedMustVerifyGenerationAndEngineIdentity() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        backgroundScope.launch { s.consumeLoop() }
+        val engineA = s.currentEngine
+
+        // 1) 旧代次：事件提交时 generation=1/engine A；执行前用户 ACTION_STOP 已同步推进到 generation=2
+        s.submitStopRequested(
+            startId = 1,
+            expectedGeneration = s.generation.current(),
+            expectedEngine = engineA,
+            expectedEngineGeneration = engineA?.generation,
+        )
+        s.onActionStop(startId = 1)
+        s.onActionStart(startId = 2, userInitiated = true)
+        yield()
+        advanceUntilIdle()
+
+        // 旧代次 StopRequested 被丢弃；真正停止由随后的 ACTION_STOP 执行，随后 START 建立新会话
+        assertEquals(1, s.staleStopGenerationIgnored)
+        assertEquals(1, s.engineStopCalls)
+        assertEquals(1, s.engineStartCalls)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertTrue(s.engineRunning)
+        assertTrue("新会话必须是新引擎实例", s.currentEngine !== engineA)
+        assertEquals(0, s.staleCleanupCalls)
+
+        // 2) 旧引擎事件：会话代次是当前值，但事件来自已不在任的旧引擎实例 → 不得停新会话
+        val engineB = s.currentEngine
+        s.onActionStop(startId = 3)
+        s.onActionStart(startId = 4, userInitiated = true)
+        yield()
+        advanceUntilIdle()
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        val engineC = s.currentEngine
+        assertTrue(engineC !== engineB)
+        val stopsBefore = s.engineStopCalls
+
+        s.submitStopRequested(
+            startId = 4,
+            expectedGeneration = s.generation.current(),
+            expectedEngine = engineB,
+            expectedEngineGeneration = engineB?.generation,
+        )
+        yield()
+        advanceUntilIdle()
+
+        assertEquals(1, s.staleStopEngineIgnored)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertEquals(stopsBefore, s.engineStopCalls)
+        assertTrue(s.engineRunning)
+        assertTrue(s.currentEngine === engineC)
+        assertFalse(s.stopInProgressFlag)
+    }
+
+    /**
+     * onDestroy 排队 [START, STOP]：STOP 不能随服务销毁丢失。
+     * 旧 drainPendingStarts 只取 START 并清空队列，STOP 被静默丢弃；现在必须保留/先执行 STOP，
+     * 且 STOP 之前的 START 不得被重派（否则服务销毁后复活连接）。
+     */
+    @Test
+    fun destroyDrainPreservesQueuedStopAndNeverRedispatchesStartBeforeIt() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        val consumer = backgroundScope.launch { s.consumeLoop() }
+        s.onActionStop(startId = 1)
+        yield()
+        advanceUntilIdle()
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertEquals(listOf<Int?>(1), s.stopSelfCalls)
+
+        // 服务销毁前：用户先点连接（START 入队）又立刻点断开（STOP 入队）→ 队列 [START(2), STOP(3)]
+        consumer.cancel()
+        s.onActionStart(startId = 2, userInitiated = true)
+        s.onActionStop(startId = 3)
+        val pending = s.queue.drainPending()
+        assertEquals(2, pending.size)
+        assertFalse(s.queue.hasPending())
+
+        val plan = SessionDestroyDrainPolicy.plan(pending)
+        val stops = plan.filterIsInstance<SessionDestroyDrainAction.ExecuteStop>().map { it.command }
+        val starts = plan.filterIsInstance<SessionDestroyDrainAction.RedispatchStart>().map { it.command }
+        assertEquals(1, stops.size)
+        assertEquals(3, stops.single().stopStartId)
+        assertTrue("STOP 之前的 START 不得被重派（否则销毁后复活连接）", starts.isEmpty())
+
+        // 保留下来的 STOP 必须真实执行（SessionStopFlow）：状态/引擎/TUN/守卫/stopSelf 收尾齐全
+        val guardStopBefore = s.guardStopCalls
+        s.executeDrainedStop(stops.single())
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+        assertEquals(guardStopBefore + 1, s.guardStopCalls)
+        assertEquals(0, s.engineStartCalls) // 被 STOP 取代的 START 从未执行
+        assertEquals(listOf<Int?>(1, 3), s.stopSelfCalls)
+        assertFalse(s.stopInProgressFlag)
+
+        // 顺序策略：[STOP, START] 先执行 STOP 再重派 STOP 之后的 START
+        val stopCommand = stops.single()
+        val trailingStart = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = s.generation.current(),
+            startId = 9,
+            userInitiated = true,
+        )
+        val ordered = SessionDestroyDrainPolicy.plan(listOf(stopCommand, trailingStart))
+        assertEquals(2, ordered.size)
+        assertTrue(ordered[0] is SessionDestroyDrainAction.ExecuteStop)
+        assertTrue(ordered[1] is SessionDestroyDrainAction.RedispatchStart)
+        assertEquals(9, (ordered[1] as SessionDestroyDrainAction.RedispatchStart).command.startId)
     }
 }

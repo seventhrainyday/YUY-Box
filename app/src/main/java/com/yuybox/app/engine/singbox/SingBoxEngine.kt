@@ -820,7 +820,7 @@ class SingBoxEngine internal constructor(
         if (!protected) {
             // 27：protect 失败必须抛异常中止拨号并 emit 错误（绝不静默继续，造成出站回环/直连泄漏）。
             val message = SingBoxTunPolicy.protectFailedMessage(fd)
-            Log.e(TAG, message)
+            Log.e(TAG, LogRedactor.redact(message))
             emitPinnedLog(EngineLogLevel.ERROR, message)
             emit(EngineEvent.Failed(message, fatal = true))
             throw IllegalStateException(message)

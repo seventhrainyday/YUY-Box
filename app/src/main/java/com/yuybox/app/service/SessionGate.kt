@@ -169,6 +169,29 @@ object StopRequestPolicy {
     fun decide(stopGeneration: Long, currentGeneration: Long): Decision =
         if (stopGeneration == currentGeneration) Decision.PROCEED else Decision.STALE_IGNORE
 
+    /**
+     * 1.0.16 第五轮追加审计：停止事件（EngineEvent.StopRequested）执行前的完整代次/身份校验。
+     * 只验引擎身份（expectedEngine）不够：
+     * - 旧代次事件（会话已被新的停止/启动推进 generation）不得停新会话；
+     * - 同一引擎跨 reload（引擎代次已前进）的迟到事件也不得停掉新会话。
+     * 返回 null 表示可以执行；否则返回丢弃原因（只写日志，不触碰引擎/TUN/状态）。
+     */
+    fun staleEventReason(
+        expectedEngine: Any?,
+        currentEngine: Any?,
+        expectedGeneration: Long?,
+        currentGeneration: Long,
+        expectedEngineGeneration: Long?,
+        currentEngineGeneration: Long?,
+    ): String? = when {
+        expectedEngine != null && expectedEngine !== currentEngine -> "engine no longer current"
+        expectedGeneration != null && expectedGeneration != currentGeneration ->
+            "stale generation: event=$expectedGeneration current=$currentGeneration"
+        expectedEngineGeneration != null && expectedEngineGeneration != currentEngineGeneration ->
+            "stale engine generation: event=$expectedEngineGeneration current=$currentEngineGeneration"
+        else -> null
+    }
+
     /** 旧停止可以清理的残留仅限「与该旧代次绑定」的 pending reload；当前新代次请求不得被旧停止清掉。 */
     fun canClearPendingReload(
         stopGeneration: Long,

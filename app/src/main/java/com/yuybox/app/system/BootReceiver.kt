@@ -8,6 +8,7 @@ import android.util.Log
 import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.sub.SubscriptionScheduler
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,10 +35,10 @@ class BootReceiver : BroadcastReceiver() {
                     // 1.0.16 追加审计：开机自启不是用户刚刚的显式连接，不能清除 user-stop 标记复活连接。
                     is ConnectionManager.BuildOutcome.Success ->
                         ConnectionManager.startService(app, outcome, userInitiated = false)
-                    is ConnectionManager.BuildOutcome.Failure -> Log.w(TAG, "autoConnectOnBoot build failed: ${outcome.errors.firstOrNull()?.code}")
+                    is ConnectionManager.BuildOutcome.Failure -> Log.w(TAG, LogRedactor.redact("autoConnectOnBoot build failed: ${outcome.errors.firstOrNull()?.code}"))
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "boot receiver failed: ${t.javaClass.simpleName}")
+                Log.w(TAG, LogRedactor.redact("boot receiver failed: ${t.javaClass.simpleName}"))
             } finally {
                 pending.finish()
             }

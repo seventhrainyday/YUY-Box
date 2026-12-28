@@ -280,6 +280,103 @@ class SubscriptionRefreshPolicyTest {
     }
 
     @Test
+    fun legacyDetourCanBeUnfrozenFromEditorAndHintsOnRemoteChange() {
+        // 1.0.16 第五轮：存量 LEGACY detour 保守冻结，必须提供解冻路径。
+        val legacy = profile("old").copy(detourProfileId = "front-local", detourSource = DetourSource.LEGACY)
+        assertTrue(SubscriptionRefreshPolicy.legacyDetourNeedsMigration(legacy))
+        assertFalse(
+            SubscriptionRefreshPolicy.legacyDetourNeedsMigration(
+                legacy.copy(detourProfileId = null),
+            ),
+        )
+        assertFalse(
+            SubscriptionRefreshPolicy.legacyDetourNeedsMigration(
+                legacy.copy(detourSource = DetourSource.LOCAL),
+            ),
+        )
+
+        // 一键迁移：采用上游 / 标记本地 / 清除。
+        val follow = SubscriptionRefreshPolicy.migrateLegacyDetour(
+            legacy,
+            LegacyDetourAction.FOLLOW_UPSTREAM,
+            remoteDetourId = "remote-front",
+        )
+        assertEquals("remote-front", follow.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, follow.detourSource)
+        val followNoRemote = SubscriptionRefreshPolicy.migrateLegacyDetour(legacy, LegacyDetourAction.FOLLOW_UPSTREAM)
+        assertEquals("未知远端时保留当前目标，等待下次刷新跟随", "front-local", followNoRemote.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, followNoRemote.detourSource)
+        val local = SubscriptionRefreshPolicy.migrateLegacyDetour(legacy, LegacyDetourAction.MARK_LOCAL)
+        assertEquals("front-local", local.detourProfileId)
+        assertEquals(DetourSource.LOCAL, local.detourSource)
+        val cleared = SubscriptionRefreshPolicy.migrateLegacyDetour(legacy, LegacyDetourAction.CLEAR)
+        assertNull(cleared.detourProfileId)
+        assertEquals(DetourSource.CLEARED, cleared.detourSource)
+
+        // 编辑页保存：仅改来源（目标未变）也必须采用用户的一键迁移结果，而不是被旧来源覆盖。
+        assertEquals(
+            DetourSource.UPSTREAM,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit(
+                "front-local", DetourSource.LEGACY, "front-local", editedSource = DetourSource.UPSTREAM,
+            ),
+        )
+        assertEquals(
+            DetourSource.LOCAL,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit(
+                "front-local", DetourSource.LEGACY, "front-local", editedSource = DetourSource.LOCAL,
+            ),
+        )
+        // 目标真的改变时仍以目标变化为准（改为本地 / 清空）。
+        assertEquals(
+            DetourSource.LOCAL,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit(
+                "front-local", DetourSource.LEGACY, "other", editedSource = DetourSource.UPSTREAM,
+            ),
+        )
+        assertEquals(
+            DetourSource.CLEARED,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit(
+                "front-local", DetourSource.LEGACY, null, editedSource = DetourSource.UPSTREAM,
+            ),
+        )
+
+        // 刷新检测：远端 detour 与本地 LEGACY 不同 → 提示可迁移；相同 / 非 LEGACY / 指向订阅外则不提示。
+        val remote = profile("new").copy(detourProfileId = "remote-front")
+        val old = legacy.copy(detourProfileId = "old-front")
+        val hint = SubscriptionRefreshPolicy.legacyDetourMigrationHint(
+            old = old,
+            remote = remote,
+            idMap = mapOf("old-front" to "new-front"),
+            newIds = setOf("new", "new-front", "remote-front"),
+        )
+        assertTrue("远端改链被 LEGACY 冻结时必须给出迁移提示: $hint", hint != null && hint.contains("采用上游"))
+        assertNull(
+            SubscriptionRefreshPolicy.legacyDetourMigrationHint(
+                old = old,
+                remote = remote.copy(detourProfileId = "new-front"),
+                idMap = mapOf("old-front" to "new-front"),
+                newIds = setOf("new", "new-front", "remote-front"),
+            ),
+        )
+        assertNull(
+            SubscriptionRefreshPolicy.legacyDetourMigrationHint(
+                old = old.copy(detourSource = DetourSource.LOCAL),
+                remote = remote,
+                idMap = mapOf("old-front" to "new-front"),
+                newIds = setOf("new", "new-front", "remote-front"),
+            ),
+        )
+        assertNull(
+            SubscriptionRefreshPolicy.legacyDetourMigrationHint(
+                old = old.copy(detourProfileId = "manual-front"),
+                remote = remote,
+                idMap = emptyMap(),
+                newIds = setOf("new", "new-front", "remote-front"),
+            ),
+        )
+    }
+
+    @Test
     fun urlChangeClearsConditionalCache() {
         val old = Subscription(id = "s", name = "s", url = "https://a.example.com/sub", etag = "\"v1\"", lastModified = "Mon")
         val sameUrl = old.copy(name = "renamed")
@@ -322,7 +419,8 @@ class SubscriptionRefreshPolicyTest {
         assertEquals(mapOf("old" to "new"), SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(sameEndpoint)))
         val otherType = profile("new", name = "日本", server = "jp.example.com", port = 443, type = Protocols.TROJAN)
         assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(otherType)).isEmpty())
-        // 1.0.16 第四轮：同名同端点但连接指纹（fields）不同 → 视为不同连接，不按名称映射。
+        // 1.0.16 第五轮（恢复 N2 前原场景）：同名同端点、凭据轮换（UUID/密码变化）仍是同一节点，
+        // 必须按名称 + 非凭据连接指纹迁移本地定制，不得把节点当成新节点。
         val otherFields = profile(
             "new",
             name = "日本",
@@ -330,19 +428,40 @@ class SubscriptionRefreshPolicyTest {
             port = 443,
             fields = mapOf(FieldKeys.UUID to "99999999-8888-7777-6666-555555555555"),
         )
-        assertTrue("同名但连接指纹不同不得映射", SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(otherFields)).isEmpty())
+        assertEquals(
+            "同名同端点仅凭据变化仍应迁移本地定制",
+            mapOf("old" to "new"),
+            SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(otherFields)),
+        )
+        // 但非凭据连接指纹（协议 + 服务器 + 端口 + 非凭据 fields）不同 → 仍视为不同连接，不误配。
+        val otherTransport = profile(
+            "new",
+            name = "日本",
+            server = "jp.example.com",
+            port = 443,
+            fields = mapOf(
+                FieldKeys.UUID to "11111111-2222-3333-4444-555555555555",
+                FieldKeys.SNI to "other.example.com",
+            ),
+        )
+        assertTrue(
+            "同名同端点但非凭据连接指纹不同不得映射",
+            SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(otherTransport)).isEmpty(),
+        )
     }
 
     @Test
     fun renamedSwappedOrCollidingNamesDoNotMismatch() {
-        val uuidA = mapOf(FieldKeys.UUID to "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-        val uuidB = mapOf(FieldKeys.UUID to "bbbbbbbb-cccc-dddd-eeee-ffffffffffff")
-        val oldA = profile("old-a", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidA)
-        val oldB = profile("old-b", name = "节点 B", server = "s1.example.com", port = 443, fields = uuidB)
+        // 连接指纹不含凭据，但仍含协议 + 服务器 + 端口 + 非凭据 fields：用 SNI 区分两条同端点节点。
+        val uuid = mapOf(FieldKeys.UUID to "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        val fieldsA = uuid + (FieldKeys.SNI to "a.example.com")
+        val fieldsB = uuid + (FieldKeys.SNI to "b.example.com")
+        val oldA = profile("old-a", name = "节点 A", server = "s1.example.com", port = 443, fields = fieldsA)
+        val oldB = profile("old-b", name = "节点 B", server = "s1.example.com", port = 443, fields = fieldsB)
 
         // 上游把两个节点改名互换（连接内容各自不变）：必须按连接指纹映射回各自节点，不能按名称错配。
-        val swappedA = profile("new-a", name = "节点 B", server = "s1.example.com", port = 443, fields = uuidA)
-        val swappedB = profile("new-b", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidB)
+        val swappedA = profile("new-a", name = "节点 B", server = "s1.example.com", port = 443, fields = fieldsA)
+        val swappedB = profile("new-b", name = "节点 A", server = "s1.example.com", port = 443, fields = fieldsB)
         assertEquals(
             "改名互换后必须按连接指纹映射，不得按名称对调",
             mapOf("old-a" to "new-a", "old-b" to "new-b"),
@@ -350,23 +469,23 @@ class SubscriptionRefreshPolicyTest {
         )
 
         // 两节点改名后同名：按连接指纹区分，不混。
-        val sameNameA = profile("new-a", name = "同名节点", server = "s1.example.com", port = 443, fields = uuidA)
-        val sameNameB = profile("new-b", name = "同名节点", server = "s1.example.com", port = 443, fields = uuidB)
+        val sameNameA = profile("new-a", name = "同名节点", server = "s1.example.com", port = 443, fields = fieldsA)
+        val sameNameB = profile("new-b", name = "同名节点", server = "s1.example.com", port = 443, fields = fieldsB)
         assertEquals(
             mapOf("old-a" to "new-a", "old-b" to "new-b"),
             SubscriptionRemap.buildProfileIdMap(listOf(oldA, oldB), listOf(sameNameA, sameNameB)),
         )
 
-        // 同名同端点但 fields 不同（密码/UUID 已变）→ 不同连接，不迁移本地定制。
-        val changedFields = profile("new-c", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidB)
+        // 同名同端点但非凭据 fields（SNI）不同 → 不同连接，不迁移本地定制。
+        val changedFields = profile("new-c", name = "节点 A", server = "s1.example.com", port = 443, fields = fieldsB)
         assertTrue(
-            "同名但连接指纹不同不得映射",
+            "同名但非凭据连接指纹不同不得映射",
             SubscriptionRemap.buildProfileIdMap(listOf(oldA), listOf(changedFields)).isEmpty(),
         )
 
         // 同名且连接指纹的重复候选：无法唯一确定归属 → 不映射。
-        val dupA = profile("new-d1", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidA)
-        val dupB = profile("new-d2", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidA)
+        val dupA = profile("new-d1", name = "节点 A", server = "s1.example.com", port = 443, fields = fieldsA)
+        val dupB = profile("new-d2", name = "节点 A", server = "s1.example.com", port = 443, fields = fieldsA)
         assertTrue(
             "同名同指纹重复候选不得任选其一",
             SubscriptionRemap.buildProfileIdMap(listOf(oldA), listOf(dupA, dupB)).isEmpty(),
@@ -383,13 +502,28 @@ class SubscriptionRefreshPolicyTest {
             SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(upstreamRenamed)),
         )
 
-        // fields 不同不算同一连接，不迁移。
+        // 凭据轮换（UUID/密码变化）但非凭据连接指纹一致 → 仍是同一节点，迁移本地定制（1.0.16 第五轮）。
+        val rotatedCredentials = profile(
+            "new-rotated",
+            name = "日本 01",
+            server = "jp.example.com",
+            port = 443,
+            fields = mapOf(FieldKeys.UUID to "99999999-8888-7777-6666-555555555555"),
+        )
+        assertEquals(
+            mapOf("legacy-id" to "new-rotated"),
+            SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(rotatedCredentials)),
+        )
+        // 非凭据 fields 不同不算同一连接，不迁移（连接指纹不含凭据但含协议+服务器+端口+非凭据 fields）。
         val differentFields = profile(
             "new-fields",
             name = "日本 01",
             server = "jp.example.com",
             port = 443,
-            fields = mapOf(FieldKeys.UUID to "99999999-8888-7777-6666-555555555555"),
+            fields = mapOf(
+                FieldKeys.UUID to "11111111-2222-3333-4444-555555555555",
+                FieldKeys.SNI to "other.example.com",
+            ),
         )
         assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(differentFields)).isEmpty())
         // 端口/协议不同不迁移。

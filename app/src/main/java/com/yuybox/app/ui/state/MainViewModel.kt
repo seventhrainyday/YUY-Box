@@ -1043,6 +1043,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     existingDetourId = existing.detourProfileId,
                     existingSource = existing.detourSource,
                     editedDetourId = detourId,
+                    // 1.0.16 第五轮：编辑页「采用上游 / 标记为本地」一键迁移显式改变来源。
+                    editedSource = profile.detourSource,
                 )
                 repository.saveProfile(
                     profile.copy(
