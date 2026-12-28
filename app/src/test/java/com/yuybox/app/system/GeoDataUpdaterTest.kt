@@ -91,8 +91,8 @@ class GeoDataUpdaterTest {
         val oldMarker = File(filesDir, ".geodata-version").readText()
 
         // 新版本边车哈希已变，但下载到的内容与哈希不符（传输损坏/被替换）。
-        val newGeosite = validDat("US")
-        val newGeoip = validDat("JP")
+        val newGeosite = validDat("CN", "y")
+        val newGeoip = validDat("CN", "y")
         transport.putChecksum(sources.geositeChecksumUrl, newGeosite, "dlc.dat")
         transport.putChecksum(sources.geoipChecksumUrl, newGeoip, "geoip.dat")
         transport.put(sources.geositeUrl, "corrupted-body".toByteArray(), lastModifiedMs = dateMs + 86_400_000L)
@@ -152,8 +152,8 @@ class GeoDataUpdaterTest {
         assertTrue(updater(filesDir, transport).updateBlocking().success)
         val oldMarker = File(filesDir, ".geodata-version").readText()
 
-        val newGeosite = validDat("US")
-        val newGeoip = validDat("JP")
+        val newGeosite = validDat("CN", "y")
+        val newGeoip = validDat("CN", "y")
         transport.putChecksum(sources.geositeChecksumUrl, newGeosite, "dlc.dat")
         transport.putChecksum(sources.geoipChecksumUrl, newGeoip, "geoip.dat")
         transport.put(sources.geositeUrl, newGeosite, lastModifiedMs = dateMs + 86_400_000L)
@@ -167,7 +167,7 @@ class GeoDataUpdaterTest {
         val result = failing.updateBlocking()
 
         assertFalse(result.success)
-        assertTrue("message=${result.message}", result.message.contains("simulated commit failure"))
+        assertTrue(result.message.contains("simulated commit failure"))
         assertBytes(oldGeosite, File(filesDir, "geosite.dat"))
         assertBytes(oldGeoip, File(filesDir, "geoip.dat"))
         assertBytes(oldGeosite, File(filesDir, "mihomo/geosite.dat"))
@@ -270,8 +270,8 @@ class GeoDataUpdaterTest {
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     /** 构造一个最小但结构合法的 geosite/geoip Data 列表。 */
-    private fun validDat(code: String): ByteArray {
-        val entry = field(1, code.toByteArray()) + field(2, field(1, "x".toByteArray()))
+    private fun validDat(code: String, payload: String = "x"): ByteArray {
+        val entry = field(1, code.toByteArray()) + field(2, field(1, payload.toByteArray()))
         return field(1, entry)
     }
 
