@@ -271,6 +271,12 @@ object StopLockWaitPolicy {
     const val MAX_WAIT_MS: Long = 10_000L
     /** onDestroy 排空 STOP 的等锁上限：销毁在主线程上跑，必须更短，避免长时间阻塞。 */
     const val DESTROY_WAIT_MS: Long = 2_000L
+    /** 1.0.16 第七轮追加审计：STOP 在控制队列里的排队等待也受同一上限约束（消费者被前一条命令卡住时）。 */
+    const val QUEUE_WATCH_INTERVAL_MS: Long = 100L
+    /** 1.0.16 第七轮追加审计：START 等 sessionMutex 的上限（超时给明确可重试错误，不能无限楔死）。 */
+    const val START_LOCK_WAIT_MS: Long = 10_000L
+    /** 1.0.16 第七轮追加审计：等锁/排队超时后必须清掉停止卡死标志，下一次 START/STOP 才能进入。 */
+    const val CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT: Boolean = true
 
     /**
      * 在 [timeoutMs] 内获取 [mutex]：成功返回 true 并由调用方负责 unlock；
@@ -293,7 +299,20 @@ object StopLockWaitPolicy {
 
     fun timeoutMessage(source: String, waitMs: Long = MAX_WAIT_MS): String =
         "停止等待会话锁超时（${waitMs}ms, source=$source）：会话仍在重载/清理中，未能确认引擎与守卫已停；" +
-            "已标记失败，请重试断开或手动结束服务"
+            "已标记失败并清除停止中标记，可重试连接或再次断开以完成收尾"
+
+    /** 1.0.16 第七轮追加审计：START 等锁超时的明确可重试错误（不能无限等待 sessionMutex）。 */
+    fun startLockTimeoutMessage(source: String, waitMs: Long = START_LOCK_WAIT_MS): String =
+        "会话启动等待会话锁超时（${waitMs}ms, source=$source）：上一次重载/清理仍未结束，未能启动新会话；" +
+            "已标记失败，可重试连接或手动停止代理"
+
+    /** STOP 已在队列里排了 [queueAgeMs] 后还剩多少等锁预算（总等待不超过 [maxWaitMs]）。 */
+    fun remainingWaitMs(queueAgeMs: Long, maxWaitMs: Long = MAX_WAIT_MS): Long =
+        (maxWaitMs - queueAgeMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+
+    /** 队列排队是否已超上限（必须出队并按超时收尾，不能继续挡着后面的 START）。 */
+    fun isQueueWaitExpired(queueAgeMs: Long, maxWaitMs: Long = MAX_WAIT_MS): Boolean =
+        remainingWaitMs(queueAgeMs, maxWaitMs) <= 0L
 }
 
 /**
@@ -304,6 +323,16 @@ object SessionDestroyStopPolicy {
     fun canReportStopped(drainedStopExecutedOk: Boolean, guardConfirmed: Boolean): Boolean =
         drainedStopExecutedOk && guardConfirmed
 
+    /**
+     * 1.0.16 第七轮追加审计：有界轮询确认守卫真正消失后允许把临时 FAILED 写回 STOPPED 的条件
+     * （排空 STOP 执行成功 + 守卫实测消失 + 引擎确认停止）；引擎未确认停止时仍必须保持 FAILED。
+     */
+    fun canRestoreStoppedAfterGuardConfirmed(
+        drainedStopExecutedOk: Boolean,
+        guardConfirmed: Boolean,
+        engineStopConfirmed: Boolean,
+    ): Boolean = drainedStopExecutedOk && guardConfirmed && engineStopConfirmed
+
     fun unconfirmedMessage(
         drainedStopExecutedOk: Boolean,
         guardBlocking: Boolean,
@@ -311,4 +340,56 @@ object SessionDestroyStopPolicy {
     ): String =
         "服务销毁时停止未确认（stopExecuted=$drainedStopExecutedOk, guardBlocking=$guardBlocking, " +
             "guardAlive=$guardAlive）；引擎/守卫可能仍在运行，已标记失败，请重新打开应用确认连接状态"
+}
+
+/**
+ * 1.0.16 第七轮追加审计：onDestroy 排空 STOP 后守卫停止确认的有界轮询。
+ *
+ * stopService 是异步的：调用后立刻读 isBlocking/isGuardProcessAlive 往往仍为 true
+ * （旧实现因此恒判 FAILED）。必须在有界时间内轮询，直到 :guard 进程/TUN 实测消失；
+ * 超过上限仍存在才判未确认（写 FAILED，不谎报 STOPPED）。
+ */
+object GuardStopConfirmPolicy {
+    /** onDestroy 主线程上的确认上限（有界且远低于 ANR 阈值）。 */
+    const val DESTROY_CONFIRM_TIMEOUT_MS: Long = 1_000L
+    const val POLL_INTERVAL_MS: Long = 50L
+
+    /** 守卫确认消失的判定：既不阻断、进程也不再存活。 */
+    fun confirmed(blocking: Boolean, alive: Boolean): Boolean = !blocking && !alive
+
+    /** 有界轮询 [probe] 直到确认；超时返回 false（调用方写 FAILED）。 */
+    fun awaitConfirmed(
+        timeoutMs: Long = DESTROY_CONFIRM_TIMEOUT_MS,
+        pollIntervalMs: Long = POLL_INTERVAL_MS,
+        nowMs: () -> Long,
+        sleepMs: (Long) -> Unit,
+        probe: () -> Boolean,
+    ): Boolean {
+        val deadline = nowMs() + timeoutMs.coerceAtLeast(0L)
+        while (true) {
+            if (probe()) return true
+            if (nowMs() >= deadline) return false
+            sleepMs(pollIntervalMs.coerceAtLeast(1L))
+        }
+    }
+}
+
+/**
+ * 1.0.16 第七轮追加审计：普通 onDestroy（无 drained STOP）路径的引擎停止终态。
+ * engine.stop 抛错绝不能写 STOPPED（引擎可能仍在跑 = 假状态）：写 FAILED + 错误，
+ * 并保留收尾入口（engineStopConfirmed=false）让下次断开/启动继续派发 ACTION_STOP 清理重试。
+ */
+object SessionDestroyEngineStopPolicy {
+    fun terminalStatus(current: ConnectionStatus, engineStopOk: Boolean): ConnectionStatus = when {
+        !engineStopOk -> ConnectionStatus.FAILED
+        current == ConnectionStatus.FAILED -> ConnectionStatus.FAILED
+        else -> ConnectionStatus.STOPPED
+    }
+
+    /** 引擎未能确认停止时保留收尾入口（ConnectionManager.stopService 看到 engineStopConfirmed=false 会再派发 ACTION_STOP）。 */
+    fun keepsFinalizeEntry(engineStopOk: Boolean): Boolean = !engineStopOk
+
+    fun engineStopFailedMessage(reason: String?): String =
+        "服务销毁时引擎停止失败（${reason?.takeIf { it.isNotBlank() } ?: "engine.stop 异常"}）；" +
+            "引擎可能仍在运行，已标记失败并保留收尾入口：请重新打开应用再断开/连接以重试清理"
 }

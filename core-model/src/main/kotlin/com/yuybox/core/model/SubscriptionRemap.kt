@@ -14,6 +14,9 @@ object SubscriptionRemap {
      * 连接身份按「协议 + 服务器 + 端口 + 非凭据 fields」判定；凭据字段不参与连接指纹。
      * 1.0.16 第六轮：服务端身份字段（publicKey/peerPublicKey/hostKey）**不是**凭据，见
      * [SERVER_IDENTITY_FIELDS_NORMALIZED]。
+     * 1.0.16 第七轮：pluginOpts 不能整个算凭据——它里面既有凭据项（token/password/secret…）也有连接参数
+     * （host/mode/path/tls/mux…）。见 [pluginOptsConnectionPart] 与 [nonCredentialFields]：只有纯凭据项
+     * 被剔除，连接参数仍参与连接指纹（上游改 host/path/mode 就是换了连接路径，不得静默继承本地定制）。
      */
     private val CREDENTIAL_FIELDS_NORMALIZED = setOf(
         "password", "passwd", "uuid", "psk", "key", "secret", "token", "auth",
@@ -22,6 +25,8 @@ object SubscriptionRemap {
         "shortid",
         // 1.0.16 第六轮：username / pluginOpts（v2ray-plugin 等选项里常带 token/密码）也属客户端凭据，
         // 上游轮换后仍应识别为同一节点并迁移本地定制（旧实现把它们算作非凭据，轮换即丢定制）。
+        // 1.0.16 第七轮：pluginOpts 的「连接参数（host/mode/path…）变化不算凭据轮换」由
+        // [nonCredentialFields] + [pluginOptsConnectionPart] 按值细化（键名级 API 仍返回 true）。
         "username", "pluginopts", "passphrase",
     )
 
@@ -59,9 +64,53 @@ object SubscriptionRemap {
             normalized == "auth"
     }
 
-    /** 非凭据字段（连接指纹的一部分）。 */
-    fun nonCredentialFields(fields: Map<String, String>): Map<String, String> =
-        fields.filterKeys { !isCredentialField(it) }
+    /**
+     * 1.0.16 第七轮：pluginOpts（SIP003 选项串 `key=value;flag;...`）的细化——
+     * 上游对 pluginOpts 的修改并不都是「凭据轮换」：
+     * - host / mode / path / tls / mux / obfs-host 等是连接参数，改了就是换了连接路径，必须视为连接变化
+     *   （不继承本地定制）；
+     * - token / password / secret / key / user 等才是纯凭据，轮换后仍应识别为同一节点并迁移本地定制。
+     * 返回去掉纯凭据项后的「连接部分」（排序归一，便于比较）；两侧结果相同才视为同一连接。
+     */
+    fun pluginOptsConnectionPart(raw: String): String {
+        if (raw.isBlank()) return ""
+        val parts = raw.split(';', '\n', '\r').map { it.trim() }.filter { it.isNotEmpty() }
+        val kept = parts.filterNot { part ->
+            val name = part.substringBefore('=').trim().trim('"', '\'')
+            pluginOptionIsCredential(name)
+        }
+        return kept.sorted().joinToString(";")
+    }
+
+    /** pluginOpts 里纯凭据类的选项名（决定是否从连接指纹剔除）；其余（host/mode/path/tls…）都算连接参数。 */
+    private fun pluginOptionIsCredential(name: String): Boolean {
+        val normalized = normalizeFieldKey(name)
+        if (normalized.isEmpty()) return false
+        if (normalized in PLUGIN_CREDENTIAL_OPTION_NAMES) return true
+        return isCredentialField(name)
+    }
+
+    /** pluginOpts 中属于纯凭据（轮换不影响连接身份）的选项名（已归一：小写、去 `_`/`-`）。 */
+    private val PLUGIN_CREDENTIAL_OPTION_NAMES = setOf(
+        "user", "username", "pass", "uid", "apikey", "apikeyid", "clientid",
+    )
+
+    /**
+     * 非凭据字段（连接指纹的一部分）。1.0.16 第七轮：pluginOpts 只取「连接部分」
+     * （[pluginOptsConnectionPart]，纯凭据项剔除）——host/mode/path 变化仍体现在指纹里。
+     */
+    fun nonCredentialFields(fields: Map<String, String>): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for ((key, value) in fields) {
+            if (normalizeFieldKey(key) == "pluginopts") {
+                // 键名归一（pluginOpts / plugin_opts 视为同一字段），避免仅键名写法不同就判成不同连接。
+                out["pluginopts"] = pluginOptsConnectionPart(value)
+            } else if (!isCredentialField(key)) {
+                out[key] = value
+            }
+        }
+        return out
+    }
 
     /**
      * 1.0.16 第六轮：两个节点之间发生变化的服务端身份字段（原始键名）；无变化返回空。
@@ -83,17 +132,22 @@ object SubscriptionRemap {
      * 1.0.16 第六轮：服务端身份（publicKey/hostKey 等）变化时的提示文案；没有变化返回 null。
      * 服务端身份字段不参与「凭据轮换迁移」，因此这类节点不会继承本地改名/禁用/分组等定制，
      * 必须显式告知用户，不能静默处理。
+     * 1.0.16 第七轮：上游同时改名 + 换服务端身份时也提示（文案带出新旧名称）。
      */
     fun serverIdentityChangeHint(old: ProxyProfile, new: ProxyProfile): String? {
         val changed = serverIdentityChanges(old, new)
         if (changed.isEmpty()) return null
         val name = old.name.ifBlank { new.name }
-        return "节点「$name」的服务端身份（${changed.joinToString("/")}）已变化，未继承本地改名/禁用/分组等定制；请确认是否仍是同一服务器"
+        val renamed = old.name.isNotBlank() && new.name.isNotBlank() && old.name != new.name
+        val label = if (renamed) "「$name」（上游改名为「${new.name}」）" else "「$name」"
+        return "节点$label的服务端身份（${changed.joinToString("/")}）已变化，未继承本地改名/禁用/分组等定制；请确认是否仍是同一服务器"
     }
 
     /**
-     * 刷新后对「没有映射到旧节点、但同名同端点且仅服务端身份字段不同」的新节点产出提示，
+     * 刷新后对「没有映射到旧节点、但同端点且仅服务端身份字段不同」的新节点产出提示，
      * 供 repository 写入 lastReferenceReport（UI 警告/日志）。
+     * 1.0.16 第七轮：不再要求「同名」——上游同时改名 + 更换 publicKey/hostKey 也必须提示
+     * （同名唯一候选优先；没有同名时仅在候选唯一时配对，不猜）。
      */
     fun serverIdentityChangeHints(
         oldProfiles: List<ProxyProfile>,
@@ -105,14 +159,47 @@ object SubscriptionRemap {
         val hints = ArrayList<String>()
         for (remote in newProfiles) {
             if (remote.id in mappedNewIds) continue
-            val old = oldProfiles.firstOrNull { old ->
+            val candidates = oldProfiles.filter { old ->
                 idMap[old.id] == null &&
-                    old.name.isNotBlank() &&
-                    old.name == remote.name &&
                     serverIdentityChanges(old, remote).isNotEmpty() &&
                     sameConnectionExceptServerIdentity(old, remote)
+            }
+            if (candidates.isEmpty()) continue
+            val sameName = candidates.filter { it.name.isNotBlank() && it.name == remote.name }
+            val old = when {
+                sameName.size == 1 -> sameName.single()
+                sameName.isEmpty() && candidates.size == 1 -> candidates.single()
+                else -> null
             } ?: continue
             serverIdentityChangeHint(old, remote)?.let { if (it !in hints) hints += it }
+        }
+        return hints
+    }
+
+    /**
+     * 1.0.16 第七轮：把「看起来还是同一节点（同端点 + 同非凭据连接指纹）却没能映射」的旧节点报告出来。
+     * 典型来源是 [buildProfileIdMap] 的歧义拒绝（同端点多个仅凭据不同的节点 / 多个旧节点争同一新节点）：
+     * 此时本地改名/禁用/分组/标签/链组引用等定制不会继承——必须给 warning（repository 写
+     * referenceReports → subscription.lastError / UI 警告），不许静默丢。
+     * 没有被任何新节点「接住」的旧节点（订阅里确实删掉了）不报。
+     */
+    fun unmappedSimilarNodeHints(
+        oldProfiles: List<ProxyProfile>,
+        newProfiles: List<ProxyProfile>,
+        idMap: Map<String, String>,
+    ): List<String> {
+        if (oldProfiles.isEmpty() || newProfiles.isEmpty()) return emptyList()
+        val mappedNewIds = idMap.values.toSet()
+        val newByFingerprint = newProfiles.groupBy { nonCredentialFingerprintKey(it) }
+        val hints = ArrayList<String>()
+        for (old in oldProfiles) {
+            if (old.id in idMap) continue
+            val candidates = newByFingerprint[nonCredentialFingerprintKey(old)].orEmpty()
+                .filter { it.id !in mappedNewIds }
+            if (candidates.isEmpty()) continue
+            val name = old.name.ifBlank { candidates.first().name }
+            hints += "节点「$name」的上游节点无法唯一对应（同端点有多个仅凭据不同的候选），" +
+                "未继承本地改名/禁用/分组/标签等定制；请在节点列表确认后手动设置"
         }
         return hints
     }
@@ -133,6 +220,9 @@ object SubscriptionRemap {
      *    此时宁可整批不迁移（凭据未变时仍由「完整连接指纹」阶段按凭据精确映射）。
      * 8. 1.0.16 第六轮：username / pluginOpts 计入凭据轮换字段；publicKey/peerPublicKey/hostKey
      *    是服务端身份（不是凭证），上游变化不走凭据迁移并产出提示（见 [serverIdentityChangeHints]）。
+     * 9. 1.0.16 第七轮：pluginOpts 按值细化——只剔除纯凭据项（token/password…），host/mode/path 等
+     *    连接参数仍计入连接指纹（见 [pluginOptsConnectionPart]）；因歧义拒绝映射而丢失本地定制时
+     *    由 [unmappedSimilarNodeHints] 产出 warning。
      */
     fun buildProfileIdMap(oldProfiles: List<ProxyProfile>, newProfiles: List<ProxyProfile>): Map<String, String> {
         if (oldProfiles.isEmpty() || newProfiles.isEmpty()) return emptyMap()

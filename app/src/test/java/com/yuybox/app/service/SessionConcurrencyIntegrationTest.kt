@@ -123,6 +123,8 @@ class SessionConcurrencyIntegrationTest {
         var staleStopIgnoredInsideLock = 0
         var stopFlowRuns = 0
         var stopLockTimeouts = 0
+        /** 1.0.16 第七轮：START 等 sessionMutex 超时次数（有界等待，不能无限楔死）。 */
+        var startLockTimeouts = 0
 
         // --- 控制面状态（对应 YuyVpnService 字段；命名避开 Effects 的 isStopInProgress()/setStopping()）---
         var stopInProgressFlag = false
@@ -261,10 +263,13 @@ class SessionConcurrencyIntegrationTest {
             // 对应 YuyVpnService.stopEverything：等 sessionMutex 有上限。
             if (!StopLockWaitPolicy.acquireWithin(sessionMutex)) {
                 stopLockTimeouts++
-                // 对应生产超时分支：StopRequested 尚未推进 generation 时补一次，再写 FAILED + 错误。
+                // 对应生产超时分支：StopRequested 尚未推进 generation 时补一次，写 FAILED + 错误，
+                // 1.0.16 第七轮：并清掉 stopInProgress/stopping 卡死标志（下一次 START 才可能被接受）。
                 if (command.stopGeneration == null) generation.next()
-                stopInProgressFlag = true
-                stoppingFlag = true
+                if (StopLockWaitPolicy.CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT) {
+                    stopInProgressFlag = false
+                    stoppingFlag = false
+                }
                 status = StopLockWaitPolicy.timeoutStatus()
                 error = StopLockWaitPolicy.timeoutMessage(command.source)
                 return false
@@ -313,12 +318,39 @@ class SessionConcurrencyIntegrationTest {
                     alive = false
                 }
             }
-            val confirmed = !blocking && !alive
+            val confirmed = GuardStopConfirmPolicy.confirmed(blocking, alive)
             if (!SessionDestroyStopPolicy.canReportStopped(stopExecutedOk, confirmed)) {
                 status = ConnectionStatus.FAILED
                 error = SessionDestroyStopPolicy.unconfirmedMessage(stopExecutedOk, blocking, alive)
             } else if (status != ConnectionStatus.FAILED) {
                 status = ConnectionStatus.STOPPED
+            }
+        }
+
+        /**
+         * 对应 YuyVpnService.onDestroy 的普通销毁（无 drained STOP）路径：
+         * engine.stop 抛错绝不能写 STOPPED，必须 FAILED + 错误并保留收尾入口（engineStopConfirmed=false）。
+         */
+        fun destroyPlain(engineStopThrows: Boolean = false) {
+            var ok = true
+            var reason: String? = null
+            if (currentEngine != null) {
+                engineStopCalls++
+                if (engineStopThrows) {
+                    ok = false
+                    reason = "IllegalStateException: engine.stop failed"
+                    engineRunning = true
+                } else {
+                    engineRunning = false
+                }
+            }
+            currentEngine = null
+            engineStopConfirmed = ok
+            if (SessionDestroyEngineStopPolicy.keepsFinalizeEntry(ok)) {
+                status = SessionDestroyEngineStopPolicy.terminalStatus(status, engineStopOk = false)
+                error = SessionDestroyEngineStopPolicy.engineStopFailedMessage(reason)
+            } else if (status != ConnectionStatus.FAILED) {
+                status = SessionDestroyEngineStopPolicy.terminalStatus(status, engineStopOk = true)
             }
         }
 
@@ -355,33 +387,44 @@ class SessionConcurrencyIntegrationTest {
             }
         }
 
-        private fun handleStart(command: SessionControlCommand.Start) {
+        private suspend fun handleStart(command: SessionControlCommand.Start) {
             sessionStartCommandId = command.startId
-            when (SessionGatePolicy.decideStart(stopInProgressFlag, command.requestGeneration, generation.current())) {
-                is SessionRequestResult.RejectedStopping -> {
-                    startRejectedWhileStopping++
-                    status = ConnectionStatus.STOPPED
-                    error = null
-                }
-                is SessionRequestResult.DiscardedOldGeneration -> startDiscardedStale++
-                is SessionRequestResult.Accepted -> {
-                    if (userStopMarker) {
-                        // launchSession 锁内复查 user-stop：非用户 START 被明确拒绝并写终态
-                        startRejectedUserStop++
+            // 对应 YuyVpnService.launchSession（1.0.16 第七轮）：START 等 sessionMutex 有上限。
+            if (!StopLockWaitPolicy.acquireWithin(sessionMutex, StopLockWaitPolicy.START_LOCK_WAIT_MS)) {
+                startLockTimeouts++
+                status = StopLockWaitPolicy.timeoutStatus()
+                error = StopLockWaitPolicy.startLockTimeoutMessage(command.source)
+                return
+            }
+            try {
+                when (SessionGatePolicy.decideStart(stopInProgressFlag, command.requestGeneration, generation.current())) {
+                    is SessionRequestResult.RejectedStopping -> {
+                        startRejectedWhileStopping++
                         status = ConnectionStatus.STOPPED
-                        return
+                        error = null
                     }
-                    stopInProgressFlag = false
-                    stoppingFlag = false
-                    engineStartCalls++
-                    currentEngine = FakeEngine()
-                    engineRunning = true
-                    engineStopConfirmed = false
-                    tunOpen = true
-                    tunOpenCalls++
-                    status = ConnectionStatus.STARTED
-                    error = null
+                    is SessionRequestResult.DiscardedOldGeneration -> startDiscardedStale++
+                    is SessionRequestResult.Accepted -> {
+                        if (userStopMarker) {
+                            // launchSession 锁内复查 user-stop：非用户 START 被明确拒绝并写终态
+                            startRejectedUserStop++
+                            status = ConnectionStatus.STOPPED
+                            return
+                        }
+                        stopInProgressFlag = false
+                        stoppingFlag = false
+                        engineStartCalls++
+                        currentEngine = FakeEngine()
+                        engineRunning = true
+                        engineStopConfirmed = false
+                        tunOpen = true
+                        tunOpenCalls++
+                        status = ConnectionStatus.STARTED
+                        error = null
+                    }
                 }
+            } finally {
+                sessionMutex.unlock()
             }
         }
 
@@ -938,14 +981,16 @@ class SessionConcurrencyIntegrationTest {
         assertEquals(0, s.stopLockTimeouts)
         assertEquals(ConnectionStatus.STARTING, s.status)
 
-        // 超过上限：STOP 放弃等锁 → FAILED + 错误 + stopInProgress 保留（不给新 START 机会）
+        // 超过上限：STOP 放弃等锁 → FAILED + 错误 + 清掉 stopInProgress/stopping 卡死标志
+        // （1.0.16 第七轮：否则下一次 START 永远被 decideStart 判 RejectedStopping，服务楔死无法重连）
         advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
         runCurrent()
         settleWithoutAdvancingTime()
         assertEquals(1, s.stopLockTimeouts)
         assertEquals(ConnectionStatus.FAILED, s.status)
         assertNotNull(s.error)
-        assertTrue(s.stopInProgressFlag)
+        assertFalse(s.stopInProgressFlag)
+        assertFalse(s.stoppingFlag)
 
         // reload 之后恢复：generation 已因停止推进 → 被取代收尾；最终仍不是 STARTED
         s.reloadGate.complete(Unit)
@@ -1014,5 +1059,156 @@ class SessionConcurrencyIntegrationTest {
         assertEquals(ConnectionStatus.FAILED, blocked.status)
         assertNotNull(blocked.error)
         assertFalse(blocked.statusHistory.contains(ConnectionStatus.STARTED))
+    }
+
+    // ======================= 1.0.16 第七轮追加测试 =======================
+
+    /**
+     * 1.0.16 第七轮追加审计：停止等锁超时后必须清 stopInProgress/stopping，给用户可重试/恢复路径。
+     * reload 挂在 sessionMutex 内 → ACTION_STOP 等锁超时写 FAILED（不楔死）→ 用户再次点连接
+     * （user-initiated 清 user-stop marker）→ 下一次 START 必须能执行并最终 STARTED。
+     */
+    @Test
+    fun stopLockTimeoutClearsBlockingFlagsAndNextUserStartSucceeds() = runTest {
+        val s = FakeSession(reloadScope = backgroundScope)
+        s.seedRunning()
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+
+        s.queue.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = s.generation.current(),
+                startId = 1,
+            ),
+        )
+        settleScheduler()
+        assertTrue(s.reloadStarted.isCompleted)
+
+        s.onActionStop(startId = 2)
+        settleWithoutAdvancingTime()
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(1, s.stopLockTimeouts)
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertNotNull(s.error)
+        assertTrue(s.error!!.contains("超时"))
+        assertFalse("超时后必须清 stopInProgress，否则下一次 START 恒被 RejectedStopping", s.stopInProgressFlag)
+        assertFalse("超时后必须清 stopping 卡死标志", s.stoppingFlag)
+
+        // 用户再次连接（user-initiated 清 user-stop marker 后入队）：reload 仍持锁，START 有界等锁
+        s.onActionStart(startId = 3, userInitiated = true)
+        settleWithoutAdvancingTime()
+        assertEquals(0, s.startRejectedWhileStopping)
+
+        // reload 恢复：代次已被停止推进 → 被取代收尾（真停引擎/关 TUN）释放锁 → START 拿到锁启动
+        s.reloadGate.complete(Unit)
+        settleScheduler()
+
+        assertEquals(0, s.startRejectedWhileStopping)
+        assertEquals(0, s.startLockTimeouts)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertNull(s.error)
+        assertEquals(1, s.engineStartCalls)
+        assertTrue(s.engineRunning)
+        assertTrue(s.tunOpen)
+    }
+
+    /**
+     * 1.0.16 第七轮追加审计：STOP 在控制队列里的排队等待也受上限约束。
+     * 消费者被前一条命令卡住时，STOP 不能无限留在队列里让排在后面的新 START 永不执行：
+     * 超时出队（调用方按等锁超时写 FAILED + 清卡死标志），后续 START 仍按 FIFO 正常执行。
+     */
+    @Test
+    fun queuedStopExpiresWithinBoundedWaitSoQueuedStartIsNotBlocked() = runTest {
+        val queue = SessionControlQueue(nowMs = { testScheduler.currentTime })
+        val gate = CompletableDeferred<Unit>()
+        val ran = mutableListOf<String>()
+        backgroundScope.launch {
+            queue.consumeWithAge { command, _ ->
+                when (command) {
+                    is SessionControlCommand.Start -> {
+                        if (command.startId == 1) gate.await() // 前一条命令卡住消费者
+                        ran += "start:${command.startId}"
+                    }
+                    is SessionControlCommand.Stop -> ran += "stop:${command.source}"
+                    else -> Unit
+                }
+            }
+        }
+
+        queue.submit(SessionControlCommand.Start(source = "stuck", requestGeneration = 1L, startId = 1))
+        settleScheduler()
+        queue.submit(SessionControlCommand.Start(source = "ACTION_START", requestGeneration = 1L, startId = 2))
+        queue.submit(
+            SessionControlCommand.Stop(
+                source = "ACTION_STOP",
+                stopGeneration = 2L,
+                userStop = true,
+                stopStartId = 3,
+            ),
+        )
+        settleScheduler()
+
+        // 未到上限：STOP 仍在队列里（不能提前丢停止意图）
+        assertTrue(queue.pendingSnapshot().any { it is SessionControlCommand.Stop })
+        assertTrue(queue.expirePendingStops().isEmpty())
+
+        // 到上限：超时 STOP 出队返回（由调用方写 FAILED + 清卡死标志）
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        val expired = queue.expirePendingStops()
+        assertEquals(1, expired.size)
+        assertEquals("ACTION_STOP", expired.single().source)
+        assertTrue(
+            "超时 STOP 必须出队，不能永远挡着后面的 START",
+            queue.pendingSnapshot().none { it is SessionControlCommand.Stop },
+        )
+        assertEquals(0L, StopLockWaitPolicy.remainingWaitMs(StopLockWaitPolicy.MAX_WAIT_MS + 1))
+        assertTrue(StopLockWaitPolicy.isQueueWaitExpired(StopLockWaitPolicy.MAX_WAIT_MS + 1))
+
+        // 解卡后：后续 START 不再被超时 STOP 挡在后面，正常执行
+        gate.complete(Unit)
+        settleScheduler()
+        assertTrue(ran.contains("start:2"))
+        assertFalse(ran.any { it.startsWith("stop:") })
+    }
+
+    /**
+     * 1.0.16 第七轮追加审计：普通销毁（无 drained STOP）路径 engine.stop 抛错不得写 STOPPED，
+     * 必须写 FAILED + 错误并保留收尾入口（engineStopConfirmed=false → 下次断开/启动可重试清理）。
+     */
+    @Test
+    fun plainDestroyEngineStopFailureWritesFailedAndKeepsFinalizeEntry() = runTest {
+        val failed = FakeSession()
+        failed.seedRunning()
+        failed.destroyPlain(engineStopThrows = true)
+        assertEquals(ConnectionStatus.FAILED, failed.status)
+        assertNotNull(failed.error)
+        assertFalse("engine.stop 抛错后绝不能报 STOPPED", failed.status == ConnectionStatus.STOPPED)
+        assertFalse("必须保留 engineStopConfirmed=false 收尾入口", failed.engineStopConfirmed)
+        assertTrue(
+            "收尾入口保留：下次断开必须继续派发 ACTION_STOP",
+            StopFinalizePolicy.mustDispatchActionStop(
+                statusStopped = true,
+                engineStopConfirmed = failed.engineStopConfirmed,
+                guardStillPresent = false,
+                guardStopConfirmed = true,
+            ),
+        )
+        assertTrue(SessionDestroyEngineStopPolicy.keepsFinalizeEntry(false))
+        assertFalse(SessionDestroyEngineStopPolicy.keepsFinalizeEntry(true))
+        assertTrue(SessionDestroyEngineStopPolicy.engineStopFailedMessage("boom").contains("boom"))
+        assertTrue(SessionDestroyEngineStopPolicy.engineStopFailedMessage("boom").contains("重试"))
+
+        // 正常销毁（engine.stop 成功）才允许 STOPPED
+        val ok = FakeSession()
+        ok.seedRunning()
+        ok.destroyPlain(engineStopThrows = false)
+        assertEquals(ConnectionStatus.STOPPED, ok.status)
+        assertNull(ok.error)
+        assertTrue(ok.engineStopConfirmed)
     }
 }

@@ -681,6 +681,35 @@ class GuardVpnService : VpnService() {
         }
 
         /**
+         * 1.0.16 第七轮追加审计：onDestroy 排空 STOP 后的守卫停止确认（可能在主线程调用）。
+         * stopService 是异步的：调用后立刻读 isBlocking/isGuardProcessAlive 往往仍为 true（旧实现恒报假 FAILED）。
+         * 必须在有界时间内轮询到 :guard 进程/TUN 实测消失；返回最后一次实测的 (blocking, alive) 快照。
+         */
+        fun stopAndConfirmGoneForDestroy(
+            context: Context,
+            timeoutMs: Long = GuardStopConfirmPolicy.DESTROY_CONFIRM_TIMEOUT_MS,
+            pollIntervalMs: Long = GuardStopConfirmPolicy.POLL_INTERVAL_MS,
+        ): Pair<Boolean, Boolean> {
+            val app = context.applicationContext ?: context
+            var blocking = runCatching { isBlocking(app) }.getOrDefault(true)
+            var alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+            if (GuardStopConfirmPolicy.confirmed(blocking, alive)) return false to false
+            runCatching { stop(app, recordUserStop = false) }
+            GuardStopConfirmPolicy.awaitConfirmed(
+                timeoutMs = timeoutMs,
+                pollIntervalMs = pollIntervalMs,
+                nowMs = { System.currentTimeMillis() },
+                sleepMs = { ms -> runCatching { Thread.sleep(ms) } },
+                probe = {
+                    blocking = runCatching { isBlocking(app) }.getOrDefault(true)
+                    alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+                    GuardStopConfirmPolicy.confirmed(blocking, alive)
+                },
+            )
+            return blocking to alive
+        }
+
+        /**
          * 1.0.16 第二轮追加审计：停止守卫必须
          * 1) 查 context.stopService() 返回值（不得静默忽略）；
          * 2) 实测确认守卫 TUN 真消失：isBlocking()==false 且 guard-alive 锁已释放（守卫进程退出）；

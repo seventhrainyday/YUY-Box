@@ -356,6 +356,29 @@ class SessionGateTest {
         assertFalse(SessionDestroyStopPolicy.canReportStopped(drainedStopExecutedOk = false, guardConfirmed = true))
         assertFalse(SessionDestroyStopPolicy.canReportStopped(drainedStopExecutedOk = false, guardConfirmed = false))
         assertTrue(SessionDestroyStopPolicy.canReportStopped(drainedStopExecutedOk = true, guardConfirmed = true))
+        // 1.0.16 第七轮：有界轮询确认守卫消失后可把等待期间的临时 FAILED 写回 STOPPED；
+        // 但引擎未确认停止或守卫仍未确认时绝不允许。
+        assertTrue(
+            SessionDestroyStopPolicy.canRestoreStoppedAfterGuardConfirmed(
+                drainedStopExecutedOk = true,
+                guardConfirmed = true,
+                engineStopConfirmed = true,
+            ),
+        )
+        assertFalse(
+            SessionDestroyStopPolicy.canRestoreStoppedAfterGuardConfirmed(
+                drainedStopExecutedOk = true,
+                guardConfirmed = true,
+                engineStopConfirmed = false,
+            ),
+        )
+        assertFalse(
+            SessionDestroyStopPolicy.canRestoreStoppedAfterGuardConfirmed(
+                drainedStopExecutedOk = true,
+                guardConfirmed = false,
+                engineStopConfirmed = true,
+            ),
+        )
         val message = SessionDestroyStopPolicy.unconfirmedMessage(
             drainedStopExecutedOk = false,
             guardBlocking = true,
@@ -363,5 +386,99 @@ class SessionGateTest {
         )
         assertTrue(message.contains("stopExecuted=false"))
         assertTrue(message.contains("guardBlocking=true"))
+    }
+
+    // ===== 1.0.16 第七轮追加审计：超时恢复 / 守卫有界轮询 / 普通销毁引擎失败 =====
+
+    @Test
+    fun stopWaitTimeoutPolicyBoundsQueueWaitAndLeavesRetryPath() {
+        // 排队预算：总等待（排队 + 等锁）不超过 MAX_WAIT_MS。
+        assertEquals(StopLockWaitPolicy.MAX_WAIT_MS, StopLockWaitPolicy.remainingWaitMs(0L))
+        assertEquals(StopLockWaitPolicy.MAX_WAIT_MS - 4_000L, StopLockWaitPolicy.remainingWaitMs(4_000L))
+        assertEquals(0L, StopLockWaitPolicy.remainingWaitMs(StopLockWaitPolicy.MAX_WAIT_MS + 1))
+        assertFalse(StopLockWaitPolicy.isQueueWaitExpired(StopLockWaitPolicy.MAX_WAIT_MS - 1))
+        assertTrue(StopLockWaitPolicy.isQueueWaitExpired(StopLockWaitPolicy.MAX_WAIT_MS))
+        assertTrue(StopLockWaitPolicy.CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT)
+        // 超时错误文案必须给可重试路径（不能只说失败）。
+        val stopMsg = StopLockWaitPolicy.timeoutMessage("ACTION_STOP")
+        assertTrue(stopMsg.contains("可重试"))
+        assertTrue(stopMsg.contains("ACTION_STOP"))
+        val startMsg = StopLockWaitPolicy.startLockTimeoutMessage("ACTION_START")
+        assertTrue(startMsg.contains("可重试"))
+        assertTrue(startMsg.contains("ACTION_START"))
+        assertTrue(StopLockWaitPolicy.START_LOCK_WAIT_MS in 1..60_000L)
+    }
+
+    @Test
+    fun guardStopConfirmationPollsBoundedUntilGuardReallyGone() {
+        // stopService 是异步的：前两次探测仍 alive/blocking，第三次才实测消失 → 必须轮询等到，不能立即判 FAILED。
+        var fakeNow = 0L
+        var probes = 0
+        val confirmed = GuardStopConfirmPolicy.awaitConfirmed(
+            timeoutMs = 200L,
+            pollIntervalMs = 50L,
+            nowMs = { fakeNow },
+            sleepMs = { ms -> fakeNow += ms },
+            probe = {
+                probes++
+                probes >= 3
+            },
+        )
+        assertTrue("等异步退出完成后再确认", confirmed)
+        assertEquals(3, probes)
+        assertEquals(100L, fakeNow)
+
+        // 一直不消失：到上限返回 false（调用方写 FAILED + 错误，不谎报 STOPPED）。
+        fakeNow = 0L
+        var neverProbes = 0
+        val notConfirmed = GuardStopConfirmPolicy.awaitConfirmed(
+            timeoutMs = 200L,
+            pollIntervalMs = 50L,
+            nowMs = { fakeNow },
+            sleepMs = { ms -> fakeNow += ms },
+            probe = {
+                neverProbes++
+                false
+            },
+        )
+        assertFalse(notConfirmed)
+        assertEquals(200L, fakeNow)
+        assertTrue(neverProbes >= 2)
+
+        assertTrue(GuardStopConfirmPolicy.confirmed(blocking = false, alive = false))
+        assertFalse(GuardStopConfirmPolicy.confirmed(blocking = true, alive = false))
+        assertFalse(GuardStopConfirmPolicy.confirmed(blocking = false, alive = true))
+        assertTrue(GuardStopConfirmPolicy.DESTROY_CONFIRM_TIMEOUT_MS in 1..5_000L)
+    }
+
+    @Test
+    fun plainDestroyEngineStopFailureNeverReportsStoppedAndKeepsFinalizeEntry() {
+        // engine.stop 抛错 → FAILED（哪怕之前是 STARTED/STOPPING），绝不 STOPPED。
+        for (current in listOf(
+            ConnectionStatus.STARTED,
+            ConnectionStatus.STARTING,
+            ConnectionStatus.STOPPING,
+            ConnectionStatus.STOPPED,
+        )) {
+            assertEquals(
+                "current=$current 引擎 stop 失败不得写 STOPPED",
+                ConnectionStatus.FAILED,
+                SessionDestroyEngineStopPolicy.terminalStatus(current, engineStopOk = false),
+            )
+        }
+        // 原 FAILED 不得被覆盖成 STOPPED。
+        assertEquals(
+            ConnectionStatus.FAILED,
+            SessionDestroyEngineStopPolicy.terminalStatus(ConnectionStatus.FAILED, engineStopOk = true),
+        )
+        assertEquals(
+            ConnectionStatus.STOPPED,
+            SessionDestroyEngineStopPolicy.terminalStatus(ConnectionStatus.STARTED, engineStopOk = true),
+        )
+        assertTrue(SessionDestroyEngineStopPolicy.keepsFinalizeEntry(engineStopOk = false))
+        assertFalse(SessionDestroyEngineStopPolicy.keepsFinalizeEntry(engineStopOk = true))
+        val message = SessionDestroyEngineStopPolicy.engineStopFailedMessage("boom")
+        assertTrue(message.contains("boom"))
+        assertTrue(message.contains("重试"))
     }
 }

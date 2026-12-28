@@ -40,6 +40,9 @@ data class ProxyProfile(
      * 1.0.16 第六轮：最近一次订阅刷新观察到的上游 detour 目标（已映射到本地 id）。
      * 用于编辑页「采用上游」即时生效（不必等下一次刷新）；null 可能是「上游没有 detour」，
      * 是否真的观察过由 [lastRemoteDetourKnown] 区分（从未刷新 = 未知）。
+     * 1.0.16 第七轮：从未观察过（[lastRemoteDetourKnown] 为 false 且这里为空）时「采用上游」不生效
+     * （不许只翻来源标记造成假生效），UI 改为提示「需先刷新订阅再采用上游」
+     * （见 [SubscriptionRefreshPolicy.followUpstreamBlockedReason]）。
      */
     val lastRemoteDetourId: String? = null,
     /**

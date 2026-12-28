@@ -62,32 +62,67 @@ sealed interface SessionControlCommand {
     ) : SessionControlCommand
 }
 
-class SessionControlQueue {
+class SessionControlQueue(
+    /** 可注入时钟（单测用虚拟时间）：记录每条命令入队时间，用于 STOP 排队等待上限。 */
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private data class Entry(val command: SessionControlCommand, val enqueuedAtMs: Long)
     private val lock = Any()
-    private val pending = ArrayDeque<SessionControlCommand>()
+    private val pending = ArrayDeque<Entry>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
     fun submit(command: SessionControlCommand): Boolean {
-        synchronized(lock) { pending.addLast(command) }
+        synchronized(lock) { pending.addLast(Entry(command, nowMs())) }
         wake.trySend(Unit)
         return true
     }
 
     /** 单消费者循环：严格按 submit 顺序执行（测试里可用可控调度驱动）。 */
     suspend fun consume(handler: suspend (SessionControlCommand) -> Unit) {
+        consumeWithAge { command, _ -> handler(command) }
+    }
+
+    /**
+     * 1.0.16 第七轮追加审计：消费者同时拿到命令在队列里的排队时长（ms）。
+     * STOP 的等锁预算必须扣掉排队时间（总等待不超过 MAX_WAIT_MS）。
+     */
+    suspend fun consumeWithAge(handler: suspend (SessionControlCommand, Long) -> Unit) {
         while (true) {
             val next = synchronized(lock) { pending.removeFirstOrNull() }
             if (next == null) {
                 wake.receive()
                 continue
             }
-            handler(next)
+            handler(next.command, (nowMs() - next.enqueuedAtMs).coerceAtLeast(0L))
         }
     }
 
-    fun pendingSnapshot(): List<SessionControlCommand> = synchronized(lock) { pending.toList() }
+    fun pendingSnapshot(): List<SessionControlCommand> = synchronized(lock) { pending.map { it.command } }
 
     fun hasPending(): Boolean = synchronized(lock) { pending.isNotEmpty() }
+
+    /**
+     * 1.0.16 第七轮追加审计：排队等待超过 [maxWaitMs] 仍未执行的 STOP 出队并返回。
+     * 消费者被前一条命令（例如挂起的 reload/start）卡住时，STOP 不能无限留在队列里让排在后面
+     * 的新 START 永不执行：调用方必须按等锁超时同样写 FAILED + 清卡死标志。
+     */
+    fun expirePendingStops(maxWaitMs: Long = StopLockWaitPolicy.MAX_WAIT_MS): List<SessionControlCommand.Stop> =
+        synchronized(lock) {
+            val now = nowMs()
+            val expired = mutableListOf<SessionControlCommand.Stop>()
+            val remaining = ArrayDeque<Entry>()
+            while (pending.isNotEmpty()) {
+                val entry = pending.removeFirst()
+                val command = entry.command
+                if (command is SessionControlCommand.Stop && now - entry.enqueuedAtMs >= maxWaitMs) {
+                    expired += command
+                } else {
+                    remaining.addLast(entry)
+                }
+            }
+            pending.addAll(remaining)
+            expired
+        }
 
     /**
      * 1.0.16 第五轮追加审计：onDestroy 按 FIFO 顺序排空全部尚未执行的控制命令。
@@ -95,7 +130,7 @@ class SessionControlQueue {
      * 由 [SessionDestroyDrainPolicy] 决定哪些 STOP 必须先执行、哪些 START 才允许重派。
      */
     fun drainPending(): List<SessionControlCommand> = synchronized(lock) {
-        val all = pending.toList()
+        val all = pending.map { it.command }
         pending.clear()
         all
     }

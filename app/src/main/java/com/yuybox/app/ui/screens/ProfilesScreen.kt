@@ -1389,18 +1389,30 @@ private fun ProfileEditorSheet(
                         // 1.0.16 第六轮：重选同一目标不得改来源（否则仅打开编辑页点保存就把来源永久改成 LOCAL）。
                         if (target != draft.detourProfileId) {
                             // 重选 detour 视为本地手动（1.0.16 第五轮）：LEGACY/UPSTREAM 也会解冻为 LOCAL。
+                            // 1.0.16 第七轮：手动清空一律记 CLEARED——即使同一编辑会话里先点过「采用上游」
+                            // （草稿来源 UPSTREAM），清空后保存也必须落 CLEARED + null，下次刷新不被远端值复活。
                             draft = draft.copy(
                                 detourProfileId = target,
-                                detourSource = if (target == null) draft.detourSource else DetourSource.LOCAL,
+                                detourSource = if (target == null) DetourSource.CLEARED else DetourSource.LOCAL,
                             )
                         }
                     },
                 )
                 if (SubscriptionRefreshPolicy.legacyDetourNeedsMigration(draft)) {
                     Spacer(Modifier.height(6.dp))
-                    val remoteCleared = draft.lastRemoteDetourKnown && draft.lastRemoteDetourId.isNullOrBlank()
+                    // 已观察过上游 detour（known=true 或有已知 id）→ 可即时采用；否则必须先刷新订阅。
+                    val remoteKnown = draft.lastRemoteDetourKnown || !draft.lastRemoteDetourId.isNullOrBlank()
+                    val remoteCleared = remoteKnown && draft.lastRemoteDetourId.isNullOrBlank()
+                    // 1.0.16 第七轮：从未刷新过订阅（远端 detour 未知）时「采用上游」无法即时生效——
+                    // 不许只翻来源标记不改 detour（假生效），禁用按钮并提示先刷新订阅。
+                    val followBlocked = SubscriptionRefreshPolicy.followUpstreamBlockedReason(draft)
                     InfoBanner(
-                        if (remoteCleared) {
+                        if (!remoteKnown) {
+                            tr(
+                                "尚未刷新过该订阅，未知上游的链式代理设置，当前按旧版设置固定。请先刷新订阅，再点「采用上游」；也可标记为本地 / 清除。",
+                                "This subscription has not been refreshed yet, so the upstream chain is unknown; legacy settings stay fixed. Refresh the subscription first, then use Follow upstream (or mark local / clear).",
+                            )
+                        } else if (remoteCleared) {
                             tr(
                                 "上游已清除链式代理，当前按旧版设置仍保留。可点「采用上游（清除）」跟随上游，或标记为本地 / 清除。",
                                 "Upstream has cleared the chain; legacy settings still keep it. Follow upstream (clear it), mark local, or clear it.",
@@ -1414,15 +1426,19 @@ private fun ProfileEditorSheet(
                         tone = BannerTone.INFO,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onClick = {
-                            // 1.0.16 第六轮：立即采用已观察到的远端 detour（含上游已清除的空值），不用等下一次刷新。
-                            draft = SubscriptionRefreshPolicy.migrateLegacyDetour(
-                                draft,
-                                LegacyDetourAction.FOLLOW_UPSTREAM,
-                                remoteDetourId = draft.lastRemoteDetourId,
-                                remoteDetourKnown = draft.lastRemoteDetourKnown,
-                            )
-                        }) {
+                        TextButton(
+                            onClick = {
+                                // 1.0.16 第六轮：立即采用已观察到的远端 detour（含上游已清除的空值），不用等下一次刷新。
+                                // 1.0.16 第七轮：远端未知时 migrateLegacyDetour 原样返回（不翻来源），此处按钮也禁用。
+                                draft = SubscriptionRefreshPolicy.migrateLegacyDetour(
+                                    draft,
+                                    LegacyDetourAction.FOLLOW_UPSTREAM,
+                                    remoteDetourId = draft.lastRemoteDetourId,
+                                    remoteDetourKnown = draft.lastRemoteDetourKnown,
+                                )
+                            },
+                            enabled = followBlocked == null,
+                        ) {
                             Text(
                                 if (remoteCleared) tr("采用上游（清除）", "Follow upstream (clear)")
                                 else tr("采用上游", "Follow upstream"),

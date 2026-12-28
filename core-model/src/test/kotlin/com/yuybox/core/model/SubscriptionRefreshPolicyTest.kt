@@ -304,8 +304,19 @@ class SubscriptionRefreshPolicyTest {
         assertEquals("remote-front", follow.detourProfileId)
         assertEquals(DetourSource.UPSTREAM, follow.detourSource)
         val followNoRemote = SubscriptionRefreshPolicy.migrateLegacyDetour(legacy, LegacyDetourAction.FOLLOW_UPSTREAM)
-        assertEquals("未知远端时保留当前目标，等待下次刷新跟随", "front-local", followNoRemote.detourProfileId)
-        assertEquals(DetourSource.UPSTREAM, followNoRemote.detourSource)
+        // 1.0.16 第七轮：远端未知（从未刷新过订阅）时「采用上游」不得只翻来源标记（假生效）——
+        // 原样返回，UI 用 followUpstreamBlockedReason 提示「需先刷新订阅再采用上游」。
+        assertEquals("未知远端时不得改动 detour（拒绝假生效）", "front-local", followNoRemote.detourProfileId)
+        assertEquals("未知远端时不得只翻来源标记", DetourSource.LEGACY, followNoRemote.detourSource)
+        assertEquals(legacy, followNoRemote)
+        assertTrue(
+            "未刷新过订阅时必须明确提示需先刷新订阅: ${SubscriptionRefreshPolicy.followUpstreamBlockedReason(legacy)}",
+            SubscriptionRefreshPolicy.followUpstreamBlockedReason(legacy)?.contains("刷新") == true,
+        )
+        assertNull(
+            "已观察过上游 detour（含上游已清除）即可立即采用",
+            SubscriptionRefreshPolicy.followUpstreamBlockedReason(legacy.copy(lastRemoteDetourKnown = true)),
+        )
         val local = SubscriptionRefreshPolicy.migrateLegacyDetour(legacy, LegacyDetourAction.MARK_LOCAL)
         assertEquals("front-local", local.detourProfileId)
         assertEquals(DetourSource.LOCAL, local.detourSource)
@@ -430,15 +441,22 @@ class SubscriptionRefreshPolicyTest {
         )
         assertNull("上游已清除时采用空值", upstreamCleared.detourProfileId)
         assertEquals(DetourSource.UPSTREAM, upstreamCleared.detourSource)
-        // 远端未知（从未刷新）仍保留当前目标，等下次刷新跟随。
+        // 1.0.16 第七轮：远端未知（从未刷新）时「采用上游」不得只翻来源标记不改 detour（假生效）：
+        // 必须原样返回，由 followUpstreamBlockedReason 提示「需先刷新订阅再采用上游」。
         val unknownRemote = SubscriptionRefreshPolicy.migrateLegacyDetour(
             legacy,
             LegacyDetourAction.FOLLOW_UPSTREAM,
             remoteDetourId = null,
             remoteDetourKnown = false,
         )
+        assertEquals("远端未知时采用上游必须原样返回", legacy, unknownRemote)
         assertEquals("front-local", unknownRemote.detourProfileId)
-        assertEquals(DetourSource.UPSTREAM, unknownRemote.detourSource)
+        assertNotEquals(DetourSource.UPSTREAM, unknownRemote.detourSource)
+        assertTrue(
+            "从未刷新过订阅（known=false）必须提示先刷新",
+            SubscriptionRefreshPolicy.followUpstreamBlockedReason(legacy.copy(lastRemoteDetourKnown = false)) != null,
+        )
+        assertNull(SubscriptionRefreshPolicy.followUpstreamBlockedReason(legacy))
 
         // 刷新检测：本地 LEGACY 有 detour 而远端已无 detour → 必须提示「可清除/采用上游空值」。
         val clearedRemote = profile("new").copy(detourProfileId = null)
@@ -510,6 +528,251 @@ class SubscriptionRefreshPolicyTest {
         ).single()
         assertEquals("new-a", remappedOther.detourProfileId)
         assertEquals("new-b", remappedOther.lastRemoteDetourId)
+    }
+
+    @Test
+    fun clearedDetourAfterAdoptingUpstreamIsNeverRevivedByRefresh() {
+        // 1.0.16 第七轮：用户点「采用上游」（草稿来源 UPSTREAM + 远端目标）后再手动清空 detour，
+        // 保存必须记 CLEARED + null（而不是 UPSTREAM + null），下次刷新不得被远端值复活。
+        val legacyId = "front-local"
+        val existing = profile("p").copy(
+            detourProfileId = legacyId,
+            detourSource = DetourSource.LEGACY,
+            lastRemoteDetourId = "remote-front",
+            lastRemoteDetourKnown = true,
+        )
+        // 编辑页第一击：「采用上游」→ 草稿 UPSTREAM + 远端目标。
+        val adopted = SubscriptionRefreshPolicy.migrateLegacyDetour(
+            existing,
+            LegacyDetourAction.FOLLOW_UPSTREAM,
+            remoteDetourId = existing.lastRemoteDetourId,
+            remoteDetourKnown = existing.lastRemoteDetourKnown,
+        )
+        assertEquals("remote-front", adopted.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, adopted.detourSource)
+        // 编辑页第二击：下拉清空 → 草稿 detour=null、来源 CLEARED（ProfilesScreen 现在这样置）。
+        val clearedDraft = adopted.copy(detourProfileId = null, detourSource = DetourSource.CLEARED)
+        val source = SubscriptionRefreshPolicy.detourSourceAfterUserEdit(
+            existingDetourId = existing.detourProfileId,
+            existingSource = existing.detourSource,
+            editedDetourId = clearedDraft.detourProfileId,
+            editedSource = clearedDraft.detourSource,
+        )
+        assertEquals("采用上游后手动清空必须记 CLEARED", DetourSource.CLEARED, source)
+        // 保存结果：CLEARED + null；刷新时上游又下发 detour → 绝不复活（不被远端值覆盖）。
+        val saved = profile("p").copy(
+            detourProfileId = null,
+            detourSource = source,
+            lastRemoteDetourId = "remote-front",
+            lastRemoteDetourKnown = true,
+        )
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = profile("p").copy(detourProfileId = "remote-front"),
+            old = saved,
+            newIds = setOf("p", "remote-front"),
+        )
+        assertNull("手动清空后刷新不得复活（不得被远端值覆盖）", merged.detourProfileId)
+        assertEquals(DetourSource.CLEARED, merged.detourSource)
+
+        // 对照：编辑前来源就是 UPSTREAM 的节点被清空 → 也是 CLEARED，刷新不复活。
+        val upstreamCleared = SubscriptionRefreshPolicy.detourSourceAfterUserEdit(
+            existingDetourId = "remote-front",
+            existingSource = DetourSource.UPSTREAM,
+            editedDetourId = null,
+            editedSource = DetourSource.CLEARED,
+        )
+        assertEquals(DetourSource.CLEARED, upstreamCleared)
+        assertEquals(
+            "未带 editedSource 旧路径也必须判 CLEARED",
+            DetourSource.CLEARED,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit("remote-front", DetourSource.UPSTREAM, null),
+        )
+        // 清空后再选新目标 → LOCAL（不是 CLEARED）。
+        assertEquals(
+            DetourSource.LOCAL,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit(
+                existingDetourId = existing.detourProfileId,
+                existingSource = existing.detourSource,
+                editedDetourId = "other-front",
+                editedSource = DetourSource.LOCAL,
+            ),
+        )
+    }
+
+    @Test
+    fun followUpstreamOnNeverRefreshedProfileRequiresRefreshInsteadOfFlippingFlagOnly() {
+        // 1.0.16 第七轮：未刷新过的存量节点（lastRemoteDetourKnown=false）点「采用上游」不得假生效：
+        // 不翻来源、不改 detour，且必须给出「需先刷新订阅再采用上游」的明确提示。
+        val neverRefreshed = profile("old").copy(
+            detourProfileId = "front-local",
+            detourSource = DetourSource.LEGACY,
+            lastRemoteDetourId = null,
+            lastRemoteDetourKnown = false,
+        )
+        val blocked = SubscriptionRefreshPolicy.followUpstreamBlockedReason(neverRefreshed)
+        assertTrue("未刷新过订阅必须提示需先刷新订阅: $blocked", blocked != null && blocked.contains("刷新"))
+        val result = SubscriptionRefreshPolicy.migrateLegacyDetour(
+            neverRefreshed,
+            LegacyDetourAction.FOLLOW_UPSTREAM,
+            remoteDetourId = neverRefreshed.lastRemoteDetourId,
+            remoteDetourKnown = neverRefreshed.lastRemoteDetourKnown,
+        )
+        assertEquals("远端未知时采用上游必须原样返回（不翻标记、不改 detour）", neverRefreshed, result)
+        assertEquals("不得只翻来源标记（假生效）", DetourSource.LEGACY, result.detourSource)
+
+        // 刷新过一次（known=true）：可即时采用已知远端值。
+        val refreshed = neverRefreshed.copy(lastRemoteDetourId = "remote-front", lastRemoteDetourKnown = true)
+        assertNull(SubscriptionRefreshPolicy.followUpstreamBlockedReason(refreshed))
+        val applied = SubscriptionRefreshPolicy.migrateLegacyDetour(
+            refreshed,
+            LegacyDetourAction.FOLLOW_UPSTREAM,
+            remoteDetourId = refreshed.lastRemoteDetourId,
+            remoteDetourKnown = refreshed.lastRemoteDetourKnown,
+        )
+        assertEquals("remote-front", applied.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, applied.detourSource)
+        // 上游已清除（known=true 且 id=null）：即时清空并置 UPSTREAM。
+        val upstreamCleared = refreshed.copy(lastRemoteDetourId = null, lastRemoteDetourKnown = true)
+        val clearedAdopt = SubscriptionRefreshPolicy.migrateLegacyDetour(
+            upstreamCleared,
+            LegacyDetourAction.FOLLOW_UPSTREAM,
+            remoteDetourId = upstreamCleared.lastRemoteDetourId,
+            remoteDetourKnown = upstreamCleared.lastRemoteDetourKnown,
+        )
+        assertNull(clearedAdopt.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, clearedAdopt.detourSource)
+        // 「标记为本地 / 清除」不依赖远端，始终可用。
+        assertEquals(
+            DetourSource.LOCAL,
+            SubscriptionRefreshPolicy.migrateLegacyDetour(neverRefreshed, LegacyDetourAction.MARK_LOCAL).detourSource,
+        )
+        val cleared = SubscriptionRefreshPolicy.migrateLegacyDetour(neverRefreshed, LegacyDetourAction.CLEAR)
+        assertNull(cleared.detourProfileId)
+        assertEquals(DetourSource.CLEARED, cleared.detourSource)
+    }
+
+    @Test
+    fun ambiguousMappingRejectionProducesWarningInsteadOfSilentLoss() {
+        // 1.0.16 第七轮：歧义拒绝映射（同端点多个仅凭据不同的节点 / 多候选）导致本地定制丢失时
+        // 必须产出 warning（repository 写 referenceReports），不许静默丢。
+        val oldA = profile(
+            "old-a",
+            name = "节点 A",
+            server = "s1.example.com",
+            port = 443,
+            fields = mapOf(FieldKeys.UUID to "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+        )
+        val oldB = profile(
+            "old-b",
+            name = "节点 B",
+            server = "s1.example.com",
+            port = 443,
+            fields = mapOf(FieldKeys.UUID to "11111111-2222-3333-4444-555555555555"),
+        )
+        val rotatedA = oldA.copy(id = "new-a", fields = mapOf(FieldKeys.UUID to "22222222-3333-4444-5555-666666666666"))
+        val rotatedB = oldB.copy(id = "new-b", fields = mapOf(FieldKeys.UUID to "77777777-8888-9999-aaaa-bbbbbbbbbbbb"))
+        val idMap = SubscriptionRemap.buildProfileIdMap(listOf(oldA, oldB), listOf(rotatedA, rotatedB))
+        assertTrue("歧义时宁可不迁移", idMap.isEmpty())
+        val hints = SubscriptionRemap.unmappedSimilarNodeHints(listOf(oldA, oldB), listOf(rotatedA, rotatedB), idMap)
+        assertEquals("歧义丢定制必须给出 warning（不得静默）", 2, hints.size)
+        assertTrue(hints.any { it.contains("节点 A") })
+        assertTrue(hints.any { it.contains("节点 B") })
+        assertTrue("warning 要说明未继承本地定制: ${hints.first()}", hints.first().contains("未继承"))
+
+        // 正常的唯一候选凭据轮换（已映射）不得误报 warning。
+        val singleMap = SubscriptionRemap.buildProfileIdMap(listOf(oldA), listOf(rotatedA))
+        assertEquals(mapOf("old-a" to "new-a"), singleMap)
+        assertTrue(SubscriptionRemap.unmappedSimilarNodeHints(listOf(oldA), listOf(rotatedA), singleMap).isEmpty())
+        // 旧节点确实被删（没有同端点候选）不报。
+        val other = profile("new-x", name = "别处", server = "other.example.com", port = 443)
+        assertTrue(SubscriptionRemap.unmappedSimilarNodeHints(listOf(oldA), listOf(other), emptyMap()).isEmpty())
+    }
+
+    @Test
+    fun serverIdentityChangeHintAlsoFiresWhenUpstreamRenamesNode() {
+        // 1.0.16 第七轮：上游同时改名 + 更换 publicKey/hostKey 也必须提示服务端身份变化
+        // （旧实现要求同名，改名后不提示 → 本地定制静默丢失）。
+        val uuid = "11111111-2222-3333-4444-555555555555"
+        val old = profile(
+            "old",
+            name = "Reality 01",
+            server = "jp.example.com",
+            port = 443,
+            fields = mapOf(FieldKeys.UUID to uuid, FieldKeys.PUBLIC_KEY to "OLD-SERVER-PUBLIC-KEY"),
+        )
+        val renamed = profile(
+            "new",
+            name = "Reality 01 新",
+            server = "jp.example.com",
+            port = 443,
+            fields = mapOf(FieldKeys.UUID to uuid, FieldKeys.PUBLIC_KEY to "NEW-SERVER-PUBLIC-KEY"),
+        )
+        assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(renamed)).isEmpty())
+        val hints = SubscriptionRemap.serverIdentityChangeHints(listOf(old), listOf(renamed), emptyMap())
+        assertEquals("改名 + 换 publicKey 也必须出一条服务端身份提示", 1, hints.size)
+        val hint = hints.single()
+        assertTrue("提示要说明服务端身份变化: $hint", hint.contains("publicKey"))
+        assertTrue("提示要带出改名（旧名→新名）: $hint", hint.contains("Reality 01") && hint.contains("Reality 01 新"))
+
+        // 多个候选（没有同名）无法确定是谁 → 不猜、不提示。
+        val twin1 = old.copy(id = "old-1", name = "A 1")
+        val twin2 = old.copy(id = "old-2", name = "A 2")
+        assertTrue(SubscriptionRemap.serverIdentityChangeHints(listOf(twin1, twin2), listOf(renamed), emptyMap()).isEmpty())
+        // 非凭据连接参数也不同（换了 SNI）→ 不是「同端点换服务端身份」，不提示。
+        val movedSni = renamed.copy(fields = renamed.fields + (FieldKeys.SNI to "other.example.com"))
+        assertTrue(SubscriptionRemap.serverIdentityChangeHints(listOf(old), listOf(movedSni), emptyMap()).isEmpty())
+    }
+
+    @Test
+    fun pluginOptsConnectionParamsChangeBreaksMigrationCredentialOnlyRotates() {
+        // 1.0.16 第七轮：pluginOpts 里 host/mode/path 等连接参数变化 = 连接变化（不继承本地定制）；
+        // 只有纯凭据项（token/password…）轮换才按凭据轮换迁移本地定制。
+        val base = mapOf(
+            FieldKeys.UUID to "11111111-2222-3333-4444-555555555555",
+            FieldKeys.PLUGIN_OPTS to "v2ray-plugin;mode=websocket;host=ws.example.com;path=/ws;tls;token=old-token",
+        )
+        val old = profile("old", name = "WS 节点", server = "ws.example.com", port = 443, fields = base)
+        val tokenRotated = profile(
+            "new-token",
+            name = "WS 节点",
+            server = "ws.example.com",
+            port = 443,
+            fields = base + (FieldKeys.PLUGIN_OPTS to "v2ray-plugin;mode=websocket;host=ws.example.com;path=/ws;tls;token=new-token"),
+        )
+        assertEquals(
+            "pluginOpts 仅凭据轮换仍应迁移本地定制",
+            mapOf("old" to "new-token"),
+            SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(tokenRotated)),
+        )
+        // host / mode / path 变化 → 连接变化，不得静默继承本地定制。
+        listOf(
+            "v2ray-plugin;mode=websocket;host=other.example.com;path=/ws;tls;token=old-token",
+            "v2ray-plugin;mode=grpc;host=ws.example.com;path=/ws;tls;token=old-token",
+            "v2ray-plugin;mode=websocket;host=ws.example.com;path=/other;tls;token=old-token",
+        ).forEachIndexed { index, opts ->
+            val moved = profile(
+                "new-moved-$index",
+                name = "WS 节点",
+                server = "ws.example.com",
+                port = 443,
+                fields = base + (FieldKeys.PLUGIN_OPTS to opts),
+            )
+            assertTrue(
+                "pluginOpts 连接参数变化必须视为连接变化（不迁移本地定制）: $opts",
+                SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(moved)).isEmpty(),
+            )
+        }
+        // 连接部分只看非凭据项（顺序/凭据项不影响），连接参数变化会体现出来。
+        assertEquals(
+            SubscriptionRemap.pluginOptsConnectionPart("v2ray-plugin;mode=websocket;path=/ws;tls;token=a"),
+            SubscriptionRemap.pluginOptsConnectionPart("v2ray-plugin;token=b;tls;path=/ws;mode=websocket"),
+        )
+        assertNotEquals(
+            SubscriptionRemap.pluginOptsConnectionPart("mode=grpc;host=a.example.com"),
+            SubscriptionRemap.pluginOptsConnectionPart("mode=websocket;host=a.example.com"),
+        )
+        // pluginOpts 键名级仍算凭据（保持既有 API 语义），连接指纹由 nonCredentialFields 按值细化。
+        assertTrue(SubscriptionRemap.isCredentialField(FieldKeys.PLUGIN_OPTS))
     }
 
     @Test

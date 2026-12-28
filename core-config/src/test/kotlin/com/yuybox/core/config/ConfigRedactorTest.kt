@@ -658,4 +658,39 @@ class ConfigRedactorTest {
         assertFalse("转义片段 clientSecret 不得漏出: $fragmentOut", fragmentOut.contains(nestedToken))
         assertTrue("转义片段后的普通文本保留: $fragmentOut", fragmentOut.contains("end"))
     }
+
+    @Test
+    fun redactTextMultiWordSecretStopsAtParamsAndLeavesNonSensitiveLinesIntact() {
+        // 1.0.16 第七轮：核对「多词口令整段打码（值可吃到行尾）」的边界——
+        // 只影响敏感键所在的赋值，不含敏感键的行（X-Test / 普通冒号文本 / 状态行）必须原样可读。
+        val phrase = "my secret pass phrase"
+        val plainLines = listOf(
+            "X-Test: ok tail=visible",
+            "INFO note: hello world tail=visible",
+            "WARN reconnect: attempt 3 of 5 in 500ms",
+            "INFO stage=handshake retries=3 status=ok",
+        )
+        val text = buildString {
+            appendLine("password: $phrase")
+            plainLines.forEach { appendLine(it) }
+        }
+        val out = ConfigRedactor.redactText(text)
+        assertFalse("多词口令仍须整段打码: $out", out.contains(phrase))
+        assertTrue("敏感键与打码值保留: $out", out.contains("password: ***"))
+        plainLines.forEach { line ->
+            assertTrue("非敏感行不得被误打码（$line）: $out", out.contains(line))
+        }
+        assertTrue("口令所在行的下一行不受影响: $out", out.contains("X-Test: ok tail=visible"))
+
+        // 同一行：口令后紧跟另一个普通 key=value 参数时，在参数处停下（该参数保留，不能整行吞掉）。
+        val paramTail = "WARN password: $phrase user=alice tail=visible"
+        val paramOut = ConfigRedactor.redactText(paramTail)
+        assertFalse("多词口令不得漏出: $paramOut", paramOut.contains(phrase))
+        assertTrue("口令后的普通参数必须保留: $paramOut", paramOut.contains("user=alice tail=visible"))
+        // 同一行：口令后是普通文本（非参数）→ 按「值到行尾」整段打码（可接受取舍，优先不漏凭据）。
+        val plainTail = "WARN password: $phrase connection to api.example.com failed"
+        val plainOut = ConfigRedactor.redactText(plainTail)
+        assertFalse("多词口令后的普通文本与口令一起被打码（不漏凭据）: $plainOut", plainOut.contains("phrase"))
+        assertTrue("敏感键名仍保留可读: $plainOut", plainOut.contains("password: ***"))
+    }
 }

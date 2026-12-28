@@ -2,7 +2,12 @@ package com.yuybox.core.model
 
 /** 1.0.16 第五轮：存量 LEGACY detour 的一键迁移动作；见 [SubscriptionRefreshPolicy.migrateLegacyDetour]。 */
 enum class LegacyDetourAction {
-    /** 采用上游：之后刷新跟随订阅下发的 detour（含上游清除）。 */
+    /**
+     * 采用上游：之后刷新跟随订阅下发的 detour（含上游清除）。
+     * 1.0.16 第七轮：只有已观察过上游 detour（[ProxyProfile.lastRemoteDetourKnown]）时才立即生效；
+     * 从未刷新过订阅时原样返回（不翻来源标记），并用 [SubscriptionRefreshPolicy.followUpstreamBlockedReason]
+     * 提示「需先刷新订阅再采用上游」。
+     */
     FOLLOW_UPSTREAM,
     /** 标记为本地手动：保留当前链目标，刷新不被远端覆盖。 */
     MARK_LOCAL,
@@ -169,6 +174,9 @@ object SubscriptionRefreshPolicy {
      * - 1.0.16 第五/六轮：用户通过「采用上游 / 标记为本地 / 清除」一键迁移显式改变了来源
      *   （[editedSource] 与 [existingSource] 不同）→ 以用户选择为准（「采用上游」会立即把 detour
      *   改成远端值或上游已清除的空值并置 UPSTREAM）；否则目标改变按上面的规则。
+     * - 1.0.16 第七轮：用户手动清空永远优先——编辑页下拉选空会把草稿来源置 CLEARED，保存时即使
+     *   同一会话里点过「采用上游」（草稿来源 UPSTREAM）也必须落 CLEARED + null，否则下次刷新会被
+     *   远端 detour 覆盖（复活）。
      */
     fun detourSourceAfterUserEdit(
         existingDetourId: String?,
@@ -178,6 +186,10 @@ object SubscriptionRefreshPolicy {
     ): DetourSource {
         val previous = existingDetourId?.trim()?.takeIf { it.isNotEmpty() }
         val edited = editedDetourId?.trim()?.takeIf { it.isNotEmpty() }
+        // 1.0.16 第七轮：用户显式清空（UI 下拉选空 → 草稿来源 CLEARED）优先于一切。
+        // 「先点采用上游（草稿 UPSTREAM + 远端目标）再手动清空」这种路径若沿用「显式来源」分支，
+        // 会存成 UPSTREAM + null，下次刷新又按上游值复活——必须记 CLEARED。
+        if (editedSource == DetourSource.CLEARED && edited == null) return DetourSource.CLEARED
         // 1.0.16 第六轮：编辑页显式改变来源（一键「采用上游 / 标记为本地 / 清除」）优先于目标变化判定。
         // 「采用上游」会立即把 detour 设为远端值（含上游已清除的空值）并置 UPSTREAM，
         // 保存时不得因为「目标变了」又被改回 LOCAL。
@@ -194,6 +206,10 @@ object SubscriptionRefreshPolicy {
      * - [LegacyDetourAction.FOLLOW_UPSTREAM]：采用上游（source=UPSTREAM），若已知远端目标则一并采用；
      * - [LegacyDetourAction.MARK_LOCAL]：把当前链目标标记为本地手动（source=LOCAL，刷新保留）；
      * - [LegacyDetourAction.CLEAR]：清除链目标（source=CLEARED，刷新不复活）。
+     * - 1.0.16 第七轮：远端 detour 从未观察过（[ProxyProfile.lastRemoteDetourKnown] 为 false，例如升级后
+     *   还没刷新过订阅的存量节点）时，「采用上游」**不做任何事**（不翻来源、不改 detour）——
+     *   绝不能只翻标记不改目标造成「假生效」；UI 必须先用 [followUpstreamBlockedReason] 提示
+     *   「需先刷新订阅再采用上游」。
      */
     fun migrateLegacyDetour(
         profile: ProxyProfile,
@@ -201,26 +217,43 @@ object SubscriptionRefreshPolicy {
         remoteDetourId: String? = null,
         /**
          * true 表示调用方确定 [remoteDetourId] 就是上游当前值（含 null = 上游已清除）；
-         * false（默认）表示远端未知，跟随上游时保留当前目标、等下次刷新生效。
+         * false（默认）表示远端未知：此时 FOLLOW_UPSTREAM 不生效（原样返回，见 [followUpstreamBlockedReason]）。
          */
         remoteDetourKnown: Boolean = remoteDetourId != null,
     ): ProxyProfile = when (action) {
         LegacyDetourAction.FOLLOW_UPSTREAM -> {
             val remote = remoteDetourId?.trim()?.takeIf { it.isNotEmpty() }
-            val detour = when {
-                remote != null -> remote
+            when {
+                remote != null -> profile.copy(
+                    detourProfileId = remote,
+                    detourSource = DetourSource.UPSTREAM,
+                )
                 // 上游已明确没有 detour：采用上游空值，立即清除本地链目标（不再等刷新）。
-                remoteDetourKnown -> null
-                else -> profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
+                remoteDetourKnown -> profile.copy(
+                    detourProfileId = null,
+                    detourSource = DetourSource.UPSTREAM,
+                )
+                // 1.0.16 第七轮：远端未知（从未刷新过订阅）→ 不翻来源、不改 detour（拒绝假生效），
+                // 由 UI 提示「需先刷新订阅再采用上游」。
+                else -> profile
             }
-            profile.copy(
-                detourProfileId = detour,
-                detourSource = DetourSource.UPSTREAM,
-            )
         }
         LegacyDetourAction.MARK_LOCAL -> profile.copy(detourSource = DetourSource.LOCAL)
         LegacyDetourAction.CLEAR -> profile.copy(detourProfileId = null, detourSource = DetourSource.CLEARED)
     }
+
+    /**
+     * 1.0.16 第七轮：「采用上游」现在能否立即生效；从未观察过上游 detour
+     * （[ProxyProfile.lastRemoteDetourKnown] 为 false 且没有 [ProxyProfile.lastRemoteDetourId]，
+     * 升级后还没刷新过订阅）时返回给用户看的原因，
+     * 已观察过上游 detour（含「上游已清除」= known=true 且 id 为空）时返回 null。
+     */
+    fun followUpstreamBlockedReason(profile: ProxyProfile): String? =
+        if (profile.lastRemoteDetourKnown || !profile.lastRemoteDetourId.isNullOrBlank()) {
+            null
+        } else {
+            "尚未刷新过该订阅，未知上游的链式代理设置：请先刷新订阅，再点「采用上游」"
+        }
 
     /** 是否需要展示「旧版本地链可迁移」提示。 */
     fun legacyDetourNeedsMigration(profile: ProxyProfile): Boolean =

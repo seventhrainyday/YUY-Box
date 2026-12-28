@@ -639,6 +639,9 @@ class YuyRepository(
         // 1.0.16 第六轮：服务端身份字段（publicKey/peerPublicKey/hostKey）不是客户端凭据，
         // 上游变化时不会继承本地定制；必须产出 warning（写 referenceReports → UI 警告/日志），不得静默。
         val serverIdentityReports = SubscriptionRemap.serverIdentityChangeHints(oldProfiles, remapped, idMap)
+        // 1.0.16 第七轮：歧义拒绝映射（同端点多个仅凭据不同的节点 / 多候选争同一新节点）时本地定制不会继承
+        // （见 SubscriptionRemap.buildProfileIdMap 的 credentialOnlyAmbiguous）；必须产出 warning，不许静默丢。
+        val unmappedSimilarReports = SubscriptionRemap.unmappedSimilarNodeHints(oldProfiles, remapped, idMap)
         // 消失的旧节点：扫描规则/链/detour/选中引用并在事务内改指/移除/报告。
         val otherProfilesSnapshot = snapshotProfiles().filter { it.subscriptionId != subscriptionId }
         val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, merged, otherProfilesSnapshot.map { it.sortOrder })
@@ -701,7 +704,7 @@ class YuyRepository(
             if (removedOldIds.isNotEmpty()) latencyDao.deleteByIds(removedOldIds.toList())
             selectedAfter = cleanup.selectedProfileId
             selectedChanged = cleanup.selectedChanged
-            report = cleanup.reports + legacyDetourReports + serverIdentityReports
+            report = cleanup.reports + legacyDetourReports + serverIdentityReports + unmappedSimilarReports
         }
         if (selectedChanged) {
             settingsRepository.update { it.copy(selectedProfileId = selectedAfter) }
