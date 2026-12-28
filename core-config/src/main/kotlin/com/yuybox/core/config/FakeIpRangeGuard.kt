@@ -132,7 +132,7 @@ object FakeIpRangeGuard {
     private fun mappedIpv4(v6: ByteArray): ByteArray? {
         if (v6.size != 16) return null
         for (i in 0 until 10) if (v6[i].toInt() != 0) return null
-        if (v6[10].toInt() != 0xff || v6[11].toInt() != 0xff) return null
+        if ((v6[10].toInt() and 0xff) != 0xff || (v6[11].toInt() and 0xff) != 0xff) return null
         return byteArrayOf(v6[12], v6[13], v6[14], v6[15])
     }
 
