@@ -170,6 +170,7 @@ class SessionConcurrencyIntegrationTest {
         fun onActionStop(startId: Int) {
             latestStartCommandId = startId
             stopInProgressFlag = true
+            stoppingFlag = true
             val stopGeneration = generation.next()
             userStopMarker = true // 入口同步 recordUserStop
             queue.submit(
@@ -1666,6 +1667,10 @@ class SessionConcurrencyIntegrationTest {
 
         // 释放 reload：它先按被取代收尾（停引擎/关 TUN）；随后延迟清理真正把残留守卫停掉。
         s.reloadGate.complete(Unit)
+        advanceTimeBy(
+            StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + 100,
+        )
+        runCurrent()
         settleScheduler()
 
         assertEquals(1, s.delayedCleanupRuns)
@@ -1765,6 +1770,10 @@ class SessionConcurrencyIntegrationTest {
 
         // 释放 reload：被取代收尾释放锁后，延迟清理的下一次尝试必须真正停掉残留守卫。
         s.reloadGate.complete(Unit)
+        advanceTimeBy(
+            StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + 100,
+        )
+        runCurrent()
         settleScheduler()
         assertEquals(1, s.delayedCleanupRuns)
         assertEquals(0, s.delayedCleanupExhausted)
@@ -1802,7 +1811,13 @@ class SessionConcurrencyIntegrationTest {
         runCurrent()
         settleWithoutAdvancingTime()
         // 推进足够虚拟时间让全部有界重试耗尽（reload 始终不放锁）。
-        advanceUntilIdle()
+        advanceTimeBy(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS + 1)
+        runCurrent()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                (StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS + 1) + 100,
+        )
+        runCurrent()
         settleWithoutAdvancingTime()
 
         assertEquals(
