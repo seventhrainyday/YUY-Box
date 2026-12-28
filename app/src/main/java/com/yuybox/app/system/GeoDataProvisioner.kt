@@ -45,7 +45,7 @@ internal data class GeoDataMeta(
  * - 旧版本（1.0.7–1.0.14）已解压的 `.geodata-version == VERSION` 数据继续可用，
  *   升级后无需联网（保留 [VERSION]/[GEOSITE_SHA256]/[GEOIP_SHA256] 的兼容校验）。
  *
- * 仓库内 `app/src/main/assets/geodata/*.dat` 仍保留给 scripts/fetch-geodata.sh、
+ * 仓库内 `app/src/main/assets/geodata/` 下的 `.dat` 仍保留给 scripts/fetch-geodata.sh、
  * scripts/validate-kernel-configs.sh 与 JVM 单测使用，只是不进入 APK。
  */
 object GeoDataProvisioner {

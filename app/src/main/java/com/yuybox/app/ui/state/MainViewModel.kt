@@ -2020,7 +2020,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         } else {
                             PersistentLog.append(
                                 "INFO",
-                                "[UPDATE] automatic check: already on latest stable v${info.latestVersion} (current $BuildConfig.VERSION_NAME)",
+                                "[UPDATE] automatic check: already on latest stable v${info.latestVersion} (current ${BuildConfig.VERSION_NAME})",
                             )
                             state.copy(updateState = previous.copy(checking = false))
                         }
