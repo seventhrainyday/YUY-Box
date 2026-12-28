@@ -1,5 +1,13 @@
 # 更新日志
 
+## 1.0.12 (2026-12-28)
+
+- **跳板等待 5 秒/自动恢复**：`:restart` 被 CLEAR_TOP|SINGLE_TOP 复用只走 onNewIntent 未重置；未 RESUMED 发 FGS 受后台限制；50×100ms 超时才兜底；noHistory 致等待中销毁。修复：每次切核 generation 令牌 + 跳板仅 NEW_TASK 新实例置前台 + onResume 才发 ACTION_START + onNewIntent 重置重跑；Manifest 显式 standard/去 noHistory；ack 50ms×10=500ms，服务收到 ACTION_START 即 ack 立即拉 MainActivity；failed/starting/started 时 UI 不重复 connect；日志含 generation/attempt/max/elapsed。
+- **Mihomo 停机释放 2080 监听**：mihomo-jni teardown 关闭 controller 与全部代理监听（HTTP/Socks/Redir/TProxy/Mixed/ShadowSocks/VMess/TUIC/inbound/tunnel/DNS），waitTCPClosed 校验失败明确报错，goStart 校验配置端口绑定；重建 libmihomo.aar（41,181,412 bytes，SHA256 `f8dba27e585566c5406065af48b986322fcf5cd4abaf94483d356ae5f7845875`）。应用侧新增 LocalMixedPortPreflight 启动前占用检测（127.0.0.1/0.0.0.0）明确提示；保留默认 2080（不做迁移覆盖用户设置）。Go 测试 5 项通过。
+- **通知展开对比度**：总量行 textColorPrimary 13sp；meta/Chronometer/节点行 @color/yuy_notification_secondary（values #B3000000 / values-night #B3FFFFFF 70%）13sp；RemoteViews 显式应用主题色；publicVersion 脱敏不变。
+- **折叠恒两行**：TrafficSplitTracker markKnownSources(routeMode,finalTag)：GLOBAL/RULE direct 已知、DIRECT proxy=0 已知、finalTag 无效不冒充；YuyVpnService startEngine/reload 注入；available=total && directKnown && proxyKnown；首次采样 0；proxy=total-direct 钳制非负且和≤total；节点累计不注入零值。
+- **版本/验证**：1.0.12/10012；干净 clone 单测 611 项（104/176 含 1 skip/50/281）、新 AAR 构建、apksigner v2、官方解析 13 PASS/1 FAIL；真机与 1.0.11→1.0.12 覆盖安装待用户验收。
+
 ## 1.0.11 (2026-12-28)
 
 - **自动恢复超时根因修复（Mihomo→Xray 真机 8.6 秒）**：跳板 :restart 使用 SharedPreferences 读到上一轮旧值、且 :restart 未初始化 PersistentLog 导致 auto-restore 日志丢失；旧进程等 marker 1.5s 过短、abort 先放锁再写取消存在竞态、ACTION_START 异常无终态。改为 disk `files/restore-request` 原子文件（extra 仅兜底）、跳板进程初始化日志、显式 target、marker 等 4s、abort 先写 disabled 再放锁、服务 action 异常写 failed、UI 在 failed 时不再自动 connect、等待服务 ack 即拉 UI。修复后需连切三核 6 次不手动/10 秒内恢复/日志 auto-restore→started；真机待验收。

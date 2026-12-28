@@ -201,3 +201,13 @@
 - **官方解析**：13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.11.txt`；golden 6 项更新（sing-box 假 IP reject、Mihomo global mode:rule）。
 - **内容**：自动恢复 root cause（跳板 SharedPreferences 旧值/日志未初始化/1.5s/abort 竞态/ACTION_START 异常）与修复（restore-request 文件、target 显式、日志初始化、4s、ack 拉 UI、failed 不重复 connect）；DecoratedCustomViewStyle RemoteViews 折叠两行；sing-box/Mihomo FakeIP 快速拒绝 + Mihomo mode:rule direct/global + MihomoEngine global 检测；TrafficSplitTracker 双源 available/总量钳制；NodeTrafficStore 订阅 idMap 迁移；恢复旧会话 TUN 检查；LogReplayDeduplicator + XrayLogParser 级别。
 - **真机待用户验收**：ACCEPTANCE 3.13 全部项（6 次自动恢复、通知折叠/展开、FakeIP、归因、迁移/日志、1.0.10→1.0.11 覆盖安装）；`mcp__phone__android_shell` disabled，无法自动覆盖安装；**1.0.11 没有真机通过证据**。
+
+## 17. 1.0.12：跳板 5 秒、Mihomo 2080 监听、通知对比度、折叠两行（真机待验收）
+
+- **干净 clone 验证 commit**：`63c209fd14fad644c3d70c081e83a2f0e978f269`（分支 `fix/1.0.12`）；`--no-build-cache --rerun-tasks`；`BUILD SUCCESSFUL in 9m 3s`。
+- **全量单测 611 项**：core-link 104 / core-config 176（含 1 个门控 skip）/ core-backup 50 / app 281；0 failures / 0 errors / 1 skipped；日志 `clean-clone-test-build-1012.log`、`clean-clone-post-1012.txt`。
+- **Mihomo JNI 重建与 Go 测试**：`scripts/build-mihomo.sh` 在开发容器重建 `libmihomo.aar` 41,181,412 bytes（SHA256 `f8dba27e585566c5406065af48b986322fcf5cd4abaf94483d356ae5f7845875`；三 ABI `.so` 40,010,824 / 37,498,964 / 42,746,568 bytes）；`CGO_ENABLED=1 go test -tags with_gvisor,cmfa -v` 5 项全部通过（ok yuybox/mihomo-jni 0.361s）。Go 测试运行需 host gcc 与 JDK `jni.h` include。
+- **签名 Release 1.0.12 / versionCode 10012**：arm64 64,158,975 bytes（SHA256 `7f20d0dbe617b24559c6aea6298fe5106fdbe98dd656b839c283f4287e1408ad`）、armv7 64,984,521（`03b06c409486aec20f907f19195c637633fd52224d86cebf18710d4d2104be0c`）、x86_64 68,138,240（`329e4a5d18a3248356464ecf3d89ce1c4eb3846c7ab4436488e1a904d7deaa48`）；apksigner v2 通过；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.12-arm64-v8a-release.apk`。
+- **官方解析**：13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.12.txt`。
+- **内容**：自动恢复 generation/新 Activity/onResume/500ms ack/失败不重复 connect；Mihomo 关闭全部监听+waitTCPClosed+goStart 端口校验+LocalMixedPortPreflight；通知对比度主题色 70% 13sp；TrafficSplitTracker 已知模式零值两行。
+- **真机待用户验收**：ACCEPTANCE 3.14 全部；`mcp__phone__android_shell` disabled，1.0.11→1.0.12 覆盖安装未验证；**1.0.12 没有真机通过证据**。

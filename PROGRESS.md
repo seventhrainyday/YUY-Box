@@ -334,3 +334,21 @@
 - 签名 Release 1.0.11 / 10011：arm64 64,152,927（`fd104748aa089a9afc4c42ed7c6765dae052d06036dd753a947c22f4c7c9ee1f`）、armv7 64,979,597（`e8296c8342ffe1ecf553afb091d906b4258acef3fe50109127abd405c4bcd4b0`）、x86_64 68,135,020（`84d3def0e70cc50294c9bbb078e13f82b6f31b993e2e3a6d48a2ab454bf680b6`）；apksigner v2 通过；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.11-arm64-v8a-release.apk`。
 - 官方解析 13 PASS / 1 FAIL；报告 `evidence/2026-12-27/kernel-config-validate-1.0.11.txt`。
 - **真机待用户验收**：ACCEPTANCE 3.13（6 次连切自动恢复、折叠/展开通知、FakeIP 快速拒绝、归因一致性、订阅迁移/日志、1.0.10→1.0.11 覆盖安装）；`mcp__phone__android_shell` disabled，覆盖安装未验证。
+
+## 2026-12-28 1.0.12：跳板 5 秒白等、Mihomo 2080 监听、通知对比度与折叠两行（真机待验收）
+
+> 分支 `fix/1.0.12`（基于 1.0.11 提交）；干净 clone 验证代码 commit `63c209fd14fad644c3d70c081e83a2f0e978f269`；**无真机通过证据**。
+
+### 1.0.12 修复摘要
+- **自动恢复**：真机日志 `trampoline restore status=requested attempt=50`。修：generation 令牌、跳板仅 NEW_TASK 新实例置前台、onResume 才发 ACTION_START、onNewIntent 重置重跑、Manifest standard/去 noHistory、ack 50ms×10=500ms、服务收到 ACTION_START 即 ack 并拉 MainActivity、failed/starting/started 时 UI 不重复 connect、日志含 generation/attempt/max/elapsed。
+- **Mihomo 2080 释放**：mihomo-jni teardown 关闭 controller 与 HTTP/Socks/Redir/TProxy/Mixed/ShadowSocks/VMess/TUIC/inbound/tunnel/DNS 全部监听，waitTCPClosed 校验失败明确报错；goStart 校验配置端口监听；重建 libmihomo.aar（41,181,412 bytes SHA256 f8dba27e…5875）。应用侧 LocalMixedPortPreflight 启动前检测 127.0.0.1/0.0.0.0 占用并明确提示；保留默认 2080（不覆盖用户设置）。Go 5 项测试通过（CGO_ENABLED=1 gcc）。
+- **通知对比度**：总量 textColorPrimary 13sp；meta/Chronometer/节点 @color/yuy_notification_secondary 13sp（values #B3000000 / values-night #B3FFFFFF）；RemoteViews 显式应用；publicVersion 脱敏保持。
+- **折叠恒两行**：TrafficSplitTracker markKnownSources 按 routeMode/finalTag 注入已知零值边（GLOBAL/RULE direct 已知；DIRECT proxy=0 已知；finalTag 无效不冒充），startEngine/reload 注入；首次采样 0；proxy=total-direct 非负且和≤total；节点累计不注入零值。
+
+### 1.0.12 验证状态（干净 clone）
+- 全量单测 **611** 项（core-link 104 / core-config 176 含 1 skip / core-backup 50 / app 281），0 failures/errors；日志 `evidence/2026-12-27/clean-clone-test-build-1012.log`、`clean-clone-post-1012.txt`。
+- mihomo-jni Go 5 项测试通过（`CGO_ENABLED=1 go test -tags with_gvisor,cmfa -v`，ok 0.361s）。
+- 新 libmihomo.aar：41,181,412 bytes SHA256 `f8dba27e585566c5406065af48b986322fcf5cd4abaf94483d356ae5f7845875`。
+- 签名 Release 1.0.12/10012：arm64 64,158,975（`7f20d0dbe617b24559c6aea6298fe5106fdbe98dd656b839c283f4287e1408ad`）、armv7 64,984,521（`03b06c409486aec20f907f19195c637633fd52224d86cebf18710d4d2104be0c`）、x86_64 68,138,240（`329e4a5d18a3248356464ecf3d89ce1c4eb3846c7ab4436488e1a904d7deaa48`）；apksigner v2 通过；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.12-arm64-v8a-release.apk`。
+- 官方解析 13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.12.txt`。
+- **真机待用户验收**：ACCEPTANCE 3.14（6 次连切≤2s/无 attempt=50、Mihomo 2080 释放/预检、通知对比度与折叠恒两行、1.0.11→1.0.12 覆盖安装）；`mcp__phone__android_shell` disabled，覆盖安装未验证。
