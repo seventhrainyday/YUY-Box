@@ -118,7 +118,7 @@ internal object LocalListenProbe {
     private val WHITESPACE = Regex("\\s+")
 
     /**
-     * 解析 /proc/net/* 的行（表头与畸形行跳过）。纯函数。
+     * 解析 /proc/net 表 的行（表头与畸形行跳过）。纯函数。
      *
      * 列：`sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ...`
      * local_address 形如 `00000000:0820`（地址:端口，均为十六进制）。
