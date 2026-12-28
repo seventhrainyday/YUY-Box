@@ -379,14 +379,16 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                     }
                     if (vpnAppDisplays.isNotEmpty()) {
                         Spacer(Modifier.height(4.dp))
+                        val notInstalledSuffix = tr("（未安装/已卸载）", " (not installed)")
+                        val vpnAppSummary = vpnAppDisplays.take(4).joinToString(", ") { display ->
+                            if (display.app == null && installedApps != null) {
+                                display.primary + notInstalledSuffix
+                            } else {
+                                display.primary
+                            }
+                        } + if (vpnAppDisplays.size > 4) " …" else ""
                         Text(
-                            vpnAppDisplays.take(4).joinToString(", ") { display ->
-                                if (display.app == null && installedApps != null) {
-                                    display.primary + tr("（未安装/已卸载）", " (not installed)")
-                                } else {
-                                    display.primary
-                                }
-                            } + if (vpnAppDisplays.size > 4) " …" else "",
+                            vpnAppSummary,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
