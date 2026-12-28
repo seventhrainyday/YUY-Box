@@ -1,5 +1,14 @@
 # 更新日志
 
+## 1.0.13 (2026-12-28)
+
+- **通知观感/标题（仿 NekoBox）**：保留 DecoratedCustomViewStyle+RemoteViews（BigTextStyle 折叠态不能保证标题+两行速度和显式字号颜色）。折叠标题「[分组] 节点名」15sp bold 单行省略，两行速度 14sp+lineSpacingExtra 3dp，上下 padding 4dp；展开标题 16sp bold，正文/总量 14sp，行距 3dp；主文字显式 #FFFFFF、次要 #B3FFFFFF（values/values-night 同值；浅色通知栏取舍待真机确认）；新增 connectedGroupName/ActiveMeta.groupName 传递与回滚。脱敏 publicVersion/按钮/总量保持。
+- **守卫无限黑洞看门狗**：跳板 marker 改 onResume 后写（onNewIntent 重置重跑）；守卫 8s 超时自动重发 YuyVpnService ACTION_START（每 8s，最多 5 次，幂等），耗尽保持 TUN 阻断+通知，绝不自动放行直连；新引擎接管/停止/onRevoke 取消看门狗；`EngineSwitchGuardPolicy` 新策略与测试。
+- **reload 增量端口预检**：`LocalMixedPortPreflight.reloadFailureMessage(old,new)` 仅新旧监听不重合时查新端口（改端口/localMixed false→true/lanShare 变化）；失败回滚 active/模式、旧配置继续运行并明确报错；同端口不误报。Mihomo Go 侧 `goStart` 用真实 `net.Listen` bind 探测（失败关 dup TUN 并返回错误），启动后 listener registry+TCP 校验；`MihomoEngine` reload 失败保留旧会话。重建 libmihomo.aar（41,188,210 bytes，SHA256 `9c837b26e0e3e7dda903be6e8ce8a6e205693c4b14b84135b4fe3c1887b12fb6`）。
+- **通知归因自检**：规则模式总流量>0、direct 恒 0 持续 30s 且至少 3 次采样 → available=false 只显示总速度并 WARN（5 分钟限频）；direct 后续上报恢复；global/direct 不降级；不影响节点累计。
+- **日志**：Xray `failed to process outbound` 提升 WARN（不降已有 WARN+）；ANSI 剥离（CSI/SGR/256/真彩/OSC/8-bit）接入 ConfigRedactor/LogRedactor、PersistentLog 落盘与导出、ServiceState 入库、LogReplayDeduplicator 解析前。
+- **版本/验证**：1.0.13/10013；干净 clone 单测 643 项（104/177 含 1 skip/50/312）；Go 测试通过；签名 Release 三 ABI、apksigner v2、官方解析 13 PASS/1 FAIL；真机与 1.0.12→1.0.13 覆盖安装待验收。
+
 ## 1.0.12 (2026-12-28)
 
 - **跳板等待 5 秒/自动恢复**：`:restart` 被 CLEAR_TOP|SINGLE_TOP 复用只走 onNewIntent 未重置；未 RESUMED 发 FGS 受后台限制；50×100ms 超时才兜底；noHistory 致等待中销毁。修复：每次切核 generation 令牌 + 跳板仅 NEW_TASK 新实例置前台 + onResume 才发 ACTION_START + onNewIntent 重置重跑；Manifest 显式 standard/去 noHistory；ack 50ms×10=500ms，服务收到 ACTION_START 即 ack 立即拉 MainActivity；failed/starting/started 时 UI 不重复 connect；日志含 generation/attempt/max/elapsed。

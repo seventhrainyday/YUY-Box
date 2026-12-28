@@ -211,3 +211,13 @@
 - **官方解析**：13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.12.txt`。
 - **内容**：自动恢复 generation/新 Activity/onResume/500ms ack/失败不重复 connect；Mihomo 关闭全部监听+waitTCPClosed+goStart 端口校验+LocalMixedPortPreflight；通知对比度主题色 70% 13sp；TrafficSplitTracker 已知模式零值两行。
 - **真机待用户验收**：ACCEPTANCE 3.14 全部；`mcp__phone__android_shell` disabled，1.0.11→1.0.12 覆盖安装未验证；**1.0.12 没有真机通过证据**。
+
+## 18. 1.0.13：通知观感、守卫看门狗、reload 端口预检、归因自检、日志（真机待验收）
+
+- **干净 clone 验证 commit**：`11d32cac29d1256b00f6357908d8423e63c4b263`（分支 `fix/1.0.13`）；`--no-build-cache --rerun-tasks`；`BUILD SUCCESSFUL in 9m 6s`。
+- **全量单测 643 项**：core-link 104 / core-config 177（含 1 个门控 skip）/ core-backup 50 / app 312；0 failures / 0 errors / 1 skipped；日志 `clean-clone-test-build-1013.log`、`clean-clone-post-1013.txt`。
+- **Mihomo AAR 重建/Go 测试**：`libmihomo.aar` 41,188,210 bytes SHA256 `9c837b26e0e3e7dda903be6e8ce8a6e205693c4b14b84135b4fe3c1887b12fb6`；Go 测试全通过（CGO_ENABLED=1 gcc，ok yuybox/mihomo-jni 0.160s）。
+- **签名 Release 1.0.13 / versionCode 10013**：arm64 64,165,747 bytes（SHA256 `1a787ca1ab410166c9aab4a4be6ea686df8cb17b31a8d2e3b8f30f82157b500b`）、armv7 64,992,021（`548a6cfef6daa08023ee3e058e23d8b83474c6f0f1c135ff6810901a589070e0`）、x86_64 68,143,788（`2e3219e9673846c80f40b6b4cc65b749321f0150e91e01931be0a0cedbb08b7a`）；apksigner v2 通过；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.13-arm64-v8a-release.apk`。
+- **官方解析**：13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.13.txt`。
+- **内容**：通知标题/字号/颜色/padding/组名；守卫 marker onResume+watchdog 重试；reload 增量端口预检+Mihomo 真 bind 探测；规则模式归因自检降级；Xray 出站失败 WARN/ANSI 剥离。
+- **真机待用户验收**：ACCEPTANCE 3.15 全部；`mcp__phone__android_shell` disabled，1.0.12→1.0.13 覆盖安装未验证；**1.0.13 没有真机通过证据**。

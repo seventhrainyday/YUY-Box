@@ -14,14 +14,14 @@
 >
 > **状态取值**：`未实测`（默认） / `通过` / `部分` / `失败` / `环境限制`
 >
-> **当前结论（2026-12-28，1.0.12）**：1.0.11 真机日志显示跳板等待 5 秒（restore status=requested attempt=50 后才恢复）、Mihomo 停机未释放 2080、通知展开次要文字对比度不足、全局/直连折叠仍一行；1.0.12 已分别修复（generation/新实例/onResume/500ms ack、Mihomo 监听关闭+端口预检+重建 AAR、主题色 70% 13sp、已知模式零值两行）。1.0.12 代码/单测（611）/签名构建已由干净 clone 验证（见 1.1）；**1.0.12 所有真机项与覆盖安装 1.0.11→1.0.12 均未执行，保持 `待用户真机验收`**（3.14）。
+> **当前结论（2026-12-28，1.0.13）**：1.0.12 真机/审计残留：通知折叠两行无标题又小又暗、跳板未 resume 写 marker 可能致守卫无限黑洞、reload 改端口绕过预检、规则模式归因预置 known 后 direct 静默失效会错数、Xray 出站失败标 info、导出含 ANSI。1.0.13 已分别修复；干净 clone 单测 643 项、重建 libmihomo.aar、Go 测试通过、签名构建已验证（见 1.1）；**1.0.13 所有真机项与覆盖安装 1.0.12→1.0.13 均未执行，保持 `待用户真机验收`**（3.15）。
 
 ## 1. 基线、构建与运行入口
 
 | 项目 | 值 / 命令 |
 |---|---|
 | 钉版内核 | sing-box `1.14.11`、Mihomo `v1.19.0`、Xray `v26.9.30` |
-| 当前工作树 | 分支 `fix/1.0.12`；干净 clone 验证代码 commit `63c209fd14fad644c3d70c081e83a2f0e978f269`（其后仅文档提交，HEAD 以 `git log` 为准）；构建/测试只在开发主机 `yuybox-dev` 容器执行，手机 proot 不构建；**干净 clone 已运行全量 Gradle 单测/构建（见 1.1）** |
+| 当前工作树 | 分支 `fix/1.0.13`；干净 clone 验证代码 commit `11d32cac29d1256b00f6357908d8423e63c4b263`（其后仅文档提交，HEAD 以 `git log` 为准）；构建/测试只在开发主机 `yuybox-dev` 容器执行，手机 proot 不构建；**干净 clone 已运行全量 Gradle 单测/构建（见 1.1）** |
 | 单元测试（全量） | `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` |
 | Debug 构建 | `./gradlew :app:assembleDebug` |
 | 三内核 golden 测试 | `./gradlew :core-config:test --tests '*EngineGoldenTest*' --tests '*EngineSelectionTest*'` |
@@ -40,13 +40,13 @@
 | 验证项 | 结果 | 边界 |
 |---|---|---|
 | A/B/C/D/E/F/H 合并 | 历史（1.0.7 前）已合入 main；Mihomo/Xray 生成器、三内核引擎、矩阵校验、打包/CI 已合并；1.0.8 修复在本分支 | 不代表真机数据面 |
-| 单元测试 + Debug 构建 | **1.0.12 干净 clone（commit `63c209f`，`--no-build-cache --rerun-tasks`）全量单测 611 项通过**（core-link 104 / core-config 176 含 1 个门控 skip / core-backup 50 / app 281；0 failures/errors）；原始日志 `evidence/2026-12-27/clean-clone-test-build-1012.log`；另 mihomo-jni Go 5 项测试通过 | 仅证明代码/单测/编译；含 RestoreHandoff/TrafficSplit/LocalMixedPortPreflight/通知布局/日志测试；不代表真机 |
+| 单元测试 + Debug 构建 | **1.0.13 干净 clone（commit `11d32ca`，`--no-build-cache --rerun-tasks`）全量单测 643 项通过**（core-link 104 / core-config 177 含 1 个门控 skip / core-backup 50 / app 312；0 failures/errors）；原始日志 `evidence/2026-12-27/clean-clone-test-build-1013.log`；mihomo-jni Go 测试全部通过 | 仅证明代码/单测/编译；含通知布局/守卫 watchdog/端口预检/归因自检/日志 ANSI 测试；不代表真机 |
 | 1.0.8 历史干净 clone | 1.0.8 commit d97c43a：全量单测 526 项（104/173 含 1 skip/50/199）；日志 `clean-clone-test-build-108.log` | 历史证据；1.0.9 为 540、1.0.10 为 545 |
 | 三内核 golden | **1.0.9 已在干净 clone（commit aca2d9f）重跑并通过**（1.0.8 commit d97c43a 亦已重跑）：已生成 `golden/singbox/chain-two-hop.json`、`golden/mihomo/chain-two-hop.yaml`、`golden/mihomo/clash-import-ruleset.yaml`、`golden/xray/chain-two-hop.json`、`golden/xray/xhttp-vless-encryption.json`、`golden/xray/fakeip-dns.json`、`golden/{singbox,mihomo,xray}/bypass-cn.*`、`golden/mihomo/global-mode.yaml`；`EngineGoldenTest` 与 `ConfigGeneratorTest.golden*` 在干净 clone 通过；1.0.9 官方解析见下 | 配置结构/golden 证据，不是连通性；1.0.8/1.0.9 均已重新 golden/官方解析（13 PASS/1 FAIL，唯一 FAIL 为旧 multi-protocol 缺 cronet） |
 | 三 ABI 内核 AAR | **历史构建（1.0.6/1.0.7）**：`libbox.aar` 85,780,246 bytes；`libmihomo.aar` 41,172,108 bytes（SHA256 `6cd6b8c727110c80e1ec238763506564875205fd0fc61f30f6a8b5bfaf8cb915`；三 ABI `.so` 40,000,360 / 37,486,852 / 42,734,952 bytes，1.0.6 TUN fd dup 修复后重建）；`libxray.aar` 37,992,987 bytes（SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三 ABI `.so` 35,873,200 / 34,720,576 / 38,287,376 bytes） | 历史构建证据；不证明运行可用；**1.0.8 沿用既有三内核 AAR（未重新构建）** |
 | Debug 分包 APK | **历史构建（1.0.6/1.0.7）**：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so` | 历史构建/打包证据；未安装真机；**1.0.8 未单独构建 Debug APK，1.0.8 签名 Release 见本表下一行** |
-| 签名 Release 分包 APK | **当前 1.0.12 / versionCode 10012（干净 clone commit `63c209f` 重建，使用重建 libmihomo.aar）**：arm64-v8a 64,158,975 bytes（SHA256 `7f20d0dbe617b24559c6aea6298fe5106fdbe98dd656b839c283f4287e1408ad`）、armeabi-v7a 64,984,521 bytes（`03b06c409486aec20f907f19195c637633fd52224d86cebf18710d4d2104be0c`）、x86_64 68,138,240 bytes（`329e4a5d18a3248356464ecf3d89ce1c4eb3846c7ab4436488e1a904d7deaa48`）；apksigner v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 已复制手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.12-arm64-v8a-release.apk`；历史 1.0.8~1.0.11 包仍在手机存储 | 构建/签名证据；**1.0.12 未真机安装/复测，覆盖安装 1.0.11→1.0.12 未验证**；1.0.6~1.0.12 仅同签名、versionCode 递增 |
-| 官方二进制配置解析（开发容器，非真机） | **1.0.12 已在干净 clone 重跑**：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；`sing-box check` 对 `chain-two-hop.json`、`bypass-cn.json`、`vless-reality-rule.json` 等通过；`xray run -test` 对 `chain-two-hop.json`、`xhttp-vless-encryption.json`、`fakeip-dns.json`、`bypass-cn.json` 均 `Configuration OK`；Mihomo 4 个 golden 均 `test is successful`；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境问题）。报告 `evidence/2026-12-27/kernel-config-validate-1.0.12.txt`，原始日志 `clean-clone-test-build-1012.log`；1.0.8~1.0.11 报告保留 | 配置能被官方二进制解析；**不是连通性/真机通过**；1.0.8~1.0.12 均已重跑 |
+| 签名 Release 分包 APK | **当前 1.0.13 / versionCode 10013（干净 clone commit `11d32ca` 重建，使用重建 libmihomo.aar）**：arm64-v8a 64,165,747 bytes（SHA256 `1a787ca1ab410166c9aab4a4be6ea686df8cb17b31a8d2e3b8f30f82157b500b`）、armeabi-v7a 64,992,021 bytes（`548a6cfef6daa08023ee3e058e23d8b83474c6f0f1c135ff6810901a589070e0`）、x86_64 68,143,788 bytes（`2e3219e9673846c80f40b6b4cc65b749321f0150e91e01931be0a0cedbb08b7a`）；apksigner v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 已复制手机 `/sdcard/Download/DSH-Go/YUY-Box-1.0.13-arm64-v8a-release.apk`；历史 1.0.8~1.0.12 包仍在手机存储 | 构建/签名证据；**1.0.13 未真机安装/复测，覆盖安装 1.0.12→1.0.13 未验证**；1.0.6~1.0.13 仅同签名、versionCode 递增 |
+| 官方二进制配置解析（开发容器，非真机） | **1.0.13 已在干净 clone 重跑**：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；`sing-box check` 对 `chain-two-hop.json`、`bypass-cn.json`、`vless-reality-rule.json` 等通过；`xray run -test` 对 `chain-two-hop.json`、`xhttp-vless-encryption.json`、`fakeip-dns.json`、`bypass-cn.json` 均 `Configuration OK`；Mihomo 4 个 golden 均 `test is successful`；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境问题）。报告 `evidence/2026-12-27/kernel-config-validate-1.0.13.txt`，原始日志 `clean-clone-test-build-1013.log`；1.0.8~1.0.12 报告保留 | 配置能被官方二进制解析；**不是连通性/真机通过**；1.0.8~1.0.13 均已重跑 |
 | 真机数据面 | **未执行** | 阻塞原因见第 5 节；下表所有真机条目保持 `未实测` |
 
 ## 2. 证据要求（所有条目通用）
@@ -395,6 +395,19 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | MP-1012 | Mihomo 释放 2080/端口预检 | 三核各启停一次后立刻 bind 2080 成功（或开 NekoBox 成功）；若 2080 被占用则启动失败并明确提示端口/占用方/处理建议，不静默；Mihomo stop 错误上抛 | 待用户真机验收 |
 | NT-1012 | 通知对比度/折叠两行 | 锁屏+下拉、浅色+深色四组合：总量 textColorPrimary 13sp，meta/Chronometer/节点 70% 主题色 13sp；折叠恒两行代理/直连（global/direct/rule 仅一侧有流量时另一侧 0）；publicVersion 脱敏 | 待用户真机验收 |
 | UP-1012 | 1.0.11→1.0.12 覆盖安装 | 从已安装 1.0.11 同签名覆盖安装 1.0.12（versionCode 10012），旧数据/节点/设置/应用锁/节点累计流量保留、启动正常、可连接 | 待用户真机验收 |
+
+### 3.15 1.0.13 用户真机验收清单（全部 `待用户真机验收`，不得写成通过）
+
+> **本节不是通过记录**。`mcp__phone__android_shell` disabled，无法自动覆盖安装；1.0.13 重点真机项待用户截图/复测。
+
+| item-id | 项目 | 步骤/期望 | 状态 |
+|---|---|---|---|
+| NT-1013 | 通知折叠加标题/对比度 | 锁屏+下拉各一张真机截图（深色+浅色）：折叠「[分组] 节点名」15sp bold + 两行速度 14sp/3dp/padding 4dp 不裁剪；展开标题16sp/正文总量14sp；#FFFFFF/#B3FFFFFF；按钮/总量/脱敏不变；被裁先降行距/padding，正文不降回13sp | 待用户真机验收 |
+| GD-1013 | 守卫无限黑洞与看门狗 | 切内核后立即锁屏（跳板未 resume）：旧进程不自杀/解锁恢复；守卫 8s 超时自动重发 ACTION_START 每 8s 最多 5 次，耗尽保持阻断+通知；绝不自动放行直连；新引擎接管取消看门狗 | 待用户真机验收 |
+| RP-1013 | reload 端口预检 | 运行中改 localSocksPort 到占用端口：reload 拒绝、错误明确、旧配置/隧道继续运行；改空闲端口成功；localMixed 开关/lanShare 变化预检；Mihomo 真实 bind 失败上抛 | 待用户真机验收 |
+| AT-1013 | 归因自检 | 规则模式运行>30s、总流量>0 且 direct 恒 0：降级一行总速度并打 WARN（限频）；direct 有数据后恢复两行；global/direct 仍两行 | 待用户真机验收 |
+| LG-1013 | 日志级别/ANSI | Xray 出站失败显示 WARN，普通 Info/Debug 不变；导出日志无 ESC 彩色码、中文/换行/脱敏正常 | 待用户真机验收 |
+| UP-1013 | 1.0.12→1.0.13 覆盖安装 | 从已安装 1.0.12 同签名覆盖安装 1.0.13（versionCode 10013），旧数据/节点/设置/应用锁/节点累计流量保留、启动正常、可连接 | 待用户真机验收 |
 
 ## 4. 补充验证（不能替代真机实测）
 

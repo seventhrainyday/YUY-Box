@@ -352,3 +352,21 @@
 - 签名 Release 1.0.12/10012：arm64 64,158,975（`7f20d0dbe617b24559c6aea6298fe5106fdbe98dd656b839c283f4287e1408ad`）、armv7 64,984,521（`03b06c409486aec20f907f19195c637633fd52224d86cebf18710d4d2104be0c`）、x86_64 68,138,240（`329e4a5d18a3248356464ecf3d89ce1c4eb3846c7ab4436488e1a904d7deaa48`）；apksigner v2 通过；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.12-arm64-v8a-release.apk`。
 - 官方解析 13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.12.txt`。
 - **真机待用户验收**：ACCEPTANCE 3.14（6 次连切≤2s/无 attempt=50、Mihomo 2080 释放/预检、通知对比度与折叠恒两行、1.0.11→1.0.12 覆盖安装）；`mcp__phone__android_shell` disabled，覆盖安装未验证。
+
+## 2026-12-28 1.0.13：通知观感、守卫看门狗、reload 端口预检、归因自检、日志（真机待验收）
+
+> 分支 `fix/1.0.13`；干净 clone 验证代码 commit `11d32cac29d1256b00f6357908d8423e63c4b263`；**无真机通过证据**。
+
+### 1.0.13 修复摘要（并行子代理）
+- 通知：保留 DecoratedCustomViewStyle+RemoteViews；折叠标题「[分组] 节点名」15sp bold + 两行速度 14sp/3dp/padding4；展开标题16sp/正文总量14sp；主#FFFFFF/次#B3FFFFFF（values/values-night 同值，浅色底取舍待真机）；connectedGroupName/ActiveMeta.groupName 传递与回滚；publicVersion/按钮/总量保持。
+- 守卫：跳板 marker 改 onResume 后写（onNewIntent 重置）；守卫 8s 超时自动重发 ACTION_START 每 8s 最多5次，耗尽保持阻断+通知；绝不自动停止守卫/直连；新引擎接管取消。
+- reload 端口：LocalMixedPortPreflight.reloadFailureMessage 增量检查；失败拒绝 reload、旧配置继续；Mihomo Go 真 bind 探测/启动后校验；重建 libmihomo.aar（41,188,210 bytes SHA256 9c837b26…2fb6）。
+- 归因：RULE 总流量>0/direct恒0 30s+3采样降级一行+WARN 5min限频；direct恢复；global/direct 不降级。
+- 日志：Xray 出站失败提升 WARN；ANSI 剥离覆盖落盘/入库/导出/去重解析前。
+
+### 1.0.13 验证状态（干净 clone）
+- 单测 **643** 项（core-link 104 / core-config 177 含 1 skip / core-backup 50 / app 312），0 failures/errors；日志 `evidence/2026-12-27/clean-clone-test-build-1013.log`、`clean-clone-post-1013.txt`。
+- mihomo-jni Go 测试全部通过（CGO_ENABLED=1 gcc，ok 0.160s）；新 libmihomo.aar 41,188,210 bytes SHA256 `9c837b26e0e3e7dda903be6e8ce8a6e205693c4b14b84135b4fe3c1887b12fb6`。
+- 签名 Release 1.0.13/10013：arm64 64,165,747（`1a787ca1ab410166c9aab4a4be6ea686df8cb17b31a8d2e3b8f30f82157b500b`）、armv7 64,992,021（`548a6cfef6daa08023ee3e058e23d8b83474c6f0f1c135ff6810901a589070e0`）、x86_64 68,143,788（`2e3219e9673846c80f40b6b4cc65b749321f0150e91e01931be0a0cedbb08b7a`）；apksigner v2 通过；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.13-arm64-v8a-release.apk`。
+- 官方解析 13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.13.txt`。
+- **真机待用户验收**：ACCEPTANCE 3.15（通知三行截图/切内核立即锁屏/运行中改占用端口/归因自检/日志/1.0.12→1.0.13 覆盖安装）；`mcp__phone__android_shell` disabled，覆盖安装未验证。
