@@ -2,6 +2,8 @@ package com.yuybox.app.service
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -68,8 +70,10 @@ class SessionConcurrencyIntegrationTest {
     private class FakeSession(
         val generation: SessionGeneration = SessionGeneration(1L),
         private val reloadScope: CoroutineScope? = null,
+        private val cleanupScope: CoroutineScope? = null,
+        nowMs: () -> Long = { System.currentTimeMillis() },
     ) : SessionStopFlow.Effects {
-        val queue = SessionControlQueue()
+        val queue = SessionControlQueue(nowMs = nowMs)
         val stopFlow = SessionStopFlow(generation, this)
         /** 与生产代码 YuyVpnService.sessionMutex 等价的串行锁（stopFlow 与 reload 必须共用）。 */
         val sessionMutex = Mutex()
@@ -125,6 +129,25 @@ class SessionConcurrencyIntegrationTest {
         var stopLockTimeouts = 0
         /** 1.0.16 第七轮：START 等 sessionMutex 超时次数（有界等待，不能无限楔死）。 */
         var startLockTimeouts = 0
+        /** 1.0.16 第八轮：旧代次停止超时被忽略次数（不得清新会话 flags/状态）。 */
+        var staleStopTimeouts = 0
+        /** 1.0.16 第八轮：START 等锁超时但健康 STARTED 被保留的次数（不得误写 FAILED）。 */
+        var healthyStartTimeouts = 0
+        /** 1.0.16 第八轮：停止超时后安排/跳过/执行延迟清理的次数。 */
+        var delayedCleanupScheduled = 0
+        var delayedCleanupSkips = 0
+        var delayedCleanupRuns = 0
+        /** 1.0.16 第八轮：延迟清理等锁失败次数（有界重试，不能一次失败就永久残留）。 */
+        var delayedCleanupLockFailures = 0
+        var delayedCleanupExhausted = 0
+        /** 1.0.16 第八轮 (d)：START/RELOAD/CYCLE 排队超时出队次数与健康会话被保留次数。 */
+        var queuedCommandTimeouts = 0
+        var queuedCommandHealthyPreserved = 0
+        /** 1.0.16 第八轮 (a)：新会话接受序号（对应 YuyVpnService.sessionAcceptSeq）。 */
+        private var acceptSeq = 0L
+        fun acceptSeqForTest(): Long = acceptSeq
+        fun acceptNewSessionForTest() { acceptSeq++ }
+        private var delayedCleanupJob: Job? = null
 
         // --- 控制面状态（对应 YuyVpnService 字段；命名避开 Effects 的 isStopInProgress()/setStopping()）---
         var stopInProgressFlag = false
@@ -219,6 +242,83 @@ class SessionConcurrencyIntegrationTest {
 
         suspend fun consumeLoop() = queue.consume { handle(it) }
 
+        private fun onQueuedCommandExpired(command: SessionControlCommand, waitedMs: Long) {
+            queuedCommandTimeouts++
+            when (command) {
+                is SessionControlCommand.Stop -> onStopTimeout(command, waitedMs)
+                is SessionControlCommand.Start -> {
+                    if (command.requestGeneration != generation.current()) return
+                    onStartTimeout(command.source, waitedMs)
+                }
+                is SessionControlCommand.Reload -> {
+                    if (command.requestGeneration != generation.current()) return
+                    onNonStartTimeout(command.source, waitedMs)
+                }
+                is SessionControlCommand.CycleMode -> {
+                    if (command.requestGeneration != generation.current()) return
+                    onNonStartTimeout(command.source, waitedMs)
+                }
+            }
+        }
+
+        /** 单测入口：模拟消费者取到已超过排队上限的命令（与看门狗 [onQueuedCommandExpired] 同一语义）。 */
+        fun onQueuedCommandExpiredForTest(command: SessionControlCommand, waitedMs: Long) =
+            onQueuedCommandExpired(command, waitedMs)
+
+        private fun onNonStartTimeout(source: String, waitedMs: Long) {
+            val healthy = StartLockWaitPolicy.isHealthyStarted(
+                status = status,
+                hasEngine = currentEngine != null,
+                serviceMode = com.yuybox.core.model.ServiceMode.VPN,
+                tunEstablished = tunOpen,
+                guardBlocking = guardBlocking,
+            )
+            if (healthy) {
+                queuedCommandHealthyPreserved++
+                logs += StartLockWaitPolicy.preservedHealthySessionMessage(source, waitedMs)
+                return
+            }
+            error = ControlQueuePolicy.queueWaitExpiredMessage(source, waitedMs)
+        }
+
+        private fun onStopTimeout(command: SessionControlCommand.Stop, waitMs: Long) {
+            val staleReason = stopCommandStaleReason(command)
+            if (staleReason != null) {
+                logs += "stale stop wait timeout ignored: $staleReason"
+                return
+            }
+            val timeoutGeneration = command.stopGeneration ?: generation.next()
+            if (!StopTimeoutPolicy.shouldClearBlockingFlags(timeoutGeneration, generation.current())) {
+                staleStopTimeouts++
+                logs += StopTimeoutPolicy.staleMessage(command.source, timeoutGeneration, generation.current())
+                return
+            }
+            if (StopLockWaitPolicy.CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT) {
+                stopInProgressFlag = false
+                stoppingFlag = false
+            }
+            status = StopLockWaitPolicy.timeoutStatus()
+            error = StopLockWaitPolicy.timeoutMessage(command.source, waitMs)
+            scheduleDelayedStopCleanup(command, timeoutGeneration)
+        }
+
+        private fun onStartTimeout(source: String, waitMs: Long) {
+            val healthy = StartLockWaitPolicy.isHealthyStarted(
+                status = status,
+                hasEngine = currentEngine != null,
+                serviceMode = com.yuybox.core.model.ServiceMode.VPN,
+                tunEstablished = tunOpen,
+                guardBlocking = guardBlocking,
+            )
+            if (!StartLockWaitPolicy.shouldWriteFailure(healthy)) {
+                healthyStartTimeouts++
+                logs += StartLockWaitPolicy.preservedMessage(source, waitMs)
+                return
+            }
+            status = StartLockWaitPolicy.terminalStatus(healthyStarted = false)
+            error = StopLockWaitPolicy.startLockTimeoutMessage(source, waitMs)
+        }
+
         private suspend fun handle(command: SessionControlCommand) {
             when (command) {
                 is SessionControlCommand.Start -> handleStart(command)
@@ -263,15 +363,29 @@ class SessionConcurrencyIntegrationTest {
             // 对应 YuyVpnService.stopEverything：等 sessionMutex 有上限。
             if (!StopLockWaitPolicy.acquireWithin(sessionMutex)) {
                 stopLockTimeouts++
-                // 对应生产超时分支：StopRequested 尚未推进 generation 时补一次，写 FAILED + 错误，
-                // 1.0.16 第七轮：并清掉 stopInProgress/stopping 卡死标志（下一次 START 才可能被接受）。
-                if (command.stopGeneration == null) generation.next()
+                // 1.0.16 第八轮 (a)：只有当前代次才清 flags/写状态；旧代次超时只记日志，不碰新会话。
+                val timeoutGeneration =
+                    if (command.stopGeneration == null) generation.next() else command.stopGeneration
+                if (!StopTimeoutPolicy.shouldClearBlockingFlags(timeoutGeneration, generation.current()) ||
+                    !StopTimeoutPolicy.shouldClearBlockingFlagsWithAcceptSeq(
+                        timeoutGeneration,
+                        generation.current(),
+                        command.acceptSeqAtSubmit,
+                        acceptSeq,
+                    )
+                ) {
+                    staleStopTimeouts++
+                    logs += StopTimeoutPolicy.staleMessage(command.source, timeoutGeneration, generation.current())
+                    return false
+                }
                 if (StopLockWaitPolicy.CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT) {
                     stopInProgressFlag = false
                     stoppingFlag = false
                 }
                 status = StopLockWaitPolicy.timeoutStatus()
                 error = StopLockWaitPolicy.timeoutMessage(command.source)
+                // 1.0.16 第八轮 (b)：不能只恢复状态，安排延迟清理真正停引擎/TUN/守卫。
+                scheduleDelayedStopCleanup(command, timeoutGeneration)
                 return false
             }
             try {
@@ -294,6 +408,79 @@ class SessionConcurrencyIntegrationTest {
                 return handled
             } finally {
                 sessionMutex.unlock()
+            }
+        }
+
+        /**
+         * 对应 YuyVpnService.scheduleStopTimeoutCleanup：停止超时后延迟真正停引擎/TUN/守卫；
+         * 新会话已健康 STARTED 或代次已前进时跳过（绝不停掉新会话）。
+         */
+        private fun scheduleDelayedStopCleanup(command: SessionControlCommand.Stop, timeoutGeneration: Long) {
+            val scope = cleanupScope ?: return
+            delayedCleanupScheduled++
+            delayedCleanupJob = scope.launch {
+                delay(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS)
+                repeat(StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS) { attempt ->
+                    if (!StopTimeoutRecoveryPolicy.shouldRunCleanup(timeoutGeneration, generation.current())) {
+                        delayedCleanupSkips++
+                        return@launch
+                    }
+                    if (StartLockWaitPolicy.isHealthyStarted(
+                            status = status,
+                            hasEngine = currentEngine != null,
+                            serviceMode = com.yuybox.core.model.ServiceMode.VPN,
+                            tunEstablished = tunOpen,
+                            guardBlocking = guardBlocking,
+                        )
+                    ) {
+                        delayedCleanupSkips++
+                        return@launch
+                    }
+                    if (!StopTimeoutRecoveryPolicy.hasResidual(
+                            enginePresent = currentEngine != null || engineRunning,
+                            tunPresent = tunOpen,
+                            guardBlocking = guardBlocking,
+                            guardAlive = guardAlive,
+                        )
+                    ) {
+                        return@launch
+                    }
+                    if (!StopLockWaitPolicy.acquireWithin(sessionMutex, StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS)) {
+                        delayedCleanupLockFailures++
+                        if (attempt < StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS - 1) {
+                            delay(StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS)
+                        }
+                        return@repeat
+                    }
+                    try {
+                        if (!StopTimeoutRecoveryPolicy.shouldRunCleanup(timeoutGeneration, generation.current()) ||
+                            StopTimeoutRecoveryPolicy.mustSkipHealthyStarted(
+                                status,
+                                currentEngine != null,
+                                stopInProgressFlag,
+                            )
+                        ) {
+                            delayedCleanupSkips++
+                            return@launch
+                        }
+                        delayedCleanupRuns++
+                        stopFlow.run(
+                            stopGeneration = timeoutGeneration,
+                            userStop = StopIntentPolicy.effectiveUserStop(command.userStop, userStopMarker),
+                            stopSelf = true,
+                            stopStartId = command.stopStartId,
+                        )
+                        return@launch
+                    } finally {
+                        sessionMutex.unlock()
+                    }
+                }
+                delayedCleanupExhausted++
+                status = ConnectionStatus.FAILED
+                error = StopTimeoutRecoveryPolicy.exhaustedMessage(
+                    command.source,
+                    StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS,
+                )
             }
         }
 
@@ -329,28 +516,55 @@ class SessionConcurrencyIntegrationTest {
 
         /**
          * 对应 YuyVpnService.onDestroy 的普通销毁（无 drained STOP）路径：
-         * engine.stop 抛错绝不能写 STOPPED，必须 FAILED + 错误并保留收尾入口（engineStopConfirmed=false）。
+         * 1.0.16 第八轮：engine.stop 有界；失败/超时后不得关闭 TUN（无直连窗口）；
+         * 只有「守卫实测消失 + 引擎确认停止」才允许 STOPPED，否则 FAILED + 保留收尾入口。
          */
-        fun destroyPlain(engineStopThrows: Boolean = false) {
-            var ok = true
-            var reason: String? = null
+        fun destroyPlain(engineStopThrows: Boolean = false, engineStopTimesOut: Boolean = false) {
+            var outcome = SessionDestroyEngineStopPolicy.EngineStopOutcome.STOPPED
             if (currentEngine != null) {
                 engineStopCalls++
-                if (engineStopThrows) {
-                    ok = false
-                    reason = "IllegalStateException: engine.stop failed"
-                    engineRunning = true
-                } else {
-                    engineRunning = false
+                when {
+                    engineStopTimesOut -> {
+                        outcome = SessionDestroyEngineStopPolicy.EngineStopOutcome.TIMED_OUT
+                        engineRunning = true
+                    }
+                    engineStopThrows -> {
+                        outcome = SessionDestroyEngineStopPolicy.EngineStopOutcome.FAILED
+                        engineRunning = true
+                    }
+                    else -> engineRunning = false
                 }
             }
             currentEngine = null
+            val ok = SessionDestroyEngineStopPolicy.stopConfirmed(outcome)
             engineStopConfirmed = ok
-            if (SessionDestroyEngineStopPolicy.keepsFinalizeEntry(ok)) {
-                status = SessionDestroyEngineStopPolicy.terminalStatus(status, engineStopOk = false)
-                error = SessionDestroyEngineStopPolicy.engineStopFailedMessage(reason)
+            // 1.0.16 第八轮：engine.stop 未确认停止且守卫未阻断时绝不关闭 TUN（关 TUN = 直连窗口）。
+            if (SessionDestroyEngineStopPolicy.shouldCloseTun(ok, guardBlocking)) {
+                if (tunOpen) {
+                    tunCloseCalls++
+                    tunOpen = false
+                }
+            }
+            val guardConfirmed = GuardStopConfirmPolicy.confirmed(guardBlocking, guardAlive)
+            if (SessionDestroyEngineStopPolicy.keepsFinalizeEntry(ok, guardConfirmed)) {
+                status = SessionDestroyEngineStopPolicy.terminalStatus(
+                    status,
+                    engineStopOk = ok,
+                    guardConfirmed = guardConfirmed,
+                )
+                error = if (!ok) {
+                    SessionDestroyEngineStopPolicy.engineStopFailedMessage(
+                        if (outcome == SessionDestroyEngineStopPolicy.EngineStopOutcome.TIMED_OUT) {
+                            SessionDestroyEngineStopPolicy.engineStopTimeoutReason()
+                        } else {
+                            "IllegalStateException: engine.stop failed"
+                        },
+                    )
+                } else {
+                    SessionDestroyEngineStopPolicy.guardStillPresentMessage(guardBlocking, guardAlive)
+                }
             } else if (status != ConnectionStatus.FAILED) {
-                status = SessionDestroyEngineStopPolicy.terminalStatus(status, engineStopOk = true)
+                status = SessionDestroyEngineStopPolicy.terminalStatus(status, engineStopOk = true, guardConfirmed = true)
             }
         }
 
@@ -392,7 +606,23 @@ class SessionConcurrencyIntegrationTest {
             // 对应 YuyVpnService.launchSession（1.0.16 第七轮）：START 等 sessionMutex 有上限。
             if (!StopLockWaitPolicy.acquireWithin(sessionMutex, StopLockWaitPolicy.START_LOCK_WAIT_MS)) {
                 startLockTimeouts++
-                status = StopLockWaitPolicy.timeoutStatus()
+                // 1.0.16 第八轮 (c)：健康 STARTED 会话不得被 START 等锁超时误写 FAILED。
+                val healthy = StartLockWaitPolicy.isHealthyStarted(
+                    status = status,
+                    hasEngine = currentEngine != null,
+                    serviceMode = com.yuybox.core.model.ServiceMode.VPN,
+                    tunEstablished = tunOpen,
+                    guardBlocking = guardBlocking,
+                )
+                if (!StartLockWaitPolicy.shouldWriteFailure(healthy)) {
+                    healthyStartTimeouts++
+                    logs += StartLockWaitPolicy.preservedMessage(
+                        command.source,
+                        StopLockWaitPolicy.START_LOCK_WAIT_MS,
+                    )
+                    return
+                }
+                status = StartLockWaitPolicy.terminalStatus(healthyStarted = false)
                 error = StopLockWaitPolicy.startLockTimeoutMessage(command.source)
                 return
             }
@@ -413,6 +643,7 @@ class SessionConcurrencyIntegrationTest {
                         }
                         stopInProgressFlag = false
                         stoppingFlag = false
+                        acceptSeq++
                         engineStartCalls++
                         currentEngine = FakeEngine()
                         engineRunning = true
@@ -443,15 +674,21 @@ class SessionConcurrencyIntegrationTest {
 
         override suspend fun cleanupEngineAndSession(): Boolean {
             if (currentEngine != null) currentEngine = null
+            var ok = true
             if (engineRunning) {
                 engineStopCalls++
-                engineRunning = false
+                if (engineStopFails) {
+                    ok = false
+                    engineRunning = true
+                } else {
+                    engineRunning = false
+                }
             }
-            if (tunOpen) {
+            // 1.0.16 第八轮：engine.stop 未确认停止且守卫未阻断时保留 TUN（关 TUN = 直连窗口）。
+            if (tunOpen && SessionDestroyEngineStopPolicy.shouldCloseTun(ok, guardBlocking)) {
                 tunCloseCalls++
                 tunOpen = false
             }
-            val ok = !engineStopFails
             engineStopConfirmed = ok
             return ok
         }
@@ -728,6 +965,9 @@ class SessionConcurrencyIntegrationTest {
         assertNotNull(s.error)
         assertFalse(s.stopInProgressFlag)
         assertEquals(1, s.engineStopCalls)
+        // 1.0.16 第八轮：停止流程里 engine.stop 失败同样不得关闭 TUN（无直连窗口）
+        assertTrue("engine.stop 失败后 TUN 必须保留", s.tunOpen)
+        assertEquals(0, s.tunCloseCalls)
     }
 
     // ======================= 1.0.16 第五轮追加测试 =======================
@@ -1189,6 +1429,8 @@ class SessionConcurrencyIntegrationTest {
         assertNotNull(failed.error)
         assertFalse("engine.stop 抛错后绝不能报 STOPPED", failed.status == ConnectionStatus.STOPPED)
         assertFalse("必须保留 engineStopConfirmed=false 收尾入口", failed.engineStopConfirmed)
+        assertTrue("engine.stop 失败后 TUN 必须保留（不得关闭形成直连窗口）", failed.tunOpen)
+        assertEquals("失败分支不得 close TUN", 0, failed.tunCloseCalls)
         assertTrue(
             "收尾入口保留：下次断开必须继续派发 ACTION_STOP",
             StopFinalizePolicy.mustDispatchActionStop(
@@ -1210,5 +1452,542 @@ class SessionConcurrencyIntegrationTest {
         assertEquals(ConnectionStatus.STOPPED, ok.status)
         assertNull(ok.error)
         assertTrue(ok.engineStopConfirmed)
+        assertEquals(1, ok.tunCloseCalls)
+        assertFalse(ok.tunOpen)
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计：普通销毁 engine.stop 超时 → 不关闭 TUN（无直连窗口）、
+     * 状态 FAILED + 可重试入口；绝不能被超时拖死或谎报 STOPPED。
+     */
+    @Test
+    fun plainDestroyEngineStopTimeoutKeepsTunAndWritesFailedNoDirectWindow() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.destroyPlain(engineStopTimesOut = true)
+
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertFalse("engine.stop 超时绝不能报 STOPPED", s.status == ConnectionStatus.STOPPED)
+        assertNotNull(s.error)
+        assertTrue(s.error!!.contains("超时"))
+        assertTrue(s.error!!.contains("重试"))
+        assertTrue("engine.stop 超时后 TUN 必须保留（不得关闭）", s.tunOpen)
+        assertEquals("失败分支不得关闭 TUN", 0, s.tunCloseCalls)
+        assertTrue("引擎可能仍在运行", s.engineRunning)
+        assertFalse(s.engineStopConfirmed)
+        assertTrue(
+            "保留收尾入口：下次断开必须继续派发 ACTION_STOP",
+            StopFinalizePolicy.mustDispatchActionStop(
+                statusStopped = false,
+                engineStopConfirmed = s.engineStopConfirmed,
+                guardStillPresent = false,
+                guardStopConfirmed = true,
+            ),
+        )
+        // 无直连窗口：引擎未确认停止时必须还有 TUN 或守卫阻断兜底
+        assertTrue("必须保留阻断（TUN 或守卫），不能出现直连窗口", s.tunOpen || s.guardBlocking)
+        assertFalse(SessionDestroyEngineStopPolicy.shouldCloseTun(engineStopOk = false, guardBlocking = false))
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计：只有「守卫确认消失 + 引擎确认停止」才报 STOPPED；
+     * 守卫仍阻断/存活时保持 FAILED + 重试收尾入口。
+     */
+    @Test
+    fun plainDestroyReportsStoppedOnlyAfterGuardConfirmedAndEngineStopped() = runTest {
+        val blocked = FakeSession()
+        blocked.seedRunning(guardBlocking = true, guardAlive = true)
+        blocked.destroyPlain(engineStopThrows = false)
+        assertEquals("守卫仍阻断/存活不得报 STOPPED", ConnectionStatus.FAILED, blocked.status)
+        assertNotNull(blocked.error)
+        assertTrue(blocked.error!!.contains("重试"))
+        assertTrue("引擎确认停止", blocked.engineStopConfirmed)
+        assertTrue(blocked.guardBlocking)
+        assertTrue(blocked.guardAlive)
+        assertTrue(
+            "守卫仍在：下次断开必须继续派发 ACTION_STOP 收尾",
+            StopFinalizePolicy.mustDispatchActionStop(
+                statusStopped = false,
+                engineStopConfirmed = true,
+                guardStillPresent = true,
+                guardStopConfirmed = false,
+            ),
+        )
+        assertTrue(SessionDestroyEngineStopPolicy.keepsFinalizeEntry(engineStopOk = true, guardConfirmed = false))
+
+        // 守卫确认消失（blocking=false, alive=false）+ 引擎确认停止 → STOPPED
+        val confirmed = FakeSession()
+        confirmed.seedRunning(guardBlocking = false, guardAlive = false)
+        confirmed.destroyPlain(engineStopThrows = false)
+        assertEquals(ConnectionStatus.STOPPED, confirmed.status)
+        assertNull(confirmed.error)
+        assertTrue(confirmed.engineStopConfirmed)
+        assertFalse(confirmed.tunOpen)
+        assertEquals("引擎确认停止后正常关闭 TUN", 1, confirmed.tunCloseCalls)
+        assertFalse(SessionDestroyEngineStopPolicy.keepsFinalizeEntry(engineStopOk = true, guardConfirmed = true))
+    }
+
+    // ======================= 1.0.16 第八轮追加测试：停止超时 / 等锁 / 队列有界 =======================
+
+    /**
+     * 1.0.16 第八轮追加审计 (a)：旧代次停止等锁超时不得清掉新停止/新会话的 stopInProgress/stopping，
+     * 也不得把新会话状态覆盖成 FAILED。reload 挂起期间连续两次 ACTION_STOP：
+     * 第一次 STOP(gen=2) 等锁超时时当前代次已是 3（第二次 STOP 接管）→ 只记 stale，flags/状态保持；
+     * 第二次 STOP(gen=3) 才是当前代次并真正完成停止。
+     */
+    @Test
+    fun staleStopTimeoutNeverClearsNewGenerationFlagsOrState() = runTest {
+        val s = FakeSession(reloadScope = backgroundScope)
+        s.seedRunning()
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+
+        s.queue.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = s.generation.current(),
+                startId = 1,
+            ),
+        )
+        settleScheduler()
+        assertTrue(s.reloadStarted.isCompleted)
+        assertEquals(ConnectionStatus.STARTING, s.status)
+
+        // 第一次 STOP（gen=2）开始等锁；随后第二个 ACTION_STOP 同步推进到 gen=3（新停止接管 flags）。
+        s.onActionStop(startId = 1)
+        settleWithoutAdvancingTime()
+        s.onActionStop(startId = 2)
+        assertEquals(3L, s.generation.current())
+
+        // 第一次 STOP 等锁超时：它的代次 2 已不是当前代次 3 → 绝不清新停止的 flags / 状态。
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+        assertEquals(1, s.stopLockTimeouts)
+        assertEquals(1, s.staleStopTimeouts)
+        assertTrue("旧代次超时不得清新停止的 stopInProgress", s.stopInProgressFlag)
+        assertTrue("旧代次超时不得清新停止的 stopping", s.stoppingFlag)
+        assertEquals(ConnectionStatus.STARTING, s.status)
+        assertNull(s.error)
+        assertEquals("旧代次超时不得安排延迟清理（新会话/新停止会自己收尾）", 0, s.delayedCleanupScheduled)
+
+        // reload 恢复：看到停止中标记/代次已变 → 真停引擎/关 TUN；随后新 STOP(gen=3) 正常收尾。
+        s.reloadGate.complete(Unit)
+        settleScheduler()
+        assertEquals(1, s.supersededCleanups)
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertFalse(s.stopInProgressFlag)
+        assertFalse(s.stoppingFlag)
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计 (c)：START 等锁超时绝不能把健康 STARTED 会话误写成 FAILED。
+     * 会话已健康 STARTED（引擎 + TUN 在、无守卫阻断），sessionMutex 被其他路径短暂占住导致
+     * START 等锁超时：状态必须保持 STARTED、错误为空、不得停引擎。
+     */
+    @Test
+    fun startLockTimeoutPreservesHealthyStartedSession() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+
+        s.queue.submit(
+            SessionControlCommand.Start(
+                source = "ACTION_START",
+                requestGeneration = s.generation.current(),
+                startId = 1,
+                userInitiated = true,
+            ),
+        )
+        settleWithoutAdvancingTime()
+        advanceTimeBy(StopLockWaitPolicy.START_LOCK_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(1, s.startLockTimeouts)
+        assertEquals(1, s.healthyStartTimeouts)
+        assertEquals("健康 STARTED 不得被等锁超时误写 FAILED", ConnectionStatus.STARTED, s.status)
+        assertNull(s.error)
+        assertFalse(s.statusHistory.contains(ConnectionStatus.FAILED))
+        assertTrue(s.engineRunning)
+        assertTrue(s.tunOpen)
+        assertEquals(0, s.engineStopCalls)
+
+        gate.complete(Unit)
+        settleScheduler()
+        assertEquals(ConnectionStatus.STARTED, s.status)
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计 (b)：停止等锁超时后不能只写 FAILED/清标志就结束——
+     * 必须安排延迟清理真正停引擎/TUN/守卫（reload 恢复后延迟清理把残留守卫停掉，最终 STOPPED）。
+     */
+    @Test
+    fun stopTimeoutSchedulesDelayedCleanupThatReallyStopsEngineTunGuard() = runTest {
+        val s = FakeSession(reloadScope = backgroundScope, cleanupScope = backgroundScope)
+        s.seedRunning(guardBlocking = true, guardAlive = true)
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+
+        s.queue.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = s.generation.current(),
+                startId = 1,
+            ),
+        )
+        settleScheduler()
+        assertTrue(s.reloadStarted.isCompleted)
+
+        s.onActionStop(startId = 2)
+        settleWithoutAdvancingTime()
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(1, s.stopLockTimeouts)
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertNotNull(s.error)
+        assertFalse(s.stopInProgressFlag)
+        assertFalse(s.stoppingFlag)
+        assertEquals("超时后必须安排延迟清理（不能只恢复状态）", 1, s.delayedCleanupScheduled)
+
+        // 释放 reload：它先按被取代收尾（停引擎/关 TUN）；随后延迟清理真正把残留守卫停掉。
+        s.reloadGate.complete(Unit)
+        settleScheduler()
+
+        assertEquals(1, s.delayedCleanupRuns)
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+        assertFalse("守卫必须被真正停掉，不能永久残留", s.guardBlocking)
+        assertFalse(s.guardAlive)
+        assertTrue(s.guardStopCalls >= 1)
+        assertFalse("全程不得报 STARTED", s.statusHistory.contains(ConnectionStatus.STARTED))
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计 (b)：停止超时后用户已重连并得到健康 STARTED 会话时，
+     * 延迟清理绝不能把新会话停掉（必须跳过并保留 STARTED）。
+     */
+    @Test
+    fun delayedStopCleanupSkipsHealthyStartedNewSession() = runTest {
+        val s = FakeSession(cleanupScope = backgroundScope)
+        s.seedRunning()
+        backgroundScope.launch { s.consumeLoop() }
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+
+        s.onActionStop(startId = 1)
+        settleWithoutAdvancingTime()
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+        assertEquals(1, s.stopLockTimeouts)
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertFalse(s.stopInProgressFlag)
+        assertEquals(1, s.delayedCleanupScheduled)
+
+        gate.complete(Unit)
+        runCurrent()
+        // 模拟超时后用户重连成功：健康 STARTED 新会话（引擎 + TUN 在、无守卫阻断）。
+        s.status = ConnectionStatus.STARTED
+        s.currentEngine = FakeEngine()
+        s.engineRunning = true
+        s.tunOpen = true
+
+        advanceTimeBy(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals("健康新会话必须跳过延迟清理", 1, s.delayedCleanupSkips)
+        assertEquals(0, s.delayedCleanupRuns)
+        assertEquals(0, s.engineStopCalls)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertTrue(s.engineRunning)
+        assertTrue(s.tunOpen)
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计 (b)：延迟清理第一次拿不到 sessionMutex 时不能直接放弃（否则永久残留）；
+     * 必须在有界重试内继续尝试，锁释放后真正停掉引擎/TUN/守卫。
+     */
+    @Test
+    fun delayedStopCleanupRetriesAfterLockFailureAndFinallyStopsResidual() = runTest {
+        val s = FakeSession(reloadScope = backgroundScope, cleanupScope = backgroundScope)
+        s.seedRunning(guardBlocking = true, guardAlive = true)
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+
+        s.queue.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = s.generation.current(),
+                startId = 1,
+            ),
+        )
+        settleScheduler()
+        assertTrue(s.reloadStarted.isCompleted)
+
+        s.onActionStop(startId = 2)
+        settleWithoutAdvancingTime()
+        // STOP 等锁超时 → 安排延迟清理；清理第一次拿锁仍失败（reload 仍挂在 sessionMutex 内）。
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+        advanceTimeBy(
+            StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS +
+                StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + 1,
+        )
+        runCurrent()
+        assertEquals("第一次拿锁失败必须记一次重试，不能静默放弃", 1, s.delayedCleanupLockFailures)
+        assertEquals(0, s.delayedCleanupRuns)
+        assertEquals("还有残留时必须保持 FAILED 且保留收尾入口", ConnectionStatus.FAILED, s.status)
+
+        // 释放 reload：被取代收尾释放锁后，延迟清理的下一次尝试必须真正停掉残留守卫。
+        s.reloadGate.complete(Unit)
+        settleScheduler()
+        assertEquals(1, s.delayedCleanupRuns)
+        assertEquals(0, s.delayedCleanupExhausted)
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+        assertFalse("守卫不能永久残留", s.guardBlocking)
+        assertFalse(s.guardAlive)
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计 (b)：延迟清理重试次数耗尽（锁始终拿不到）时必须明确写 FAILED + 重试提示，
+     * 不能把残留当成已停止（不能谎报 STOPPED）。
+     */
+    @Test
+    fun delayedStopCleanupExhaustedKeepsFailedAndExplicitRetryMessage() = runTest {
+        val s = FakeSession(reloadScope = backgroundScope, cleanupScope = backgroundScope)
+        s.seedRunning(guardBlocking = true, guardAlive = true)
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+
+        s.queue.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = s.generation.current(),
+                startId = 1,
+            ),
+        )
+        settleScheduler()
+        assertTrue(s.reloadStarted.isCompleted)
+
+        s.onActionStop(startId = 2)
+        settleWithoutAdvancingTime()
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+        // 推进足够虚拟时间让全部有界重试耗尽（reload 始终不放锁）。
+        advanceUntilIdle()
+        settleWithoutAdvancingTime()
+
+        assertEquals(
+            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS,
+            s.delayedCleanupLockFailures,
+        )
+        assertEquals(1, s.delayedCleanupExhausted)
+        assertEquals(0, s.delayedCleanupRuns)
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertFalse(s.statusHistory.contains(ConnectionStatus.STOPPED))
+        assertNotNull(s.error)
+        assertTrue(s.error!!.contains("延迟清理未完成"))
+        assertTrue(s.error!!.contains("重试"))
+        assertTrue("引擎仍有残留，不能谎报已停止", s.engineRunning)
+        assertTrue(s.guardBlocking)
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计 (d)：有界排队等待覆盖 START/RELOAD/CYCLE，不只 STOP。
+     * 前一条命令卡住消费者时，排在后面的 START/RELOAD/CYCLE 到上限必须出队丢弃并给明确结果，
+     * 不能无限积压；解卡后排在后面的新命令仍正常执行。
+     */
+    @Test
+    fun queuedStartReloadCycleExpireWithinBoundedWaitNotOnlyStop() = runTest {
+        var clock = 0L
+        val queue = SessionControlQueue(nowMs = { clock })
+        val gate = CompletableDeferred<Unit>()
+        val ran = mutableListOf<String>()
+        backgroundScope.launch {
+            queue.consumeWithAge { command, _ ->
+                when (command) {
+                    is SessionControlCommand.Start -> {
+                        if (command.startId == 1) gate.await() // 前一条命令卡住消费者
+                        ran += "start:${command.startId}"
+                    }
+                    is SessionControlCommand.Reload -> ran += "reload:${command.startId}"
+                    is SessionControlCommand.CycleMode -> ran += "cycle:${command.requestGeneration}"
+                    else -> Unit
+                }
+            }
+        }
+        queue.submit(SessionControlCommand.Start(source = "stuck", requestGeneration = 1L, startId = 1))
+        settleScheduler()
+        queue.submit(SessionControlCommand.Start(source = "ACTION_START", requestGeneration = 1L, startId = 2))
+        queue.submit(SessionControlCommand.Reload(source = "ACTION_RELOAD", requestGeneration = 1L, startId = 3))
+        queue.submit(SessionControlCommand.CycleMode(source = "ACTION_CYCLE_MODE", requestGeneration = 1L))
+        settleScheduler()
+
+        // 未到上限：一条也不能提前丢弃。
+        clock = StopLockWaitPolicy.MAX_WAIT_MS - 1
+        assertTrue(queue.expirePending().isEmpty())
+        assertEquals("卡住的 START 已被消费者取走，队列里只剩后面 3 条", 3, queue.pendingCount())
+
+        // 到上限：START/RELOAD/CYCLE 全部出队并带实际排队时长与明确可重试错误文案。
+        clock = StopLockWaitPolicy.MAX_WAIT_MS
+        val expired = queue.expirePending()
+        assertEquals(
+            setOf("ACTION_START", "ACTION_RELOAD", "ACTION_CYCLE_MODE"),
+            expired.map { it.command.source }.toSet(),
+        )
+        assertTrue(expired.all { it.waitedMs >= StopLockWaitPolicy.MAX_WAIT_MS })
+        expired.forEach { e ->
+            val msg = ControlQueuePolicy.queueWaitExpiredMessage(e.command.source, e.waitedMs)
+            assertTrue(msg.contains("超时"))
+            assertTrue(msg.contains(e.command.source))
+            assertTrue(msg.contains("重试"))
+        }
+        assertTrue(queue.pendingSnapshot().isEmpty())
+
+        // 解卡后：超时的 START/RELOAD/CYCLE 不再执行（已出队），后续新 START 正常执行。
+        gate.complete(Unit)
+        settleScheduler()
+        assertEquals(listOf("start:1"), ran)
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计 (d)：消费者真正取到的 START/RELOAD/CYCLE 若已超过排队上限，
+     * 不执行命令：健康 STARTED 会话保留（不写 FAILED/错误），非健康会话写明确可重试错误。
+     */
+    @Test
+    fun consumedExpiredStartReloadCyclePreserveHealthyStartedSession() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.statusHistory.clear()
+        val queue = SessionControlQueue(nowMs = { testScheduler.currentTime })
+        val release = CompletableDeferred<Unit>()
+        val handled = mutableListOf<SessionControlCommand>()
+        backgroundScope.launch {
+            release.await()
+            queue.consumeWithAge { command, age ->
+                if (age >= StopLockWaitPolicy.MAX_WAIT_MS) s.onQueuedCommandExpiredForTest(command, age)
+                else handled += command
+            }
+        }
+        val commands = listOf(
+            SessionControlCommand.Start(source = "ACTION_START", requestGeneration = s.generation.current(), startId = 1),
+            SessionControlCommand.Reload(source = "ACTION_RELOAD", requestGeneration = s.generation.current(), startId = 2),
+            SessionControlCommand.CycleMode(source = "ACTION_CYCLE_MODE", requestGeneration = s.generation.current()),
+        )
+        commands.forEach { assertTrue(queue.submit(it)) }
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        release.complete(Unit)
+        settleScheduler()
+        assertEquals(0, handled.size)
+        assertEquals(3, s.queuedCommandTimeouts)
+        assertEquals("健康 STARTED 会话不得被排队超时覆盖成 FAILED", ConnectionStatus.STARTED, s.status)
+        assertNull("健康 STARTED 会话不得被写排队超时错误", s.error)
+        assertEquals(2, s.queuedCommandHealthyPreserved)
+        assertTrue(s.engineRunning)
+        assertTrue(s.tunOpen)
+        assertFalse(s.statusHistory.contains(ConnectionStatus.FAILED))
+
+        // 非健康（已停止）会话：排队超时写明确可重试错误。
+        val stopped = FakeSession()
+        val queue2 = SessionControlQueue(nowMs = { testScheduler.currentTime })
+        val release2 = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            release2.await()
+            queue2.consumeWithAge { command, age ->
+                if (age >= StopLockWaitPolicy.MAX_WAIT_MS) stopped.onQueuedCommandExpiredForTest(command, age)
+            }
+        }
+        queue2.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = stopped.generation.current(),
+                startId = 9,
+            ),
+        )
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        release2.complete(Unit)
+        settleScheduler()
+        assertEquals(1, stopped.queuedCommandTimeouts)
+        assertNotNull(stopped.error)
+        assertTrue(stopped.error!!.contains("超时"))
+        assertTrue(stopped.error!!.contains("ACTION_RELOAD"))
+        assertTrue(stopped.error!!.contains("重试"))
+    }
+
+    /**
+     * 1.0.16 第八轮追加审计 (a)：同一代次下新会话 START 不推进 generation，
+     * 旧 STOP 超时（提交时 acceptSeq=0）遇到新会话已被接受（acceptSeq=1）时不得清新会话 flags /
+     * 覆盖成 FAILED。新会话自己接管 flags 与状态。
+     */
+    @Test
+    fun sameGenerationNewSessionAcceptedBlocksStaleStopTimeout() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.statusHistory.clear()
+        // 模拟：STOP 提交时 acceptSeq=0；之后用户重连，新会话被接受（acceptSeq=1）。
+        val staleStop = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = 0L,
+        )
+        s.acceptNewSessionForTest()
+        assertEquals(1L, s.acceptSeqForTest())
+        assertTrue(
+            "同代次但新会话已接受 → 旧停止超时必须被丢弃",
+            !StopTimeoutPolicy.shouldClearBlockingFlagsWithAcceptSeq(
+                staleStop.stopGeneration!!,
+                s.generation.current(),
+                staleStop.acceptSeqAtSubmit,
+                s.acceptSeqForTest(),
+            ),
+        )
+        // 代次相同、序号相同（无新会话）→ 允许超时收尾。
+        assertTrue(
+            StopTimeoutPolicy.shouldClearBlockingFlagsWithAcceptSeq(
+                staleStop.stopGeneration!!,
+                s.generation.current(),
+                acceptSeqAtSubmit = 1L,
+                currentAcceptSeq = s.acceptSeqForTest(),
+            ),
+        )
+        val staleMsg = StopTimeoutPolicy.staleAcceptSeqMessage(
+            staleStop.source,
+            staleStop.acceptSeqAtSubmit,
+            s.acceptSeqForTest(),
+        )
+        assertTrue(staleMsg.contains("0"))
+        assertTrue(staleMsg.contains("1"))
     }
 }

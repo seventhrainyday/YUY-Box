@@ -14,6 +14,7 @@ import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.SubscriptionReferenceCleanup
 import com.yuybox.core.model.SubscriptionRefreshPolicy
+import com.yuybox.core.model.SubscriptionRefreshReports
 import com.yuybox.core.model.SubscriptionRemap
 import com.yuybox.app.service.NodeTrafficStore
 import com.yuybox.app.sub.SubscriptionUpdateStore
@@ -59,6 +60,12 @@ class YuyRepository(
     private val referenceReports = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
 
     /**
+     * 1.0.16 第八轮：按订阅独立的刷新 warning 存储。全局单例会让刷新 B 覆盖 A 尚未展示的 warning
+     * （多订阅警告互相覆盖），这里改为每订阅一份，并保留全局最近报告给删除/去重路径。
+     */
+    private val subscriptionReports = SubscriptionReferenceReportStore()
+
+    /**
      * 1.0.16 第三轮：最近订阅刷新产生/累积的「旧 id → remap 后新 id」映射（不落库）。
      * 供后台 Worker 与手动更新在刷新后判断选中节点是「同一节点 id 变了」还是真正被删，
      * 避免升级首刷换 id 时误弹「节点已删除已切换」通知。
@@ -70,6 +77,10 @@ class YuyRepository(
         profileDao.getAll().count { it.subscriptionId == subscriptionId }
 
     override suspend fun lastReferenceReport(): List<String> = referenceReports.get()
+
+    /** 1.0.16 第八轮：按订阅读取刷新 warning（多订阅互不覆盖）。 */
+    override suspend fun lastReferenceReportFor(subscriptionId: String): List<String> =
+        subscriptionReports.forSubscription(subscriptionId)
 
     /** 最近订阅刷新累积的旧 id → 新 id 映射（无刷新时为空）。 */
     fun lastReplaceIdMap(): Map<String, String> = lastReplaceIdMapRef.get()
@@ -632,16 +643,12 @@ class YuyRepository(
         }
         // 1.0.16 第五轮：存量 LEGACY detour 被保守冻结时，若远端 detour 已与本地不同，
         // 产出可迁移提示（编辑页可一键「采用上游 / 标记为本地 / 清除」）。
-        val legacyDetourReports = remapped.mapNotNull { remote ->
-            val old = oldIdByNewId[remote.id]?.let { oldById[it] } ?: return@mapNotNull null
-            SubscriptionRefreshPolicy.legacyDetourMigrationHint(old, remote, idMap, newIds)
-        }
         // 1.0.16 第六轮：服务端身份字段（publicKey/peerPublicKey/hostKey）不是客户端凭据，
         // 上游变化时不会继承本地定制；必须产出 warning（写 referenceReports → UI 警告/日志），不得静默。
-        val serverIdentityReports = SubscriptionRemap.serverIdentityChangeHints(oldProfiles, remapped, idMap)
         // 1.0.16 第七轮：歧义拒绝映射（同端点多个仅凭据不同的节点 / 多候选争同一新节点）时本地定制不会继承
         // （见 SubscriptionRemap.buildProfileIdMap 的 credentialOnlyAmbiguous）；必须产出 warning，不许静默丢。
-        val unmappedSimilarReports = SubscriptionRemap.unmappedSimilarNodeHints(oldProfiles, remapped, idMap)
+        // 1.0.16 第八轮：以上 warning 的组装统一走纯函数 [SubscriptionRefreshReports.build]（便于行为测试），
+        // 并在事务内与引用清理报告合并；结果按 subscriptionId 独立保存，多订阅互不覆盖。
         // 消失的旧节点：扫描规则/链/detour/选中引用并在事务内改指/移除/报告。
         val otherProfilesSnapshot = snapshotProfiles().filter { it.subscriptionId != subscriptionId }
         val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, merged, otherProfilesSnapshot.map { it.sortOrder })
@@ -704,7 +711,12 @@ class YuyRepository(
             if (removedOldIds.isNotEmpty()) latencyDao.deleteByIds(removedOldIds.toList())
             selectedAfter = cleanup.selectedProfileId
             selectedChanged = cleanup.selectedChanged
-            report = cleanup.reports + legacyDetourReports + serverIdentityReports + unmappedSimilarReports
+            report = SubscriptionRefreshReports.build(
+                oldProfiles = oldProfiles,
+                remapped = remapped,
+                idMap = idMap,
+                cleanupReports = cleanup.reports,
+            )
         }
         if (selectedChanged) {
             settingsRepository.update { it.copy(selectedProfileId = selectedAfter) }
@@ -718,6 +730,9 @@ class YuyRepository(
             }
         }
         referenceReports.set(report)
+        // 1.0.16 第八轮：按订阅独立保存本次刷新 warning（多订阅互不覆盖），
+        // 同时更新全局最近报告供删除/去重等非订阅路径读取。
+        subscriptionReports.setForSubscription(subscriptionId, report)
         // 1.0.16 第三轮：记录本次刷新的旧 id → 新 id 映射，供后台/手动更新后的选中节点 fallback 判定
         // 区分「同一节点 id 变了（remap）」与「节点真正被删」；累积以免多订阅更新时后者覆盖前者。
         if (idMap.isNotEmpty()) lastReplaceIdMapRef.set(lastReplaceIdMapRef.get() + idMap)
@@ -769,6 +784,8 @@ class YuyRepository(
             settingsRepository.update { it.copy(selectedProfileId = cleanup.selectedProfileId) }
         }
         referenceReports.set(cleanup.reports)
+        // 1.0.16 第八轮：删除订阅同时清掉其 warning 记录，避免同 id 重建后读到旧报告。
+        subscriptionReports.removeSubscription(subscriptionId)
         pruneNodeTraffic()
     }
 

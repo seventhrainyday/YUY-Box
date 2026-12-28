@@ -146,8 +146,10 @@ object SubscriptionRemap {
     /**
      * 刷新后对「没有映射到旧节点、但同端点且仅服务端身份字段不同」的新节点产出提示，
      * 供 repository 写入 lastReferenceReport（UI 警告/日志）。
-     * 1.0.16 第七轮：不再要求「同名」——上游同时改名 + 更换 publicKey/hostKey 也必须提示
-     * （同名唯一候选优先；没有同名时仅在候选唯一时配对，不猜）。
+     * 1.0.16 第七轮：不再要求「同名」——上游同时改名 + 更换 publicKey/hostKey 也必须提示。
+     * 1.0.16 第八轮：只有候选唯一时才配对并给单节点提示（含改名提示）；多候选（同端点有多个
+     * 旧节点都换了服务端身份 / 同名多候选 / 争抢落败）无法唯一配对时不再静默，也不再只挑
+     * 同名那一个——统一产出「无法唯一对应、未继承本地定制」的 warning。
      */
     fun serverIdentityChangeHints(
         oldProfiles: List<ProxyProfile>,
@@ -165,13 +167,21 @@ object SubscriptionRemap {
                     sameConnectionExceptServerIdentity(old, remote)
             }
             if (candidates.isEmpty()) continue
-            val sameName = candidates.filter { it.name.isNotBlank() && it.name == remote.name }
-            val old = when {
-                sameName.size == 1 -> sameName.single()
-                sameName.isEmpty() && candidates.size == 1 -> candidates.single()
-                else -> null
-            } ?: continue
-            serverIdentityChangeHint(old, remote)?.let { if (it !in hints) hints += it }
+            val old = candidates.singleOrNull()
+            if (old != null) {
+                serverIdentityChangeHint(old, remote)?.let { if (it !in hints) hints += it }
+            } else {
+                // 1.0.16 第八轮：多个候选（同端点多个旧节点都换了服务端身份 / 同名多候选 / 争抢落败）
+                // 无法唯一确定对应旧节点：即使其中有同名候选，其余候选的本地定制同样不会继承，
+                // 不得只提示同名那一个而静默丢掉其他旧节点的定制——统一给「无法唯一对应」warning。
+                val names = candidates.map { it.name.ifBlank { it.id } }.distinct().joinToString("、")
+                val changed = candidates.flatMap { serverIdentityChanges(it, remote) }.distinct().sorted()
+                val fields = changed.ifEmpty { listOf("serverIdentity") }.joinToString("/")
+                val label = remote.name.ifBlank { remote.id }
+                val hint = "节点「$label」的服务端身份（$fields）已变化，同端点有多个旧候选（$names）" +
+                    "无法唯一对应，未继承本地改名/禁用/分组等定制；请确认是否仍是同一服务器"
+                if (hint !in hints) hints += hint
+            }
         }
         return hints
     }

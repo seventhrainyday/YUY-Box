@@ -99,7 +99,6 @@ import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.FieldKeys
-import com.yuybox.core.model.DetourSource
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LegacyDetourAction
@@ -1385,23 +1384,19 @@ private fun ProfileEditorSheet(
                     value = draft.detourProfileId.orEmpty(),
                     options = detourOptions,
                     onSelect = { selected ->
-                        val target = selected.ifBlank { null }
-                        // 1.0.16 第六轮：重选同一目标不得改来源（否则仅打开编辑页点保存就把来源永久改成 LOCAL）。
-                        if (target != draft.detourProfileId) {
-                            // 重选 detour 视为本地手动（1.0.16 第五轮）：LEGACY/UPSTREAM 也会解冻为 LOCAL。
-                            // 1.0.16 第七轮：手动清空一律记 CLEARED——即使同一编辑会话里先点过「采用上游」
-                            // （草稿来源 UPSTREAM），清空后保存也必须落 CLEARED + null，下次刷新不被远端值复活。
-                            draft = draft.copy(
-                                detourProfileId = target,
-                                detourSource = if (target == null) DetourSource.CLEARED else DetourSource.LOCAL,
-                            )
-                        }
+                        // 1.0.16 第八轮：下拉选择走纯逻辑 [SubscriptionRefreshPolicy.applyDetourSelection]：
+                        // - 重选同一目标不改来源；
+                        // - 选了/换了目标 → LOCAL（刷新保留）；
+                        // - 手动选空 → LOCAL + null（本地手动选「无」；即使同一编辑会话先点过「采用上游」
+                        //   也落 LOCAL + null，下次刷新不被远端值复活）。
+                        draft = SubscriptionRefreshPolicy.applyDetourSelection(draft, selected)
                     },
                 )
                 if (SubscriptionRefreshPolicy.legacyDetourNeedsMigration(draft)) {
                     Spacer(Modifier.height(6.dp))
-                    // 已观察过上游 detour（known=true 或有已知 id）→ 可即时采用；否则必须先刷新订阅。
-                    val remoteKnown = draft.lastRemoteDetourKnown || !draft.lastRemoteDetourId.isNullOrBlank()
+                    // 1.0.16 第八轮：只认 lastRemoteDetourKnown——残留的旧 lastRemoteDetourId（known=false）
+                    // 不得当远端值（过期记录不是上游当前值，不许「采用上游」假生效）。
+                    val remoteKnown = draft.lastRemoteDetourKnown
                     val remoteCleared = remoteKnown && draft.lastRemoteDetourId.isNullOrBlank()
                     // 1.0.16 第七轮：从未刷新过订阅（远端 detour 未知）时「采用上游」无法即时生效——
                     // 不许只翻来源标记不改 detour（假生效），禁用按钮并提示先刷新订阅。

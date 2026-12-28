@@ -710,6 +710,17 @@ class GuardVpnService : VpnService() {
         }
 
         /**
+         * 1.0.16 第八轮追加审计：普通销毁路径的守卫探测（只确认守卫是否仍存在，不主动停守卫——
+         * 引擎/TUN 已停时停守卫会放行直连）。读不到状态按「仍存在」保守处理，不得据此报 STOPPED。
+         */
+        fun presenceForDestroy(context: Context): Pair<Boolean, Boolean> {
+            val app = context.applicationContext ?: context
+            val blocking = runCatching { isBlocking(app) }.getOrDefault(true)
+            val alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+            return blocking to alive
+        }
+
+        /**
          * 1.0.16 第二轮追加审计：停止守卫必须
          * 1) 查 context.stopService() 返回值（不得静默忽略）；
          * 2) 实测确认守卫 TUN 真消失：isBlocking()==false 且 guard-alive 锁已释放（守卫进程退出）；

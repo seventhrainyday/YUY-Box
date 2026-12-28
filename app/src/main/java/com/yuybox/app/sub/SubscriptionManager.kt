@@ -18,7 +18,13 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 sealed interface SubscriptionUpdateResult {
-    data class Updated(val count: Int, val warnings: List<ParseError>, val format: String) : SubscriptionUpdateResult
+    data class Updated(
+        val count: Int,
+        val warnings: List<ParseError>,
+        val format: String,
+        /** 1.0.16 第八轮：本次刷新写入订阅 lastError 的引用清理/迁移 warning（无则 null），供 UI 弹窗展示。 */
+        val warning: String? = null,
+    ) : SubscriptionUpdateResult
     data object NotModified : SubscriptionUpdateResult
     data class Failed(val message: String) : SubscriptionUpdateResult
 }
@@ -38,6 +44,13 @@ interface SubscriptionUpdateStore {
 
     /** 最近一次 replaceSubscriptionProfiles 事务内做引用清理的报告（节点消失时改指/移除的说明）。 */
     suspend fun lastReferenceReport(): List<String> = emptyList()
+
+    /**
+     * 1.0.16 第八轮：指定订阅最近一次刷新产出的 warning（引用清理 + 迁移/服务端身份/歧义提示）。
+     * 默认退回全局报告；YuyRepository 按 subscriptionId 独立保存，多个订阅互不覆盖。
+     */
+    suspend fun lastReferenceReportFor(subscriptionId: String): List<String> =
+        lastReferenceReport()
 }
 
 /**
@@ -306,9 +319,13 @@ class SubscriptionManager(
             // 并把 NodeTrafficStore 里旧 profileId 的累计流量迁移到新 id（旧键删除、目标键合并）。
             repository.replaceSubscriptionProfiles(sub.id, outcome.profiles, now)
             // 节点消失时事务内扫描规则/链/detour/选中引用并改指/移除；把清理报告写入 lastError 供 UI 展示。
-            val cleanupReports = runCatching { repository.lastReferenceReport() }.getOrDefault(emptyList())
+            // 1.0.16 第八轮：按 subscriptionId 读取，多个订阅的 warning 互不覆盖（不读全局单例）。
+            val cleanupReports = runCatching { repository.lastReferenceReportFor(sub.id) }.getOrDefault(emptyList())
+            // 1.0.16 第八轮：只把「刷新 warning」（引用清理/迁移/服务端身份/歧义丢定制）作为 UI 弹窗 warning；
+            // 解析错误已由 result.warnings 单独进 ImportReport.errors，避免在 detail 里重复。
+            val refreshWarning = cleanupReports.takeIf { it.isNotEmpty() }?.joinToString("；")
             val warning = when {
-                cleanupReports.isNotEmpty() -> cleanupReports.joinToString("；")
+                refreshWarning != null -> refreshWarning
                 outcome.errors.isEmpty() -> null
                 else -> "有 ${outcome.errors.size} 条节点解析失败，已导入其余 ${outcome.profiles.size} 条（第 ${outcome.errors.first().line} 行：${outcome.errors.first().message}）"
             }
@@ -329,7 +346,7 @@ class SubscriptionManager(
                 "[SUB] subscription ${sub.name} updated: ${outcome.profiles.size} nodes, ${outcome.errors.size} errors, format=${outcome.format}, $pathLog" +
                     if (cleanupReports.isEmpty()) "" else ", referenceFixes=${cleanupReports.size}",
             )
-            SubscriptionUpdateResult.Updated(outcome.profiles.size, outcome.errors, outcome.format)
+            SubscriptionUpdateResult.Updated(outcome.profiles.size, outcome.errors, outcome.format, refreshWarning)
         } catch (t: Throwable) {
             val msg = "写入节点失败：${SubscriptionUpdatePolicy.redactSecrets(t.message ?: t.javaClass.simpleName)}（旧节点已保留）"
             logger("ERROR", "[SUB] subscription ${sub.name} update transaction failed: $pathLog error=${t.javaClass.simpleName}")

@@ -59,20 +59,42 @@ sealed interface SessionControlCommand {
         val expectedEngineGeneration: Long? = null,
         /** 停止完成（返回 true）后回写 ServiceState.error（onRevoke 原因）。 */
         val postErrorMessage: String? = null,
+        /**
+         * 1.0.16 第八轮追加审计 (a)：提交停止时的「新会话接受序号」。
+         * 新会话（START）不推进 generation（它沿用停止后的代次），所以同一代次下也可能已有一个新会话
+         * 被接受；超时收尾必须同时校验该序号，否则旧停止超时会清掉新会话 flag / 覆盖成 FAILED。
+         * -1 表示未知（未经过服务入队入口，例如旧事件/测试直接构造），跳过该检查。
+         */
+        val acceptSeqAtSubmit: Long = -1L,
     ) : SessionControlCommand
 }
 
 class SessionControlQueue(
     /** 可注入时钟（单测用虚拟时间）：记录每条命令入队时间，用于 STOP 排队等待上限。 */
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    /** 1.0.16 第八轮追加审计 (e)：队列容量上限，超限 [submit] 返回 false 并由调用方写明确错误。 */
+    private val maxPending: Int = ControlQueuePolicy.MAX_PENDING,
 ) {
     private data class Entry(val command: SessionControlCommand, val enqueuedAtMs: Long)
+
+    /** 1.0.16 第八轮追加审计 (d)：排队超时出队的命令连同实际排队时长。 */
+    data class ExpiredCommand(val command: SessionControlCommand, val waitedMs: Long)
+
     private val lock = Any()
     private val pending = ArrayDeque<Entry>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
+    /** 返回 false 表示队列已满被拒绝（调用方必须写明确错误，不能静默丢弃）。 */
     fun submit(command: SessionControlCommand): Boolean {
-        synchronized(lock) { pending.addLast(Entry(command, nowMs())) }
+        val accepted = synchronized(lock) {
+            if (!ControlQueuePolicy.accepts(pending.size, maxPending)) {
+                false
+            } else {
+                pending.addLast(Entry(command, nowMs()))
+                true
+            }
+        }
+        if (!accepted) return false
         wake.trySend(Unit)
         return true
     }
@@ -100,6 +122,31 @@ class SessionControlQueue(
     fun pendingSnapshot(): List<SessionControlCommand> = synchronized(lock) { pending.map { it.command } }
 
     fun hasPending(): Boolean = synchronized(lock) { pending.isNotEmpty() }
+
+    fun pendingCount(): Int = synchronized(lock) { pending.size }
+
+    /**
+     * 1.0.16 第八轮追加审计 (d)：排队等待超过 [maxWaitMs] 仍未执行的任意控制命令出队返回。
+     * 消费者的有界等待不能只覆盖 STOP：被前一条命令卡住时，排在后面的 START/RELOAD/CYCLE
+     * 也必须按同一上限出队并给出明确结果，不能无限积压。
+     */
+    fun expirePending(maxWaitMs: Long = StopLockWaitPolicy.MAX_WAIT_MS): List<ExpiredCommand> =
+        synchronized(lock) {
+            val now = nowMs()
+            val expired = mutableListOf<ExpiredCommand>()
+            val remaining = ArrayDeque<Entry>()
+            while (pending.isNotEmpty()) {
+                val entry = pending.removeFirst()
+                val age = (now - entry.enqueuedAtMs).coerceAtLeast(0L)
+                if (age >= maxWaitMs) {
+                    expired += ExpiredCommand(entry.command, age)
+                } else {
+                    remaining.addLast(entry)
+                }
+            }
+            pending.addAll(remaining)
+            expired
+        }
 
     /**
      * 1.0.16 第七轮追加审计：排队等待超过 [maxWaitMs] 仍未执行的 STOP 出队并返回。

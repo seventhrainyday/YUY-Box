@@ -91,6 +91,7 @@ import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.SubscriptionDedupe
 import com.yuybox.core.model.SubscriptionRefreshPolicy
+import com.yuybox.core.model.SubscriptionWarningUi
 import com.yuybox.core.model.XRAY_VERSION
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1730,7 +1731,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             added = result.count,
                             errors = result.warnings.map { e -> ImportIssue(e.line, e.message, e.field) },
                             format = result.format,
-                            detail = if (result.warnings.isEmpty()) "" else "有 ${result.warnings.size} 条解析失败，其余节点已导入。",
+                            // 1.0.16 第八轮：刷新 warning（引用清理/迁移/服务端身份/歧义丢定制）必须进 UI 弹窗，
+                            // 不能只写进订阅 lastError 而让用户看不到。
+                            detail = SubscriptionWarningUi.updatedDetail(result.warning, result.warnings.size),
                         )
                         SubscriptionUpdateResult.NotModified -> ImportReport("订阅未变化", 0, detail = "服务器返回 304，未修改本地节点。")
                         is SubscriptionUpdateResult.Failed -> ImportReport("订阅更新失败", 0, detail = result.message)
@@ -1757,6 +1760,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 added = result.count,
                                 errors = result.warnings.map { e -> ImportIssue(e.line, e.message, e.field) },
                                 format = result.format,
+                                // 1.0.16 第八轮：刷新 warning 必须真到 UI（弹窗 detail），不能只写 lastError。
+                                detail = SubscriptionWarningUi.warningText(result.warning),
                             ),
                         )
                     }
@@ -1778,7 +1783,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update { it.copy(busy = true) }
             val (ok, failed) = app.subscriptionManager.updateAll(autoOnly = false)
             _ui.update { it.copy(busy = false) }
-            note("订阅更新完成：成功 $ok，失败 $failed（失败的订阅保留旧节点）")
+            // 1.0.16 第八轮：全部更新后把各订阅自己的 warning 汇总提示（每订阅独立 lastError，互不覆盖）。
+            // 只汇总刷新成功（lastUpdatedAt >= lastAttemptAt）的 warning；失败原因已由 failed 计数与订阅卡片展示。
+            val warnings = repository.snapshotSubscriptions()
+                .filter { it.lastUpdatedAt >= it.lastAttemptAt }
+                .mapNotNull { sub -> SubscriptionWarningUi.warningOf(sub)?.let { "「${sub.name}」$it" } }
+            note(
+                if (warnings.isEmpty()) {
+                    "订阅更新完成：成功 $ok，失败 $failed（失败的订阅保留旧节点）"
+                } else {
+                    "订阅更新完成：成功 $ok，失败 $failed；警告：${warnings.joinToString("；")}"
+                },
+            )
             notifyManualUpdateSelectionFallback("manual-update-all", previousSelectedId, previousSelectedName)
             reloadIfConnected()
         }

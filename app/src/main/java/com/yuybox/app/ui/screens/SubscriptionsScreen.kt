@@ -51,6 +51,7 @@ import com.yuybox.app.ui.theme.formatDateTime
 import com.yuybox.app.ui.theme.maskUrl
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.SubscriptionWarningUi
 import com.yuybox.core.model.UpdatePath
 import com.yuybox.app.sub.SubscriptionUpdatePolicy
 
@@ -241,7 +242,9 @@ private fun SubscriptionCard(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        val lastError = subscription.lastError
+        // 1.0.16 第八轮：订阅卡片 warning 走纯映射 [SubscriptionWarningUi.warningOf]（与行为测试共用），
+        // 每张卡片只读自己订阅的 lastError——多订阅刷新互不覆盖。
+        val lastError = SubscriptionWarningUi.warningOf(subscription)
         if (!lastError.isNullOrBlank()) {
             Spacer(Modifier.height(4.dp))
             Text(

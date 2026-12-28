@@ -1,0 +1,44 @@
+# 1.0.16 APK 体积与内容事实（evidence，最终 HEAD 8a59c36）
+
+# 说明：仅记录已验证事实（体积 / SHA-256 / 内容 / 版本 / 验签），不做逐文件清单。
+# 来源：干净 clone 构建（commit 8a59c362d4f1a29c9bab30565167510ae6e6fb05，HEAD=8a59c36），
+#       原始输出见 evidence/2026-12-29/clean-clone-post-1016.txt。
+
+versionName=1.0.16
+versionCode=10016
+variant=release
+
+## 三 ABI
+
+chip=arm64-v8a
+size_bytes=57059029
+sha256=2588ce55aa549fb2342067aa7c33996bd4605bb638e4bb6d7a146802aa35a6d1
+copied_to=/sdcard/Download/DSH-Go/YUY-Box-1.0.16-arm64-v8a-release.apk
+
+chip=armeabi-v7a
+size_bytes=57885303
+sha256=0f0aa8b9767073e2162ea9fdc6eba9999497d549b405d6a0e42cc549aa1766b4
+
+chip=x86_64
+size_bytes=61037070
+sha256=0727a8beee31ab6ec86212d70b981ce715165110ea868bb2869a080008b6df83
+
+## 内容事实
+
+- APK 不含 geodata（assets 无 geosite.dat / geoip.dat；首启按需下载，见 1.0.15 起策略）。
+- 含三内核 .so：libbox.so / libmihomo.so / libxray.so（每 ABI 分包只含对应 ABI）。
+
+## 签名
+
+- apksigner verify：Verified using v2 scheme (APK Signature Scheme v2): true
+- 证书 SHA-256：64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0
+
+## 状态
+
+- 本地干净 clone 构建 = 验证证据；1.0.16 未合并 main / 未打 tag / 未发 Release，
+  没有 CI 构建的 GitHub Release 资产。真机与 1.0.15→1.0.16 覆盖安装未验证。
+
+## 历史作废证据
+
+- superseded-fdb7ae9-*（旧 HEAD fdb7ae9 / 1012 单测 / 旧 APK 哈希 3886c79c…、f98cfbdd…、ec76fa38…、旧 arm64 体积 57,042,137）
+  已被本轮最终 HEAD 8a59c36 的 1068 单测 / 新哈希取代，仅留档不引用。

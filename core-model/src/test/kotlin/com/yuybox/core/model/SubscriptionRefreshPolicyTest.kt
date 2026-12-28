@@ -300,6 +300,8 @@ class SubscriptionRefreshPolicyTest {
             legacy,
             LegacyDetourAction.FOLLOW_UPSTREAM,
             remoteDetourId = "remote-front",
+            // 1.0.16 第八轮：必须显式声明远端已知，否则（known=false 默认）拒绝假生效。
+            remoteDetourKnown = true,
         )
         assertEquals("remote-front", follow.detourProfileId)
         assertEquals(DetourSource.UPSTREAM, follow.detourSource)
@@ -714,10 +716,12 @@ class SubscriptionRefreshPolicyTest {
         assertTrue("提示要说明服务端身份变化: $hint", hint.contains("publicKey"))
         assertTrue("提示要带出改名（旧名→新名）: $hint", hint.contains("Reality 01") && hint.contains("Reality 01 新"))
 
-        // 多个候选（没有同名）无法确定是谁 → 不猜、不提示。
+        // 多个候选（没有同名）无法确定是谁 → 1.0.16 第八轮：不再静默，必须产出「无法唯一对应」warning。
         val twin1 = old.copy(id = "old-1", name = "A 1")
         val twin2 = old.copy(id = "old-2", name = "A 2")
-        assertTrue(SubscriptionRemap.serverIdentityChangeHints(listOf(twin1, twin2), listOf(renamed), emptyMap()).isEmpty())
+        val multi = SubscriptionRemap.serverIdentityChangeHints(listOf(twin1, twin2), listOf(renamed), emptyMap())
+        assertEquals("多候选无法唯一对应必须给出 warning", 1, multi.size)
+        assertTrue("warning 要说明无法唯一对应: ${multi.single()}", multi.single().contains("无法唯一对应"))
         // 非凭据连接参数也不同（换了 SNI）→ 不是「同端点换服务端身份」，不提示。
         val movedSni = renamed.copy(fields = renamed.fields + (FieldKeys.SNI to "other.example.com"))
         assertTrue(SubscriptionRemap.serverIdentityChangeHints(listOf(old), listOf(movedSni), emptyMap()).isEmpty())
@@ -773,6 +777,97 @@ class SubscriptionRefreshPolicyTest {
         )
         // pluginOpts 键名级仍算凭据（保持既有 API 语义），连接指纹由 nonCredentialFields 按值细化。
         assertTrue(SubscriptionRemap.isCredentialField(FieldKeys.PLUGIN_OPTS))
+    }
+
+    @Test
+    fun applyDetourSelectionRecordsLocalOnEmptyAndChange() {
+        // 1.0.16 第八轮：编辑页下拉选择纯逻辑（选空记 LOCAL + null，刷新不复活）。
+        val upstream = profile("p").copy(
+            detourProfileId = "remote-front",
+            detourSource = DetourSource.UPSTREAM,
+            lastRemoteDetourId = "remote-front",
+            lastRemoteDetourKnown = true,
+        )
+        // 重选同一目标 → 原样返回（不改来源）。
+        assertEquals(upstream, SubscriptionRefreshPolicy.applyDetourSelection(upstream, "remote-front"))
+        // 选新目标 → LOCAL。
+        val picked = SubscriptionRefreshPolicy.applyDetourSelection(upstream, "other-front")
+        assertEquals("other-front", picked.detourProfileId)
+        assertEquals(DetourSource.LOCAL, picked.detourSource)
+        // 选空 → LOCAL + null（本地手动「无」）。
+        val cleared = SubscriptionRefreshPolicy.applyDetourSelection(upstream, null)
+        assertNull(cleared.detourProfileId)
+        assertEquals(DetourSource.LOCAL, cleared.detourSource)
+        // 已 LOCAL + null 再选空是 no-op。
+        assertEquals(cleared, SubscriptionRefreshPolicy.applyDetourSelection(cleared, ""))
+        // UPSTREAM + null（上游已清除）再手动选空也必须落 LOCAL（不是 UPSTREAM，否则刷新会复活）。
+        val upstreamCleared = upstream.copy(detourProfileId = null)
+        val manualClear = SubscriptionRefreshPolicy.applyDetourSelection(upstreamCleared, null)
+        assertEquals(DetourSource.LOCAL, manualClear.detourSource)
+        // 保存规则：LOCAL + null 保持 LOCAL；刷新时 LOCAL + null 保持 null 不复活。
+        val source = SubscriptionRefreshPolicy.detourSourceAfterUserEdit(
+            existingDetourId = upstream.detourProfileId,
+            existingSource = upstream.detourSource,
+            editedDetourId = cleared.detourProfileId,
+            editedSource = cleared.detourSource,
+        )
+        assertEquals(DetourSource.LOCAL, source)
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = profile("p").copy(detourProfileId = "remote-front"),
+            old = upstream.copy(detourProfileId = null, detourSource = source, lastRemoteDetourKnown = true),
+            newIds = setOf("p", "remote-front"),
+        )
+        assertNull(merged.detourProfileId)
+        assertEquals(DetourSource.LOCAL, merged.detourSource)
+    }
+
+    @Test
+    fun staleLastRemoteDetourWithKnownFalseIsNotAdopted() {
+        // 1.0.16 第八轮：known=false 但残留旧 lastRemoteDetourId 非空 → 不得当远端值。
+        val stale = profile("p").copy(
+            detourProfileId = "front-local",
+            detourSource = DetourSource.LEGACY,
+            lastRemoteDetourId = "stale-remote-front",
+            lastRemoteDetourKnown = false,
+        )
+        assertTrue(SubscriptionRefreshPolicy.followUpstreamBlockedReason(stale) != null)
+        val result = SubscriptionRefreshPolicy.migrateLegacyDetour(
+            stale,
+            LegacyDetourAction.FOLLOW_UPSTREAM,
+            remoteDetourId = stale.lastRemoteDetourId,
+            remoteDetourKnown = stale.lastRemoteDetourKnown,
+        )
+        assertEquals("known=false 时不得假生效", stale, result)
+    }
+
+    @Test
+    fun refreshReportsBuildCombinesCleanupLegacyServerIdentityAndAmbiguous() {
+        // 1.0.16 第八轮：报告组装纯函数（warning 真到 UI 的数据源）。
+        val uuid = "11111111-2222-3333-4444-555555555555"
+        val old = profile(
+            "old",
+            name = "Reality 01",
+            server = "jp.example.com",
+            fields = mapOf(FieldKeys.UUID to uuid, FieldKeys.PUBLIC_KEY to "OLD-KEY"),
+        )
+        val remote = profile(
+            "new",
+            name = "Reality 01",
+            server = "jp.example.com",
+            fields = mapOf(FieldKeys.UUID to uuid, FieldKeys.PUBLIC_KEY to "NEW-KEY"),
+        )
+        val idMap = SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(remote))
+        assertTrue(idMap.isEmpty())
+        val report = SubscriptionRefreshReports.build(
+            oldProfiles = listOf(old),
+            remapped = listOf(remote),
+            idMap = idMap,
+            cleanupReports = listOf("清理报告"),
+        )
+        assertTrue(report.any { it == "清理报告" })
+        assertTrue(report.any { it.contains("服务端身份") && it.contains("publicKey") })
+        // 无旧节点/无清理 → 空报告。
+        assertTrue(SubscriptionRefreshReports.build(emptyList(), listOf(remote), emptyMap()).isEmpty())
     }
 
     @Test
