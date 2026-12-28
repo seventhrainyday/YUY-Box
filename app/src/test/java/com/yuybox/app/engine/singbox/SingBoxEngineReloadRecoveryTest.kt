@@ -230,9 +230,10 @@ class SingBoxEngineReloadRecoveryTest {
             bridge.server.failWhen = { it == new.config }
             val thrown = runCatching { engine.reload(new) }.exceptionOrNull()
             assertNotNull(thrown)
+            // 新配置在 startOrReload 阶段就失败（未进入后验），恢复旧内核后必须对旧配置做本地入站后验。
             assertEquals(
-                "恢复旧内核后必须对旧配置做本地入站后验（依次：新配置、旧配置）",
-                listOf(new.config, oldConfig),
+                "恢复旧内核后必须对旧配置做本地入站后验",
+                listOf(oldConfig),
                 verified.toList(),
             )
             assertEquals(old, engine.attachedSessionForTest())
