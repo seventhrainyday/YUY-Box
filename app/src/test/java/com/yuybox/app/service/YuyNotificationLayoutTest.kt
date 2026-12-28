@@ -9,6 +9,7 @@ import java.io.File
 /**
  * 自定义通知布局的纯 JVM 结构断言：
  * RemoteViews 不能在普通 JVM 单测里真实 inflate，这里保证布局 ID/控件与 YuyNotifications 引用一致，
+ * 以及 1.0.13 的标题/字号/行距/padding/显式颜色属性（真机截图验收不在此单测内完成），
  * 以及通知仍使用 DecoratedCustomViewStyle + RemoteViews + 脱敏 publicVersion。
  */
 class YuyNotificationLayoutTest {
@@ -34,13 +35,54 @@ class YuyNotificationLayoutTest {
         Regex("""<$tag\b[^>]*?android:id="@\+id/$id"[^>]*?/>""").find(xml)?.value
             ?: error("未找到 <$tag> @+id/$id")
 
+    /** 取出包含指定 id 的根 LinearLayout 起始标签。 */
+    private fun rootTag(xml: String, id: String): String =
+        Regex("""<LinearLayout\b[^>]*?android:id="@\+id/$id"[^>]*?>""").find(xml)?.value
+            ?: error("未找到根布局 @+id/$id")
+
     @Test
-    fun collapsedLayoutHasTwoTextLines() {
+    fun collapsedLayoutHasTitleAndTwoSpeedLines() {
         assertTrue(collapsed.contains("@+id/notif_collapsed_root"))
+        assertTrue(collapsed.contains("@+id/notif_collapsed_title"))
         assertTrue(collapsed.contains("@+id/notif_collapsed_line1"))
         assertTrue(collapsed.contains("@+id/notif_collapsed_line2"))
         val textViews = Regex("<TextView\\b").findAll(collapsed).count()
-        assertTrue("折叠布局只保留两行 TextView，实际 $textViews", textViews == 2)
+        assertTrue("折叠布局=标题 + 两行速度，实际 $textViews", textViews == 3)
+        val root = rootTag(collapsed, "notif_collapsed_root")
+        assertTrue("折叠根布局上 padding 应为 4dp: $root", root.contains("android:paddingTop=\"4dp\""))
+        assertTrue("折叠根布局下 padding 应为 4dp: $root", root.contains("android:paddingBottom=\"4dp\""))
+    }
+
+    @Test
+    fun collapsedTitleIs15spBoldSingleLinePrimaryWhite() {
+        val title = viewBlock(collapsed, "TextView", "notif_collapsed_title")
+        assertTrue("折叠标题字号应为 15sp: $title", title.contains("android:textSize=\"15sp\""))
+        assertTrue("折叠标题应加粗: $title", title.contains("android:textStyle=\"bold\""))
+        assertTrue(
+            "折叠标题应单行省略: $title",
+            title.contains("android:maxLines=\"1\"") && title.contains("android:ellipsize=\"end\""),
+        )
+        assertTrue(
+            "折叠标题主文字应显式 #FFFFFF 资源: $title",
+            title.contains("android:textColor=\"@color/yuy_notification_primary\""),
+        )
+    }
+
+    @Test
+    fun collapsedSpeedLinesAre14spPrimaryWhiteWithLineSpacing() {
+        listOf("notif_collapsed_line1", "notif_collapsed_line2").forEach { id ->
+            val block = viewBlock(collapsed, "TextView", id)
+            assertTrue("$id 字号应为 14sp: $block", block.contains("android:textSize=\"14sp\""))
+            assertTrue("$id 行距应为 3dp: $block", block.contains("android:lineSpacingExtra=\"3dp\""))
+            assertTrue(
+                "$id 主文字应显式 #FFFFFF 资源: $block",
+                block.contains("android:textColor=\"@color/yuy_notification_primary\""),
+            )
+            assertTrue(
+                "$id 应单行省略: $block",
+                block.contains("android:maxLines=\"1\"") && block.contains("android:ellipsize=\"end\""),
+            )
+        }
     }
 
     @Test
@@ -66,21 +108,44 @@ class YuyNotificationLayoutTest {
     }
 
     @Test
-    fun expandedTotalsUsesSystemPrimaryTextColorAnd13sp() {
-        val totals = viewBlock(expanded, "TextView", "notif_expanded_totals")
+    fun expandedTitleIs16spBoldSingleLinePrimaryWhite() {
+        val title = viewBlock(expanded, "TextView", "notif_expanded_title")
+        assertTrue("展开标题字号应为 16sp: $title", title.contains("android:textSize=\"16sp\""))
+        assertTrue("展开标题应加粗: $title", title.contains("android:textStyle=\"bold\""))
         assertTrue(
-            "总量行必须使用系统 primary 文本色: $totals",
-            totals.contains("android:textColor=\"?android:attr/textColorPrimary\""),
+            "展开标题应单行省略: $title",
+            title.contains("android:maxLines=\"1\"") && title.contains("android:ellipsize=\"end\""),
         )
-        assertTrue("总量行字号应为 13sp: $totals", totals.contains("android:textSize=\"13sp\""))
+        assertTrue(
+            "展开标题主文字应显式 #FFFFFF 资源: $title",
+            title.contains("android:textColor=\"@color/yuy_notification_primary\""),
+        )
+        val root = rootTag(expanded, "notif_expanded_root")
+        assertTrue("展开根布局上 padding 应为 4dp: $root", root.contains("android:paddingTop=\"4dp\""))
+        assertTrue("展开根布局下 padding 应为 4dp: $root", root.contains("android:paddingBottom=\"4dp\""))
     }
 
     @Test
-    fun expandedSecondaryLinesUseThemed70PercentColorAnd13sp() {
-        assertTrue(
-            "展开布局不应再使用系统 secondary 文本色（对比度不足）",
-            !expanded.contains("?android:attr/textColorSecondary"),
-        )
+    fun expandedBodyAndTotalsAre14spPrimaryWhiteWithLineSpacing() {
+        listOf("notif_expanded_line1", "notif_expanded_line2", "notif_expanded_totals").forEach { id ->
+            val block = viewBlock(expanded, "TextView", id)
+            assertTrue("$id 字号应为 14sp: $block", block.contains("android:textSize=\"14sp\""))
+            assertTrue("$id 行距应为 3dp: $block", block.contains("android:lineSpacingExtra=\"3dp\""))
+            assertTrue(
+                "$id 正文/总量应显式 #FFFFFF 资源: $block",
+                block.contains("android:textColor=\"@color/yuy_notification_primary\""),
+            )
+        }
+    }
+
+    @Test
+    fun expandedSecondaryLinesUseExplicit70PercentWhiteAnd14sp() {
+        listOf("?android:attr/textColorPrimary", "?android:attr/textColorSecondary").forEach { attr ->
+            assertTrue(
+                "通知布局不应依赖主题文本色 $attr（App 浅色主题会解析成深字）",
+                !expanded.contains(attr) && !collapsed.contains(attr),
+            )
+        }
         listOf(
             "TextView" to "notif_expanded_meta",
             "Chronometer" to "notif_expanded_chronometer",
@@ -88,24 +153,32 @@ class YuyNotificationLayoutTest {
         ).forEach { (tag, id) ->
             val block = viewBlock(expanded, tag, id)
             assertTrue(
-                "$id 必须使用自定义 70% 次要色资源: $block",
+                "$id 次要文字应显式 #B3FFFFFF 资源: $block",
                 block.contains("android:textColor=\"@color/yuy_notification_secondary\""),
             )
-            assertTrue("$id 字号应为 13sp: $block", block.contains("android:textSize=\"13sp\""))
+            assertTrue("$id 字号应为 14sp: $block", block.contains("android:textSize=\"14sp\""))
+            assertTrue("$id 行距应为 3dp: $block", block.contains("android:lineSpacingExtra=\"3dp\""))
         }
     }
 
     @Test
-    fun secondaryNotificationColorIs70PercentAndDefinedForLightAndNight() {
-        val pattern = Regex("""<color\s+name="yuy_notification_secondary">#([0-9A-Fa-f]{8})</color>""")
-        val light = pattern.find(lightColors)?.groupValues?.get(1)?.uppercase()
-        val night = pattern.find(nightColors)?.groupValues?.get(1)?.uppercase()
-        assertNotNull("res/values/colors.xml 缺少 yuy_notification_secondary", light)
-        assertNotNull("res/values-night/colors.xml 缺少 yuy_notification_secondary", night)
-        // alpha 0xB3 = 179/255 ≈ 70.2% 不透明；浅色用黑、深色用白，禁止写死单一颜色。
-        assertEquals("B3000000", light)
-        assertEquals("B3FFFFFF", night)
-        assertTrue("浅色与深色不能共用同一写死颜色", light != night)
+    fun notificationColorsAreExplicitWhiteAnd70PercentWhiteInLightAndNight() {
+        val primaryPattern = Regex("""<color\s+name="yuy_notification_primary">#([0-9A-Fa-f]+)</color>""")
+        val secondaryPattern = Regex("""<color\s+name="yuy_notification_secondary">#([0-9A-Fa-f]+)</color>""")
+        val lightPrimary = primaryPattern.find(lightColors)?.groupValues?.get(1)?.uppercase()
+        val nightPrimary = primaryPattern.find(nightColors)?.groupValues?.get(1)?.uppercase()
+        val lightSecondary = secondaryPattern.find(lightColors)?.groupValues?.get(1)?.uppercase()
+        val nightSecondary = secondaryPattern.find(nightColors)?.groupValues?.get(1)?.uppercase()
+        assertNotNull("res/values/colors.xml 缺少 yuy_notification_primary", lightPrimary)
+        assertNotNull("res/values-night/colors.xml 缺少 yuy_notification_primary", nightPrimary)
+        assertNotNull("res/values/colors.xml 缺少 yuy_notification_secondary", lightSecondary)
+        assertNotNull("res/values-night/colors.xml 缺少 yuy_notification_secondary", nightSecondary)
+        // 通知栏由系统按深色底渲染：主文字显式不透明白，浅色/深色主题都必须一致。
+        assertEquals("FFFFFF", lightPrimary)
+        assertEquals("FFFFFF", nightPrimary)
+        // alpha 0xB3 = 179/255 ≈ 70.2% 不透明白。
+        assertEquals("B3FFFFFF", lightSecondary)
+        assertEquals("B3FFFFFF", nightSecondary)
     }
 
     @Test
@@ -124,6 +197,22 @@ class YuyNotificationLayoutTest {
                 notificationsSource.contains("views.setTextColor(R.id.$id, secondary)"),
             )
         }
+    }
+
+    @Test
+    fun remoteViewsBindGroupAwareTitleToCollapsedAndExpandedRows() {
+        assertTrue(
+            "折叠标题应绑定 content.displayTitle（[分组] 节点名）",
+            notificationsSource.contains("views.setTextViewText(R.id.notif_collapsed_title, content.displayTitle)"),
+        )
+        assertTrue(
+            "展开标题应绑定 content.displayTitle（[分组] 节点名）",
+            notificationsSource.contains("views.setTextViewText(R.id.notif_expanded_title, content.displayTitle)"),
+        )
+        assertTrue(
+            "标题分组名应来自 ServiceState.connectedGroupName",
+            notificationsSource.contains("ServiceState.connectedGroupName.value"),
+        )
     }
 
     @Test

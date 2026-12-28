@@ -22,6 +22,8 @@ data class ActiveMeta(
     val chainHopProfiles: Map<String, List<String>> = emptyMap(),
     val finalTag: String = "",
     val profileName: String = "",
+    /** 通知标题分组名（「[分组] 节点名」）；旧 meta 缺省为空，不影响兼容。 */
+    val groupName: String = "",
     val mode: String = "VPN",
     val engine: KernelEngine = KernelEngine.SING_BOX,
     val format: ConfigFormat = ConfigFormat.SING_BOX_JSON,

@@ -12,8 +12,9 @@ import com.yuybox.app.logging.PersistentLog
  *
  * 1.0.12 起每次切核都由 ProcessRestart 以 NEW_TASK（不带 CLEAR_TOP|SINGLE_TOP）启动新实例；
  * 万一系统仍复用实例走 onNewIntent，这里也会重置全部状态、重写 ready marker 并重跑流程。
- * 流程：onResume（确认已回到前台）→ 等旧主进程退出 → 等 500ms 内服务 ack（服务收到
- * ACTION_START 会立即拉 MainActivity）→ 超时或终态立刻拉 MainActivity 兜底 → finish 自己。
+ * 流程：onResume（确认已回到前台后才写 ready marker 并开始）→ 等旧主进程退出 → 等 500ms
+ * 内服务 ack（服务收到 ACTION_START 会立即拉 MainActivity）→ 超时或终态立刻拉 MainActivity
+ * 兜底 → finish 自己。未 RESUMED 时绝不写 marker，避免旧进程自杀但恢复从未开始。
  */
 class EngineRestartActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
@@ -21,6 +22,7 @@ class EngineRestartActivity : Activity() {
     private var oldProcessPhaseDone = false
     private var uiLaunchRequested = false
     private var resumed = false
+    private var requestValid = false
     private var requestToken = ""
     private var requestReceivedAt = 0L
     private var extraRestore = false
@@ -50,7 +52,12 @@ class EngineRestartActivity : Activity() {
         resumed = true
         // 必须等 Activity 真正回到前台(RESUMED)后再发 ACTION_START：
         // Android 12+ 限制后台 startForegroundService，跳板未置前台就发会被拦/延迟。
-        if (!sequenceStarted) startRequestSequence("resumed")
+        // ready marker 也必须在 RESUMED 之后才写：onCreate 就写会让旧进程在跳板从未进入
+        // 前台（因此从未发 ACTION_START）时自杀，留下守卫黑洞且无人恢复。
+        if (requestValid && !sequenceStarted) {
+            markTrampolineReady("resumed")
+            startRequestSequence("resumed")
+        }
     }
 
     override fun onPause() {
@@ -74,6 +81,7 @@ class EngineRestartActivity : Activity() {
         val currentGeneration = ProcessRestart.readTrampolineGeneration(this)
         val incoming = intent?.getStringExtra(ProcessRestart.EXTRA_RESTART_GENERATION).orEmpty()
         if (!RestoreHandoffPolicy.trampolineGenerationMatches(currentGeneration, incoming)) {
+            requestValid = false
             PersistentLog.append(
                 "WARN",
                 "[ENGINE] restart trampoline stale request ($via): generation=${incoming.ifBlank { "legacy" }} current=${currentGeneration ?: "none"}; exiting without touching restore/handoff",
@@ -81,6 +89,7 @@ class EngineRestartActivity : Activity() {
             finish()
             return
         }
+        requestValid = true
         requestToken = incoming
         extraRestore = intent?.getBooleanExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, false) == true
         extraTarget = intent?.getStringExtra(ProcessRestart.EXTRA_TARGET_ENGINE)
@@ -91,16 +100,40 @@ class EngineRestartActivity : Activity() {
             "INFO",
             "[ENGINE] restart trampoline $via pid=${android.os.Process.myPid()} restore=${request?.enabled == true} target=${request?.targetEngine ?: "active"} extraRestore=$extraRestore generation=${incoming.ifBlank { "legacy" }}",
         )
-        // 通知旧主进程：跳板 Activity 已被系统创建；旧进程只有看到该 marker 才会退出。
-        // 复用实例走 onNewIntent 时也必须重写，因为旧进程在启动跳板前已删除 marker。
+        if (resumed) {
+            // 复用实例走 onNewIntent 时也必须重写 marker，因为旧进程在启动跳板前已删除 marker。
+            markTrampolineReady(via)
+            startRequestSequence(via)
+        } else {
+            // 尚未 resume：绝不写 ready marker（否则旧进程会自杀但恢复流程从未开始），
+            // 等 onResume 写 marker 后再进入等待旧进程退出/发 ACTION_START 的流程。
+            sequenceStarted = false
+            PersistentLog.append(
+                "INFO",
+                "[ENGINE] restart trampoline $via not resumed yet; deferring ready marker and ACTION_START until onResume",
+            )
+        }
+    }
+
+    /**
+     * 通知旧主进程跳板已真正进入前台；旧进程只有在看到该 marker 后才会退出。
+     * 未 RESUMED 时拒绝写（调用方为守卫看门狗留出自动恢复的时间窗）。
+     */
+    private fun markTrampolineReady(via: String) {
+        if (!EngineSwitchGuardPolicy.shouldWriteTrampolineReadyMarker(resumed)) {
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] restart trampoline not resumed; refusing to write ready marker ($via)",
+            )
+            return
+        }
         runCatching {
             java.io.File(filesDir, ProcessRestart.TRAMPOLINE_READY_MARKER)
                 .writeText(System.currentTimeMillis().toString())
-            PersistentLog.append("INFO", "[ENGINE] restart trampoline ready marker written ($via)")
+            PersistentLog.append("INFO", "[ENGINE] restart trampoline ready marker written after resume ($via)")
         }.onFailure {
             PersistentLog.append("ERROR", "[ENGINE] unable to write trampoline ready marker: ${it.javaClass.simpleName}: ${it.message}")
         }
-        if (resumed) startRequestSequence(via) else sequenceStarted = false
     }
 
     private fun startRequestSequence(trigger: String) {

@@ -110,4 +110,28 @@ class PersistentLogCoreTest {
         assertEquals(2, exported.split("[123456]").size - 1)
         assertEquals(1, exported.split("[654321]").size - 1)
     }
+
+    @Test
+    fun exportStripsAnsiFromNewAndLegacyPersistedLogs() {
+        val dir = tempDir()
+        val core = PersistentLogCore(dir, maxFiles = 3, maxBytes = 1_000_000, redact = { it })
+        core.start(1, "1.0.13", "test", 1_700_000_000_000)
+        core.append(
+            "FATAL",
+            "\u001B[31mFATAL\u001B[0m[0000] 中文日志\n第二行\u001B[1m\u001B[0m",
+            1_700_000_000_001,
+        )
+        val exported = core.exportText()
+        assertFalse("新写入的日志导出不应包含 ANSI", exported.contains("\u001B"))
+        assertTrue("普通内容与中文必须保留", exported.contains("FATAL[0000] 中文日志"))
+        assertTrue("多行日志必须保留后续行", exported.contains("第二行"))
+
+        // 模拟升级前已落盘、仍带 ANSI 的旧日志：导出时必须同样剥离。
+        File(dir, "yuybox-20260101-1700000000000-99.log")
+            .writeText("\u001B[32mLEGACY-GREEN\u001B[0m\nplain line\n")
+        val legacyExported = core.exportText()
+        assertFalse("旧日志导出不应包含 ANSI", legacyExported.contains("\u001B"))
+        assertTrue(legacyExported.contains("LEGACY-GREEN"))
+        assertTrue(legacyExported.contains("plain line"))
+    }
 }

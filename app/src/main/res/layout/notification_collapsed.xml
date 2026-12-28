@@ -1,31 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 折叠自定义通知：只放两行，避免在系统折叠高度限制内被裁剪。 -->
+<!-- 折叠自定义通知：标题（[分组] 节点名）+ 两行速度；颜色显式白色，不跟随 App 浅色主题。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/notif_collapsed_root"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
     android:paddingStart="8dp"
-    android:paddingTop="2dp"
+    android:paddingTop="4dp"
     android:paddingEnd="8dp"
-    android:paddingBottom="2dp">
+    android:paddingBottom="4dp">
+
+    <TextView
+        android:id="@+id/notif_collapsed_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:textColor="@color/yuy_notification_primary"
+        android:textSize="15sp"
+        android:textStyle="bold" />
 
     <TextView
         android:id="@+id/notif_collapsed_line1"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:ellipsize="end"
+        android:lineSpacingExtra="3dp"
         android:maxLines="1"
-        android:textColor="?android:attr/textColorPrimary"
-        android:textSize="13sp" />
+        android:textColor="@color/yuy_notification_primary"
+        android:textSize="14sp" />
 
     <TextView
         android:id="@+id/notif_collapsed_line2"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:ellipsize="end"
+        android:lineSpacingExtra="3dp"
         android:maxLines="1"
-        android:textColor="?android:attr/textColorPrimary"
-        android:textSize="13sp"
+        android:textColor="@color/yuy_notification_primary"
+        android:textSize="14sp"
         android:visibility="gone" />
 </LinearLayout>

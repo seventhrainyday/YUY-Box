@@ -1,6 +1,8 @@
 package com.yuybox.app.engine.xray
 
 import com.yuybox.app.engine.EngineLogLevel
+import com.yuybox.app.logging.NetworkLogClassifier
+import com.yuybox.core.config.LogRedactor
 
 /**
  * Xray access/error 源日志行解析。
@@ -9,6 +11,10 @@ import com.yuybox.app.engine.EngineLogLevel
  * `[Debug]` / `[Info]` / `[Warning]` / `[Error]`（见 common/log/log.go 与 log/severity.go）。
  * access 文件写的是 `log.AccessMessage`（`from ... accepted ... [in >> out]`），本身没有级别头，
  * 应按 INFO 处理。之前把整个 error 文件默认当 WARN，导致普通 `[Info]` 行也显示为 WARN。
+ *
+ * 出站失败（`failed to process outbound`）在 Xray 里常以 `[Info]` 打印，但属于需要用户注意的
+ * 失败：若映射后的级别低于 WARN（INFO/DEBUG/TRACE），提升为 WARN；WARN/ERROR/FATAL/PANIC
+ * 保持原级别，普通 Info/Debug 行不受影响。匹配前移除 ANSI 转义，兼容彩色日志。
  */
 internal object XrayLogParser {
     private val levelHeader = Regex(
@@ -18,8 +24,10 @@ internal object XrayLogParser {
 
     /** 按日志头映射级别；没有可识别级别头时回退到 [defaultLevel]（access=INFO，error=WARN）。 */
     fun level(line: String, defaultLevel: EngineLogLevel): EngineLogLevel {
-        val token = levelHeader.find(line)?.groupValues?.getOrNull(1)?.lowercase() ?: return defaultLevel
-        return when (token) {
+        val clean = LogRedactor.stripAnsi(line)
+        val token = levelHeader.find(clean)?.groupValues?.getOrNull(1)?.lowercase()
+        val mapped = when (token) {
+            null -> defaultLevel
             "debug" -> EngineLogLevel.DEBUG
             "info" -> EngineLogLevel.INFO
             "warn", "warning" -> EngineLogLevel.WARN
@@ -27,6 +35,16 @@ internal object XrayLogParser {
             "fatal" -> EngineLogLevel.FATAL
             "panic" -> EngineLogLevel.PANIC
             else -> defaultLevel
+        }
+        // EngineLogLevel 的 ordinal 越小级别越高（PANIC=0 .. TRACE=6）。
+        // 仅提升 INFO/DEBUG/TRACE，绝不把 WARN/ERROR/FATAL/PANIC 降级。
+        return if (
+            NetworkLogClassifier.isXrayOutboundFailure(clean) &&
+            mapped.ordinal > EngineLogLevel.WARN.ordinal
+        ) {
+            EngineLogLevel.WARN
+        } else {
+            mapped
         }
     }
 }

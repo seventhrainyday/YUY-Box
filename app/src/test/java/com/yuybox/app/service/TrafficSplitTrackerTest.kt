@@ -3,6 +3,8 @@ package com.yuybox.app.service
 import com.yuybox.core.model.RouteMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -357,5 +359,207 @@ class TrafficSplitTrackerTest {
         assertFalse(split.available)
         assertFalse(split.directKnown)
         assertFalse(split.proxyKnown)
+    }
+
+    @Test
+    fun ruleModeDirectSilenceBeyondWindowDegradesToTotalOnly() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.RULE, "p_node")
+        tracker.onOutbound("p_node", 9000, 18000)
+
+        val start = 1000L
+        val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
+        val first = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start)
+        assertTrue("刚启动/窗口未到不应降级", first.available)
+        assertFalse(first.directSilenceDegraded)
+        assertNull(first.selfCheckWarning)
+
+        val beforeWindow = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start + window - 1)
+        assertTrue("窗口未到仍显示两行", beforeWindow.available)
+        assertFalse(beforeWindow.directSilenceDegraded)
+
+        val degraded = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start + window)
+        assertFalse("规则模式 direct 恒 0 超过窗口必须降级为总速度", degraded.available)
+        assertTrue(degraded.directSilenceDegraded)
+        assertFalse("降级后 direct 不再标记为可信", degraded.directKnown)
+        assertEquals(0L, degraded.proxyUploadTotal)
+        assertEquals(0L, degraded.directUploadTotal)
+        assertNotNull("降级时应输出一次自检告警", degraded.selfCheckWarning)
+        assertTrue(degraded.selfCheckWarning!!.contains("traffic split degraded"))
+    }
+
+    @Test
+    fun ruleModeSelfCheckRequiresMinimumSamples() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.RULE, "p_node")
+        tracker.onOutbound("p_node", 9000, 18000)
+
+        val start = 1000L
+        val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
+        // 只有 2 次采样：即使时间窗口已到也不得凭单次/少量样本误降级。
+        tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start)
+        val twoSamples = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start + window)
+        assertTrue(twoSamples.available)
+        assertFalse(twoSamples.directSilenceDegraded)
+
+        val threeSamples = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start + window + 1000)
+        assertFalse(threeSamples.available)
+        assertTrue(threeSamples.directSilenceDegraded)
+    }
+
+    @Test
+    fun ruleModeSelfCheckWarningIsRateLimited() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.RULE, "p_node")
+        tracker.onOutbound("p_node", 9000, 18000)
+
+        val start = 1000L
+        val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
+        val interval = TrafficSplitTracker.RULE_DIRECT_SILENCE_WARN_INTERVAL_MS
+        tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start)
+        tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start + window - 1)
+        val degradedAt = start + window
+        val firstWarn = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), degradedAt)
+        assertNotNull(firstWarn.selfCheckWarning)
+
+        val quiet = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), degradedAt + 1000)
+        assertFalse(quiet.available)
+        assertTrue(quiet.directSilenceDegraded)
+        assertNull("限频窗口内不得重复刷告警", quiet.selfCheckWarning)
+
+        val nextWarn = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), degradedAt + interval)
+        assertNotNull("超过限频间隔后应再次告警", nextWarn.selfCheckWarning)
+    }
+
+    @Test
+    fun ruleModeDirectSilenceRecoversWhenDirectReportsData() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.RULE, "p_node")
+        tracker.onOutbound("p_node", 9000, 18000)
+
+        val start = 1000L
+        val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
+        tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start)
+        tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start + window - 1)
+        val degradedAt = start + window
+        val degraded = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), degradedAt)
+        assertFalse(degraded.available)
+
+        // 直连上报恢复：降级立即解除，继续从总量中扣除直连。
+        tracker.onOutbound("direct", 100, 200)
+        val recovered = tracker.snapshot(
+            total(upBps = 500, downBps = 1000, upTotal = 9100, downTotal = 18200),
+            degradedAt + 2000,
+        )
+        assertTrue(recovered.available)
+        assertFalse(recovered.directSilenceDegraded)
+        assertTrue(recovered.directKnown)
+        assertNull(recovered.selfCheckWarning)
+        assertEquals(100L, recovered.directUploadTotal)
+        assertEquals(200L, recovered.directDownloadTotal)
+        assertEquals(9000L, recovered.proxyUploadTotal)
+        assertEquals(18000L, recovered.proxyDownloadTotal)
+    }
+
+    @Test
+    fun ruleModeZeroTrafficDoesNotDegradeAndStartsWindowWhenTrafficAppears() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.RULE, "p_node")
+
+        val start = 1000L
+        val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
+        val idle = tracker.snapshot(
+            total(upBps = 0, downBps = 0, upTotal = 0, downTotal = 0),
+            start,
+        )
+        assertTrue(idle.available)
+        assertFalse(idle.directSilenceDegraded)
+
+        val stillIdle = tracker.snapshot(
+            total(upBps = 0, downBps = 0, upTotal = 0, downTotal = 0),
+            start + window + 10_000,
+        )
+        assertTrue("总流量为 0 时不得降级", stillIdle.available)
+        assertFalse(stillIdle.directSilenceDegraded)
+
+        // 流量刚出现：即使服务已运行很久，也要从首个有流量的采样重新计时。
+        val firstTrafficAt = start + window + 20_000
+        val firstTraffic = tracker.snapshot(
+            total(upTotal = 9000, downTotal = 18000),
+            firstTrafficAt,
+        )
+        assertTrue(firstTraffic.available)
+        assertFalse(firstTraffic.directSilenceDegraded)
+
+        val beforeWindow = tracker.snapshot(
+            total(upTotal = 9000, downTotal = 18000),
+            firstTrafficAt + window - 1,
+        )
+        assertTrue(beforeWindow.available)
+        assertFalse(beforeWindow.directSilenceDegraded)
+
+        val degraded = tracker.snapshot(
+            total(upTotal = 9000, downTotal = 18000),
+            firstTrafficAt + window,
+        )
+        assertFalse(degraded.available)
+        assertTrue(degraded.directSilenceDegraded)
+    }
+
+    @Test
+    fun ruleModeSelfCheckUsesPerGenerationDirectBaseline() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.RULE, "p_node")
+        tracker.onOutbound("direct", 100, 200)
+        tracker.onOutbound("p_node", 9000, 18000)
+        tracker.snapshot(total(upTotal = 9100, downTotal = 18200), 1000)
+
+        // 新引擎代次：会话直连总量保留，但本代尚无 direct 上报。
+        tracker.resetBaseline()
+        tracker.markKnownSources(RouteMode.RULE, "p_node")
+        tracker.onOutbound("p_node", 100, 100)
+
+        val start = 2000L
+        val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
+        tracker.snapshot(total(upTotal = 9200, downTotal = 18300), start)
+        tracker.snapshot(total(upTotal = 9200, downTotal = 18300), start + window - 1)
+        val degraded = tracker.snapshot(total(upTotal = 9200, downTotal = 18300), start + window)
+
+        assertFalse(degraded.available)
+        assertTrue(degraded.directSilenceDegraded)
+    }
+
+    @Test
+    fun globalModeKnownDirectZeroNeverDegrades() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.GLOBAL, "p_node")
+        tracker.onOutbound("p_node", 9000, 18000)
+
+        val start = 1000L
+        val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
+        tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start)
+        tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start + window - 1)
+        val split = tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start + window + 60_000)
+
+        assertTrue("global 模式仍可按已知零值显示两行", split.available)
+        assertFalse(split.directSilenceDegraded)
+        assertNull(split.selfCheckWarning)
+    }
+
+    @Test
+    fun directModeKnownProxyZeroNeverDegrades() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.DIRECT, "direct")
+        tracker.onOutbound("direct", 7000, 14000)
+
+        val start = 1000L
+        val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
+        tracker.snapshot(total(upTotal = 7000, downTotal = 14000), start)
+        tracker.snapshot(total(upTotal = 7000, downTotal = 14000), start + window - 1)
+        val split = tracker.snapshot(total(upTotal = 7000, downTotal = 14000), start + window + 60_000)
+
+        assertTrue("direct 模式仍可按已知零值显示两行", split.available)
+        assertFalse(split.directSilenceDegraded)
+        assertNull(split.selfCheckWarning)
     }
 }

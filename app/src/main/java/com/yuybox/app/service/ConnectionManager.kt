@@ -47,6 +47,8 @@ object ConnectionManager {
             val groupTags: Map<String, String>,
             val finalTag: String,
             val profileName: String,
+            /** 通知标题分组名；选中节点所属分组，未分组/组本身即出站时为空。 */
+            val groupName: String = "",
             val settings: AppSettings,
             val engine: KernelEngine = KernelEngine.SING_BOX,
             val format: ConfigFormat = ConfigFormat.SING_BOX_JSON,
@@ -220,6 +222,9 @@ object ConnectionManager {
                 }
                 val selected = profiles.firstOrNull { it.id == settings.selectedProfileId }
                 val finalGroup = groups.firstOrNull { result.groupTags[it.id] == result.finalTag }
+                val selectedGroupName = selected?.groupId
+                    ?.let { id -> groups.firstOrNull { it.id == id }?.name }
+                    .orEmpty()
                 val profileName = when {
                     selected == null && finalGroup != null && finalGroup.type == com.yuybox.core.model.GroupType.CHAIN -> finalGroup.name
                     finalGroup != null && selected?.groupId == finalGroup.id -> finalGroup.name
@@ -233,6 +238,7 @@ object ConnectionManager {
                     groupTags = result.groupTags,
                     finalTag = result.finalTag,
                     profileName = profileName,
+                    groupName = selectedGroupName,
                     settings = settings,
                     engine = result.engine,
                     format = result.format,
@@ -258,6 +264,7 @@ object ConnectionManager {
             chainHopProfiles = outcome.chainHopProfiles,
             finalTag = outcome.finalTag,
             profileName = outcome.profileName,
+            groupName = outcome.groupName,
             mode = outcome.settings.serviceMode.name,
             engine = outcome.engine,
             format = outcome.format,

@@ -57,7 +57,9 @@ class PersistentLogCore(
     }
 
     fun append(level: String, message: String, time: Long = System.currentTimeMillis()) {
-        val safe = redact(message)
+        // 落盘前统一去掉 ANSI 控制序列（FATAL 彩色码等），避免导出文件带终端转义；
+        // 先移除再脱敏，防止颜色码夹在凭据键值中间导致脱敏规则漏匹配。
+        val safe = redact(LogRedactor.stripAnsi(message))
         synchronized(lock) {
             if (out == null) openNewFileLocked(time, dayKey(time))
             for (line in safe.split('\n', '\r')) {
@@ -97,7 +99,8 @@ class PersistentLogCore(
             val builder = StringBuilder()
             for (file in files) {
                 builder.append("===== LOG FILE: ").append(file.name).append(" =====\n")
-                runCatching { builder.append(file.readText()) }
+                // 导出时再剥离一次：兼容升级前已落盘、仍带 ANSI 的旧日志文件。
+                runCatching { builder.append(LogRedactor.stripAnsi(file.readText())) }
                     .onFailure { builder.append("<unreadable: ").append(it.javaClass.simpleName).append(">\n") }
                 if (builder.isNotEmpty() && builder.last() != '\n') builder.append('\n')
             }

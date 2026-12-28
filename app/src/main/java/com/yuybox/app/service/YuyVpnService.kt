@@ -180,7 +180,8 @@ class YuyVpnService : VpnService(), EngineHost {
                 ServiceState.status,
                 ServiceState.traffic,
                 ServiceState.connectedProfileName,
-            ) { status, traffic, name -> Triple(status, traffic, name) }
+                ServiceState.connectedGroupName,
+            ) { _, _, _, _ -> Unit }
                 .conflate()
                 .collect {
                     delay(1000)
@@ -367,6 +368,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     return
                 }
                 ServiceState.connectedProfileName.value = load.meta.profileName
+                ServiceState.connectedGroupName.value = load.meta.groupName
                 when (SessionEntryPolicy.mode(currentEngine != null)) {
                     SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSession(load.config, settings, load.meta, source)
                     SessionEntryPolicy.Mode.COLD_START -> startSession(load.config, settings, load.meta, source)
@@ -453,6 +455,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
                 is ActiveLoadResult.Ready -> {
                     ServiceState.connectedProfileName.value = load.meta.profileName
+                    ServiceState.connectedGroupName.value = load.meta.groupName
                     when (SessionEntryPolicy.mode(currentEngine != null)) {
                         SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSession(load.config, settings, load.meta, source = src)
                         SessionEntryPolicy.Mode.COLD_START -> startSession(load.config, settings, load.meta, source = src)
@@ -741,6 +744,26 @@ class YuyVpnService : VpnService(), EngineHost {
             routeMode = oldSettings.routeMode,
             bypassCn = oldSettings.bypassCn,
         )
+        // 1.0.13：reload 增量预检本地入站端口。旧引擎此时仍在运行，只探测与旧监听不重合的新监听
+        // （改端口 / 关闭->开启 localMixed / lanShare 改变监听地址）；同一监听跳过，避免误报自身占用。
+        // 失败必须在设置 STARTING、停止旧引擎、调用 engine.reload 之前拒绝，保持旧配置继续运行。
+        LocalMixedPortPreflight.reloadFailureMessage(oldSettings, settings)?.let { message ->
+            EngineTrace.error("service", "reload local mixed port preflight failed", "reason=$message source=$source")
+            // ConnectionManager 已把新配置写盘；拒绝后回滚 active 到旧会话，避免进程重建/自动恢复再次指向失败配置。
+            val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
+            val rejected = buildString {
+                append("新配置本地入站端口预检失败，已拒绝重载，旧配置继续运行：$message")
+                if (diskError != null) append("（$diskError）")
+            }
+            rollbackNotificationModeSettings(source, rollback)
+            serviceLog(ServiceState.LEVEL_ERROR, "reload rejected: source=$source, $rejected")
+            // 旧引擎/旧会话仍在运行：不能停留在 STARTING/FAILED，UI 应显示 STARTED + 明确错误。
+            ServiceState.status.value = ConnectionStatus.STARTED
+            ServiceState.error.value = rejected
+            runCatching { notifyStatusNow() }
+            signalRestoreStarted()
+            return
+        }
         ServiceState.status.value = ConnectionStatus.STARTING
         currentSettings = settings
         val engineChanged = oldMeta.engine != meta.engine
@@ -1129,6 +1152,7 @@ class YuyVpnService : VpnService(), EngineHost {
         ServiceState.status.value = ConnectionStatus.STOPPED
         ServiceState.error.value = null
         ServiceState.connectedProfileName.value = ""
+        ServiceState.connectedGroupName.value = ""
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         foregroundStarted = false
         // 用户主动停止是唯一允许恢复直连的路径之一：同时强制停止守卫 VPN，避免守卫 TUN 残留继续阻断。
@@ -1208,10 +1232,13 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     private fun refreshTrafficSplit() {
-        ServiceState.trafficSplit.value = trafficSplitTracker.snapshot(
+        val split = trafficSplitTracker.snapshot(
             ServiceState.traffic.value,
             android.os.SystemClock.elapsedRealtime(),
         )
+        ServiceState.trafficSplit.value = split
+        // 规则模式直连上报自检降级：限频 WARN（文案/节流由 tracker 生成），只影响通知拆分显示。
+        split.selfCheckWarning?.let { serviceLog(ServiceState.LEVEL_WARN, it) }
     }
 
     private fun notifyStatusNow() {

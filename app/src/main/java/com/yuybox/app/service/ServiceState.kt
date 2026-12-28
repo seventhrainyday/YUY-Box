@@ -2,6 +2,7 @@ package com.yuybox.app.service
 
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.logging.PersistentLog
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.RouteMode
@@ -72,7 +73,7 @@ data class OutboundTraffic(
 
 data class TrafficSplit(
     val available: Boolean = false,
-    /** 本代引擎出现过 direct 出站数据（直连累计可信）。 */
+    /** 本代引擎出现过 direct 出站数据，或按模式确认零值基线且通过直连上报自检（直连累计可信）。 */
     val directKnown: Boolean = false,
     /** 本代引擎出现过非 direct 出站数据（代理拆分可信）。 */
     val proxyKnown: Boolean = false,
@@ -84,6 +85,17 @@ data class TrafficSplit(
     val proxyDownloadTotal: Long = 0L,
     val directUploadTotal: Long = 0L,
     val directDownloadTotal: Long = 0L,
+    /**
+     * 规则模式直连上报静默自检已降级：direct 长时间恒为 0 而总量持续增长，
+     * 不再输出代理/直连拆分，通知只看总速度。只影响通知拆分显示，
+     * 不影响 ServiceState.traffic 总量与节点累计统计。
+     */
+    val directSilenceDegraded: Boolean = false,
+    /**
+     * 本次采样需要写入 WARN 日志的自检告警（已按限频节流）；无告警为 null。
+     * 仅用于服务日志，不参与通知布局。
+     */
+    val selfCheckWarning: String? = null,
 )
 
 data class GroupView(
@@ -122,6 +134,8 @@ object ServiceState {
     /** 当前内核报告/写入的版本；为空时按 [engine] 回退到构建期固定版本。 */
     val engineVersion = MutableStateFlow("")
     val connectedProfileName = MutableStateFlow("")
+    /** 当前连接的分组名（通知标题「[分组] 节点名」）；无分组或组名即节点名时为空。 */
+    val connectedGroupName = MutableStateFlow("")
     val startedAt = MutableStateFlow(0L)
     val traffic = MutableStateFlow(TrafficStats())
     val logs = MutableStateFlow<List<LogLine>>(emptyList())
@@ -187,7 +201,12 @@ object ServiceState {
                     val monotonicTime = if (entry.time <= lastLogTime) lastLogTime + 1 else entry.time
                     lastLogTime = monotonicTime
                     val line = (if (entry.id == 0L) entry.copy(id = logSequence.incrementAndGet()) else entry)
-                        .copy(time = monotonicTime)
+                        .copy(
+                            time = monotonicTime,
+                            // 内存日志（界面显示）与导出共用同一份已剥离 ANSI 的文本；
+                            // 导出路径本身也会再剥离一次，兼容历史/外部来源的转义序列。
+                            message = LogRedactor.stripAnsi(entry.message),
+                        )
                         .let { if (force) it.copy(pinned = true) else it }
                     logBuffer.addLast(line)
                     enforceBoundsLocked()
@@ -264,6 +283,7 @@ object ServiceState {
         groupTags.value = emptyMap()
         chainHopTags.value = emptyMap()
         connectedProfileName.value = ""
+        connectedGroupName.value = ""
         engine.value = KernelEngine.SING_BOX
         engineVersion.value = ""
     }

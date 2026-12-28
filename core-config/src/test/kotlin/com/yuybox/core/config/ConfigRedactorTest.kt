@@ -3,6 +3,7 @@ package com.yuybox.core.config
 import com.yuybox.core.model.AppJson
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -154,5 +155,37 @@ class ConfigRedactorTest {
         assertFalse(out.contains("dXNlcjpwYXNz"))
         assertFalse(out.contains("abc123"))
         assertFalse(out.contains("c2VjcmV0LWtleS1mb3ItdGVzdGluZy0xMjM0NTY3ODkw"))
+    }
+
+    @Test
+    fun logRedactorStripsAnsiCsiColorsWithoutTouchingNormalText() {
+        // 典型内核 FATAL 彩色行：ESC[31m / ESC[0m。
+        val fatal = "\u001B[31mFATAL\u001B[0m[0000] initialize outbound[10]: cronet: library not found"
+        assertEquals("FATAL[0000] initialize outbound[10]: cronet: library not found", LogRedactor.redact(fatal))
+
+        // 256 色 / 真彩色 / 粗体与嵌套 SGR。
+        val nested = "\u001B[1m\u001B[38;5;196mFATAL\u001B[0m\u001B[39m \u001B[38;2;255;0;0m红色\u001B[0m"
+        assertEquals("FATAL 红色", LogRedactor.redact(nested))
+
+        // OSC 标题/超链接与 8 位 CSI 也不应漏出 ESC 控制字符。
+        val osc = "\u001B]0;yuybox title\u0007line1\n\u001B]8;;https://example.com\u001B\\link\u001B]8;;\u001B\\"
+        val strippedOsc = LogRedactor.redact(osc)
+        assertFalse(strippedOsc.contains("\u001B"))
+        assertTrue(strippedOsc.contains("line1"))
+        assertTrue(strippedOsc.contains("link"))
+        assertFalse(LogRedactor.redact("\u009B31mred\u009B0m").contains("\u001B"))
+        assertFalse(LogRedactor.redact("\u009B31mred\u009B0m").contains("\u009B"))
+        assertEquals("red", LogRedactor.redact("\u009B31mred\u009B0m"))
+
+        // 普通文本、中文、换行保持不变；没有 ESC 的 "[31m" 不是 ANSI，不能被误删。
+        val plain = "正常中文 line\nsecond line [31m not ansi"
+        assertEquals(plain, LogRedactor.redact(plain))
+
+        // 嵌套 ANSI 包裹的凭据仍会被脱敏，且不残留颜色码。
+        val coloredSecret = "\u001B[31mpassword=super-secret-value\u001B[0m"
+        val redacted = LogRedactor.redact(coloredSecret)
+        assertFalse(redacted.contains("super-secret-value"))
+        assertFalse(redacted.contains("\u001B"))
+        assertTrue(redacted.contains("password=***"))
     }
 }

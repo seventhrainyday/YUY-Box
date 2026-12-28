@@ -97,4 +97,15 @@ class LogReplayDeduplicatorTest {
         assertTrue(dedup.accept(first))
         assertFalse(dedup.accept(second))
     }
+
+    @Test
+    fun ansiColoredReplayIsStillDeduplicated() {
+        val dedup = LogReplayDeduplicator()
+        val first = "\u001B[1m\u001B[33m2026/12/27 00:00:01 [Warning]\u001B[0m [555] " +
+            "proxy/vless/outbound: failed to process outbound traffic"
+        val replay = "\u001B[33m2026/12/27 00:00:02 [Warning] [555] " +
+            "proxy/vless/outbound: failed to process outbound traffic\u001B[0m"
+        assertTrue(dedup.accept(first))
+        assertFalse("彩色重放行（相同连接 ID 与正文）应被视为重复", dedup.accept(replay))
+    }
 }

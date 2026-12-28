@@ -21,6 +21,7 @@ class ActiveMetaCompatTest {
         assertEquals("", meta.version)
         assertTrue(meta.groupTags.isEmpty())
         assertTrue(meta.chainHopTags.isEmpty())
+        assertEquals("旧 meta 缺 groupName 时默认空（标题不拼分组）", "", meta.groupName)
         assertEquals("p_p1", meta.profileTags["p1"])
         assertEquals("p1", meta.tagProfiles["p_p1"])
     }
@@ -34,6 +35,7 @@ class ActiveMetaCompatTest {
             chainHopTags = mapOf("chain1" to listOf("c_chain1_0", "c_chain1_1")),
             finalTag = "p_p1",
             profileName = "节点",
+            groupName = "节点分组",
             mode = "VPN",
             engine = KernelEngine.MIHOMO,
             format = ConfigFormat.MIHOMO_YAML,
@@ -43,6 +45,7 @@ class ActiveMetaCompatTest {
         assertEquals(meta, decoded)
         assertEquals(KernelEngine.MIHOMO, decoded.engine)
         assertEquals(ConfigFormat.MIHOMO_YAML, decoded.format)
+        assertEquals("节点分组", decoded.groupName)
         assertEquals(listOf("c_chain1_0", "c_chain1_1"), decoded.chainHopTags["chain1"])
     }
 

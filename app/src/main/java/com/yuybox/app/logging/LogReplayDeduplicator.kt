@@ -1,5 +1,7 @@
 package com.yuybox.app.logging
 
+import com.yuybox.core.config.LogRedactor
+
 /**
  * 内核日志「重放」幂等去重。
  *
@@ -50,8 +52,6 @@ class LogReplayDeduplicator(
         private const val TIMESTAMP =
             """(?:\d{4}[/-]\d{1,2}[/-]\d{1,2}[ T]\d{1,2}:\d{1,2}:\d{1,2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+)?"""
 
-        private val ANSI = Regex("""\u001B\[[0-9;]*[A-Za-z]""")
-
         /** Xray：`2026/... [Info] [123456] proxy/...: ...`；也兼容没有级别头的 `[123456] ...`。 */
         private val XRAY = Regex(
             """^$TIMESTAMP(?:\[(?:Debug|Info|Warning|Warn|Error|Fatal|Panic)\]\s+)?\[(\d+)\]\s+(.*)$""",
@@ -65,7 +65,8 @@ class LogReplayDeduplicator(
         )
 
         internal fun connectionKey(message: String): String? {
-            val line = ANSI.replace(message, "").trim()
+            // 与导出共用 ANSI 剥离规则（CSI/SGR/OSC/嵌套），避免彩色行解析不出连接 ID。
+            val line = LogRedactor.stripAnsi(message).trim()
             if (line.isEmpty()) return null
             // NetworkLogClassifier 会在连接错误前加中文说明并保留「；原始：<原行>」，
             // 去重必须仍能从原行里取到连接 ID 与正文。

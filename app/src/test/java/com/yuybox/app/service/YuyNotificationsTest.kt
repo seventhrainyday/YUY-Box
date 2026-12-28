@@ -62,6 +62,97 @@ class YuyNotificationsTest {
     }
 
     @Test
+    fun groupNamePrefixesTitleOnlyWhenDistinctFromNode() {
+        val grouped = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.STARTED,
+            profileName = "日本大阪",
+            engine = KernelEngine.SING_BOX,
+            routeMode = RouteMode.RULE,
+            bypassCn = true,
+            error = null,
+            traffic = TrafficStats(
+                uplinkBps = 2048,
+                downlinkBps = 4096,
+                uploadTotal = 1024L * 1024L,
+                downloadTotal = 5L * 1024L * 1024L,
+            ),
+            startedAt = 10_000L,
+            now = 75_000L,
+            isChinese = true,
+            elapsedRealtimeMs = 500_000L,
+            groupName = " 节点分组 ",
+        )
+        // title 仍是节点名，通知渲染标题才拼「[分组] 节点名」。
+        assertEquals("日本大阪", grouped.title)
+        assertEquals("节点分组", grouped.groupName)
+        assertEquals("[节点分组] 日本大阪", grouped.displayTitle)
+        // 折叠仍只有速度行（拆分不可用时一行总速度），标题行由布局承担。
+        assertEquals(listOf("总速度 ↑ 2.0 KB/s  ↓ 4.0 KB/s"), grouped.collapsedLines)
+
+        val noGroup = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.STARTED,
+            profileName = "日本大阪",
+            engine = KernelEngine.SING_BOX,
+            routeMode = RouteMode.RULE,
+            bypassCn = true,
+            error = null,
+            traffic = TrafficStats(),
+            startedAt = 10_000L,
+            now = 20_000L,
+            isChinese = true,
+            groupName = "   ",
+        )
+        assertEquals("", noGroup.groupName)
+        assertEquals("日本大阪", noGroup.displayTitle)
+
+        val groupIsNode = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.STARTED,
+            profileName = "节点分组",
+            engine = KernelEngine.SING_BOX,
+            routeMode = RouteMode.RULE,
+            bypassCn = true,
+            error = null,
+            traffic = TrafficStats(),
+            startedAt = 10_000L,
+            now = 20_000L,
+            isChinese = true,
+            groupName = "节点分组",
+        )
+        assertEquals("组名与节点名相同不重复拼接", "节点分组", groupIsNode.displayTitle)
+    }
+
+    @Test
+    fun splitTrafficWithGroupKeepsTwoCollapsedLinesAndGroupTitle() {
+        val content = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.STARTED,
+            profileName = "日本大阪",
+            engine = KernelEngine.XRAY,
+            routeMode = RouteMode.GLOBAL,
+            bypassCn = true,
+            error = null,
+            traffic = TrafficStats(uplinkBps = 4096, downlinkBps = 8192, available = true),
+            startedAt = 10_000L,
+            now = 20_000L,
+            isChinese = true,
+            split = TrafficSplit(
+                available = true,
+                directKnown = true,
+                proxyKnown = true,
+                proxyUpBps = 2048,
+                proxyDownBps = 4096,
+                directUpBps = 2048,
+                directDownBps = 4096,
+            ),
+            groupName = "机场 A",
+        )
+        assertEquals("[机场 A] 日本大阪", content.displayTitle)
+        assertEquals(
+            listOf("代理 ↑ 2.0 KB/s  ↓ 4.0 KB/s", "直连 ↑ 2.0 KB/s  ↓ 4.0 KB/s"),
+            content.collapsedLines,
+        )
+    }
+
+    @Test
     fun startingAndFailedAndEmptyNodeCoverage() {
         val traffic = TrafficStats()
         val starting = YuyNotifications.buildStatusContent(

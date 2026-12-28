@@ -468,13 +468,15 @@ class XrayEngineTest {
                     "2026/12/27 00:00:03.000000 [Warning] [102] warning header line\n" +
                     "2026/12/27 00:00:04.000000 [Error] [103] error header line\n" +
                     "2026/12/27 00:00:05.000000 [Warning] [104] replayed error line\n" +
-                    "2026/12/27 00:00:06.000000 [Warning] [104] replayed error line\n",
+                    "2026/12/27 00:00:06.000000 [Warning] [104] replayed error line\n" +
+                    "2026/12/27 00:00:07.000000 [Info] [105] app/proxyman/outbound: failed to process outbound traffic > EOF\n",
             )
             withTimeout(6000) {
                 while (
                     !(seen.any { it.second.contains("access.example:443") } &&
                         seen.any { it.second.contains("debug header line") } &&
-                        seen.any { it.second.contains("error header line") })
+                        seen.any { it.second.contains("error header line") } &&
+                        seen.any { it.second.contains("failed to process outbound") })
                 ) {
                     delay(10)
                 }
@@ -488,6 +490,11 @@ class XrayEngineTest {
             assertEquals("Xray [Info] 不得标成 WARN", EngineLogLevel.INFO, levelOf("info header line"))
             assertEquals("Xray [Warning] 应映射 WARN", EngineLogLevel.WARN, levelOf("warning header line"))
             assertEquals("Xray [Error] 应映射 ERROR", EngineLogLevel.ERROR, levelOf("error header line"))
+            assertEquals(
+                "Xray [Info] 出站失败应提升为 WARN，普通 Info 仍为 INFO",
+                EngineLogLevel.WARN,
+                levelOf("failed to process outbound"),
+            )
             assertEquals(
                 "同连接 ID 同内容重复行只应进入一次",
                 1,

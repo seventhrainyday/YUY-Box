@@ -27,6 +27,7 @@ class SessionRollbackTest {
         chainHopTags = mapOf("c1" to listOf("c_c1_0", "c_c1_1")),
         finalTag = "p_p1",
         profileName = "旧节点",
+        groupName = "旧分组",
         engine = KernelEngine.SING_BOX,
         format = ConfigFormat.SING_BOX_JSON,
         version = "1.14.11",
@@ -36,6 +37,7 @@ class SessionRollbackTest {
         tagProfiles = mapOf("p_p2" to "p2"),
         finalTag = "p_p2",
         profileName = "新节点",
+        groupName = "新分组",
         engine = KernelEngine.MIHOMO,
         format = ConfigFormat.MIHOMO_YAML,
         version = "1.19.0",
@@ -70,6 +72,7 @@ class SessionRollbackTest {
         SessionRollback.applyMetaToState(oldMeta)
         assertEquals(KernelEngine.SING_BOX, ServiceState.engine.value)
         assertEquals("旧节点", ServiceState.connectedProfileName.value)
+        assertEquals("旧分组", ServiceState.connectedGroupName.value)
         val snapshot = SessionStateSnapshot.capture()
 
         // 模拟切内核尝试：新 meta 先被提交
@@ -77,6 +80,7 @@ class SessionRollbackTest {
         assertEquals(KernelEngine.MIHOMO, ServiceState.engine.value)
         assertEquals("1.19.0", ServiceState.engineVersion.value)
         assertEquals("新节点", ServiceState.connectedProfileName.value)
+        assertEquals("新分组", ServiceState.connectedGroupName.value)
         assertEquals("p_p2", ServiceState.profileTags.value["p2"])
 
         // 失败回滚
@@ -84,6 +88,7 @@ class SessionRollbackTest {
         assertEquals(KernelEngine.SING_BOX, ServiceState.engine.value)
         assertEquals("1.14.11", ServiceState.engineVersion.value)
         assertEquals("旧节点", ServiceState.connectedProfileName.value)
+        assertEquals("旧分组", ServiceState.connectedGroupName.value)
         assertEquals(mapOf("p1" to "p_p1"), ServiceState.profileTags.value)
         assertEquals(mapOf("p_p1" to "p1"), ServiceState.tagProfiles.value)
         assertEquals(mapOf("g1" to "g_g1"), ServiceState.groupTags.value)
@@ -127,5 +132,6 @@ class SessionRollbackTest {
         assertEquals(mapOf("g1" to "g_g1"), ServiceState.groupTags.value)
         assertEquals(mapOf("c1" to listOf("c_c1_0", "c_c1_1")), ServiceState.chainHopTags.value)
         assertEquals("旧节点", ServiceState.connectedProfileName.value)
+        assertEquals("旧分组", ServiceState.connectedGroupName.value)
     }
 }

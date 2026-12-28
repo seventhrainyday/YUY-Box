@@ -18,6 +18,7 @@ import androidx.core.app.ServiceCompat
 import com.yuybox.app.R
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.system.EngineSwitchGuardPolicy
+import com.yuybox.app.system.ProcessRestart
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.channels.FileChannel
@@ -29,11 +30,14 @@ import java.nio.channels.OverlappingFileLockException
  * - 旧进程在退出前启动本服务建立一个只丢弃数据的 TUN，先接管 VPN；
  * - 旧进程退出/新进程尚未启动引擎期间，所有流量进入守卫 TUN 被丢弃（失败允许、直连禁止）；
  * - 新进程引擎调用 VpnService.Builder.establish 成功后由系统替换守卫 VPN，守卫 onRevoke/stop 退出；
- * - 不自动退出：超过 8 秒仅更新通知提醒用户重试/手动停止，绝不关闭 TUN 放行直连。
+ * - 不自动退出：超过 8 秒后按固定间隔有限次重发 YuyVpnService ACTION_START 尝试恢复，
+ *   重试耗尽仍保持阻断并持续通知用户手动重试/停止，绝不关闭 TUN 放行直连。
  */
 class GuardVpnService : VpnService() {
     private var pfd: ParcelFileDescriptor? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var watchdogAttempts = 0
+    private val watchdog = Runnable { onGuardWatchdogTimeout() }
     /** 守卫存活锁：:guard 进程持有，进程死亡时由内核释放，用于识别残留的 ready marker。 */
     private var aliveChannel: FileChannel? = null
     private var aliveLock: FileLock? = null
@@ -59,22 +63,66 @@ class GuardVpnService : VpnService() {
                     shutdown()
                     return START_NOT_STICKY
                 }
-                // 不自动放行：若新引擎迟迟未接替守卫，更新通知持续阻断，由用户重试或手动停止。
+                // 不自动放行：若新引擎迟迟未接替守卫，看门狗先通知、再有限次自动重发 ACTION_START；
+                // TUN 始终保留阻断，重试耗尽后保持阻断与通知，由用户手动重试或停止。
                 handler.removeCallbacksAndMessages(null)
-                handler.postDelayed({
-                    if (EngineSwitchGuardPolicy.guardTimeoutAction(pfd != null) ==
-                        EngineSwitchGuardPolicy.GuardTimeoutAction.NOTIFY_KEEP_BLOCKING
-                    ) {
-                        notifyBlockedAfterTimeout()
-                        PersistentLog.append(
-                            "WARN",
-                            "[guard] guard VPN still blocking after timeout; waiting for user retry/stop (no direct passthrough)",
-                        )
-                    }
-                }, TIMEOUT_NOTIFY_MS)
+                watchdogAttempts = 0
+                handler.postDelayed(watchdog, TIMEOUT_NOTIFY_MS)
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun onGuardWatchdogTimeout() {
+        when (EngineSwitchGuardPolicy.guardWatchdogAction(pfd != null, watchdogAttempts)) {
+            EngineSwitchGuardPolicy.GuardWatchdogAction.NOTHING -> {
+                PersistentLog.append("INFO", "[guard] watchdog stopped: guard no longer owns tunnel")
+            }
+            EngineSwitchGuardPolicy.GuardWatchdogAction.RETRY_KEEP_BLOCKING -> {
+                watchdogAttempts += 1
+                val delivered = requestEngineRestore()
+                val exhausted = watchdogAttempts >= EngineSwitchGuardPolicy.GUARD_RETRY_MAX_ATTEMPTS
+                notifyBlockedWatchdog(delivered = delivered, exhausted = exhausted)
+                PersistentLog.append(
+                    if (delivered) "WARN" else "ERROR",
+                    "[guard] still blocking after timeout; ACTION_START retry ${watchdogAttempts}/${EngineSwitchGuardPolicy.GUARD_RETRY_MAX_ATTEMPTS} delivered=$delivered (TUN kept, no direct passthrough)",
+                )
+                if (exhausted) {
+                    PersistentLog.append(
+                        "ERROR",
+                        "[guard] automatic restore retries exhausted; guard TUN stays blocking until user retries or stops",
+                    )
+                } else {
+                    handler.postDelayed(watchdog, EngineSwitchGuardPolicy.GUARD_RETRY_INTERVAL_MS)
+                }
+            }
+            EngineSwitchGuardPolicy.GuardWatchdogAction.GIVE_UP_NOTIFY_KEEP_BLOCKING -> {
+                notifyBlockedWatchdog(delivered = false, exhausted = true)
+                PersistentLog.append(
+                    "ERROR",
+                    "[guard] automatic restore retries exhausted; guard TUN stays blocking until user retries or stops",
+                )
+            }
+        }
+    }
+
+    /** 自动恢复：向 YuyVpnService 重发 ACTION_START（与跳板恢复同一入口，服务侧按 hash 幂等）。 */
+    private fun requestEngineRestore(): Boolean {
+        val intent = Intent(this, YuyVpnService::class.java)
+            .setAction(YuyVpnService.ACTION_START)
+            .putExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, true)
+        return runCatching {
+            ContextCompat.startForegroundService(this, intent)
+        }.fold(
+            onSuccess = { true },
+            onFailure = {
+                PersistentLog.append(
+                    "ERROR",
+                    "[guard] unable to request engine restore ACTION_START: ${it.javaClass.simpleName}: ${it.message}",
+                )
+                false
+            },
+        )
     }
 
     private fun startGuardForeground() {
@@ -103,7 +151,7 @@ class GuardVpnService : VpnService() {
         runCatching { ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type) }
     }
 
-    private fun notifyBlockedAfterTimeout() {
+    private fun notifyBlockedWatchdog(delivered: Boolean, exhausted: Boolean) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val contentIntent = PendingIntent.getActivity(
             this,
@@ -114,13 +162,22 @@ class GuardVpnService : VpnService() {
         val retryIntent = PendingIntent.getForegroundService(
             this,
             92,
-            Intent(this, YuyVpnService::class.java).setAction(YuyVpnService.ACTION_START),
+            Intent(this, YuyVpnService::class.java)
+                .setAction(YuyVpnService.ACTION_START)
+                .putExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val text = when {
+            exhausted -> "自动恢复未成功，网络仍阻断以防直连；请打开 YUY-Box 重试或停止"
+            delivered ->
+                "切换内核中，已阻断防直连；正在自动重试恢复连接（${watchdogAttempts}/${EngineSwitchGuardPolicy.GUARD_RETRY_MAX_ATTEMPTS}）"
+            else ->
+                "切换内核中，已阻断防直连；自动重试未送达（${watchdogAttempts}/${EngineSwitchGuardPolicy.GUARD_RETRY_MAX_ATTEMPTS}），请打开 YUY-Box 重试或停止"
+        }
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_yuy)
             .setContentTitle("YUY-Box")
-            .setContentText("切换内核中，已阻断防直连；请打开 YUY-Box 重试或停止")
+            .setContentText(text)
             .setOngoing(true)
             .setContentIntent(contentIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -260,7 +317,7 @@ class GuardVpnService : VpnService() {
         private const val ALIVE_LOCK = "guard-alive.lock"
         private const val CHANNEL_ID = "yuy_guard"
         private const val NOTIFICATION_ID = 0x4755
-        private const val TIMEOUT_NOTIFY_MS = 8_000L
+        private const val TIMEOUT_NOTIFY_MS = EngineSwitchGuardPolicy.GUARD_TIMEOUT_NOTIFY_MS
 
         /**
          * 守卫是否真的在阻断：要求 ready marker 存在，并且 :guard 进程仍持有 guard-alive.lock。

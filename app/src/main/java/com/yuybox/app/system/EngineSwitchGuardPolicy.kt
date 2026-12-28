@@ -10,6 +10,7 @@ object EngineSwitchGuardPolicy {
     enum class FailureOutcome { NORMAL_FAILURE, BLOCKED_BY_GUARD, BLOCKED_BY_EXISTING_TUN }
     enum class BlockedUiExit { NONE, CLEAR_BUSY_AND_SHOW_ERROR }
     enum class GuardTimeoutAction { NOTHING, NOTIFY_KEEP_BLOCKING }
+    enum class GuardWatchdogAction { NOTHING, RETRY_KEEP_BLOCKING, GIVE_UP_NOTIFY_KEEP_BLOCKING }
 
     fun evaluateGuardWait(ready: Boolean): GuardWaitOutcome =
         if (ready) GuardWaitOutcome.PROCEED else GuardWaitOutcome.ABORT_KEEP_OLD
@@ -30,6 +31,24 @@ object EngineSwitchGuardPolicy {
     fun guardTimeoutAction(blocking: Boolean): GuardTimeoutAction =
         if (blocking) GuardTimeoutAction.NOTIFY_KEEP_BLOCKING else GuardTimeoutAction.NOTHING
 
+    /** 守卫超时后自动重发 ACTION_START 的节奏：固定间隔、有次数上限，期间 TUN 始终阻断。 */
+    const val GUARD_TIMEOUT_NOTIFY_MS = 8_000L
+    const val GUARD_RETRY_INTERVAL_MS = 8_000L
+    const val GUARD_RETRY_MAX_ATTEMPTS = 5
+
+    /**
+     * 守卫看门狗的超时决策：
+     * - 守卫已不再持 TUN（新引擎已接管/正在退出）→ NOTHING；
+     * - 仍持 TUN 且还有重试预算 → RETRY_KEEP_BLOCKING（自动重发 ACTION_START，TUN 不放行）；
+     * - 重试耗尽 → GIVE_UP_NOTIFY_KEEP_BLOCKING（保持阻断并持续通知，等待用户手动重试/停止）。
+     * 任何分支都没有「停止守卫/放行直连」的动作。
+     */
+    fun guardWatchdogAction(blocking: Boolean, retriesDone: Int): GuardWatchdogAction = when {
+        !blocking -> GuardWatchdogAction.NOTHING
+        retriesDone < GUARD_RETRY_MAX_ATTEMPTS -> GuardWatchdogAction.RETRY_KEEP_BLOCKING
+        else -> GuardWatchdogAction.GIVE_UP_NOTIFY_KEEP_BLOCKING
+    }
+
     /** VPN 模式下引擎 start 失败前必须延迟 closeTun，交给 onEngineFailure 做守卫/现有 TUN 决策。 */
     fun deferTunCloseForEngineStart(vpnMode: Boolean): Boolean = vpnMode
 
@@ -45,6 +64,12 @@ object EngineSwitchGuardPolicy {
 
     /** 跳板 Activity 必须写出 ready marker 才能确认已拉起；未确认时绝不杀旧进程。 */
     fun shouldKillOldProcess(trampolineReady: Boolean): Boolean = trampolineReady
+
+    /**
+     * 跳板 ready marker 只能在 Activity 真正 RESUMED 后写：onCreate 时写会让旧进程在跳板
+     * 从未进入前台（未发 ACTION_START）时自杀，留下守卫黑洞。
+     */
+    fun shouldWriteTrampolineReadyMarker(resumed: Boolean): Boolean = resumed
 
     /** onRevoke 发生在守卫接管/守卫存活期间时，UI 必须显示阻断/失败，绝不显示已连接。 */
     fun onRevokeDuringGuard(guardBlocking: Boolean, guardAlive: Boolean): RevokeOutcome = when {

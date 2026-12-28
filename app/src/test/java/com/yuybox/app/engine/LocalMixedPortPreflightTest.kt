@@ -75,4 +75,91 @@ class LocalMixedPortPreflightTest {
         assertNotNull(message)
         assertTrue(message!!.contains("1 到 65535"))
     }
+
+    @Test
+    fun samePortReloadDoesNotReportSelfOccupiedListener() {
+        withListener { occupied ->
+            val old = AppSettings(
+                localMixedEnabled = true,
+                localSocksPort = occupied.localPort,
+                lanShareEnabled = false,
+            )
+            // 其它设置变化触发 reload，但本地入站监听与旧配置完全相同（旧引擎正在监听该端口）。
+            val new = old.copy(bypassLan = !old.bypassLan)
+            assertNull(
+                "同一监听在 reload 预检中不能被旧引擎自己误报为端口占用",
+                LocalMixedPortPreflight.reloadFailureMessage(old, new),
+            )
+        }
+    }
+
+    @Test
+    fun changedPortToOccupiedIsRejected() {
+        withListener { occupied ->
+            val oldPort = freeTcpPort()
+            val old = AppSettings(localMixedEnabled = true, localSocksPort = oldPort)
+            val new = old.copy(localSocksPort = occupied.localPort)
+            val message = LocalMixedPortPreflight.reloadFailureMessage(old, new)
+            assertNotNull("reload 改到占用端口必须被拒绝，不能假成功/停掉旧引擎", message)
+            assertTrue(message!!.contains("127.0.0.1:${occupied.localPort}"))
+            assertTrue(message.contains("占用"))
+        }
+    }
+
+    @Test
+    fun enablingLocalMixedChecksOccupiedNewPort() {
+        withListener { occupied ->
+            val old = AppSettings(
+                localMixedEnabled = false,
+                localSocksPort = occupied.localPort,
+            )
+            val new = old.copy(localMixedEnabled = true)
+            assertNotNull(
+                "localMixed 关闭->开启必须在 reload 前预检新端口",
+                LocalMixedPortPreflight.reloadFailureMessage(old, new),
+            )
+        }
+    }
+
+    @Test
+    fun disablingLocalMixedSkipsPortCheck() {
+        withListener { occupied ->
+            val old = AppSettings(
+                localMixedEnabled = true,
+                localSocksPort = occupied.localPort,
+            )
+            val new = old.copy(localMixedEnabled = false)
+            assertNull(
+                "关闭 localMixed 后不再监听本地端口，reload 不应被旧监听阻塞",
+                LocalMixedPortPreflight.reloadFailureMessage(old, new),
+            )
+        }
+    }
+
+    @Test
+    fun lanShareChangeIsRechecked() {
+        withListener { occupied ->
+            val old = AppSettings(
+                localMixedEnabled = true,
+                localSocksPort = occupied.localPort,
+                lanShareEnabled = false,
+            )
+            val new = old.copy(lanShareEnabled = true)
+            val message = LocalMixedPortPreflight.reloadFailureMessage(old, new)
+            assertNotNull("lanShare 改变监听地址后必须重新预检新地址", message)
+            assertTrue(message!!.contains("占用"))
+        }
+    }
+
+    @Test
+    fun lanShareChangeToFreePortPasses() {
+        val port = freeTcpPort()
+        val old = AppSettings(
+            localMixedEnabled = true,
+            localSocksPort = port,
+            lanShareEnabled = false,
+        )
+        val new = old.copy(lanShareEnabled = true)
+        assertNull(LocalMixedPortPreflight.reloadFailureMessage(old, new))
+    }
 }

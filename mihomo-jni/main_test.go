@@ -137,8 +137,81 @@ func TestLocalListenDialAddr(t *testing.T) {
 }
 
 // start() must fail (not silently succeed) when a configured mixed-port is
-// already occupied: mihomo's ReCreateMixed only logs the bind error.
-func TestVerifyConfiguredProxyPortsDetectsBusyPort(t *testing.T) {
+// already occupied: mihomo's ReCreateMixed only logs the bind error. The
+// pre-parse check must be a real bind probe, not a TCP connect/dial (dialing an
+// occupied port succeeds even when mihomo failed to bind it).
+func TestVerifyConfiguredProxyPortsBindProbeDetectsBusyPort(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := occupied.Addr().(*net.TCPAddr).Port
+
+	config := []byte(fmt.Sprintf("mixed-port: %d\n", port))
+	err = verifyConfiguredProxyPorts(config)
+	if err == nil {
+		t.Fatal("verifyConfiguredProxyPorts returned nil for an occupied port; real bind probe must reject it")
+	}
+	if !strings.Contains(err.Error(), "mixed listener cannot bind") ||
+		!strings.Contains(err.Error(), fmt.Sprintf("127.0.0.1:%d", port)) {
+		t.Fatalf("error does not clearly identify the busy port: %v", err)
+	}
+	if closeErr := occupied.Close(); closeErr != nil {
+		t.Fatalf("close occupied listener: %v", closeErr)
+	}
+	if err := verifyConfiguredProxyPorts(config); err != nil {
+		t.Fatalf("released port should be bindable: %v", err)
+	}
+
+	if err := verifyConfiguredProxyPorts([]byte("mode: rule\n")); err != nil {
+		t.Fatalf("config without proxy ports should pass: %v", err)
+	}
+}
+
+func TestConfiguredListenAddrFollowsAllowLanAndBindAddress(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "loopback by default",
+			yaml: "mixed-port: 2080\n",
+			want: "127.0.0.1:2080",
+		},
+		{
+			name: "allow-lan wildcard",
+			yaml: "allow-lan: true\nmixed-port: 2080\n",
+			want: ":2080",
+		},
+		{
+			name: "allow-lan star bind-address",
+			yaml: "allow-lan: true\nbind-address: \"*\"\nmixed-port: 2080\n",
+			want: ":2080",
+		},
+		{
+			name: "allow-lan specific bind-address",
+			yaml: "allow-lan: true\nbind-address: 192.0.2.10\nmixed-port: 2080\n",
+			want: "192.0.2.10:2080",
+		},
+		{
+			name: "bind-address ignored without allow-lan",
+			yaml: "allow-lan: false\nbind-address: 192.0.2.10\nmixed-port: 2080\n",
+			want: "127.0.0.1:2080",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := configuredListenAddr([]byte(tc.yaml), 2080); got != tc.want {
+				t.Fatalf("configuredListenAddr() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// After a successful bind preflight, hub.Parse must actually create the
+// listeners; a missing listener is still surfaced as an error.
+func TestWaitConfiguredProxyPortsListeningDetectsMissingListener(t *testing.T) {
 	origAllowLan := listener.AllowLan()
 	origBind := listener.BindAddress()
 	t.Cleanup(func() {
@@ -147,31 +220,27 @@ func TestVerifyConfiguredProxyPortsDetectsBusyPort(t *testing.T) {
 	})
 	listener.SetAllowLan(false)
 	listener.SetBindAddress("127.0.0.1")
+	listener.ReCreateMixed(0, tunnel.Tunnel)
+	t.Cleanup(func() {
+		listener.ReCreateMixed(0, tunnel.Tunnel)
+	})
 
-	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer occupied.Close()
-	port := occupied.Addr().(*net.TCPAddr).Port
-
+	port := freeLoopbackPort(t)
 	config := []byte(fmt.Sprintf("mixed-port: %d\n", port))
-	if err := verifyConfiguredProxyPorts(config, 200*time.Millisecond); err != nil {
-		t.Fatalf("reachable (occupied) port should pass the listening check: %v", err)
-	}
-
-	// A configured port with nothing listening is what a failed bind looks like.
-	_ = occupied.Close()
-	err = verifyConfiguredProxyPorts(config, 200*time.Millisecond)
+	err := waitConfiguredProxyPortsListening(config, 150*time.Millisecond)
 	if err == nil {
-		t.Fatal("verifyConfiguredProxyPorts returned nil for a port that is not listening")
+		t.Fatal("waitConfiguredProxyPortsListening returned nil for a port that is not listening")
 	}
 	if !strings.Contains(err.Error(), "mixed listener not listening") ||
 		!strings.Contains(err.Error(), fmt.Sprintf("127.0.0.1:%d", port)) {
-		t.Fatalf("error does not clearly identify the port: %v", err)
+		t.Fatalf("error does not clearly identify the missing listener: %v", err)
 	}
 
-	if err := verifyConfiguredProxyPorts([]byte("mode: rule\n"), time.Second); err != nil {
-		t.Fatalf("config without proxy ports should pass: %v", err)
+	listener.ReCreateMixed(port, tunnel.Tunnel)
+	if got := listener.GetPorts().MixedPort; got != port {
+		t.Fatalf("mixed listener did not register: want port %d, got %d", port, got)
+	}
+	if err := waitConfiguredProxyPortsListening(config, time.Second); err != nil {
+		t.Fatalf("listening port should pass post-start check: %v", err)
 	}
 }

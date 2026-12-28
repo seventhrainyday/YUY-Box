@@ -14,6 +14,7 @@ data class SessionStateSnapshot(
     val groupTags: Map<String, String>,
     val chainHopTags: Map<String, List<String>>,
     val connectedProfileName: String,
+    val connectedGroupName: String = "",
 ) {
     fun restore() {
         ServiceState.engine.value = engine
@@ -23,6 +24,7 @@ data class SessionStateSnapshot(
         ServiceState.groupTags.value = groupTags
         ServiceState.chainHopTags.value = chainHopTags
         ServiceState.connectedProfileName.value = connectedProfileName
+        ServiceState.connectedGroupName.value = connectedGroupName
     }
 
     companion object {
@@ -34,6 +36,7 @@ data class SessionStateSnapshot(
             groupTags = ServiceState.groupTags.value,
             chainHopTags = ServiceState.chainHopTags.value,
             connectedProfileName = ServiceState.connectedProfileName.value,
+            connectedGroupName = ServiceState.connectedGroupName.value,
         )
     }
 }
@@ -73,6 +76,7 @@ object SessionRollback {
         ServiceState.groupTags.value = meta.groupTags
         ServiceState.chainHopTags.value = meta.chainHopTags
         ServiceState.connectedProfileName.value = meta.profileName
+        ServiceState.connectedGroupName.value = meta.groupName
         ServiceState.engine.value = meta.engine
         ServiceState.engineVersion.value = meta.version.ifBlank { EngineRegistry.version(meta.engine) }
     }

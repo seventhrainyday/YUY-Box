@@ -54,6 +54,9 @@ class MihomoEngineTest {
         var failNextStart = false
 
         @Volatile
+        var failNextStartMessage: String? = null
+
+        @Volatile
         var failStop: String? = null
 
         @Volatile
@@ -67,6 +70,10 @@ class MihomoEngineTest {
             secret: String,
         ): String? {
             startCalls += StartCall(configYaml, tunFd, homeDir, controllerAddr, secret)
+            failNextStartMessage?.let { message ->
+                failNextStartMessage = null
+                return message
+            }
             if (failNextStart) {
                 failNextStart = false
                 return "invalid mihomo config"
@@ -461,6 +468,40 @@ class MihomoEngineTest {
         } finally {
             engine.stop()
             collector.cancel()
+        }
+    }
+
+    @Test
+    fun reloadSurfacesNativeBindFailureAndKeepsOldSession() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(bridge = bridge, connectionsPollMs = 60_000, proxiesPollMs = 60_000, random = SecureRandom())
+        val workingDir = Files.createTempDirectory("mihomo-bind-fail").toFile().absolutePath
+        val old = sampleSession(workingDir)
+        try {
+            engine.start(old, host)
+            bridge.failNextStartMessage =
+                "mihomo mixed listener cannot bind 127.0.0.1:2080 (port may already be in use): bind: address already in use"
+            val changed = old.copy(config = "mode: rule\nrules:\n  - MATCH,p_exit\n# occupied-port\n")
+            val error = runCatching { engine.reload(changed) }.exceptionOrNull()
+            val reloadException = error as? com.yuybox.app.engine.EngineReloadException
+            assertNotNull("端口绑定失败必须上抛，不能静默假成功：$error", reloadException)
+            assertTrue(reloadException!!.oldConfigRestored)
+            assertTrue(
+                "错误信息应保留绑定失败原因：${reloadException.message}",
+                reloadException.message.orEmpty().contains("cannot bind 127.0.0.1:2080"),
+            )
+            // 1 初始启动 + 1 失败的新配置启动 + 1 旧配置恢复启动
+            assertEquals(3, bridge.startCalls.size)
+            assertEquals(old.config, bridge.startCalls[2].configYaml)
+            assertEquals("恢复旧配置不能重建 TUN", 1, host.tunRequests.size)
+            assertEquals("恢复旧配置不能关闭 TUN", 0, host.closeTunCalls.get())
+            // 旧会话仍可处理命令（不是把旧引擎停掉后假失败）。
+            bridge.api!!.requests.clear()
+            engine.selectOutbound("g_sel", "p_exit")
+            assertTrue(bridge.api!!.requests.any { it.method == "PUT" })
+        } finally {
+            runCatching { engine.stop() }
         }
     }
 

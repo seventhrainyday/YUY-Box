@@ -121,4 +121,23 @@ class ServiceStateLogTest {
         assertEquals(1, ServiceState.logs.value.size)
         assertEquals("debug-visible", ServiceState.logs.value.single().message)
     }
+
+    @Test
+    fun ansiEscapesAreStrippedFromStoredLogsWithoutTouchingText() {
+        ServiceState.clearLogs()
+        ServiceState.configureLogs(maxLines = 100, level = ServiceState.LEVEL_TRACE)
+        ServiceState.appendLogs(
+            listOf(
+                LogLine(
+                    time = 1L,
+                    level = ServiceState.LEVEL_FATAL,
+                    levelName = "FATAL",
+                    message = "\u001B[1m\u001B[31mFATAL\u001B[0m[0000] 中文日志 [10]\n第二行",
+                ),
+            ),
+        )
+        val message = ServiceState.logs.value.single().message
+        assertEquals("FATAL[0000] 中文日志 [10]\n第二行", message)
+        assertTrue(!message.contains("\u001B"))
+    }
 }

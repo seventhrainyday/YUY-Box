@@ -17,7 +17,9 @@ import java.net.SocketTimeoutException
  * 不一定能直观看出是端口占用，因此在实际启动内核前先用同样的回环地址（开启局域网共享时
  * 再加通配地址）做 TCP 探测 + 实际 bind，把占用变成明确、可操作的错误提示。
  *
- * 只在「旧引擎已经停止、新引擎尚未启动」时调用，避免把本应用正在监听的端口误判为占用。
+ * 冷启动时在「旧引擎已经停止、新引擎尚未启动」后调用；同引擎热重载时旧引擎仍在监听，
+ * 因此额外提供 [reloadFailureMessage]：只检查与旧监听不重合的新监听，避免把当前引擎
+ * 自己占用的同一监听误报为冲突。
  */
 object LocalMixedPortPreflight {
     private const val LOOPBACK = "127.0.0.1"
@@ -31,10 +33,31 @@ object LocalMixedPortPreflight {
     fun failureMessage(settings: AppSettings): String? {
         if (!settings.localMixedEnabled) return null
         val port = settings.localSocksPort
-        if (port !in 1..65535) {
-            return "本地入站端口设置无效：$port（必须在 1 到 65535 之间）"
-        }
+        invalidPortMessage(port)?.let { return it }
         return conflictMessage(port, lanShare = settings.lanShareEnabled)
+    }
+
+    /**
+     * 热重载前的增量预检：只检查新配置里会新占用/改地址的本地入站监听。
+     *
+     * 旧引擎在预检时仍在运行，因此新旧完全相同的监听（同为开启、端口相同、lanShare 相同）
+     * 必须跳过，否则会把旧引擎自己的监听当成端口占用。以下变化会触发对新端口的真实探测：
+     * - 旧 [AppSettings.localSocksPort] != 新端口；
+     * - [AppSettings.localMixedEnabled] 从 false -> true；
+     * - [AppSettings.lanShareEnabled] 变化导致监听地址从回环变为通配（或相反）。
+     *
+     * 返回 null 表示可以继续 reload；非 null 为明确可操作的错误说明。
+     * 调用方必须在停止旧引擎/提交新配置之前调用，失败时保持旧配置继续运行。
+     */
+    fun reloadFailureMessage(old: AppSettings, new: AppSettings): String? {
+        if (!new.localMixedEnabled) return null
+        val port = new.localSocksPort
+        invalidPortMessage(port)?.let { return it }
+        val sameListener = old.localMixedEnabled &&
+            old.localSocksPort == port &&
+            old.lanShareEnabled == new.lanShareEnabled
+        if (sameListener) return null
+        return conflictMessage(port, lanShare = new.lanShareEnabled)
     }
 
     /**
@@ -43,13 +66,16 @@ object LocalMixedPortPreflight {
      * 局域网地址上的占用被回环检查漏掉。
      */
     fun conflictMessage(port: Int, lanShare: Boolean = false): String? {
-        if (port !in 1..65535) return "本地入站端口设置无效：$port（必须在 1 到 65535 之间）"
+        invalidPortMessage(port)?.let { return it }
         val hosts = if (lanShare) listOf(LOOPBACK, WILDCARD) else listOf(LOOPBACK)
         for (host in hosts) {
             probe(host, port)?.let { return it }
         }
         return null
     }
+
+    private fun invalidPortMessage(port: Int): String? =
+        if (port in 1..65535) null else "本地入站端口设置无效：$port（必须在 1 到 65535 之间）"
 
     private fun probe(host: String, port: Int): String? {
         // 1) connect 探测：连上说明已有程序在监听。失败只代表可能没有监听者，继续 bind 精确判断。

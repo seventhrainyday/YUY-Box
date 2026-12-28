@@ -25,7 +25,14 @@ import java.util.Locale
  * - 1.0.12 #3：展开次要文字对比度；
  *   总量行用系统 primary 文本色 13sp，meta / Chronometer / 节点行用 values 与 values-night 各自的
  *   70% 不透明色（R.color.yuy_notification_secondary）13sp，浅色/深色都可读；
- * - 标题=当前节点名（无节点 YUY-Box）；时长用 Chronometer（setWhen/setUsesChronometer 保留，不每秒重发刷时长）；
+ * - 1.0.13：折叠新增标题行「[分组] 节点名」（15sp bold 单行省略），两行速度 14sp、
+ *   lineSpacingExtra=3dp，上下 padding=4dp；展开标题 16sp bold，正文/总量 14sp，行距同上；
+ *   主文字显式 #FFFFFF、次要 #B3FFFFFF（通知栏按系统深色底渲染，不再用 ?textColorPrimary，
+ *   避免 App 浅色主题解析成深字）。保留 DecoratedCustomViewStyle + RemoteViews：
+ *   BigTextStyle 折叠只能保证一行 contentText，无法保证「标题 + 代理/直连两行」三行信息，
+ *   也不能指定 15/14/16sp 与显式颜色，故不采用标准模板；
+ * - 标题=当前「[分组] 节点名」（无分组只显示节点名，无节点 YUY-Box）；
+ *   时长用 Chronometer（setWhen/setUsesChronometer 保留，不每秒重发刷时长）；
  * - 按钮：断开 + 切换模式（GLOBAL→RULE→DIRECT 走服务 reload）/ 失败重试，使用同一组 PendingIntent；
  * - VISIBILITY_PRIVATE + 脱敏 publicVersion，锁屏不显示节点名/详情/速度；渠道保持 IMPORTANCE_LOW。
  */
@@ -75,7 +82,17 @@ object YuyNotifications {
         val durationLabel: String = "",
         /** RemoteViews Chronometer 的 base（SystemClock.elapsedRealtime 时基）；不显示时为 0。 */
         val chronometerBaseMs: Long = 0L,
-    )
+        /** 标题分组名；非空且与节点名不同时标题生成「[分组] 节点名」。 */
+        val groupName: String = "",
+    ) {
+        /** 折叠/展开共用的通知标题：有分组时「[分组] 节点名」；组名与节点名相同只显示一次。 */
+        val displayTitle: String
+            get() {
+                val group = groupName.trim()
+                val node = title.trim()
+                return if (group.isEmpty() || group == node) node else "[$group] $node"
+            }
+    }
 
     fun buildStatusContent(
         status: ConnectionStatus,
@@ -90,8 +107,10 @@ object YuyNotifications {
         isChinese: Boolean,
         split: TrafficSplit = TrafficSplit(),
         elapsedRealtimeMs: Long = 0L,
+        groupName: String = "",
     ): StatusContent {
         val node = profileName.trim().ifBlank { "YUY-Box" }
+        val group = groupName.trim()
         val engineLabel = when (engine) {
             KernelEngine.SING_BOX -> "sing-box"
             KernelEngine.MIHOMO -> "Mihomo"
@@ -175,6 +194,7 @@ object YuyNotifications {
                     chronometerFormat = if (startedAt > 0) chronometerFormat else null,
                     durationLabel = durationLabel,
                     chronometerBaseMs = chronometerBase,
+                    groupName = group,
                 )
             }
             ConnectionStatus.STARTING -> {
@@ -191,6 +211,7 @@ object YuyNotifications {
                     totalLines = listOf(totals),
                     metaPrefix = metaPrefix,
                     durationLabel = durationLabel,
+                    groupName = group,
                 )
             }
             ConnectionStatus.STOPPING -> {
@@ -203,6 +224,7 @@ object YuyNotifications {
                     whenMs = now,
                     isFailed = false,
                     collapsedLines = listOf(text),
+                    groupName = group,
                 )
             }
             ConnectionStatus.FAILED -> {
@@ -226,6 +248,7 @@ object YuyNotifications {
                     errorLine = errorLine,
                     nodeLabel = nodeLabel,
                     durationLabel = durationLabel,
+                    groupName = group,
                 )
             }
             ConnectionStatus.STOPPED -> {
@@ -238,6 +261,7 @@ object YuyNotifications {
                     whenMs = now,
                     isFailed = false,
                     collapsedLines = listOf(text),
+                    groupName = group,
                 )
             }
         }
@@ -250,6 +274,7 @@ object YuyNotifications {
     fun buildStatusNotification(context: Context): Notification {
         val status = ServiceState.status.value
         val profile = ServiceState.connectedProfileName.value
+        val group = ServiceState.connectedGroupName.value
         val traffic = ServiceState.traffic.value
         val startedAt = ServiceState.startedAt.value
         val engine = ServiceState.engine.value
@@ -271,6 +296,7 @@ object YuyNotifications {
             isChinese = isChinese,
             split = ServiceState.trafficSplit.value,
             elapsedRealtimeMs = SystemClock.elapsedRealtime(),
+            groupName = group,
         )
         val contentIntent = PendingIntent.getActivity(
             context,
@@ -317,7 +343,7 @@ object YuyNotifications {
         )
         val builder = NotificationCompat.Builder(context, CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_stat_yuy)
-            .setContentTitle(content.title)
+            .setContentTitle(content.displayTitle)
             .setContentText(content.contentText)
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(collapsedViews)
@@ -346,6 +372,7 @@ object YuyNotifications {
     ): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.notification_collapsed)
         val lines = columnLines(content)
+        views.setTextViewText(R.id.notif_collapsed_title, content.displayTitle)
         views.setTextViewText(R.id.notif_collapsed_line1, lines.first())
         val second = lines.getOrNull(1)
         if (second.isNullOrBlank()) {
@@ -370,7 +397,7 @@ object YuyNotifications {
     ): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.notification_expanded)
         applySecondaryTextColor(views, context)
-        views.setTextViewText(R.id.notif_expanded_title, content.title)
+        views.setTextViewText(R.id.notif_expanded_title, content.displayTitle)
         val lines = columnLines(content)
         views.setTextViewText(R.id.notif_expanded_line1, lines.first())
         setOptionalText(views, R.id.notif_expanded_line2, lines.getOrNull(1))
@@ -442,7 +469,7 @@ object YuyNotifications {
 
     /**
      * 次要文字（meta / Chronometer / 节点行）显式套用 70% 不透明色资源，
-     * 颜色值按浅色/深色在 values、values-night 中分别定义；总量行保持布局里的系统 primary 文本色。
+     * 颜色值按浅色/深色在 values、values-night 中分别定义；总量行使用布局里的显式主文字色资源。
      */
     private fun applySecondaryTextColor(views: RemoteViews, context: Context) {
         val secondary = ContextCompat.getColor(context, R.color.yuy_notification_secondary)

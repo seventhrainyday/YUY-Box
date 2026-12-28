@@ -46,9 +46,10 @@
 //   After closing, stop() waits until the controller and all proxy ports stop
 //   accepting TCP connections; if a port is still occupied it logs and returns
 //   an error (never silently reports success). Calls are serialized with a mutex.
-//   start() also verifies that every configured HTTP/SOCKS/mixed port is really
-//   listening after hub.Parse, so a failed bind (e.g. port already in use) is
-//   returned as an error instead of being only written to mihomo's log.
+//   start() also verifies that every configured HTTP/SOCKS/mixed port can really
+//   be bound (before hub.Parse) and is really listening after hub.Parse, so a
+//   failed bind (e.g. port already in use) is returned as an error instead of
+//   being only written to mihomo's log.
 //   start() is synchronous and may block while rule/proxy providers are
 //   initialized, so Kotlin must call it off the main thread.
 //
@@ -233,6 +234,16 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 		closeDupOnFailure()
 		return fmt.Errorf("prepare config: %w", err)
 	}
+	// mihomo's ReCreateHTTP/Socks/Mixed only log bind failures and keep going.
+	// Probe with a real bind BEFORE hub.Parse so an already-occupied port (e.g.
+	// the old engine still holding the previous port, or another app on a newly
+	// configured port) fails start() instead of being hidden in kernel logs.
+	// The post-start listening check below still verifies mihomo itself bound
+	// the port after a successful preflight.
+	if err := verifyConfiguredProxyPorts(patched); err != nil {
+		closeDupOnFailure()
+		return err
+	}
 
 	options := []hub.Option{
 		hub.WithExternalController(controllerAddr),
@@ -268,11 +279,10 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 			teardownLocked(),
 		)
 	}
-	// mihomo's ReCreateHTTP/Socks/Mixed only log bind failures and keep going,
-	// so a busy mixed-port (e.g. 2080 still held by an old process) would make
-	// hub.Parse succeed without a local inbound. Verify the configured ports
-	// really listen and surface the failure to Kotlin instead of hiding it.
-	if err := verifyConfiguredProxyPorts(patched, listenerCloseTimeout); err != nil {
+	// The real bind probe above ran before hub.Parse. Now verify the listeners
+	// mihomo was supposed to create really accept TCP (a bind failure during
+	// Parse is only logged by mihomo), and surface any failure to Kotlin.
+	if err := waitConfiguredProxyPortsListening(patched, listenerCloseTimeout); err != nil {
 		return withTeardownError(err, teardownLocked())
 	}
 	return nil
@@ -410,7 +420,8 @@ var proxyPortKeys = []struct {
 }
 
 // configuredProxyPorts extracts the classic inbound ports requested by a YAML
-// config after prepareConfig, so start() can verify they are really listening.
+// config after prepareConfig, so start() can verify they can be bound and are
+// really listening.
 func configuredProxyPorts(raw []byte) []proxyPortSpec {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -435,13 +446,75 @@ func configuredProxyPorts(raw []byte) []proxyPortSpec {
 	return specs
 }
 
-// verifyConfiguredProxyPorts checks that every HTTP/SOCKS/mixed port requested
-// by the config is really accepting TCP connections. mihomo only logs bind
-// failures for these listeners, so this is what turns a busy port into a start
-// error visible to Kotlin.
-func verifyConfiguredProxyPorts(raw []byte, timeout time.Duration) error {
+// configuredBindHost returns the host mihomo's listener.genAddr would bind for
+// the given config: loopback unless allow-lan is true, then "*"/empty means
+// wildcard (all interfaces), otherwise the configured bind-address.
+func configuredBindHost(raw []byte) string {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return "127.0.0.1"
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return "127.0.0.1"
+	}
+	root := doc.Content[0]
+	if !mappingBool(root, "allow-lan") {
+		return "127.0.0.1"
+	}
+	bind := strings.TrimSpace(mappingScalar(root, "bind-address"))
+	if bind == "" || bind == "*" {
+		return ""
+	}
+	return bind
+}
+
+// configuredListenAddr returns the address a bind probe must use for a port
+// from raw config. An empty host means wildcard, encoded as ":port".
+func configuredListenAddr(raw []byte, port int) string {
+	host := configuredBindHost(raw)
+	if host == "" {
+		return ":" + strconv.Itoa(port)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// verifyConfiguredProxyPorts performs a REAL bind probe for every
+// HTTP/SOCKS/mixed port requested by the config. mihomo only logs bind failures
+// for these listeners, so this is what turns a busy port into a start error
+// visible to Kotlin. It must run before hub.Parse: after mihomo has bound the
+// ports itself, a bind probe would fail on mihomo's own listeners.
+func verifyConfiguredProxyPorts(raw []byte) error {
+	for _, spec := range configuredProxyPorts(raw) {
+		addr := configuredListenAddr(raw, spec.port)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf(
+				"mihomo %s listener cannot bind %s (port may already be in use): %w",
+				spec.name, addr, err,
+			)
+		}
+		if err := ln.Close(); err != nil {
+			return fmt.Errorf(
+				"mihomo %s listener bind probe close failed at %s: %w",
+				spec.name, addr, err,
+			)
+		}
+	}
+	return nil
+}
+
+// waitConfiguredProxyPortsListening verifies after hub.Parse that every
+// configured HTTP/SOCKS/mixed port was registered by mihomo (bind succeeded)
+// and is actually accepting TCP connections.
+func waitConfiguredProxyPortsListening(raw []byte, timeout time.Duration) error {
 	for _, spec := range configuredProxyPorts(raw) {
 		addr := localListenDialAddr(spec.port)
+		if !configuredProxyPortActive(spec) {
+			return fmt.Errorf(
+				"mihomo %s listener not listening at %s (bind failed; port may already be in use)",
+				spec.name, addr,
+			)
+		}
 		if err := waitTCPListening(addr, timeout); err != nil {
 			return fmt.Errorf(
 				"mihomo %s listener not listening at %s (port may already be in use): %w",
@@ -450,6 +523,27 @@ func verifyConfiguredProxyPorts(raw []byte, timeout time.Duration) error {
 		}
 	}
 	return nil
+}
+
+// configuredProxyPortActive reports whether mihomo's listener registry contains
+// the configured port. mihomo only records a port after the bind succeeded, so
+// a busy port leaves the registry at 0 even though the kernel restart itself
+// returned success.
+func configuredProxyPortActive(spec proxyPortSpec) bool {
+	ports := listener.GetPorts()
+	if ports == nil {
+		return false
+	}
+	switch spec.name {
+	case "HTTP":
+		return ports.Port == spec.port
+	case "SOCKS":
+		return ports.SocksPort == spec.port
+	case "mixed":
+		return ports.MixedPort == spec.port
+	default:
+		return false
+	}
 }
 
 func mappingScalar(m *yaml.Node, key string) string {

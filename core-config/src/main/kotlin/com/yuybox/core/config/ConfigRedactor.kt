@@ -89,9 +89,29 @@ object ConfigRedactor {
     private val BEARER_REGEX = Regex("""(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+""")
     private val LONG_BLOB_REGEX = Regex("""[A-Za-z0-9+/=_-]{64,}""")
 
+    // ANSI 控制序列：CSI（SGR 颜色 / 256 色 / 嵌套）、OSC（窗口标题 / 超链接）、
+    // 其他 ESC 两字节序列，以及 8 位 CSI。只匹配带 ESC（或 8 位 CSI）的序列，
+    // 不会改动普通方括号文本（例如 "[31m"）。
+    private val ANSI_OSC = Regex("""\u001B\](?:[^\u0007\u001B]|\u001B(?!\\))*(?:\u0007|\u001B\\)""")
+    private val ANSI_CSI = Regex("""(?:\u001B\[|\u009B)[0-?]*[ -/]*[@-~]""")
+    private val ANSI_ESC = Regex("""\u001B[ -/]*[0-~]""")
+
+    /** 移除 ANSI 转义序列；没有控制字符时原样返回（不触碰中文、换行与普通文本）。 */
+    fun stripAnsi(text: String): String {
+        if (text.isEmpty()) return text
+        if (text.indexOf('\u001B') < 0 && text.indexOf('\u009B') < 0) return text
+        var out = ANSI_OSC.replace(text, "")
+        out = ANSI_CSI.replace(out, "")
+        out = ANSI_ESC.replace(out, "")
+        return out.replace("\u001B", "")
+    }
+
     fun redactText(text: String): String {
         if (text.isEmpty()) return text
-        var out = UUID_REGEX.replace(text, "[REDACTED-UUID]")
+        // 先移除 ANSI 再脱敏：颜色码夹在凭据键值中间时也要能被后续规则识别；
+        // 同时保证所有日志/导出出口都不会把终端彩色码带出去。
+        var out = stripAnsi(text)
+        out = UUID_REGEX.replace(out, "[REDACTED-UUID]")
         out = LINK_REGEX.replace(out) { match ->
             val full = match.value
             val scheme = full.substringBefore("://")
@@ -114,4 +134,7 @@ object ConfigRedactor {
 
 object LogRedactor {
     fun redact(line: String): String = ConfigRedactor.redactText(line)
+
+    /** 日志导出/入口兜底：只移除 ANSI 转义序列，不改动其他文本（脱敏由 [redact] 负责）。 */
+    fun stripAnsi(text: String): String = ConfigRedactor.stripAnsi(text)
 }
