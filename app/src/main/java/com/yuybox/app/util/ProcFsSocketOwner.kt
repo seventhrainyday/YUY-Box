@@ -8,7 +8,7 @@ import java.net.InetAddress
  * 直接读 /proc/net/{tcp,tcp6,udp,udp6}，按 4 元组匹配连接并取该行的 uid 列（第 8 列）。
  *
  * 1.0.16 起不再全量扫描 /proc/<pid>/fd 反查 inode（贵、常被 SELinux 拒绝、还会全局同步）；
- * /proc/net/* 行内自带 uid，一次文件读取即可。失败返回 null，不抛异常。
+ * /proc/net 表行内自带 uid，一次文件读取即可。失败返回 null，不抛异常。
  */
 object ProcFsSocketOwner {
     /** 同一连接命中结果的正缓存 TTL。未命中（null）不缓存，避免应用刚启动时漏命中被放大。 */
@@ -27,7 +27,7 @@ object ProcFsSocketOwner {
 
     internal data class ProcAddr(val address: ByteArray, val port: Int)
 
-    /** /proc/net/* 一行解析后的连接条目（uid 列直接来自内核，不再扫 pid/fd）。 */
+    /** /proc/net 表一行解析后的连接条目（uid 列直接来自内核，不再扫 pid/fd）。 */
     internal data class ProcEntry(
         val local: ProcAddr,
         val remote: ProcAddr,

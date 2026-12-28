@@ -2424,7 +2424,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         for (pkg in packages) {
             runCatching {
                 @Suppress("DEPRECATION")
-                map[pkg] = pm.getPackageInfo(pkg, 0).applicationInfo.uid
+                pm.getPackageInfo(pkg, 0).applicationInfo?.uid?.let { map[pkg] = it }
             }
         }
         return map
