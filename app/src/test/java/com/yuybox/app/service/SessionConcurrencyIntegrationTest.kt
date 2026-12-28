@@ -7,12 +7,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -31,6 +33,8 @@ import org.junit.Test
  *
  * 1.0.16 第五轮追加审计：新增「reload 中途停止」并发窗口（真实 SessionStopFlow + 队列 + sessionMutex +
  * 可控挂起的 fake 引擎/TUN/守卫），以及 StopRequested 代次校验与 onDestroy 排空保留 STOP。
+ * 1.0.16 第六轮追加审计：StopRequested 代次进锁内复检、排队 STOP 等锁上限（超时写 FAILED）、
+ * onDestroy 排空 STOP 的守卫确认（确认不了不报 STOPPED）。
  */
 class SessionConcurrencyIntegrationTest {
 
@@ -41,6 +45,14 @@ class SessionConcurrencyIntegrationTest {
             advanceUntilIdle()
         }
         runCurrent()
+    }
+
+    /** 只让出调度、不推进虚拟时间（断言「仍在等 sessionMutex」时用：不能触发 STOP 等锁超时）。 */
+    private suspend fun TestScope.settleWithoutAdvancingTime() {
+        repeat(5) {
+            yield()
+            runCurrent()
+        }
     }
 
     /** 可控 fake 引擎：按实例区身份、按 generation 区 reload 代次。 */
@@ -107,6 +119,10 @@ class SessionConcurrencyIntegrationTest {
         var staleStopEngineIgnored = 0
         var staleStopGenerationIgnored = 0
         var staleStopEngineGenerationIgnored = 0
+        /** 1.0.16 第六轮：拿到 sessionMutex 后复检代次/身份发现已 stale 的次数。 */
+        var staleStopIgnoredInsideLock = 0
+        var stopFlowRuns = 0
+        var stopLockTimeouts = 0
 
         // --- 控制面状态（对应 YuyVpnService 字段；命名避开 Effects 的 isStopInProgress()/setStopping()）---
         var stopInProgressFlag = false
@@ -212,10 +228,11 @@ class SessionConcurrencyIntegrationTest {
 
         /**
          * 对应 YuyVpnService.executeStopCommand：StopRequested 必须同时验引擎身份 + 会话代次 + 引擎代次。
+         * 1.0.16 第六轮：拿到 sessionMutex 后再复检一次；等锁有上限（超时写 FAILED，不假 STARTED）。
          * 通过后的 stopFlow 与 reload 共用 sessionMutex（对应 stopEverything 取 sessionMutex）。
          */
-        private suspend fun handleStop(command: SessionControlCommand.Stop) {
-            val staleReason = StopRequestPolicy.staleEventReason(
+        private fun stopCommandStaleReason(command: SessionControlCommand.Stop): String? =
+            StopRequestPolicy.staleEventReason(
                 expectedEngine = command.expectedEngine,
                 currentEngine = currentEngine,
                 expectedGeneration = command.expectedGeneration,
@@ -223,31 +240,87 @@ class SessionConcurrencyIntegrationTest {
                 expectedEngineGeneration = command.expectedEngineGeneration,
                 currentEngineGeneration = currentEngine?.generation,
             )
-            if (staleReason != null) {
-                when {
-                    command.expectedEngine != null && command.expectedEngine !== currentEngine ->
-                        staleStopEngineIgnored++
-                    command.expectedGeneration != null && command.expectedGeneration != generation.current() ->
-                        staleStopGenerationIgnored++
-                    else -> staleStopEngineGenerationIgnored++
-                }
-                logs += "stale stop ignored: $staleReason"
-                return
+
+        private fun recordStaleStop(command: SessionControlCommand.Stop, staleReason: String) {
+            when {
+                command.expectedEngine != null && command.expectedEngine !== currentEngine ->
+                    staleStopEngineIgnored++
+                command.expectedGeneration != null && command.expectedGeneration != generation.current() ->
+                    staleStopGenerationIgnored++
+                else -> staleStopEngineGenerationIgnored++
             }
-            val handled = sessionMutex.withLock {
-                stopFlow.run(
+            logs += "stale stop ignored: $staleReason"
+        }
+
+        private suspend fun handleStop(command: SessionControlCommand.Stop): Boolean {
+            val staleReason = stopCommandStaleReason(command)
+            if (staleReason != null) {
+                recordStaleStop(command, staleReason)
+                return false
+            }
+            // 对应 YuyVpnService.stopEverything：等 sessionMutex 有上限。
+            if (!StopLockWaitPolicy.acquireWithin(sessionMutex)) {
+                stopLockTimeouts++
+                // 对应生产超时分支：StopRequested 尚未推进 generation 时补一次，再写 FAILED + 错误。
+                if (command.stopGeneration == null) generation.next()
+                stopInProgressFlag = true
+                stoppingFlag = true
+                status = StopLockWaitPolicy.timeoutStatus()
+                error = StopLockWaitPolicy.timeoutMessage(command.source)
+                return false
+            }
+            try {
+                // 1.0.16 第六轮：锁内复检代次/引擎身份——提交时通过到真正执行前仍可能被取代。
+                val insideStale = stopCommandStaleReason(command)
+                if (insideStale != null) {
+                    staleStopIgnoredInsideLock++
+                    logs += "inside-lock stale stop ignored: $insideStale"
+                    return false
+                }
+                stopFlowRuns++
+                val handled = stopFlow.run(
                     stopGeneration = command.stopGeneration,
                     userStop = command.userStop,
                     stopSelf = true,
                     stopStartId = command.stopStartId,
                 )
+                val postError = command.postErrorMessage
+                if (handled && postError != null) error = postError
+                return handled
+            } finally {
+                sessionMutex.unlock()
             }
-            val postError = command.postErrorMessage
-            if (handled && postError != null) error = postError
         }
 
         /** onDestroy 排空时执行保留下来的 STOP（与队列消费者同一执行体）。 */
-        suspend fun executeDrainedStop(command: SessionControlCommand.Stop) = handleStop(command)
+        suspend fun executeDrainedStop(command: SessionControlCommand.Stop): Boolean = handleStop(command)
+
+        /**
+         * 对应 YuyVpnService.onDestroy：执行排空的 STOP 后必须确认守卫 VPN 真消失；
+         * 确认不了（或排空 STOP 未执行成功）写 FAILED + 错误，绝不报 STOPPED。
+         */
+        suspend fun destroyWithDrainedStops(stops: List<SessionControlCommand.Stop>) {
+            var stopExecutedOk = true
+            for (command in stops) {
+                if (!executeDrainedStop(command)) stopExecutedOk = false
+            }
+            var blocking = guardBlocking
+            var alive = guardAlive
+            if (blocking || alive) {
+                guardStopCalls++
+                if (guardStopSucceeds) {
+                    blocking = false
+                    alive = false
+                }
+            }
+            val confirmed = !blocking && !alive
+            if (!SessionDestroyStopPolicy.canReportStopped(stopExecutedOk, confirmed)) {
+                status = ConnectionStatus.FAILED
+                error = SessionDestroyStopPolicy.unconfirmedMessage(stopExecutedOk, blocking, alive)
+            } else if (status != ConnectionStatus.FAILED) {
+                status = ConnectionStatus.STOPPED
+            }
+        }
 
         /** 对应 YuyVpnService.requestReload：队列只调度 debounce job，实际 reload 在 sessionMutex 内挂起执行。 */
         private fun handleReloadCommand(command: SessionControlCommand.Reload) {
@@ -644,7 +717,8 @@ class SessionConcurrencyIntegrationTest {
 
         // reload 挂在 engine.reload 时用户点停止：入口同步推进代次 + 入队 STOP
         s.onActionStop(startId = 2)
-        settleScheduler()
+        // 不能推进虚拟时间：STOP 正等 sessionMutex，推进时间会触发等锁超时（那是另一个测试）。
+        settleWithoutAdvancingTime()
 
         // STOP 被 sessionMutex 挡住：不得绕过锁并发停引擎/关 TUN/停守卫
         assertEquals(0, s.engineStopCalls)
@@ -782,5 +856,163 @@ class SessionConcurrencyIntegrationTest {
         assertTrue(ordered[0] is SessionDestroyDrainAction.ExecuteStop)
         assertTrue(ordered[1] is SessionDestroyDrainAction.RedispatchStart)
         assertEquals(9, (ordered[1] as SessionDestroyDrainAction.RedispatchStart).command.startId)
+    }
+
+    // ======================= 1.0.16 第六轮追加测试 =======================
+
+    /**
+     * StopRequested 的代次/身份校验必须进 sessionMutex 内复检（不只提交/出队时校验）：
+     * reload 占据 sessionMutex 挂起期间，引擎 StopRequested 出队并通过预检后等锁；
+     * 等锁期间用户 ACTION_STOP 同步推进 generation（并清理引擎），
+     * 拿到锁时必须发现已 stale 并丢弃，绝不能再执行一次 stopFlow 去停新会话。
+     */
+    @Test
+    fun stopRequestedRechecksGenerationInsideSessionMutex() = runTest {
+        val s = FakeSession(reloadScope = backgroundScope)
+        s.seedRunning()
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+
+        s.queue.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = s.generation.current(),
+                startId = 1,
+            ),
+        )
+        settleScheduler()
+        assertTrue(s.reloadStarted.isCompleted)
+        val engineA = s.currentEngine
+
+        // reload 挂起期间引擎发出 StopRequested：提交时引擎/代次都还是当前值
+        s.submitStopRequested(
+            startId = 1,
+            expectedGeneration = s.generation.current(),
+            expectedEngine = engineA,
+            expectedEngineGeneration = engineA?.generation,
+        )
+        settleWithoutAdvancingTime()
+        // 消费者已出队 STOP 并通过预检，正卡在 sessionMutex 上
+        assertEquals(0, s.staleStopIgnoredInsideLock)
+        assertEquals(0, s.stopFlowRuns)
+
+        // 用户点停止：同步推进 generation（此时 StopRequested 仍卡在等锁）
+        s.onActionStop(startId = 2)
+        // 释放 reload：reload 发现被取代 → 真实清理；随后 StopRequested 拿到锁 → 锁内复检 stale 丢弃
+        s.reloadGate.complete(Unit)
+        settleScheduler()
+
+        assertEquals("拿到 sessionMutex 后必须再校验代次/身份并丢弃旧 StopRequested", 1, s.staleStopIgnoredInsideLock)
+        assertEquals("只有 ACTION_STOP 真正执行 stopFlow（旧 StopRequested 不得再停一次）", 1, s.stopFlowRuns)
+        assertEquals(1, s.supersededCleanups)
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertFalse("全程不得报 STARTED", s.statusHistory.contains(ConnectionStatus.STARTED))
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+    }
+
+    /**
+     * 排队 STOP 等 sessionMutex 有上限：reload 挂起时 STOP 不能无限等待；
+     * 超时写 FAILED + 错误（绝不假 STARTED / 假 STOPPED），之后 reload 恢复也必须按被取代收尾。
+     */
+    @Test
+    fun queuedStopTimeoutOnHeldSessionMutexWritesFailedNeverStarted() = runTest {
+        val s = FakeSession(reloadScope = backgroundScope)
+        s.seedRunning()
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+
+        s.queue.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = s.generation.current(),
+                startId = 1,
+            ),
+        )
+        settleScheduler()
+        assertTrue(s.reloadStarted.isCompleted)
+
+        s.onActionStop(startId = 2)
+        settleWithoutAdvancingTime()
+        // 未超时：仍在等锁（不推进虚拟时间就不会超时）
+        assertEquals(0, s.stopLockTimeouts)
+        assertEquals(ConnectionStatus.STARTING, s.status)
+
+        // 超过上限：STOP 放弃等锁 → FAILED + 错误 + stopInProgress 保留（不给新 START 机会）
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+        assertEquals(1, s.stopLockTimeouts)
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertNotNull(s.error)
+        assertTrue(s.stopInProgressFlag)
+
+        // reload 之后恢复：generation 已因停止推进 → 被取代收尾；最终仍不是 STARTED
+        s.reloadGate.complete(Unit)
+        settleScheduler()
+        assertFalse("等锁超时后 reload 恢复也绝不能报 STARTED", s.statusHistory.contains(ConnectionStatus.STARTED))
+        assertEquals(ConnectionStatus.FAILED, s.status)
+    }
+
+    /**
+     * onDestroy 排空执行保留 STOP 后必须确认守卫 VPN 真消失；确认不了不报 STOPPED（写 FAILED + 错误）。
+     */
+    @Test
+    fun destroyDrainedStopWithoutGuardConfirmationWritesFailedNotStopped() = runTest {
+        val s = FakeSession()
+        s.seedRunning(guardBlocking = true, guardAlive = true)
+        s.guardStopSucceeds = false
+        s.statusHistory.clear()
+        s.userStopMarker = true
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.next(),
+            userStop = true,
+            stopStartId = 1,
+        )
+        s.destroyWithDrainedStops(listOf(command))
+
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertNotNull(s.error)
+        assertFalse(s.statusHistory.contains(ConnectionStatus.STARTED))
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+    }
+
+    /**
+     * 排空的 StopRequested（userStop=false、无 marker）在 stopFlow 里不做守卫确认，
+     * onDestroy 自己必须确认守卫消失：守卫可停 → STOPPED；守卫停不掉 → FAILED（不谎报 STOPPED）。
+     */
+    @Test
+    fun destroyDrainedStopRequestedConfirmsGuardItselfBeforeReportingStopped() = runTest {
+        fun stopRequestedCommand(s: FakeSession): SessionControlCommand.Stop {
+            val engine = s.currentEngine
+            return SessionControlCommand.Stop(
+                source = "EngineEvent.StopRequested",
+                stopGeneration = null,
+                userStop = false,
+                stopStartId = 1,
+                expectedEngine = engine,
+                expectedGeneration = s.generation.current(),
+                expectedEngineGeneration = engine?.generation,
+            )
+        }
+
+        val ok = FakeSession()
+        ok.seedRunning(guardBlocking = true, guardAlive = true)
+        ok.guardStopSucceeds = true
+        ok.destroyWithDrainedStops(listOf(stopRequestedCommand(ok)))
+        assertEquals(ConnectionStatus.STOPPED, ok.status)
+        assertEquals("stopFlow 不确认守卫时 onDestroy 必须自己确认", 1, ok.guardStopCalls)
+        assertNull(ok.error)
+
+        val blocked = FakeSession()
+        blocked.seedRunning(guardBlocking = true, guardAlive = true)
+        blocked.guardStopSucceeds = false
+        blocked.statusHistory.clear()
+        blocked.destroyWithDrainedStops(listOf(stopRequestedCommand(blocked)))
+        assertEquals(ConnectionStatus.FAILED, blocked.status)
+        assertNotNull(blocked.error)
+        assertFalse(blocked.statusHistory.contains(ConnectionStatus.STARTED))
     }
 }

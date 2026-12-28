@@ -568,16 +568,14 @@ class YuyVpnService : VpnService(), EngineHost {
      * 1.0.16 第五轮追加审计：停止命令统一执行入口（控制队列消费者与 onDestroy 排空共用）。
      * EngineEvent.StopRequested 在提交时捕获引擎身份 + 会话代次 + 引擎代次，执行前必须全部仍是当前值；
      * 旧代次/旧引擎/同引擎跨 reload 的迟到事件只记日志，绝不触碰新会话。
+     * 1.0.16 第六轮：拿到 sessionMutex 后还会再校验一次（提交时校验到执行前之间仍可能换代/换引擎）。
      */
-    private suspend fun executeStopCommand(command: SessionControlCommand.Stop, stopSelf: Boolean): Boolean {
-        val staleReason = StopRequestPolicy.staleEventReason(
-            expectedEngine = command.expectedEngine,
-            currentEngine = currentEngine,
-            expectedGeneration = command.expectedGeneration,
-            currentGeneration = sessionGeneration.current(),
-            expectedEngineGeneration = command.expectedEngineGeneration,
-            currentEngineGeneration = currentEngine?.generation,
-        )
+    private suspend fun executeStopCommand(
+        command: SessionControlCommand.Stop,
+        stopSelf: Boolean,
+        waitMs: Long = StopLockWaitPolicy.MAX_WAIT_MS,
+    ): Boolean {
+        val staleReason = stopCommandStaleReason(command)
         if (staleReason != null) {
             serviceLog(
                 ServiceState.LEVEL_WARN,
@@ -593,11 +591,32 @@ class YuyVpnService : VpnService(), EngineHost {
             userStop = command.userStop,
             stopGeneration = command.stopGeneration,
             stopStartId = command.stopStartId,
+            source = command.source,
+            waitMs = waitMs,
+            insideLockStale = {
+                stopCommandStaleReason(command)?.let { reason ->
+                    "stale ${command.source} ignored inside sessionMutex: $reason " +
+                        "(expectedGeneration=${command.expectedGeneration} current=${sessionGeneration.current()}, " +
+                        "expectedEngineGeneration=${command.expectedEngineGeneration} " +
+                        "currentEngineGeneration=${currentEngine?.generation})"
+                }
+            },
         )
         val postError = command.postErrorMessage
         if (handled && postError != null) ServiceState.error.value = postError
         return handled
     }
+
+    /** 停止命令的引擎身份/会话代次/引擎代次校验；null 表示仍是当前目标。 */
+    private fun stopCommandStaleReason(command: SessionControlCommand.Stop): String? =
+        StopRequestPolicy.staleEventReason(
+            expectedEngine = command.expectedEngine,
+            currentEngine = currentEngine,
+            expectedGeneration = command.expectedGeneration,
+            currentGeneration = sessionGeneration.current(),
+            expectedEngineGeneration = command.expectedEngineGeneration,
+            currentEngineGeneration = currentEngine?.generation,
+        )
 
     /**
      * 1.0.16 第四轮追加审计：stopSelf 竞态。
@@ -2198,16 +2217,43 @@ class YuyVpnService : VpnService(), EngineHost {
         userStop: Boolean = false,
         stopGeneration: Long? = null,
         stopStartId: Int? = null,
-    ): Boolean = sessionMutex.withLock {
+        source: String = "stop",
+        waitMs: Long = StopLockWaitPolicy.MAX_WAIT_MS,
+        insideLockStale: (() -> String?)? = null,
+    ): Boolean {
         // 1.0.16 第五轮追加审计：停止体与 reload/切内核/IPv6 跟随/引擎失败/守卫接管共用同一 sessionMutex。
         // 若 reload 正在 sessionMutex 内挂起（如 engine.reload 等待），STOP 必须等它结束才能停引擎/关 TUN，
         // 不允许绕过锁并发执行（reload 恢复后会先校验代次并按被取代收尾，绝不写 STARTED）。
-        stopFlow.run(
-            stopGeneration = stopGeneration,
-            userStop = userStop,
-            stopSelf = stopSelf,
-            stopStartId = stopStartId,
-        )
+        // 1.0.16 第六轮：等锁有上限（reload 挂起时不能无限等待）；拿到锁后再做一次代次/身份校验。
+        if (!StopLockWaitPolicy.acquireWithin(sessionMutex, waitMs)) {
+            // 等锁超时：先推进 generation（StopRequested 尚未推进时），再写 FAILED + 错误作为最终收尾状态。
+            // 绝不把超时当成 STOPPED/STARTED；仍在锁内的 reload 恢复后会因代次前进按被取代收尾。
+            if (stopGeneration == null) advanceSessionGeneration()
+            stopInProgress = true
+            stopping = true
+            val message = StopLockWaitPolicy.timeoutMessage(source, waitMs)
+            serviceLog(ServiceState.LEVEL_ERROR, message)
+            ServiceState.status.value = StopLockWaitPolicy.timeoutStatus()
+            ServiceState.error.value = LogRedactor.redact(message)
+            runCatching { notifyStatusNow() }
+            return false
+        }
+        try {
+            // 1.0.16 第六轮：代次/引擎身份校验进锁内复检（提交时通过到执行前仍可能被新停止/新会话/换引擎取代）。
+            val staleReason = insideLockStale?.invoke()
+            if (staleReason != null) {
+                serviceLog(ServiceState.LEVEL_WARN, staleReason)
+                return false
+            }
+            return stopFlow.run(
+                stopGeneration = stopGeneration,
+                userStop = userStop,
+                stopSelf = stopSelf,
+                stopStartId = stopStartId,
+            )
+        } finally {
+            sessionMutex.unlock()
+        }
     }
 
     /** 1.0.16 第四轮追加审计：停止执行体（SessionStopFlow）的 Android 侧动作。 */
@@ -2391,11 +2437,12 @@ class YuyVpnService : VpnService(), EngineHost {
                     if (raw != null) serviceLog(ServiceState.LEVEL_WARN, raw)
                 }
             }
-            EngineEvent.StopRequested -> {
+            is EngineEvent.StopRequested -> {
                 if (!stopping) {
                     // 1.0.16 第四轮追加审计：走同一 FIFO 控制队列（与 ACTION_STOP/ACTION_START 严格按到达顺序）。
                     // 1.0.16 第五轮追加审计：除引擎身份外还必须验代次——提交时捕获会话代次与引擎代次，
                     // 执行时任一已前进即丢弃（旧代次/旧引擎/同引擎跨 reload 的迟到事件不得停掉新会话）。
+                    // 1.0.16 第六轮：引擎代次取事件在 emit 时盖的戳（event.generation），不在接收时现读 engine.generation。
                     // stopStartId 取提交时的最新 startId：若之后有新的 ACTION_START 送达，stopSelf 不生效。
                     controlQueue.submit(
                         SessionControlCommand.Stop(
@@ -2405,7 +2452,7 @@ class YuyVpnService : VpnService(), EngineHost {
                             stopStartId = lastStartCommandId,
                             expectedEngine = engine,
                             expectedGeneration = sessionGeneration.current(),
-                            expectedEngineGeneration = engine.generation,
+                            expectedEngineGeneration = event.generation,
                         ),
                     )
                 }
@@ -3567,15 +3614,50 @@ class YuyVpnService : VpnService(), EngineHost {
             )
             // 先取消 ioScope 让可能被在途 reload 持有的 sessionMutex 释放，再按顺序执行保留的 STOP。
             ioScope.cancel()
+            var drainedStopExecutedOk = true
             runCatching {
                 runBlocking {
-                    pendingStops.forEach { command -> executeStopCommand(command, stopSelf = true) }
+                    pendingStops.forEach { command ->
+                        if (!executeStopCommand(
+                                command,
+                                stopSelf = true,
+                                waitMs = StopLockWaitPolicy.DESTROY_WAIT_MS,
+                            )
+                        ) {
+                            drainedStopExecutedOk = false
+                        }
+                    }
                 }
             }.onFailure {
+                drainedStopExecutedOk = false
                 serviceLog(
                     ServiceState.LEVEL_ERROR,
                     "onDestroy pending STOP execution failed: ${it.javaClass.simpleName}: ${it.message}",
                 )
+            }
+            // 1.0.16 第六轮：排空执行的 STOP 必须确认守卫 VPN 真消失。守卫仍阻断/存活时先尝试停止再复核；
+            // 读不到状态按「不能确认」处理（保守）。确认不了不报 STOPPED，写 FAILED + 错误。
+            val guardCheck = runCatching {
+                var blocking = GuardVpnService.isBlocking(applicationContext)
+                var alive = GuardVpnService.isGuardProcessAlive(applicationContext)
+                if (blocking || alive) {
+                    runCatching { GuardVpnService.stop(applicationContext, recordUserStop = false) }
+                    blocking = GuardVpnService.isBlocking(applicationContext)
+                    alive = GuardVpnService.isGuardProcessAlive(applicationContext)
+                }
+                blocking to alive
+            }.getOrDefault(true to true)
+            val guardConfirmed = !guardCheck.first && !guardCheck.second
+            if (!SessionDestroyStopPolicy.canReportStopped(drainedStopExecutedOk, guardConfirmed)) {
+                val message = SessionDestroyStopPolicy.unconfirmedMessage(
+                    drainedStopExecutedOk = drainedStopExecutedOk,
+                    guardBlocking = guardCheck.first,
+                    guardAlive = guardCheck.second,
+                )
+                serviceLog(ServiceState.LEVEL_ERROR, message)
+                ServiceState.status.value = ConnectionStatus.FAILED
+                ServiceState.error.value = LogRedactor.redact(message)
+                runCatching { notifyStatusNow() }
             }
         }
         stopping = true

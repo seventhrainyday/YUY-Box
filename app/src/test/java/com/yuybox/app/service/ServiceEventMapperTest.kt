@@ -95,7 +95,7 @@ class ServiceEventMapperTest {
         // 服务编排事件不由遥测映射处理
         assertFalse(apply(EngineEvent.TunRegistered("tun0")))
         assertFalse(apply(EngineEvent.Failed("boom")))
-        assertFalse(apply(EngineEvent.StopRequested))
+        assertFalse(apply(EngineEvent.StopRequested(generation = 3L)))
         assertFalse(apply(EngineEvent.ReloadRequested))
     }
 

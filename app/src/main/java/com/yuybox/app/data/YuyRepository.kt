@@ -636,6 +636,9 @@ class YuyRepository(
             val old = oldIdByNewId[remote.id]?.let { oldById[it] } ?: return@mapNotNull null
             SubscriptionRefreshPolicy.legacyDetourMigrationHint(old, remote, idMap, newIds)
         }
+        // 1.0.16 第六轮：服务端身份字段（publicKey/peerPublicKey/hostKey）不是客户端凭据，
+        // 上游变化时不会继承本地定制；必须产出 warning（写 referenceReports → UI 警告/日志），不得静默。
+        val serverIdentityReports = SubscriptionRemap.serverIdentityChangeHints(oldProfiles, remapped, idMap)
         // 消失的旧节点：扫描规则/链/detour/选中引用并在事务内改指/移除/报告。
         val otherProfilesSnapshot = snapshotProfiles().filter { it.subscriptionId != subscriptionId }
         val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, merged, otherProfilesSnapshot.map { it.sortOrder })
@@ -698,7 +701,7 @@ class YuyRepository(
             if (removedOldIds.isNotEmpty()) latencyDao.deleteByIds(removedOldIds.toList())
             selectedAfter = cleanup.selectedProfileId
             selectedChanged = cleanup.selectedChanged
-            report = cleanup.reports + legacyDetourReports
+            report = cleanup.reports + legacyDetourReports + serverIdentityReports
         }
         if (selectedChanged) {
             settingsRepository.update { it.copy(selectedProfileId = selectedAfter) }

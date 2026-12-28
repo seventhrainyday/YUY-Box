@@ -10,7 +10,8 @@ import kotlinx.serialization.json.JsonPrimitive
 /**
  * 脱敏工具：
  * - [redactJson] 用于「配置预览」，保留结构但把凭据替换为 ***；
- * - [redactText] 用于日志/导出文本，覆盖 UUID、分享链接、订阅链接、Bearer/Basic 凭据、令牌与长 base64 串。
+ * - [redactText] 用于日志/导出文本，覆盖 UUID、分享链接、订阅链接、Bearer/Basic 凭据、
+ *   Authorization 任意方案整段（Digest/自定义）、多词口令、转义嵌套 JSON、令牌与长 base64 串。
  *
  * 宁可多打码，不可漏凭据。日志出口（含 PersistentLog 落盘/导出）统一调用 [LogRedactor.redact]，
  * 它直接委托 [ConfigRedactor.redactText]——**只有这一份文本脱敏实现**，不要在别处再写一套正则。
@@ -26,6 +27,8 @@ object ConfigRedactor {
         // accessToken…），`key.lowercase()` 后不带下划线，旧集合漏脱敏；短名 key 也补齐。
         "key", "publickey", "privatekey", "privatekeypassphrase", "presharedkey",
         "peerpublickey", "authstr", "pluginopts", "accesstoken", "refreshtoken", "sessionid",
+        // 1.0.16 第六轮追加审计：authToken / clientSecret / passphrase 等键（含 camelCase）。
+        "authtoken", "clientsecret", "passphrase", "pass_phrase", "clientpassphrase",
     )
     private val SENSITIVE_HEADER_KEYS = setOf(
         "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "authentication",
@@ -81,8 +84,35 @@ object ConfigRedactor {
                 JsonObject(out)
             }
             is JsonArray -> JsonArray(element.map { redactElement(it, parentKey) })
+            // 1.0.16 第六轮追加审计：转义嵌套 JSON 字符串值（`"config":"{\"password\":\"x\"}"`）
+            // 解析后得到的是字符串原语：内容本身是 JSON 对象/数组时递归脱敏，否则按文本规则兜底。
+            is JsonPrimitive -> {
+                if (element.isString) {
+                    val content = element.content
+                    val nested = redactNestedJsonString(content)
+                    if (nested != null && nested != content) JsonPrimitive(nested) else element
+                } else {
+                    element
+                }
+            }
             else -> element
         }
+    }
+
+    /** 字符串原语里嵌套 JSON 的脱敏；内容无需改动时返回原值。 */
+    private fun redactNestedJsonString(content: String): String? {
+        if (content.isBlank()) return null
+        val trimmed = content.trim()
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            val parsed = runCatching { AppJson.parseToJsonElement(trimmed) }.getOrNull()
+            if (parsed != null) {
+                return runCatching {
+                    AppJson.encodeToString(JsonElement.serializer(), redactElement(parsed))
+                }.getOrNull()
+            }
+        }
+        // 非法 JSON 片段（如日志里的 `{\"password\": \"x\"}`）：交给文本规则兜底。
+        return redactText(content)
     }
 
     private fun redactAuthenticationValue(value: JsonElement): JsonElement = when (value) {
@@ -104,31 +134,30 @@ object ConfigRedactor {
             "password|passwd|pass|private[-_]?key[-_]?passphrase|private[-_]?key|" +
             "pre[-_]?shared[-_]?key|peer[-_]?public[-_]?key|public[-_]?key|" +
             "access[-_]?token|refresh[-_]?token|auth[-_]?str|authorization|proxy-authorization|" +
+            "auth[-_]?token|client[-_]?secret|client[-_]?passphrase|pass[-_]?phrase|" +
             "set-cookie|cookie|plugin[-_]?opts|session[-_]?id|session|api[-_]?key|apikey|" +
             "uuid|token|secret|auth|key)"
+    /** 单个敏感键名（用于判断值之后是否又开始了一个新的键值参数）。 */
+    private val SENSITIVE_KEY_NAME_REGEX = Regex("""(?i)^(?:$TEXT_SECRET_KEYS)$""")
     private val JSON_KV_REGEX = Regex(
-        """(?i)(["]?\b(?:$TEXT_SECRET_KEYS)\b["']?[ \t]*[:=][ \t]*)(["'])([^\r\n]*?)\2""",
+        """(?i)(\\?["']?\b(?:$TEXT_SECRET_KEYS)\b\\?["']?[ \t]*[:=][ \t]*)(\\?["'])((?:\\.|[^\r\n])*?)\2""",
     )
-    // 1.0.16 第五轮追加审计 (b)(c)：冒号形式（HTTP 头/日志）不能整行吃到行尾：
-    // - Authorization / Proxy-Authorization 只打码凭据本身（Bearer/Basic 后单 token、裸 token 或引号串），
-    //   同行后续字段（X-Api-Key/URL/正常文本）保留；
-    // - Cookie / Set-Cookie 未加引号时值可含 `a=b; c=d` 与空格，仍打到行尾；JSON 引号形态只到闭合引号。
+    // 1.0.16 第六轮追加审计：Authorization / Proxy-Authorization 整段打码——不限 Bearer/Basic，
+    // Digest/自定义方案（带逗号/空格/多个参数）也必须整段替换到行尾（或引号闭合），不能只吃掉首个 token。
+    // 引号形态只到闭合引号，避免把同行后续字段（如 headers map 的其它头）一起打掉。
     private val AUTH_HEADER_REGEX = Regex(
-        """(?i)\b(authorization|proxy-authorization)[ \t]*:[ \t]*("[^"\r\n]*"|'[^'\r\n]*'|(?:bearer|basic)\s+[^\s,;]+|[^\s,;]+)""",
+        """(?i)\b(authorization|proxy-authorization)[ \t]*([:=])[ \t]*("[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)""",
     )
     private val COOKIE_HEADER_REGEX = Regex(
-        """(?i)\b(cookie|set-cookie)[ \t]*:[ \t]*("[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)""",
+        """(?i)\b(cookie|set-cookie)[ \t]*([:=])[ \t]*("[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)""",
     )
 
-    private fun maskHeaderValue(match: MatchResult): String {
-        val raw = match.groupValues[2]
-        val masked = when {
+    private fun maskHeaderValue(raw: String): String =
+        when {
             raw.startsWith("\"") && raw.endsWith("\"") -> "\"***\""
             raw.startsWith("'") && raw.endsWith("'") -> "'***'"
             else -> "***"
         }
-        return "${match.groupValues[1]}: $masked"
-    }
     // YAML 配置（Mihomo）的 `password: xxx` / `private-key: xxx` 等冒号键值形式（键名可带引号、可带列表 "- " 前缀）。
     private val YAML_KV_REGEX = Regex(
         """(?mi)^([ \t]*-?[ \t]*["']?(?:$TEXT_SECRET_KEYS)["']?[ \t]*:[ \t]*)(.+)$""",
@@ -144,6 +173,39 @@ object ConfigRedactor {
     private val PARAM_KV_REGEX = Regex(
         """(?i)\b($TEXT_SECRET_KEYS)(?:(["']?[ \t]*=[ \t]*)($KV_VALUE_PATTERN)|(["']?[ \t]*:[ \t]*)($KV_VALUE_PATTERN))""",
     )
+    /**
+     * 1.0.16 第六轮追加审计：敏感键后面的值可能是多词口令（`password: my secret pass phrase`）。
+     * 单 token 正则会在空格处截断而漏出后半段；这里在首个 token 之后继续吃「续词」：
+     * 直到行尾、或遇到下一个参数（含 `=` 的 token / 新的敏感键 `key:`）才停，
+     * 从而既整段打码多词口令，又保留同行后续正常文本（如 `X-Test: ok tail=visible`）。
+     */
+    private fun extendMultiWordValue(text: String, from: Int): Int {
+        var end = from
+        var pos = from
+        while (pos < text.length) {
+            if (text[pos] != ' ' && text[pos] != '\t') break
+            var tokenStart = pos
+            while (tokenStart < text.length && (text[tokenStart] == ' ' || text[tokenStart] == '\t')) tokenStart++
+            if (tokenStart >= text.length) break
+            if (text[tokenStart] == '\r' || text[tokenStart] == '\n') break
+            var tokenEnd = tokenStart
+            while (tokenEnd < text.length && !text[tokenEnd].isWhitespace()) tokenEnd++
+            val token = text.substring(tokenStart, tokenEnd)
+            if (isNextParamToken(token)) break
+            end = tokenEnd
+            pos = tokenEnd
+        }
+        return end
+    }
+
+    /** token 是否像一个新的参数（`key=value`），或新的敏感键 `key:` —— 是则停止吃多词值。 */
+    private fun isNextParamToken(token: String): Boolean {
+        if (token.contains('=')) return true
+        val endsWithColon = token.endsWith(":") || token.endsWith("：")
+        if (!endsWithColon) return false
+        val bare = token.trimEnd(':', ',', ';', '：').trim('"', '\'')
+        return SENSITIVE_KEY_NAME_REGEX.matches(bare)
+    }
     // Reality / WireGuard 裸密钥：单行 32/43/44 字符 base64（含 URL-safe）或 64 位 hex，
     // 出现在 private_key/public_key/peer_public_key/private_key_passphrase 等键后面时由 KV 规则处理；
     // 这里兜底独立出现的 WireGuard/Reality 风格密钥（43+ 字符 base64 且非普通长串）。
@@ -233,26 +295,45 @@ object ConfigRedactor {
             val quote = match.groupValues[2]
             "$prefix$quote***$quote"
         }
-        out = AUTH_HEADER_REGEX.replace(out) { maskHeaderValue(it) }
-        out = COOKIE_HEADER_REGEX.replace(out) { maskHeaderValue(it) }
-        out = YAML_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}***" }
-        out = PARAM_KV_REGEX.replace(out) { m ->
-            val key = m.groupValues[1]
-            val eqSep = m.groupValues[2]
-            val isEquals = eqSep.isNotEmpty()
-            val sep = if (isEquals) eqSep else m.groupValues[4]
-            val value = if (isEquals) m.groupValues[3] else m.groupValues[5]
-            // 引号串保留原有引号形态（JSON/文本里的 `"password":"xxx"` → `"password":"***"`），只替换值。
-            val quote = when {
-                value.startsWith("\"") && value.endsWith("\"") -> "\""
-                value.startsWith("'") && value.endsWith("'") -> "'"
-                else -> ""
-            }
-            "$key$sep$quote***$quote"
+        out = AUTH_HEADER_REGEX.replace(out) { m ->
+            "${m.groupValues[1]}${m.groupValues[2]} ${maskHeaderValue(m.groupValues[3])}"
         }
+        out = COOKIE_HEADER_REGEX.replace(out) { m ->
+            "${m.groupValues[1]}${m.groupValues[2]} ${maskHeaderValue(m.groupValues[3])}"
+        }
+        out = YAML_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}***" }
+        out = redactParamKv(out)
         out = BARE_KEY_REGEX.replace(out) { m -> m.value.replace(m.groupValues[1], "***") }
         out = LONG_BLOB_REGEX.replace(out, "[REDACTED-BLOB]")
         return out
+    }
+
+    /**
+     * 行中/行首的 `key=value` / `key: value` 裸参数脱敏（1.0.16 第六轮：敏感值可为多词口令）：
+     * 引号串保留原有引号形态（`"password":"xxx"` → `"password":"***"`），只替换值；
+     * 未加引号的值从首个 token 起向后吃续词（[extendMultiWordValue]），直到下一个参数或行尾。
+     */
+    private fun redactParamKv(text: String): String {
+        val sb = StringBuilder()
+        var cursor = 0
+        while (true) {
+            val match = PARAM_KV_REGEX.find(text, cursor) ?: break
+            val key = match.groupValues[1]
+            val isEquals = match.groupValues[2].isNotEmpty()
+            val sep = if (isEquals) match.groupValues[2] else match.groupValues[4]
+            val valueGroup = if (isEquals) match.groups[3]!! else match.groups[5]!!
+            val value = valueGroup.value
+            val quoted = (value.startsWith("\"") && value.endsWith("\"")) ||
+                (value.startsWith("'") && value.endsWith("'"))
+            var end = valueGroup.range.last + 1
+            if (!quoted) end = extendMultiWordValue(text, end)
+            val quote = if (quoted) value.substring(0, 1) else ""
+            sb.append(text, cursor, match.range.first)
+            sb.append(key).append(sep).append(quote).append("***").append(quote)
+            cursor = end
+        }
+        sb.append(text, cursor, text.length)
+        return sb.toString()
     }
 }
 

@@ -51,7 +51,11 @@ sealed interface SessionControlCommand {
         val expectedEngine: Any? = null,
         /** 非空时：事件提交时的会话代次；执行时会话已换代 → 旧事件丢弃，不得停新会话。 */
         val expectedGeneration: Long? = null,
-        /** 非空时：事件提交时的引擎代次；期间同引擎已 reload → 旧事件丢弃。 */
+        /**
+         * 非空时：事件提交时的引擎代次；期间同引擎已 reload → 旧事件丢弃。
+         * 1.0.16 第六轮：EngineEvent.StopRequested 的这里取事件在引擎 emit 时盖的戳（event.generation），
+         * 不在服务接收时现读 engine.generation。
+         */
         val expectedEngineGeneration: Long? = null,
         /** 停止完成（返回 true）后回写 ServiceState.error（onRevoke 原因）。 */
         val postErrorMessage: String? = null,

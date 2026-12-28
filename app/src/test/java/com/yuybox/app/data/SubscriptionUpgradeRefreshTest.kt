@@ -416,4 +416,86 @@ class SubscriptionUpgradeRefreshTest {
         assertFalse("凭据轮换不得误报选中节点已删除", cleaned.selectedChanged)
         assertTrue("凭据轮换不应产生任何清理/删除报告: ${cleaned.reports}", cleaned.reports.isEmpty())
     }
+
+    @Test
+    fun sameEndpointCredentialOnlyRenameSwapDoesNotCrossAssignCustomization() {
+        // 1.0.16 第六轮：同端点两节点仅凭据（UUID）区分；上游轮换凭据并把名称互换时，
+        // 「名称 + 非凭据指纹」无法判断谁是谁——绝不能把旧 A 的本地定制（禁用/分组/标签）挂到新 B 上。
+        val subId = "sub-same-endpoint"
+        val server = "same.example.com"
+        fun mk(name: String, uuid: String) = node(
+            "random-$name-$uuid",
+            name,
+            server,
+            443,
+            mapOf(FieldKeys.UUID to uuid),
+        )
+        val oldProfiles = SubscriptionIds.remapForSubscription(
+            subId,
+            listOf(
+                mk("节点 A", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                mk("节点 B", "11111111-2222-3333-4444-555555555555"),
+            ),
+        ).map { p ->
+            val customized = p.copy(subscriptionId = subId, source = ProfileSource.SUBSCRIPTION)
+            if (p.name == "节点 A") {
+                customized.copy(enabled = false, groupId = "g-a", tags = listOf("常用"))
+            } else {
+                customized
+            }
+        }
+        // 上游：两个节点的凭据都换了，并且把两个节点的名称互换。
+        val parsed = listOf(
+            mk("节点 A", "77777777-8888-9999-aaaa-bbbbbbbbbbbb"),
+            mk("节点 B", "22222222-3333-4444-5555-666666666666"),
+        )
+        val remapped = SubscriptionIds.remapForSubscription(subId, parsed)
+        val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, remapped)
+        assertTrue("同端点仅凭据区分双节点改名互换时不得映射（宁可不迁移）: $idMap", idMap.isEmpty())
+        // 无映射 → 新节点全部按新节点处理，不继承任何旧本地定制（不得串配）。
+        val newIds = remapped.mapTo(HashSet()) { it.id }
+        val merged = remapped.map { remote ->
+            SubscriptionRefreshPolicy.mergeLocalCustomization(remote, old = null, idMap = idMap, newIds = newIds)
+        }
+        merged.forEach { m ->
+            assertTrue("不得把旧 A 的禁用状态串配到新节点「${m.name}」", m.enabled)
+            assertNull("不得把旧 A 的分组串配到新节点「${m.name}」", m.groupId)
+            assertTrue("不得把旧 A 的标签串配到新节点「${m.name}」", m.tags.isEmpty())
+        }
+    }
+
+    @Test
+    fun serverIdentityChangeIsNotSilentlyInheritedAndProducesReport() {
+        // 1.0.16 第六轮：publicKey/hostKey 是服务端身份（不是客户端凭据）。上游换了服务端公钥/主机密钥后，
+        // 节点不按凭据轮换迁移本地定制，并产出 warning（repository 写 referenceReports → UI 提示/日志）。
+        val subId = "sub-server-identity"
+        val uuid = "11111111-2222-3333-4444-555555555555"
+        val old = node(
+            "legacy-reality",
+            "Reality 01",
+            "reality.example.com",
+            443,
+            mapOf(FieldKeys.UUID to uuid, FieldKeys.PUBLIC_KEY to "OLD-SERVER-PUBLIC-KEY"),
+        ).copy(subscriptionId = subId, source = ProfileSource.SUBSCRIPTION, enabled = false, groupId = "g-old")
+        val parsed = listOf(
+            node(
+                "random-reality",
+                "Reality 01",
+                "reality.example.com",
+                443,
+                mapOf(FieldKeys.UUID to uuid, FieldKeys.PUBLIC_KEY to "NEW-SERVER-PUBLIC-KEY"),
+            ),
+        )
+        val remapped = SubscriptionIds.remapForSubscription(subId, parsed)
+        val idMap = SubscriptionRemap.buildProfileIdMap(listOf(old), remapped)
+        assertTrue("服务端身份变化不得静默迁移本地定制: $idMap", idMap.isEmpty())
+        val hints = SubscriptionRemap.serverIdentityChangeHints(listOf(old), remapped, idMap)
+        assertEquals("服务端身份变化必须产出 warning 提示", 1, hints.size)
+        assertTrue("提示应说明变化的字段: ${hints.single()}", hints.single().contains("publicKey"))
+        assertTrue("提示应带节点名: ${hints.single()}", hints.single().contains("Reality 01"))
+        // 未映射的新节点不继承旧本地定制（enabled/groupId 都回到远端值）。
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(remapped.single(), old = null, idMap = idMap)
+        assertTrue(merged.enabled)
+        assertNull(merged.groupId)
+    }
 }

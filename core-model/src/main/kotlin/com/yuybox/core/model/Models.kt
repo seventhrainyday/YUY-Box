@@ -36,6 +36,17 @@ data class ProxyProfile(
      * - [DetourSource.CLEARED]：用户显式清空，刷新后保持为空、不复活。
      */
     val detourSource: DetourSource = DetourSource.LEGACY,
+    /**
+     * 1.0.16 第六轮：最近一次订阅刷新观察到的上游 detour 目标（已映射到本地 id）。
+     * 用于编辑页「采用上游」即时生效（不必等下一次刷新）；null 可能是「上游没有 detour」，
+     * 是否真的观察过由 [lastRemoteDetourKnown] 区分（从未刷新 = 未知）。
+     */
+    val lastRemoteDetourId: String? = null,
+    /**
+     * 是否已经观察过上游 detour（即使上游没有 detour 也为 true）。
+     * 为 true 且 [lastRemoteDetourId] 为空 = 上游已明确清除 detour。
+     */
+    val lastRemoteDetourKnown: Boolean = false,
 ) {
     fun field(key: String, default: String = ""): String = fields[key] ?: default
     fun fieldInt(key: String, default: Int = 0): Int = fields[key]?.trim()?.toIntOrNull() ?: default

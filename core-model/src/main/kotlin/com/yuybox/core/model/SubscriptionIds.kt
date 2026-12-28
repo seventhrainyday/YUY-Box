@@ -10,6 +10,8 @@ import java.util.UUID
  * 按连接指纹（协议 + 服务器 + 端口 + 非凭据 fields，忽略名称）完成，保住本地定制。
  * 1.0.16 第五轮：上游轮换 password/uuid/psk 等凭据时确定性 id 会变，但连接指纹不含凭据，
  * 仍按唯一候选把旧 id 迁移到新 id（selected/groups/defaultMember/detour/traffic 一起迁移）。
+ * 1.0.16 第六轮：凭据字段补上 username/pluginOpts；publicKey/peerPublicKey/hostKey 属服务端身份，
+ * **不**算凭据（上游变化不迁移、要提示）；同端点仅凭据区分的多节点改名互换时不得按名称串配（宁可不迁移）。
  */
 object SubscriptionIds {
     /**

@@ -1384,27 +1384,50 @@ private fun ProfileEditorSheet(
                     label = tr("链式代理（先经由）", "Chain via (dialer proxy)"),
                     value = draft.detourProfileId.orEmpty(),
                     options = detourOptions,
-                    onSelect = {
-                        // 重选 detour 视为本地手动（1.0.16 第五轮）：LEGACY/UPSTREAM 也会解冻为 LOCAL。
-                        draft = draft.copy(
-                            detourProfileId = it.ifBlank { null },
-                            detourSource = if (it.isBlank()) draft.detourSource else DetourSource.LOCAL,
-                        )
+                    onSelect = { selected ->
+                        val target = selected.ifBlank { null }
+                        // 1.0.16 第六轮：重选同一目标不得改来源（否则仅打开编辑页点保存就把来源永久改成 LOCAL）。
+                        if (target != draft.detourProfileId) {
+                            // 重选 detour 视为本地手动（1.0.16 第五轮）：LEGACY/UPSTREAM 也会解冻为 LOCAL。
+                            draft = draft.copy(
+                                detourProfileId = target,
+                                detourSource = if (target == null) draft.detourSource else DetourSource.LOCAL,
+                            )
+                        }
                     },
                 )
                 if (SubscriptionRefreshPolicy.legacyDetourNeedsMigration(draft)) {
                     Spacer(Modifier.height(6.dp))
+                    val remoteCleared = draft.lastRemoteDetourKnown && draft.lastRemoteDetourId.isNullOrBlank()
                     InfoBanner(
-                        tr(
-                            "远端链可能已更新，当前按旧版设置固定。点此采用上游，或标记为本地 / 清除。",
-                            "Remote chain may have changed; it is currently frozen by legacy settings. Follow upstream, mark local, or clear it.",
-                        ),
+                        if (remoteCleared) {
+                            tr(
+                                "上游已清除链式代理，当前按旧版设置仍保留。可点「采用上游（清除）」跟随上游，或标记为本地 / 清除。",
+                                "Upstream has cleared the chain; legacy settings still keep it. Follow upstream (clear it), mark local, or clear it.",
+                            )
+                        } else {
+                            tr(
+                                "远端链可能已更新，当前按旧版设置固定。点此采用上游，或标记为本地 / 清除。",
+                                "Remote chain may have changed; it is currently frozen by legacy settings. Follow upstream, mark local, or clear it.",
+                            )
+                        },
                         tone = BannerTone.INFO,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         TextButton(onClick = {
-                            draft = SubscriptionRefreshPolicy.migrateLegacyDetour(draft, LegacyDetourAction.FOLLOW_UPSTREAM)
-                        }) { Text(tr("采用上游", "Follow upstream")) }
+                            // 1.0.16 第六轮：立即采用已观察到的远端 detour（含上游已清除的空值），不用等下一次刷新。
+                            draft = SubscriptionRefreshPolicy.migrateLegacyDetour(
+                                draft,
+                                LegacyDetourAction.FOLLOW_UPSTREAM,
+                                remoteDetourId = draft.lastRemoteDetourId,
+                                remoteDetourKnown = draft.lastRemoteDetourKnown,
+                            )
+                        }) {
+                            Text(
+                                if (remoteCleared) tr("采用上游（清除）", "Follow upstream (clear)")
+                                else tr("采用上游", "Follow upstream"),
+                            )
+                        }
                         TextButton(onClick = {
                             draft = SubscriptionRefreshPolicy.migrateLegacyDetour(draft, LegacyDetourAction.MARK_LOCAL)
                         }) { Text(tr("标记为本地", "Mark local")) }

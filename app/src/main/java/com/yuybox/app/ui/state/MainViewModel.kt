@@ -1044,6 +1044,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     existingSource = existing.detourSource,
                     editedDetourId = detourId,
                     // 1.0.16 第五轮：编辑页「采用上游 / 标记为本地」一键迁移显式改变来源。
+                    // 1.0.16 第六轮：「采用上游」立即写入远端 detour（含上游已清除的空值）并置 UPSTREAM，
+                    // 显式来源优先于目标变化判定（否则保存又会被改回 LOCAL）。
                     editedSource = profile.detourSource,
                 )
                 repository.saveProfile(
@@ -1052,6 +1054,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         server = server,
                         detourProfileId = detourId,
                         detourSource = detourSource,
+                        // 1.0.16 第六轮：上游 detour 观察值只由订阅刷新写入，编辑保存不得用旧草稿覆盖它。
+                        lastRemoteDetourId = existing.lastRemoteDetourId,
+                        lastRemoteDetourKnown = existing.lastRemoteDetourKnown,
                         sortOrder = existing.sortOrder,
                         createdAt = existing.createdAt,
                         source = existing.source,

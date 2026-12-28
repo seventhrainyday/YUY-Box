@@ -544,4 +544,118 @@ class ConfigRedactorTest {
         assertFalse("异常输出不得包含换行/堆栈: $out", out.contains("\n"))
         assertEquals("NullPointerException", LogRedactor.redactThrowable(NullPointerException()))
     }
+
+    @Test
+    fun redactTextMasksEntireAuthorizationValueForAnyScheme() {
+        // 1.0.16 第六轮追加审计：Authorization 整段打码，不限 Bearer/Basic——Digest/自定义方案
+        // （带逗号、空格、多个参数）也必须整值打码，不能只吃掉首个 token（"Digest" / "CustomScheme"）。
+        val digestNonce = "digest-nonce-9811"
+        val digestResponse = "digest-response-9812"
+        val customSecret = "custom-scheme-secret-9813"
+        val text = buildString {
+            appendLine(
+                "Authorization: Digest username=\"alice\", nonce=\"$digestNonce\", " +
+                    "response=\"$digestResponse\"",
+            )
+            appendLine("proxy-authorization: CustomScheme realm=\"api\", key=\"$customSecret\"")
+            appendLine("WARN retry Authorization: Negotiate abc123def456, extra=1")
+            appendLine("X-Test: ok tail=visible")
+        }
+        val out = ConfigRedactor.redactText(text)
+        listOf(digestNonce, digestResponse, customSecret, "abc123def456").forEach {
+            assertFalse("Authorization 整段凭据不得漏出（$it）: $out", out.contains(it))
+        }
+        assertFalse("Digest 方案后面的参数不得残留: $out", out.contains("nonce="))
+        assertFalse("自定义方案后面的参数不得残留: $out", out.contains("realm="))
+        assertTrue("Authorization 头名保留、值整段打码: $out", out.contains("Authorization: ***"))
+        assertTrue("Proxy-Authorization 也应整段打码: $out", out.contains("proxy-authorization: ***"))
+        assertTrue("普通同行文本（非敏感头）不得被脱敏: $out", out.contains("X-Test: ok tail=visible"))
+    }
+
+    @Test
+    fun redactTextMasksMultiWordSecretValuesEntirely() {
+        // 1.0.16 第六轮追加审计：多词口令整段打码（不因空格截断），同时保留同行的普通文本。
+        val phrase = "my secret pass phrase"
+        val clientPhrase = "my client secret value"
+        val passphrase = "the quick brown fox jumps"
+        val text = buildString {
+            appendLine("password: $phrase")
+            appendLine("WARN upstream handshake failed password: $phrase")
+            appendLine("clientSecret=$clientPhrase")
+            appendLine("passphrase: $passphrase")
+            appendLine("X-Test: ok tail=visible")
+        }
+        val out = ConfigRedactor.redactText(text)
+        listOf(phrase, clientPhrase, passphrase, "pass phrase", "brown fox").forEach {
+            assertFalse("多词口令不得因空格截断而漏出（$it）: $out", out.contains(it))
+        }
+        assertTrue("多词口令应整段打码: $out", out.contains("password: ***"))
+        assertTrue("等号形式多词口令应整段打码: $out", out.contains("clientSecret=***"))
+        assertTrue("passphrase 冒号形式应打码: $out", out.contains("passphrase: ***"))
+        assertTrue("普通同行文本不得被脱敏: $out", out.contains("X-Test: ok tail=visible"))
+        // 敏感多词口令之后若紧跟另一个 key=value 参数，该参数仍须保留（不能整行吞掉）。
+        val mixed = "WARN password: $phrase retry=3 backoff=500ms token: $phrase next=ok"
+        val mixedOut = ConfigRedactor.redactText(mixed)
+        assertFalse("多词口令不得漏出: $mixedOut", mixedOut.contains(phrase))
+        assertTrue("口令之后的正常参数不得打掉: $mixedOut", mixedOut.contains("retry=3 backoff=500ms"))
+        assertTrue("口令之后的正常参数不得打掉: $mixedOut", mixedOut.contains("next=ok"))
+    }
+
+    @Test
+    fun redactsAuthTokenClientSecretAndPassphraseKeys() {
+        // 1.0.16 第六轮追加审计：authToken / clientSecret / passphrase 等键（含 camelCase）补脱敏。
+        val json = """
+            {
+              "authToken": "AuthTokenJsonValue-9911",
+              "clientSecret": "ClientSecretJsonValue-9912",
+              "passphrase": "PassphraseJsonValue-9913",
+              "client_secret": "ClientSecretSnakeValue-9914",
+              "auth_token": "AuthTokenSnakeValue-9915"
+            }
+        """.trimIndent()
+        val jsonOut = ConfigRedactor.redactJson(json)
+        listOf(
+            "AuthTokenJsonValue-9911",
+            "ClientSecretJsonValue-9912",
+            "PassphraseJsonValue-9913",
+            "ClientSecretSnakeValue-9914",
+            "AuthTokenSnakeValue-9915",
+        ).forEach { assertFalse("JSON 键值不得漏出（$it）: $jsonOut", jsonOut.contains(it)) }
+
+        val text = "WARN authToken=AuthTokenTextValue-9916 clientSecret=ClientSecretTextValue-9917 " +
+            "passphrase=PassphraseTextValue-9918 key=KeptSecretValue-9919"
+        val textOut = ConfigRedactor.redactText(text)
+        listOf(
+            "AuthTokenTextValue-9916",
+            "ClientSecretTextValue-9917",
+            "PassphraseTextValue-9918",
+            "KeptSecretValue-9919",
+        ).forEach { assertFalse("文本键值不得漏出（$it）: $textOut", textOut.contains(it)) }
+        assertTrue(textOut.contains("authToken=***"))
+        assertTrue(textOut.contains("passphrase=***"))
+    }
+
+    @Test
+    fun redactsEscapedNestedJsonPasswordAndToken() {
+        // 1.0.16 第六轮追加审计：转义嵌套 JSON（`"config":"{\"password\":\"x\"}"` 与 `{\"password\": \"x\"}`）。
+        val nestedPassword = "nested-escaped-password-9921"
+        val nestedToken = "nested-escaped-token-9922"
+        val doc = """{"config":"{\"password\":\"$nestedPassword\",\"authToken\":\"$nestedToken\"}"}"""
+        val textOut = ConfigRedactor.redactText(doc)
+        assertFalse("转义嵌套 JSON 的 password 不得漏出: $textOut", textOut.contains(nestedPassword))
+        assertFalse("转义嵌套 JSON 的 authToken 不得漏出: $textOut", textOut.contains(nestedToken))
+        assertTrue("应保留转义键名并打码值: $textOut", textOut.contains("\\\"password\\\":\\\"***\\\""))
+        // redactJson 也要处理字符串值里嵌套的 JSON（解析后递归脱敏）。
+        val jsonOut = ConfigRedactor.redactJson(doc)
+        assertFalse("redactJson 不得漏出嵌套 JSON 凭据: $jsonOut", jsonOut.contains(nestedPassword))
+        assertFalse("redactJson 不得漏出嵌套 JSON 凭据: $jsonOut", jsonOut.contains(nestedToken))
+        assertTrue("嵌套结构应保留: $jsonOut", jsonOut.contains("config"))
+
+        // 非法 JSON 片段形态（带空格的转义键值）走文本规则兜底。
+        val fragment = """payload {\"password\": \"$nestedPassword\", \"clientSecret\": \"$nestedToken\"} end"""
+        val fragmentOut = ConfigRedactor.redactText(fragment)
+        assertFalse("转义片段 password 不得漏出: $fragmentOut", fragmentOut.contains(nestedPassword))
+        assertFalse("转义片段 clientSecret 不得漏出: $fragmentOut", fragmentOut.contains(nestedToken))
+        assertTrue("转义片段后的普通文本保留: $fragmentOut", fragmentOut.contains("end"))
+    }
 }

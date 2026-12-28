@@ -568,7 +568,10 @@ class SingBoxEngine internal constructor(
     // ===================== CommandServerHandler =====================
 
     override fun serviceStop() {
-        if (!stopping) emit(EngineEvent.StopRequested)
+        if (!stopping) {
+            // 1.0.16 第六轮：在 emit 时盖戳当前引擎代次（事件构造时捕获，不在服务接收时现读）。
+            emit(EngineEvent.StopRequested(generation = engineGeneration))
+        }
     }
 
     override fun serviceReload() {

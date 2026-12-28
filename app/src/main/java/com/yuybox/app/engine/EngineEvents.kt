@@ -136,8 +136,13 @@ sealed interface EngineEvent {
      */
     data class Warning(val message: String? = null) : EngineEvent
 
-    /** 内核请求停止服务。 */
-    data object StopRequested : EngineEvent
+    /**
+     * 内核请求停止服务。
+     * 1.0.16 第六轮：事件携带引擎在 emit 时捕获的代次（[generation]），服务端用它校验
+     * 「同引擎跨 reload 的迟到事件」，不得在服务接收事件时现读引擎当前代次。
+     * 默认 0 兼容未盖戳的旧构造方/测试。
+     */
+    data class StopRequested(val generation: Long = 0L) : EngineEvent
 
     /** 内核请求（重新）加载当前配置。 */
     data object ReloadRequested : EngineEvent

@@ -107,6 +107,10 @@ object SubscriptionRefreshPolicy {
             return remote.copy(
                 detourProfileId = remoteDetour,
                 detourSource = if (remoteDetour != null) DetourSource.UPSTREAM else remote.detourSource,
+                // 1.0.16 第六轮：记录本次刷新观察到的上游 detour（含「上游没有 detour」= 已知空值），
+                // 编辑页「采用上游」据此即时生效，不必等下一次刷新。
+                lastRemoteDetourId = remoteDetour,
+                lastRemoteDetourKnown = true,
             )
         }
         val oldDetour = old.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
@@ -147,6 +151,9 @@ object SubscriptionRefreshPolicy {
             engineOverride = old.engineOverride ?: remote.engineOverride,
             detourProfileId = detour,
             detourSource = detourSource,
+            // 1.0.16 第六轮：最近观察到的上游 detour（已映射到本地 id）。上游清除时这里为空但 known=true。
+            lastRemoteDetourId = remoteDetour,
+            lastRemoteDetourKnown = true,
             sortOrder = old.sortOrder,
             createdAt = old.createdAt,
             subscriptionId = old.subscriptionId,
@@ -159,8 +166,9 @@ object SubscriptionRefreshPolicy {
      * - 选了/换了 detour 目标 → [DetourSource.LOCAL]（本地手动，刷新保留）；
      * - 清空 detour → [DetourSource.CLEARED]（用户显式清空，刷新不复活）；
      * - detour 未变 → 保持原来源（不改订阅下发的 UPSTREAM 语义）。
-     * - 1.0.16 第五轮：用户通过「采用上游 / 标记为本地」一键迁移显式改变了来源（[editedSource]
-     *   与 [existingSource] 不同）且 detour 目标未变 → 采用用户选择；目标改变仍以目标变化为准。
+     * - 1.0.16 第五/六轮：用户通过「采用上游 / 标记为本地 / 清除」一键迁移显式改变了来源
+     *   （[editedSource] 与 [existingSource] 不同）→ 以用户选择为准（「采用上游」会立即把 detour
+     *   改成远端值或上游已清除的空值并置 UPSTREAM）；否则目标改变按上面的规则。
      */
     fun detourSourceAfterUserEdit(
         existingDetourId: String?,
@@ -170,10 +178,13 @@ object SubscriptionRefreshPolicy {
     ): DetourSource {
         val previous = existingDetourId?.trim()?.takeIf { it.isNotEmpty() }
         val edited = editedDetourId?.trim()?.takeIf { it.isNotEmpty() }
+        // 1.0.16 第六轮：编辑页显式改变来源（一键「采用上游 / 标记为本地 / 清除」）优先于目标变化判定。
+        // 「采用上游」会立即把 detour 设为远端值（含上游已清除的空值）并置 UPSTREAM，
+        // 保存时不得因为「目标变了」又被改回 LOCAL。
+        if (editedSource != null && editedSource != existingSource) return editedSource
         if (edited != previous) {
             return if (edited == null) DetourSource.CLEARED else DetourSource.LOCAL
         }
-        if (editedSource != null && editedSource != existingSource) return editedSource
         return existingSource
     }
 
@@ -188,11 +199,22 @@ object SubscriptionRefreshPolicy {
         profile: ProxyProfile,
         action: LegacyDetourAction,
         remoteDetourId: String? = null,
+        /**
+         * true 表示调用方确定 [remoteDetourId] 就是上游当前值（含 null = 上游已清除）；
+         * false（默认）表示远端未知，跟随上游时保留当前目标、等下次刷新生效。
+         */
+        remoteDetourKnown: Boolean = remoteDetourId != null,
     ): ProxyProfile = when (action) {
         LegacyDetourAction.FOLLOW_UPSTREAM -> {
             val remote = remoteDetourId?.trim()?.takeIf { it.isNotEmpty() }
+            val detour = when {
+                remote != null -> remote
+                // 上游已明确没有 detour：采用上游空值，立即清除本地链目标（不再等刷新）。
+                remoteDetourKnown -> null
+                else -> profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
+            }
             profile.copy(
-                detourProfileId = remote ?: profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() },
+                detourProfileId = detour,
                 detourSource = DetourSource.UPSTREAM,
             )
         }
@@ -207,7 +229,7 @@ object SubscriptionRefreshPolicy {
 
     /**
      * 刷新时检测：本地 LEGACY detour 仍指向本订阅存在节点，但上游本次下发的 detour 已经不同
-     * （上游改链因 LEGACY 冻结而未生效）→ 返回可迁移提示；否则 null（不打扰）。
+     * （含上游已清除 detour；上游改链因 LEGACY 冻结而未生效）→ 返回可迁移提示；否则 null（不打扰）。
      */
     fun legacyDetourMigrationHint(
         old: ProxyProfile,
@@ -220,7 +242,13 @@ object SubscriptionRefreshPolicy {
         val remappedOld = idMap[oldDetour] ?: oldDetour
         // 本地链指向订阅外手动节点/其他订阅：远端 detour 与本地无关，不提示。
         if (remappedOld !in newIds) return null
-        val remoteDetour = remote.detourProfileId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val remoteDetour = remote.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
+        if (remoteDetour == null) {
+            // 1.0.16 第六轮：上游已清除 detour（本地 LEGACY 仍有 detour）也要提示可清除/采用上游空值。
+            val name = old.name.ifBlank { remote.name }
+            return "节点「$name」的上游已清除链式代理，当前仍按旧版本地设置固定；" +
+                "可在编辑页选择「采用上游（清除）/ 标记为本地 / 清除」"
+        }
         if (remoteDetour == remappedOld) return null
         val name = old.name.ifBlank { remote.name }
         return "节点「$name」的上游链式代理已更新，当前仍按旧版本地设置固定；" +
@@ -310,12 +338,17 @@ object SubscriptionReferenceCleanup {
 
         val cleanedProfiles = profiles.map { profile ->
             val detour = profile.detourProfileId?.trim()
+            var updated = profile
             if (!detour.isNullOrEmpty() && detour in removedProfileIds) {
                 reports += "节点「${profile.name}」的链式代理目标已删除，已清除该设置"
-                profile.copy(detourProfileId = null)
-            } else {
-                profile
+                updated = updated.copy(detourProfileId = null)
             }
+            // 1.0.16 第六轮：上游 detour 记录指向已删除节点时一并清掉，避免「采用上游」指向不存在的节点。
+            val remoteDetour = updated.lastRemoteDetourId?.trim()
+            if (!remoteDetour.isNullOrEmpty() && remoteDetour in removedProfileIds) {
+                updated = updated.copy(lastRemoteDetourId = null)
+            }
+            updated
         }
 
         var newSelected = selectedProfileId

@@ -1,6 +1,8 @@
 package com.yuybox.app.service
 
 import com.yuybox.core.model.ServiceMode
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -257,4 +259,56 @@ object StopFinalizePolicy {
         guardStillPresent: Boolean,
         guardStopConfirmed: Boolean,
     ): Boolean = !statusStopped || !engineStopConfirmed || guardStillPresent || !guardStopConfirmed
+}
+
+/**
+ * 1.0.16 第六轮追加审计：排队 STOP 等待 sessionMutex 的上限。
+ * reload/切内核/引擎调用挂在 sessionMutex 内时，STOP 不能无限等待：超过上限就放弃等待并写
+ * FAILED + 错误（[timeoutStatus]），保证最终收尾状态，绝不假 STARTED / 假 STOPPED。
+ */
+object StopLockWaitPolicy {
+    /** 等待会话锁的最大时长（毫秒）。只约束「等锁」，不打断已拿到锁的停止体。 */
+    const val MAX_WAIT_MS: Long = 10_000L
+    /** onDestroy 排空 STOP 的等锁上限：销毁在主线程上跑，必须更短，避免长时间阻塞。 */
+    const val DESTROY_WAIT_MS: Long = 2_000L
+
+    /**
+     * 在 [timeoutMs] 内获取 [mutex]：成功返回 true 并由调用方负责 unlock；
+     * 超时返回 false（不持有锁，调用方必须写终态，不得继续停引擎/写 STARTED）。
+     */
+    suspend fun acquireWithin(mutex: Mutex, timeoutMs: Long = MAX_WAIT_MS): Boolean {
+        val acquired = java.util.concurrent.atomic.AtomicBoolean(false)
+        val completed = withTimeoutOrNull(timeoutMs) {
+            mutex.lock()
+            acquired.set(true)
+        } != null
+        if (completed) return true
+        // 极端竞态：超时与拿到锁同时发生 → 归还锁并按「未获取」处理，绝不泄漏 sessionMutex。
+        if (acquired.get()) mutex.unlock()
+        return false
+    }
+
+    /** 等锁超时的终态：FAILED（不是 STOPPED，也不是 STARTED）。 */
+    fun timeoutStatus(): ConnectionStatus = ConnectionStatus.FAILED
+
+    fun timeoutMessage(source: String, waitMs: Long = MAX_WAIT_MS): String =
+        "停止等待会话锁超时（${waitMs}ms, source=$source）：会话仍在重载/清理中，未能确认引擎与守卫已停；" +
+            "已标记失败，请重试断开或手动结束服务"
+}
+
+/**
+ * 1.0.16 第六轮追加审计：onDestroy 排空执行保留 STOP 之后能否报 STOPPED。
+ * 守卫必须实测消失且排空的 STOP 必须真实执行成功；确认不了写 FAILED + 错误（不谎报 STOPPED）。
+ */
+object SessionDestroyStopPolicy {
+    fun canReportStopped(drainedStopExecutedOk: Boolean, guardConfirmed: Boolean): Boolean =
+        drainedStopExecutedOk && guardConfirmed
+
+    fun unconfirmedMessage(
+        drainedStopExecutedOk: Boolean,
+        guardBlocking: Boolean,
+        guardAlive: Boolean,
+    ): String =
+        "服务销毁时停止未确认（stopExecuted=$drainedStopExecutedOk, guardBlocking=$guardBlocking, " +
+            "guardAlive=$guardAlive）；引擎/守卫可能仍在运行，已标记失败，请重新打开应用确认连接状态"
 }

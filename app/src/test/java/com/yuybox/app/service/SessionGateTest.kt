@@ -1,6 +1,9 @@
 package com.yuybox.app.service
 
+import com.yuybox.app.engine.EngineEvent
 import com.yuybox.core.model.ServiceMode
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -289,5 +292,76 @@ class SessionGateTest {
                 currentEngineGeneration = null,
             ),
         )
+    }
+
+    // ===== 1.0.16 第六轮追加审计：事件盖戳 / 等锁上限 / onDestroy 守卫确认 =====
+
+    @Test
+    fun stopRequestedEventCarriesEmitTimeEngineGeneration() {
+        // 引擎在 emit 时盖戳（事件构造时捕获），服务端用这个值校验，不在接收时现读 engine.generation。
+        val event = EngineEvent.StopRequested(generation = 42L)
+        assertEquals(42L, event.generation)
+        val engine = Any()
+        // 同引擎 reload 后引擎代次前进到 44：盖戳 42 的迟到事件必须被判 stale。
+        assertNotNull(
+            StopRequestPolicy.staleEventReason(
+                expectedEngine = engine,
+                currentEngine = engine,
+                expectedGeneration = 7L,
+                currentGeneration = 7L,
+                expectedEngineGeneration = event.generation,
+                currentEngineGeneration = 44L,
+            ),
+        )
+        // 事件盖戳与当前引擎代次一致才放行。
+        assertNull(
+            StopRequestPolicy.staleEventReason(
+                expectedEngine = engine,
+                currentEngine = engine,
+                expectedGeneration = 7L,
+                currentGeneration = 7L,
+                expectedEngineGeneration = event.generation,
+                currentEngineGeneration = 42L,
+            ),
+        )
+    }
+
+    @Test
+    fun stopLockWaitPolicyBoundsMutexWaitAndNeverReportsStarted() = runBlocking {
+        assertTrue(StopLockWaitPolicy.MAX_WAIT_MS in 1..60_000L)
+        assertTrue(StopLockWaitPolicy.DESTROY_WAIT_MS in 1..StopLockWaitPolicy.MAX_WAIT_MS)
+        val mutex = Mutex()
+        mutex.lock() // 模拟 reload 挂在 sessionMutex 内不释放
+        try {
+            assertFalse(
+                "等锁必须超时返回 false（不能无限等待）",
+                StopLockWaitPolicy.acquireWithin(mutex, timeoutMs = 50L),
+            )
+            assertEquals(ConnectionStatus.FAILED, StopLockWaitPolicy.timeoutStatus())
+            val message = StopLockWaitPolicy.timeoutMessage("EngineEvent.StopRequested")
+            assertTrue(message.contains("超时"))
+            assertTrue(message.contains("EngineEvent.StopRequested"))
+        } finally {
+            mutex.unlock()
+        }
+        // 锁空闲时正常拿到（调用方负责 unlock）。
+        assertTrue(StopLockWaitPolicy.acquireWithin(mutex, timeoutMs = 50L))
+        mutex.unlock()
+    }
+
+    @Test
+    fun destroyDrainedStopRequiresGuardConfirmationBeforeReportingStopped() {
+        // 守卫确认不了 / 排空 STOP 未真实执行 → 都不允许报 STOPPED。
+        assertFalse(SessionDestroyStopPolicy.canReportStopped(drainedStopExecutedOk = true, guardConfirmed = false))
+        assertFalse(SessionDestroyStopPolicy.canReportStopped(drainedStopExecutedOk = false, guardConfirmed = true))
+        assertFalse(SessionDestroyStopPolicy.canReportStopped(drainedStopExecutedOk = false, guardConfirmed = false))
+        assertTrue(SessionDestroyStopPolicy.canReportStopped(drainedStopExecutedOk = true, guardConfirmed = true))
+        val message = SessionDestroyStopPolicy.unconfirmedMessage(
+            drainedStopExecutedOk = false,
+            guardBlocking = true,
+            guardAlive = false,
+        )
+        assertTrue(message.contains("stopExecuted=false"))
+        assertTrue(message.contains("guardBlocking=true"))
     }
 }
