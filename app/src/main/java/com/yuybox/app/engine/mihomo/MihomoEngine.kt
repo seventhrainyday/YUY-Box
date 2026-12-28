@@ -268,6 +268,10 @@ class MihomoEngine internal constructor(
                     this@MihomoEngine.groupTags = old.groupTags.values.toSet()
                     val restoreReuse = if (oldNeedsTun && fdStillOpen > 0) fdStillOpen else 0
                     startKernel(old, reuseTunFd = restoreReuse)
+                    // 1.0.16 第四轮追加审计 (b)：与 sing-box 对齐 —— 恢复旧配置时 startKernel 成功还不够，
+                    // 必须同样跑本地入站后验；旧监听没真正起来时按「旧配置恢复失败」明确报错，
+                    // 不能只凭 native start 未抛错就对外报「已恢复旧配置」。
+                    verifyReloadLocalMixedListening(old)
                 } catch (restore: Throwable) {
                     stopKernelOnly(closeTun = true)
                     this@MihomoEngine.session = null

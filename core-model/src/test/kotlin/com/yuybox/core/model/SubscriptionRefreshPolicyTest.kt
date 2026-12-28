@@ -175,6 +175,111 @@ class SubscriptionRefreshPolicyTest {
     }
 
     @Test
+    fun upstreamDetourFollowsRemoteUpdatesIncludingClear() {
+        // 1.0.16 第四轮：订阅下发的 detour（UPSTREAM）跟随上游更新，不被当成本地定制钉死。
+        val old = profile("old").copy(detourProfileId = "old-front", detourSource = DetourSource.UPSTREAM)
+        val remote = profile("new").copy(detourProfileId = "new-front")
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = old,
+            idMap = mapOf("old-front" to "new-front"),
+            newIds = setOf("new", "new-front", "new-front-2"),
+        )
+        assertEquals("上游 detour 变化应更新到节点", "new-front", merged.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, merged.detourSource)
+
+        // 上游再次改 detour 目标 → 继续跟随。
+        val remote2 = remote.copy(id = "new2", detourProfileId = "new-front-2")
+        val merged2 = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote2,
+            old = merged.copy(id = "new"),
+            newIds = setOf("new2", "new-front-2"),
+        )
+        assertEquals("上游 detour 再次变化仍应更新", "new-front-2", merged2.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, merged2.detourSource)
+
+        // 上游清除 detour → 节点 detour 清空（不保留旧值）。
+        val mergedCleared = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote.copy(id = "new3", detourProfileId = null),
+            old = merged2.copy(id = "new2"),
+            newIds = setOf("new3"),
+        )
+        assertNull("上游清除 detour 时应清空", mergedCleared.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, mergedCleared.detourSource)
+    }
+
+    @Test
+    fun localDetourIsPreservedAcrossRefresh() {
+        // LOCAL：用户手动设置 → 刷新保留（随 idMap 迁移），远端不得覆盖。
+        val old = profile("old").copy(detourProfileId = "old-front", detourSource = DetourSource.LOCAL)
+        val remote = profile("new").copy(detourProfileId = "new-front-remote")
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = old,
+            idMap = mapOf("old-front" to "new-front"),
+            newIds = setOf("new", "new-front", "new-front-remote"),
+        )
+        assertEquals("本地手动 detour 必须保留并迁移", "new-front", merged.detourProfileId)
+        assertEquals(DetourSource.LOCAL, merged.detourSource)
+
+        // 本地 detour 指向手动节点（订阅外）：原样保留。
+        val manual = profile("manual-front")
+        val mergedManual = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = profile("old").copy(detourProfileId = manual.id, detourSource = DetourSource.LOCAL),
+            newIds = setOf("new", "new-front-remote"),
+        )
+        assertEquals(manual.id, mergedManual.detourProfileId)
+        assertEquals(DetourSource.LOCAL, mergedManual.detourSource)
+
+        // 本地 detour 目标本次被删 → 回落远端 detour，此后跟随上游。
+        val mergedRemoved = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = profile("old").copy(detourProfileId = "gone-front", detourSource = DetourSource.LOCAL),
+            newIds = setOf("new", "new-front-remote"),
+            removedIds = setOf("gone-front"),
+        )
+        assertEquals("new-front-remote", mergedRemoved.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, mergedRemoved.detourSource)
+    }
+
+    @Test
+    fun userClearedDetourDoesNotResurrectOnRefresh() {
+        // CLEARED：用户显式清空 → 远端即使给了 detour 也保持为空。
+        val old = profile("old").copy(detourProfileId = null, detourSource = DetourSource.CLEARED)
+        val remote = profile("new").copy(detourProfileId = "new-front-remote")
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = old,
+            newIds = setOf("new", "new-front-remote"),
+        )
+        assertNull("用户清空 detour 后刷新不得复活", merged.detourProfileId)
+        assertEquals(DetourSource.CLEARED, merged.detourSource)
+
+        // 编辑页保存规则：设置 detour→LOCAL，清空→CLEARED，未改动→保持原来源。
+        assertEquals(
+            DetourSource.LOCAL,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit(null, DetourSource.LEGACY, "front"),
+        )
+        assertEquals(
+            DetourSource.CLEARED,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit("front", DetourSource.LOCAL, null),
+        )
+        assertEquals(
+            DetourSource.LOCAL,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit("front", DetourSource.LOCAL, "other"),
+        )
+        assertEquals(
+            DetourSource.UPSTREAM,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit("front", DetourSource.UPSTREAM, " front "),
+        )
+        assertEquals(
+            DetourSource.CLEARED,
+            SubscriptionRefreshPolicy.detourSourceAfterUserEdit(null, DetourSource.CLEARED, null),
+        )
+    }
+
+    @Test
     fun urlChangeClearsConditionalCache() {
         val old = Subscription(id = "s", name = "s", url = "https://a.example.com/sub", etag = "\"v1\"", lastModified = "Mon")
         val sameUrl = old.copy(name = "renamed")
@@ -217,6 +322,55 @@ class SubscriptionRefreshPolicyTest {
         assertEquals(mapOf("old" to "new"), SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(sameEndpoint)))
         val otherType = profile("new", name = "日本", server = "jp.example.com", port = 443, type = Protocols.TROJAN)
         assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(otherType)).isEmpty())
+        // 1.0.16 第四轮：同名同端点但连接指纹（fields）不同 → 视为不同连接，不按名称映射。
+        val otherFields = profile(
+            "new",
+            name = "日本",
+            server = "jp.example.com",
+            port = 443,
+            fields = mapOf(FieldKeys.UUID to "99999999-8888-7777-6666-555555555555"),
+        )
+        assertTrue("同名但连接指纹不同不得映射", SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(otherFields)).isEmpty())
+    }
+
+    @Test
+    fun renamedSwappedOrCollidingNamesDoNotMismatch() {
+        val uuidA = mapOf(FieldKeys.UUID to "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        val uuidB = mapOf(FieldKeys.UUID to "bbbbbbbb-cccc-dddd-eeee-ffffffffffff")
+        val oldA = profile("old-a", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidA)
+        val oldB = profile("old-b", name = "节点 B", server = "s1.example.com", port = 443, fields = uuidB)
+
+        // 上游把两个节点改名互换（连接内容各自不变）：必须按连接指纹映射回各自节点，不能按名称错配。
+        val swappedA = profile("new-a", name = "节点 B", server = "s1.example.com", port = 443, fields = uuidA)
+        val swappedB = profile("new-b", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidB)
+        assertEquals(
+            "改名互换后必须按连接指纹映射，不得按名称对调",
+            mapOf("old-a" to "new-a", "old-b" to "new-b"),
+            SubscriptionRemap.buildProfileIdMap(listOf(oldA, oldB), listOf(swappedA, swappedB)),
+        )
+
+        // 两节点改名后同名：按连接指纹区分，不混。
+        val sameNameA = profile("new-a", name = "同名节点", server = "s1.example.com", port = 443, fields = uuidA)
+        val sameNameB = profile("new-b", name = "同名节点", server = "s1.example.com", port = 443, fields = uuidB)
+        assertEquals(
+            mapOf("old-a" to "new-a", "old-b" to "new-b"),
+            SubscriptionRemap.buildProfileIdMap(listOf(oldA, oldB), listOf(sameNameA, sameNameB)),
+        )
+
+        // 同名同端点但 fields 不同（密码/UUID 已变）→ 不同连接，不迁移本地定制。
+        val changedFields = profile("new-c", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidB)
+        assertTrue(
+            "同名但连接指纹不同不得映射",
+            SubscriptionRemap.buildProfileIdMap(listOf(oldA), listOf(changedFields)).isEmpty(),
+        )
+
+        // 同名且连接指纹的重复候选：无法唯一确定归属 → 不映射。
+        val dupA = profile("new-d1", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidA)
+        val dupB = profile("new-d2", name = "节点 A", server = "s1.example.com", port = 443, fields = uuidA)
+        assertTrue(
+            "同名同指纹重复候选不得任选其一",
+            SubscriptionRemap.buildProfileIdMap(listOf(oldA), listOf(dupA, dupB)).isEmpty(),
+        )
     }
 
     @Test

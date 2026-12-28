@@ -1,5 +1,6 @@
 package com.yuybox.app.data
 
+import com.yuybox.core.model.DetourSource
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
@@ -239,5 +240,64 @@ class SubscriptionUpgradeRefreshTest {
             selectedProfileId = old.id,
         )
         assertNull(cleaned.groups.single().defaultMemberId)
+    }
+
+    @Test
+    fun detourSourcePolicySurvivesRefreshFlow() {
+        // 1.0.16 第四轮：订阅下发 detour 跟随上游更新；本地手动 detour 保留；用户清空不复活。
+        val subId = "sub-detour-src"
+        val frontFields = mapOf(FieldKeys.PASSWORD to "front-pw")
+        val backFields = mapOf(FieldKeys.UUID to "11111111-2222-3333-4444-555555555555")
+        fun parsed(detourTargetId: String): List<ProxyProfile> = listOf(
+            node("f1", "入口 A", "front-a.example.com", 1080, frontFields, Protocols.SOCKS),
+            node("f2", "入口 B", "front-b.example.com", 1080, frontFields, Protocols.SOCKS),
+            node("b1", "出口", "back.example.com", 443, backFields).copy(detourProfileId = detourTargetId),
+        )
+        val first = SubscriptionIds.remapForSubscription(subId, parsed("f1"))
+        val mergedFirst = first.map { SubscriptionRefreshPolicy.mergeLocalCustomization(it, old = null) }
+        val backFirst = mergedFirst.first { it.name == "出口" }
+        val frontA = mergedFirst.first { it.name == "入口 A" }
+        val frontB = mergedFirst.first { it.name == "入口 B" }
+        assertEquals("首次同步：订阅 detour 生效并标记 UPSTREAM", frontA.id, backFirst.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, backFirst.detourSource)
+
+        // 上游把 detour 改指入口 B：id 变化但按名称+连接指纹映射回同一节点，合并后采用新远端 detour。
+        val second = SubscriptionIds.remapForSubscription(subId, parsed("f2"))
+        val idMap = SubscriptionRemap.buildProfileIdMap(mergedFirst, second)
+        val oldById = mergedFirst.associateBy { it.id }
+        val oldIdByNewId = HashMap<String, String>()
+        for ((oldId, newId) in idMap) oldIdByNewId.putIfAbsent(newId, oldId)
+        val newIds = second.mapTo(HashSet()) { it.id }
+        val mergedSecond = second.map { remote ->
+            val old = oldIdByNewId[remote.id]?.let(oldById::get)
+            SubscriptionRefreshPolicy.mergeLocalCustomization(remote, old, idMap, newIds)
+        }
+        val backSecond = mergedSecond.first { it.name == "出口" }
+        assertNotEquals("detour 变化会改节点 id", backFirst.id, backSecond.id)
+        assertEquals("上游 detour 更新应生效", frontB.id, backSecond.detourProfileId)
+        assertEquals(DetourSource.UPSTREAM, backSecond.detourSource)
+
+        // 用户手动设置本地 detour（指向订阅外手动节点）→ 刷新保留，不被新远端 detour 覆盖。
+        val manualFront = node("manual-front", "手动入口", "manual.example.com", 1080, frontFields, Protocols.SOCKS)
+        val localOld = backSecond.copy(detourProfileId = manualFront.id, detourSource = DetourSource.LOCAL)
+        val mergedLocal = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = second.first { it.name == "出口" },
+            old = localOld,
+            idMap = idMap,
+            newIds = newIds,
+        )
+        assertEquals("本地手动 detour 刷新保留", manualFront.id, mergedLocal.detourProfileId)
+        assertEquals(DetourSource.LOCAL, mergedLocal.detourSource)
+
+        // 用户清空 detour → 刷新不复活（即使上游给了 detour）。
+        val clearedOld = backSecond.copy(detourProfileId = null, detourSource = DetourSource.CLEARED)
+        val mergedCleared = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = second.first { it.name == "出口" },
+            old = clearedOld,
+            idMap = idMap,
+            newIds = newIds,
+        )
+        assertNull("用户清空 detour 后刷新不复活", mergedCleared.detourProfileId)
+        assertEquals(DetourSource.CLEARED, mergedCleared.detourSource)
     }
 }

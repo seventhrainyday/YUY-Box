@@ -11,14 +11,14 @@ object SubscriptionRemap {
     /**
      * 计算旧订阅节点 id → 新确定性 id 的映射。
      * 1. 新节点 id 与旧 id 相同（节点内容未变，确定性 id 稳定）时直接保持；
-     * 2. 否则按名称匹配（订阅刷新常保留节点名称），但名称匹配必须叠加协议/服务器/端口核对：
-     *    同名但换了服务器/协议/端口的条目视为不同节点，不做映射（避免把引用悄悄指到另一个节点）；
-     *    多个同名且端点一致时优先全部 fields 也一致者，仍无法唯一确定则不做映射；
-     * 3. 1.0.16 升级首刷：节点 id 哈希纳入名称后，旧版（不含名称的 id）节点在首刷时 id 必然变化；
-     *    用户改过名或上游改名时名称匹配也会落空。对仍未匹配的旧节点按连接指纹
-     *    （协议 + 服务器 + 端口 + 全部 fields，忽略名称）匹配尚未被认领的新节点，
+     * 2. 1.0.16 第四轮：按名称匹配时必须叠加**连接指纹**（协议 + 服务器 + 端口 + 全部 fields）核对，
+     *    不只是协议/服务器/端口。两个节点改名互换/撞名时，同名候选的连接指纹不同 → 不匹配；
+     *    同名且连接指纹一致（如旧版 id 升级首刷）才映射，多个候选仍无法唯一确定则不映射；
+     * 3. 仍匹配不上的旧节点按连接指纹（忽略名称；用户改过名或上游改名）匹配尚未被认领的新节点，
      *    只有唯一候选才迁移，保住 enabled/groupId/tags/改名/engineOverride/detour 等本地定制；
+     *    同一连接指纹有多个候选且名称也无法区分时不迁移，避免把本地定制错配到别的节点；
      * 4. 仍无法唯一匹配则不做映射（保持旧 id，让配置生成报错而不是悄悄指向别的节点）。
+     *    注意：同名但 fields（密码/UUID 等）已变的节点视为不同连接，不会按名称迁移本地定制。
      */
     fun buildProfileIdMap(oldProfiles: List<ProxyProfile>, newProfiles: List<ProxyProfile>): Map<String, String> {
         if (oldProfiles.isEmpty() || newProfiles.isEmpty()) return emptyMap()
@@ -35,28 +35,24 @@ object SubscriptionRemap {
                 unmatchedOld += old
             }
         }
-        // 剩余旧节点按名称匹配尚未被认领的新节点；必须同时核对协议/服务器/端口。
+        // 剩余旧节点按名称匹配尚未被认领的新节点；必须同时核对完整连接指纹（协议/服务器/端口/fields）。
         val remainingNew = newProfiles.filter { it.id !in claimedNewIds }.toMutableList()
         val stillUnmatched = ArrayList<ProxyProfile>()
         for (old in unmatchedOld) {
-            val sameName = remainingNew.filter { it.name == old.name && it.name.isNotBlank() }
-            val endpointMatches = sameName.filter {
-                it.type == old.type && it.server == old.server && it.port == old.port
+            // 1.0.16 第四轮：名称匹配必须叠加完整连接指纹，避免改名互换/撞名时错配到另一个节点。
+            val nameAndFingerprint = remainingNew.filter {
+                it.name == old.name && it.name.isNotBlank() && sameConnectionIgnoringName(it, old)
             }
-            val chosen = when {
-                endpointMatches.size == 1 -> endpointMatches.single()
-                endpointMatches.size > 1 -> endpointMatches.filter { it.fields == old.fields }.singleOrNull()
-                else -> null
-            }
-            if (chosen != null) {
+            if (nameAndFingerprint.size == 1) {
+                val chosen = nameAndFingerprint.single()
                 result[old.id] = chosen.id
                 remainingNew.remove(chosen)
-            } else {
-                stillUnmatched += old
+                continue
             }
+            stillUnmatched += old
         }
-        // 3. 升级首刷兜底：忽略名称，按连接指纹（协议+服务器+端口+全部 fields）匹配；
-        //    同一指纹有多个候选时无法确定归属，宁可不迁移，避免把本地定制套到别的节点上。
+        // 3. 忽略名称，按连接指纹（协议+服务器+端口+全部 fields）匹配（旧版 id / 改名场景）；
+        //    同一指纹有多个候选时无法确定归属（名称匹配也未能区分），宁可不迁移，避免错配。
         for (old in stillUnmatched) {
             val candidates = remainingNew.filter { sameConnectionIgnoringName(it, old) }
             if (candidates.size != 1) continue

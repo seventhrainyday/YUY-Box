@@ -67,6 +67,7 @@ import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.link.LinkBuilder
 import com.yuybox.core.link.SubscriptionParser
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.DetourSource
 import com.yuybox.core.model.DnsRule
 import com.yuybox.core.model.DnsRuleType
 import com.yuybox.core.model.DnsSettings
@@ -89,6 +90,7 @@ import com.yuybox.core.model.RuleValues
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.SubscriptionDedupe
+import com.yuybox.core.model.SubscriptionRefreshPolicy
 import com.yuybox.core.model.XRAY_VERSION
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -284,6 +286,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var connectionJob: Job? = null
     private var pendingOutcome: ConnectionManager.BuildOutcome.Success? = null
     private var userWantsConnected = false
+    /**
+     * 1.0.16 第四轮追加审计：最近一次用户停止请求（disconnect/删节点断开）是否尚未被新的连接取代。
+     * 用于 connect() 在快速 stop→start 时不被「旧状态仍是 STARTED/STARTING」吞掉用户的新 START。
+     */
+    @Volatile
+    private var stopRequested = false
     private var unlockedInSession = false
     private var testJob: Job? = null
     private var updateCheckJob: Job? = null
@@ -602,7 +610,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connect() {
-        if (ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING) return
+        val alreadyConnected = ServiceState.status.value == ConnectionStatus.STARTED ||
+            ServiceState.status.value == ConnectionStatus.STARTING
+        // 1.0.16 第四轮追加审计：刚点过断开（stopRequested=true）时 ServiceState 可能还没翻到 STOPPED，
+        // 不能因此把用户紧接着的连接请求当成「已连接」幂等空操作吞掉；快速 stop→start 必须发出 START。
+        if (alreadyConnected && !stopRequested) return
+        stopRequested = false
         // 用户重新发起连接：上一次「仅本次跳过」不再适用，必须清空（不能沿用内存里的跳过集合静默跳过）。
         clearRuleSkips(RuleSkipState.Reason.RECONNECT)
         connectInternal()
@@ -752,6 +765,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         reloadHashes.clearCandidate()
         reloadJob?.cancel()
         userWantsConnected = false
+        stopRequested = true
         connectionJob?.cancel()
         pendingOutcome = null
         // 断开即结束「本次连接」：「仅本次跳过」必须清除，下次连接重新提示。
@@ -762,7 +776,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 1.0.16 第三轮追加审计：守卫停止未确认时绝不能提示「已断开」成功，要提示可再次点击重试。
         if (!stopConfirmed) {
             note(
-                "已请求停止，但守卫 VPN 停止尚未确认（网络仍可能被阻断）；请再次点击断开重试，" +
+                "已请求停止，但停止收尾尚未确认（守卫 VPN 或引擎仍可能在运行）；请再次点击断开重试，" +
                     "或查看错误提示。手动停止后不会自动重连。",
             )
         } else {
@@ -1011,6 +1025,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     server = server,
                     source = ProfileSource.MANUAL,
                     subscriptionId = null,
+                    // 手动新增节点：选了 detour 即本地设置；之后订阅刷新（若该节点被并入订阅）不复活。
+                    detourSource = if (detourId != null) DetourSource.LOCAL else DetourSource.LEGACY,
                     sortOrder = repository.nextTopSortOrder(1),
                     createdAt = now,
                     updatedAt = now,
@@ -1021,10 +1037,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 note("节点已添加")
             } else {
+                // 1.0.16 第四轮：按编辑前后 detour 变化记录来源——手动设置→LOCAL、清空→CLEARED、
+                // 未改动则保留原来源（订阅下发的 UPSTREAM 语义不被一次普通编辑破坏）。
+                val detourSource = SubscriptionRefreshPolicy.detourSourceAfterUserEdit(
+                    existingDetourId = existing.detourProfileId,
+                    existingSource = existing.detourSource,
+                    editedDetourId = detourId,
+                )
                 repository.saveProfile(
                     profile.copy(
                         name = cleanName,
                         server = server,
+                        detourProfileId = detourId,
+                        detourSource = detourSource,
                         sortOrder = existing.sortOrder,
                         createdAt = existing.createdAt,
                         source = existing.source,
@@ -1054,6 +1079,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pruneNodeTraffic()
             if (selected != null && selected in ids) {
                 if (wasConnected) {
+                    stopRequested = true
                     ConnectionManager.stopService(app)
                     note("当前节点已删除，连接已断开")
                 }
@@ -1802,6 +1828,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (wasConnected) reloadIfConnected()
                 } else if (wasConnected) {
                     settingsRepository.update { it.copy(selectedProfileId = null) }
+                    stopRequested = true
                     ConnectionManager.stopService(app)
                     note("已禁用订阅；当前节点属于该订阅且没有其他可用节点，连接已断开")
                 } else {
@@ -1843,6 +1870,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val wasConnected = ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING
             repository.deleteSubscription(id)
             if (selected != null && selected in affected && wasConnected) {
+                stopRequested = true
                 ConnectionManager.stopService(app)
                 note("当前订阅已删除并断开连接")
             } else {

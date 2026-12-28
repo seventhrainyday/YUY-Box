@@ -41,6 +41,8 @@ object SubscriptionNotifier {
                 subscriptionName = subscriptionName,
                 // 1.0.15 #2：通知出口统一走脱敏，绝不展示 URL 路径 token / Authorization / Bearer。
                 // 1.0.16 第三轮：与日志/UI 出口共用 LogRedactor（→ ConfigRedactor.redactText 唯一实现）。
+                // 1.0.16 第四轮 (a)：ConfigRedactor 已补齐行中冒号形与下划线变量名裸参数（key=/access_token=/
+                // api_key= 等），覆盖面不窄于上一版 SubscriptionUpdatePolicy.redactSecrets。
                 reason = LogRedactor.redact(reason),
                 path = path,
                 isChinese = isChinese,

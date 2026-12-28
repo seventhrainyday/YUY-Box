@@ -573,9 +573,12 @@ class GuardVpnService : VpnService() {
          * 用户主动停止代理时使用：强制停止守卫服务并确认 TUN 真消失（唯一允许恢复直连的路径之一）。
          * 返回 true = 已确认不再阻断（stopService 返回值已查 + isBlocking()==false + 守卫进程退出）。
          */
-        fun stop(context: Context): Boolean {
+        fun stop(context: Context, recordUserStop: Boolean = true): Boolean {
             // 1.0.16 追加审计：用户停止必须写 restore-request disabled + 失效 generation + user-stop marker。
-            runCatching { ProcessRestart.recordUserStop(context) }
+            // 1.0.16 第四轮追加审计：YuyVpnService 停止执行体里调用时传 recordUserStop=false——
+            // 入口（onStartCommand ACTION_STOP / onRevoke）已同步写过 marker，这里重写会覆盖用户新 START
+            // 刚清掉的 marker，把 stop→start 里的 START 误判成 user-stop 拒绝吞掉。
+            if (recordUserStop) runCatching { ProcessRestart.recordUserStop(context) }
             val decision = GuardRestorePolicy.decideStop(
                 GuardRestorePolicy.GuardStopReason.USER_STOP,
                 generationValid = false,

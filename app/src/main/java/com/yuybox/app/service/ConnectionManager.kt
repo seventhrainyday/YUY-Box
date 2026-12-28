@@ -487,7 +487,9 @@ object ConnectionManager {
      * 1.0.16 第三轮追加审计：即使 ServiceState 已是 STOPPED 也必须确认守卫黑洞真的消失
      * （GuardVpnService.isBlocking()==false 且守卫进程退出），不能因 state==STOPPED 直接 return；
      * 未消失时写 FAILED + 可重试提示，并把 ACTION_STOP 交给服务在 IO 侧继续有限轮询确认。
-     * 返回 true 表示当前确认可视为停止完成；false 表示守卫/确认仍未完成（调用方提示可重试）。
+     * 1.0.16 第四轮追加审计：状态已 STOPPED 但无法确认引擎已停（ServiceState.engineStopConfirmed=false）
+     * 时同样必须派发 ACTION_STOP 让服务侧做真实收尾（StopFinalizePolicy）。
+     * 返回 true 表示当前确认可视为停止完成；false 表示守卫/引擎确认仍未完成（调用方提示可重试）。
      */
     fun stopService(context: Context): Boolean {
         // 26 + 1.0.16 追加审计：用户主动停止写 user-stop marker、restore-request disabled 并失效 generation。
@@ -500,7 +502,32 @@ object ConnectionManager {
         val guardAlive = runCatching { GuardVpnService.isGuardProcessAlive(context) }.getOrDefault(true)
         val guardStillPresent = GuardRestorePolicy.userStopUiOutcome(guardBlocking, guardAlive) ==
             GuardRestorePolicy.UserStopUiOutcome.GUARD_STILL_PRESENT
+        val engineStopConfirmed = ServiceState.engineStopConfirmed.value
+        // 1.0.16 第四轮追加审计：状态已 STOPPED 也不能直接 return —— 只要不能确认引擎已停 / 守卫仍存在 /
+        // 守卫停止未确认，就必须继续派发 ACTION_STOP 让服务侧做真实收尾（见 StopFinalizePolicy）。
+        val mustDispatch = StopFinalizePolicy.mustDispatchActionStop(
+            statusStopped = alreadyStopped,
+            engineStopConfirmed = engineStopConfirmed,
+            guardStillPresent = guardStillPresent,
+            guardStopConfirmed = guardStopConfirmed,
+        )
+        if (!mustDispatch) return true
+        val dispatched = runCatching { context.startService(intent) }
+            .onFailure { runCatching { context.stopService(Intent(context, YuyVpnService::class.java)) } }
+            .isSuccess
         if (alreadyStopped) {
+            if (!engineStopConfirmed) {
+                val message = "已请求停止，但引擎停止尚未确认（状态显示已停止但可能仍有引擎在运行）；" +
+                    "已派发停止收尾，请稍后再次点击断开确认"
+                PersistentLog.append(
+                    "ERROR",
+                    "[ENGINE] stop requested while state STOPPED but engine stop not confirmed " +
+                        "(dispatched=$dispatched); ACTION_STOP sent to finish cleanup",
+                )
+                ServiceState.status.value = ConnectionStatus.FAILED
+                ServiceState.error.value = LogRedactor.redact(message)
+                return false
+            }
             if (!guardStopConfirmed && guardStillPresent) {
                 val message = GuardRestorePolicy.userStopStillBlockingMessage(guardBlocking, guardAlive)
                 PersistentLog.append(
@@ -510,16 +537,10 @@ object ConnectionManager {
                 )
                 ServiceState.status.value = ConnectionStatus.FAILED
                 ServiceState.error.value = LogRedactor.redact(message)
-                // 仍把 ACTION_STOP 交给服务（IO 侧有限轮询守卫退出并写终态）；发送失败时保留 FAILED 提示。
-                runCatching { context.startService(intent) }
-                    .onFailure { runCatching { context.stopService(Intent(context, YuyVpnService::class.java)) } }
                 return false
             }
-            return true
+            return dispatched
         }
-        val dispatched = runCatching { context.startService(intent) }
-            .onFailure { runCatching { context.stopService(Intent(context, YuyVpnService::class.java)) } }
-            .isSuccess
         if (!guardStopConfirmed && guardStillPresent) {
             // 主线程无法等待守卫退出时，确认会延迟到服务侧 stopEverything（IO 有限轮询）完成；
             // 服务未收到 ACTION_STOP（派发失败）且守卫仍在时不能谎报成功，返回 false 让调用方提示重试。

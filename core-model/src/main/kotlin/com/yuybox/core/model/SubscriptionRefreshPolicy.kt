@@ -74,12 +74,15 @@ object SubscriptionRefreshPolicy {
      * - 保留本地：name（用户改名/避免 UI 名称跳变）、enabled（用户禁用不复活）、
      *   tags、engineOverride、groupId（远端没有分组时）、sortOrder、createdAt、subscriptionId/source；
      * - 远端优先：type/server/port/fields/unsupportedReason；
- * - detour：本地已设置的 detour 优先保留并随 [idMap] 迁移目标 id；
- *   1.0.16 #5a：只有目标确实是本次订阅**被删掉的旧节点**（[removedIds]）才清空；
- *   指向手动节点 / 其他订阅（既不在 [newIds] 也不在 [removedIds]）的 detour 不属于本订阅管辖，
- *   订阅刷新绝不得清除或改写；
- *   1.0.16 第三轮：远端 detour（订阅内节点）不再无条件覆盖本地 detour——只有本地没设置 detour、
- *   或本地 detour 目标本次确实被删（[removedIds]）时，才写入远端 detour（远端为空则清空）。
+     * - detour：按 [ProxyProfile.detourSource] 区分来源（1.0.16 第四轮）：
+     *   - [DetourSource.UPSTREAM]（订阅下发）：跟随上游，远端 detour 变化（含上游清除）直接更新；
+     *   - [DetourSource.LOCAL]（用户手动设置）：保留本地目标并随 [idMap] 迁移；
+     *     目标确实是本次订阅被删的旧节点（[removedIds]）时回落到远端 detour（不留下悬空引用）；
+     *     指向手动节点/其他订阅（既不在 [newIds] 也不在 [removedIds]）时原样保留，绝不清除或改写；
+     *   - [DetourSource.CLEARED]（用户显式清空）：刷新后保持为空，不复活；
+     *   - [DetourSource.LEGACY]（旧数据/无历史）：保守规则——已有本地 detour 沿用 1.0.16 第三轮
+     *     的处理（保留了就不被远端覆盖，目标被删才回落远端），没有 detour 才采用远端并转为 UPSTREAM。
+     * - 新建节点（old == null）：detour 来自上游 → 标记 UPSTREAM（之后跟随上游更新）。
      */
     fun mergeLocalCustomization(
         remote: ProxyProfile,
@@ -89,20 +92,42 @@ object SubscriptionRefreshPolicy {
         /** 本次刷新中从该订阅消失的旧节点 id（真正被删除的目标，才允许清除 detour）。 */
         removedIds: Set<String> = emptySet(),
     ): ProxyProfile {
-        if (old == null) return remote
+        val remoteDetour = remote.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
+        if (old == null) {
+            return remote.copy(
+                detourProfileId = remoteDetour,
+                detourSource = if (remoteDetour != null) DetourSource.UPSTREAM else remote.detourSource,
+            )
+        }
         val oldDetour = old.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
         val remappedOldDetour = oldDetour?.let { idMap[it] ?: it }
-        val remoteDetour = remote.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
-        val detour = when {
-            // 本地没有任何 detour 定制 → 采用订阅给的 detour（若有）。
-            oldDetour == null -> remoteDetour
-            remappedOldDetour == null -> remoteDetour
-            // 本地 detour 指向本订阅仍存在的节点 → 保留本地设置，远端 detour 不得无条件覆盖。
-            remappedOldDetour in newIds -> remappedOldDetour
-            // 本地 detour 目标本次确实被删 → 才允许回落到远端 detour（或清空，避免悬空引用）。
-            remappedOldDetour in removedIds -> remoteDetour
-            // 1.0.16 #5a：指向手动节点/其他订阅（或任何非本订阅节点）→ 原样保留，不得被订阅刷新清掉或改写。
-            else -> remappedOldDetour
+        // 采用远端 detour 后即视为「跟随上游」；远端也没有则保持保守来源。
+        val remoteFollowSource = if (remoteDetour != null) DetourSource.UPSTREAM else DetourSource.LEGACY
+        val (detour, detourSource) = when (old.detourSource) {
+            // 用户显式清空：刷新绝不复活。
+            DetourSource.CLEARED -> null to DetourSource.CLEARED
+            // 订阅下发：跟随上游（远端变化/清空直接生效）。
+            DetourSource.UPSTREAM -> remoteDetour to DetourSource.UPSTREAM
+            // 用户手动设置：保留本地目标（随 idMap 迁移）；目标被删才回落远端。
+            DetourSource.LOCAL -> when {
+                remappedOldDetour == null -> null to DetourSource.LOCAL
+                remappedOldDetour in newIds -> remappedOldDetour to DetourSource.LOCAL
+                remappedOldDetour in removedIds ->
+                    remoteDetour to (if (remoteDetour != null) DetourSource.UPSTREAM else DetourSource.LOCAL)
+                // 指向手动节点/其他订阅（非本订阅节点）：原样保留，不得清除或改写。
+                else -> remappedOldDetour to DetourSource.LOCAL
+            }
+            // 旧数据/来源未知：保守——已设置的 detour 保留（目标被删才回落远端），没有才采用远端。
+            DetourSource.LEGACY -> when {
+                oldDetour == null -> remoteDetour to remoteFollowSource
+                remappedOldDetour == null -> remoteDetour to remoteFollowSource
+                // 本地 detour 指向本订阅仍存在的节点 → 保留本地设置，远端 detour 不得无条件覆盖。
+                remappedOldDetour in newIds -> remappedOldDetour to DetourSource.LEGACY
+                // 本地 detour 目标本次确实被删 → 才允许回落到远端 detour（或清空，避免悬空引用）。
+                remappedOldDetour in removedIds -> remoteDetour to remoteFollowSource
+                // 1.0.16 #5a：指向手动节点/其他订阅（或任何非本订阅节点）→ 原样保留。
+                else -> remappedOldDetour to DetourSource.LEGACY
+            }
         }
         return remote.copy(
             name = old.name.ifBlank { remote.name },
@@ -111,11 +136,32 @@ object SubscriptionRefreshPolicy {
             tags = if (old.tags.isNotEmpty()) old.tags else remote.tags,
             engineOverride = old.engineOverride ?: remote.engineOverride,
             detourProfileId = detour,
+            detourSource = detourSource,
             sortOrder = old.sortOrder,
             createdAt = old.createdAt,
             subscriptionId = old.subscriptionId,
             source = old.source,
         )
+    }
+
+    /**
+     * 用户在编辑页保存节点后，按编辑前后 detour 的变化更新 [ProxyProfile.detourSource]：
+     * - 选了/换了 detour 目标 → [DetourSource.LOCAL]（本地手动，刷新保留）；
+     * - 清空 detour → [DetourSource.CLEARED]（用户显式清空，刷新不复活）；
+     * - detour 未变 → 保持原来源（不改订阅下发的 UPSTREAM 语义）。
+     */
+    fun detourSourceAfterUserEdit(
+        existingDetourId: String?,
+        existingSource: DetourSource,
+        editedDetourId: String?,
+    ): DetourSource {
+        val previous = existingDetourId?.trim()?.takeIf { it.isNotEmpty() }
+        val edited = editedDetourId?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            edited == previous -> existingSource
+            edited == null -> DetourSource.CLEARED
+            else -> DetourSource.LOCAL
+        }
     }
 
     /** fetch 前后用于并发版本校验的快照（URL/ETag/Last-Modified/更新时间）；任一变化说明期间被改动。 */

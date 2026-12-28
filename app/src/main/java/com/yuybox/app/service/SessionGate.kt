@@ -193,3 +193,45 @@ object SessionStartCommitPolicy {
 
     fun allowsStarted(decision: Decision): Boolean = decision == Decision.COMMIT_STARTED
 }
+
+/**
+ * 1.0.16 第四轮追加审计：停止请求的用户意图合并。
+ * 并发的第二次停止（重复 ACTION_STOP / stop 后 onRevoke / StopRequested）里可能只有一次带 userStop：
+ * 只要本次请求带 userStop 或磁盘 user-stop marker 仍在，执行清理的那一次就必须做守卫停止确认，
+ * 不能因为「当前这次不是用户停止」或「前一次 stop 已 stale」被吞掉。
+ */
+object StopIntentPolicy {
+    fun effectiveUserStop(requestedByCaller: Boolean, userStopMarker: Boolean): Boolean =
+        requestedByCaller || userStopMarker
+
+    /**
+     * 停止结束时是否可以清 stopInProgress：只有本次停止仍是当前代次才清。
+     * 若期间已有更新的停止/启动推进了 generation，必须保留 stopInProgress=true 给排队中的新停止，
+     * 否则后续 START 会在 pending STOP 之前被接受，刚启动的新会话立刻被 STOP 杀掉。
+     */
+    fun clearsStopInProgress(stopToken: Long, currentGeneration: Long): Boolean =
+        StopRequestPolicy.decide(stopToken, currentGeneration) == StopRequestPolicy.Decision.PROCEED
+}
+
+/**
+ * 1.0.16 第四轮追加审计：stopSelf(startId) 语义。
+ * 停止完成时用「发起停止时的 startId」调 stopSelf(startId)：若期间又送达了新的 ACTION_START
+ * （latestStartId 前进），系统不会停止服务 → 排队 START 不会被 onDestroy 吞掉。
+ */
+object StopSelfPolicy {
+    fun shouldHonorStopSelf(stopStartId: Int, latestStartId: Int): Boolean = stopStartId == latestStartId
+}
+
+/**
+ * 1.0.16 第四轮追加审计：用户停止时 ConnectionManager.stopService 是否仍必须派发 ACTION_STOP。
+ * 即使 UI 状态已是 STOPPED，只要不能确认引擎已停、守卫仍存在或守卫停止未确认，就必须继续派发收尾
+ * （不能因 state==STOPPED 直接 return）。
+ */
+object StopFinalizePolicy {
+    fun mustDispatchActionStop(
+        statusStopped: Boolean,
+        engineStopConfirmed: Boolean,
+        guardStillPresent: Boolean,
+        guardStopConfirmed: Boolean,
+    ): Boolean = !statusStopped || !engineStopConfirmed || guardStillPresent || !guardStopConfirmed
+}

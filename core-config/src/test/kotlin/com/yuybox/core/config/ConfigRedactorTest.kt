@@ -326,4 +326,112 @@ class ConfigRedactorTest {
         assertFalse(LogRedactor.redact(preview).contains(lanPass))
         assertTrue("普通日志内容保留: $exported", exported.contains("active config snippet"))
     }
+
+    @Test
+    fun redactTextCoversInlineColonAndBareParameterForms() {
+        // 1.0.16 第四轮追加审计 (a)：旧规则只认行首 YAML 冒号与等号，行中 `password: xxx`、
+        // `key=`、`access_token=`、`api_key=`、`apikey=` 等裸参数会整段漏出。
+        val inlinePassword = "inline-colon-password-8811"
+        val inlineToken = "inline-colon-token-8822"
+        val inlineApiKey = "inline-colon-apikey-8833"
+        val eqKey = "eq-key-value-8844"
+        val eqAccessToken = "eq-access-token-8855"
+        val eqApiKey = "eq-api-key-8866"
+        val eqApiKeyShort = "eq-apikey-8877"
+        val bareToken = "bare-token-8888"
+        val text = buildString {
+            appendLine("WARN upstream auth failed: password: $inlinePassword, retry")
+            appendLine("ERROR handshake failed token: $inlineToken")
+            appendLine("WARN config dump api_key: $inlineApiKey")
+            appendLine("INFO fetch key=$eqKey access_token=$eqAccessToken api_key=$eqApiKey apikey=$eqApiKeyShort")
+            appendLine("INFO rejected token=$bareToken")
+            appendLine("normal text stays visible")
+        }
+        val out = ConfigRedactor.redactText(text)
+        listOf(inlinePassword, inlineToken, inlineApiKey, eqKey, eqAccessToken, eqApiKey, eqApiKeyShort, bareToken)
+            .forEach { assertFalse("裸参数/行中冒号形态凭据不得漏出（$it）: $out", out.contains(it)) }
+        assertTrue("行中冒号形态应保留键名并打码: $out", out.contains("password: ***"))
+        assertTrue("key= 应打码: $out", out.contains("key=***"))
+        assertTrue("access_token= 应打码: $out", out.contains("access_token=***"))
+        assertTrue("api_key= 应打码: $out", out.contains("api_key=***"))
+        assertTrue("普通文本不受影响: $out", out.contains("normal text stays visible"))
+        // 幂等：二次脱敏不还原、不破坏。
+        val again = ConfigRedactor.redactText(out)
+        listOf(inlinePassword, inlineToken, eqKey, eqAccessToken, eqApiKey, bareToken)
+            .forEach { assertFalse("二次脱敏不得漏出（$it）: $again", again.contains(it)) }
+        assertTrue(again.contains("normal text stays visible"))
+    }
+
+    @Test
+    fun logRedactorCoversSameBareParametersAsSubscriptionNotifierDidBefore() {
+        // 1.0.16 第四轮追加审计 (a)：SubscriptionNotifier 通知原因走 LogRedactor→ConfigRedactor 唯一实现，
+        // 覆盖面不得窄于上一版 SubscriptionUpdatePolicy.redactSecrets 的裸参数：
+        // token/key/secret/password/passwd/auth/uuid/access_token/apikey/api_key。
+        val secrets = listOf(
+            "token" to "Tok-1234567890",
+            "key" to "Key-1234567890",
+            "secret" to "Sec-1234567890",
+            "password" to "Pwd-1234567890",
+            "passwd" to "Pwd2-1234567890",
+            "auth" to "Auth-1234567890",
+            "uuid" to "11111111-2222-3333-4444-555555555555",
+            "access_token" to "Access-1234567890",
+            "apikey" to "ApiK-1234567890",
+            "api_key" to "ApiK2-1234567890",
+        )
+        val raw = "update failed: " + secrets.joinToString(" ") { (k, v) -> "$k=$v" } +
+            " Authorization: Bearer BearerTok-1234567890 Proxy-Authorization: Basic dXNlcjpwYXNz" +
+            " https://user:pass@sub.example.com/path/PathSecret123?token=QuerySecret456"
+        val out = LogRedactor.redact(raw)
+        secrets.forEach { (k, v) ->
+            assertFalse("$k 参数值不得漏出（$v）: $out", out.contains(v))
+        }
+        assertFalse("Bearer token 不得漏出: $out", out.contains("BearerTok-1234567890"))
+        assertFalse("Basic 凭据不得漏出: $out", out.contains("dXNlcjpwYXNz"))
+        assertFalse("URL 路径/query 凭据不得漏出: $out", out.contains("PathSecret123") || out.contains("QuerySecret456"))
+        assertFalse("URL userinfo 不得漏出: $out", out.contains("user:pass"))
+        assertTrue("普通文本保留: $out", out.contains("update failed"))
+    }
+
+    @Test
+    fun redactsCamelCaseAndShortKeyVariables() {
+        // 1.0.16 第四轮追加审计 (a)：Xray/Sing-box JSON 配置的 camelCase 键名（publicKey/privateKey/
+        // accessToken/apiKey）与短名 key 也不能漏（旧 SENSITIVE_KEYS 只有下划线形态）。
+        val json = """
+            {
+              "publicKey": "CamelPublicKeyValue0123456789",
+              "privateKey": "CamelPrivateKeyValue0123456789",
+              "accessToken": "CamelAccessToken0123456789",
+              "apiKey": "CamelApiKey0123456789",
+              "key": "CamelShortKey0123456789",
+              "ssh_private_key": "PrefixedPrivateKey0123456789",
+              "auth_token": "PrefixedAuthToken0123456789"
+            }
+        """.trimIndent()
+        val out = ConfigRedactor.redactJson(json)
+        listOf(
+            "CamelPublicKeyValue0123456789",
+            "CamelPrivateKeyValue0123456789",
+            "CamelAccessToken0123456789",
+            "CamelApiKey0123456789",
+            "CamelShortKey0123456789",
+            "PrefixedPrivateKey0123456789",
+            "PrefixedAuthToken0123456789",
+        ).forEach { assertFalse("camelCase/短名凭据不得漏出（$it）: $out", out.contains(it)) }
+
+        val textOut = ConfigRedactor.redactText(
+            "WARN publicKey=PubKeyValue0123456789 privateKey=PrivKeyValue0123456789 " +
+                "accessToken=AccessTokValue0123456789 apiKey=ApiKeyValue0123456789 key=ShortKeyValue0123456789 " +
+                "ssh_private_key=PrefixedPrivValue0123456789 auth_token=PrefixedTokValue0123456789",
+        )
+        listOf(
+            "PubKeyValue0123456789",
+            "PrivKeyValue0123456789",
+            "AccessTokValue0123456789",
+            "ApiKeyValue0123456789",
+            "ShortKeyValue0123456789",
+            "PrefixedPrivValue0123456789",
+            "PrefixedTokValue0123456789",
+        ).forEach { assertFalse("文本 camelCase/短名凭据不得漏出（$it）: $textOut", textOut.contains(it)) }
+    }
 }

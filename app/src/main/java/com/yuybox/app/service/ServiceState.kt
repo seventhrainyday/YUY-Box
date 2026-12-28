@@ -147,6 +147,8 @@ object ServiceState {
      * 1.0.16 第三轮：lanShare 开启但 /proc 不可读、只能回退 127.0.0.1 loopback connect 时，
      * 「通配监听未校验」不能只留在日志 WARN——主页应用内横幅必须明示。null=无提示。
      * 由服务依据引擎 [com.yuybox.app.engine.EngineEvent.Warning] 写入；重新校验通过或会话重置后清空。
+     * 1.0.16 第四轮：只接受当前引擎实例的 Warning（见 LanShareBannerTracker），启动/重载成功后
+     * 按当前引擎本次结果覆盖或清除，旧引擎遗留/在途事件不得设置新会话 banner。
      */
     val lanShareWildcardBanner = MutableStateFlow<String?>(null)
     val serviceMode = MutableStateFlow(ServiceMode.VPN)
@@ -173,6 +175,12 @@ object ServiceState {
      */
     val appliedConfigHash = MutableStateFlow("")
     val appliedGeneration = MutableStateFlow(0L)
+    /**
+     * 1.0.16 第四轮追加审计：是否已确认没有任何运行中的引擎（真实 stop 成功，而不是只把 UI 写成 STOPPED）。
+     * 初始 true（无引擎）；startEngine 创建引擎时置 false；stopEngineInternal/onDestroy 真正停止后写回结果。
+     * ConnectionManager.stopService 据此判断「状态已 STOPPED 但无法确认引擎已停时仍要派发 ACTION_STOP 收尾」。
+     */
+    val engineStopConfirmed = MutableStateFlow(true)
     val trafficSplit = MutableStateFlow(TrafficSplit())
     val exitIp = MutableStateFlow<ExitIpInfo?>(null)
     /** profileId -> tag（由生成配置时记录，用于把内核 tag 映射回节点）。 */

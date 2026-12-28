@@ -1226,6 +1226,85 @@ class MihomoEngineTest {
     // ===================== 1.0.16 #5c：配置缺本地入站不得跳过 =====================
 
     @Test
+    fun reloadReportsOldConfigRestoreFailureWhenRestoredListenerPostcheckFails() = runBlocking {
+        // 1.0.16 第四轮追加审计 (b)：与 sing-box 对齐 —— 新配置失败后恢复旧会话时，旧配置 startKernel
+        // 成功后也必须跑本地入站监听后验；旧监听没起来必须明确报「旧配置恢复失败」，
+        // 不能只凭 native start 未抛错就报「已恢复旧配置」。
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val procPresent = mapOf(
+            "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", uid = 10123, inode = 71)),
+            "/proc/net/tcp6" to listOf(procTcpHeader),
+            "/proc/net/udp" to listOf(procTcpHeader),
+            "/proc/net/udp6" to listOf(procTcpHeader),
+        )
+        val procMissing = mapOf(
+            "/proc/net/tcp" to listOf(procTcpHeader),
+            "/proc/net/tcp6" to listOf(procTcpHeader),
+            "/proc/net/udp" to listOf(procTcpHeader),
+            "/proc/net/udp6" to listOf(procTcpHeader),
+        )
+        var listenerPresent = true
+        val clock = AtomicLong(0L)
+        val verifier = LocalListenVerifier(
+            readProcFile = { path -> (if (listenerPresent) procPresent else procMissing)[path] },
+            selfUid = { 10123 },
+            ownSocketInodes = { null },
+            loopbackConnect = { _, _ -> false },
+            nowMs = { clock.addAndGet(200L) },
+            sleepMs = {},
+            pollIntervalMs = 1L,
+        )
+        val engine = MihomoEngine(
+            bridge = bridge,
+            connectionsPollMs = 60_000,
+            proxiesPollMs = 60_000,
+            random = SecureRandom(),
+            listenVerifier = verifier,
+        )
+        val workingDir = Files.createTempDirectory("mihomo-restore-postcheck").toFile().absolutePath
+        val old = sampleSession(
+            workingDir,
+            lanShareConfig,
+            AppSettings(localMixedEnabled = true, lanShareEnabled = true),
+        )
+        try {
+            engine.start(old, host)
+            assertEquals(1, bridge.startCalls.size)
+            // 新配置与旧配置都用到同一端口：把监听从 /proc 里拿掉，让新配置与旧配置后验都失败。
+            listenerPresent = false
+            val changed = old.copy(config = lanShareConfig + "# changed\n")
+            val error = runCatching { engine.reload(changed) }.exceptionOrNull()
+            assertNotNull("旧配置恢复后验失败必须上抛：$error", error)
+            val failure = error!!
+            assertFalse(
+                "旧配置恢复失败不得标记 oldConfigRestored（服务层不能当作已恢复）：$failure",
+                failure is com.yuybox.app.engine.EngineReloadException,
+            )
+            assertTrue(
+                "必须明确报「旧配置恢复失败」：${failure.message}",
+                failure.message.orEmpty().contains("旧配置恢复失败"),
+            )
+            assertTrue(
+                "错误信息应保留旧配置后验失败原因（未在监听）：${failure.message}",
+                failure.message.orEmpty().contains("未在监听"),
+            )
+            // 1 初始启动 + 1 失败的新配置启动 + 1 旧配置恢复启动；恢复启动成功但后验失败 → 关内核清理。
+            assertEquals(3, bridge.startCalls.size)
+            assertEquals("恢复启动的必须是旧配置", old.config, bridge.startCalls[2].configYaml)
+            assertTrue("旧配置恢复失败必须停掉内核，不能留占端口的半启动内核", bridge.stopCalls.get() >= 2)
+            // 恢复失败后会话已清空：再次 reload 不得误认为旧会话仍在运行。
+            val after = runCatching { engine.reload(changed) }.exceptionOrNull()
+            assertTrue(
+                "旧配置恢复失败后不得保留会话：${after?.message}",
+                after?.message.orEmpty().contains("尚未启动"),
+            )
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
+    @Test
     fun startAndReloadFailWhenLocalMixedEnabledButConfigDeclaresNoSuchInbound() = runBlocking {
         // 旧实现 configuredLocalPort(config) 为 null 就 return 跳过后验 → 配置 bug 时仍报已连接。
         val bridge = FakeBridge()

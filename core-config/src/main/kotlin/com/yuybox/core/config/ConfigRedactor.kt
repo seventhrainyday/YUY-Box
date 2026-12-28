@@ -22,10 +22,22 @@ object ConfigRedactor {
         "auth", "auth_str", "token", "secret", "authorization", "proxy-authorization",
         "cookie", "set-cookie", "plugin_opts", "api_key", "apikey", "access_token",
         "refresh_token", "session", "session_id", "authentication",
+        // 1.0.16 第四轮追加审计 (a)：Xray/Sing-box JSON 配置使用 camelCase 键名（publicKey/privateKey/
+        // accessToken…），`key.lowercase()` 后不带下划线，旧集合漏脱敏；短名 key 也补齐。
+        "key", "publickey", "privatekey", "privatekeypassphrase", "presharedkey",
+        "peerpublickey", "authstr", "pluginopts", "accesstoken", "refreshtoken", "sessionid",
     )
     private val SENSITIVE_HEADER_KEYS = setOf(
         "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "authentication",
     )
+
+    /**
+     * 1.0.16 第四轮追加审计 (a)：JSON 结构脱敏也认带下划线/连字符前缀的变量名
+     * （ssh_private_key / my_api_key / auth_token …），不只认整个键名完全相等。
+     */
+    private fun isSensitiveKey(lower: String): Boolean =
+        lower in SENSITIVE_KEYS ||
+            SENSITIVE_KEYS.any { key -> lower.endsWith("_$key") || lower.endsWith("-$key") }
 
     fun redactJson(json: String): String {
         val root = try {
@@ -54,7 +66,7 @@ object ConfigRedactor {
                         // 1.0.16 #4：Mihomo/Clash 入站的 authentication 是 `user:pass` 列表（可来自订阅/手写配置），
                         // 逐项打码但保留列表结构，避免整段凭据出现在预览/导出里。
                         lower == "authentication" -> out[key] = redactAuthenticationValue(value)
-                        lower in SENSITIVE_KEYS -> out[key] = JsonPrimitive("***")
+                        isSensitiveKey(lower) -> out[key] = JsonPrimitive("***")
                         else -> out[key] = redactElement(value, lower)
                     }
                 }
@@ -75,11 +87,19 @@ object ConfigRedactor {
     private val LINK_REGEX = Regex(
         """(?i)\b(ss|ssr|vmess|vless|trojan|hysteria2?|hy2|tuic|anytls|wireguard|wg|socks5?|http|https|ssh|naive\+https|naive\+quic)://[^\s"'<>]+""",
     )
+    // 1.0.16 第四轮追加审计 (a)：文本规则的敏感键名必须覆盖下划线/连字符变量名与短名 key
+    // （旧版 SubscriptionUpdatePolicy.redactSecrets 覆盖的 token/key/secret/password/passwd/auth/uuid/
+    // access_token/apikey/api_key 一个都不能少；LogRedactor→ConfigRedactor 是唯一实现）。
+    // 长名在前，避免 `auth` 抢先匹配 `auth_str` 前缀。
+    private const val TEXT_SECRET_KEYS =
+        "(?:[A-Za-z0-9]+[_-])*(?:" +
+            "password|passwd|pass|private[-_]?key[-_]?passphrase|private[-_]?key|" +
+            "pre[-_]?shared[-_]?key|peer[-_]?public[-_]?key|public[-_]?key|" +
+            "access[-_]?token|refresh[-_]?token|auth[-_]?str|authorization|proxy-authorization|" +
+            "set-cookie|cookie|plugin[-_]?opts|session[-_]?id|session|api[-_]?key|apikey|" +
+            "uuid|token|secret|auth|key)"
     private val JSON_KV_REGEX = Regex(
-        """(?i)("?(?:password|passwd|uuid|token|secret|private_key|private_key_passphrase|pre_shared_key|public_key|peer_public_key|authorization|cookie|auth_str|auth|plugin_opts)"?\s*[:=]\s*)"[^"]*""",
-    )
-    private val KV_REGEX = Regex(
-        """(?i)\b(password|passwd|token|uuid|secret|private_key|private_key_passphrase|pre_shared_key|public_key|peer_public_key|authorization|cookie|auth_str|auth|plugin_opts)=([^\s&;"']+)""",
+        """(?i)(["]?\b(?:$TEXT_SECRET_KEYS)\b["']?[ \t]*[:=][ \t]*)(["'])([^\r\n]*?)\2""",
     )
     // 冒号形式（HTTP 头/日志）：Authorization: Basic xxx、Cookie: a=b
     private val COLON_KV_REGEX = Regex(
@@ -87,7 +107,13 @@ object ConfigRedactor {
     )
     // YAML 配置（Mihomo）的 `password: xxx` / `private-key: xxx` 等冒号键值形式（键名可带引号、可带列表 "- " 前缀）。
     private val YAML_KV_REGEX = Regex(
-        """(?mi)^(\s*-?\s*"?(?:password|passwd|uuid|token|secret|private[-_]key|private[-_]key[-_]passphrase|pre[-_]shared[-_]key|public[-_]key|peer[-_]public[-_]key|auth[-_]str|auth|plugin[-_]opts|authorization|proxy-authorization|cookie)"?\s*:\s*)(.+)$""",
+        """(?mi)^([ \t]*-?[ \t]*["']?(?:$TEXT_SECRET_KEYS)["']?[ \t]*:[ \t]*)(.+)$""",
+    )
+    // 1.0.16 第四轮追加审计 (a)：行中冒号形与等号形的裸参数（旧规则只认行首 YAML 冒号与等号，
+    // `WARN upstream password: xxx` 这类行中冒号形态会整段漏出；`key=` / `access_token=` / `api_key=`
+    // 等也不在旧 KV 列表里）。键名可带引号，值可为引号串或到空白/& 为止；保留键名与分隔符，只替换值。
+    private val PARAM_KV_REGEX = Regex(
+        """(?i)\b($TEXT_SECRET_KEYS)(?:(["']?[ \t]*=[ \t]*)(?:["][^"\r\n]*["]|['][^'\r\n]*[']|[^\s"'&]+)|(["']?[ \t]*:[ \t]*)([^\r\n]+))""",
     )
     // Reality / WireGuard 裸密钥：单行 32/43/44 字符 base64（含 URL-safe）或 64 位 hex，
     // 出现在 private_key/public_key/peer_public_key/private_key_passphrase 等键后面时由 KV 规则处理；
@@ -175,12 +201,16 @@ object ConfigRedactor {
         }
         out = JSON_KV_REGEX.replace(out) { match ->
             val prefix = match.groupValues[1]
-            val quoted = match.value.contains("\"")
-            if (quoted) "$prefix\"***\"" else "$prefix***"
+            val quote = match.groupValues[2]
+            "$prefix$quote***$quote"
         }
-        out = KV_REGEX.replace(out, "$1=***")
         out = COLON_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}: ***" }
         out = YAML_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}***" }
+        out = PARAM_KV_REGEX.replace(out) { m ->
+            val key = m.groupValues[1]
+            val eqSep = m.groupValues[2]
+            if (eqSep.isNotEmpty()) "$key$eqSep***" else "$key${m.groupValues[3]}***"
+        }
         out = BARE_KEY_REGEX.replace(out) { m -> m.value.replace(m.groupValues[1], "***") }
         out = LONG_BLOB_REGEX.replace(out, "[REDACTED-BLOB]")
         return out

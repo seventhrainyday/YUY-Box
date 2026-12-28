@@ -27,6 +27,14 @@ data class ProxyProfile(
     val unsupportedReason: String? = null,
     /** 节点级内核覆盖；null 表示跟随 [AppSettings.defaultEngine]。 */
     val engineOverride: KernelEngine? = null,
+    /**
+     * 链式代理 detour 的来源，供订阅刷新区分「上游下发 / 本地手动 / 用户清空」：
+     * - [DetourSource.LEGACY]（默认，旧数据/无历史）：保守处理——已有 detour 保留，没有才采用远端；
+     * - [DetourSource.UPSTREAM]：跟随订阅上游，远端 detour 变化（含上游清除）直接更新；
+     * - [DetourSource.LOCAL]：用户手动设置，刷新保留本地目标（目标被删才回落远端）；
+     * - [DetourSource.CLEARED]：用户显式清空，刷新后保持为空、不复活。
+     */
+    val detourSource: DetourSource = DetourSource.LEGACY,
 ) {
     fun field(key: String, default: String = ""): String = fields[key] ?: default
     fun fieldInt(key: String, default: Int = 0): Int = fields[key]?.trim()?.toIntOrNull() ?: default
@@ -44,6 +52,19 @@ data class ProxyProfile(
 
     val endpoint: String
         get() = "$server:$port"
+}
+
+/** 链式代理 detour 的来源；见 [ProxyProfile.detourSource]。 */
+@Serializable
+enum class DetourSource {
+    /** 旧数据/来源未知：按保守规则处理（见 [SubscriptionRefreshPolicy.mergeLocalCustomization]）。 */
+    LEGACY,
+    /** 订阅上游下发：跟随上游更新（含上游清空）。 */
+    UPSTREAM,
+    /** 用户手动设置：保留本地目标。 */
+    LOCAL,
+    /** 用户显式清空：刷新后不复活。 */
+    CLEARED,
 }
 
 @Serializable

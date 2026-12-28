@@ -600,6 +600,8 @@ class YuyRepository(
      * 用新解析出的节点列表替换某个订阅的节点（事务）：只删除该订阅名下节点，
      * 绝不触碰手动节点或其他订阅；失败时事务回滚，旧节点保留。
      * - 保留本地定制（名称/enabled/tags/engineOverride/groupId/detour/sortOrder），只合并远端字段；
+     *   detour 按 [ProxyProfile.detourSource] 区分来源：订阅下发（UPSTREAM）跟随上游更新、
+     *   本地手动（LOCAL）保留、用户显式清空（CLEARED）刷新不复活（1.0.16 第四轮）；
      * - 消失的旧节点在事务内清理规则/链/detour/选中引用（改指/移除并报告），不留下悬空连接；
      * - latency 与累计流量随 idMap 迁移到新确定性 id。
      */
@@ -621,7 +623,8 @@ class YuyRepository(
         // 本次刷新中真正消失的旧订阅节点：只有它作为 detour 目标时才允许清除；
         // 指向手动节点/其他订阅的 detour 不属于本订阅（1.0.16 #5a）必须原样保留。
         val removedOldIds = oldIds - idMap.keys
-        // 本地定制合并：上游同名节点保留用户的改名/禁用状态/分组/标签/内核覆盖/detour/排序。
+        // 本地定制合并：上游同名节点保留用户的改名/禁用状态/分组/标签/内核覆盖/detour/排序；
+        // detour 来源（UPSTREAM/LOCAL/CLEARED/LEGACY）决定上游更新、本地保留还是清空不复活。
         val merged = remapped.map { remote ->
             val old = oldIdByNewId[remote.id]?.let { oldById[it] }
             SubscriptionRefreshPolicy.mergeLocalCustomization(remote, old, idMap, newIds, removedOldIds)
