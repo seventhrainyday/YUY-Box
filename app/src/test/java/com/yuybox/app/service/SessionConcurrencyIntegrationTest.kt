@@ -1,6 +1,7 @@
 package com.yuybox.app.service
 
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -291,6 +292,7 @@ class SessionConcurrencyIntegrationTest {
         // 同一主线程连续处理 ACTION_STOP(startId=1) 与 ACTION_START(startId=2)
         s.onActionStop(startId = 1)
         s.onActionStart(startId = 2, userInitiated = true)
+        yield()
         advanceUntilIdle()
 
         // START 没有被吞：STOP 完成后 START 正常执行并提交 STARTED
@@ -319,6 +321,7 @@ class SessionConcurrencyIntegrationTest {
 
         s.onActionStop(startId = 1)
         s.onActionStop(startId = 2) // 重复停止：generation 再次前进
+        yield()
         advanceUntilIdle()
 
         assertEquals(1, s.engineStopCalls)
@@ -339,6 +342,7 @@ class SessionConcurrencyIntegrationTest {
 
         s.onActionStop(startId = 1) // userStop=true，写 marker
         s.onRevoke() // 系统撤销并发到达：gen 再前进，这次 stop 自身 userStop=false
+        yield()
         advanceUntilIdle()
 
         // onRevoke 的 stop 抢到当前代次，但 marker 让 effectiveUserStop=true → 守卫确认不能被吞
@@ -360,6 +364,7 @@ class SessionConcurrencyIntegrationTest {
         // 引擎在途 StopRequested 先入队（userStop=false）；用户几乎同时点停止（同步写 marker + 入队）
         s.submitStopRequested(startId = 1)
         s.onActionStop(startId = 2)
+        yield()
         advanceUntilIdle()
 
         assertEquals(1, s.engineStopCalls)
@@ -376,6 +381,7 @@ class SessionConcurrencyIntegrationTest {
         backgroundScope.launch { s.consumeLoop() }
 
         s.onActionStop(startId = 1)
+        yield()
         advanceUntilIdle()
         assertEquals(ConnectionStatus.STOPPED, s.status)
         assertTrue(s.userStopMarker)
@@ -389,6 +395,7 @@ class SessionConcurrencyIntegrationTest {
                 userInitiated = false,
             ),
         )
+        yield()
         advanceUntilIdle()
 
         assertEquals(1, s.startRejectedUserStop)
@@ -403,6 +410,7 @@ class SessionConcurrencyIntegrationTest {
         backgroundScope.launch { s.consumeLoop() }
 
         s.onActionStop(startId = 7)
+        yield()
         advanceUntilIdle()
 
         assertEquals(listOf<Int?>(7), s.stopSelfCalls)
@@ -418,6 +426,7 @@ class SessionConcurrencyIntegrationTest {
         s.seedRunning()
         val consumer = backgroundScope.launch { s.consumeLoop() }
         s.onActionStop(startId = 3)
+        yield()
         advanceUntilIdle()
         assertEquals(listOf<Int?>(3), s.stopSelfCalls)
         assertEquals(ConnectionStatus.STOPPED, s.status)
@@ -433,6 +442,7 @@ class SessionConcurrencyIntegrationTest {
         // onDestroy 兜底重新派发 → 新实例处理该 START
         s.queue.submit(drained.first())
         backgroundScope.launch { s.consumeLoop() }
+        yield()
         advanceUntilIdle()
 
         assertEquals(ConnectionStatus.STARTED, s.status)
@@ -467,6 +477,7 @@ class SessionConcurrencyIntegrationTest {
         )
         backgroundScope.launch { s.consumeLoop() }
         if (mustDispatch) s.onActionStop(startId = 11)
+        yield()
         advanceUntilIdle()
 
         assertEquals(1, s.engineStopCalls)
@@ -484,6 +495,7 @@ class SessionConcurrencyIntegrationTest {
         backgroundScope.launch { s.consumeLoop() }
 
         s.onActionStop(startId = 1)
+        yield()
         advanceUntilIdle()
 
         // 不能写成 STOPPED（引擎在跑而 UI 显示已停止 = 假状态）
