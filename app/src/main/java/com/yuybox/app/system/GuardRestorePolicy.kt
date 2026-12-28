@@ -143,4 +143,58 @@ object GuardRestorePolicy {
 
     fun blockedState(markerWriteOk: Boolean, tunEstablished: Boolean): BlockedState? =
         if (!markerWriteOk && tunEstablished) BlockedState(reason = BLOCKED_MARKER_WRITE_FAILED) else null
+
+    // ===== 1.0.16 第二轮追加审计：守卫停止确认 + user-stop 入口顺序 =====
+
+    /**
+     * 1.0.16 第二轮追加审计：守卫停止后的确认结果。
+     * 调用方（YuyVpnService）只有在 [guardStopAllowsStarted] == true 时才允许把 UI 报成 STARTED。
+     */
+    enum class GuardStopOutcome {
+        /** stopService 返回 true，且实测 isBlocking()==false 且守卫进程存活锁已释放。 */
+        CONFIRMED,
+        /** stopService 返回 false（服务未在运行），但实测守卫已不再阻断/进程已退出。 */
+        CONFIRMED_AFTER_FALSE_RETURN,
+        /** 策略拒绝停守卫，但实测守卫已不再阻断/进程已退出（例如系统已替换守卫 VPN）。 */
+        DENIED_BUT_GONE,
+        /** 守卫仍在阻断或守卫进程仍存活：绝不能报 STARTED。 */
+        STILL_BLOCKING,
+    }
+
+    fun guardStopOutcome(
+        policyAllowed: Boolean,
+        stopServiceReturned: Boolean,
+        guardBlocking: Boolean,
+        guardProcessAlive: Boolean,
+    ): GuardStopOutcome = when {
+        guardBlocking || guardProcessAlive -> GuardStopOutcome.STILL_BLOCKING
+        !policyAllowed -> GuardStopOutcome.DENIED_BUT_GONE
+        !stopServiceReturned -> GuardStopOutcome.CONFIRMED_AFTER_FALSE_RETURN
+        else -> GuardStopOutcome.CONFIRMED
+    }
+
+    /** 只有确认守卫 TUN/进程真的消失，才允许 UI 报 STARTED；其它结果（含策略拒绝但已消失）都记日志后放行。 */
+    fun guardStopAllowsStarted(outcome: GuardStopOutcome): Boolean = outcome != GuardStopOutcome.STILL_BLOCKING
+
+    /** 1.0.16 第二轮追加审计：ACTION_START / 重启入口对 user-stop marker 的处理顺序。 */
+    enum class StartRequestGateDecision {
+        /** 无 user-stop marker：正常处理。 */
+        PROCEED,
+        /** 显式用户发起（EXTRA_USER_INITIATED）：先清 user-stop 标记再处理 START。 */
+        CLEAR_USER_STOP_AND_PROCEED,
+        /** 非用户发起（跳板/看门狗/排队/开机自连/后台 reload）：user-stop 后一律拒绝，不复活连接。 */
+        REJECT_USER_STOP,
+    }
+
+    fun decideStartRequest(userStopMarker: Boolean, userInitiated: Boolean): StartRequestGateDecision = when {
+        !userStopMarker -> StartRequestGateDecision.PROCEED
+        userInitiated -> StartRequestGateDecision.CLEAR_USER_STOP_AND_PROCEED
+        else -> StartRequestGateDecision.REJECT_USER_STOP
+    }
+
+    /** 跨进程守卫入口（onCreate/onStartCommand/establishGuard/startAndWait）是否必须拒绝再建守卫黑洞。 */
+    fun guardStartBlockedByUserStop(userStopMarker: Boolean): Boolean = userStopMarker
+
+    /** 看门狗重排/重试前复查 user-stop：true 表示必须放弃重排并让守卫退出，不得复活连接或留黑洞。 */
+    fun watchdogAbortedByUserStop(userStopMarker: Boolean): Boolean = userStopMarker
 }

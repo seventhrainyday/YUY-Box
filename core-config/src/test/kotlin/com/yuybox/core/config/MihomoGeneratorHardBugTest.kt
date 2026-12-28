@@ -207,6 +207,15 @@ class MihomoGeneratorHardBugTest {
         )
         val result = success(request(settings = settings))
         assertTrue("localMixed 关闭时 lanShare 应警告：${result.warnings}", result.warnings.any { it.code == "LAN_SHARE_NO_INBOUND" })
+        // 1.0.16 #4：三核统一文案（明确无本地监听）、不阻断生成、不重复两条，且配置里确实没有本地监听。
+        val warn = result.warnings.first { it.code == "LAN_SHARE_NO_INBOUND" }
+        assertTrue(
+            "统一文案应明确「lanShare 开启但本地入站未启用，无本地监听」：${warn.message}",
+            warn.message.contains("lanShare 开启但本地入站未启用，无本地监听"),
+        )
+        assertEquals("LAN_SHARE_NO_INBOUND 不应重复：${result.warnings}", 1, result.warnings.count { it.code == "LAN_SHARE_NO_INBOUND" })
+        assertFalse("无本地监听时不应写 mixed-port：\n${result.content}", result.content.contains("mixed-port:"))
+        assertFalse("无本地监听时不应写 allow-lan：\n${result.content}", result.content.contains("allow-lan:"))
     }
 
     @Test

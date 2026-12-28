@@ -215,19 +215,38 @@ class A0XrayFakeIpTest {
             assertNull("$cidr 兜底规则不应走 balancer", first["balancerTag"])
         }
 
-        val fakeBlockIndex = rules.indexOfFirst { "198.18.0.0/15" in ipValues(it) }
-        // 注意：私有 IP:53 的 DNS 旁路规则（带 port=53）排在 FakeIP 兜底之前，不属于 bypassLan 直连规则。
-        val bypassLanDirectIndex = rules.indexOfFirst {
+        val fakeBlockIndex = rules.indexOfFirst {
+            "198.18.0.0/15" in ipValues(it) && it["outboundTag"]?.jsonPrimitive?.content == "block"
+        }
+        // 1.0.16 追加审计（撤销 c2308ec）：不再用 `it["port"] == null` 跳过私有 IP:53 直连旁路，
+        // 恢复真实顺序断言 —— FakeIP blackhole 必须先于任何「10.0.0.0/8 直连」规则（含私有 IP:53 旁路）。
+        val privateDnsBypassIndex = rules.indexOfFirst {
             "10.0.0.0/8" in ipValues(it) &&
-                it["port"] == null &&
+                it["port"]?.jsonPrimitive?.content == "53" &&
                 it["outboundTag"]?.jsonPrimitive?.content == "direct"
         }
-        if (bypassLanDirectIndex >= 0) {
-            assertTrue(
-                "FakeIP 兜底规则必须排在 bypassLan 直连之前",
-                fakeBlockIndex < bypassLanDirectIndex,
-            )
+        assertTrue("必须存在私有 IP:53 → direct 的 DNS 直连旁路规则：$rules", privateDnsBypassIndex >= 0)
+        val bypassLanDirectIndex = rules.indexOfFirst {
+            "10.0.0.0/8" in ipValues(it) && it["outboundTag"]?.jsonPrimitive?.content == "direct"
         }
+        assertTrue("必须存在 bypassLan 直连规则：$rules", bypassLanDirectIndex >= 0)
+        assertTrue(
+            "FakeIP 兜底规则必须先于私有 IP:53 直连旁路和 bypassLan 直连（fakeBlock=$fakeBlockIndex " +
+                "privateDnsBypass=$privateDnsBypassIndex bypassLan=$bypassLanDirectIndex）",
+            fakeBlockIndex >= 0 && fakeBlockIndex < privateDnsBypassIndex && fakeBlockIndex < bypassLanDirectIndex,
+        )
+        // 私有 IP:53 旁路不得吞 FakeIP 段：不得包含 198.18.0.0/15、fc00::/18、2001:2::/48，也不得用覆盖
+        // fc00::/18 的 fc00::/7；同时仍必须保留私网段（10.0.0.0/8 + 挖掉 FakeIP 后的 ULA 补集）。
+        val privateDnsIps = ipValues(rules[privateDnsBypassIndex])
+        for (fakeCidr in fakeCidrs) {
+            assertFalse("私有 IP:53 直连旁路不得包含 FakeIP 段 $fakeCidr：$privateDnsIps", fakeCidr in privateDnsIps)
+        }
+        assertFalse("私有 IP:53 直连旁路不得用 fc00::/7 覆盖 FakeIP fc00::/18：$privateDnsIps", "fc00::/7" in privateDnsIps)
+        assertTrue("私有 IP:53 直连旁路仍应保留 IPv4 私网 10.0.0.0/8：$privateDnsIps", "10.0.0.0/8" in privateDnsIps)
+        assertTrue(
+            "私有 IP:53 直连旁路应保留 IPv6 ULA（排除 fc00::/18 后的补集前缀）：$privateDnsIps",
+            "fc00:4000::/18" in privateDnsIps,
+        )
         assertTrue(
             "1.0.16 #8：bypassLan 私网段（RFC1918+链路本地）不得含 FakeIP 段，不能有任何 DIRECT 规则覆盖 198.18.0.0/15",
             rules.none {

@@ -267,4 +267,19 @@ class PersistentLogCoreTest {
         assertFalse("Bearer token 不得明文落盘: $text", text.contains(token))
         assertTrue("其余日志正文仍应保留", text.contains("health: retry"))
     }
+
+    @Test
+    fun exportRedactsMihomoAuthenticationThroughSharedLogRedactor() {
+        // 1.0.16 #4：Mihomo/Clash 入站 authentication（user:pass）列表在落盘与导出二次脱敏里都不得明文。
+        val dir = tempDir()
+        val lanPass = "plog-lan-auth-secret-0123456789"
+        val core = PersistentLogCore(dir = dir, redact = { com.yuybox.core.config.LogRedactor.redact(it) })
+        core.start(1L, "1.0.16", "jvm", 1_700_000_000_000L)
+        core.append("WARN", "inbound mixed authentication=[\"tester:$lanPass\"]", 1_700_000_000_001L)
+        core.append("INFO", "authentication:\n  - \"tester:$lanPass\"", 1_700_000_000_002L)
+        core.flush()
+        val text = core.exportText()
+        assertFalse("authentication 凭据不得明文落盘/导出: $text", text.contains(lanPass))
+        assertTrue("其余日志正文仍应保留", text.contains("inbound mixed"))
+    }
 }

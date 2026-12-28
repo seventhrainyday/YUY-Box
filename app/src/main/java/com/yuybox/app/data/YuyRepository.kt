@@ -605,13 +605,15 @@ class YuyRepository(
         val oldIdByNewId = HashMap<String, String>()
         for ((oldId, newId) in idMap) oldIdByNewId.putIfAbsent(newId, oldId)
         val newIds = remapped.mapTo(HashSet()) { it.id }
+        // 本次刷新中真正消失的旧订阅节点：只有它作为 detour 目标时才允许清除；
+        // 指向手动节点/其他订阅的 detour 不属于本订阅（1.0.16 #5a）必须原样保留。
+        val removedOldIds = oldIds - idMap.keys
         // 本地定制合并：上游同名节点保留用户的改名/禁用状态/分组/标签/内核覆盖/detour/排序。
         val merged = remapped.map { remote ->
             val old = oldIdByNewId[remote.id]?.let { oldById[it] }
-            SubscriptionRefreshPolicy.mergeLocalCustomization(remote, old, idMap, newIds)
+            SubscriptionRefreshPolicy.mergeLocalCustomization(remote, old, idMap, newIds, removedOldIds)
         }
         // 消失的旧节点：扫描规则/链/detour/选中引用并在事务内改指/移除/报告。
-        val removedOldIds = oldIds - idMap.keys
         val otherProfilesSnapshot = snapshotProfiles().filter { it.subscriptionId != subscriptionId }
         val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, merged, otherProfilesSnapshot.map { it.sortOrder })
         val oldLatencies = latencyDao.getAll().associateBy { it.profileId }

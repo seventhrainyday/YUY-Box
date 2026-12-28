@@ -747,10 +747,14 @@ class MihomoEngine internal constructor(
     }
 
     /**
-     * reload 后校验配置要求的本地入站端口确实在监听（配置里有 mixed-port/socks-port/port 时）。
+     * start/reload 后校验配置要求的本地入站端口确实在监听。
      *
      * 同端口切换 lanShare 时预检会跳过探测；若新监听实际绑定失败，mihomo 只写自身日志仍返回成功，
-     * 这里做真实后验，失败抛错走 reload 回滚恢复旧会话。测试/无本地入站的配置直接跳过。
+     * 这里做真实后验，失败抛错走回滚恢复旧会话。
+     *
+     * 1.0.16 #5c：localMixedEnabled=true 时**必须**从配置里解析到 `mixed-port` 且等于
+     * `settings.localSocksPort`；配置缺失/不一致直接报失败（不再用「配置里读不到端口就跳过」假报已连接，
+     * 也不是子串匹配，而是解析 YAML 顶层字段）。
      *
      * 判定见 [LocalListenVerifier]：/proc/net/tcp(6) 可读时按 LISTEN + 地址范围（lanShare 要求通配）
      * + 属主判定；读不到（Android 权限/格式差异）时回退 loopback TCP connect，不因读不到 /proc
@@ -760,7 +764,15 @@ class MihomoEngine internal constructor(
      */
     private fun verifyReloadLocalMixedListening(session: EngineSession) {
         if (!session.settings.localMixedEnabled) return
-        val port = configuredLocalPort(session.config) ?: return
+        val expectedPort = session.settings.localSocksPort
+        val declaredPort = configuredLocalPort(session.config)
+        if (declaredPort == null || declaredPort != expectedPort) {
+            throw IllegalStateException(
+                "Mihomo 配置未声明本地 mixed 入站（localMixedEnabled=true，期望端口 $expectedPort，" +
+                    "配置解析=${declaredPort ?: "无"}）：本地入站后验失败，不报已连接",
+            )
+        }
+        val port = expectedPort
         // lanShare 开启时内核监听通配地址（Mihomo bind-address="*" / 0.0.0.0），否则仅 127.0.0.1。
         val requireWildcard = session.settings.lanShareEnabled
         val result = listenVerifier.verify(port, requireWildcard, LOCAL_LISTEN_VERIFY_TIMEOUT_MS)
@@ -797,12 +809,15 @@ class MihomoEngine internal constructor(
         }
     }
 
-    /** 从生成的 YAML 读取 mixed/socks/http 本地监听端口；未配置返回 null。 */
+    /**
+     * 从生成的 YAML 顶层读取 mixed/socks/http 本地监听端口（必须顶格，不能匹配 proxies 条目里
+     * 嵌套的 `port: 443`，否则会把节点端口误当成本地入站声明）；未配置返回 null。
+     */
     private fun configuredLocalPort(config: String): Int? {
         val patterns = listOf(
-            Regex("""(?m)^\s*mixed-port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
-            Regex("""(?m)^\s*socks-port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
-            Regex("""(?m)^\s*port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
+            Regex("""(?m)^mixed-port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
+            Regex("""(?m)^socks-port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
+            Regex("""(?m)^port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
         )
         for (p in patterns) {
             val v = p.find(config)?.groupValues?.getOrNull(1)?.toIntOrNull()

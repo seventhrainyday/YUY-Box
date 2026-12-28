@@ -70,19 +70,80 @@ class LocalMixedPostcheckTest {
     }
 
     @Test
-    fun configWithoutLocalMixedPortSkipsProbe() {
+    fun configWithoutLocalMixedPortFailsInsteadOfSkipping() {
+        // 1.0.16 #5c：localMixedEnabled=true 但配置里没有本地 mixed 入站 → 必须报失败，不得跳过报已连接。
         var called = false
-        assertNull(
-            LocalMixedPostcheck.failureMessage(base, config = """{"inbounds":[]}""") { _, _, _ ->
-                called = true
-                false
-            },
-        )
-        assertTrue("配置未包含本地 mixed 端口时不应探测", !called)
+        val message = LocalMixedPostcheck.failureMessage(base, config = """{"inbounds":[]}""") { _, _, _ ->
+            called = true
+            false
+        }
+        assertNotNull("配置缺少本地入站必须报失败（不能跳过）", message)
+        val missingFailure = message!!
+        assertTrue(missingFailure.contains("本地入站配置缺失"))
+        assertTrue(missingFailure.contains("不报已连接"))
+        assertTrue("缺失时不应再探测端口", !called)
+        // 引擎入口 verifyOrThrow 同样必须抛错（服务层据此回滚，不报已连接）。
+        val thrown = runCatching { LocalMixedPostcheck.verifyOrThrow(base, """{"inbounds":[]}""") }.exceptionOrNull()
+        assertNotNull(thrown)
+        assertTrue(thrown!!.message.orEmpty().contains("本地入站配置缺失"))
 
-        // 配置包含本地端口时必须探测
+        // 配置结构化声明了本地混合入站端口时才探测；探测失败仍然报错。
         assertNotNull(
-            LocalMixedPostcheck.failureMessage(base, config = """{"inbounds":[{"port":2080}]}""") { _, _, _ -> false },
+            LocalMixedPostcheck.failureMessage(
+                base,
+                config = """{"inbounds":[{"type":"mixed","listen_port":2080}]}""",
+            ) { _, _, _ -> false },
+        )
+        assertNull(
+            LocalMixedPostcheck.failureMessage(
+                base,
+                config = """{"inbounds":[{"type":"mixed","listen_port":2080}]}""",
+            ) { port, _, _ -> port == 2080 },
+        )
+    }
+
+    @Test
+    fun configSubstringMatchNoLongerCountsAsLocalMixedInbound() {
+        // 1.0.16 #5c：端口数字只是 UUID/其它字段的子串时，旧实现 config.contains("2080") 会误判“有入站”。
+        val configWithPortInsideUuid =
+            """{"inbounds":[],"uuid":"11111111-2222-3333-4444-5555552080","timeout":12080}"""
+        assertFalse(LocalMixedPostcheck.configDeclaresLocalMixed(configWithPortInsideUuid, 2080))
+        val message = LocalMixedPostcheck.failureMessage(base, config = configWithPortInsideUuid) { _, _, _ -> true }
+        assertNotNull("子串命中不得被当作本地入站已声明", message)
+        assertTrue(message!!.contains("本地入站配置缺失"))
+
+        // 真正的结构化声明（sing-box listen_port / xray port，type/protocol=mixed）才通过。
+        assertTrue(
+            LocalMixedPostcheck.configDeclaresLocalMixed(
+                """{"inbounds":[{"type":"socks","listen_port":2080}]}""",
+                2080,
+            ),
+        )
+        assertTrue(
+            LocalMixedPostcheck.configDeclaresLocalMixed(
+                """{"inbounds":[{"protocol":"mixed","port":2080}]}""",
+                2080,
+            ),
+        )
+        // protocol/port 不匹配或端口不同不算。
+        assertFalse(
+            LocalMixedPostcheck.configDeclaresLocalMixed(
+                """{"inbounds":[{"protocol":"mixed","port":2081}]}""",
+                2080,
+            ),
+        )
+        assertFalse(
+            LocalMixedPostcheck.configDeclaresLocalMixed(
+                """{"inbounds":[{"protocol":"dokodemo-door","port":2080}]}""",
+                2080,
+            ),
+        )
+        // mihomo YAML：顶层 mixed-port 精确匹配端口（嵌套在 proxies 里的 port 不算）。
+        assertTrue(LocalMixedPostcheck.configDeclaresLocalMixed("mode: rule\nmixed-port: 2080\n", 2080))
+        assertFalse(LocalMixedPostcheck.configDeclaresLocalMixed("mode: rule\nmixed-port: 2081\n", 2080))
+        assertFalse(LocalMixedPostcheck.configDeclaresLocalMixed("mode: rule\n# 2080\n", 2080))
+        assertFalse(
+            LocalMixedPostcheck.configDeclaresLocalMixed("proxies:\n  - name: p\n    port: 2080\n", 2080),
         )
     }
 

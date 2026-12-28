@@ -85,6 +85,7 @@ internal class EngineValidator(
 
         val hardRefs = LinkedHashSet<String>()
         val referencedGroupIds = LinkedHashSet<String>()
+        val ruleReferencedGroupIds = LinkedHashSet<String>()
         val hopGroupIds = LinkedHashSet<String>()
         val selectedGroupIds = LinkedHashSet<String>()
 
@@ -107,6 +108,7 @@ internal class EngineValidator(
                     addProfileRef(OutboundRefs.profileId(ref), hardRefs)
                 } else if (OutboundRefs.isGroup(ref)) {
                     referencedGroupIds += OutboundRefs.groupId(ref)
+                    ruleReferencedGroupIds += OutboundRefs.groupId(ref)
                 }
             }
         }
@@ -138,9 +140,10 @@ internal class EngineValidator(
         validateDetours(hardRefs)
         chainCycleGroups = findChainCycleGroups()
 
-        validateGroups(referencedGroupIds, selectedGroupIds, hopGroupIds)
+        validateGroups(referencedGroupIds, selectedGroupIds, hopGroupIds, ruleReferencedGroupIds)
         validateRules()
         validateDns()
+        validateLanShare()
 
         return messages.values.toList()
     }
@@ -502,6 +505,7 @@ internal class EngineValidator(
         referencedGroupIds: Set<String>,
         selectedGroupIds: Set<String>,
         hopGroupIds: Set<String>,
+        ruleReferencedGroupIds: Set<String>,
     ) {
         for ((index, group) in groups.withIndex()) {
             when (group.type) {
@@ -511,19 +515,32 @@ internal class EngineValidator(
                     val referenced = group.id in referencedGroupIds ||
                         group.id in selectedGroupIds ||
                         group.id in hopGroupIds
-                    validateSelectableGroup(group, index, referenced)
+                    // 1.0.16 追加审计：SELECTOR 组仅在「当前内核不支持规则引用选择器组」时被规则引用，
+                    // 该引用必然在 rules[N].outbound 报 UNSUPPORTED_GROUP；组级错误（空组等）只是连带结果，
+                    // 不能再当阻断错误（否则降级候选整体返回 null，弹窗不可达）。
+                    val ruleOnlyUnsupportedSelector = group.type == GroupType.SELECTOR &&
+                        group.id in ruleReferencedGroupIds &&
+                        group.id !in selectedGroupIds &&
+                        group.id !in hopGroupIds &&
+                        EngineCapabilities.ruleSelectorGroupRef(engine).status == CapabilityStatus.UNSUPPORTED
+                    validateSelectableGroup(group, index, referenced, ruleOnlyUnsupportedSelector)
                 }
             }
         }
     }
 
-    private fun validateSelectableGroup(group: ProxyGroup, index: Int, referenced: Boolean) {
+    private fun validateSelectableGroup(
+        group: ProxyGroup,
+        index: Int,
+        referenced: Boolean,
+        ruleOnlyUnsupportedSelector: Boolean = false,
+    ) {
         val path = "groups[$index]"
         val key = if (group.type == GroupType.SELECTOR) "feature.selector_group" else "feature.urltest_group"
         val cap = EngineCapabilities.capability(engine, key)
         when (cap.status) {
             CapabilityStatus.UNSUPPORTED -> {
-                if (referenced) {
+                if (referenced && !ruleOnlyUnsupportedSelector) {
                     addError(
                         "UNSUPPORTED_GROUP", "$path.type",
                         "分组「${safeName(group.name)}」类型 ${group.type} 在 ${engine.wire} 下不支持：${cap.detail}",
@@ -548,7 +565,7 @@ internal class EngineValidator(
         // 被规则/选中项引用的组参数错误是 error；未被引用的组只给 warning 并跳过，不阻断整条连接生成。
         for (problem in GroupParamRules.validate(group)) {
             val problemPath = "$path.${problem.field}"
-            if (referenced) {
+            if (referenced && !ruleOnlyUnsupportedSelector) {
                 addError("INVALID_FIELD", problemPath, problem.message, problem.hint)
             } else {
                 addWarning(
@@ -560,7 +577,7 @@ internal class EngineValidator(
             }
         }
         if (supportedMemberCount(group.id) == 0) {
-            if (referenced) {
+            if (referenced && !ruleOnlyUnsupportedSelector) {
                 addError("EMPTY_GROUP", path, "分组「${safeName(group.name)}」没有当前内核可用的成员，但被规则或选中项引用", "向分组添加可用节点，或把规则/选中项改到其他出站")
             } else {
                 addWarning("EMPTY_GROUP_SKIPPED", path, "分组「${safeName(group.name)}」没有可用成员，已跳过")
@@ -970,11 +987,16 @@ internal class EngineValidator(
             GroupType.SELECTOR -> {
                 val cap = EngineCapabilities.ruleSelectorGroupRef(engine)
                 when (cap.status) {
-                    CapabilityStatus.UNSUPPORTED -> error(
-                        "UNSUPPORTED_GROUP", path,
-                        "规则引用的分组「${safeName(group.name)}」在当前内核不支持：${cap.detail}",
-                        "把规则固定到具体节点，或切换内核",
-                    )
+                    CapabilityStatus.UNSUPPORTED -> {
+                        error(
+                            "UNSUPPORTED_GROUP", path,
+                            "规则引用的分组「${safeName(group.name)}」在当前内核不支持：${cap.detail}",
+                            "把规则固定到具体节点，或切换内核",
+                        )
+                        // 1.0.16 追加审计：根因已是「规则不能引用选择器分组」；不再叠加「成员为空」
+                        // 的非能力码 MISSING_OUTBOUND（会让 RuleDegradePolicy 整体返回 null，弹窗不可达）。
+                        return
+                    }
                     CapabilityStatus.PARTIAL -> addWarning(
                         EngineCapabilities.CODE_PARTIAL_FEATURE, path,
                         "规则引用的分组「${safeName(group.name)}」：${cap.detail}", hintFor("feature.selector_group"),
@@ -997,6 +1019,15 @@ internal class EngineValidator(
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------------ 本地监听（lanShare / localMixed）
+    /**
+     * 1.0.16 #4：lanShare 开启但 localMixed 关闭（无本地监听）不能静默成功。
+     * 三核（sing-box/Mihomo/Xray）统一 WARN「lanShare 开启但本地入站未启用，无本地监听」，不阻断生成。
+     */
+    private fun validateLanShare() {
+        EngineCapabilities.lanShareNoInboundWarning(settings)?.let { add(it) }
     }
 
     // ------------------------------------------------------------------ DNS 校验

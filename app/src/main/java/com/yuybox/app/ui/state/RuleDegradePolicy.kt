@@ -71,6 +71,12 @@ object RuleDegradePolicy {
     /** 跳过生效时每次连接都要提示的 warning code。 */
     const val CODE_RULE_SKIPPED_THIS_SESSION = "RULE_SKIPPED_THIS_SESSION"
 
+    /**
+     * 1.0.16 追加审计：应用锁定期间的降级弹窗不许绕过锁 —— 「跳过本次 / 自动禁用」必须禁用
+     * （UI 置灰 + ViewModel 同口径拒绝），只允许取消 / 保持 fail-closed 阻断；解锁后才可选。
+     */
+    fun bypassAllowed(locked: Boolean): Boolean = !locked
+
     data class Item(val ruleId: String, val label: String, val reason: String)
 
     private val RULE_PATH = Regex("""^rules\[(\d+)]""")
@@ -113,11 +119,26 @@ object RuleDegradePolicy {
             val existing = merged[rule.id]
             merged[rule.id] = when {
                 existing == null -> Item(rule.id, label(rule), error.message)
-                existing.reason.contains(error.message) -> existing
-                else -> existing.copy(reason = existing.reason + "；" + error.message)
+                else -> existing.copy(reason = mergeReason(existing.reason, error.message))
             }
         }
         return merged.values.toList().ifEmpty { null }
+    }
+
+    /**
+     * 同一规则的多条原因合并（错误去重）：校验器/生成器对同一根因的两种措辞（完全相同或互为包含）
+     * 只保留更完整的一条，不重复拼接；确实不同的原因才用「；」串联。
+     */
+    private fun mergeReason(existing: String, incoming: String): String {
+        val message = incoming.trim()
+        if (message.isEmpty()) return existing
+        val parts = existing.split("；").map { it.trim() }.filter { it.isNotEmpty() }
+        val covered = parts.any { it == message || it.contains(message) || message.contains(it) }
+        if (!covered) return existing + "；" + message
+        return parts
+            .map { part -> if (message.length > part.length && message.contains(part)) message else part }
+            .distinct()
+            .joinToString("；")
     }
 
     /** 跳过生效时的显式提示（不能静默）：列明被跳过的规则与原因，提醒仅本次有效。 */

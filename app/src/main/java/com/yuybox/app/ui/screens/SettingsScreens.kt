@@ -178,7 +178,10 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 )
                 SwitchRow(
                     title = tr("开机自动连接", "Connect on boot"),
-                    subtitle = tr("仅在系统已保存 VPN 授权时生效；否则静默跳过不打扰", "Only when VPN consent is already granted; otherwise silently skipped"),
+                    subtitle = tr(
+                        "仅在系统已保存 VPN 授权时生效；否则静默跳过不打扰。手动停止（断开）过一次后，开机自连会失效，需要你在应用里手动点连接。",
+                        "Only when VPN consent is already granted; otherwise silently skipped. After you manually disconnect once, connect-on-boot stops working until you tap Connect manually.",
+                    ),
                     checked = ui.settings.autoConnectOnBoot,
                     onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(autoConnectOnBoot = checked) } },
                 )

@@ -55,6 +55,17 @@ class GuardVpnService : VpnService() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // 1.0.16 第二轮追加审计：用户已停止代理时，跨进程迟到的 ACTION_START / 系统重建绝不能再建守卫黑洞。
+        if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
+            PersistentLog.append(
+                "WARN",
+                "[guard] guard service created but user-stop marker present; refusing to establish guard VPN",
+            )
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
@@ -67,6 +78,14 @@ class GuardVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             else -> {
+                if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
+                    PersistentLog.append(
+                        "WARN",
+                        "[guard] guard start refused: user-stop marker present (action=${intent?.action}); no blackhole TUN established",
+                    )
+                    shutdown()
+                    return START_NOT_STICKY
+                }
                 startGuardForeground()
                 establishGuard()
                 if (pfd == null) {
@@ -79,13 +98,39 @@ class GuardVpnService : VpnService() {
                 handler.removeCallbacksAndMessages(null)
                 watchdogAttempts = 0
                 watchdogGateFailures = 0
-                handler.postDelayed(watchdog, TIMEOUT_NOTIFY_MS)
+                scheduleWatchdog(TIMEOUT_NOTIFY_MS)
             }
         }
         return START_NOT_STICKY
     }
 
+    /**
+     * 1.0.16 第二轮追加审计：看门狗重排前复查 user-stop marker。
+     * 用户停止后绝不重排、绝不自动恢复；若守卫仍在阻断则直接退出（USER_STOP 允许恢复直连）。
+     */
+    private fun scheduleWatchdog(delayMs: Long) {
+        if (GuardRestorePolicy.watchdogAbortedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
+            PersistentLog.append(
+                "WARN",
+                "[guard] watchdog reschedule refused: user-stop marker present; shutting down guard TUN",
+            )
+            shutdown()
+            return
+        }
+        handler.postDelayed(watchdog, delayMs)
+    }
+
     private fun onGuardWatchdogTimeout() {
+        // 1.0.16 第二轮追加审计：看门狗入口先复查 user-stop。用户已停止代理时不得自动恢复，
+        // 也不得继续保留黑洞（USER_STOP 是唯一允许恢复直连的路径）。
+        if (GuardRestorePolicy.watchdogAbortedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
+            PersistentLog.append(
+                "WARN",
+                "[guard] watchdog aborted by user-stop marker; shutting down guard TUN (no auto-restore, no blackhole)",
+            )
+            shutdown()
+            return
+        }
         // 26：看门狗重试自动恢复前校验 restore-request/generation/target/用户停止标记；
         // 不满足（已被 abort、用户已停止、目标不一致）只保持阻断并通知，绝不自动恢复。
         val gate = GuardRestorePolicy.watchdogGate(
@@ -94,6 +139,14 @@ class GuardVpnService : VpnService() {
             activeEngineWire = activeEngineWire(),
             userStopMarker = ProcessRestart.hasUserStopMarker(this),
         )
+        if (gate == GuardRestorePolicy.WatchdogGate.SKIP_USER_STOP) {
+            PersistentLog.append(
+                "WARN",
+                "[guard] watchdog gate=skip_user_stop; shutting down guard TUN (user stopped, no blackhole)",
+            )
+            shutdown()
+            return
+        }
         if (gate != GuardRestorePolicy.WatchdogGate.ALLOW_RETRY) {
             watchdogGateFailures += 1
             val action = GuardRestorePolicy.watchdogGateAction(gate, watchdogGateFailures)
@@ -109,7 +162,7 @@ class GuardVpnService : VpnService() {
             )
             when (action) {
                 GuardRestorePolicy.WatchdogGateAction.RETRY_LATER ->
-                    handler.postDelayed(watchdog, EngineSwitchGuardPolicy.GUARD_RETRY_INTERVAL_MS)
+                    scheduleWatchdog(EngineSwitchGuardPolicy.GUARD_RETRY_INTERVAL_MS)
                 GuardRestorePolicy.WatchdogGateAction.GIVE_UP_KEEP_BLOCKING ->
                     PersistentLog.append(
                         "ERROR",
@@ -139,7 +192,7 @@ class GuardVpnService : VpnService() {
                         "[guard] automatic restore retries exhausted; guard TUN stays blocking until user retries or stops",
                     )
                 } else {
-                    handler.postDelayed(watchdog, EngineSwitchGuardPolicy.GUARD_RETRY_INTERVAL_MS)
+                    scheduleWatchdog(EngineSwitchGuardPolicy.GUARD_RETRY_INTERVAL_MS)
                 }
             }
             EngineSwitchGuardPolicy.GuardWatchdogAction.GIVE_UP_NOTIFY_KEEP_BLOCKING -> {
@@ -250,6 +303,13 @@ class GuardVpnService : VpnService() {
     }
 
     private fun establishGuard() {
+        if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
+            PersistentLog.append(
+                "WARN",
+                "[guard] establishGuard refused: user-stop marker present; no guard TUN established",
+            )
+            return
+        }
         if (pfd != null) {
             // 已在阻断：重写 ready marker（startAndWait/重试可能刚删除过 marker）。
             writeReadyMarker()
@@ -281,6 +341,15 @@ class GuardVpnService : VpnService() {
             }
             fd = established
             pfd = established
+            // 1.0.16 第二轮追加审计：建立期间用户刚好停止代理时，立刻关掉守卫 TUN/标记，绝不留黑洞。
+            if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
+                PersistentLog.append(
+                    "WARN",
+                    "[guard] user-stop marker appeared while establishing; closing guard TUN immediately",
+                )
+                shutdown()
+                return
+            }
             // 26：TUN 已建立就先写 blocking marker（即使 ready marker 写失败，isBlocking 也必须
             // 与实际 TUN 状态一致，不能把阻断中的守卫误判为未阻断而放行直连）。
             writeBlockingMarker()
@@ -420,6 +489,9 @@ class GuardVpnService : VpnService() {
         private const val CHANNEL_ID = "yuy_guard"
         private const val NOTIFICATION_ID = 0x4755
         private const val TIMEOUT_NOTIFY_MS = EngineSwitchGuardPolicy.GUARD_TIMEOUT_NOTIFY_MS
+        /** 1.0.16 第二轮追加审计：守卫停止确认的最长等待（非主线程有限轮询）。 */
+        private const val STOP_CONFIRM_TIMEOUT_MS = 2_000L
+        private const val STOP_CONFIRM_POLL_MS = 50L
 
         /**
          * 守卫是否真的在阻断：要求 ready marker 存在，并且 :guard 进程仍持有 guard-alive.lock。
@@ -497,8 +569,11 @@ class GuardVpnService : VpnService() {
             if (file.isFile) file.readText().trim().ifEmpty { GuardRestorePolicy.BLOCKED_MARKER_WRITE_FAILED } else null
         }.getOrNull()
 
-        /** 用户主动停止代理时使用：删除 marker 并强制停止守卫服务（唯一允许恢复直连的路径之一）。 */
-        fun stop(context: Context) {
+        /**
+         * 用户主动停止代理时使用：强制停止守卫服务并确认 TUN 真消失（唯一允许恢复直连的路径之一）。
+         * 返回 true = 已确认不再阻断（stopService 返回值已查 + isBlocking()==false + 守卫进程退出）。
+         */
+        fun stop(context: Context): Boolean {
             // 1.0.16 追加审计：用户停止必须写 restore-request disabled + 失效 generation + user-stop marker。
             runCatching { ProcessRestart.recordUserStop(context) }
             val decision = GuardRestorePolicy.decideStop(
@@ -506,18 +581,19 @@ class GuardVpnService : VpnService() {
                 generationValid = false,
                 newTunEstablished = false,
             )
-            if (decision == GuardRestorePolicy.GuardStopDecision.ALLOW) stopInternal(context)
+            if (decision != GuardRestorePolicy.GuardStopDecision.ALLOW) return false
+            return stopInternal(context, "user-stop").confirmed
         }
 
         /**
          * 26：新引擎已建立 TUN 后停止守卫（必须带 generation 并确认新 TUN 已建立）。
          * 条件不满足时拒绝停止（保留守卫阻断，防止直连窗口）。
          */
-        fun stopAfterNewTunEstablished(context: Context, generation: Long): Boolean =
+        fun stopAfterNewTunEstablished(context: Context, generation: Long): StopResult =
             stopAfterSessionEstablished(context, generation, vpnMode = true, tunEstablished = true)
 
         /** 1.0.16 追加审计：会话成功建立后按模式停守卫；代理模式无 TUN 也必须停掉残留守卫防黑洞。 */
-        fun stopAfterProxySessionStarted(context: Context, generation: Long): Boolean =
+        fun stopAfterProxySessionStarted(context: Context, generation: Long): StopResult =
             stopAfterSessionEstablished(context, generation, vpnMode = false, tunEstablished = false)
 
         /**
@@ -538,8 +614,7 @@ class GuardVpnService : VpnService() {
                 )
                 return false
             }
-            stopInternal(context)
-            return true
+            return stopInternal(context, "proxy-mode-switch").confirmed
         }
 
         fun stopAfterSessionEstablished(
@@ -547,7 +622,8 @@ class GuardVpnService : VpnService() {
             generation: Long,
             vpnMode: Boolean,
             tunEstablished: Boolean,
-        ): Boolean {
+        ): StopResult {
+            val app = context.applicationContext ?: context
             val persisted = ProcessRestart.readSessionGeneration(context)
             val generationValid = GuardRestorePolicy.sessionGenerationValidForGuardStop(generation, persisted)
             val decision = GuardRestorePolicy.decideStopAfterSessionEstablished(
@@ -570,10 +646,21 @@ class GuardVpnService : VpnService() {
                     "[guard] stop after session established denied by policy (generation=$generation persisted=$persisted " +
                         "vpnMode=$vpnMode tun=$tunEstablished reason=$reason); guard keeps blocking",
                 )
-                return false
+                // 策略拒绝也要实测守卫当前状态：可能系统已替换守卫（isBlocking=false / 进程已退出）。
+                val blocking = runCatching { isBlocking(app) }.getOrDefault(true)
+                val alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+                if (!blocking && !alive) {
+                    // 守卫实测已不存在：清掉刚写的 denied 原因，避免 UI 展示过期 blockedReason。
+                    runCatching { File(app.filesDir, BLOCKED_MARKER).delete() }
+                }
+                return StopResult(
+                    policyAllowed = false,
+                    stopServiceReturned = false,
+                    guardBlocking = blocking,
+                    guardProcessAlive = alive,
+                )
             }
-            stopInternal(context)
-            return true
+            return stopInternal(context, "session-established(vpnMode=$vpnMode,tun=$tunEstablished)")
         }
 
         /** 26：普通状态清理绝不允许停守卫（CLEANUP 永远 DENY），避免形成直连窗口。 */
@@ -583,14 +670,107 @@ class GuardVpnService : VpnService() {
                 generationValid = false,
                 newTunEstablished = false,
             )
-            if (decision == GuardRestorePolicy.GuardStopDecision.ALLOW) stopInternal(context)
+            if (decision == GuardRestorePolicy.GuardStopDecision.ALLOW) {
+                stopInternal(context, "cleanup")
+            }
         }
 
-        private fun stopInternal(context: Context) {
-            runCatching { File(context.filesDir, READY_MARKER).delete() }
-            runCatching { File(context.filesDir, BLOCKING_MARKER).delete() }
-            runCatching { File(context.filesDir, BLOCKED_MARKER).delete() }
-            runCatching { context.stopService(Intent(context, GuardVpnService::class.java)) }
+        /**
+         * 1.0.16 第二轮追加审计：停止守卫必须
+         * 1) 查 context.stopService() 返回值（不得静默忽略）；
+         * 2) 实测确认守卫 TUN 真消失：isBlocking()==false 且 guard-alive 锁已释放（守卫进程退出）；
+         * 3) 只有确认后 confirmed 才为 true —— 调用方据此才允许把 UI 报成 STARTED。
+         * 绝不提前删 marker：否则 isBlocking() 会立刻返回 false，把「marker 已删但 TUN 还在」误当已停止。
+         */
+        private fun stopInternal(
+            context: Context,
+            reason: String,
+            confirmTimeoutMs: Long = STOP_CONFIRM_TIMEOUT_MS,
+        ): StopResult {
+            val app = context.applicationContext ?: context
+            // 守卫本来就不在（无 marker 且无 guard-alive 锁）：实测确认不阻断，无需 stopService，也不记 WARN。
+            val guardPresent = runCatching { isBlocking(app) || isGuardProcessAlive(app) }.getOrDefault(true)
+            if (!guardPresent) {
+                return StopResult(
+                    policyAllowed = true,
+                    stopServiceReturned = false,
+                    guardBlocking = false,
+                    guardProcessAlive = false,
+                )
+            }
+            val stopReturned = runCatching {
+                app.stopService(Intent(app, GuardVpnService::class.java))
+            }.getOrDefault(false)
+            val gone = awaitGuardGone(app, confirmTimeoutMs)
+            val blocking = if (gone) false else runCatching { isBlocking(app) }.getOrDefault(true)
+            val alive = if (gone) false else runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+            val result = StopResult(
+                policyAllowed = true,
+                stopServiceReturned = stopReturned,
+                guardBlocking = blocking,
+                guardProcessAlive = alive,
+            )
+            val onMainThread = Looper.myLooper() == Looper.getMainLooper()
+            when {
+                !result.confirmed && onMainThread -> PersistentLog.append(
+                    "INFO",
+                    "[guard] stop requested on main thread ($reason): stopService=$stopReturned blocking=$blocking alive=$alive; " +
+                        "exit confirmation deferred (caller must verify before reporting STARTED/STOPPED)",
+                )
+                !result.confirmed -> PersistentLog.append(
+                    "ERROR",
+                    "[guard] stop not confirmed ($reason): stopService=$stopReturned blocking=$blocking alive=$alive; " +
+                        "guard TUN may still block, MUST NOT report STARTED",
+                )
+                !stopReturned -> PersistentLog.append(
+                    "WARN",
+                    "[guard] stopService returned false but guard verified gone ($reason: blocking=false alive=false)",
+                )
+                else -> PersistentLog.append("INFO", "[guard] stop confirmed ($reason)")
+            }
+            if (result.confirmed) runCatching { File(app.filesDir, BLOCKED_MARKER).delete() }
+            return result
+        }
+
+        /** 等待守卫真消失（非主线程有限轮询；主线程绝不 sleep，防 ANR）。 */
+        private fun awaitGuardGone(app: Context, timeoutMs: Long): Boolean {
+            if (guardGoneOnce(app)) return true
+            if (timeoutMs <= 0L || Looper.myLooper() == Looper.getMainLooper()) return false
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    Thread.sleep(STOP_CONFIRM_POLL_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return guardGoneOnce(app)
+                }
+                if (guardGoneOnce(app)) return true
+            }
+            return guardGoneOnce(app)
+        }
+
+        private fun guardGoneOnce(app: Context): Boolean =
+            !runCatching { isBlocking(app) }.getOrDefault(true) &&
+                !runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+
+        /** 1.0.16 第二轮追加审计：守卫停止结果（策略 + stopService 返回值 + 实测阻断/进程存活）。 */
+        data class StopResult(
+            val policyAllowed: Boolean,
+            val stopServiceReturned: Boolean,
+            val guardBlocking: Boolean,
+            val guardProcessAlive: Boolean,
+        ) {
+            val outcome: GuardRestorePolicy.GuardStopOutcome
+                get() = GuardRestorePolicy.guardStopOutcome(
+                    policyAllowed = policyAllowed,
+                    stopServiceReturned = stopServiceReturned,
+                    guardBlocking = guardBlocking,
+                    guardProcessAlive = guardProcessAlive,
+                )
+
+            /** 只有确认守卫 TUN/进程真的消失才允许调用方把 UI 报成 STARTED。 */
+            val confirmed: Boolean
+                get() = GuardRestorePolicy.guardStopAllowsStarted(outcome)
         }
 
         /**
@@ -616,6 +796,14 @@ class GuardVpnService : VpnService() {
          */
         fun startAndWait(context: Context, timeoutMs: Long = 3000L): Boolean {
             val app = context.applicationContext ?: context
+            // 1.0.16 第二轮追加审计：用户已停止代理后，任何失败接管路径都不得再建守卫黑洞。
+            if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(app))) {
+                PersistentLog.append(
+                    "WARN",
+                    "[guard] startAndWait refused: user-stop marker present (no guard blackhole after user stop)",
+                )
+                return false
+            }
             if (isBlocking(app)) return true
             val started = runCatching {
                 ContextCompat.startForegroundService(

@@ -304,6 +304,42 @@ class DnsFakeIpIpv6ConsistencyTest {
     }
 
     @Test
+    fun xrayPrivateDnsBypassExcludesFakeIpRangesAndFollowsFakeIpBlock() {
+        // 1.0.16 追加审计：Xray「私有 IP:53 → direct」DNS 直连旁路不得用 fc00::/7 吞掉 FakeIP fc00::/18，
+        // 且必须排在 FakeIP 段 block 之后（漏排时假 IP 的 53 查询先被直连放行）。
+        val base = EngineFixtures.baseSettings()
+        for (mode in listOf(Ipv6Mode.ENABLED, Ipv6Mode.DISABLED)) {
+            val settings = base.copy(ipv6Mode = mode, dns = base.dns.copy(fakeIp = true))
+            val rules = json(success(request(settings), KernelEngine.XRAY).content)["routing"]!!
+                .jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+            fun ips(rule: JsonObject): List<String> =
+                rule["ip"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+            val fakeBlockIndex = rules.indexOfFirst {
+                "198.18.0.0/15" in ips(it) && it["outboundTag"]?.jsonPrimitive?.content == "block"
+            }
+            val privateDnsBypassIndex = rules.indexOfFirst {
+                it["port"]?.jsonPrimitive?.content == "53" &&
+                    it["outboundTag"]?.jsonPrimitive?.content == "direct"
+            }
+            assertTrue("$mode 缺少 FakeIP 段 block 规则：$rules", fakeBlockIndex >= 0)
+            assertTrue("$mode 缺少私有 IP:53 直连旁路：$rules", privateDnsBypassIndex >= 0)
+            assertTrue(
+                "$mode FakeIP block 必须先于私有 IP:53 直连旁路（fake=$fakeBlockIndex bypass=$privateDnsBypassIndex）",
+                fakeBlockIndex < privateDnsBypassIndex,
+            )
+            val bypassIps = ips(rules[privateDnsBypassIndex])
+            for (fake in listOf("198.18.0.0/15", "fc00::/18", "2001:2::/48", "fc00::/7")) {
+                assertFalse("$mode 私有 IP:53 旁路不得覆盖/包含 FakeIP 段 $fake：$bypassIps", fake in bypassIps)
+            }
+            if (mode == Ipv6Mode.DISABLED) {
+                assertFalse("$mode 私有 IP:53 旁路不应包含 IPv6 段：$bypassIps", bypassIps.any { it.contains(':') })
+            } else {
+                assertTrue("$mode 私有 IP:53 旁路应保留挖掉 FakeIP 后的 ULA 补集：$bypassIps", "fc00:4000::/18" in bypassIps)
+            }
+        }
+    }
+
+    @Test
     fun dnsRuleValueNormalizationAndKeywordInjection() {
         // keyword 以 geosite:/regexp: 前缀开头必须拒绝（防止注入其他匹配器）。
         val base = EngineFixtures.baseSettings()

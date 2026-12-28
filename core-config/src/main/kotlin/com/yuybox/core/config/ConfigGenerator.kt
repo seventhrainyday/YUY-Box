@@ -337,13 +337,20 @@ private class Generator(private val request: ConfigRequest) {
         if (settings.serviceMode == ServiceMode.PROXY_ONLY && !settings.localMixedEnabled) {
             addError("NO_INBOUND", "settings", "仅代理模式必须启用本地 SOCKS/HTTP 入站，否则没有任何流量入口", "开启本地入站或改用 VPN 模式")
         }
-        if (settings.lanShareEnabled && (settings.lanUsername.isBlank() || settings.lanPassword.isBlank())) {
+        // 只有真的会监听本地入站时才要求 lanShare 凭据（与 Mihomo/Xray 的 localMixedEnabled 门控一致）：
+        // localMixed 关闭时没有任何本地监听，不能拿「缺少账号密码」阻断整个配置。
+        if (settings.localMixedEnabled && settings.lanShareEnabled && (settings.lanUsername.isBlank() || settings.lanPassword.isBlank())) {
             addError(
                 "LAN_NO_AUTH",
                 "settings.lanShareEnabled",
                 "局域网共享已开启但未设置用户名和密码（拒绝明文无鉴权共享）",
                 "在设置里填写局域网用户名与密码，或关闭局域网共享",
             )
+        }
+        // 1.0.16 #4：lanShare 开启但 localMixed 关闭 → 不会生成 mixed-in 入站（无本地监听），
+        // 三核统一 WARN，不阻断；文案/判定与 EngineCapabilities.lanShareNoInboundWarning 共用一份。
+        EngineCapabilities.lanShareNoInboundWarning(settings)?.let {
+            addWarning(it.code, it.path, it.message, it.hint)
         }
         if (settings.testUrl.isNotBlank() && !isValidHttpUrl(settings.testUrl)) {
             addError(
@@ -2054,6 +2061,9 @@ private class Generator(private val request: ConfigRequest) {
                 // 1.0.16 #8：bypassLan 私网段与 Mihomo / Xray 共用 [LanBypassRules]（RFC1918 + 链路本地）。
                 // 不再用 sing-box 内置 ip_is_private（其集合还包含 0/8、127/8、CGNAT、198.18/15 FakeIP 等，
                 // 与另外两核口径不一致，且会把 FakeIP 段直连）。
+                // 1.0.16 追加审计：IPv6 ULA fc00::/7 仍覆盖 sing-box FakeIP 池 fc00::/18，但本规则排在 FakeIP 段
+                // REJECT（最前）之后，假 IP 先被拒；只有排在 FakeIP 之前的直连旁路（Xray 私有 IP:53）才需用
+                // [LanBypassRules.dnsBypassRanges] 挖掉 FakeIP 段（sing-box 由 hijack-dns 的 ip_is_private=false 收窄）。
                 putJsonArray("ip_cidr") {
                     LanBypassRules.ranges(ipv6Enabled).forEach { add(JsonPrimitive(it)) }
                 }

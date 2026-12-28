@@ -600,8 +600,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         maybeRequestNotificationPermission()
         connectionJob?.cancel()
         userWantsConnected = true
-        // 1.0.16 追加审计：用户显式点击连接，允许清除上次 user-stop 标记后新开会话。
-        runCatching { com.yuybox.app.system.ProcessRestart.clearUserStopMarker(app) }
+        // 1.0.16 第二轮追加审计：不在这里提前清 user-stop（ProcessRestart.clearUserStopMarker）。
+        // 显式用户发起的连接由服务在 ACTION_START(EXTRA_USER_INITIATED=true) 入口先清 marker
+        // 再处理 START；提前清会让迟到的跳板/看门狗/后台非用户 START 复活连接。
         connectionJob = viewModelScope.launch {
             connectionMutex.withLock {
                 _ui.update { it.copy(busy = true, actionError = null, configErrors = emptyList()) }
@@ -654,6 +655,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     wasConnected = true,
                                     vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
                                     targetEngine = outcome.engine.wire,
+                                    userInitiated = true,
                                     onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
                                 )
                             }
@@ -688,6 +690,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     wasConnected = true,
                     vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
                     targetEngine = outcome.engine.wire,
+                    userInitiated = true,
                     onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
                 )
                 return
@@ -742,6 +745,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         clearRuleSkips(RuleSkipState.Reason.DISCONNECT)
         ConnectionManager.stopService(app)
         _ui.update { it.copy(busy = false, pendingRestartNotice = null) }
+        // 1.0.16 第二轮追加审计：把「手动停止一次后不自动恢复（含开机自连失效，需手动连接）」写进 UI 说明。
+        note("已断开。手动停止后不会自动重连（开机自动连接也会失效），需要时请手动点击连接。")
     }
 
     private var reloadJob: Job? = null
@@ -1241,6 +1246,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** 三选一 · 跳过不支持的规则（仅本次，不落库）：把规则 id 排除出本次 build 后重试。 */
     fun skipUnsupportedRulesOnce() {
         val prompt = _ui.value.ruleDegradePrompt ?: return
+        // 1.0.16 追加审计：应用锁定时降级弹窗不许绕过锁（跳过=不改存储地应用新配置），只允许取消/保持阻断。
+        if (!RuleDegradePolicy.bypassAllowed(_ui.value.locked)) {
+            note("应用已锁定：请先解锁后再选择「跳过这些规则（仅本次）」；当前保持阻断")
+            return
+        }
         skippedRuleIds = RuleSkipState.add(skippedRuleIds, prompt.items.map { it.ruleId })
         _ui.update {
             it.copy(
@@ -1254,6 +1264,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** 三选一 · 自动禁用这些规则（落库 enabled=false）后重试。 */
     fun disableUnsupportedRules() {
         val prompt = _ui.value.ruleDegradePrompt ?: return
+        // 1.0.16 追加审计：应用锁定时禁止改库/应用新配置（自动禁用会落库并阻断当前连接），只允许取消。
+        if (!RuleDegradePolicy.bypassAllowed(_ui.value.locked)) {
+            note("应用已锁定：请先解锁后再选择「自动禁用这些规则」；当前保持阻断")
+            return
+        }
         viewModelScope.launch {
             val ids = prompt.items.map { it.ruleId }.toSet()
             val rules = repository.snapshotRules().filter { it.id in ids }

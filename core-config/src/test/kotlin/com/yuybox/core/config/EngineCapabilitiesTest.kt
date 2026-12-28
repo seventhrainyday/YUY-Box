@@ -546,6 +546,39 @@ class EngineCapabilitiesTest {
         assertTrue(hasWarning(utXr, EngineCapabilities.CODE_PARTIAL_FEATURE, "rules[0].outbound"))
     }
 
+    @Test
+    fun xraySelectorGroupRuleRefOnlyReportsRuleLevelCapabilityErrors() {
+        // 1.0.16 追加审计：Xray 规则引用 SELECTOR 组时，阻断错误必须全部落在 rules[N] 的规则级能力码上
+        // （不能有 groups[N] 连带错误或 MISSING_OUTBOUND，否则 RuleDegradePolicy 整体返回 null 不弹窗）。
+        val withMember = request(
+            listOf(ss("a", groupId = "sel")),
+            groups = listOf(group("sel", GroupType.SELECTOR)),
+            rules = listOf(rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.group("sel"))),
+            selected = "a",
+        )
+        val xr = EngineCapabilities.validate(withMember, KernelEngine.XRAY)
+        assertTrue(hasError(xr, "UNSUPPORTED_GROUP", "rules[0].outbound"))
+        val errors = EngineCapabilities.errorsOf(xr)
+        assertTrue(
+            "Xray selector 组引用不得产生 groups[N]/MISSING_OUTBOUND 阻断错误：$errors",
+            errors.all { it.path.startsWith("rules[0]") && it.code == EngineCapabilities.CODE_UNSUPPORTED_GROUP },
+        )
+
+        // 组为空（没有成员）也不得叠加 groups[N] 的 EMPTY_GROUP / rules[N] 的 MISSING_OUTBOUND。
+        val empty = request(
+            listOf(ss("a")),
+            groups = listOf(group("sel", GroupType.SELECTOR)),
+            rules = listOf(rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.group("sel"))),
+            selected = "a",
+        )
+        val emptyErrors = EngineCapabilities.errorsOf(EngineCapabilities.validate(empty, KernelEngine.XRAY))
+        assertTrue(
+            "空 SELECTOR 组被规则引用时只能报规则级 UNSUPPORTED_GROUP：$emptyErrors",
+            emptyErrors.all { it.path.startsWith("rules[0]") && it.code == EngineCapabilities.CODE_UNSUPPORTED_GROUP },
+        )
+        assertTrue(emptyErrors.any { it.code == EngineCapabilities.CODE_UNSUPPORTED_GROUP })
+    }
+
     // ------------------------------------------------------------------ 规则
     @Test
     fun xrayRejectsProtocolRuleValuesOutsideSubsetAndInvert() {
@@ -802,5 +835,40 @@ class EngineCapabilitiesTest {
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.ruleSetSrs(KernelEngine.SING_BOX))
         assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.ruleSetSrs(KernelEngine.MIHOMO))
         assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.ruleSetSrs(KernelEngine.XRAY))
+    }
+
+    @Test
+    fun lanShareWithoutLocalMixedWarnsOnValidatorForAllThreeEngines() {
+        // 1.0.16 #4：lanShare 开但 localMixed 关 → 三核校验器统一 WARN（不阻断、不静默成功）。
+        val lanOnly = AppSettings(
+            localMixedEnabled = false,
+            lanShareEnabled = true,
+            lanUsername = "tester",
+            lanPassword = "test-password",
+        )
+        for (engine in KernelEngine.values()) {
+            val issues = EngineCapabilities.validate(request(listOf(ss("a")), selected = "a", settings = lanOnly), engine)
+            assertTrue(
+                "$engine 校验器应给 LAN_SHARE_NO_INBOUND warning：$issues",
+                hasWarning(issues, EngineCapabilities.CODE_LAN_SHARE_NO_INBOUND, "settings.lanShareEnabled"),
+            )
+            assertTrue(
+                "$engine 该警告不得阻断：${EngineCapabilities.errorsOf(issues)}",
+                EngineCapabilities.errorsOf(issues).isEmpty(),
+            )
+            assertTrue(
+                "统一文案应明确无本地监听：${issues.map { it.message }}",
+                issues.any { it.code == EngineCapabilities.CODE_LAN_SHARE_NO_INBOUND && it.message.contains("无本地监听") },
+            )
+        }
+        // localMixed 开启（默认有本地监听）时不得误报。
+        val withInbound = AppSettings(lanShareEnabled = true, lanUsername = "tester", lanPassword = "test-password")
+        for (engine in KernelEngine.values()) {
+            val issues = EngineCapabilities.validate(request(listOf(ss("a")), selected = "a", settings = withInbound), engine)
+            assertTrue(
+                "$engine 本地入站开启时不应报 LAN_SHARE_NO_INBOUND：$issues",
+                issues.none { it.code == EngineCapabilities.CODE_LAN_SHARE_NO_INBOUND },
+            )
+        }
     }
 }

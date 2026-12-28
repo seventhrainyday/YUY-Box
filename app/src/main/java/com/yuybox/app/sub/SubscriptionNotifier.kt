@@ -91,4 +91,56 @@ object SubscriptionNotifier {
             path = null,
         )
     }
+
+    /**
+     * 1.0.16 #5b：后台更新删掉了当前选中节点并自动切到 fallback 时的用户通知（不是失败，但必须可见）。
+     * 点击打开节点页；通知权限关闭/失败时仍由调用方写日志，不静默丢失。
+     */
+    fun notifySelectionFallback(context: Context, notice: BackgroundSelectionFallbackPolicy.Notice) {
+        runCatching {
+            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+                PersistentLog.append("INFO", "[SUB] selection fallback notification skipped: notifications disabled")
+                return
+            }
+            val notificationId = BASE_NOTIFICATION_ID + 0x0F00
+            val contentIntent = PendingIntent.getActivity(
+                context,
+                notificationId,
+                Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    putExtra(MainActivity.EXTRA_OPEN_SCREEN, notice.targetScreen)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val publicNotification = NotificationCompat.Builder(context, YuyNotifications.CHANNEL_MISC)
+                .setSmallIcon(R.drawable.ic_stat_yuy)
+                .setContentTitle("YUY-Box")
+                .setContentText(
+                    if (Locale.getDefault().language.startsWith("zh")) {
+                        "当前节点已更改（解锁查看详情）"
+                    } else {
+                        "Selected profile changed (unlock for details)"
+                    },
+                )
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .build()
+            val notification = NotificationCompat.Builder(context, YuyNotifications.CHANNEL_MISC)
+                .setSmallIcon(R.drawable.ic_stat_yuy)
+                .setContentTitle(notice.title)
+                .setContentText(notice.contentText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(notice.bigText))
+                .setAutoCancel(true)
+                .setContentIntent(contentIntent)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotification)
+                .build()
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.notify(notificationId, notification)
+        }.onFailure {
+            runCatching {
+                PersistentLog.append("WARN", "[SUB] selection fallback notification error: ${it.javaClass.simpleName}")
+            }
+        }
+    }
 }

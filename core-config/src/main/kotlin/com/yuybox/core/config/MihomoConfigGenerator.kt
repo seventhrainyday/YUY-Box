@@ -42,6 +42,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
     // 1.0.16：bypassLan 收窄为 RFC1918 + 链路本地（169.254/16），不再把 0/8、127/8、CGNAT、
     // 文档/组播等整段直连；FakeIP 段 198.18.0.0/15 单独由安全 REJECT 规则处理（绝不 DIRECT）。
     // 1.0.16 #8：私网段定义与 sing-box / Xray 共用 [LanBypassRules] 同一常量（RFC1918 + 链路本地）。
+    // 1.0.16 追加审计：IPv6 ULA fc00::/7 覆盖 Mihomo FakeIP 池 fc00::/18，但 FakeIP 段 REJECT 规则
+    // 恒排在 bypassLan 之前（见 buildRouteRules），假 IP 先被拒，不会落入这里的 DIRECT；
+    // Xray 排在 FakeIP 之前的私有 IP:53 直连旁路改用 [LanBypassRules.dnsBypassRanges] 排除 FakeIP 段。
     private val BYPASS_LAN_IPV4: List<String> get() = LanBypassRules.IPV4
     // IPv6 对应 ULA + 链路本地；不直连 ::1/ff00::/8 等其余段。
     private val BYPASS_LAN_IPV6: List<String> get() = LanBypassRules.IPV6
@@ -120,12 +123,10 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 "在 TUN 设置里改回常用值 9000 或 1500",
             )
         }
-        if (settings.lanShareEnabled && !settings.localMixedEnabled) {
-            warn(
-                "LAN_SHARE_NO_INBOUND", "settings.lanShareEnabled",
-                "局域网共享已开启但本地混合入站已关闭，Mihomo 不会监听任何局域网端口",
-                "开启本地入站或关闭局域网共享",
-            )
+        // 1.0.16 #4：lanShare 开启但 localMixed 关闭 → 不会写 mixed-port/allow-lan（无本地监听），
+        // 三核统一 WARN、不阻断。EngineCapabilities.validate 已给同一份，按 code 去重后再补。
+        EngineCapabilities.lanShareNoInboundWarning(settings)?.let { msg ->
+            if (warnings.none { it.code == msg.code }) warn(msg.code, msg.path, msg.message, msg.hint)
         }
         var selectedProfile: ProxyProfile? = null
         var selectedGroup: ProxyGroup? = null

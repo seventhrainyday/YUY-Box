@@ -450,6 +450,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | NF-1016 | 通知权限关闭时健康告警替代提示 | 系统关闭 App 通知（或禁用 Alerts 渠道）后触发一次健康检查切换/失败告警：不出现“已投递”日志；主页出现应用内横幅（含标题+告警正文）可“知道了”关闭；日志 WARN 记 `fallback=in-app banner`；重新授权后恢复通知 | 待用户真机验收 |
 | SEM-1016 | 模式语义与规则顺序 | RULE 模式下用户规则（如“私有 IP/国内域名→代理”）先于 bypassLan/bypassCn 命中；GLOBAL/DIRECT 不生成用户规则/bypassLan/bypassCn（有 `RULES_IGNORED_ROUTE_MODE` 警告）；三核 final 与 FakeIP 段兜底符合 README「模式语义矩阵与规则顺序语义」；真机日志核对 | 待用户真机验收 |
 | UP2-1016 | 1.0.15→1.0.16 覆盖安装 | 同签名覆盖安装 v1.0.16（构建后由主代理提供 APK/Release 链接），数据/节点/设置/累计流量保留、可连接 | 待用户真机验收 |
+| STOP-1016 | 守卫停止确认 + 手动停止后开机自连失效 | 运行中手动断开后：日志有 `[guard] stop confirmed (user-stop)` 或 `stopService returned false but guard verified gone`；不出现 STOPPED 但网络仍被守卫黑洞阻断；再开机/后台刷新不会自动恢复连接（日志 `user-stop marker present`），必须手动点连接才恢复；设置页「开机自动连接」文案注明手动停止后需手动连接。若守卫停止未确认（`stop not confirmed`），状态必须是 FAILED 而不是 STARTED/STOPPED | 待用户真机验收 |
 
 #### 3.18.1 A–G 线重点步骤（10 条，日志关键字）
 

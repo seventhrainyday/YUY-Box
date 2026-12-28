@@ -8,6 +8,8 @@ import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLogLevel
 import com.yuybox.app.engine.EngineSession
 import com.yuybox.app.engine.HostInterface
+import com.yuybox.app.engine.mihomo.ListenVerifyPath
+import com.yuybox.app.engine.mihomo.ListenVerifyResult
 import com.yuybox.app.engine.HostNetwork
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.SocketOwner
@@ -119,7 +121,7 @@ class XrayEngineTest {
     }
 
     private fun session(
-        settings: AppSettings = AppSettings(),
+        settings: AppSettings = AppSettings(localMixedEnabled = false),
         config: String = CONFIG_WITH_STATS,
         workingDir: String = "/files",
     ): EngineSession = EngineSession(
@@ -149,6 +151,7 @@ class XrayEngineTest {
         val host = FakeHost()
         val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
         val settings = AppSettings(
+            localMixedEnabled = false,
             ipv6Mode = Ipv6Mode.ENABLED,
             perAppVpnEnabled = true,
             perAppVpnMode = PerAppVpnMode.ALLOWLIST,
@@ -189,7 +192,7 @@ class XrayEngineTest {
         val bridge = FakeBridge()
         val host = FakeHost()
         val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
-        engine.start(session(settings = AppSettings(serviceMode = ServiceMode.PROXY_ONLY)), host)
+        engine.start(session(settings = AppSettings(serviceMode = ServiceMode.PROXY_ONLY, localMixedEnabled = false)), host)
 
         assertEquals(0, host.openCount)
         assertNull(host.lastRequest)
@@ -714,9 +717,16 @@ class XrayEngineTest {
                 seenTimeout = timeoutMs
                 37
             },
+            localMixedProbe = localMixedOkProbe,
         )
         val testUrl = "https://www.gstatic.com/generate_204"
-        engine.start(session(settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080)), host)
+        engine.start(
+            session(
+                settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080),
+                config = CONFIG_WITH_LOCAL_MIXED,
+            ),
+            host,
+        )
         try {
             engine.urlTest("p_a", url = testUrl, timeoutMs = 1500)
             val event = withTimeout(2_000) { engine.events.filterIsInstance<EngineEvent.Delays>().first() }
@@ -771,9 +781,16 @@ class XrayEngineTest {
             bridge = FakeBridge(),
             pollIntervalMs = 60_000L,
             appUrlTester = XrayAppUrlTester { _, _, _ -> throw java.io.IOException("测速地址返回 HTTP 500") },
+            localMixedProbe = localMixedOkProbe,
         )
         val host = FakeHost()
-        engine.start(session(), host)
+        engine.start(
+            session(
+                settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080),
+                config = CONFIG_WITH_LOCAL_MIXED,
+            ),
+            host,
+        )
         try {
             val thrown = runCatching { engine.urlTest("p_a") }.exceptionOrNull()
             assertTrue(thrown is EngineException)
@@ -986,8 +1003,11 @@ class XrayEngineTest {
     fun localMixedPostcheckFailureInReloadStopsNewKernelAndKeepsHostForOldConfigRestore() = runBlocking {
         val bridge = FakeBridge()
         val host = FakeHost()
-        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
-        val old = session(settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080))
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L, localMixedProbe = localMixedOkProbe)
+        val old = session(
+            settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080),
+            config = CONFIG_WITH_LOCAL_MIXED,
+        )
         engine.start(old, host)
         assertEquals(1, bridge.startCalls.size)
         assertEquals(0, bridge.stopCalls)
@@ -1017,8 +1037,41 @@ class XrayEngineTest {
         assertFalse(host.active)
     }
 
+    @Test
+    fun localMixedEnabledButConfigMissingInboundFailsInsteadOfSkipping() = runBlocking {
+        // 1.0.16 #5c：配置里没有本地 mixed 入站（旧实现用 config.contains(port) 跳过后验 → 假成功）。
+        // 即使端口数字作为子串出现在配置别处，也必须判失败并关闭已启动的原生内核。
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L, localMixedProbe = localMixedOkProbe)
+        val missingInbound = session(
+            settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080),
+            config = """{"stats":{},"note":"timeout=12080 and port 2080"}""",
+        )
+        val thrown = runCatching { engine.start(missingInbound, host) }.exceptionOrNull()
+        assertTrue("缺失本地入站必须报失败而不是跳过：$thrown", thrown is IllegalStateException)
+        assertTrue(thrown!!.message.orEmpty().contains("本地入站配置缺失"))
+        assertEquals("后验失败必须关闭原生内核", 1, bridge.stopCalls)
+        assertEquals("TUN 必须关闭", 1, host.closeCount)
+        assertFalse(host.active)
+    }
+
+    /** 1.0.16 #5c：本地入站后验用的注入探测（不依赖真实 /proc 与端口）。 */
+    private val localMixedOkProbe: (Int, Boolean, Long) -> ListenVerifyResult = { _, _, _ ->
+        ListenVerifyResult(
+            ok = true,
+            path = ListenVerifyPath.PROC_OWNED,
+            detail = "injected ok",
+            wildcardVerified = true,
+        )
+    }
+
     companion object {
         private const val CONFIG_WITH_STATS =
             """{"stats":{},"policy":{"system":{"statsOutboundUplink":true,"statsOutboundDownlink":true}}}"""
+
+        /** 1.0.16 #5c：结构化声明了 2080 本地 mixed 入站的 Xray 配置。 */
+        private const val CONFIG_WITH_LOCAL_MIXED =
+            """{"inbounds":[{"tag":"mixed-in","protocol":"mixed","listen":"127.0.0.1","port":2080}],"stats":{},"policy":{"system":{"statsOutboundUplink":true,"statsOutboundDownlink":true}}}"""
     }
 }

@@ -192,14 +192,22 @@ class MihomoEngineTest {
         }
     }
 
-    private fun sampleSession(workingDir: String, config: String = "mode: rule\nrules:\n  - MATCH,p_exit\n"): EngineSession =
+    /**
+     * 1.0.16 #5c：普通样本关闭本地入站（默认配置不含 mixed-port，开启本地入站会按“配置缺失”
+     * 直接后验失败）。本地入站后验相关测试显式传 localMixedEnabled=true + 带 mixed-port 的配置。
+     */
+    private fun sampleSession(
+        workingDir: String,
+        config: String = "mode: rule\nrules:\n  - MATCH,p_exit\n",
+        settings: AppSettings = AppSettings(localMixedEnabled = false),
+    ): EngineSession =
         EngineSession(
             engine = KernelEngine.MIHOMO,
             config = config,
             format = ConfigFormat.MIHOMO_YAML,
             configPath = "$workingDir/config.yaml",
             workingDir = workingDir,
-            settings = AppSettings(),
+            settings = settings,
             profileTags = mapOf("p" to "p_exit"),
             tagProfiles = mapOf("p_exit" to "p"),
             finalTag = "p_exit",
@@ -1092,7 +1100,7 @@ class MihomoEngineTest {
             ),
         )
         val workingDir = Files.createTempDirectory("mihomo-lan-listener-ok").toFile().absolutePath
-        val old = sampleSession(workingDir, localMixedConfig)
+        val old = sampleSession(workingDir, localMixedConfig, AppSettings(localMixedEnabled = true))
         try {
             engine.start(old, host)
             val lanSession = old.copy(
@@ -1141,7 +1149,7 @@ class MihomoEngineTest {
             ),
         )
         val workingDir = Files.createTempDirectory("mihomo-lan-proc-unreadable").toFile().absolutePath
-        val old = sampleSession(workingDir, localMixedConfig)
+        val old = sampleSession(workingDir, localMixedConfig, AppSettings(localMixedEnabled = true))
         try {
             engine.start(old, host)
             val lanSession = old.copy(
@@ -1182,7 +1190,7 @@ class MihomoEngineTest {
             ),
         )
         val workingDir = Files.createTempDirectory("mihomo-lan-listener-missing").toFile().absolutePath
-        val old = sampleSession(workingDir, localMixedConfig)
+        val old = sampleSession(workingDir, localMixedConfig, AppSettings(localMixedEnabled = true))
         try {
             engine.start(old, host)
             val lanSession = old.copy(
@@ -1213,5 +1221,69 @@ class MihomoEngineTest {
         } finally {
             runCatching { engine.stop() }
         }
+    }
+
+    // ===================== 1.0.16 #5c：配置缺本地入站不得跳过 =====================
+
+    @Test
+    fun startAndReloadFailWhenLocalMixedEnabledButConfigDeclaresNoSuchInbound() = runBlocking {
+        // 旧实现 configuredLocalPort(config) 为 null 就 return 跳过后验 → 配置 bug 时仍报已连接。
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(
+            bridge = bridge,
+            connectionsPollMs = 60_000,
+            proxiesPollMs = 60_000,
+            random = SecureRandom(),
+            listenVerifier = verifierWith(
+                mapOf(
+                    "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "0100007F", 2080, state = "0A", uid = 10123, inode = 71)),
+                    "/proc/net/tcp6" to listOf(procTcpHeader),
+                    "/proc/net/udp" to listOf(procTcpHeader),
+                    "/proc/net/udp6" to listOf(procTcpHeader),
+                ),
+                selfUid = 10123,
+            ),
+        )
+        val workingDir = Files.createTempDirectory("mihomo-local-missing-inbound").toFile().absolutePath
+        val old = sampleSession(workingDir, localMixedConfig, AppSettings(localMixedEnabled = true))
+        try {
+            engine.start(old, host)
+            // mixed-port 被删掉（也顺带覆盖“端口数字只是子串”的旧误判：notes 里出现 2080）。
+            val missing = old.copy(config = "mode: rule\nrules:\n  - MATCH,p_exit\n# note: 2080\n")
+            val error = runCatching { engine.reload(missing) }.exceptionOrNull()
+            val reloadException = error as? com.yuybox.app.engine.EngineReloadException
+            assertNotNull("配置缺本地 mixed 入站必须失败而不是跳过：$error", reloadException)
+            val failed = reloadException!!
+            assertTrue(failed.oldConfigRestored)
+            assertTrue(
+                failed.message.orEmpty().contains("未声明本地 mixed 入站"),
+            )
+            // 1 初始启动 + 1 失败的新配置启动 + 1 旧配置恢复启动
+            assertEquals(3, bridge.startCalls.size)
+            assertEquals(old.config, bridge.startCalls[2].configYaml)
+        } finally {
+            runCatching { engine.stop() }
+        }
+
+        // 端口不一致（配置声明 2081，设置要求 2080）同样判失败。
+        val bridge2 = FakeBridge()
+        val host2 = FakeHost()
+        val engine2 = MihomoEngine(
+            bridge = bridge2,
+            connectionsPollMs = 60_000,
+            proxiesPollMs = 60_000,
+            random = SecureRandom(),
+            listenVerifier = verifierWith(emptyMap()),
+        )
+        val mismatch = sampleSession(
+            workingDir,
+            "mode: rule\nrules:\n  - MATCH,p_exit\nmixed-port: 2081\n",
+            AppSettings(localMixedEnabled = true, localSocksPort = 2080),
+        )
+        val startError = runCatching { engine2.start(mismatch, host2) }.exceptionOrNull()
+        assertNotNull("配置声明的本地端口与设置不一致必须失败：$startError", startError)
+        assertTrue(startError!!.message.orEmpty().contains("未声明本地 mixed 入站"))
+        assertTrue("后验失败必须停掉已启动的内核", bridge2.stopCalls.get() >= 1)
     }
 }

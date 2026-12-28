@@ -140,6 +140,11 @@ object XrayConfigGenerator : EngineConfigGenerator {
         fun warn(code: String, path: String, message: String, hint: String = "") {
             warnings += ConfigMessage(code, path, message, hint)
         }
+        // 1.0.16 #4：lanShare 开启但 localMixed 关闭 → 不会生成 mixed-in 入站（无本地监听），
+        // 三核统一 WARN、不阻断。EngineCapabilities.validate 已给同一份，按 code 去重后再补。
+        EngineCapabilities.lanShareNoInboundWarning(settings)?.let { msg ->
+            if (warnings.none { it.code == msg.code }) warn(msg.code, msg.path, msg.message, msg.hint)
+        }
 
         // E 矩阵对未被硬引用的不支持/失效节点给 PROFILE_SKIPPED：这些节点不应写入配置。
         val skippedIndices = warnings.filter { it.code == EngineCapabilities.CODE_PROFILE_SKIPPED }
@@ -237,7 +242,12 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     OutboundRefs.isProfile(ref) -> hardProfileIds += OutboundRefs.profileId(ref)
                     OutboundRefs.isGroup(ref) -> groupById[OutboundRefs.groupId(ref)]?.let {
                         if (it.type == GroupType.CHAIN) referencedChainIds += it.id
-                        addGroupMembersToHardRefs(it)
+                        // 1.0.16 追加审计：Xray 规则不能引用 SELECTOR 组（ruleSelectorGroupRef=UNSUPPORTED），
+                        // 该规则必然在规则级报 ERROR_UNSUPPORTED_GROUP；不能再把组员当硬引用，否则组员的
+                        // 字段/内核问题会以 profiles[N] 错误出现，把整份降级候选冲成 null（弹窗不可达）。
+                        val ruleSelectorUnsupported = it.type == GroupType.SELECTOR &&
+                            EngineCapabilities.ruleSelectorGroupRef(engine).status == CapabilityStatus.UNSUPPORTED
+                        if (!ruleSelectorUnsupported) addGroupMembersToHardRefs(it)
                     }
                 }
             }
@@ -536,22 +546,37 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
 
         val referencedGroupIds = HashSet<String>()
+        val ruleReferencedGroupIds = HashSet<String>()
         var observatoryProbeUrl: String? = null
         var observatoryProbeInterval: Int? = null
         if (isRule) {
             rules.filter { it.enabled }.forEach { rule ->
-                if (OutboundRefs.isGroup(rule.outbound)) referencedGroupIds += OutboundRefs.groupId(rule.outbound)
+                if (OutboundRefs.isGroup(rule.outbound)) {
+                    referencedGroupIds += OutboundRefs.groupId(rule.outbound)
+                    ruleReferencedGroupIds += OutboundRefs.groupId(rule.outbound)
+                }
             }
         }
         selectedGroup?.let { referencedGroupIds += it.id }
+        // 1.0.16 追加审计：仅被「当前内核不支持规则引用的 SELECTOR 组」的规则引用（且未被选为最终出站）的组，
+        // 其组级错误（空组/参数）只是规则级 UNSUPPORTED_GROUP 的连带结果，不能再当阻断错误（会挡住降级弹窗）。
+        fun ruleOnlyUnsupportedSelectorGroup(group: ProxyGroup): Boolean =
+            group.type == GroupType.SELECTOR &&
+                group.id in ruleReferencedGroupIds &&
+                group.id != selectedGroup?.id &&
+                EngineCapabilities.ruleSelectorGroupRef(engine).status == CapabilityStatus.UNSUPPORTED
         for (group in groups) {
             if (group.type == GroupType.FOLDER || group.type == GroupType.CHAIN) continue
             val members = groupMembers(group)
             val tags = members.mapNotNull { profileTagOrNull(it.id) }.distinct()
             val referenced = group.id in referencedGroupIds
+            val ruleOnlyUnsupported = ruleOnlyUnsupportedSelectorGroup(group)
             if (tags.isEmpty()) {
-                if (referenced) err("EMPTY_GROUP", "groups[${groupIndex[group.id]}].members", "分组「${group.name}」没有可用的 Xray 节点", "向分组添加可用节点或修改规则/选中项")
-                else warn("EMPTY_GROUP_SKIPPED", "groups[${groupIndex[group.id]}]", "分组「${group.name}」没有可用节点，已跳过")
+                if (referenced && !ruleOnlyUnsupported) {
+                    err("EMPTY_GROUP", "groups[${groupIndex[group.id]}].members", "分组「${group.name}」没有可用的 Xray 节点", "向分组添加可用节点或修改规则/选中项")
+                } else {
+                    warn("EMPTY_GROUP_SKIPPED", "groups[${groupIndex[group.id]}]", "分组「${group.name}」没有可用节点，已跳过")
+                }
                 continue
             }
             val paramProblems = GroupParamRules.validate(group)
@@ -559,7 +584,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 // 参数问题全量报告（与 sing-box / Mihomo 同文案）：被引用是 error，未引用是 warning 并跳过该组。
                 for (problem in paramProblems) {
                     val at = "groups[${groupIndex[group.id]}].${problem.field}"
-                    if (referenced) {
+                    if (referenced && !ruleOnlyUnsupported) {
                         err("INVALID_FIELD", at, problem.message, problem.hint)
                     } else {
                         warn("GROUP_PARAM_INVALID", at, problem.message + GroupParamRules.UNREFERENCED_NOTE, problem.hint)
@@ -1066,10 +1091,24 @@ object XrayConfigGenerator : EngineConfigGenerator {
         routeRules += ruleObj({
             putJsonArray("inboundTag") { add(JsonPrimitive("dns-direct")) }
         }, outboundTag = "direct", balancerTag = null)
+        // FakeIP 地址段兜底（FakeIP 开/关、直连/规则/全局都生效）：FakeIP 开启时若 sniffing 未能还原
+        // 域名（记录缺失/跨内核残留），或 FakeIP 关闭/直连模式下客户端仍缓存旧假 IP，一律 blackhole，
+        // 绝不把 198.18/fc00::/18/2001:2 假 IP 发给节点或直连。
+        // 1.0.16 追加审计：FakeIP 兜底必须排在 DNS 劫持与私有 IP:53 直连旁路之前——假 IP 的 53 查询
+        // 同样要先命中 blackhole，不能被后面的直连旁路/DNS 劫持吞掉。
+        routeRules += ruleObj({
+            putJsonArray("ip") {
+                add(JsonPrimitive("198.18.0.0/15"))
+                add(JsonPrimitive("fc00::/18"))
+                if (settings.ipv6Mode != Ipv6Mode.DISABLED) add(JsonPrimitive("2001:2::/48"))
+            }
+        }, outboundTag = "block", balancerTag = null)
         // hijack-dns 收窄范围：发往局域网路由器/私有 IP 的 53 查询不劫持，直接直连（在 port 53 劫持之前）。
-        // 1.0.16 #8：私网段与 bypassLan 共用 [LanBypassRules]（RFC1918 + 链路本地），本身已不含
-        // FakeIP 段（198.18.0.0/15、fc00::/7 含 fc00::/18），不会提前把假 IP 放行直连。
-        val privateDnsBypassIps = LanBypassRules.ranges(settings.ipv6Mode != Ipv6Mode.DISABLED)
+        // 1.0.16 #8：私网段与 bypassLan 共用 [LanBypassRules]（RFC1918 + 链路本地）。
+        // 1.0.16 追加审计：[LanBypassRules.ranges] 的 fc00::/7 覆盖 FakeIP fc00::/18，不能直接用在这条
+        // 排在 FakeIP block 之前的直连旁路上；改用 [LanBypassRules.dnsBypassRanges]（挖掉 198.18.0.0/15、
+        // fc00::/18、2001:2::/48），并让本规则位于 FakeIP block 之后，双保险确保假 IP 兜底先命中。
+        val privateDnsBypassIps = LanBypassRules.dnsBypassRanges(settings.ipv6Mode != Ipv6Mode.DISABLED)
         routeRules += ruleObj({
             putJsonArray("ip") { privateDnsBypassIps.forEach { add(JsonPrimitive(it)) } }
             put("port", "53")
@@ -1080,16 +1119,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
             put("port", "53")
             put("outboundTag", "dns")
         }
-        // FakeIP 地址段兜底（FakeIP 开/关、直连/规则/全局都生效）：FakeIP 开启时若 sniffing 未能还原
-        // 域名（记录缺失/跨内核残留），或 FakeIP 关闭/直连模式下客户端仍缓存旧假 IP，一律 blackhole，
-        // 绝不把 198.18/fc00::/18/2001:2 假 IP 发给节点或直连。
-        routeRules += ruleObj({
-            putJsonArray("ip") {
-                add(JsonPrimitive("198.18.0.0/15"))
-                add(JsonPrimitive("fc00::/18"))
-                if (settings.ipv6Mode != Ipv6Mode.DISABLED) add(JsonPrimitive("2001:2::/48"))
-            }
-        }, outboundTag = "block", balancerTag = null)
         // 局域网域名三内核常驻过滤（三种模式都生成）：.lan/.local/.home.arpa/.internal/localhost 直连。
         routeRules += ruleObj({
             putJsonArray("domain") {
@@ -1154,11 +1183,15 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     } else if (group.type == GroupType.SELECTOR &&
                         EngineCapabilities.ruleSelectorGroupRef(engine).status == CapabilityStatus.UNSUPPORTED
                     ) {
-                        err(
-                            EngineCapabilities.CODE_UNSUPPORTED_GROUP, "$path.outbound",
-                            "规则不能引用选择器分组「${group.name}」：${EngineCapabilities.ruleSelectorGroupRef(engine).detail}",
-                            "把规则固定到具体节点，或切换内核",
-                        )
+                        // 1.0.16 追加审计：校验器已在同一 rules[N].outbound 报同一根因（ERROR_UNSUPPORTED_GROUP），
+                        // 不再追加第二条（错误去重：同一原因多条不重复）。
+                        if (errors.none { it.code == EngineCapabilities.CODE_UNSUPPORTED_GROUP && it.path == "$path.outbound" }) {
+                            err(
+                                EngineCapabilities.CODE_UNSUPPORTED_GROUP, "$path.outbound",
+                                "规则不能引用选择器分组「${group.name}」：${EngineCapabilities.ruleSelectorGroupRef(engine).detail}",
+                                "把规则固定到具体节点，或切换内核",
+                            )
+                        }
                         null
                     } else {
                         val tag = groupTags[id]
@@ -1601,7 +1634,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         }
 
         if (errors.isNotEmpty()) {
-            return EngineConfigResult.Failure(engine, errors.distinct())
+            return EngineConfigResult.Failure(engine, dedupeErrors(errors))
         }
         if (finalTag.isBlank()) {
             return EngineConfigResult.Failure(
@@ -1634,6 +1667,26 @@ object XrayConfigGenerator : EngineConfigGenerator {
             if (decoded.size != 32 && decoded.size != 1184) return false
         }
         return true
+    }
+
+    /**
+     * 1.0.16 追加审计：错误去重（同一原因多条不重复）。
+     *
+     * 校验器与生成器对同一根因各自报错时（同 code + 同 path，消息相同或互为包含），只保留首条；
+     * 典型如 Xray 规则引用 SELECTOR 组：校验器与生成器都定位 rules[N].outbound。
+     */
+    private fun dedupeErrors(errors: List<ConfigMessage>): List<ConfigMessage> {
+        val out = ArrayList<ConfigMessage>()
+        for (error in errors) {
+            val duplicate = out.any { kept ->
+                kept.code == error.code && kept.path == error.path &&
+                    (kept.message == error.message ||
+                        kept.message.contains(error.message) ||
+                        error.message.contains(kept.message))
+            }
+            if (!duplicate) out += error
+        }
+        return out
     }
 
 }

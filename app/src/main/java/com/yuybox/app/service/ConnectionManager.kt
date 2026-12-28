@@ -435,6 +435,16 @@ object ConnectionManager {
         reload: Boolean = false,
         userInitiated: Boolean = true,
     ) {
+        // 1.0.16 第二轮追加审计：非用户发起的新连接（如开机自连/后台）在 user-stop 后直接拒绝，
+        // 不再发送 ACTION_START，也不把状态置 STARTING（「手动停止后开机自连失效」）。
+        if (!reload && !userInitiated && ProcessRestart.hasUserStopMarker(app)) {
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] startService refused: user-stop marker present (non-user start must not resurrect connection)",
+            )
+            ServiceState.status.value = ConnectionStatus.STOPPED
+            return
+        }
         persistActive(app, outcome)
         // 会话元数据（engine/version/tags/profileName）由服务在引擎启动/热重载成功后才提交，
         // 失败时由服务回滚到旧会话；这里只负责磁盘落盘与发动作。
@@ -442,8 +452,8 @@ object ConnectionManager {
         if (!reload) {
             ServiceState.status.value = ConnectionStatus.STARTING
             ServiceState.error.value = null
-            // 1.0.16 追加审计：显式用户发起的新连接才清除 user-stop（等待服务端排队门控通过）。
-            if (userInitiated) runCatching { ProcessRestart.clearUserStopMarker(app) }
+            // 1.0.16 第二轮追加审计：不在 UI/发送侧提前清 user-stop——必须在服务 ACTION_START(userInitiated)
+            // 入口内先清再处理 START（见 YuyVpnService.onStartCommand）；提前清会让迟到的非用户 START 复活连接。
         }
         // 兜底：本进程已加载其它内核时，启动服务前必须重启进程（同进程多 Go runtime 会崩溃）。
         if (EngineRegistry.requiresProcessRestart(outcome.engine)) {
@@ -453,6 +463,7 @@ object ConnectionManager {
                 wasConnected = true,
                 vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
                 targetEngine = outcome.engine.wire,
+                userInitiated = userInitiated,
                 onFailure = { msg ->
                     ServiceState.status.value = ConnectionStatus.FAILED
                     ServiceState.error.value = "切内核失败：$msg"

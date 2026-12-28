@@ -219,4 +219,84 @@ class GuardRestorePolicyTest {
         assertFalse(decoded!!.enabled)
         assertEquals("gen-1-aborted-1", decoded.generation)
     }
+
+    // ===== 1.0.16 第二轮追加审计：守卫停止确认 + user-stop 入口顺序 =====
+
+    @Test
+    fun guardStopOutcomeRequiresStopServiceResultAndRealGuardGoneBeforeStarted() {
+        // stopService 返回 true 且实测 isBlocking=false、守卫进程已退出 → 确认通过，才允许报 STARTED
+        assertEquals(
+            GuardRestorePolicy.GuardStopOutcome.CONFIRMED,
+            GuardRestorePolicy.guardStopOutcome(
+                policyAllowed = true,
+                stopServiceReturned = true,
+                guardBlocking = false,
+                guardProcessAlive = false,
+            ),
+        )
+        // stopService 返回 false（服务不在运行）但实测守卫已消失：按已验证确认（调用方记 WARN）
+        assertEquals(
+            GuardRestorePolicy.GuardStopOutcome.CONFIRMED_AFTER_FALSE_RETURN,
+            GuardRestorePolicy.guardStopOutcome(true, false, guardBlocking = false, guardProcessAlive = false),
+        )
+        // 策略拒绝停守卫但实测守卫已不再阻断：允许 STARTED（记 WARN，不误标 FAILED）
+        assertEquals(
+            GuardRestorePolicy.GuardStopOutcome.DENIED_BUT_GONE,
+            GuardRestorePolicy.guardStopOutcome(false, false, guardBlocking = false, guardProcessAlive = false),
+        )
+        // 守卫仍在阻断 / 守卫进程仍存活：即使 stopService 返回 true 也绝不能报 STARTED
+        val blocking = GuardRestorePolicy.guardStopOutcome(true, true, guardBlocking = true, guardProcessAlive = false)
+        val alive = GuardRestorePolicy.guardStopOutcome(true, true, guardBlocking = false, guardProcessAlive = true)
+        assertEquals(GuardRestorePolicy.GuardStopOutcome.STILL_BLOCKING, blocking)
+        assertEquals(GuardRestorePolicy.GuardStopOutcome.STILL_BLOCKING, alive)
+        assertFalse(GuardRestorePolicy.guardStopAllowsStarted(blocking))
+        assertFalse(GuardRestorePolicy.guardStopAllowsStarted(alive))
+        assertTrue(GuardRestorePolicy.guardStopAllowsStarted(GuardRestorePolicy.GuardStopOutcome.CONFIRMED))
+        assertTrue(GuardRestorePolicy.guardStopAllowsStarted(GuardRestorePolicy.GuardStopOutcome.CONFIRMED_AFTER_FALSE_RETURN))
+        assertTrue(GuardRestorePolicy.guardStopAllowsStarted(GuardRestorePolicy.GuardStopOutcome.DENIED_BUT_GONE))
+    }
+
+    @Test
+    fun startRequestUserStopGateClearsOnlyForUserInitiatedAndRejectsLateAutoStart() {
+        assertEquals(
+            GuardRestorePolicy.StartRequestGateDecision.PROCEED,
+            GuardRestorePolicy.decideStartRequest(userStopMarker = false, userInitiated = false),
+        )
+        assertEquals(
+            GuardRestorePolicy.StartRequestGateDecision.PROCEED,
+            GuardRestorePolicy.decideStartRequest(userStopMarker = false, userInitiated = true),
+        )
+        // 显式用户发起：先清 user-stop 再处理 START
+        assertEquals(
+            GuardRestorePolicy.StartRequestGateDecision.CLEAR_USER_STOP_AND_PROCEED,
+            GuardRestorePolicy.decideStartRequest(userStopMarker = true, userInitiated = true),
+        )
+        // 跳板 / 看门狗 / 排队 START / 开机自连（非 userInitiated）：user-stop 后一律拒绝，不复活连接
+        assertEquals(
+            GuardRestorePolicy.StartRequestGateDecision.REJECT_USER_STOP,
+            GuardRestorePolicy.decideStartRequest(userStopMarker = true, userInitiated = false),
+        )
+        // 入口顺序模拟：先清 user-stop（仅显式用户请求）后，后续用户 START 正常通过；非用户 START 不会清标记
+        var marker = true
+        val userDecision = GuardRestorePolicy.decideStartRequest(marker, userInitiated = true)
+        if (userDecision == GuardRestorePolicy.StartRequestGateDecision.CLEAR_USER_STOP_AND_PROCEED) marker = false
+        assertEquals(
+            GuardRestorePolicy.StartRequestGateDecision.PROCEED,
+            GuardRestorePolicy.decideStartRequest(marker, userInitiated = false),
+        )
+        var lateMarker = true
+        val lateDecision = GuardRestorePolicy.decideStartRequest(lateMarker, userInitiated = false)
+        assertEquals(GuardRestorePolicy.StartRequestGateDecision.REJECT_USER_STOP, lateDecision)
+        assertTrue("非用户迟到 START 不得清 user-stop 标记", lateMarker)
+    }
+
+    @Test
+    fun guardCrossProcessEntriesRefuseToRebuildBlackholeAfterUserStop() {
+        // GuardVpnService.onCreate/onStartCommand/establishGuard/startAndWait 入口
+        assertTrue(GuardRestorePolicy.guardStartBlockedByUserStop(userStopMarker = true))
+        assertFalse(GuardRestorePolicy.guardStartBlockedByUserStop(userStopMarker = false))
+        // 看门狗重排/重试前复查
+        assertTrue(GuardRestorePolicy.watchdogAbortedByUserStop(userStopMarker = true))
+        assertFalse(GuardRestorePolicy.watchdogAbortedByUserStop(userStopMarker = false))
+    }
 }

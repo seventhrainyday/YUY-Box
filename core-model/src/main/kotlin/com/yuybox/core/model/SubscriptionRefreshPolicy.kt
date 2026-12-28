@@ -75,13 +75,17 @@ object SubscriptionRefreshPolicy {
      *   tags、engineOverride、groupId（远端没有分组时）、sortOrder、createdAt、subscriptionId/source；
      * - 远端优先：type/server/port/fields/unsupportedReason；
      * - detour：远端有则用远端（已按新 id 重映射），否则保留本地并随 [idMap] 迁移目标 id；
-     *   detour 目标已不在新节点集合内时清空（由调用方在事务内按 removed 清理并报告）。
+     *   1.0.16 #5a：只有目标确实是本次订阅**被删掉的旧节点**（[removedIds]）才清空；
+     *   指向手动节点 / 其他订阅（既不在 [newIds] 也不在 [removedIds]）的 detour 不属于本订阅管辖，
+     *   订阅刷新绝不得清除或改写。
      */
     fun mergeLocalCustomization(
         remote: ProxyProfile,
         old: ProxyProfile?,
         idMap: Map<String, String> = emptyMap(),
         newIds: Set<String> = emptySet(),
+        /** 本次刷新中从该订阅消失的旧节点 id（真正被删除的目标，才允许清除 detour）。 */
+        removedIds: Set<String> = emptySet(),
     ): ProxyProfile {
         if (old == null) return remote
         val oldDetour = old.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
@@ -89,8 +93,10 @@ object SubscriptionRefreshPolicy {
         val detour = when {
             !remote.detourProfileId.isNullOrBlank() -> remote.detourProfileId
             remappedOldDetour == null -> null
-            newIds.isEmpty() || remappedOldDetour in newIds -> remappedOldDetour
-            else -> null
+            remappedOldDetour in newIds -> remappedOldDetour
+            remappedOldDetour in removedIds -> null
+            // 1.0.16 #5a：指向手动节点/其他订阅（或任何非本订阅节点）→ 原样保留，不得被订阅刷新清掉。
+            else -> remappedOldDetour
         }
         return remote.copy(
             name = old.name.ifBlank { remote.name },

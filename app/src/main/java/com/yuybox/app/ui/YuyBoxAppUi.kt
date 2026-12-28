@@ -168,6 +168,7 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
         ui.ruleDegradePrompt?.let { prompt ->
             RuleDegradeDialog(
                 prompt = prompt,
+                locked = ui.locked,
                 onSkipOnce = { viewModel.skipUnsupportedRulesOnce() },
                 onDisable = { viewModel.disableUnsupportedRules() },
                 onCancel = { viewModel.cancelRuleDegrade() },
@@ -183,6 +184,7 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
 @Composable
 private fun RuleDegradeDialog(
     prompt: com.yuybox.app.ui.state.RuleDegradePrompt,
+    locked: Boolean,
     onSkipOnce: () -> Unit,
     onDisable: () -> Unit,
     onCancel: () -> Unit,
@@ -207,6 +209,17 @@ private fun RuleDegradeDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (locked) {
+                    // 1.0.16 追加审计：应用锁定时降级弹窗不许绕过锁（禁用跳过本次/自动禁用，只允许取消/保持阻断）。
+                    Text(
+                        tr(
+                            "应用已锁定：解锁后才能选择「跳过本次」或「自动禁用」；现在只能取消并保持阻断。",
+                            "App is locked: unlock before skipping or disabling rules; only Cancel (keep blocked) is available now.",
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 Spacer(Modifier.height(6.dp))
                 prompt.items.forEach { item ->
                     Text(
@@ -224,10 +237,10 @@ private fun RuleDegradeDialog(
         },
         confirmButton = {
             Column(horizontalAlignment = Alignment.End) {
-                TextButton(onClick = onSkipOnce) {
+                TextButton(onClick = onSkipOnce, enabled = !locked) {
                     Text(tr("跳过这些规则（仅本次）", "Skip these rules (this time)"))
                 }
-                TextButton(onClick = onDisable) {
+                TextButton(onClick = onDisable, enabled = !locked) {
                     Text(tr("自动禁用这些规则", "Disable these rules"))
                 }
             }
@@ -569,7 +582,10 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
                             connected || status == ConnectionStatus.STARTING ->
                                 currentLabel
                             status == ConnectionStatus.FAILED -> ui.serviceError ?: tr("查看错误详情", "See error")
-                            else -> tr("点击右侧按钮连接", "Tap the button to connect")
+                            else -> tr(
+                                "点击右侧按钮连接（手动停止后不会自动重连）",
+                                "Tap to connect (manual stop disables auto-reconnect)",
+                            )
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant,

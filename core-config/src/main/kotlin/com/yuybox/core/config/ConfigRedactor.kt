@@ -21,10 +21,10 @@ object ConfigRedactor {
         "pre_shared_key", "public_key", "peer_public_key",
         "auth", "auth_str", "token", "secret", "authorization", "proxy-authorization",
         "cookie", "set-cookie", "plugin_opts", "api_key", "apikey", "access_token",
-        "refresh_token", "session", "session_id",
+        "refresh_token", "session", "session_id", "authentication",
     )
     private val SENSITIVE_HEADER_KEYS = setOf(
-        "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
+        "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "authentication",
     )
 
     fun redactJson(json: String): String {
@@ -51,6 +51,9 @@ object ConfigRedactor {
                         parentKey == "headers" || parentKey == "extra_headers" ->
                             if (lower in SENSITIVE_HEADER_KEYS) out[key] = JsonPrimitive("***")
                             else out[key] = redactElement(value, lower)
+                        // 1.0.16 #4：Mihomo/Clash 入站的 authentication 是 `user:pass` 列表（可来自订阅/手写配置），
+                        // 逐项打码但保留列表结构，避免整段凭据出现在预览/导出里。
+                        lower == "authentication" -> out[key] = redactAuthenticationValue(value)
                         lower in SENSITIVE_KEYS -> out[key] = JsonPrimitive("***")
                         else -> out[key] = redactElement(value, lower)
                     }
@@ -60,6 +63,11 @@ object ConfigRedactor {
             is JsonArray -> JsonArray(element.map { redactElement(it, parentKey) })
             else -> element
         }
+    }
+
+    private fun redactAuthenticationValue(value: JsonElement): JsonElement = when (value) {
+        is JsonArray -> JsonArray(value.map { JsonPrimitive("***") })
+        else -> JsonPrimitive("***")
     }
 
     private val UUID_REGEX =
@@ -94,6 +102,20 @@ object ConfigRedactor {
     // 避免把 "Basic authentication needed" 这类普通英文误伤成 `Basic ***`。
     private val BASIC_REGEX = Regex("""(?i:\bbasic)\s+([A-Za-z0-9._~+/=-]{8,})""")
     private val LONG_BLOB_REGEX = Regex("""[A-Za-z0-9+/=_-]{64,}""")
+    // 1.0.16 #4：Mihomo/Clash 的 `authentication` 字段（`user:pass` 列表）脱敏：
+    // - 内联形式：`authentication: ["user:pass"]`、JSON `"authentication": ["u:p"]`、`authentication = "u:p"`；
+    // - 日志行：`authentication=user:pass`；
+    // - 键名可带引号，内联数组/对象可跨行（`[^\]]*` 允许换行）。
+    private val AUTH_INLINE_REGEX = Regex(
+        """(?i)(["']?\bauthentication\b["']?[ \t]*[:=][ \t]*)(\[[^\]]*]|\{[^}\r\n]*}|-[ \t]*[^\r\n]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n]+)""",
+    )
+    // YAML 块列表形式（Mihomo 生成器实际输出的形态）：
+    //   authentication:
+    //     - "user:pass"
+    private val AUTH_YAML_BLOCK_REGEX = Regex(
+        """(?mi)^([ \t]*["']?\bauthentication\b["']?[ \t]*:[ \t]*)(\r?\n)((?:[ \t]*-[ \t]*[^\r\n]*(?:\r?\n|$))+)""",
+    )
+    private val AUTH_YAML_ITEM_REGEX = Regex("""(?m)^([ \t]*-)[^\r\n]*""")
 
     // ANSI 控制序列：CSI（SGR 颜色 / 256 色 / 嵌套）、OSC（窗口标题 / 超链接）、
     // 其他 ESC 两字节序列，以及 8 位 CSI。只匹配带 ESC（或 8 位 CSI）的序列，
@@ -135,6 +157,21 @@ object ConfigRedactor {
             val looksLikeBase64 = token.any { it.isDigit() || it == '+' || it == '/' || it == '=' } ||
                 (token.any { it.isUpperCase() } && token.any { it.isLowerCase() })
             if (looksLikeBase64) "Basic ***" else m.value
+        }
+        // 1.0.16 #4：authentication 必须在 JSON/键值规则之前整体打码（原值 `user:pass` 里带冒号，
+        // 后面的冒号/键值规则会把 `user:pass` 切碎而漏出密码）。块列表与内联数组两种形态都覆盖。
+        out = AUTH_YAML_BLOCK_REGEX.replace(out) { m ->
+            val masked = AUTH_YAML_ITEM_REGEX.replace(m.groupValues[3]) { item -> item.groupValues[1] + " ***" }
+            m.groupValues[1] + m.groupValues[2] + masked
+        }
+        out = AUTH_INLINE_REGEX.replace(out) { m ->
+            val raw = m.groupValues[2]
+            val masked = when {
+                raw.startsWith("[") -> "[***]"
+                raw.startsWith("{") -> "{***}"
+                else -> "***"
+            }
+            m.groupValues[1] + masked
         }
         out = JSON_KV_REGEX.replace(out) { match ->
             val prefix = match.groupValues[1]

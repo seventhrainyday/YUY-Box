@@ -1230,6 +1230,33 @@ class ConfigGeneratorTest {
     }
 
     @Test
+    fun auditLanShareWithoutLocalMixedWarnsWithoutBlocking() {
+        // 1.0.16 #4：lanShare 开但 localMixed 关（无本地监听）→ 三核统一 WARN，不阻断；
+        // 也不能因为「没有账号密码」把整份配置拦成 error（此时根本没有本地入站）。
+        val settings = baseSettings().copy(
+            localMixedEnabled = false,
+            lanShareEnabled = true,
+            lanUsername = "",
+            lanPassword = "",
+        )
+        val res = success(req(profiles = listOf(ss(groupId = null)), settings = settings))
+        assertTrue(
+            "应给 LAN_SHARE_NO_INBOUND warning：${res.warnings}",
+            res.warnings.any {
+                it.code == "LAN_SHARE_NO_INBOUND" &&
+                    it.path == "settings.lanShareEnabled" &&
+                    it.message.contains("lanShare 开启但本地入站未启用，无本地监听")
+            },
+        )
+        assertTrue("无本地监听时不应报 LAN_NO_AUTH：${res.warnings}", res.warnings.none { it.code == "LAN_NO_AUTH" })
+        val inbounds = parse(res)["inbounds"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(
+            "无本地监听时不应生成 mixed-in 入站：$inbounds",
+            inbounds.none { it["tag"]?.jsonPrimitive?.content == "mixed-in" },
+        )
+    }
+
+    @Test
     fun auditLocalMixedWarningVmessCipherCertPinAndWgBareIp() {
         val local = success(req(profiles = listOf(ss(groupId = null))))
         assertTrue(local.warnings.any { it.code == "LOCAL_MIXED_OPEN" })

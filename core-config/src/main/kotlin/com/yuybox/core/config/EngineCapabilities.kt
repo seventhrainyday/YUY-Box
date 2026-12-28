@@ -87,6 +87,31 @@ object EngineCapabilities {
     /** 已知但当前内核只能部分支持时的 warning code。 */
     const val CODE_PARTIAL_FEATURE = "ENGINE_PARTIAL_FEATURE"
 
+    /** 1.0.16 #4：lanShare 开启但 localMixed 关闭（没有任何本地监听）时的三核统一 warning code。 */
+    const val CODE_LAN_SHARE_NO_INBOUND = "LAN_SHARE_NO_INBOUND"
+
+    /** 三核统一文案：校验器与三个生成器共用同一份，避免各写一套/有的静默成功。 */
+    const val LAN_SHARE_NO_INBOUND_MESSAGE =
+        "lanShare 开启但本地入站未启用，无本地监听（局域网设备无法连接本地代理）"
+    const val LAN_SHARE_NO_INBOUND_HINT =
+        "在设置里开启本地入站（localMixed），或关闭局域网共享（lanShare）"
+
+    /**
+     * lanShare 开启但 localMixed 关闭时返回统一 warning（不阻断）；其余情况返回 null。
+     * 该校验器/生成器共用的单点实现保证 sing-box / Mihomo / Xray 三核口径一致。
+     */
+    fun lanShareNoInboundWarning(settings: AppSettings): ConfigMessage? =
+        if (settings.lanShareEnabled && !settings.localMixedEnabled) {
+            ConfigMessage(
+                CODE_LAN_SHARE_NO_INBOUND,
+                "settings.lanShareEnabled",
+                LAN_SHARE_NO_INBOUND_MESSAGE,
+                LAN_SHARE_NO_INBOUND_HINT,
+            )
+        } else {
+            null
+        }
+
     /** 全部矩阵项（供文档/UI 展示）。 */
     val entries: List<CapabilityEntry> get() = EngineMatrix.entries
 

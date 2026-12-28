@@ -204,16 +204,29 @@ object ProcessRestart {
         vpnMode: Boolean = true,
         targetEngine: String? = null,
         onFailure: ((String) -> Unit)? = null,
+        /** 1.0.16 第二轮追加审计：只有显式用户发起（UI 连接/通知重试）才允许清 user-stop。 */
+        userInitiated: Boolean = false,
     ) {
         val app = context.applicationContext
-        if (hasUserStopMarker(app)) {
-            // 1.0.16 追加审计：用户已停止代理时不得再启动切内核重启（断开后不复活连接）。
-            PersistentLog.append(
-                "WARN",
-                "[ENGINE] process restart rejected: user-stop marker present (disconnected; no restart)",
-            )
-            runCatching { onFailure?.invoke("用户已停止代理，已取消切内核重启") }
-            return
+        // 1.0.16 第二轮追加审计：入口先按 user-stop 门控判定（顺序：先判定/清 user-stop，再处理重启）。
+        when (GuardRestorePolicy.decideStartRequest(hasUserStopMarker(app), userInitiated)) {
+            GuardRestorePolicy.StartRequestGateDecision.REJECT_USER_STOP -> {
+                // 1.0.16 追加审计：用户已停止代理时不得再启动切内核重启（断开后不复活连接）。
+                PersistentLog.append(
+                    "WARN",
+                    "[ENGINE] process restart rejected: user-stop marker present (disconnected; no restart)",
+                )
+                runCatching { onFailure?.invoke("用户已停止代理，已取消切内核重启") }
+                return
+            }
+            GuardRestorePolicy.StartRequestGateDecision.CLEAR_USER_STOP_AND_PROCEED -> {
+                clearUserStopMarker(app)
+                PersistentLog.append(
+                    "INFO",
+                    "[ENGINE] user-initiated engine switch: user-stop marker cleared before processing restart",
+                )
+            }
+            GuardRestorePolicy.StartRequestGateDecision.PROCEED -> Unit
         }
         // 26：单飞：并发切核请求只保留第一轮（其余明确失败回调，不产生多轮杀进程/守卫竞态）。
         if (!restartInFlight.compareAndSet(false, true)) {

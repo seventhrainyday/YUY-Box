@@ -61,4 +61,37 @@ object BackgroundUpdateReload {
             }
         }
     }
+
+    /**
+     * 1.0.16 #5b：后台（Worker）更新后如果「当前选中节点」已被删除并自动切到 fallback，
+     * 必须让用户看见：写 WARN 日志 + 发系统通知，绝不静默改选。
+     *
+     * 必须在 updateAllDetailed（会触发 replaceSubscriptionProfiles 的引用清理）之后、
+     * [afterDataUpdate] 触发 reload 之前调用。[previousSelectedId] 是更新前的选中节点。
+     * 返回 true 表示发生了「被删改选」并已记录日志/通知。
+     */
+    suspend fun notifySelectionFallbackIfChanged(
+        app: YuyBoxApp,
+        source: String,
+        previousSelectedId: String?,
+        previousSelectedName: String?,
+        log: (String, String) -> Unit = { level, message -> PersistentLog.append(level, message) },
+        notify: (BackgroundSelectionFallbackPolicy.Notice) -> Unit = { notice ->
+            SubscriptionNotifier.notifySelectionFallback(app, notice)
+        },
+    ): Boolean {
+        val settings = app.settingsRepository.current()
+        val profiles = app.repository.snapshotProfiles()
+        // 日志必须落：即使用户关了通知或系统通知权限缺失，也能在诊断导出里查到这次改选。
+        return BackgroundSelectionFallbackPolicy.handle(
+            source = source,
+            previousSelectedId = previousSelectedId,
+            previousSelectedName = previousSelectedName,
+            currentSelectedId = settings.selectedProfileId,
+            profiles = profiles,
+            notificationsEnabled = SubscriptionUpdateNotificationPolicy.shouldNotify(settings),
+            log = log,
+            notify = notify,
+        )
+    }
 }

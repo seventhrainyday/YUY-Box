@@ -416,4 +416,28 @@ class XrayGeneratorHardBugTest {
         )))
         assertEquals("AsIs", direct["routing"]!!.jsonObject["domainStrategy"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun lanShareWithoutLocalMixedWarnsWithoutBlocking() {
+        // 1.0.16 #4：lanShare 开但 localMixed 关 → 无本地监听：三核统一 WARN（不阻断），且不生成 mixed-in 入站。
+        val settings = EngineFixtures.baseSettings().copy(
+            localMixedEnabled = false,
+            lanShareEnabled = true,
+            lanUsername = "tester",
+            lanPassword = "test-password",
+        )
+        val result = success(EngineFixtures.request(profiles = listOf(vless), selected = vless.id, settings = settings))
+        val warnings = result.warnings.filter { it.code == "LAN_SHARE_NO_INBOUND" }
+        assertEquals("LAN_SHARE_NO_INBOUND 不应重复：${result.warnings}", 1, warnings.size)
+        assertTrue(
+            "统一文案应明确「lanShare 开启但本地入站未启用，无本地监听」：${warnings.first().message}",
+            warnings.first().message.contains("lanShare 开启但本地入站未启用，无本地监听"),
+        )
+        assertEquals("settings.lanShareEnabled", warnings.first().path)
+        val inbounds = root(result)["inbounds"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(
+            "无本地监听时不应生成 mixed-in 入站：$inbounds",
+            inbounds.none { it["tag"]?.jsonPrimitive?.content == "mixed-in" },
+        )
+    }
 }

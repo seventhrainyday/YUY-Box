@@ -89,6 +89,7 @@
 - **脱敏（H 线）**：`ConfigRedactor` 的 Bearer 规则提前到 JSON/键值/冒号规则之前——`authorization=Bearer <token>` 等号形式不再因 KV 规则先吃成 `authorization=*** <token>` 而漏真 token；`PersistentLog` 落盘/导出只走 `LogRedactor.redact`→`ConfigRedactor.redactText` 同一实现（新增单测，不维护第二套正则）。
 - **Mihomo lanShare 监听后验（H 线）**：`/proc/net/tcp(6)` 不可读时仍回退 loopback connect（不误回滚），但**不再把兜底当作“已校验通配”**：lanShare 返回 `FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED` + `wildcardVerified=false`，detail/trace 明确写 `wildcard NOT verified`；修正 IPv4-mapped IPv6 十六进制常量与照抄错误值的旧测试（`0000000000000000FFFF0000…`）。
 - **健康告警通知权限（H 线）**：系统通知权限关闭 / Alerts 渠道被禁用时 `postHealthAlert` 不再返回成功（Android 的 `notify` 此时静默 no-op）；`deliverHealthAlert` 返回 `fallback=IN_APP_BANNER`（不重试）；服务写 `ServiceState.healthAlertBanner`，主页渲染应用内横幅并可“知道了”关闭——不静默丢失、不误报已投递。
+- **守卫停止确认与手动停止语义（1.0.16 第二轮追加审计）**：`GuardVpnService.stopInternal` 查 `stopService` 返回值并实测 `isBlocking()==false && isGuardProcessAlive()==false`（不再提前删 marker 制造假 stop），只有确认守卫 TUN 真消失后才允许 `YuyVpnService` 把状态报 `STARTED`（未确认→FAILED+错误）；`GuardVpnService.onCreate/onStartCommand/establishGuard/startAndWait` 与看门狗重排都查 user-stop marker，用户停止后跨进程迟到的守卫启动/看门狗重排不再建黑洞；`ACTION_START`/`ProcessRestart.restartForEngineSwitch`/跳板入口按 `decideStartRequest` 先判定/先清 user-stop 再处理 START（UI 不再提前清 marker），非用户发起的迟到 START 一律拒绝；**手动停止一次后不会自动恢复：开机自连与后台自动恢复都失效，需要用户手动连接**（README/设置页/连接栏/断开提示已写明）。
 - **集成修复**：`EngineContracts` 缺 `OutboundRefs` import、`FakeIpRangeGuard` 静态初始化顺序 + IPv4-mapped signed 比较、`SubscriptionManager updateLocked` return、nullable `applicationInfo`、`ProcFsSocketOwner` KDoc 嵌套注释、`RoutingScreen` `Box` import 与非 composable `tr`、`ReloadHashTracker` candidate 清除语义；golden 重新生成 14 个文件。
 - **验证（干净 clone `fdb7ae9`）**：全量单测 **1012 项**（105 / 292 含 1 skip / 50 / 565；0 failures / 0 errors / 1 skipped）、`:app:lintDebug` 通过、`BUILD SUCCESSFUL in 1h 1m 36s`（105 tasks，`--no-build-cache --rerun-tasks`，`--max-workers=1`）、官方解析 13 PASS/1 FAIL、evidence 脱敏 OK、Go 测试 ok 0.159s；签名 Release 1.0.16/10016 三 ABI（arm64 57,042,137 `3886c79c…f78a` / armv7 57,868,411 `f98cfbdd…b642` / x86_64 61,020,178 `ec76fa38…e79e`）、apksigner v2 Verified（证书 `64181674…`）、不含 geodata、含三内核 `.so`；证据 `evidence/2026-12-29/`。
 
@@ -165,6 +166,8 @@
 5. 规则顺序描述的是**生成的配置顺序**；实际行为还受内核自身匹配语义影响，真机数据面仍待验收。
 
 > 1.0.16 #7 补：lanShare 开启时本地混合入站要求通配监听（0.0.0.0/::）。`/proc/net/tcp(6)` 可读时按通配 LISTEN 判定；读不到（Android 10+ 常态）回退 loopback connect 仍判通过（不误回滚），但**不视为通配已校验**：三核统一写 trace + WARN「通配监听未校验」（Mihomo 例外路径 `FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED` / `wildcardVerified=false`；Xray/sing-box 经 `LocalMixedPostcheck` 同口径），绝不无痕报成功。
+
+> 1.0.16 第二轮追加审计（守卫停止加确认 / 手动停止语义）：停止守卫必须查 `stopService` 返回值并实测 `isBlocking()==false && isGuardProcessAlive()==false` 确认 TUN 真消失后才允许报 `STARTED`；守卫 `onCreate/onStartCommand/establishGuard/startAndWait` 和看门狗重排都会查 user-stop marker，用户停止后跨进程不再建守卫黑洞；显式用户 START 才先清 user-stop 再处理（非用户迟到的跳板/看门狗/后台/开机自连 START 一律拒绝）。**手动停止（断开）过一次后，开机自连与后台自动恢复都会失效，需要用户手动点击连接**（设置页「开机自动连接」文案、连接栏 STOPPED 提示、断开 Snackbar 已写明）。
 
 ## 1.0.15 变更摘要（代码+单测；真机待用户验收，不是通过记录）
 
@@ -546,6 +549,7 @@ Repository（StateFlow，后台线程）
 - 订阅/分组：硬引用口径三核统一未做；WG 跳 Xray `dialerProxy` 仅代码拦截+提示，未写入能力矩阵文档。
 - 健康/通知：`MihomoEngine.urlTest` API 异常分支无新增单测；健康检查/切换/通知权限替代横幅需真机验收（ACCEPTANCE 3.18 ⑩ / NF-1016）。
 - 体积：1.0.16 未改打包策略（仍压缩 .so + APK 不含 geodata），arm64 57,042,137 bytes；**<45MB 目标仍未达**（三内核 `.so` 未压缩合计约 158MB，需重建/裁剪 AAR）。
+- 手动停止语义（第二轮追加审计）：用户主动停止（断开）/权限撤销后写 user-stop marker，**开机自连与后台自动恢复均失效，必须用户手动点连接**；这是刻意设计（防停止后跨进程被跳板/看门狗/开机广播复活连接），不是缺陷。停止守卫未确认（守卫仍阻断/进程仍存活）时状态明确为 FAILED，不会假报 STOPPED/STARTED。
 - 真机待验收重点（10 条）：见 `docs/1.0.16-audit-notes.md` §4 与 ACCEPTANCE 3.18；`mcp__phone__android_shell` disabled，1.0.15→1.0.16 覆盖安装未验证。
 
 ### 1.0.15 边界与限制

@@ -5,6 +5,12 @@ import com.yuybox.app.engine.mihomo.ListenVerifyResult
 import com.yuybox.app.engine.mihomo.LocalListenVerifier
 import com.yuybox.app.logging.EngineTrace
 import com.yuybox.core.model.AppSettings
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 
 /**
  * 27：三核 start/reload/restore 统一的本地 mixed 入站监听后验。
@@ -19,6 +25,11 @@ import com.yuybox.core.model.AppSettings
  * - 结果里 `wildcardVerified=false`（`ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED`）；
  * - 引擎经 [verifyOrThrow]（带 tag 的重载）写 EngineTrace 并 WARN 提示「通配监听未校验」，
  *   绝不能只报成功而没有任何痕迹。ok 仍为 true（读不到 /proc 不能误回滚打断用户隧道）。
+ *
+ * 1.0.16 #5c：**禁止用配置子串匹配决定跳过后验**。旧实现用 `config.contains(port.toString())`
+ * 猜测「配置里应该有本地入站」，端口数字可能只是某段 UUID/其它字段的子串，也可能配置压根没生成
+ * 本地入站；两种情况都会被误判。现在按 [configDeclaresLocalMixed] 结构化解析配置：
+ * localMixedEnabled=true 但生成的配置里没有该端口的本地 mixed 入站 → 直接判失败（不报已连接）。
  */
 object LocalMixedPostcheck {
     const val DEFAULT_TIMEOUT_MS = 2_500L
@@ -32,7 +43,7 @@ object LocalMixedPostcheck {
         /** [ListenVerifyPath] 名称；跳过/端口无效时为空串。 */
         val path: String,
         val detail: String,
-        /** 未启用本地入站，或配置里没有该本地入站端口：无需后验。 */
+        /** 未启用本地入站（无需后验）。1.0.16 #5c 起配置缺失不再算 skipped，而是直接失败。 */
         val skipped: Boolean,
         /** 非 null 即失败时的用户可读错误信息。 */
         val failure: String?,
@@ -46,8 +57,33 @@ object LocalMixedPostcheck {
         LocalListenVerifier().verify(port, requireWildcard, timeoutMs)
 
     /**
-     * 返回结构化后验结果（三核统一）：未启用本地入站或配置未含该端口时 `skipped=true`；
-     * 端口设置非法或探测失败时 `ok=false` 且 [Outcome.failure] 非空；
+     * 1.0.16 #5c：结构化解析生成的配置，确认其中确实声明了监听端口为 [port] 的本地 mixed 入站。
+     *
+     * 绝不使用 `config.contains(port.toString())` / `config.contains("mixed-port")` 等子串匹配
+     * （端口数字可能只是 UUID 或超时值的子串；配置里也可能根本没有生成入站）：
+     * - mihomo YAML：顶层 `mixed-port: <port>`（允许引号与行尾注释）；
+     * - sing-box / xray JSON：`inbounds[]` 内存在 `port`/`listen_port` == [port] 且
+     *   `type`/`protocol` 为 mixed/socks/http 的入站。
+     */
+    internal fun configDeclaresLocalMixed(config: String, port: Int): Boolean {
+        if (port !in 1..65535) return false
+        val yamlMixed = Regex("""(?m)^mixed-port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$""").find(config)
+        if (yamlMixed != null) return yamlMixed.groupValues[1].toIntOrNull() == port
+        val root = runCatching { Json.parseToJsonElement(config) }.getOrNull() as? JsonObject ?: return false
+        val inbounds = root["inbounds"] as? JsonArray ?: return false
+        return inbounds.any { element ->
+            val obj = element as? JsonObject ?: return@any false
+            val declaredPort = ((obj["listen_port"] ?: obj["port"]) as? JsonPrimitive)?.intOrNull
+            val kind = ((obj["type"] ?: obj["protocol"]) as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+            declaredPort == port && kind != null && kind in LOCAL_INBOUND_KINDS
+        }
+    }
+
+    private val LOCAL_INBOUND_KINDS = setOf("mixed", "socks", "http")
+
+    /**
+     * 返回结构化后验结果（三核统一）：未启用本地入站时 `skipped=true`；
+     * 端口设置非法、配置未声明本地入站、或探测失败时 `ok=false` 且 [Outcome.failure] 非空；
      * lanShare + /proc 不可读回退 loopback connect 时 `ok=true` 但 `wildcardVerified=false`。
      */
     internal fun evaluate(
@@ -73,10 +109,14 @@ object LocalMixedPostcheck {
                 failure = "本地入站端口设置无效：$port（必须在 1 到 65535 之间），启动/重载后验失败",
             )
         }
-        if (config != null && !config.contains(port.toString())) {
+        // 1.0.16 #5c：配置里必须真的声明了这个端口的本地 mixed 入站；缺失直接失败，
+        // 不再因「配置文本里没出现端口数字」而跳过后验假报已连接。
+        if (config != null && !configDeclaresLocalMixed(config, port)) {
             return Outcome(
-                ok = true, port = port, requireWildcard = requireWildcard, wildcardVerified = false,
-                path = "", detail = "", skipped = true, failure = null,
+                ok = false, port = port, requireWildcard = requireWildcard, wildcardVerified = false,
+                path = "", detail = "config declares no local mixed inbound for port $port", skipped = false,
+                failure = "本地入站配置缺失：localMixedEnabled=true，但生成的配置里未找到端口 $port 的本地 mixed 入站" +
+                    "（已按配置结构校验，不再用子串匹配跳过）；本次启动/重载后验失败，不报已连接",
             )
         }
         val result = runCatching { probe(port, requireWildcard, timeoutMs) }.getOrElse { t ->
@@ -108,7 +148,7 @@ object LocalMixedPostcheck {
     fun failureMessage(
         settings: AppSettings,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
-        /** 生成的配置文本：用于确认配置里确实包含本地混合入站（未包含则无需后验）。 */
+        /** 生成的配置文本：按结构解析确认其中确有本地 mixed 入站；缺失即报失败（不再跳过）。 */
         config: String? = null,
         probe: (port: Int, requireWildcard: Boolean, timeoutMs: Long) -> Boolean = { p, w, t ->
             defaultVerify(p, w, t).ok

@@ -73,6 +73,53 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
+ * sing-box 命令服务的最小生命周期接口：生产由 libbox [CommandServer] 实现，
+ * JVM 单测可注入 fake（不加载 native 库）验证 start / reload / 全重启回滚。
+ */
+internal interface SingBoxCommandServer {
+    fun start()
+    fun startOrReloadService(config: String)
+    fun closeService()
+    fun close()
+    fun updateWIFIState()
+}
+
+/** 创建 CommandServer 的 seam（生产 = Libbox.newCommandServer，单测 = fake）。 */
+internal interface SingBoxBridge {
+    fun newCommandServer(handler: CommandServerHandler, platform: PlatformInterface): SingBoxCommandServer
+}
+
+private object LibboxSingBoxBridge : SingBoxBridge {
+    override fun newCommandServer(
+        handler: CommandServerHandler,
+        platform: PlatformInterface,
+    ): SingBoxCommandServer {
+        val server = Libbox.newCommandServer(handler, platform)
+        return object : SingBoxCommandServer {
+            override fun start() {
+                server.start()
+            }
+
+            override fun startOrReloadService(config: String) {
+                server.startOrReloadService(config, OverrideOptions())
+            }
+
+            override fun closeService() {
+                server.closeService()
+            }
+
+            override fun close() {
+                server.close()
+            }
+
+            override fun updateWIFIState() {
+                server.updateWIFIState()
+            }
+        }
+    }
+}
+
+/**
  * sing-box 引擎：把原先 YuyVpnService 里的 libbox 会话/命令/遥测/日志/流量/连接/延迟/TUN 回调
  * 全部迁入本类。Android VpnService 能力通过 [EngineHost] 访问，不直接触碰 ServiceState。
  *
@@ -81,7 +128,14 @@ import java.util.concurrent.atomic.AtomicLong
  *   绝不调用服务 sessionMutex；
  * - CommandClient 断线只重连遥测（[ensureClientConnectedLocked]），绝不触发内核 reload。
  */
-class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
+class SingBoxEngine internal constructor(
+    private val bridge: SingBoxBridge = LibboxSingBoxBridge,
+    /**
+     * 本地 mixed 入站后验钩子：null = 生产走 [LocalMixedPostcheck] 真实探测；
+     * JVM 单测注入 fake 记录/模拟后验结果（不依赖真实 /proc 与端口）。
+     */
+    private val localMixedVerify: ((AppSettings, String) -> Unit)? = null,
+) : Engine, PlatformInterface, CommandServerHandler {
     override val id: KernelEngine = KernelEngine.SING_BOX
 
     override val version: String
@@ -108,7 +162,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
     private var stopping = false
 
     @Volatile
-    private var commandServer: CommandServer? = null
+    private var commandServer: SingBoxCommandServer? = null
 
     @Volatile
     private var ownerNotFoundLogAt: Long = 0L
@@ -175,7 +229,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         try {
             val server = commandServer ?: run {
                 EngineTrace.step("singbox", "native newCommandServer before")
-                val created = Libbox.newCommandServer(this, this)
+                val created = bridge.newCommandServer(this, this)
                 try {
                     EngineTrace.step("singbox", "native commandServer.start before")
                     created.start()
@@ -191,15 +245,12 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             EngineTrace.step("singbox", "native startOrReloadService before")
             // 先启动/重载服务，再订阅 CommandClient；服务未就绪就 connect 会得到
             // "get default log level: invalid argument" 并触发一轮无效重连。
-            server.startOrReloadService(session.config, OverrideOptions())
+            server.startOrReloadService(session.config)
             EngineTrace.step("singbox", "native startOrReloadService ok")
             // 27：统一本地 mixed 入站监听后验；失败抛错由 catch 回滚，不报已连接。
             // 1.0.16 #7：lanShare + /proc 不可读回退 loopback connect 时写 trace + WARN「通配监听未校验」。
-            com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
-                "singbox",
-                session.settings,
-                session.config,
-            ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
+            // 1.0.16 #5c：配置缺失本地入站直接失败（不跳过），见 LocalMixedPostcheck。
+            verifyLocalMixed(session.settings, session.config)
             ensureClientConnected()
         } catch (t: Throwable) {
             EngineTrace.error("singbox", "native startOrReloadService failed", "reason=${t.message ?: t.javaClass.name}")
@@ -208,6 +259,23 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             throw t
         }
     }
+
+    private fun verifyLocalMixed(settings: AppSettings, config: String?) {
+        val hook = localMixedVerify
+        if (hook != null) {
+            hook(settings, config.orEmpty())
+            return
+        }
+        com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow("singbox", settings, config) { message ->
+            emitPinnedLog(EngineLogLevel.WARN, message)
+        }
+    }
+
+    /** JVM 单测断言用：当前已附加的会话（全重启回滚后应仍为旧会话）。 */
+    internal fun attachedSessionForTest(): EngineSession? = session
+
+    /** JVM 单测断言用：当前生效设置（全重启回滚后应恢复到旧设置）。 */
+    internal fun currentSettingsForTest(): AppSettings = currentSettings
 
     /** 27：start 失败回滚（关闭半启动的 service/server，关 TUN，清会话字段）。 */
     private fun rollbackFailedStart(host: EngineHost?, reason: String) {
@@ -248,18 +316,57 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
                 this.session = session
                 this.currentSettings = session.settings
                 try {
-                    server.startOrReloadService(session.config, OverrideOptions())
-                    com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
-                        "singbox",
-                        session.settings,
-                        session.config,
-                    ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
+                    server.startOrReloadService(session.config)
+                    verifyLocalMixed(session.settings, session.config)
                 } catch (t: Throwable) {
                     EngineTrace.error("singbox", "native full restart failed", "reason=${t.message ?: t.javaClass.name}")
-                    this.session = previous
-                    this.currentSettings = previous.settings
+                    // 1.0.16 #5d：全重启已经 closeService 掉旧内核；只回滚 session/settings 字段会让
+                    // 旧配置实际不在运行（VPN↔代理切换后既无新内核也无旧内核，且服务层误以为已恢复）。
+                    // 参照 Xray/Mihomo 的回滚模式：这里必须真正把旧内核重新拉起来（VPN 模式由 libbox
+                    // 回调经 host.openTun 重建 TUN），状态与字段一并回滚；恢复失败则明确失败不假成功。
+                    val restoreError = runCatching {
+                        runCatching { server.closeService() }
+                        retireClient()
+                        clientConnected = false
+                        this.session = previous
+                        this.currentSettings = previous.settings
+                        server.startOrReloadService(previous.config)
+                    }.exceptionOrNull()
+                    if (restoreError != null) {
+                        EngineTrace.error(
+                            "singbox",
+                            "native full restart restore failed",
+                            "reason=${restoreError.message ?: restoreError.javaClass.name}",
+                        )
+                        // 旧配置也恢复不了：清掉半状态（关闭 commandServer），交给服务层按失败处理，
+                        // 绝不再对外表现成「旧配置仍在运行」。
+                        runCatching { server.closeService() }
+                        runCatching { server.close() }
+                        commandServer = null
+                        retireClient()
+                        clearTrafficBaselines()
+                        this.session = null
+                        val newReason = t.message ?: t.javaClass.name
+                        val restoreReason = restoreError.message ?: restoreError.javaClass.name
+                        emitPinnedLog(
+                            EngineLogLevel.ERROR,
+                            "sing-box 全重启失败且旧配置恢复失败：$newReason；恢复旧配置失败：$restoreReason",
+                        )
+                        throw IllegalStateException(
+                            "sing-box 全重启失败：$newReason；旧配置恢复失败：$restoreReason",
+                            t,
+                        )
+                    }
+                    emitPinnedLog(
+                        EngineLogLevel.WARN,
+                        "sing-box 全重启失败，已重新启动旧内核恢复旧配置：${t.message ?: t.javaClass.name}",
+                    )
                     ensureClientConnected()
-                    throw t
+                    throw com.yuybox.app.engine.EngineReloadException(
+                        "sing-box 全重启失败，已恢复旧配置：${t.message ?: t.javaClass.name}",
+                        t,
+                        oldConfigRestored = true,
+                    )
                 }
                 ensureClientConnected()
                 return
@@ -280,16 +387,12 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         clientConnected = false
         try {
             EngineTrace.step("singbox", "native reload startOrReloadService before")
-            server.startOrReloadService(session.config, OverrideOptions())
+            server.startOrReloadService(session.config)
             EngineTrace.step("singbox", "native reload startOrReloadService ok")
             // 内核 reload/重启后连接与出站累计从 0 重新开始；清掉旧会话累计避免重复计入。
             clearTrafficBaselines()
             // 27：reload 后同样做本地 mixed 入站监听后验，失败抛错由服务层回滚旧配置。
-            com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
-                "singbox",
-                session.settings,
-                session.config,
-            ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
+            verifyLocalMixed(session.settings, session.config)
         } catch (t: Throwable) {
             EngineTrace.error("singbox", "native reload failed", "reason=${t.message ?: t.javaClass.name}")
             // 失败时本引擎状态回到旧会话；由服务决定是否调用 reload(old) 恢复旧配置。

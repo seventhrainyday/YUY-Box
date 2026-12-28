@@ -145,6 +145,67 @@ class SubscriptionUpgradeRefreshTest {
     }
 
     @Test
+    fun refreshKeepsDetourToManualNodeButClearsDetourToRemovedSubscriptionNode() {
+        // 1.0.16 #5a：订阅刷新清理引用时，detour 指向手动节点（非本订阅）不得被清/改。
+        val subId = "sub-detour"
+        val fields = mapOf(FieldKeys.UUID to "11111111-2222-3333-4444-555555555555")
+        val manualId = "manual-front"
+        val parsed = listOf(
+            node("r1", "美国 01", "us.example.com", 443, fields).copy(detourProfileId = manualId),
+        )
+        val remapped = SubscriptionIds.remapForSubscription(subId, parsed)
+        val newIds = remapped.mapTo(HashSet()) { it.id }
+        assertEquals("非本订阅 detour 目标在 remap 后保持不变", manualId, remapped.single().detourProfileId)
+
+        val idMap = SubscriptionRemap.buildProfileIdMap(remapped, remapped)
+        val removedOldIds = remapped.map { it.id }.toSet() - idMap.keys
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remapped.single(),
+            old = remapped.single(),
+            idMap = idMap,
+            newIds = newIds,
+            removedIds = removedOldIds,
+        )
+        assertEquals("指向手动节点的 detour 刷新后必须保留", manualId, merged.detourProfileId)
+
+        // 引用清理（removedOldIds 为空）不得触碰它。
+        val cleaned = SubscriptionReferenceCleanup.clean(
+            removedProfileIds = removedOldIds,
+            groups = emptyList(),
+            rules = emptyList(),
+            profiles = listOf(merged),
+            selectedProfileId = merged.id,
+        )
+        assertEquals(manualId, cleaned.profiles.single().detourProfileId)
+
+        // 目标确实是本订阅被删的旧节点时，必须清除（不得留下悬空 detour）。
+        val back = node("r2", "入口", "front.example.com", 1080, mapOf(FieldKeys.PASSWORD to "pw"), Protocols.SOCKS)
+        val oldFront = node("r3", "链节点", "chain.example.com", 443, fields)
+        val oldProfiles = SubscriptionIds.remapForSubscription(
+            subId,
+            listOf(
+                oldFront,
+                back,
+            ),
+        )
+        val oldFrontPersisted = oldProfiles.first { it.name == "链节点" }
+        val oldBackPersisted = oldProfiles.first { it.name == "入口" }
+        val linkedOld = oldFrontPersisted.copy(detourProfileId = oldBackPersisted.id)
+        val newParsed = listOf(node("r4", "链节点", "chain.example.com", 443, fields))
+        val newRemapped = SubscriptionIds.remapForSubscription(subId, newParsed)
+        val map = SubscriptionRemap.buildProfileIdMap(listOf(linkedOld, oldBackPersisted), newRemapped)
+        val removed = setOf(linkedOld.id, oldBackPersisted.id) - map.keys
+        val mergedDeleted = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = newRemapped.single(),
+            old = linkedOld,
+            idMap = map,
+            newIds = newRemapped.mapTo(HashSet()) { it.id },
+            removedIds = removed,
+        )
+        assertNull("目标订阅节点已删除时必须清空 detour", mergedDeleted.detourProfileId)
+    }
+
+    @Test
     fun upgradeFirstRefreshLeavesUnmatchedLegacyNodeAlone() {
         val subId = "sub-upgrade"
         val old = node(

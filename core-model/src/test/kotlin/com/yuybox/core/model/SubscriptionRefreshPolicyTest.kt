@@ -83,14 +83,42 @@ class SubscriptionRefreshPolicyTest {
 
     @Test
     fun mergeClearsDetourWhoseTargetDisappeared() {
+        // 1.0.16 #5a：只有目标确实是本次订阅被删掉的旧节点（removedIds）才清空。
         val old = profile("old").copy(detourProfileId = "old-front")
         val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
             remote = profile("new"),
             old = old,
             idMap = emptyMap(),
             newIds = setOf("new"),
+            removedIds = setOf("old-front"),
         )
         assertNull(merged.detourProfileId)
+    }
+
+    @Test
+    fun mergeKeepsDetourPointingToManualProfileOutsideSubscription() {
+        // 1.0.16 #5a：detour 指向手动节点（非本订阅）时，订阅刷新不得清除/改写该引用。
+        val manual = profile("manual-front", name = "手动入口")
+        val old = profile("old").copy(detourProfileId = manual.id)
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = profile("new"),
+            old = old,
+            idMap = emptyMap(),
+            newIds = setOf("new"),
+            removedIds = emptySet(),
+        )
+        assertEquals("指向手动节点的 detour 不得被订阅刷新清除", manual.id, merged.detourProfileId)
+        // 指向其他订阅节点（同样不在本订阅 newIds/removedIds 内）也保留。
+        val otherSubNode = profile("other-sub-node")
+        val oldOther = profile("old").copy(detourProfileId = otherSubNode.id)
+        val mergedOther = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = profile("new"),
+            old = oldOther,
+            idMap = emptyMap(),
+            newIds = setOf("new"),
+            removedIds = emptySet(),
+        )
+        assertEquals(otherSubNode.id, mergedOther.detourProfileId)
     }
 
     @Test

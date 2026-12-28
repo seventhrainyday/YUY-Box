@@ -23,11 +23,22 @@ class SubscriptionUpdateWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as YuyBoxApp
         return runCatching {
+            // 1.0.16 #5b：记录更新前的选中节点，更新后若它被订阅删除并自动切到 fallback，必须通知用户 + 写日志。
+            val previousSelectedId = app.settingsRepository.current().selectedProfileId
+            val previousSelectedName = previousSelectedId?.let { id ->
+                app.repository.snapshotProfiles().firstOrNull { it.id == id }?.name
+            }
             val summary = app.subscriptionManager.updateAllDetailed(autoOnly = true)
             Log.i(TAG, "subscription worker done: ok=${summary.ok} failed=${summary.failed} updated=${summary.updated} notModified=${summary.notModified}")
             PersistentLog.append(
                 "INFO",
                 "[SUB] scheduled worker done: ok=${summary.ok} failed=${summary.failed} updated=${summary.updated} notModified=${summary.notModified}",
+            )
+            BackgroundUpdateReload.notifySelectionFallbackIfChanged(
+                app = app,
+                source = "subscription-worker",
+                previousSelectedId = previousSelectedId,
+                previousSelectedName = previousSelectedName,
             )
             // 只有节点数据实际变化（Updated，不是 304 未变化）才触发 reload；无连接只落盘。
             BackgroundUpdateReload.afterDataUpdate(app, "subscription-worker", dataChanged = summary.updated > 0)

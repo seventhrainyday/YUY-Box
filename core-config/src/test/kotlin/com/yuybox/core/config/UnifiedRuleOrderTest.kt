@@ -121,6 +121,10 @@ class UnifiedRuleOrderTest {
         val hijack = rules.indexOfFirst {
             it["port"]?.jsonPrimitive?.content == "53" && it["outboundTag"]?.jsonPrimitive?.content == "dns"
         }
+        // 1.0.16 追加审计：私有 IP:53 → direct 的 DNS 直连旁路必须排在 FakeIP 兜底之后、DNS 劫持之前。
+        val privateDnsBypass = rules.indexOfFirst {
+            it["port"]?.jsonPrimitive?.content == "53" && it["outboundTag"]?.jsonPrimitive?.content == "direct"
+        }
         val user = rules.indexOfFirst { it["domain"]?.jsonArray?.any { d -> d.jsonPrimitive.content == "domain:example.com" } == true }
         // bypassLan 规则（无 port 条件）——排除 C 线的「私有 IP:53 直连 DNS 旁路」规则（带 port=53）。
         val lan = rules.indexOfFirst {
@@ -129,8 +133,11 @@ class UnifiedRuleOrderTest {
         val cnSite = rules.indexOfFirst { it["domain"]?.jsonArray?.any { d -> d.jsonPrimitive.content == "geosite:cn" } == true }
         val cnIp = rules.indexOfFirst { it["ip"]?.jsonArray?.any { ip -> ip.jsonPrimitive.content == "geoip:cn" } == true }
         val finalRule = rules.indexOfFirst { it["network"]?.jsonPrimitive?.content == "tcp,udp" }
-        assertTrue("Xray 顺序：DNS 劫持/FakeIP 最前 → 用户规则 → bypassLan → bypassCn → MATCH: $rules",
-            hijack >= 0 && fakeBlock > hijack && user > fakeBlock && lan > user && cnSite > lan && cnIp > cnSite && finalRule > cnIp)
+        assertTrue(
+            "Xray 顺序：FakeIP 段 block 最前 → 私有 IP:53 直连旁路 → DNS 劫持 → 用户规则 → bypassLan → bypassCn → MATCH: $rules",
+            fakeBlock >= 0 && privateDnsBypass > fakeBlock && hijack > privateDnsBypass &&
+                user > hijack && lan > user && cnSite > lan && cnIp > cnSite && finalRule > cnIp,
+        )
     }
 
     @Test

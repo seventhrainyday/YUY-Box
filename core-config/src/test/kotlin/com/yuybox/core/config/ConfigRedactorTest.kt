@@ -244,4 +244,86 @@ class ConfigRedactorTest {
         assertFalse(redacted.contains("\u001B"))
         assertTrue(redacted.contains("password=***"))
     }
+
+    @Test
+    fun redactTextCoversMihomoAuthenticationYamlBlockAndInlineForms() {
+        // 1.0.16 #4：Mihomo/Clash 入站的 authentication 是 `user:pass` 列表，YAML 块列表与内联数组两种形式都要打码。
+        val lanPass = "lan-share-secret-7711"
+        val yamlBlock = buildString {
+            appendLine("mixed-port: 2080")
+            appendLine("allow-lan: true")
+            appendLine("bind-address: \"*\"")
+            appendLine("authentication:")
+            appendLine("  - \"tester:$lanPass\"")
+            appendLine("proxies:")
+            appendLine("  - name: node-1")
+            appendLine("    type: vless")
+            appendLine("    server: example.com")
+        }
+        val blockOut = ConfigRedactor.redactText(yamlBlock)
+        assertFalse("YAML 块列表的 authentication 凭据不得漏出: $blockOut", blockOut.contains(lanPass))
+        assertTrue("YAML 结构应保留: $blockOut", blockOut.contains("authentication:"))
+        assertTrue("列表项应替换为打码值: $blockOut", blockOut.contains("  - ***"))
+        assertTrue("非敏感字段保留: $blockOut", blockOut.contains("name: node-1"))
+        // 二次脱敏（日志/导出兜底）不得把已打码内容还原或漏出新值。
+        assertFalse(ConfigRedactor.redactText(blockOut).contains(lanPass))
+
+        val yamlInline = "authentication: [\"tester:$lanPass\", \"u2:$lanPass\"]\nproxies: []"
+        val inlineOut = ConfigRedactor.redactText(yamlInline)
+        assertFalse("内联数组 authentication 凭据不得漏出: $inlineOut", inlineOut.contains(lanPass))
+        assertTrue("内联数组应整体打码: $inlineOut", inlineOut.contains("authentication: [***]"))
+
+        val logLine = "WARN inbound mixed: authentication=[\"tester:$lanPass\"] user:pass rejected"
+        val logOut = LogRedactor.redact(logLine)
+        assertFalse("日志行的 authentication 数组不得漏出: $logOut", logOut.contains(lanPass))
+        assertTrue("日志其他正文保留: $logOut", logOut.contains("user:pass rejected"))
+
+        val eqLog = "INFO listener auth authentication=tester:$lanPass bind=0.0.0.0"
+        assertFalse(LogRedactor.redact(eqLog).contains(lanPass))
+
+        // 同一行紧跟 `- ` 的列表项写法（配置片段/日志里出现过）也必须整行打码，不能只吃掉那个 `-`。
+        val sameLineItem = "authentication: - \"tester:$lanPass\"\nmixed-port: 2080"
+        val sameLineOut = ConfigRedactor.redactText(sameLineItem)
+        assertFalse("单行 `authentication: - \"user:pass\"` 不得漏凭据: $sameLineOut", sameLineOut.contains(lanPass))
+    }
+
+    @Test
+    fun redactJsonCoversMihomoAuthenticationList() {
+        // 1.0.16 #4：Clash/Mihomo 配置以 JSON 预览（redactJson）时 authentication 数组也要逐项打码。
+        val lanPass = "lan-share-json-secret-5522"
+        val json = buildString {
+            appendLine("{")
+            appendLine("  \"mixed-port\": 2080,")
+            appendLine("  \"allow-lan\": true,")
+            appendLine("  \"authentication\": [\"tester:$lanPass\", \"bob:$lanPass\"],")
+            appendLine("  \"proxies\": [{\"name\": \"node-1\"}]")
+            appendLine("}")
+        }
+        val out = ConfigRedactor.redactJson(json)
+        assertFalse("JSON 预览不得漏 authentication 凭据: $out", out.contains(lanPass))
+        val parsed = AppJson.parseToJsonElement(out).jsonObject
+        val auth = parsed["authentication"]!!.let { it as kotlinx.serialization.json.JsonArray }
+        assertEquals(2, auth.size)
+        assertTrue(auth.all { it.jsonPrimitive.content == "***" })
+        // 非敏感字段保留
+        assertEquals("node-1", parsed["proxies"]!!.let { it as kotlinx.serialization.json.JsonArray }[0]
+            .jsonObject["name"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun logExportSecondPassRedactsMihomoAuthenticationAfterPreview() {
+        // 1.0.16 #4：配置预览（redactText）与日志/导出（LogRedactor.redact→同一实现）都要脱敏；
+        // 模拟「配置文本进日志 → 落盘 → 导出再脱敏一次」的二次脱敏路径。
+        val lanPass = "lan-share-export-secret-9933"
+        val config = "authentication:\n  - \"tester:$lanPass\"\nmixed-port: 2080\n"
+        val preview = ConfigRedactor.redactText(config)
+        assertFalse(preview.contains(lanPass))
+        // 旧日志/升级前落盘文件里可能残留未脱敏配置行：导出路径再过一遍 LogRedactor 必须打码。
+        val legacyLog = "2026-01-01 INFO active config snippet:\n$config"
+        val exported = LogRedactor.redact(legacyLog)
+        assertFalse("导出二次脱敏不得漏 authentication: $exported", exported.contains(lanPass))
+        // 幂等：已脱敏文本再脱敏一次仍然不含凭据。
+        assertFalse(LogRedactor.redact(preview).contains(lanPass))
+        assertTrue("普通日志内容保留: $exported", exported.contains("active config snippet"))
+    }
 }

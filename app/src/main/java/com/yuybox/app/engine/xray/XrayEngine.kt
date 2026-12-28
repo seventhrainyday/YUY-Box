@@ -80,12 +80,20 @@ private object JniXrayBridge : XrayBridge {
  * - 同引擎 reload 采用 JNI stop + start：保留 host 与已有 TUN fd（仅在需要在无 TUN 与
  *   VPN 模式之间切换时才 openTun/closeTun），失败抛错由服务层 reload(旧配置) 恢复。
  */
-class XrayEngine(
+class XrayEngine internal constructor(
     private val bridge: XrayBridge = JniXrayBridge,
     private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
     private val clock: () -> Long = System::currentTimeMillis,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val appUrlTester: XrayAppUrlTester = HttpHeadLatencyTester,
+    /** 本地 mixed 入站监听后验探测（JVM 单测注入，默认走真实 /proc + loopback connect）。 */
+    private val localMixedProbe: (
+        port: Int,
+        requireWildcard: Boolean,
+        timeoutMs: Long,
+    ) -> com.yuybox.app.engine.mihomo.ListenVerifyResult = { p, w, t ->
+        com.yuybox.app.engine.mihomo.LocalListenVerifier().verify(p, w, t)
+    },
 ) : Engine {
     override val id: KernelEngine = KernelEngine.XRAY
     override val format: ConfigFormat = ConfigFormat.XRAY_JSON
@@ -230,6 +238,7 @@ class XrayEngine(
                     "xray",
                     session.settings,
                     session.config,
+                    probe = localMixedProbe,
                 ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
                 this@XrayEngine.host = host
                 this@XrayEngine.session = session
@@ -333,6 +342,7 @@ class XrayEngine(
                     "xray",
                     session.settings,
                     session.config,
+                    probe = localMixedProbe,
                 ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
                 this@XrayEngine.session = session
                 this@XrayEngine.host = attachedHost
