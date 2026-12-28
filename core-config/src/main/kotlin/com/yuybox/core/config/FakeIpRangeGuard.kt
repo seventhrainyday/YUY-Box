@@ -14,6 +14,10 @@ import java.math.BigInteger
  * 支持裸 IP（按 /32 或 /128 处理）、IPv4-mapped IPv6（::ffff:198.18.0.1 视为 IPv4）与 invert 补集语义。
  */
 object FakeIpRangeGuard {
+    // 注意：这两个正则在 FAKE_V4 等静态初始化常量之前声明，否则 parseIpv4 在 <clinit> 中会读到 null。
+    private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+    private val IPV6_CHARS_REGEX = Regex("""^[0-9a-fA-F:.]+$""")
+
     private data class Net(val start: BigInteger, val end: BigInteger, val bits: Int)
 
     private val FAKE_V4 = parseCidr("198.18.0.0/15")!!
@@ -189,6 +193,4 @@ object FakeIpRangeGuard {
         return out
     }
 
-    private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
-    private val IPV6_CHARS_REGEX = Regex("""^[0-9a-fA-F:.]+$""")
 }
