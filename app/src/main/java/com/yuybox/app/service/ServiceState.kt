@@ -143,6 +143,12 @@ object ServiceState {
      * （主页应用内横幅）。null=无；由 YuyVpnService 在通知未能送达时写入，用户可关闭。
      */
     val healthAlertBanner = MutableStateFlow<String?>(null)
+    /**
+     * 1.0.16 第三轮：lanShare 开启但 /proc 不可读、只能回退 127.0.0.1 loopback connect 时，
+     * 「通配监听未校验」不能只留在日志 WARN——主页应用内横幅必须明示。null=无提示。
+     * 由服务依据引擎 [com.yuybox.app.engine.EngineEvent.Warning] 写入；重新校验通过或会话重置后清空。
+     */
+    val lanShareWildcardBanner = MutableStateFlow<String?>(null)
     val serviceMode = MutableStateFlow(ServiceMode.VPN)
     /** 当前生效的路由模式/绕过大陆（供通知栏展示；由服务在读取设置时同步）。 */
     val routeMode = MutableStateFlow(RouteMode.RULE)
@@ -227,9 +233,9 @@ object ServiceState {
                     val line = (if (entry.id == 0L) entry.copy(id = logSequence.incrementAndGet()) else entry)
                         .copy(
                             time = monotonicTime,
-                            // 内存日志（界面显示）与导出共用同一份已剥离 ANSI 的文本；
-                            // 导出路径本身也会再剥离一次，兼容历史/外部来源的转义序列。
-                            message = LogRedactor.stripAnsi(entry.message),
+                            // 1.0.16 第三轮：内存日志（界面显示）与导出共用同一份脱敏文本（同时剥离 ANSI）；
+                            // 内核/引擎错误原文中的凭据、链接、UUID 不得原样出现在日志页。
+                            message = LogRedactor.redact(entry.message),
                         )
                         .let { if (force) it.copy(pinned = true) else it }
                     logBuffer.addLast(line)
@@ -298,6 +304,7 @@ object ServiceState {
         resetEngineSession()
         traffic.value = TrafficStats()
         startedAt.value = 0L
+        lanShareWildcardBanner.value = null
     }
 
     /** 清空会话元数据（连接失败/停止后不留半状态；下一次成功启动再提交）。 */

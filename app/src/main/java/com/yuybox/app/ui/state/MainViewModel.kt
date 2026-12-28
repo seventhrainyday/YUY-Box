@@ -33,6 +33,8 @@ import com.yuybox.app.service.NodeTrafficRecord
 import com.yuybox.app.service.OutboundTraffic
 import com.yuybox.app.service.ServiceState
 import com.yuybox.app.service.TrafficStats
+import com.yuybox.app.sub.BackgroundSelectionFallbackPolicy
+import com.yuybox.app.sub.BackgroundUpdateReload
 import com.yuybox.app.sub.SubscriptionUpdateResult
 import com.yuybox.app.sub.SubscriptionScheduler
 import com.yuybox.app.system.GeoDataProvisioner
@@ -213,6 +215,8 @@ data class UiState(
     val serviceWarnings: List<String> = emptyList(),
     /** 1.0.16 #34：通知权限关闭时健康告警的替代提示（主页应用内横幅）；null=无。 */
     val healthAlertBanner: String? = null,
+    /** 1.0.16 第三轮：lanShare 通配监听未校验（/proc 不可读回退 loopback connect）的应用内横幅。 */
+    val lanShareWildcardBanner: String? = null,
     val outboundDelays: Map<String, DelayInfo> = emptyMap(),
     val groupsState: Map<String, GroupView> = emptyMap(),
     val outboundTraffic: Map<String, OutboundTraffic> = emptyMap(),
@@ -408,7 +412,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             ServiceState.error.collect { e ->
-                _ui.update { it.copy(serviceError = e) }
+                // 1.0.16 第三轮：内核/引擎错误原文出口（UI 错误横幅）统一脱敏，不展示凭据。
+                _ui.update { it.copy(serviceError = e?.let { LogRedactor.redact(it) }) }
                 // reload 失败（包括恢复旧配置时的错误）后清空 hash，允许重试同一配置。
                 if (!e.isNullOrBlank()) lastReloadHash = null
             }
@@ -428,6 +433,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             ServiceState.healthAlertBanner.collect { banner ->
                 _ui.update { it.copy(healthAlertBanner = banner) }
+            }
+        }
+        viewModelScope.launch {
+            ServiceState.lanShareWildcardBanner.collect { banner ->
+                _ui.update { it.copy(lanShareWildcardBanner = banner) }
             }
         }
         viewModelScope.launch {
@@ -547,11 +557,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun fail(message: String) {
-        _ui.update { it.copy(actionError = message, busy = false) }
+        // 1.0.16 第三轮：UI 错误出口统一脱敏（内核/引擎错误原文可能夹带凭据/链接/UUID）。
+        _ui.update { it.copy(actionError = LogRedactor.redact(message), busy = false) }
     }
 
     private fun note(message: String) {
-        _ui.update { it.copy(actionMessage = message) }
+        // 1.0.16 第三轮：界面提示出口也统一脱敏（可能夹带内核/引擎错误原文）。
+        _ui.update { it.copy(actionMessage = LogRedactor.redact(message)) }
     }
 
     /** 供 UI 在本地 I/O（如保存文件）完成后反馈结果。 */
@@ -561,7 +573,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun summarize(errors: List<ConfigMessage>): String {
         val first = errors.firstOrNull() ?: return "配置校验失败"
-        return first.message + if (first.hint.isNotBlank()) "（${first.hint}）" else ""
+        val raw = first.message + if (first.hint.isNotBlank()) "（${first.hint}）" else ""
+        return LogRedactor.redact(raw)
     }
 
     // ======================= 连接 =======================
@@ -656,7 +669,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
                                     targetEngine = outcome.engine.wire,
                                     userInitiated = true,
-                                    onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
+                                    onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：${LogRedactor.redact(msg)}") } },
                                 )
                             }
                             return@withLock
@@ -691,7 +704,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
                     targetEngine = outcome.engine.wire,
                     userInitiated = true,
-                    onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
+                    onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：${LogRedactor.redact(msg)}") } },
                 )
                 return
             }
@@ -743,10 +756,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingOutcome = null
         // 断开即结束「本次连接」：「仅本次跳过」必须清除，下次连接重新提示。
         clearRuleSkips(RuleSkipState.Reason.DISCONNECT)
-        ConnectionManager.stopService(app)
+        val stopConfirmed = ConnectionManager.stopService(app)
         _ui.update { it.copy(busy = false, pendingRestartNotice = null) }
         // 1.0.16 第二轮追加审计：把「手动停止一次后不自动恢复（含开机自连失效，需手动连接）」写进 UI 说明。
-        note("已断开。手动停止后不会自动重连（开机自动连接也会失效），需要时请手动点击连接。")
+        // 1.0.16 第三轮追加审计：守卫停止未确认时绝不能提示「已断开」成功，要提示可再次点击重试。
+        if (!stopConfirmed) {
+            note(
+                "已请求停止，但守卫 VPN 停止尚未确认（网络仍可能被阻断）；请再次点击断开重试，" +
+                    "或查看错误提示。手动停止后不会自动重连。",
+            )
+        } else {
+            note("已断开。手动停止后不会自动重连（开机自动连接也会失效），需要时请手动点击连接。")
+        }
     }
 
     private var reloadJob: Job? = null
@@ -854,7 +875,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 wasConnected = true,
                                 vpnMode = outcome.settings.serviceMode == ServiceMode.VPN,
                                 targetEngine = outcome.engine.wire,
-                                onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：$msg") } },
+                                onFailure = { msg -> _ui.update { it.copy(busy = false, actionError = "切内核失败：${LogRedactor.redact(msg)}") } },
                             )
                             return@withLock
                         }
@@ -1689,6 +1710,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSubscription(id: String) {
         viewModelScope.launch {
+            // 1.0.16 第三轮：手动更新同样记录更新前的选中节点；被删改选必须与后台共用同一 policy/通知，不静默。
+            val previousSelectedId = settingsRepository.current().selectedProfileId
+            val previousSelectedName = previousSelectedId?.let { sid ->
+                repository.snapshotProfiles().firstOrNull { it.id == sid }?.name
+            }
             when (val result = app.subscriptionManager.update(id)) {
                 is SubscriptionUpdateResult.Updated -> {
                     _ui.update {
@@ -1701,6 +1727,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ),
                         )
                     }
+                    notifyManualUpdateSelectionFallback("manual-update", previousSelectedId, previousSelectedName)
                     reloadIfConnected()
                 }
                 SubscriptionUpdateResult.NotModified -> note("订阅未变化（304），旧节点保留")
@@ -1711,12 +1738,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateAllSubscriptions() {
         viewModelScope.launch {
+            val previousSelectedId = settingsRepository.current().selectedProfileId
+            val previousSelectedName = previousSelectedId?.let { sid ->
+                repository.snapshotProfiles().firstOrNull { it.id == sid }?.name
+            }
             _ui.update { it.copy(busy = true) }
             val (ok, failed) = app.subscriptionManager.updateAll(autoOnly = false)
             _ui.update { it.copy(busy = false) }
             note("订阅更新完成：成功 $ok，失败 $failed（失败的订阅保留旧节点）")
+            notifyManualUpdateSelectionFallback("manual-update-all", previousSelectedId, previousSelectedName)
             reloadIfConnected()
         }
+    }
+
+    /**
+     * 1.0.16 第三轮：手动订阅更新（单个/全部）选中节点被删自动切 fallback 时，复用后台同一
+     * [BackgroundSelectionFallbackPolicy] + [com.yuybox.app.sub.SubscriptionNotifier]：写 WARN 日志并弹通知
+     * （通知开关关闭时只写日志），同时在界面给出提示，绝不静默改选。
+     * 升级首刷同一节点 id 被 remap 时 `idMap` 使判定不误报。
+     */
+    private suspend fun notifyManualUpdateSelectionFallback(
+        source: String,
+        previousSelectedId: String?,
+        previousSelectedName: String?,
+    ) {
+        if (previousSelectedId.isNullOrBlank()) return
+        val idMap = app.repository.lastReplaceIdMap()
+        val handled = BackgroundUpdateReload.notifySelectionFallbackIfChanged(
+            app = app,
+            source = source,
+            previousSelectedId = previousSelectedId,
+            previousSelectedName = previousSelectedName,
+            idMap = idMap,
+        )
+        if (!handled) return
+        val notice = BackgroundSelectionFallbackPolicy.resolve(
+            source = source,
+            previousSelectedId = previousSelectedId,
+            previousSelectedName = previousSelectedName,
+            currentSelectedId = settingsRepository.current().selectedProfileId,
+            profiles = repository.snapshotProfiles(),
+            idMap = idMap,
+        )
+        note(notice?.contentText ?: "订阅更新删除了当前选中的节点，已自动切换（详见通知/日志）")
     }
 
     fun setSubscriptionEnabled(id: String, enabled: Boolean) {

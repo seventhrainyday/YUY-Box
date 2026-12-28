@@ -166,8 +166,11 @@ object GuardRestorePolicy {
         stopServiceReturned: Boolean,
         guardBlocking: Boolean,
         guardProcessAlive: Boolean,
+        markersDeleted: Boolean = true,
     ): GuardStopOutcome = when {
         guardBlocking || guardProcessAlive -> GuardStopOutcome.STILL_BLOCKING
+        // 1.0.16 第三轮追加审计：marker 删除与进程退出分别判定，不能只凭 marker 删除/进程消失就放行。
+        !markersDeleted -> GuardStopOutcome.STILL_BLOCKING
         !policyAllowed -> GuardStopOutcome.DENIED_BUT_GONE
         !stopServiceReturned -> GuardStopOutcome.CONFIRMED_AFTER_FALSE_RETURN
         else -> GuardStopOutcome.CONFIRMED
@@ -175,6 +178,49 @@ object GuardRestorePolicy {
 
     /** 只有确认守卫 TUN/进程真的消失，才允许 UI 报 STARTED；其它结果（含策略拒绝但已消失）都记日志后放行。 */
     fun guardStopAllowsStarted(outcome: GuardStopOutcome): Boolean = outcome != GuardStopOutcome.STILL_BLOCKING
+
+    /**
+     * 1.0.16 第三轮追加审计：守卫停止确认的详细分项证据。
+     * - marker 是否已删、TUN 是否仍阻断、守卫进程是否仍存活分别判定；
+     * - 仅「marker 已删」绝不算确认（进程仍存活时 TUN 可能仍被持有）；
+     * - 只有三者都干净（marker 已删 + 不再阻断 + 进程已退出）才 CONFIRMED。
+     */
+    enum class GuardStopConfirmation {
+        CONFIRMED,
+        MARKER_DELETED_BUT_STILL_BLOCKING,
+        MARKER_DELETED_BUT_PROCESS_ALIVE,
+        STILL_BLOCKING,
+        PROCESS_STILL_ALIVE,
+        MARKERS_STILL_PRESENT,
+    }
+
+    fun guardStopConfirmation(
+        markersDeleted: Boolean,
+        guardBlocking: Boolean,
+        guardProcessAlive: Boolean,
+    ): GuardStopConfirmation = when {
+        guardBlocking && markersDeleted -> GuardStopConfirmation.MARKER_DELETED_BUT_STILL_BLOCKING
+        guardBlocking -> GuardStopConfirmation.STILL_BLOCKING
+        guardProcessAlive && markersDeleted -> GuardStopConfirmation.MARKER_DELETED_BUT_PROCESS_ALIVE
+        guardProcessAlive -> GuardStopConfirmation.PROCESS_STILL_ALIVE
+        !markersDeleted -> GuardStopConfirmation.MARKERS_STILL_PRESENT
+        else -> GuardStopConfirmation.CONFIRMED
+    }
+
+    fun guardStopConfirmationAllowsStarted(confirmation: GuardStopConfirmation): Boolean =
+        confirmation == GuardStopConfirmation.CONFIRMED
+
+    // ===== 1.0.16 第三轮追加审计：用户停止（含已是 STOPPED 再点停止）必须以守卫实测消失为准 =====
+
+    enum class UserStopUiOutcome { STOPPED_CONFIRMED, GUARD_STILL_PRESENT }
+
+    fun userStopUiOutcome(guardBlocking: Boolean, guardProcessAlive: Boolean): UserStopUiOutcome =
+        if (guardBlocking || guardProcessAlive) UserStopUiOutcome.GUARD_STILL_PRESENT
+        else UserStopUiOutcome.STOPPED_CONFIRMED
+
+    fun userStopStillBlockingMessage(guardBlocking: Boolean, guardProcessAlive: Boolean): String =
+        "已请求停止代理，但守卫 VPN 停止未确认（blocking=$guardBlocking, alive=$guardProcessAlive）；" +
+            "网络仍可能被阻断，请再次点击断开或重试连接"
 
     /** 1.0.16 第二轮追加审计：ACTION_START / 重启入口对 user-stop marker 的处理顺序。 */
     enum class StartRequestGateDecision {

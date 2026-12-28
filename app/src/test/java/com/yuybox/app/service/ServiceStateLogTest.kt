@@ -2,6 +2,7 @@ package com.yuybox.app.service
 
 import com.yuybox.core.model.LogLevel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -139,5 +140,36 @@ class ServiceStateLogTest {
         val message = ServiceState.logs.value.single().message
         assertEquals("FATAL[0000] 中文日志 [10]\n第二行", message)
         assertTrue(!message.contains("\u001B"))
+    }
+
+    @Test
+    fun kernelErrorLogsAreRedactedBeforeUiDisplay() {
+        // 1.0.16 第三轮：内核/引擎错误原文进 UI 日志前统一走 LogRedactor（凭据/链接/UUID 不得原样显示）。
+        ServiceState.clearLogs()
+        ServiceState.configureLogs(maxLines = 100, level = ServiceState.LEVEL_TRACE)
+        ServiceState.appendLogs(
+            listOf(
+                LogLine(
+                    time = 1L,
+                    level = ServiceState.LEVEL_ERROR,
+                    levelName = "ERROR",
+                    message = "kernel error: password=super-secret token=abc123456789 uuid=11111111-2222-3333-4444-555555555555",
+                ),
+            ),
+        )
+        val message = ServiceState.logs.value.single().message
+        assertTrue("密码不得原样显示: $message", !message.contains("super-secret"))
+        assertTrue("token 不得原样显示: $message", !message.contains("abc123456789"))
+        assertTrue("UUID 不得原样显示: $message", !message.contains("11111111-2222-3333-4444-555555555555"))
+        assertTrue(message.contains("kernel error"))
+    }
+
+    @Test
+    fun lanShareWildcardBannerIsClearedOnSessionReset() {
+        // 1.0.16 第三轮：lanShare 通配监听未校验横幅由服务写入，会话重置/停止后必须清空（不残留旧提示）。
+        ServiceState.lanShareWildcardBanner.value =
+            "lanShare 通配监听未校验（/proc 不可读，回退回环连接）"
+        ServiceState.resetSession()
+        assertNull(ServiceState.lanShareWildcardBanner.value)
     }
 }

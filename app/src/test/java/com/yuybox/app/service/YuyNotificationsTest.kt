@@ -480,9 +480,12 @@ class YuyNotificationsTest {
         // 空消息也给可读兜底，不出现空白通知。
         val blank = YuyNotifications.buildFailureNotificationContent("   ", isChinese = true)
         assertTrue(blank.text.isNotBlank())
-        // 超长消息截断（不把整段日志塞进通知）。
-        val long = YuyNotifications.buildFailureNotificationContent("x".repeat(2000), isChinese = true)
-        assertEquals(800, long.text.length)
+        // 超长消息截断（不把整段日志塞进通知）；用带空格的文本避免被长串脱敏规则整体替换。
+        val long = YuyNotifications.buildFailureNotificationContent("x ".repeat(600), isChinese = true)
+        assertTrue("超长消息必须截断到 800 字符以内: ${long.text.length}", long.text.length <= 800)
+        // 单个 64+ 字符长串按凭据兜底规则整体打码（不得原样进入通知）。
+        val blob = YuyNotifications.buildFailureNotificationContent("token " + "a".repeat(200), isChinese = true)
+        assertFalse("长串凭据不得原样进入通知: ${blob.text}", blob.text.contains("a".repeat(200)))
     }
 
     @Test
@@ -531,5 +534,39 @@ class YuyNotificationsTest {
         assertEquals(YuyNotifications.NOTIFICATION_ID + 2, YuyNotifications.HEALTH_ALERT_NOTIFICATION_ID)
         assertTrue(YuyNotifications.HEALTH_ALERT_NOTIFICATION_ID != YuyNotifications.NOTIFICATION_ID)
         assertTrue(YuyNotifications.HEALTH_ALERT_NOTIFICATION_ID != YuyNotifications.NOTIFICATION_ID + 1)
+    }
+
+    // ===================== 1.0.16 第三轮：内核错误原文出口脱敏 =====================
+
+    @Test
+    fun statusNotificationRedactsKernelErrorCredentials() {
+        val secret = "password=super-secret-pass"
+        val failed = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.FAILED,
+            profileName = "日本大阪",
+            engine = KernelEngine.SING_BOX,
+            routeMode = RouteMode.RULE,
+            bypassCn = true,
+            error = "kernel error: $secret token=abc123456789",
+            traffic = TrafficStats(),
+            startedAt = 0L,
+            now = 1_000L,
+            isChinese = true,
+        )
+        assertFalse("常驻通知不得原样展示内核错误里的凭据: ${failed.contentText}", failed.contentText.contains("super-secret-pass"))
+        assertFalse(failed.bigText.contains("super-secret-pass"))
+        assertFalse(failed.bigText.contains("abc123456789"))
+        assertTrue("仍应保留可读的错误信息", failed.contentText.contains("启动失败"))
+    }
+
+    @Test
+    fun failureNotificationRedactsKernelErrorCredentials() {
+        val zh = YuyNotifications.buildFailureNotificationContent(
+            "内核校验失败：Authorization: Bearer abcdef123456 password=super-secret-pass",
+            isChinese = true,
+        )
+        assertFalse("失败通知正文不得原样展示凭据: ${zh.text}", zh.text.contains("super-secret-pass"))
+        assertFalse(zh.text.contains("abcdef123456"))
+        assertTrue(zh.text.isNotBlank())
     }
 }

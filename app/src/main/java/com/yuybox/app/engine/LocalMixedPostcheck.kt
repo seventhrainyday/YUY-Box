@@ -33,6 +33,12 @@ import kotlinx.serialization.json.intOrNull
  */
 object LocalMixedPostcheck {
     const val DEFAULT_TIMEOUT_MS = 2_500L
+    /**
+     * 1.0.16 第三轮：lanShare 通配监听未校验时 UI 应用内横幅的固定文案（引擎以
+     * [com.yuybox.app.engine.EngineEvent.Warning] 上报，Dashboard 显示；不只写日志 WARN）。
+     */
+    const val LAN_SHARE_WILDCARD_UNVERIFIED_BANNER =
+        "lanShare 通配监听未校验（/proc 不可读，回退回环连接）"
 
     /** 三核统一的本地入站后验结果（含路径与通配校验状态，供引擎记录 WARN/trace）。 */
     internal data class Outcome(

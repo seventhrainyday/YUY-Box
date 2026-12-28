@@ -649,6 +649,7 @@ class GuardVpnService : VpnService() {
                 // 策略拒绝也要实测守卫当前状态：可能系统已替换守卫（isBlocking=false / 进程已退出）。
                 val blocking = runCatching { isBlocking(app) }.getOrDefault(true)
                 val alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+                val markersDeleted = !guardMarkersPresent(app)
                 if (!blocking && !alive) {
                     // 守卫实测已不存在：清掉刚写的 denied 原因，避免 UI 展示过期 blockedReason。
                     runCatching { File(app.filesDir, BLOCKED_MARKER).delete() }
@@ -658,6 +659,7 @@ class GuardVpnService : VpnService() {
                     stopServiceReturned = false,
                     guardBlocking = blocking,
                     guardProcessAlive = alive,
+                    markersDeleted = markersDeleted,
                 )
             }
             return stopInternal(context, "session-established(vpnMode=$vpnMode,tun=$tunEstablished)")
@@ -704,29 +706,38 @@ class GuardVpnService : VpnService() {
             val gone = awaitGuardGone(app, confirmTimeoutMs)
             val blocking = if (gone) false else runCatching { isBlocking(app) }.getOrDefault(true)
             val alive = if (gone) false else runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+            // 1.0.16 第三轮追加审计：marker 删除与进程退出分别判定（不能只凭 marker 已删就返回成功）。
+            val markersDeleted = !guardMarkersPresent(app)
             val result = StopResult(
                 policyAllowed = true,
                 stopServiceReturned = stopReturned,
                 guardBlocking = blocking,
                 guardProcessAlive = alive,
+                markersDeleted = markersDeleted,
             )
             val onMainThread = Looper.myLooper() == Looper.getMainLooper()
             when {
                 !result.confirmed && onMainThread -> PersistentLog.append(
                     "INFO",
-                    "[guard] stop requested on main thread ($reason): stopService=$stopReturned blocking=$blocking alive=$alive; " +
+                    "[guard] stop requested on main thread ($reason): stopService=$stopReturned blocking=$blocking " +
+                        "alive=$alive markersDeleted=$markersDeleted; " +
                         "exit confirmation deferred (caller must verify before reporting STARTED/STOPPED)",
                 )
                 !result.confirmed -> PersistentLog.append(
                     "ERROR",
-                    "[guard] stop not confirmed ($reason): stopService=$stopReturned blocking=$blocking alive=$alive; " +
+                    "[guard] stop not confirmed ($reason): stopService=$stopReturned blocking=$blocking " +
+                        "alive=$alive markersDeleted=$markersDeleted; " +
                         "guard TUN may still block, MUST NOT report STARTED",
                 )
                 !stopReturned -> PersistentLog.append(
                     "WARN",
-                    "[guard] stopService returned false but guard verified gone ($reason: blocking=false alive=false)",
+                    "[guard] stopService returned false but guard verified gone " +
+                        "($reason: blocking=false alive=false markersDeleted=$markersDeleted)",
                 )
-                else -> PersistentLog.append("INFO", "[guard] stop confirmed ($reason)")
+                else -> PersistentLog.append(
+                    "INFO",
+                    "[guard] stop confirmed ($reason: blocking=false alive=false markersDeleted=$markersDeleted)",
+                )
             }
             if (result.confirmed) runCatching { File(app.filesDir, BLOCKED_MARKER).delete() }
             return result
@@ -749,9 +760,21 @@ class GuardVpnService : VpnService() {
             return guardGoneOnce(app)
         }
 
-        private fun guardGoneOnce(app: Context): Boolean =
-            !runCatching { isBlocking(app) }.getOrDefault(true) &&
-                !runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+        /**
+         * 1.0.16 第三轮追加审计：守卫 marker 文件是否仍存在（与进程存活分别判定，不能只看 marker）。
+         * 先调用 isBlocking()（无人持锁时会清理 stale marker）再读本函数。
+         */
+        private fun guardMarkersPresent(app: Context): Boolean = runCatching {
+            File(app.filesDir, READY_MARKER).isFile || File(app.filesDir, BLOCKING_MARKER).isFile
+        }.getOrDefault(true)
+
+        private fun guardGoneOnce(app: Context): Boolean {
+            val blocking = runCatching { isBlocking(app) }.getOrDefault(true)
+            val alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+            val markersDeleted = !guardMarkersPresent(app)
+            return GuardRestorePolicy.guardStopConfirmation(markersDeleted, blocking, alive) ==
+                GuardRestorePolicy.GuardStopConfirmation.CONFIRMED
+        }
 
         /** 1.0.16 第二轮追加审计：守卫停止结果（策略 + stopService 返回值 + 实测阻断/进程存活）。 */
         data class StopResult(
@@ -759,6 +782,8 @@ class GuardVpnService : VpnService() {
             val stopServiceReturned: Boolean,
             val guardBlocking: Boolean,
             val guardProcessAlive: Boolean,
+            /** 1.0.16 第三轮追加审计：marker 是否已删（与进程退出分开判定，单独为 true 不算确认）。 */
+            val markersDeleted: Boolean = true,
         ) {
             val outcome: GuardRestorePolicy.GuardStopOutcome
                 get() = GuardRestorePolicy.guardStopOutcome(
@@ -766,11 +791,20 @@ class GuardVpnService : VpnService() {
                     stopServiceReturned = stopServiceReturned,
                     guardBlocking = guardBlocking,
                     guardProcessAlive = guardProcessAlive,
+                    markersDeleted = markersDeleted,
+                )
+
+            val confirmation: GuardRestorePolicy.GuardStopConfirmation
+                get() = GuardRestorePolicy.guardStopConfirmation(
+                    markersDeleted = markersDeleted,
+                    guardBlocking = guardBlocking,
+                    guardProcessAlive = guardProcessAlive,
                 )
 
             /** 只有确认守卫 TUN/进程真的消失才允许调用方把 UI 报成 STARTED。 */
             val confirmed: Boolean
-                get() = GuardRestorePolicy.guardStopAllowsStarted(outcome)
+                get() = GuardRestorePolicy.guardStopAllowsStarted(outcome) &&
+                    GuardRestorePolicy.guardStopConfirmationAllowsStarted(confirmation)
         }
 
         /**

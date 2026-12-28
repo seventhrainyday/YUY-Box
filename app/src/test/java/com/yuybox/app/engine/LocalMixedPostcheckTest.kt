@@ -3,6 +3,7 @@ package com.yuybox.app.engine
 import com.yuybox.app.engine.mihomo.ListenVerifyPath
 import com.yuybox.app.engine.mihomo.ListenVerifyResult
 import com.yuybox.core.model.AppSettings
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -222,5 +223,14 @@ class LocalMixedPostcheckTest {
         assertTrue(thrown!!.message.orEmpty().contains("后验失败"))
         assertFalse("失败路径不应发未校验 WARN", warned)
         assertTrue(LocalMixedPostcheck.evaluate(base.copy(localMixedEnabled = false)).skipped)
+    }
+
+    @Test
+    fun wildcardUnverifiedBannerTextIsFixedForUi() {
+        // 1.0.16 第三轮：lanShare 通配监听未校验时 UI 横幅的固定文案（不只日志 WARN）。
+        assertEquals(
+            "lanShare 通配监听未校验（/proc 不可读，回退回环连接）",
+            LocalMixedPostcheck.LAN_SHARE_WILDCARD_UNVERIFIED_BANNER,
+        )
     }
 }

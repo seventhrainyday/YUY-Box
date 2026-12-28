@@ -157,3 +157,39 @@ object ReloadRequestMerger {
     /** 合并后请求是否需要通知 IPv6 跟随策略「本次重载成功/失败」。 */
     fun shouldNotifyIpv6Follow(sources: Set<String>): Boolean = "IPV6_AUTO_FOLLOW" in sources
 }
+
+/**
+ * 1.0.16 第三轮追加审计：停止请求携带发起时 generation。
+ * 若执行时当前 generation 已前进（新的停止/onRevoke 已接管清理），旧 stopEverything 只清理
+ * 对应旧代次残留，绝不触碰新会话（不写状态、不停引擎/TUN/守卫）。
+ */
+object StopRequestPolicy {
+    enum class Decision { PROCEED, STALE_IGNORE }
+
+    fun decide(stopGeneration: Long, currentGeneration: Long): Decision =
+        if (stopGeneration == currentGeneration) Decision.PROCEED else Decision.STALE_IGNORE
+
+    /** 旧停止可以清理的残留仅限「与该旧代次绑定」的 pending reload；当前新代次请求不得被旧停止清掉。 */
+    fun canClearPendingReload(
+        stopGeneration: Long,
+        pendingReloadGeneration: Long?,
+        currentGeneration: Long,
+    ): Boolean = decide(stopGeneration, currentGeneration) == Decision.STALE_IGNORE &&
+        pendingReloadGeneration == stopGeneration
+}
+
+/**
+ * 1.0.16 第三轮追加审计：守卫停止轮询返回后、写 STARTED 前的复查策略。
+ * 停止/启动竞态下用户可能已经在轮询期间停止：这时绝不能把 UI 报成 STARTED（假已连接）。
+ */
+object SessionStartCommitPolicy {
+    enum class Decision { COMMIT_STARTED, USER_STOPPED, SUPERSEDED }
+
+    fun decideAfterGuardStop(sessionStillCurrent: Boolean, userStopMarker: Boolean): Decision = when {
+        userStopMarker -> Decision.USER_STOPPED
+        !sessionStillCurrent -> Decision.SUPERSEDED
+        else -> Decision.COMMIT_STARTED
+    }
+
+    fun allowsStarted(decision: Decision): Boolean = decision == Decision.COMMIT_STARTED
+}

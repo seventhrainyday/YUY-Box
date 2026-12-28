@@ -75,6 +75,8 @@ object BackgroundUpdateReload {
         source: String,
         previousSelectedId: String?,
         previousSelectedName: String?,
+        /** 1.0.16 第三轮：本次订阅刷新的旧 id → 新 id 映射（同一节点换 id 不算被删，不误弹通知）。 */
+        idMap: Map<String, String> = emptyMap(),
         log: (String, String) -> Unit = { level, message -> PersistentLog.append(level, message) },
         notify: (BackgroundSelectionFallbackPolicy.Notice) -> Unit = { notice ->
             SubscriptionNotifier.notifySelectionFallback(app, notice)
@@ -92,6 +94,7 @@ object BackgroundUpdateReload {
             notificationsEnabled = SubscriptionUpdateNotificationPolicy.shouldNotify(settings),
             log = log,
             notify = notify,
+            idMap = idMap,
         )
     }
 }

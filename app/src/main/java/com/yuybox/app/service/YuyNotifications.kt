@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.yuybox.app.MainActivity
 import com.yuybox.app.R
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.ServiceMode
@@ -174,7 +175,9 @@ object YuyNotifications {
             }
         } else 0L
         val chronometerFormat = if (isChinese) "时长 %s" else "Duration %s"
-        val errorLine = error?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        // 1.0.16 第三轮：内核/引擎错误原文进入通知前统一脱敏（凭据/链接/UUID 不得原样展示）。
+        val safeError = error?.let { LogRedactor.redact(it) }
+        val errorLine = safeError?.trim()?.takeIf { it.isNotEmpty() }?.let {
             (if (isChinese) "失败：" else "Error: ") + it.take(240)
         }
         return when (status) {
@@ -238,7 +241,7 @@ object YuyNotifications {
                 )
             }
             ConnectionStatus.FAILED -> {
-                val text = if (isChinese) "启动失败：${error.orEmpty()}" else "Failed: ${error.orEmpty()}"
+                val text = if (isChinese) "启动失败：${safeError.orEmpty()}" else "Failed: ${safeError.orEmpty()}"
                 val nodeLabel = if (isChinese) "节点：$node" else "Node: $node"
                 val lines = listOfNotNull(
                     text,
@@ -292,6 +295,8 @@ object YuyNotifications {
             ?: return false
         return runCatching {
             val isChinese = Locale.getDefault().language.startsWith("zh")
+            val safeTitle = LogRedactor.redact(title)
+            val safeText = LogRedactor.redact(text)
             val contentIntent = PendingIntent.getActivity(
                 context,
                 0,
@@ -306,9 +311,9 @@ object YuyNotifications {
                 .build()
             val notification = NotificationCompat.Builder(context, CHANNEL_MISC)
                 .setSmallIcon(R.drawable.ic_stat_yuy)
-                .setContentTitle(title.take(80))
-                .setContentText(text.take(180))
-                .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(800)))
+                .setContentTitle(safeTitle.take(80))
+                .setContentText(safeText.take(180))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(safeText.take(800)))
                 .setAutoCancel(true)
                 .setContentIntent(contentIntent)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -366,7 +371,8 @@ object YuyNotifications {
     )
 
     fun buildFailureNotificationContent(message: String, isChinese: Boolean): FailureNotificationContent {
-        val body = message.trim().take(800).ifBlank {
+        // 1.0.16 第三轮：失败通知出口统一脱敏（内核/引擎错误原文不得带凭据/链接原样出门）。
+        val body = LogRedactor.redact(message).trim().take(800).ifBlank {
             if (isChinese) "连接失败（无详细信息）" else "Connection failed (no details)"
         }
         return FailureNotificationContent(
@@ -422,7 +428,7 @@ object YuyNotifications {
 
     /** 1.0.16 #34：通知不可达时主页应用内横幅文案（纯函数，便于单测）。 */
     fun healthAlertBannerText(title: String, text: String, isChinese: Boolean): String =
-        if (isChinese) "$title：$text" else "$title: $text"
+        if (isChinese) "${LogRedactor.redact(title)}：${LogRedactor.redact(text)}" else "${LogRedactor.redact(title)}: ${LogRedactor.redact(text)}"
 
     /** 锁屏脱敏文案（纯函数，便于单测确认不含节点/详情/速度）。 */
     fun publicStatusText(isChinese: Boolean): String =

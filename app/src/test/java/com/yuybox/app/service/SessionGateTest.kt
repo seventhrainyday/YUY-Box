@@ -172,4 +172,58 @@ class SessionGateTest {
             SessionSupersededPolicy.terminalStatus(ConnectionStatus.FAILED, engineStillRunning = false),
         )
     }
+
+    // ===== 1.0.16 第三轮追加审计：停止/启动串行化 =====
+
+    @Test
+    fun oldStopEverythingWithStaleGenerationCannotKillNewSession() {
+        // 停止请求携带发起时 generation；代次已被新的停止/onRevoke 推进时，旧停止只清理旧代次残留。
+        val generation = SessionGeneration(0L)
+        val stop1 = generation.next() // 第一次停止：0 -> 1
+        assertEquals(StopRequestPolicy.Decision.PROCEED, StopRequestPolicy.decide(stop1, generation.current()))
+
+        // 新的停止/换代：1 -> 2；旧 stop1 必须被丢弃，不得触碰新会话
+        val stop2 = generation.next()
+        assertEquals(StopRequestPolicy.Decision.STALE_IGNORE, StopRequestPolicy.decide(stop1, generation.current()))
+        assertEquals(StopRequestPolicy.Decision.PROCEED, StopRequestPolicy.decide(stop2, generation.current()))
+
+        // 旧代次绑定的 pending reload 可清；当前新代次请求不可被旧停止清掉
+        assertTrue(StopRequestPolicy.canClearPendingReload(stop1, pendingReloadGeneration = stop1, currentGeneration = stop2))
+        assertFalse(StopRequestPolicy.canClearPendingReload(stop1, pendingReloadGeneration = stop2, currentGeneration = stop2))
+        assertFalse(StopRequestPolicy.canClearPendingReload(stop2, pendingReloadGeneration = stop2, currentGeneration = stop2))
+    }
+
+    @Test
+    fun guardStopPollReturnMustRecheckSessionCurrentAndUserStopBeforeStarted() {
+        // 守卫停止轮询返回后：会话仍当前且无 user-stop 才允许写 STARTED
+        assertEquals(
+            SessionStartCommitPolicy.Decision.COMMIT_STARTED,
+            SessionStartCommitPolicy.decideAfterGuardStop(sessionStillCurrent = true, userStopMarker = false),
+        )
+        // 用户已停止（即便 session 仍被视作 current）绝不能写 STARTED
+        assertEquals(
+            SessionStartCommitPolicy.Decision.USER_STOPPED,
+            SessionStartCommitPolicy.decideAfterGuardStop(sessionStillCurrent = true, userStopMarker = true),
+        )
+        // 会话被新代次/停止取代：不得写 STARTED
+        assertEquals(
+            SessionStartCommitPolicy.Decision.SUPERSEDED,
+            SessionStartCommitPolicy.decideAfterGuardStop(sessionStillCurrent = false, userStopMarker = false),
+        )
+        assertFalse(SessionStartCommitPolicy.allowsStarted(SessionStartCommitPolicy.Decision.USER_STOPPED))
+        assertFalse(SessionStartCommitPolicy.allowsStarted(SessionStartCommitPolicy.Decision.SUPERSEDED))
+
+        // 模拟守卫停止轮询期间用户点停止：token=5 的会话被停止递增到 6 并写 user-stop marker
+        val generation = SessionGeneration(5L)
+        val token = generation.current()
+        var userStopMarker = false
+        generation.next() // ACTION_STOP 先递增 generation
+        userStopMarker = true
+        val decision = SessionStartCommitPolicy.decideAfterGuardStop(
+            sessionStillCurrent = generation.isCurrent(token),
+            userStopMarker = userStopMarker,
+        )
+        assertEquals(SessionStartCommitPolicy.Decision.USER_STOPPED, decision)
+        assertFalse(SessionStartCommitPolicy.allowsStarted(decision))
+    }
 }

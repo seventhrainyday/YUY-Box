@@ -130,6 +130,12 @@ sealed interface EngineEvent {
     /** 引擎失败（启动失败/无法恢复）；[fatal] 表示会话应终止。 */
     data class Failed(val message: String, val fatal: Boolean = true) : EngineEvent
 
+    /**
+     * 1.0.16 第三轮：引擎上报的应用内提示（非致命，但 UI 必须可见，不能只写日志 WARN）。
+     * 目前用于 lanShare 通配监听未校验：null 表示清除上一条提示（重新校验通过/关闭 lanShare）。
+     */
+    data class Warning(val message: String? = null) : EngineEvent
+
     /** 内核请求停止服务。 */
     data object StopRequested : EngineEvent
 

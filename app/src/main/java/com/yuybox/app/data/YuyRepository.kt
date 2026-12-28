@@ -57,10 +57,21 @@ class YuyRepository(
     /** 最近一次节点删除/订阅刷新/去重事务内的引用清理报告（不落库，供 UI/日志展示）。 */
     private val referenceReports = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
 
+    /**
+     * 1.0.16 第三轮：最近订阅刷新产生/累积的「旧 id → remap 后新 id」映射（不落库）。
+     * 供后台 Worker 与手动更新在刷新后判断选中节点是「同一节点 id 变了」还是真正被删，
+     * 避免升级首刷换 id 时误弹「节点已删除已切换」通知。
+     */
+    private val lastReplaceIdMapRef =
+        java.util.concurrent.atomic.AtomicReference<Map<String, String>>(emptyMap())
+
     override suspend fun countProfiles(subscriptionId: String): Int =
         profileDao.getAll().count { it.subscriptionId == subscriptionId }
 
     override suspend fun lastReferenceReport(): List<String> = referenceReports.get()
+
+    /** 最近订阅刷新累积的旧 id → 新 id 映射（无刷新时为空）。 */
+    fun lastReplaceIdMap(): Map<String, String> = lastReplaceIdMapRef.get()
 
     /** 进程内节点流量库；兼容未通过构造注入的现有调用方，JVM 单测/初始化前返回 null。 */
     private fun trafficStore(): NodeTrafficStore? =
@@ -275,6 +286,8 @@ class YuyRepository(
                 subscriptionDao.upsertAll(subscriptions.map { subscriptionEntity(it) })
             }
         }
+        // 1.0.16 第三轮：清掉旧备份/旧 id 的 remap 记录，避免删除/恢复后残留映射误判「同一节点」。
+        lastReplaceIdMapRef.set(emptyMap())
         return reports
     }
 
@@ -689,6 +702,9 @@ class YuyRepository(
             }
         }
         referenceReports.set(report)
+        // 1.0.16 第三轮：记录本次刷新的旧 id → 新 id 映射，供后台/手动更新后的选中节点 fallback 判定
+        // 区分「同一节点 id 变了（remap）」与「节点真正被删」；累积以免多订阅更新时后者覆盖前者。
+        if (idMap.isNotEmpty()) lastReplaceIdMapRef.set(lastReplaceIdMapRef.get() + idMap)
         // 订阅刷新换确定性 id：累计流量随 idMap 迁移到新 id（旧键删除、目标键已有记录则合并），
         // 刷新后消失的旧节点记录一并清理；手动节点/其他订阅记录不受影响。
         val finalIds = finalProfiles.mapTo(HashSet()) { it.id }

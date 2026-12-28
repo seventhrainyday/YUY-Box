@@ -10,6 +10,7 @@ import com.yuybox.app.MainActivity
 import com.yuybox.app.R
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.service.YuyNotifications
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.UpdatePath
 import java.util.Locale
 
@@ -39,7 +40,8 @@ object SubscriptionNotifier {
             val notice = SubscriptionUpdateNotificationPolicy.buildFailureNotice(
                 subscriptionName = subscriptionName,
                 // 1.0.15 #2：通知出口统一走脱敏，绝不展示 URL 路径 token / Authorization / Bearer。
-                reason = SubscriptionUpdatePolicy.redactSecrets(reason),
+                // 1.0.16 第三轮：与日志/UI 出口共用 LogRedactor（→ ConfigRedactor.redactText 唯一实现）。
+                reason = LogRedactor.redact(reason),
                 path = path,
                 isChinese = isChinese,
             )
@@ -87,7 +89,7 @@ object SubscriptionNotifier {
             context = context,
             subscriptionId = "worker",
             subscriptionName = if (Locale.getDefault().language.startsWith("zh")) "定时更新" else "Scheduled update",
-            reason = SubscriptionUpdatePolicy.redactSecrets(reason),
+            reason = LogRedactor.redact(reason),
             path = null,
         )
     }

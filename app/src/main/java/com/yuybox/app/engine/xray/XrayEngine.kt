@@ -234,12 +234,7 @@ class XrayEngine internal constructor(
                 nativeStarted = true
                 // 27：统一本地 mixed 入站监听后验；失败抛错由 catch 清理并上报，不报已连接。
                 // 1.0.16 #7：lanShare + /proc 不可读回退 loopback connect 时写 trace + WARN「通配监听未校验」。
-                com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
-                    "xray",
-                    session.settings,
-                    session.config,
-                    probe = localMixedProbe,
-                ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
+                verifyLocalMixed(session.settings, session.config)
                 this@XrayEngine.host = host
                 this@XrayEngine.session = session
                 tunFd = fd
@@ -338,12 +333,7 @@ class XrayEngine internal constructor(
                 if (error != null) throw EngineException("Xray 配置重载失败：$error")
                 nativeStarted = true
                 // 27：reload 后同样做本地 mixed 入站监听后验，失败抛错由服务层回滚旧配置。
-                com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
-                    "xray",
-                    session.settings,
-                    session.config,
-                    probe = localMixedProbe,
-                ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
+                verifyLocalMixed(session.settings, session.config)
                 this@XrayEngine.session = session
                 this@XrayEngine.host = attachedHost
                 nativeRunning = true
@@ -773,6 +763,29 @@ class XrayEngine internal constructor(
 
     private fun errorText(t: Throwable): String =
         LogRedactor.redact(t.message ?: t.javaClass.simpleName)
+
+    /**
+     * 27 / 1.0.16 第三轮：xray 本地 mixed 入站监听后验。
+     * 失败直接抛错（服务层回滚）；lanShare 通配监听未校验时除 WARN 日志外，还发
+     * [EngineEvent.Warning] 让主页横幅明示（不能只留在日志里）；通过/无需校验时清除横幅。
+     */
+    private fun verifyLocalMixed(settings: AppSettings, config: String?) {
+        val outcome = com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
+            "xray",
+            settings,
+            config,
+            probe = localMixedProbe,
+        ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
+        emit(
+            EngineEvent.Warning(
+                if (outcome.wildcardUnverified) {
+                    com.yuybox.app.engine.LocalMixedPostcheck.LAN_SHARE_WILDCARD_UNVERIFIED_BANNER
+                } else {
+                    null
+                },
+            ),
+        )
+    }
 
     private fun logPollBackoff(intervalMs: Long) {
         val capped = pollPolicy.maxIntervalMs > pollIntervalMs && intervalMs >= pollPolicy.maxIntervalMs

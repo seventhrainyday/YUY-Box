@@ -11,6 +11,10 @@ import com.yuybox.core.model.ProxyProfile
  *
  * 判定：上一次选中的节点 id 非空、刷新后该节点已不存在、且当前选中项确实变了（改为 fallback 或清空）→
  * 必须通知 + 写日志；其它情况（选中节点仍在 / 本来就未选 / 选中项未变）返回 null，不打扰。
+ *
+ * 1.0.16 第三轮：订阅升级首刷会把同一节点的 id 从旧确定性 id 换成新 id（remap）。此时旧 id 已不在
+ * profiles 里、selectedProfileId 也已改成新 id，但仍是同一节点——必须用 remap 后的新 id 与原选中 id
+ * 比较，绝不能误弹「节点已删除已切换」通知；只有真正消失（remap 后仍不存在/没有映射）才通知。
  */
 object BackgroundSelectionFallbackPolicy {
     /** 通知点击后打开的页面名（MainViewModel.handleIntent 的 screen 值）。 */
@@ -32,10 +36,16 @@ object BackgroundSelectionFallbackPolicy {
         previousStillExists: Boolean,
         currentSelectedId: String?,
         currentSelectedName: String?,
+        /** 原选中 id 经订阅刷新 remap 后的新 id（同一节点）；null 表示没有映射。 */
+        remappedPreviousId: String? = null,
     ): Notice? {
         val previous = previousSelectedId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         if (previousStillExists) return null
-        if (currentSelectedId?.trim() == previous) return null
+        val current = currentSelectedId?.trim()?.takeIf { it.isNotEmpty() }
+        if (current == previous) return null
+        // 1.0.16 第三轮：remap 后仍是同一节点（id 从旧变新）→ 不是被删改选，不通知。
+        val remapped = remappedPreviousId?.trim()?.takeIf { it.isNotEmpty() }
+        if (remapped != null && current == remapped) return null
         val fromName = previousSelectedName?.trim()?.takeIf { it.isNotEmpty() } ?: previous
         val toName = currentSelectedName?.trim()?.takeIf { it.isNotEmpty() }
         val toLabel = toName ?: currentSelectedId?.trim()?.takeIf { it.isNotEmpty() } ?: "无可用节点"
@@ -67,9 +77,15 @@ object BackgroundSelectionFallbackPolicy {
         previousSelectedName: String?,
         currentSelectedId: String?,
         profiles: List<ProxyProfile>,
+        /** 旧 id → 新 id 的订阅刷新 remap 映射。 */
+        idMap: Map<String, String> = emptyMap(),
     ): Notice? {
+        val remappedPreviousId = previousSelectedId
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { idMap[it]?.trim()?.takeIf { mapped -> mapped.isNotEmpty() } }
         val previousStillExists = previousSelectedId != null &&
-            profiles.any { it.id == previousSelectedId }
+            profiles.any { it.id == previousSelectedId || (remappedPreviousId != null && it.id == remappedPreviousId) }
         val currentName = profiles.firstOrNull { it.id == currentSelectedId }?.name
         return evaluate(
             source = source,
@@ -78,6 +94,7 @@ object BackgroundSelectionFallbackPolicy {
             previousStillExists = previousStillExists,
             currentSelectedId = currentSelectedId,
             currentSelectedName = currentName,
+            remappedPreviousId = remappedPreviousId,
         )
     }
 
@@ -96,6 +113,7 @@ object BackgroundSelectionFallbackPolicy {
         notificationsEnabled: Boolean,
         log: (level: String, message: String) -> Unit,
         notify: (Notice) -> Unit,
+        idMap: Map<String, String> = emptyMap(),
     ): Boolean {
         val notice = resolve(
             source = source,
@@ -103,6 +121,7 @@ object BackgroundSelectionFallbackPolicy {
             previousSelectedName = previousSelectedName,
             currentSelectedId = currentSelectedId,
             profiles = profiles,
+            idMap = idMap,
         ) ?: return false
         log("WARN", notice.logMessage)
         if (notificationsEnabled) {

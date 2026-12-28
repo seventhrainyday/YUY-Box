@@ -122,7 +122,8 @@ class SubscriptionRefreshPolicyTest {
     }
 
     @Test
-    fun mergeKeepsRemoteDetourWhenProvided() {
+    fun mergeKeepsLocalDetourAndDoesNotLetRemoteDetourOverride() {
+        // 1.0.16 第三轮：远端 detour 不能无条件覆盖本地已设置的 detour（本地设置优先并随 idMap 迁移）。
         val old = profile("old").copy(detourProfileId = "old-front")
         val remote = profile("new").copy(detourProfileId = "new-front-remote")
         val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
@@ -131,7 +132,46 @@ class SubscriptionRefreshPolicyTest {
             idMap = mapOf("old-front" to "new-front"),
             newIds = setOf("new", "new-front", "new-front-remote"),
         )
-        assertEquals("new-front-remote", merged.detourProfileId)
+        assertEquals("本地 detour 不得被远端无条件覆盖：应为迁移后的本地目标", "new-front", merged.detourProfileId)
+
+        // 本地 detour 指向手动节点（订阅外）：即使远端给了 detour 也不能被覆盖。
+        val manualOld = profile("old").copy(detourProfileId = "manual-front")
+        val mergedManual = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = manualOld,
+            idMap = emptyMap(),
+            newIds = setOf("new", "new-front-remote"),
+            removedIds = emptySet(),
+        )
+        assertEquals("指向手动节点的本地 detour 不得被远端 detour 覆盖", "manual-front", mergedManual.detourProfileId)
+
+        // 本地没有 detour 定制 → 采用远端 detour。
+        val mergedNoLocal = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = profile("old"),
+            idMap = emptyMap(),
+            newIds = setOf("new", "new-front-remote"),
+        )
+        assertEquals("本地无 detour 时采用远端 detour", "new-front-remote", mergedNoLocal.detourProfileId)
+
+        // 本地 detour 目标本次被删 → 回落到远端 detour（不留下悬空引用）。
+        val mergedTargetRemoved = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = profile("old").copy(detourProfileId = "gone-front"),
+            idMap = emptyMap(),
+            newIds = setOf("new", "new-front-remote"),
+            removedIds = setOf("gone-front"),
+        )
+        assertEquals("本地 detour 目标被删时回落到远端 detour", "new-front-remote", mergedTargetRemoved.detourProfileId)
+        // 本地 detour 目标被删且远端也没有 detour → 清空。
+        val mergedTargetRemovedNoRemote = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = profile("new"),
+            old = profile("old").copy(detourProfileId = "gone-front"),
+            idMap = emptyMap(),
+            newIds = setOf("new"),
+            removedIds = setOf("gone-front"),
+        )
+        assertNull("本地 detour 目标被删且远端无 detour 时必须清空", mergedTargetRemovedNoRemote.detourProfileId)
     }
 
     @Test

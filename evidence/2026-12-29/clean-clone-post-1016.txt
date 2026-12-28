@@ -1,4 +1,4 @@
-CLEAN_HEAD=fdb7ae91657887043b09766fd01e1e464b0efa2c
+CLEAN_HEAD=8a59c362d4f1a29c9bab30565167510ae6e6fb05
 CLEAN_STATUS_BEFORE=0
 CLEAN_STATUS_SETUP=0
 > Task :app:mergeReleaseComposeMapping
@@ -23,28 +23,28 @@ CLEAN_STATUS_SETUP=0
 
 [Incubating] Problems report is available at: file:///workspace/clean1016/build/reports/problems/problems-report.html
 
-BUILD SUCCESSFUL in 1h 1m 36s
+BUILD SUCCESSFUL in 14m 8s
 105 actionable tasks: 105 executed
 Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.7.0/userguide/configuration_cache_enabling.html
 GRADLE_EXIT=0
 core-link: tests=105 failures=0 errors=0 skipped=0
-core-config: tests=292 failures=0 errors=0 skipped=1
+core-config: tests=306 failures=0 errors=0 skipped=1
 core-backup: tests=50 failures=0 errors=0 skipped=0
-app: tests=565 failures=0 errors=0 skipped=0
--rw-r--r-- 1 root root 57042137 Dec 28 16:41 app/build/outputs/apk/release/app-arm64-v8a-release.apk
--rw-r--r-- 1 root root 57868411 Dec 28 16:40 app/build/outputs/apk/release/app-armeabi-v7a-release.apk
--rw-r--r-- 1 root root 61020178 Dec 28 16:40 app/build/outputs/apk/release/app-x86_64-release.apk
-3886c79c850dd00cfee1379279fb37a9c855deab9443295738d6bb1e95cef78a  app/build/outputs/apk/release/app-arm64-v8a-release.apk
-f98cfbdd2a3850a07f8553a3827a17784d7fa1d09515fb2e1a63e6fa6cc5b642  app/build/outputs/apk/release/app-armeabi-v7a-release.apk
-ec76fa38c7ed12dc6232640cf0916964aba2ce6a548b08cf885748092415e79e  app/build/outputs/apk/release/app-x86_64-release.apk
+app: tests=607 failures=0 errors=0 skipped=0
+-rw-r--r-- 1 root root 57059029 Dec 28 18:20 app/build/outputs/apk/release/app-arm64-v8a-release.apk
+-rw-r--r-- 1 root root 57885303 Dec 28 18:20 app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+-rw-r--r-- 1 root root 61037070 Dec 28 18:20 app/build/outputs/apk/release/app-x86_64-release.apk
+2588ce55aa549fb2342067aa7c33996bd4605bb638e4bb6d7a146802aa35a6d1  app/build/outputs/apk/release/app-arm64-v8a-release.apk
+0f0aa8b9767073e2162ea9fdc6eba9999497d549b405d6a0e42cc549aa1766b4  app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+0727a8beee31ab6ec86212d70b981ce715165110ea868bb2869a080008b6df83  app/build/outputs/apk/release/app-x86_64-release.apk
   public static final int VERSION_CODE = 10016;
   public static final String VERSION_NAME = "1.0.16";
 Verifies
 Verified using v2 scheme (APK Signature Scheme v2): true
 V2 Signer: certificate SHA-256 digest: 64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0
 V2 Signer: public key SHA-256 digest: 38ff9b05ce46de5411094aa38e2ad615caf63ba7ada57529325f0426153ffe0c
-PASS xray file=/workspace/clean1016/core-config/src/test/resources/golden/xray/fakeip-dns.json sha256=270d3519cd515a4224e65a2e97613ce4e0d7477de7155d807b1ea261dacb31dd
-PASS xray file=/workspace/clean1016/core-config/src/test/resources/golden/xray/xhttp-vless-encryption.json sha256=6e55425fd62e8d8b489283fd776a1c0bb2e448fc4e15b4449b30146dcc03b757
+PASS xray file=/workspace/clean1016/core-config/src/test/resources/golden/xray/fakeip-dns.json sha256=f64253b68cae728d9aa35a1ee0e39cb579e290601e2baa8ebedcd04c7cb41e72
+PASS xray file=/workspace/clean1016/core-config/src/test/resources/golden/xray/xhttp-vless-encryption.json sha256=a9ecc569a4f21b529c604ffb4dc68423c9521f99de05661fb22bd292f8a691de
 
 SUMMARY pass=13 fail=1 skip=0 version_mismatch=0 require_all=0 require_pinned=0
 report: /tmp/golden-validate-1016.txt

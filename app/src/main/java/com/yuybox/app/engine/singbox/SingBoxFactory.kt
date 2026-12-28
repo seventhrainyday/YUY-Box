@@ -69,8 +69,10 @@ object SingBoxFactory : EngineFactory {
             }
             initialized = true
         } catch (t: Throwable) {
-            failure = "sing-box 内核初始化失败：${t.message ?: t.javaClass.simpleName}"
-            Log.e(TAG, "libbox setup failed", t)
+            // 1.0.16 第三轮：内核初始化错误原文进 UI/logcat 前统一脱敏。
+            val reason = com.yuybox.core.config.LogRedactor.redact(t.message ?: t.javaClass.simpleName)
+            failure = "sing-box 内核初始化失败：$reason"
+            Log.e(TAG, "libbox setup failed: $reason")
         }
     }
 

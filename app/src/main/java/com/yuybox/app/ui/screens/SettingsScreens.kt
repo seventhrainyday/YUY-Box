@@ -378,6 +378,21 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     },
                 )
                 Spacer(Modifier.height(6.dp))
+                // 1.0.16 第三轮：订阅通知开关（此前只有数据字段没有 UI 入口）。同一开关同时控制
+                // 「订阅更新失败通知」与「后台/手动更新删除当前节点并自动切换」的 fallback 通知。
+                SwitchRow(
+                    title = tr("订阅更新通知（含当前节点被删自动切换）", "Subscription update notifications (incl. auto-switch)"),
+                    subtitle = tr(
+                        "控制订阅更新失败通知，以及订阅更新删除当前选中节点并自动切换到其它节点时的通知；" +
+                            "关闭后仍会写入日志（不静默），可在日志页查看。",
+                        "Controls subscription update failure notifications and notifications when an update deletes the selected profile and switches to a fallback node. When off, the change is still logged (never silent) and visible in Logs.",
+                    ),
+                    checked = ui.settings.notificationEnabled,
+                    onCheckedChange = { checked ->
+                        viewModel.updateSettings { s -> s.copy(notificationEnabled = checked) }
+                    },
+                )
+                Spacer(Modifier.height(6.dp))
                 Text(
                     tr("TCP 测速直接用当前网络连接节点；URL 测速通过运行中的内核出站完成，需要先连接，且不会打断已有连接。", "TCP tests connect to the node directly; URL tests run through the active core and require a connection."),
                     style = MaterialTheme.typography.labelSmall,

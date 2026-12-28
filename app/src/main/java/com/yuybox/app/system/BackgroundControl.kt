@@ -7,6 +7,7 @@ import kotlinx.coroutines.sync.withLock
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.ServiceState
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.ServiceMode
 
 /**
@@ -36,7 +37,8 @@ object BackgroundControl {
                 ToggleResult.STARTED
             }
             is ConnectionManager.BuildOutcome.Failure -> {
-                ServiceState.error.value = outcome.errors.joinToString("\n") { it.message }
+                // 1.0.16 第三轮：UI 错误原文统一脱敏。
+                ServiceState.error.value = LogRedactor.redact(outcome.errors.joinToString("\n") { it.message })
                 ToggleResult.FAILED
             }
         }

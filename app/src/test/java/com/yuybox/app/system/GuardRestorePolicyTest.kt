@@ -299,4 +299,121 @@ class GuardRestorePolicyTest {
         assertTrue(GuardRestorePolicy.watchdogAbortedByUserStop(userStopMarker = true))
         assertFalse(GuardRestorePolicy.watchdogAbortedByUserStop(userStopMarker = false))
     }
+
+    // ===== 1.0.16 第三轮追加审计：守卫停止确认 = 进程/TUN 真退出，不能只凭 marker 删除 =====
+
+    @Test
+    fun guardStopConfirmationRequiresProcessExitAndMarkersSeparately() {
+        // 三者都干净才确认
+        assertEquals(
+            GuardRestorePolicy.GuardStopConfirmation.CONFIRMED,
+            GuardRestorePolicy.guardStopConfirmation(
+                markersDeleted = true,
+                guardBlocking = false,
+                guardProcessAlive = false,
+            ),
+        )
+        assertTrue(
+            GuardRestorePolicy.guardStopConfirmationAllowsStarted(
+                GuardRestorePolicy.guardStopConfirmation(true, guardBlocking = false, guardProcessAlive = false),
+            ),
+        )
+
+        // 只删了 marker 但 TUN 仍阻断：不是确认
+        val markerDeletedStillBlocking = GuardRestorePolicy.guardStopConfirmation(
+            markersDeleted = true,
+            guardBlocking = true,
+            guardProcessAlive = false,
+        )
+        assertEquals(
+            GuardRestorePolicy.GuardStopConfirmation.MARKER_DELETED_BUT_STILL_BLOCKING,
+            markerDeletedStillBlocking,
+        )
+        assertFalse(GuardRestorePolicy.guardStopConfirmationAllowsStarted(markerDeletedStillBlocking))
+
+        // 只删了 marker 但守卫进程仍存活（TUN 可能仍被持有）：不是确认
+        val markerDeletedProcessAlive = GuardRestorePolicy.guardStopConfirmation(
+            markersDeleted = true,
+            guardBlocking = false,
+            guardProcessAlive = true,
+        )
+        assertEquals(
+            GuardRestorePolicy.GuardStopConfirmation.MARKER_DELETED_BUT_PROCESS_ALIVE,
+            markerDeletedProcessAlive,
+        )
+        assertFalse(GuardRestorePolicy.guardStopConfirmationAllowsStarted(markerDeletedProcessAlive))
+
+        // marker 仍在（即使进程已退）：也不是确认（需清理后再确认）
+        assertFalse(
+            GuardRestorePolicy.guardStopConfirmationAllowsStarted(
+                GuardRestorePolicy.guardStopConfirmation(markersDeleted = false, guardBlocking = false, guardProcessAlive = false),
+            ),
+        )
+    }
+
+    @Test
+    fun guardStopOutcomeDoesNotAcceptMarkerDeletionAlone() {
+        // 1.0.16 第三轮：markersDeleted=true 但进程/阻断仍在 → STILL_BLOCKING
+        for (markersDeleted in listOf(true, false)) {
+            assertEquals(
+                "markersDeleted=$markersDeleted 但 TUN 仍阻断不得确认",
+                GuardRestorePolicy.GuardStopOutcome.STILL_BLOCKING,
+                GuardRestorePolicy.guardStopOutcome(
+                    policyAllowed = true,
+                    stopServiceReturned = true,
+                    guardBlocking = true,
+                    guardProcessAlive = false,
+                    markersDeleted = markersDeleted,
+                ),
+            )
+            assertEquals(
+                "markersDeleted=$markersDeleted 但守卫进程仍存活不得确认",
+                GuardRestorePolicy.GuardStopOutcome.STILL_BLOCKING,
+                GuardRestorePolicy.guardStopOutcome(
+                    policyAllowed = true,
+                    stopServiceReturned = true,
+                    guardBlocking = false,
+                    guardProcessAlive = true,
+                    markersDeleted = markersDeleted,
+                ),
+            )
+        }
+        // marker 未删（即使进程已退/不阻断）也不确认，避免「marker 已删就当已停」的误判
+        assertEquals(
+            GuardRestorePolicy.GuardStopOutcome.STILL_BLOCKING,
+            GuardRestorePolicy.guardStopOutcome(
+                policyAllowed = true,
+                stopServiceReturned = true,
+                guardBlocking = false,
+                guardProcessAlive = false,
+                markersDeleted = false,
+            ),
+        )
+        // 全部证据干净仍按原逻辑确认
+        assertEquals(
+            GuardRestorePolicy.GuardStopOutcome.CONFIRMED,
+            GuardRestorePolicy.guardStopOutcome(true, true, false, false, markersDeleted = true),
+        )
+    }
+
+    @Test
+    fun userStopFromStoppedStateStillRequiresGuardGone() {
+        // 1.0.16 第三轮：状态已是 STOPPED 时点停止也必须以实测守卫消失为准
+        assertEquals(
+            GuardRestorePolicy.UserStopUiOutcome.GUARD_STILL_PRESENT,
+            GuardRestorePolicy.userStopUiOutcome(guardBlocking = true, guardProcessAlive = false),
+        )
+        assertEquals(
+            GuardRestorePolicy.UserStopUiOutcome.GUARD_STILL_PRESENT,
+            GuardRestorePolicy.userStopUiOutcome(guardBlocking = false, guardProcessAlive = true),
+        )
+        assertEquals(
+            GuardRestorePolicy.UserStopUiOutcome.STOPPED_CONFIRMED,
+            GuardRestorePolicy.userStopUiOutcome(guardBlocking = false, guardProcessAlive = false),
+        )
+        val msg = GuardRestorePolicy.userStopStillBlockingMessage(guardBlocking = true, guardProcessAlive = true)
+        assertTrue(msg.contains("blocking=true"))
+        assertTrue(msg.contains("alive=true"))
+        assertTrue(msg.contains("重试") || msg.contains("再次点击"))
+    }
 }

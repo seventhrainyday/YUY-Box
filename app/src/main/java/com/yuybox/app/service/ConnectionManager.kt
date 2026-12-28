@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.system.ProcessRestart
+import com.yuybox.app.system.GuardRestorePolicy
 import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.ui.state.RuleDegradePolicy
 import com.yuybox.app.ui.state.RuleSkipState
@@ -20,6 +21,7 @@ import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineConfigResult
 import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.EngineSelection
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.config.XrayAppRuleTranslation
 import com.yuybox.core.config.resolvedIpv6
 import com.yuybox.core.model.AppSettings
@@ -315,7 +317,8 @@ object ConnectionManager {
                 if (kernelCheck && !restartRequired) {
                     val kernelError = EngineRegistry.validateConfig(engine, result.content)
                     if (kernelError != null) {
-                        Log.w(TAG, "kernel rejected config (${engine.wire}): ${kernelError.take(500)}")
+                        // 1.0.16 第三轮：内核错误原文进 logcat 前统一脱敏。
+                        Log.w(TAG, "kernel rejected config (${engine.wire}): ${LogRedactor.redact(kernelError).take(500)}")
                         val readable = humanizeKernelError(kernelError)
                         return@withContext BuildOutcome.Failure(
                             listOf(
@@ -466,7 +469,7 @@ object ConnectionManager {
                 userInitiated = userInitiated,
                 onFailure = { msg ->
                     ServiceState.status.value = ConnectionStatus.FAILED
-                    ServiceState.error.value = "切内核失败：$msg"
+                    ServiceState.error.value = "切内核失败：${LogRedactor.redact(msg)}"
                 },
             )
             return
@@ -479,20 +482,62 @@ object ConnectionManager {
         ContextCompat.startForegroundService(app, intent)
     }
 
-    fun stopService(context: Context) {
+    /**
+     * 用户主动停止。
+     * 1.0.16 第三轮追加审计：即使 ServiceState 已是 STOPPED 也必须确认守卫黑洞真的消失
+     * （GuardVpnService.isBlocking()==false 且守卫进程退出），不能因 state==STOPPED 直接 return；
+     * 未消失时写 FAILED + 可重试提示，并把 ACTION_STOP 交给服务在 IO 侧继续有限轮询确认。
+     * 返回 true 表示当前确认可视为停止完成；false 表示守卫/确认仍未完成（调用方提示可重试）。
+     */
+    fun stopService(context: Context): Boolean {
         // 26 + 1.0.16 追加审计：用户主动停止写 user-stop marker、restore-request disabled 并失效 generation。
         runCatching { ProcessRestart.recordUserStop(context) }
         // 用户主动停止是唯一允许恢复直连的路径：同时停止切内核守卫 VPN（若处于阻断状态）。
-        runCatching { GuardVpnService.stop(context) }
+        val guardStopConfirmed = runCatching { GuardVpnService.stop(context) }.getOrDefault(false)
         val intent = Intent(context, YuyVpnService::class.java).setAction(YuyVpnService.ACTION_STOP)
-        if (ServiceState.status.value == ConnectionStatus.STOPPED) return
-        runCatching { context.startService(intent) }
+        val alreadyStopped = ServiceState.status.value == ConnectionStatus.STOPPED
+        val guardBlocking = runCatching { GuardVpnService.isBlocking(context) }.getOrDefault(true)
+        val guardAlive = runCatching { GuardVpnService.isGuardProcessAlive(context) }.getOrDefault(true)
+        val guardStillPresent = GuardRestorePolicy.userStopUiOutcome(guardBlocking, guardAlive) ==
+            GuardRestorePolicy.UserStopUiOutcome.GUARD_STILL_PRESENT
+        if (alreadyStopped) {
+            if (!guardStopConfirmed && guardStillPresent) {
+                val message = GuardRestorePolicy.userStopStillBlockingMessage(guardBlocking, guardAlive)
+                PersistentLog.append(
+                    "ERROR",
+                    "[ENGINE] stop requested while state STOPPED but guard still present " +
+                        "(blocking=$guardBlocking alive=$guardAlive); surfacing FAILED/retry",
+                )
+                ServiceState.status.value = ConnectionStatus.FAILED
+                ServiceState.error.value = LogRedactor.redact(message)
+                // 仍把 ACTION_STOP 交给服务（IO 侧有限轮询守卫退出并写终态）；发送失败时保留 FAILED 提示。
+                runCatching { context.startService(intent) }
+                    .onFailure { runCatching { context.stopService(Intent(context, YuyVpnService::class.java)) } }
+                return false
+            }
+            return true
+        }
+        val dispatched = runCatching { context.startService(intent) }
             .onFailure { runCatching { context.stopService(Intent(context, YuyVpnService::class.java)) } }
+            .isSuccess
+        if (!guardStopConfirmed && guardStillPresent) {
+            // 主线程无法等待守卫退出时，确认会延迟到服务侧 stopEverything（IO 有限轮询）完成；
+            // 服务未收到 ACTION_STOP（派发失败）且守卫仍在时不能谎报成功，返回 false 让调用方提示重试。
+            PersistentLog.append(
+                if (dispatched) "WARN" else "ERROR",
+                "[ENGINE] guard stop not confirmed at stop request (blocking=$guardBlocking alive=$guardAlive " +
+                    "dispatched=$dispatched); service stopEverything will confirm and surface FAILED if still blocking",
+            )
+            if (!dispatched) return false
+        }
+        return true
     }
 
     /** 把内核校验错误翻译成人能看懂的提示，并保留原始信息便于定位。 */
     fun humanizeKernelError(raw: String): String {
-        val lower = raw.lowercase()
+        // 1.0.16 第三轮：内核错误原文（UI 错误/配置预览）统一脱敏后再展示。
+        val safe = LogRedactor.redact(raw)
+        val lower = safe.lowercase()
         val hint = when {
             "missing dns server" in lower || "dns server not found" in lower -> "DNS 规则引用了不存在的 DNS 服务器标签"
             "missing outbound" in lower || "outbound not found" in lower -> "规则或 detour 引用了不存在的出站"
@@ -505,7 +550,7 @@ object ConnectionManager {
             "yaml" in lower -> "配置 YAML 无法解析"
             else -> "内核配置校验未通过"
         }
-        return "$hint：${raw.take(300)}"
+        return "$hint：${safe.take(300)}"
     }
 
     const val ACTIVE_META = "meta.json"

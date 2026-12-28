@@ -210,4 +210,67 @@ class SingBoxEngineReloadRecoveryTest {
             runCatching { engine.stop() }
         }
     }
+
+    @Test
+    fun fullRestartRestoreRunsLocalMixedPostcheckOnOldConfig() = runBlocking {
+        // 1.0.16 第三轮：恢复旧内核成功后同样要跑 LocalMixedPostcheck 后验（不能只 start 完就报已恢复）。
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val verified = ArrayList<String>()
+        val engine = SingBoxEngine(
+            bridge = bridge,
+            localMixedVerify = { _, config -> verified += config },
+        )
+        val old = session(oldConfig, ServiceMode.VPN)
+        val new = session(newConfig, ServiceMode.PROXY_ONLY)
+        try {
+            engine.start(old, host)
+            verified.clear()
+            bridge.server.ops.clear()
+            bridge.server.failWhen = { it == new.config }
+            val thrown = runCatching { engine.reload(new) }.exceptionOrNull()
+            assertNotNull(thrown)
+            assertEquals(
+                "恢复旧内核后必须对旧配置做本地入站后验（依次：新配置、旧配置）",
+                listOf(new.config, oldConfig),
+                verified.toList(),
+            )
+            assertEquals(old, engine.attachedSessionForTest())
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
+    @Test
+    fun fullRestartRestorePostcheckFailureIsExplicitAndClearsHalfState() = runBlocking {
+        // 1.0.16 第三轮：旧内核重新起来但本地入站后验仍失败 → 必须明确报「旧配置恢复失败」，不能假报已恢复。
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        var failVerify = false
+        val engine = SingBoxEngine(
+            bridge = bridge,
+            localMixedVerify = { _, config ->
+                if (failVerify && (config == newConfig || config == oldConfig)) {
+                    throw IllegalStateException("local postcheck failed: $config")
+                }
+            },
+        )
+        val old = session(oldConfig, ServiceMode.VPN)
+        val new = session(newConfig, ServiceMode.PROXY_ONLY)
+        try {
+            engine.start(old, host)
+            failVerify = true
+            bridge.server.ops.clear()
+            val thrown = runCatching { engine.reload(new) }.exceptionOrNull()
+            assertTrue("恢复后验失败必须明确抛错：$thrown", thrown is IllegalStateException)
+            val message = thrown!!.message.orEmpty()
+            assertTrue("必须说明旧配置恢复失败: $message", message.contains("旧配置恢复失败"))
+            assertTrue("必须带出后验失败原因: $message", message.contains("local postcheck failed"))
+            assertTrue("必须尝试过重新拉起旧配置", bridge.server.ops.contains("startOrReload:${old.config}"))
+            assertNull("恢复后验失败必须清掉半状态，不能声称旧配置在运行", engine.attachedSessionForTest())
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
 }

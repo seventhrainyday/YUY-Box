@@ -98,6 +98,12 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
                 InfoBanner(ui.pendingRestartNotice!!, tone = BannerTone.WARN)
             }
         }
+        // 1.0.16 第三轮：lanShare 通配监听未校验（/proc 不可读回退回环连接）必须明示在主页横幅，不只写日志。
+        ui.lanShareWildcardBanner?.takeIf { it.isNotBlank() }?.let { banner ->
+            item(key = "lanshare-wildcard-banner") {
+                InfoBanner(banner, tone = BannerTone.WARN)
+            }
+        }
         // 1.0.16 #34：通知权限关闭/通知渠道禁用时健康告警的替代提示（不静默丢失）。
         ui.healthAlertBanner?.takeIf { it.isNotBlank() }?.let { banner ->
             item(key = "health-alert") {

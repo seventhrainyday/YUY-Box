@@ -763,7 +763,11 @@ class MihomoEngine internal constructor(
      * UDP（mixed 同端口也监听）只做 trace 参考记录，不参与回滚判定。
      */
     private fun verifyReloadLocalMixedListening(session: EngineSession) {
-        if (!session.settings.localMixedEnabled) return
+        if (!session.settings.localMixedEnabled) {
+            // 1.0.16 第三轮：本地入站关闭时清掉可能残留的「通配监听未校验」横幅。
+            emit(EngineEvent.Warning(null))
+            return
+        }
         val expectedPort = session.settings.localSocksPort
         val declaredPort = configuredLocalPort(session.config)
         if (declaredPort == null || declaredPort != expectedPort) {
@@ -795,12 +799,16 @@ class MihomoEngine internal constructor(
                 "本地混合入站监听后验：/proc 不可读，仅回退 127.0.0.1:$port 连接成功，" +
                     "通配监听未校验（lanShare 要求的 0.0.0.0/:: 未确认，局域网设备可能连不上）",
             )
+            // 1.0.16 第三轮：UI 应用内横幅必须明示（不只日志 WARN）。
+            emit(EngineEvent.Warning(com.yuybox.app.engine.LocalMixedPostcheck.LAN_SHARE_WILDCARD_UNVERIFIED_BANNER))
         } else {
             EngineTrace.step(
                 "mihomo",
                 "local mixed listener verified",
                 "port=$port requireWildcard=$requireWildcard path=${result.path} detail=${result.detail}",
             )
+            // 通配监听已校验/无需通配：清除之前可能显示的「未校验」横幅。
+            emit(EngineEvent.Warning(null))
         }
         // UDP 只做参考记录：/proc/net/udp(6) 可能不可读、UDP 无 connect 兜底，失败不触发回滚。
         val wildcardUdp = runCatching { listenVerifier.observeWildcardUdpBound(port) }.getOrNull()

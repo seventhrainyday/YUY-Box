@@ -74,10 +74,12 @@ object SubscriptionRefreshPolicy {
      * - 保留本地：name（用户改名/避免 UI 名称跳变）、enabled（用户禁用不复活）、
      *   tags、engineOverride、groupId（远端没有分组时）、sortOrder、createdAt、subscriptionId/source；
      * - 远端优先：type/server/port/fields/unsupportedReason；
-     * - detour：远端有则用远端（已按新 id 重映射），否则保留本地并随 [idMap] 迁移目标 id；
-     *   1.0.16 #5a：只有目标确实是本次订阅**被删掉的旧节点**（[removedIds]）才清空；
-     *   指向手动节点 / 其他订阅（既不在 [newIds] 也不在 [removedIds]）的 detour 不属于本订阅管辖，
-     *   订阅刷新绝不得清除或改写。
+ * - detour：本地已设置的 detour 优先保留并随 [idMap] 迁移目标 id；
+ *   1.0.16 #5a：只有目标确实是本次订阅**被删掉的旧节点**（[removedIds]）才清空；
+ *   指向手动节点 / 其他订阅（既不在 [newIds] 也不在 [removedIds]）的 detour 不属于本订阅管辖，
+ *   订阅刷新绝不得清除或改写；
+ *   1.0.16 第三轮：远端 detour（订阅内节点）不再无条件覆盖本地 detour——只有本地没设置 detour、
+ *   或本地 detour 目标本次确实被删（[removedIds]）时，才写入远端 detour（远端为空则清空）。
      */
     fun mergeLocalCustomization(
         remote: ProxyProfile,
@@ -90,12 +92,16 @@ object SubscriptionRefreshPolicy {
         if (old == null) return remote
         val oldDetour = old.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
         val remappedOldDetour = oldDetour?.let { idMap[it] ?: it }
+        val remoteDetour = remote.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
         val detour = when {
-            !remote.detourProfileId.isNullOrBlank() -> remote.detourProfileId
-            remappedOldDetour == null -> null
+            // 本地没有任何 detour 定制 → 采用订阅给的 detour（若有）。
+            oldDetour == null -> remoteDetour
+            remappedOldDetour == null -> remoteDetour
+            // 本地 detour 指向本订阅仍存在的节点 → 保留本地设置，远端 detour 不得无条件覆盖。
             remappedOldDetour in newIds -> remappedOldDetour
-            remappedOldDetour in removedIds -> null
-            // 1.0.16 #5a：指向手动节点/其他订阅（或任何非本订阅节点）→ 原样保留，不得被订阅刷新清掉。
+            // 本地 detour 目标本次确实被删 → 才允许回落到远端 detour（或清空，避免悬空引用）。
+            remappedOldDetour in removedIds -> remoteDetour
+            // 1.0.16 #5a：指向手动节点/其他订阅（或任何非本订阅节点）→ 原样保留，不得被订阅刷新清掉或改写。
             else -> remappedOldDetour
         }
         return remote.copy(

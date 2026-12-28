@@ -266,9 +266,19 @@ class SingBoxEngine internal constructor(
             hook(settings, config.orEmpty())
             return
         }
-        com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow("singbox", settings, config) { message ->
+        val outcome = com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow("singbox", settings, config) { message ->
             emitPinnedLog(EngineLogLevel.WARN, message)
         }
+        // 1.0.16 第三轮：lanShare 通配监听未校验必须显示应用内横幅（不只写日志 WARN）；通过/无需校验时清除。
+        emit(
+            EngineEvent.Warning(
+                if (outcome.wildcardUnverified) {
+                    com.yuybox.app.engine.LocalMixedPostcheck.LAN_SHARE_WILDCARD_UNVERIFIED_BANNER
+                } else {
+                    null
+                },
+            ),
+        )
     }
 
     /** JVM 单测断言用：当前已附加的会话（全重启回滚后应仍为旧会话）。 */
@@ -331,6 +341,9 @@ class SingBoxEngine internal constructor(
                         this.session = previous
                         this.currentSettings = previous.settings
                         server.startOrReloadService(previous.config)
+                        // 1.0.16 第三轮：恢复旧内核成功后同样做本地 mixed 入站监听后验；
+                        // 失败按「旧配置恢复失败」处理并明确报错，不能只凭 startOrReloadService 未抛错就报已恢复。
+                        verifyLocalMixed(previous.settings, previous.config)
                     }.exceptionOrNull()
                     if (restoreError != null) {
                         EngineTrace.error(

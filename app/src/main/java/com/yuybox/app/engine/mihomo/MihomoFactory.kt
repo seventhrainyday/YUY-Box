@@ -60,8 +60,10 @@ object MihomoFactory : EngineFactory {
                 failure = "Mihomo 内核版本不匹配：预期 $MIHOMO_DEFAULT_VERSION，实际 $normalized"
             }
         } catch (t: Throwable) {
-            failure = "Mihomo 内核初始化失败：${t.message ?: t.javaClass.simpleName}"
-            runCatching { Log.e(TAG, "mihomo native init failed", t) }
+            // 1.0.16 第三轮：内核初始化错误原文进 UI/logcat 前统一脱敏。
+            val reason = com.yuybox.core.config.LogRedactor.redact(t.message ?: t.javaClass.simpleName)
+            failure = "Mihomo 内核初始化失败：$reason"
+            runCatching { Log.e(TAG, "mihomo native init failed: $reason") }
         }
     }
 

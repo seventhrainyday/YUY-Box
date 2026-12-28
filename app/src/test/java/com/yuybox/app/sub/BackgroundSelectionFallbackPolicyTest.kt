@@ -156,4 +156,73 @@ class BackgroundSelectionFallbackPolicyTest {
         assertTrue(disabledLogs.any { it.second.contains("notifications disabled") })
         assertEquals(0, disabledNotified)
     }
+
+    @Test
+    fun remappedSelectedNodeIdChangeIsSameNodeAndProducesNoNotice() {
+        // 1.0.16 第三轮：升级首刷同一节点 id 从旧变新（remap 后仍存在）→ 不是「被删改选」，不得通知/写 WARN。
+        val newProfiles = listOf(profile("new-id", "旧节点"))
+        val idMap = mapOf("old-id" to "new-id")
+        assertNull(
+            BackgroundSelectionFallbackPolicy.evaluate(
+                source = "subscription-worker",
+                previousSelectedId = "old-id",
+                previousSelectedName = "旧节点",
+                previousStillExists = false,
+                currentSelectedId = "new-id",
+                currentSelectedName = "旧节点",
+                remappedPreviousId = "new-id",
+            ),
+        )
+        assertNull(
+            BackgroundSelectionFallbackPolicy.resolve(
+                source = "subscription-worker",
+                previousSelectedId = "old-id",
+                previousSelectedName = "旧节点",
+                currentSelectedId = "new-id",
+                profiles = newProfiles,
+                idMap = idMap,
+            ),
+        )
+        val logs = ArrayList<Pair<String, String>>()
+        var notified = 0
+        val handled = BackgroundSelectionFallbackPolicy.handle(
+            source = "subscription-worker",
+            previousSelectedId = "old-id",
+            previousSelectedName = "旧节点",
+            currentSelectedId = "new-id",
+            profiles = newProfiles,
+            notificationsEnabled = true,
+            log = { level, message -> logs += level to message },
+            notify = { notified++ },
+            idMap = idMap,
+        )
+        assertTrue("remap 同节点不得触发 handle", !handled)
+        assertTrue("remap 同节点不得写 WARN 改选日志: $logs", logs.isEmpty())
+        assertEquals("remap 同节点不得发通知", 0, notified)
+    }
+
+    @Test
+    fun nodeTrulyDeletedAfterRemapStillNotifies() {
+        // 真正消失（idMap 没有映射到新 id，当前 fallback 是别的节点）→ 仍然必须通知。
+        val notice = BackgroundSelectionFallbackPolicy.resolve(
+            source = "subscription-worker",
+            previousSelectedId = "old-id",
+            previousSelectedName = "旧节点",
+            currentSelectedId = "fallback-id",
+            profiles = listOf(profile("fallback-id", "备用节点")),
+            idMap = emptyMap(),
+        )
+        assertNotNull("真正被删改选必须通知（不得静默）", notice)
+        assertTrue(notice!!.contentText.contains("旧节点"))
+        // idMap 里映射出的新 id 也不在 profiles（数据不一致）且当前选中不是它 → 按真正消失处理，仍通知。
+        val noticeMismatch = BackgroundSelectionFallbackPolicy.resolve(
+            source = "manual-update",
+            previousSelectedId = "old-id",
+            previousSelectedName = "旧节点",
+            currentSelectedId = "fallback-id",
+            profiles = listOf(profile("fallback-id", "备用节点")),
+            idMap = mapOf("old-id" to "gone-new-id"),
+        )
+        assertNotNull("当前选中不是 remap 后的同一节点时必须通知", noticeMismatch)
+    }
 }

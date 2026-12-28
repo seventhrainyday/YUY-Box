@@ -39,6 +39,7 @@ class SubscriptionUpdateWorker(
                 source = "subscription-worker",
                 previousSelectedId = previousSelectedId,
                 previousSelectedName = previousSelectedName,
+                idMap = app.repository.lastReplaceIdMap(),
             )
             // 只有节点数据实际变化（Updated，不是 304 未变化）才触发 reload；无连接只落盘。
             BackgroundUpdateReload.afterDataUpdate(app, "subscription-worker", dataChanged = summary.updated > 0)
