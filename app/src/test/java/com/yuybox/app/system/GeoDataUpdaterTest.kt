@@ -167,7 +167,7 @@ class GeoDataUpdaterTest {
         val result = failing.updateBlocking()
 
         assertFalse(result.success)
-        assertTrue(result.message.contains("simulated commit failure"))
+        assertTrue("message=${result.message}", result.message.contains("simulated commit failure"))
         assertBytes(oldGeosite, File(filesDir, "geosite.dat"))
         assertBytes(oldGeoip, File(filesDir, "geoip.dat"))
         assertBytes(oldGeosite, File(filesDir, "mihomo/geosite.dat"))

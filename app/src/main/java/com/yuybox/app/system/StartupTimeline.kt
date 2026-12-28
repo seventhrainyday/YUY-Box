@@ -22,9 +22,15 @@ class StartupTimeline(
         return (clockMs() - started).coerceAtLeast(0L)
     }
 
-    /** 相邻阶段之间的耗时（按记录顺序）。 */
-    fun stageDurations(): List<Pair<String, Long>> =
-        marks.entries.zipWithNext { a, b -> a.key to (b.value - a.value).coerceAtLeast(0L) }
+    /** 每个阶段距上一个打点的耗时（按记录顺序；首阶段为 0ms），与 [summary] 的 `+Δms` 一致。 */
+    fun stageDurations(): List<Pair<String, Long>> {
+        var previous: Long? = null
+        return marks.entries.map { (name, time) ->
+            val delta = previous?.let { (time - it).coerceAtLeast(0L) } ?: 0L
+            previous = time
+            name to delta
+        }
+    }
 
     /** 从第一个阶段到现在的总耗时。 */
     fun totalMs(): Long? {

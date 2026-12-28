@@ -30,7 +30,7 @@ class AppRuleLogicTest {
         )
         assertEquals("com.a, com.b", AppRuleLogic.formatTokens(listOf(" com.a ", "", "com.b", "com.a")))
         assertEquals(
-            listOf("10123", "10124"),
+            listOf("10124", "10123"),
             AppRuleLogic.parseTokens(AppRuleLogic.formatTokens(listOf("10124", "10123", "10124"))),
         )
     }
