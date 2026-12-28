@@ -381,3 +381,12 @@
 - TCP protect：TcpTester 建连前 protectSocket；VPN 活跃 protect 失败 fail-closed；未连接直连；批量逐连接 protect。
 - 省电：AdaptivePollPolicy（Mihomo connections/proxies、Xray stats 无流量退避10s，有流量1s；sing-box推送不变）；NotificationRefreshPolicy 亮屏1s/息屏10s（状态变化立即刷新）；PersistentLog 1s/64KB批写+FATAL/停止 flush；无 WakeLock。
 - 验证：单测 680（104/177含1skip/50/349）；Go 测试 `mihomo-go-test-1014.log` 通过；签名 Release arm64 64,177,387（80852f03…f74b）/armv7 65,003,661（05eaa53f…6598）/x86_64 68,155,428（a33af186…a096）；日志 `clean-clone-test-build-1014.log`/`clean-clone-post-1014.txt`/`kernel-config-validate-1.0.14.txt`；真机与覆盖安装待用户验收。
+
+## 2026-12-28 1.0.15：节点健康/故障转移、IPv6 AUTO、检查更新、geodata/体积、拖拽、订阅代理、应用选择器（真机待验收）
+
+> 分支 `fix/1.0.15`；干净 clone 验证代码 commit `4d78b867c22e131920d36aee2e5365d9fc6bf0ad`；已合并 main / tag v1.0.15。
+
+- 单测 772（104/177含1skip/50/441）、lintDebug 通过、签名 Release arm64 56,912,597（`5de1ece3…98bc`）/armv7 57,738,867（`96a4df55…a108`）/x86_64 60,890,638（`ea6e6733…1007`）；apksigner v2；官方解析 13/1；Go 测试 `mihomo-go-test-1015.log` 通过。
+- 体积：geodata 移出 APK（-7.3MB）；`useLegacyPackaging=false` 实测 161MB 故保留压缩（56.9MB）；**<45MB 未达**（三内核 .so 158MB），需重建裁剪 AAR。
+- 功能：NodeHealthPolicy 故障转移、Ipv6AutoFollowPolicy、UpdateChecker 严格 semver、GeoDataUpdater/首启下载、ProfileOrder 拖拽、SubscriptionUpdatePolicy 经代理+失败通知、AppPicker/AppRuleLogic。
+- 真机待验收：ACCEPTANCE 3.17 全部。`mcp__phone__android_shell` disabled。

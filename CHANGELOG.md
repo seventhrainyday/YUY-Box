@@ -1,5 +1,16 @@
 # 更新日志
 
+## 1.0.15 (2026-12-28)
+
+- **节点健康检查/自动故障转移**：单节点默认 60s URL 探活（息屏×3），连续失败 3 次自动切同组/订阅延迟最低节点并通知；URL_TEST/CHAIN 不接管；可关/调间隔。
+- **IPv6 AUTO 跟随**：网络 IPv6 能力变化去抖后自动 rebuild/reload TUN，失败保留旧会话并报错；非 AUTO 不重建。
+- **检查更新**：GitHub Releases 严格 semver 仅提示新版本（禁降级），显示更新日志；ABI 资产走系统浏览器；自动静默/手动报错。
+- **geodata 更新/体积/启动**：12h 更新通道（SHA256/结构校验/原子替换/失败保旧/日期显示/手动更新）；APK 移除 27MB geodata（arm64 56.9MB，<45MB 未达因三内核 .so 158MB，`useLegacyPackaging=false` 实测 161MB 故保持压缩）；baseline profile+profileinstaller；启动阶段计时日志。
+- **节点拖拽排序**：仅手动排序可长按拖拽，过滤子集移动合并回全量，持久化 sortOrder。
+- **订阅失败通知/经代理更新**：失败通知+旧数据保留；每订阅/全局经代理（需连接+本地入站，失败不回退）；路径标注。
+- **应用选择器**：PACKAGE/UID 规则点选应用（图标/名称/包名/搜索/多选/手动兜底），规则列表显示应用名；VPN 分应用可搜索多选。
+- **验证**：1.0.15/10015；干净 clone 单测 772、lintDebug 通过、签名三 ABI、apksigner v2、官方解析 13/1、Go 测试通过；真机与 1.0.14→1.0.15 覆盖安装待验收。
+
 ## 1.0.14 (2026-12-28)
 
 - **归因自检滑动窗口**：30s 窗口内 direct 增量=0 且总流量增量>100KiB（跨度≥30s、采样≥3）才降级一行+WARN；窗口滚动续期，direct 有增量临时恢复，旧样本滑出后可重新降级（修复涨 1 字节整代解除武装）；诊断日志 60s 限频、WARN 5min 限频。`OutboundTraffic` 带 generation token，service/tracker/accumulator 丢弃旧代次；Mihomo/Sing-box/Xray 累计 start/stop/reload 清理；Mihomo outboundCumulative/connectionTotals stop/start 清空。
