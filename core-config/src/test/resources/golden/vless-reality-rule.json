@@ -85,13 +85,6 @@
                     "short_id": "0123abcd"
                 }
             },
-            "transport": {
-                "type": "ws",
-                "path": "/ws",
-                "headers": {
-                    "Host": "cdn.example.com"
-                }
-            },
             "multiplex": {
                 "enabled": true,
                 "protocol": "h2mux",
@@ -147,7 +140,8 @@
                 "p_vless1",
                 "p_ss1"
             ],
-            "default": "p_vless1"
+            "default": "p_vless1",
+            "interrupt_exist_connections": true
         },
         {
             "type": "urltest",

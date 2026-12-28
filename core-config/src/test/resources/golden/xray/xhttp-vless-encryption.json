@@ -203,6 +203,13 @@
             },
             {
                 "type": "field",
+                "domain": [
+                    "domain:vision.example.com"
+                ],
+                "outboundTag": "p_realityvision1"
+            },
+            {
+                "type": "field",
                 "ip": [
                     "0.0.0.0/8",
                     "10.0.0.0/8",

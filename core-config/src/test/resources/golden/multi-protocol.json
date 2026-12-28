@@ -306,7 +306,8 @@
             ],
             "url": "https://example.com/generate_204",
             "interval": "120s",
-            "tolerance": 30
+            "tolerance": 30,
+            "idle_timeout": "120s"
         },
         {
             "type": "selector",
@@ -315,7 +316,8 @@
                 "p_trojan",
                 "p_anytls"
             ],
-            "default": "p_trojan"
+            "default": "p_trojan",
+            "interrupt_exist_connections": true
         },
         {
             "type": "urltest",
@@ -332,8 +334,7 @@
                 "p_naive",
                 "p_ssh",
                 "p_socks",
-                "p_http",
-                "p_wg"
+                "p_http"
             ],
             "url": "https://www.gstatic.com/generate_204",
             "interval": "10m",
@@ -356,8 +357,7 @@
                     "port": 51820,
                     "public_key": "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
                     "allowed_ips": [
-                        "0.0.0.0/0",
-                        "::/0"
+                        "0.0.0.0/0"
                     ],
                     "persistent_keepalive_interval": 25,
                     "reserved": [

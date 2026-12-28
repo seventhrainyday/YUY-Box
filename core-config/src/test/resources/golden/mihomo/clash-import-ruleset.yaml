@@ -1,6 +1,22 @@
 mode: "rule"
 log-level: "info"
 ipv6: true
+sniffer:
+  enable: true
+  override-destination: true
+  sniff:
+    HTTP:
+      ports:
+        - 80
+        - "8080-8880"
+    TLS:
+      ports:
+        - 443
+        - 8443
+    QUIC:
+      ports:
+        - 443
+        - 8443
 geodata-mode: true
 geo-auto-update: false
 profile:
@@ -23,7 +39,7 @@ dns:
   default-nameserver:
     - "udp://223.5.5.5:53"
 proxies:
-  - name: "p_s613f43b14edf38debc3c32c4f1c3433f"
+  - name: "p_sc5f79e50da643d6d999c23e056a56585"
     server: "198.51.100.21"
     port: 443
     type: "vless"
@@ -36,7 +52,7 @@ proxies:
     reality-opts:
       public-key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
       short-id: "0123abcd"
-  - name: "p_se87e360c47be3b0182366ffb1fa31ada"
+  - name: "p_s1833d15143d93248af1abbd6fb45e547"
     server: "198.51.100.22"
     port: 443
     type: "trojan"
@@ -47,7 +63,7 @@ proxies:
     network: "grpc"
     grpc-opts:
       grpc-service-name: "svc"
-  - name: "p_sa1f87796a7a237f68fc17be92b8ea670"
+  - name: "p_s41efe13f836a3914ae9bc9738b2a2793"
     server: "198.51.100.23"
     port: 8388
     type: "ss"
@@ -58,9 +74,9 @@ proxy-groups:
   - name: "g_clashselect"
     type: "select"
     proxies:
-      - "p_s613f43b14edf38debc3c32c4f1c3433f"
-      - "p_se87e360c47be3b0182366ffb1fa31ada"
-      - "p_sa1f87796a7a237f68fc17be92b8ea670"
+      - "p_sc5f79e50da643d6d999c23e056a56585"
+      - "p_s1833d15143d93248af1abbd6fb45e547"
+      - "p_s41efe13f836a3914ae9bc9738b2a2793"
 rules:
   - "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
   - "IP-CIDR6,fc00::/18,REJECT,no-resolve"
@@ -72,26 +88,15 @@ rules:
   - "DOMAIN-SUFFIX,localhost,DIRECT"
   - "DOMAIN-SUFFIX,example.com,g_clashselect"
   - "GEOSITE,cn,DIRECT"
-  - "GEOIP,cn,DIRECT"
+  - "GEOIP,cn,DIRECT,no-resolve"
   - "DOMAIN-KEYWORD,ads,REJECT"
-  - "IP-CIDR,198.51.100.0/24,DIRECT"
-  - "IP-CIDR,0.0.0.0/8,DIRECT,no-resolve"
-  - "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
-  - "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
-  - "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
-  - "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"
-  - "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
-  - "IP-CIDR,192.0.0.0/24,DIRECT,no-resolve"
-  - "IP-CIDR,192.0.2.0/24,DIRECT,no-resolve"
-  - "IP-CIDR,192.88.99.0/24,DIRECT,no-resolve"
-  - "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"
   - "IP-CIDR,198.51.100.0/24,DIRECT,no-resolve"
-  - "IP-CIDR,203.0.113.0/24,DIRECT,no-resolve"
-  - "IP-CIDR,224.0.0.0/3,DIRECT,no-resolve"
-  - "IP-CIDR6,::/127,DIRECT,no-resolve"
+  - "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+  - "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
+  - "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"
+  - "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"
   - "IP-CIDR6,fc00::/7,DIRECT,no-resolve"
   - "IP-CIDR6,fe80::/10,DIRECT,no-resolve"
-  - "IP-CIDR6,ff00::/8,DIRECT,no-resolve"
   - "MATCH,g_clashselect"
 tun:
   enable: true

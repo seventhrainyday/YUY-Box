@@ -90,16 +90,6 @@
         {
             "type": "block",
             "tag": "block"
-        },
-        {
-            "type": "urltest",
-            "tag": "yuy_auto",
-            "outbounds": [
-                "p_wgglobal"
-            ],
-            "url": "https://www.gstatic.com/generate_204",
-            "interval": "10m",
-            "tolerance": 50
         }
     ],
     "endpoints": [
