@@ -8,6 +8,7 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 
@@ -424,8 +425,250 @@ class GeoDataProvisionerTest {
         assertEquals(GeoDataState.INVALID, GeoDataProvisioner.status(filesDir, verifySha = true).state)
     }
 
+    @Test
+    fun markerKindClassifiesMissingKnownAndUnknownMarkers() {
+        val meta = GeoDataMeta(
+            version = "v2fly-20261228-aaaa",
+            dataDate = "2026-12-28",
+            updatedAtMs = 1L,
+            geositeSha256 = "a".repeat(64),
+            geoipSha256 = "b".repeat(64),
+        )
+        assertEquals(GeoDataMarkerKind.MISSING, GeoDataProvisioner.markerKind("", null))
+        assertEquals(GeoDataMarkerKind.MISSING, GeoDataProvisioner.markerKind("   ", meta))
+        assertEquals(GeoDataMarkerKind.KNOWN, GeoDataProvisioner.markerKind(GeoDataProvisioner.VERSION, null))
+        assertEquals(GeoDataMarkerKind.KNOWN, GeoDataProvisioner.markerKind(meta.version, meta))
+        // marker 就是当前 VERSION 时即使 meta 是别的版本也按已知处理（按固定常量校验）。
+        assertEquals(GeoDataMarkerKind.KNOWN, GeoDataProvisioner.markerKind(GeoDataProvisioner.VERSION, meta))
+        assertEquals(GeoDataMarkerKind.UNKNOWN, GeoDataProvisioner.markerKind("legacy-unknown-marker", null))
+        // marker 版本不识别且 meta 不匹配（meta 版本 != marker）→ 未知。
+        assertEquals(GeoDataMarkerKind.UNKNOWN, GeoDataProvisioner.markerKind("legacy-unknown-marker", meta))
+    }
+
+    @Test
+    fun recoveryForUnknownMarkerIsOnlineSelfHealButKnownMarkerIsFailClosed() {
+        val meta = GeoDataMeta(
+            version = "v2fly-20261228-aaaa",
+            dataDate = "2026-12-28",
+            updatedAtMs = 1L,
+            geositeSha256 = "a".repeat(64),
+            geoipSha256 = "b".repeat(64),
+        )
+        assertEquals(GeoDataRecovery.FIRST_DOWNLOAD, GeoDataProvisioner.recoveryFor("", null))
+        assertEquals(GeoDataRecovery.SELF_HEAL_ONLINE, GeoDataProvisioner.recoveryFor("legacy-unknown-marker", null))
+        assertEquals(GeoDataRecovery.SELF_HEAL_ONLINE, GeoDataProvisioner.recoveryFor("legacy-unknown-marker", meta))
+        assertEquals(GeoDataRecovery.FAIL_CLOSED, GeoDataProvisioner.recoveryFor(GeoDataProvisioner.VERSION, null))
+        assertEquals(GeoDataRecovery.FAIL_CLOSED, GeoDataProvisioner.recoveryFor(meta.version, meta))
+    }
+
+    @Test
+    fun unknownMarkerWithMissingBundledAssetsThrowsUnknownMarkerExceptionUnwrapped() {
+        val filesDir = tempDir("geodata-unknown-marker-throw-test")
+        val marker = File(filesDir, ".geodata-version").apply { writeText("legacy-unknown-marker") }
+        val failedLogs = mutableListOf<String>()
+
+        val error = assertThrows(GeoDataUnknownMarkerException::class.java) {
+            GeoDataProvisioner.ensureLocked(
+                filesDir = filesDir,
+                openAsset = { path -> throw FileNotFoundException("missing $path") },
+                geositeSha256 = sha256(geositeBytes),
+                geoipSha256 = sha256(geoipBytes),
+                onFailed = { failedLogs += it },
+            )
+        }
+
+        // 原样抛出（不包成普通 IllegalStateException）：ensure() 才能识别未知 marker 并走在线自愈。
+        assertTrue(error.message.orEmpty().contains("legacy-unknown-marker"))
+        assertTrue(error.message.orEmpty().contains("missing geodata/geosite.dat"))
+        assertTrue(error.cause is FileNotFoundException)
+        assertEquals("legacy-unknown-marker", marker.readText())
+        assertFalse(File(filesDir, "geosite.dat").exists())
+        assertFalse(File(filesDir, "geoip.dat").exists())
+        assertEquals(1, failedLogs.size)
+        assertTrue(failedLogs.single().contains("failed to provision bundled geodata"))
+        assertTrue(tmpFiles(filesDir).isEmpty())
+    }
+
+    @Test
+    fun unknownMarkerSelfHealsViaOnlineUpdateAndReplacesOldData() {
+        val filesDir = tempDir("geodata-unknown-marker-selfheal-test")
+        File(filesDir, "geosite.dat").writeBytes("legacy-geosite".toByteArray())
+        File(filesDir, "geoip.dat").writeBytes("legacy-geoip".toByteArray())
+        val marker = File(filesDir, ".geodata-version").apply { writeText("legacy-unknown-marker") }
+
+        val transport = FakeTransport()
+        val geosite = validDat("cn")
+        val geoip = validDat("cn")
+        transport.putChecksum(geositeChecksumUrl, geosite)
+        transport.putChecksum(geoipChecksumUrl, geoip)
+        transport.put(geositeUrl, geosite, lastModifiedMs = geodataDateMs)
+        transport.put(geoipUrl, geoip, lastModifiedMs = geodataDateMs)
+        val logs = mutableListOf<String>()
+
+        GeoDataProvisioner.ensureWith(
+            filesDir = filesDir,
+            // 1.0.15 APK 不含内置 .dat：资产缺失是正常情况，必须走在线自愈。
+            openAsset = { path -> throw FileNotFoundException("missing $path") },
+            onlineUpdate = { dir -> updater(dir, transport).updateBlocking() },
+            onLog = { level, message -> logs += "$level $message" },
+        )
+
+        assertBytes(geosite, File(filesDir, "geosite.dat"))
+        assertBytes(geoip, File(filesDir, "geoip.dat"))
+        assertBytes(geosite, File(filesDir, "mihomo/geosite.dat"))
+        assertBytes(geoip, File(filesDir, "mihomo/geoip.dat"))
+        assertTrue(marker.readText().startsWith("v2fly-"))
+        assertEquals(marker.readText(), GeoDataProvisioner.readMeta(filesDir)?.version)
+        assertEquals(GeoDataState.READY, GeoDataProvisioner.status(filesDir, verifySha = true).state)
+        assertTrue(logs.any { it.startsWith("WARN") && it.contains("unknown marker 'legacy-unknown-marker'") })
+        assertTrue(logs.any { it.contains("attempting self-heal via online update") })
+        assertTrue(transport.calls.contains(geositeUrl))
+        assertTrue(tmpFiles(filesDir).isEmpty())
+    }
+
+    @Test
+    fun unknownMarkerOnlineUpdateFailureKeepsOldDataAndGivesClearHint() {
+        val filesDir = tempDir("geodata-unknown-marker-selfheal-fail-test")
+        val oldGeosite = "legacy-geosite".toByteArray()
+        val oldGeoip = "legacy-geoip".toByteArray()
+        File(filesDir, "geosite.dat").writeBytes(oldGeosite)
+        File(filesDir, "geoip.dat").writeBytes(oldGeoip)
+        val marker = File(filesDir, ".geodata-version").apply { writeText("legacy-unknown-marker") }
+        val transport = FakeTransport() // 未配置任何路由：所有下载都失败。
+        val logs = mutableListOf<String>()
+
+        val error = assertThrows(IllegalStateException::class.java) {
+            GeoDataProvisioner.ensureWith(
+                filesDir = filesDir,
+                openAsset = { path -> throw FileNotFoundException("missing $path") },
+                onlineUpdate = { dir -> updater(dir, transport).updateBlocking() },
+                onLog = { level, message -> logs += "$level $message" },
+            )
+        }
+
+        assertTrue(error.message.orEmpty().contains(GeoDataProvisioner.UNKNOWN_MARKER_HINT))
+        assertTrue(error.message.orEmpty().contains("下载失败"))
+        assertFalse(error is GeoDataUnknownMarkerException)
+        // 失败保留旧数据与旧 marker（不静默覆盖、不给半截结果）。
+        assertBytes(oldGeosite, File(filesDir, "geosite.dat"))
+        assertBytes(oldGeoip, File(filesDir, "geoip.dat"))
+        assertEquals("legacy-unknown-marker", marker.readText())
+        assertTrue(logs.any { it.startsWith("WARN") && it.contains("unknown marker") })
+        assertTrue(logs.any { it.startsWith("ERROR") && it.contains(GeoDataProvisioner.UNKNOWN_MARKER_HINT) })
+        assertTrue(tmpFiles(filesDir).isEmpty())
+    }
+
+    @Test
+    fun knownMarkerCorruptDataFailsClosedWithoutOnlineSelfHeal() {
+        val filesDir = tempDir("geodata-known-marker-corrupt-test")
+        provisionGood(filesDir) // 写入 VERSION marker 与四个目标文件。
+        val main = File(filesDir, "geosite.dat")
+        main.writeBytes(ByteArray(geositeBytes.size) { 'X'.code.toByte() })
+
+        var onlineCalls = 0
+        val error = assertThrows(IllegalStateException::class.java) {
+            GeoDataProvisioner.ensureWith(
+                filesDir = filesDir,
+                openAsset = { path -> throw AssertionError("已知 marker 损坏必须 fail-closed，不应重装内置资产：$path") },
+                onlineUpdate = { _ ->
+                    onlineCalls += 1
+                    GeoDataUpdateResult(success = true, message = "已知 marker 损坏不得被在线自愈掩盖")
+                },
+                geositeSha256 = sha256(geositeBytes),
+                geoipSha256 = sha256(geoipBytes),
+            )
+        }
+
+        assertEquals(0, onlineCalls)
+        assertFalse(error is GeoDataUnknownMarkerException)
+        assertTrue(error.message.orEmpty().contains("SHA256 校验失败"))
+        assertTrue(error.message.orEmpty().contains("geosite.dat"))
+        assertEquals(GeoDataState.INVALID, GeoDataProvisioner.status(filesDir, verifySha = true).state)
+    }
+
+    @Test
+    fun unknownMarkerReprovisionsFromBundledAssetsBeforeOnlineSelfHeal() {
+        val filesDir = tempDir("geodata-unknown-marker-asset-first-test")
+        provisionGood(filesDir)
+        File(filesDir, ".geodata-version").writeText("legacy-unknown-marker")
+
+        var onlineCalls = 0
+        GeoDataProvisioner.ensureWith(
+            filesDir = filesDir,
+            openAsset = assetOpener(),
+            onlineUpdate = { _ ->
+                onlineCalls += 1
+                GeoDataUpdateResult(success = false, message = "不应走到在线路径")
+            },
+            geositeSha256 = sha256(geositeBytes),
+            geoipSha256 = sha256(geoipBytes),
+        )
+
+        assertEquals(0, onlineCalls)
+        assertBytes(geositeBytes, File(filesDir, "geosite.dat"))
+        assertBytes(geoipBytes, File(filesDir, "geoip.dat"))
+        assertEquals(GeoDataProvisioner.VERSION, File(filesDir, ".geodata-version").readText())
+    }
+
     private fun tempDir(prefix: String): File =
         Files.createTempDirectory(prefix).toFile()
+
+    private val geodataDateMs = 1_766_937_600_000L
+    private val geositeUrl = "https://test.invalid/geosite.dat"
+    private val geositeChecksumUrl = "https://test.invalid/geosite.sha256"
+    private val geoipUrl = "https://test.invalid/geoip.dat"
+    private val geoipChecksumUrl = "https://test.invalid/geoip.sha256"
+
+    private fun updater(filesDir: File, transport: FakeTransport): GeoDataUpdater = GeoDataUpdater(
+        filesDir = filesDir,
+        transport = transport,
+        nowMs = { geodataDateMs },
+        sources = GeoDataSources(geositeUrl, geositeChecksumUrl, geoipUrl, geoipChecksumUrl),
+        log = { _, _ -> },
+    )
+
+    /** 结构合法的最小 geosite/geoip 数据（GeoDataFormat.isValidDat 要求有 code=cn 的 entry）。 */
+    private fun validDat(code: String): ByteArray {
+        val entry = pbField(1, code.toByteArray()) + pbField(2, pbField(1, "x".toByteArray()))
+        return pbField(1, entry)
+    }
+
+    private fun pbField(number: Int, body: ByteArray): ByteArray =
+        pbVarint((number shl 3) or 2) + pbVarint(body.size) + body
+
+    private fun pbVarint(value: Int): ByteArray {
+        val out = ArrayList<Byte>()
+        var remaining = value
+        while (true) {
+            if (remaining < 0x80) {
+                out += remaining.toByte()
+                break
+            }
+            out += ((remaining and 0x7F) or 0x80).toByte()
+            remaining = remaining ushr 7
+        }
+        return out.toByteArray()
+    }
+
+    private class FakeTransport : GeoDataTransport {
+        private val responses = HashMap<String, GeoDataHttpResponse>()
+        val calls = ArrayList<String>()
+
+        fun put(url: String, bytes: ByteArray, lastModifiedMs: Long? = null) {
+            responses[url] = GeoDataHttpResponse(200, bytes, lastModifiedMs)
+        }
+
+        fun putChecksum(url: String, data: ByteArray) {
+            put(url, "${GeoDataProvisioner.sha256Hex(data)}  file.dat".toByteArray())
+        }
+
+        override fun get(url: String, maxBytes: Long): GeoDataHttpResponse {
+            calls += url
+            val response = responses[url] ?: throw IOException("no route: $url")
+            if (response.bytes.size.toLong() > maxBytes) throw IOException("too large: $url")
+            return response
+        }
+    }
 
     private fun sha256(bytes: ByteArray): String {
         val file = Files.createTempFile("geodata-sha", ".bin").toFile()

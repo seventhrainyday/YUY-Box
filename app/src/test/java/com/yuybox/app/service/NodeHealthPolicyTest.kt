@@ -410,4 +410,60 @@ class NodeHealthPolicyTest {
         assertTrue(engineSkipped.contains("2 个候选需要切换内核"))
         assertTrue(engineSkipped.contains("保持当前连接"))
     }
+
+    @Test
+    fun persistFailureDetailAndNoPreviousTagNoticeTellActualState() {
+        // 有旧选中 tag 且回滚成功：只说明保存失败（内核/设置已回到旧节点）。
+        val rolledBack = NodeHealthPolicy.persistSelectionFailedDetail(
+            saveError = "磁盘已满",
+            rollbackError = null,
+            hasPreviousTag = true,
+        )
+        assertTrue(rolledBack.contains("保存选中节点失败：磁盘已满"))
+        assertFalse(rolledBack.contains("回滚"))
+
+        // 有旧选中 tag 但回滚失败：如实说明回滚失败。
+        val rollbackFailed = NodeHealthPolicy.persistSelectionFailedDetail(
+            saveError = "磁盘已满",
+            rollbackError = "组内节点不存在",
+            hasPreviousTag = true,
+        )
+        assertTrue(rollbackFailed.contains("回滚组内选择失败：组内节点不存在"))
+        assertFalse(rollbackFailed.contains("无旧选中 tag"))
+
+        // 无旧选中 tag：回滚无法执行，detail 必须如实说明内核已选新节点但无法回滚。
+        val noPreviousTag = NodeHealthPolicy.persistSelectionFailedDetail(
+            saveError = "磁盘已满",
+            rollbackError = null,
+            hasPreviousTag = false,
+        )
+        assertTrue(noPreviousTag.contains("保存选中节点失败：磁盘已满"))
+        assertTrue(noPreviousTag.contains("内核已选新节点但无法回滚（无旧选中 tag）"))
+
+        val notice = NodeHealthPolicy.switchRollbackUnavailableNotice(
+            isChinese = true,
+            fromName = "旧节点",
+            toName = "新节点",
+            failures = 3,
+            detail = noPreviousTag,
+        )
+        assertTrue(notice.contains("旧节点"))
+        assertTrue(notice.contains("新节点"))
+        assertTrue(notice.contains("3 次"))
+        assertTrue(notice.contains("内核已选新节点但无法回滚（无旧选中 tag）"))
+        assertTrue(notice.contains("内核当前实际使用新节点"))
+        assertTrue(notice.contains("设置仍指向旧节点"))
+        // 不能谎称保持旧连接。
+        assertFalse(notice.contains("保持当前连接"))
+
+        val english = NodeHealthPolicy.switchRollbackUnavailableNotice(
+            isChinese = false,
+            fromName = "Old",
+            toName = "New",
+            failures = 3,
+            detail = noPreviousTag,
+        )
+        assertTrue(english.contains("The kernel now actually uses the new node"))
+        assertTrue(english.contains("may revert after restart/reload"))
+    }
 }

@@ -333,6 +333,39 @@ object NodeHealthPolicy {
         } else {
             "Current node \"$fromName\" failed $failures consecutive URL health checks; automatic switch to \"$toName\" failed: $error. The current connection is kept."
         }
+
+    /**
+     * 1.0.15 #6 selectOutbound 已成功切到候选节点、但 selectedProfileId 落盘失败时的返回 detail（纯逻辑）：
+     * - 有旧选中 tag 且回滚失败：如实说明「回滚组内选择失败」；
+     * - 有旧选中 tag 且回滚成功：只说明保存失败（内核/设置已回到旧节点）；
+     * - 无旧选中 tag：回滚无法执行，必须如实说明「内核已选新节点但无法回滚（无旧选中 tag）」。
+     */
+    fun persistSelectionFailedDetail(
+        saveError: String,
+        hasPreviousTag: Boolean,
+        rollbackError: String? = null,
+    ): String = listOfNotNull(
+        "保存选中节点失败：$saveError",
+        rollbackError?.let { "回滚组内选择失败：$it" },
+        if (!hasPreviousTag) "内核已选新节点但无法回滚（无旧选中 tag）" else null,
+    ).joinToString("；")
+
+    /**
+     * 1.0.15 #6 保存选中节点失败且无旧选中 tag 可回滚（selectOutbound 已切到新节点）：
+     * 通知必须说明内核已选新节点但无法回滚（无旧选中 tag）以及“设置仍是旧节点、重启/重载后可能回退”的实际状态，
+     * 不能谎称“已保持当前连接”。
+     */
+    fun switchRollbackUnavailableNotice(
+        isChinese: Boolean,
+        fromName: String,
+        toName: String,
+        failures: Int,
+        detail: String,
+    ): String = if (isChinese) {
+        "当前节点「$fromName」连续 $failures 次 URL 探活失败，已切换组内节点「$toName」；$detail。内核当前实际使用新节点，设置仍指向旧节点，重启/重载后可能回退。"
+    } else {
+        "Current node \"$fromName\" failed $failures consecutive URL health checks; switched to \"$toName\" in the group; $detail. The kernel now actually uses the new node while settings still point to the old one; it may revert after restart/reload."
+    }
 }
 
 /**

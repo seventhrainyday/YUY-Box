@@ -32,6 +32,34 @@ internal data class GeoDataMeta(
     val geoipSha256: String,
 )
 
+/** 未知/不认识的 `.geodata-version` 标记（例如被清空或来自其它版本）：触发在线自愈而不是卡死。 */
+class GeoDataUnknownMarkerException(message: String, cause: Throwable? = null) :
+    IllegalStateException(message, cause)
+
+/** `.geodata-version` 标记与 `.geodata-meta` 的共同判定（纯逻辑，可 JVM 单测）。 */
+internal enum class GeoDataMarkerKind {
+    /** 没有版本标记：新装或上次供应被中断。 */
+    MISSING,
+
+    /** 标记是当前 [GeoDataProvisioner.VERSION]，或与 `.geodata-meta` 的 version 一致：按 SHA256 严格校验。 */
+    KNOWN,
+
+    /** 标记非空但版本不识别且没有匹配的 meta：允许通过在线自愈重建。 */
+    UNKNOWN,
+}
+
+/** ensureLocked 失败后的处置（纯逻辑，可 JVM 单测）。 */
+internal enum class GeoDataRecovery {
+    /** 无 marker（新装/上次中断）：走在线首次下载。 */
+    FIRST_DOWNLOAD,
+
+    /** 未知 marker：走在线自愈（下载校验通过才替换；失败保留旧数据并给出明确提示）。 */
+    SELF_HEAL_ONLINE,
+
+    /** 已知 marker 但校验失败：原样抛出（fail-closed，不得被在线自愈掩盖）。 */
+    FAIL_CLOSED,
+}
+
 /**
  * geodata 供应器（Mihomo/Xray 共用的 geosite.dat/geoip.dat）：
  *
@@ -43,6 +71,8 @@ internal data class GeoDataMeta(
  * - 有标记但主文件校验失败：拒绝启动（不自动覆盖，保留取证现场），用户可在设置页手动更新。
  * - 无标记且无内置资产（正常新安装）：按需首次下载（默认直连，可经代理），下载先校验 SHA256 + 结构后原子替换；
  *   离线/下载失败时抛出带明确指引的异常，Mihomo/Xray 不启动，绝不静默直连。
+ * - 未知标记（版本不识别且 `.geodata-meta` 不匹配）：不是「已知数据损坏」，允许走在线自愈重建；
+ *   下载校验通过才替换，失败保留旧数据并给出明确提示（[GeoDataRecovery.SELF_HEAL_ONLINE]）。
  * - 1.0.15 首装兜底：调用方（YuyVpnService）用 [configRequiresGeoData] 判断当前配置是否引用 geosite/geoip；
  *   不引用时不强制 ensure/下载，允许离线启动；引用则必须 ensure 且缺失/损坏明确失败（不能 fail-open）。
  * - 旧版本（1.0.7–1.0.14）已解压的 `.geodata-version == VERSION` 数据继续可用，
@@ -51,9 +81,6 @@ internal data class GeoDataMeta(
  * 仓库内 `app/src/main/assets/geodata/` 下的 `.dat` 仍保留给 scripts/fetch-geodata.sh、
  * scripts/validate-kernel-configs.sh 与 JVM 单测使用，只是不进入 APK。
  */
-/** 未知/不认识的 `.geodata-version` 标记（例如被清空或来自其它版本）：触发在线自愈而不是卡死。 */
-class GeoDataUnknownMarkerException(message: String) : IllegalStateException(message)
-
 object GeoDataProvisioner {
     const val VERSION = "xray-v26.9.30-geodata-20261227"
 
@@ -74,6 +101,12 @@ object GeoDataProvisioner {
         "尚未下载 GeoIP/GeoSite 数据，而当前配置引用了 geosite/geoip 规则。请联网后在「设置 → GeoIP/GeoSite 数据」点击更新；" +
             "未就绪时拒绝启动 Mihomo/Xray（不会回退直连）。若配置不使用 geo 规则，可不依赖 geodata 直接启动。"
 
+    /** 未知 marker 在线自愈失败时的明确提示（旧数据保留，不静默覆盖）。 */
+    const val UNKNOWN_MARKER_HINT =
+        "无法识别的 geodata 版本标记（.geodata-version 与 .geodata-meta 不匹配），已尝试通过在线更新自愈但未成功；" +
+            "旧数据已保留（不会静默覆盖）。请联网后在「设置 → GeoIP/GeoSite 数据」点击更新；" +
+            "未就绪时拒绝启动 Mihomo/Xray（不会回退直连）。"
+
     /**
      * 配置文本是否真的引用了 geodata（Mihomo 的 `GEOSITE,` / `GEOIP,` 规则、`geosite:` / `geoip:` 列出项，
      * Xray 的 `"geosite:..."` / `"geoip:..."`）。只匹配独立 token，不会把 `geodata-mode`、`geo-auto-update`
@@ -86,6 +119,31 @@ object GeoDataProvisioner {
 
     private val GEO_REFERENCE = Regex("""(?i)(?<![a-z0-9_-])(geosite|geoip)(?![a-z0-9_-])""")
 
+    /**
+     * `.geodata-version` / `.geodata-meta` 判定（纯逻辑，供 JVM 单测）：
+     * - marker 为空 → [GeoDataMarkerKind.MISSING]（新装/上次中断，走首次下载）；
+     * - marker == [VERSION]，或与 meta 的 version 一致 → [GeoDataMarkerKind.KNOWN]（严格校验，损坏 fail-closed）；
+     * - 其余（版本不识别且 meta 不匹配）→ [GeoDataMarkerKind.UNKNOWN]（可走在线自愈）。
+     */
+    internal fun markerKind(markerText: String, meta: GeoDataMeta?, version: String = VERSION): GeoDataMarkerKind {
+        val text = markerText.trim()
+        if (text.isEmpty()) return GeoDataMarkerKind.MISSING
+        if (text == version || meta?.version == text) return GeoDataMarkerKind.KNOWN
+        return GeoDataMarkerKind.UNKNOWN
+    }
+
+    /**
+     * 供应失败后的处置（纯逻辑，供 JVM 单测）：
+     * 未知 marker → 在线自愈；已知 marker（VERSION 或 meta 版本匹配）→ 原样抛出（fail-closed，不得被自愈掩盖）；
+     * 无 marker → 在线首次下载。
+     */
+    internal fun recoveryFor(markerText: String, meta: GeoDataMeta?): GeoDataRecovery =
+        when (markerKind(markerText, meta)) {
+            GeoDataMarkerKind.MISSING -> GeoDataRecovery.FIRST_DOWNLOAD
+            GeoDataMarkerKind.UNKNOWN -> GeoDataRecovery.SELF_HEAL_ONLINE
+            GeoDataMarkerKind.KNOWN -> GeoDataRecovery.FAIL_CLOSED
+        }
+
     private val lock = Any()
 
     /**
@@ -94,62 +152,114 @@ object GeoDataProvisioner {
      */
     fun ensure(context: Context, proxyRoute: (() -> GeoDataProxyRoute)? = null) {
         synchronized(lock) {
-            val filesDir = context.filesDir
             val assets = context.assets
-            val openAsset = { path: String -> assets.open(path) }
-            val onProvisioned: (String) -> Unit = { PersistentLog.append("INFO", it) }
-            val onFailed: (String) -> Unit = { PersistentLog.append("ERROR", it) }
+            ensureWith(
+                filesDir = context.filesDir,
+                openAsset = { path: String -> assets.open(path) },
+                onlineUpdate = { dir ->
+                    GeoDataUpdater(
+                        filesDir = dir,
+                        log = { level, message -> PersistentLog.append(level, message) },
+                        proxyRoute = proxyRoute,
+                    ).updateBlocking()
+                },
+                onProvisioned = { PersistentLog.append("INFO", it) },
+                onFailed = { PersistentLog.append("ERROR", it) },
+                onLog = { level, message -> PersistentLog.append(level, message) },
+            )
+        }
+    }
 
-            val marker = File(filesDir, MARKER_FILE)
-            val markerText = runCatching { if (marker.isFile) marker.readText().trim() else "" }
-                .getOrNull().orEmpty()
-            if (markerText.isNotEmpty()) {
-                val meta = readMeta(filesDir)
-                val knownMarker = markerText == VERSION || (meta != null && meta.version == markerText)
-                try {
-                    // 已有版本标记：严格校验（含 meta 版本），损坏直接 fail-closed，不静默覆盖。
-                    ensureLocked(filesDir, openAsset, onProvisioned = onProvisioned, onFailed = onFailed)
-                    return
-                } catch (t: Throwable) {
-                    if (knownMarker) throw t
-                    // 1.0.15 #3：未知 marker（版本不识别且无匹配 meta）即使无内置资产/校验失败也不能卡死；
-                    // 记录后走在线自愈更新路径（下载校验通过才替换；失败保留旧数据并给出明确提示）。
-                    PersistentLog.append(
-                        "WARN",
-                        "[geodata] unknown marker '${markerText.take(48)}' not recognized (${t.javaClass.simpleName}); attempting self-heal via online update",
-                    )
-                }
-            }
+    /**
+     * [ensure] 的可测实现（不依赖 Android Context/AssetManager/PersistentLog；
+     * [onlineUpdate] 对应生产环境的 [GeoDataUpdater.updateBlocking]）：
+     * - 已知 marker（== [VERSION] 或与 `.geodata-meta` 的 version 一致）：严格校验，
+     *   主数据损坏直接 fail-closed 抛出，绝不被在线自愈掩盖（见 [recoveryFor]）；
+     * - 未知 marker（版本不识别且 meta 不匹配）：先试内置资产，失败则走在线自愈
+     *   （下载校验通过才替换；失败保留旧数据并给出明确提示）；
+     * - 无 marker（新装/上次中断）：先试内置资产，失败则走在线首次下载。
+     */
+    internal fun ensureWith(
+        filesDir: File,
+        openAsset: (String) -> InputStream,
+        onlineUpdate: (File) -> GeoDataUpdateResult,
+        geositeSha256: String = GEOSITE_SHA256,
+        geoipSha256: String = GEOIP_SHA256,
+        onProvisioned: (String) -> Unit = {},
+        onFailed: (String) -> Unit = {},
+        onLog: (String, String) -> Unit = { _, _ -> },
+    ) {
+        val markerText = readMarkerText(filesDir)
+        val meta = readMeta(filesDir)
+        val recovery = recoveryFor(markerText, meta)
 
-            // 无标记：先尝试内置资产（开发/旧构建仍可能包含），不可用时按需首次下载。
-            val assetError = try {
+        if (recovery == GeoDataRecovery.FAIL_CLOSED) {
+            // 已知 marker：每次启动严格校验（含 meta 版本），主数据损坏 fail-closed，不静默覆盖、不走自愈。
+            ensureLocked(
+                filesDir = filesDir,
+                openAsset = openAsset,
+                geositeSha256 = geositeSha256,
+                geoipSha256 = geoipSha256,
+                onProvisioned = onProvisioned,
+                onFailed = onFailed,
+            )
+            return
+        }
+
+        val ignoreFailed: (String) -> Unit = {}
+        val logUnknownMarker: (Throwable) -> Unit = { t ->
+            onLog(
+                "WARN",
+                "[geodata] unknown marker '${markerText.take(48)}' not recognized " +
+                    "(${t.javaClass.simpleName}); attempting self-heal via online update",
+            )
+        }
+        var assetError: Throwable? = null
+        try {
+            // 未知 marker / 无 marker：先试内置资产（开发构建、旧包可能仍打包 .dat）。
+            ensureLocked(
+                filesDir = filesDir,
+                openAsset = openAsset,
+                geositeSha256 = geositeSha256,
+                geoipSha256 = geoipSha256,
+                onProvisioned = onProvisioned,
                 // 1.0.15 起 APK 默认不含 .dat，这里的“资产缺失”是正常情况，先不记 ERROR；
                 // 只有在线更新也失败时才由下方统一记录并提示。
-                ensureLocked(filesDir, openAsset, onProvisioned = onProvisioned, onFailed = {})
-                return
-            } catch (t: Throwable) {
-                t
-            }
-
-            val summary = GeoDataUpdater(
-                filesDir = filesDir,
-                log = { level, message -> PersistentLog.append(level, message) },
-                proxyRoute = proxyRoute,
-            ).updateBlocking()
-            if (!summary.success) {
-                val proxyHint = if (summary.message.contains("经代理") || summary.message.contains("proxy", ignoreCase = true)) {
-                    "；提示：新装首次下载若已开启「经代理更新」，需要先连接代理且本地入站开启；" +
-                        "可先在设置关闭经代理改用直连下载，或临时切换到 sing-box（不依赖 geodata）连接成功后再更新"
-                } else {
-                    ""
-                }
-                val message = "$MISSING_HINT（下载失败：${summary.message}）$proxyHint"
-                PersistentLog.append("ERROR", "[geodata] $message")
-                throw IllegalStateException(message, assetError)
-            }
-            // 下载成功后再按 meta 严格校验一次；失败即抛出（fail-closed）。
-            ensureLocked(filesDir, openAsset, onProvisioned = onProvisioned, onFailed = onFailed)
+                onFailed = if (recovery == GeoDataRecovery.FIRST_DOWNLOAD) ignoreFailed else onFailed,
+            )
+            return
+        } catch (e: GeoDataUnknownMarkerException) {
+            // 未知 marker（版本不识别且 meta 不匹配）：ensureLocked 原样抛出的专用异常 → 在线自愈。
+            assetError = e
+            if (recovery != GeoDataRecovery.SELF_HEAL_ONLINE) throw e
+            logUnknownMarker(e)
+        } catch (t: Throwable) {
+            assetError = t
+            if (recovery == GeoDataRecovery.SELF_HEAL_ONLINE) logUnknownMarker(t)
         }
+
+        val summary = onlineUpdate(filesDir)
+        if (!summary.success) {
+            val proxyHint = if (summary.message.contains("经代理") || summary.message.contains("proxy", ignoreCase = true)) {
+                "；提示：新装首次下载若已开启「经代理更新」，需要先连接代理且本地入站开启；" +
+                    "可先在设置关闭经代理改用直连下载，或临时切换到 sing-box（不依赖 geodata）连接成功后再更新"
+            } else {
+                ""
+            }
+            val hint = if (recovery == GeoDataRecovery.SELF_HEAL_ONLINE) UNKNOWN_MARKER_HINT else MISSING_HINT
+            val message = "$hint（下载失败：${summary.message}）$proxyHint"
+            onLog("ERROR", "[geodata] $message")
+            throw IllegalStateException(message, assetError)
+        }
+        // 下载成功后再按 marker/meta 严格校验一次；失败即抛出（fail-closed）。
+        ensureLocked(
+            filesDir = filesDir,
+            openAsset = openAsset,
+            geositeSha256 = geositeSha256,
+            geoipSha256 = geoipSha256,
+            onProvisioned = onProvisioned,
+            onFailed = onFailed,
+        )
     }
 
     /**
@@ -157,8 +267,10 @@ object GeoDataProvisioner {
      * - 已有 marker：若 `.geodata-meta` 与 marker 版本一致，按 meta 的 SHA256 校验主文件；
      *   若 marker == [VERSION]，按传入的（默认常量）SHA256 校验主文件；主文件失败抛错且不覆盖，
      *   mihomo 副本缺失/哈希不符时从已校验的 files 主文件原子重装（自愈）。
-     * - marker 缺失/版本不识别：从内置资产复制到临时文件并校验 SHA256，通过后才原子替换目标。
-     * - 任一步失败都抛 IllegalStateException，调用方必须拒绝启动 Mihomo/Xray（fail-closed）。
+     * - marker 缺失/版本不识别：从内置资产复制到临时文件并校验 SHA256，通过后才原子替换目标；
+     *   未知 marker（版本不识别且 meta 不匹配）重建失败时抛 [GeoDataUnknownMarkerException]
+     *   （**原样抛出，不包装**），ensure() 据此走在线自愈。
+     * - 其余任一步失败抛 IllegalStateException，调用方必须拒绝启动 Mihomo/Xray（fail-closed）。
      */
     internal fun ensureLocked(
         filesDir: File,
@@ -170,6 +282,12 @@ object GeoDataProvisioner {
     ) {
         try {
             ensureOrThrow(filesDir, openAsset, geositeSha256, geoipSha256, onProvisioned)
+        } catch (e: GeoDataUnknownMarkerException) {
+            // 未知 marker：不包成普通 IllegalStateException，ensure() 才能识别并走在线自愈（见 [recoveryFor]）。
+            runCatching {
+                onFailed("[geodata] failed to provision bundled geodata: ${e.javaClass.name}: ${e.message}")
+            }
+            throw e
         } catch (t: Throwable) {
             runCatching {
                 onFailed("[geodata] failed to provision bundled geodata: ${t.javaClass.name}: ${t.message}")
@@ -191,28 +309,61 @@ object GeoDataProvisioner {
     ) {
         val mihomoDir = File(filesDir, MIHOMO_DIR)
         val marker = File(filesDir, MARKER_FILE)
-        val markerText = runCatching { marker.readText().trim() }.getOrNull().orEmpty()
+        val markerText = readMarkerText(filesDir)
+        val meta = readMeta(filesDir)
+        val kind = markerKind(markerText, meta)
 
-        if (markerText.isNotEmpty()) {
-            val meta = readMeta(filesDir)
+        if (kind == GeoDataMarkerKind.KNOWN) {
             val expected = when {
                 meta != null && meta.version == markerText -> {
                     // 在线更新写入的数据：按 meta 记录的 SHA256 校验主文件。
                     meta.geositeSha256 to meta.geoipSha256
                 }
-                markerText == VERSION -> {
+                else -> {
                     // 1.0.7–1.0.14 解压的内置数据：继续按固定常量校验，升级后离线可用。
                     geositeSha256 to geoipSha256
                 }
-                else -> null
             }
-            if (expected != null) {
-                ensureExistingOrThrow(filesDir, expected.first, expected.second, onProvisioned)
-                return
-            }
-            // marker 非空但版本不识别且无匹配 meta：回退到内置资产重装路径（APK 无资产时由 ensure() 捕获并在线自愈）。
+            ensureExistingOrThrow(filesDir, expected.first, expected.second, onProvisioned)
+            return
         }
 
+        // 无 marker（新装/上次中断）或未知 marker（版本不识别且 meta 不匹配）：
+        // 回退到内置资产重装路径（旧构建/开发包可能仍打包 .dat）。
+        try {
+            reprovisionFromBundledAssets(
+                filesDir,
+                mihomoDir,
+                marker,
+                openAsset,
+                geositeSha256,
+                geoipSha256,
+                onProvisioned,
+            )
+        } catch (t: Throwable) {
+            if (kind == GeoDataMarkerKind.UNKNOWN) {
+                // 未知 marker 且内置资产不可用（1.0.15 APK 默认无资产）/校验失败：不能卡死，
+                // 抛专用异常让 ensure() 走在线自愈；下载校验通过才替换，失败保留旧数据。
+                throw GeoDataUnknownMarkerException(
+                    "无法识别的 geodata 版本标记 '${markerText.take(48)}'（版本不识别且 .geodata-meta 不匹配），" +
+                        "内置资产也无法重建：${t.message}",
+                    t,
+                )
+            }
+            throw t
+        }
+    }
+
+    /** 无 marker / 未知 marker：从内置资产重装四个目标文件并最后原子写 marker。 */
+    private fun reprovisionFromBundledAssets(
+        filesDir: File,
+        mihomoDir: File,
+        marker: File,
+        openAsset: (String) -> InputStream,
+        geositeSha256: String,
+        geoipSha256: String,
+        onProvisioned: (String) -> Unit,
+    ) {
         // 崩溃可能留下上次的临时文件；只清理本供应器自己的 .tmp 名称，不碰目标文件和其他文件。
         cleanupStaleTempFiles(filesDir)
         cleanupStaleTempFiles(mihomoDir)
@@ -307,9 +458,7 @@ object GeoDataProvisioner {
     fun status(context: Context): GeoDataStatus = status(context.filesDir, verifySha = false)
 
     internal fun status(filesDir: File, verifySha: Boolean = false): GeoDataStatus {
-        val marker = File(filesDir, MARKER_FILE)
-        val markerText = runCatching { if (marker.isFile) marker.readText().trim() else "" }
-            .getOrNull().orEmpty()
+        val markerText = readMarkerText(filesDir)
         val meta = readMeta(filesDir)
         val targets = listOf(
             File(filesDir, GEOSITE_FILE),
@@ -428,6 +577,12 @@ object GeoDataProvisioner {
             )
         }
     }
+
+    /** 读取 `.geodata-version` 文本（缺失/读取失败按空串处理，等价于「无 marker」）。 */
+    internal fun readMarkerText(filesDir: File): String = runCatching {
+        val marker = File(filesDir, MARKER_FILE)
+        if (marker.isFile) marker.readText().trim() else ""
+    }.getOrNull().orEmpty()
 
     internal fun readMeta(filesDir: File): GeoDataMeta? {
         val file = File(filesDir, META_FILE)

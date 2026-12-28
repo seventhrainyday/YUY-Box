@@ -1486,6 +1486,8 @@ class YuyVpnService : VpnService(), EngineHost {
         val switched: Boolean,
         val error: String? = null,
         val reloadRequested: Boolean = false,
+        /** 1.0.15 #6：内核已选新节点但无旧选中 tag 可回滚（设置与内核不一致）。 */
+        val rollbackUnavailable: Boolean = false,
     )
 
     /**
@@ -1632,11 +1634,7 @@ class YuyVpnService : VpnService(), EngineHost {
                                 remainingSec,
                                 NodeHealthPolicy.normalizeCooldownSeconds(settings.nodeHealthCheckCooldownSeconds),
                             )
-                            YuyNotifications.postHealthAlert(
-                                this@YuyVpnService,
-                                healthAlertTitle(isChinese),
-                                notice,
-                            )
+                            postHealthAlertWithRetry(isChinese, notice)
                         }
                     } else {
                         failoverNodeHealth(
@@ -1728,7 +1726,7 @@ class YuyVpnService : VpnService(), EngineHost {
             if (failoverGuard.shouldNotifyNoCandidate()) {
                 failoverGuard.onNoCandidateNotified()
                 serviceLog(ServiceState.LEVEL_WARN, "health: $message")
-                YuyNotifications.postHealthAlert(this@YuyVpnService, healthAlertTitle(isChinese), message)
+                postHealthAlertWithRetry(isChinese, message)
             } else {
                 serviceLog(ServiceState.LEVEL_INFO, "health: $message (no-candidate notification rate-limited)")
             }
@@ -1747,7 +1745,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     isChinese, current.name, candidate.name, failures, "读取设置失败，已放弃切换",
                 )
                 serviceLog(ServiceState.LEVEL_WARN, "health: $message")
-                YuyNotifications.postHealthAlert(this@YuyVpnService, healthAlertTitle(isChinese), message)
+                postHealthAlertWithRetry(isChinese, message)
                 return@withLock
             }
             if (!latestSettings.nodeHealthCheckEnabled) {
@@ -1775,7 +1773,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     isChinese, current.name, candidate.name, failures, "节点或选中设置已变化，已放弃切换",
                 )
                 serviceLog(ServiceState.LEVEL_WARN, "health: $message")
-                YuyNotifications.postHealthAlert(this@YuyVpnService, healthAlertTitle(isChinese), message)
+                postHealthAlertWithRetry(isChinese, message)
                 return@withLock
             }
             val result = switchToHealthCandidate(app, latestSettings, latestGroups, latestCandidate)
@@ -1788,6 +1786,10 @@ class YuyVpnService : VpnService(), EngineHost {
                 failoverGuard.onSwitched()
             }
             val message = when {
+                result.switched && result.error != null && result.rollbackUnavailable ->
+                    NodeHealthPolicy.switchRollbackUnavailableNotice(
+                        isChinese, current.name, latestCandidate.name, failures, result.error,
+                    )
                 result.switched && result.error != null -> if (isChinese) {
                     "当前节点「${current.name}」连续 $failures 次 URL 探活失败；已切换组内节点「${latestCandidate.name}」，" +
                         "但保存选中节点失败且回滚失败（${result.error}）：内核当前实际使用新节点，重启/重载后可能回退。"
@@ -1803,13 +1805,38 @@ class YuyVpnService : VpnService(), EngineHost {
                 )
                 else -> NodeHealthPolicy.switchNotice(isChinese, current.name, latestCandidate.name, failures)
             }
-            serviceLog(if (result.switched) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN, "health: $message")
-            YuyNotifications.postHealthAlert(this@YuyVpnService, healthAlertTitle(isChinese), message)
+            serviceLog(
+                if (result.switched && result.error == null) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN,
+                "health: $message",
+            )
+            postHealthAlertWithRetry(isChinese, message)
         }
     }
 
     private fun healthAlertTitle(isChinese: Boolean): String =
         if (isChinese) "节点健康检查（自动切换）" else "Node health check (auto failover)"
+
+    /**
+     * 1.0.15 #6 健康提示通知投递不静默：postHealthAlert 返回 false（通知服务缺失/notify 异常）时
+     * 延迟重试一次；仍失败记录 WARN（含脱敏后的正文摘要），成功重试记录 INFO。
+     */
+    private suspend fun postHealthAlertWithRetry(isChinese: Boolean, message: String) {
+        val title = healthAlertTitle(isChinese)
+        val delivery = YuyNotifications.deliverHealthAlert(
+            post = { YuyNotifications.postHealthAlert(this@YuyVpnService, title, message) },
+        )
+        when {
+            !delivery.posted -> serviceLog(
+                ServiceState.LEVEL_WARN,
+                "health: alert notification not delivered after ${delivery.attempts} attempt(s): " +
+                    LogRedactor.redact(message).take(160),
+            )
+            delivery.attempts > 1 -> serviceLog(
+                ServiceState.LEVEL_INFO,
+                "health: alert notification delivered on retry attempt ${delivery.attempts}",
+            )
+        }
+    }
 
     /** 候选延迟：优先取内核最新 URL 延迟（运行中事件），否则取已持久化的 URL 延迟；无正延迟的不参与。 */
     private suspend fun healthCandidateLatencies(
@@ -1929,17 +1956,28 @@ class YuyVpnService : VpnService(), EngineHost {
                                 "health: persist selectedProfileId failed and selectOutbound rollback failed: $rollbackError",
                             )
                         }
+                    } else if (previousTag == null) {
+                        serviceLog(
+                            ServiceState.LEVEL_WARN,
+                            "health: persist selectedProfileId failed and no previous selected tag to roll back; " +
+                                "kernel now selects candidate '${candidate.name}'",
+                        )
                     }
                     runCatching {
                         app.settingsRepository.update { it.copy(selectedProfileId = previousSelected) }
                     }
-                    val detail = listOfNotNull(
-                        "保存选中节点失败：$saveError",
-                        rollbackError?.let { "回滚组内选择失败：$it" },
-                    ).joinToString("；")
+                    val detail = NodeHealthPolicy.persistSelectionFailedDetail(
+                        saveError = saveError,
+                        rollbackError = rollbackError,
+                        hasPreviousTag = previousTag != null,
+                    )
                     if (rollbackError != null) {
                         // 1.0.15 #4：回滚失败时内核实际已切到候选节点；通知必须按真实状态报告，不能谎称“保持旧连接”。
                         return HealthSwitchResult(switched = true, error = detail)
+                    }
+                    if (previousTag == null) {
+                        // 1.0.15 #6：无旧选中 tag 无法回滚；内核已选新节点但设置未保存，detail 已如实说明，按已切换报告。
+                        return HealthSwitchResult(switched = true, error = detail, rollbackUnavailable = true)
                     }
                     return HealthSwitchResult(false, detail)
                 }

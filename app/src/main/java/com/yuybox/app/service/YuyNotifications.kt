@@ -16,6 +16,7 @@ import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.ServiceMode
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 /**
  * 常驻通知详细版（仿 NekoBox 信息密度）：
@@ -42,6 +43,8 @@ object YuyNotifications {
     const val NOTIFICATION_ID = 11001
     /** 1.0.15 #1 健康检查/自动故障转移的独立提示通知（与常驻状态通知分开，不静默）。 */
     const val HEALTH_ALERT_NOTIFICATION_ID = NOTIFICATION_ID + 2
+    /** 1.0.15 #6 健康提示通知投递失败后的一次延迟重试间隔（毫秒）。 */
+    const val HEALTH_ALERT_RETRY_DELAY_MS = 1_500L
     const val PUBLIC_TITLE = "YUY-Box"
 
     fun createChannels(context: Context) {
@@ -273,10 +276,13 @@ object YuyNotifications {
      * 节点健康检查的一次性提示（CHANNEL_MISC，IMPORTANCE_DEFAULT，不静默）：
      * 用于自动切换原因/新节点、无候选保持旧连接、切换失败等。标题与正文由策略层生成，
      * 锁屏 publicVersion 仅显示隐藏文案（不泄露节点名）。
+     * 1.0.15 #6：返回通知是否真正发出；通知服务缺失或 notify 抛异常时返回 false，
+     * 调用方必须延迟重试并/或记录 WARN，不能静默丢弃。
      */
-    fun postHealthAlert(context: Context, title: String, text: String) {
-        val manager = runCatching { context.getSystemService(NotificationManager::class.java) }.getOrNull() ?: return
-        runCatching {
+    fun postHealthAlert(context: Context, title: String, text: String): Boolean {
+        val manager = runCatching { context.getSystemService(NotificationManager::class.java) }.getOrNull()
+            ?: return false
+        return runCatching {
             val isChinese = Locale.getDefault().language.startsWith("zh")
             val contentIntent = PendingIntent.getActivity(
                 context,
@@ -301,7 +307,24 @@ object YuyNotifications {
                 .setPublicVersion(publicNotification)
                 .build()
             manager.notify(HEALTH_ALERT_NOTIFICATION_ID, notification)
-        }
+        }.isSuccess
+    }
+
+    /** 健康提示通知投递结果：是否最终送达、共尝试次数（1=首次成功，2=延迟重试后成功/仍失败）。 */
+    data class HealthAlertDelivery(val posted: Boolean, val attempts: Int)
+
+    /**
+     * 1.0.15 #6 健康提示通知投递（纯逻辑，post 由调用方注入，可 JVM 单测）：
+     * 首次 post 返回 false（通知服务不可用/notify 抛异常）时等待 [retryDelayMs] 重试一次；
+     * 仍失败返回 posted=false，由调用方记录 WARN，不静默丢弃。
+     */
+    suspend fun deliverHealthAlert(
+        post: suspend () -> Boolean,
+        retryDelayMs: Long = HEALTH_ALERT_RETRY_DELAY_MS,
+    ): HealthAlertDelivery {
+        if (post()) return HealthAlertDelivery(posted = true, attempts = 1)
+        delay(retryDelayMs)
+        return HealthAlertDelivery(posted = post(), attempts = 2)
     }
 
     /** 锁屏脱敏文案（纯函数，便于单测确认不含节点/详情/速度）。 */

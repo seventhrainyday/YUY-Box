@@ -2,6 +2,8 @@
 # 归档前脱敏硬检查：不得出现开发主机 IP:端口、SSH 提示或私钥。
 # - 全仓文本：SSH 提示 / sshpass / ssh 到公网地址 / 私钥；
 # - evidence 与文档：任何非回环/私网/公共 DNS 示例的公网 IPv4:端口（防止开发主机 IP+端口入库）。
+# - evidence 与文档：Authorization 头值、Bearer 令牌、auth/uuid/token 等显式凭据值
+#   （不扫测试源码：SubscriptionUpdatePolicyTest / ConfigRedactorTest 里的示例令牌是断言用，避免误报）。
 # 任何命中即失败（退出码 1），用于 CI（含 fix/* 推送）与本地 pre-push 自查。
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,6 +32,21 @@ if [ -n "$ipport" ]; then
   echo "$ipport" | head -20 >&2
   fail=1
 fi
+# 文档/evidence 里的凭据泄漏：Authorization 头值、Bearer 令牌、auth/uuid/token 等显式参数值。
+# 只查文档/evidence（测试代码里的示例令牌不能误报），脚本自身也不参与。
+CRED_PATTERNS=(
+  'Bearer[[:space:]]+[A-Za-z0-9._~+/=-]{8,}'
+  'Authorization[[:space:]]*[:=]'
+  '(^|[^A-Za-z0-9_])(access_token|api_key|apikey|password|passwd|secret|token|auth|uuid|key)=[A-Za-z0-9._~+/=-]{6,}'
+)
+for pat in "${CRED_PATTERNS[@]}"; do
+  cred=$(grep -rnIEi -e "$pat" "${DOC_TARGETS[@]}" 2>/dev/null | grep -v "^\./$SELF:" || true)
+  if [ -n "$cred" ]; then
+    echo "evidence-redaction: credential pattern '$pat' matched in evidence/docs:" >&2
+    echo "$cred" | head -20 >&2
+    fail=1
+  fi
+done
 if [ "$fail" -ne 0 ]; then
   echo "ERROR: 仓库文本疑似包含开发主机地址/端口或凭据，请先脱敏。" >&2
   exit 1

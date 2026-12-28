@@ -2,6 +2,7 @@ package com.yuybox.app.service
 
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteMode
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -377,5 +378,44 @@ class YuyNotificationsTest {
             assertFalse(text.contains("↑"))
         }
         assertEquals("YUY-Box", YuyNotifications.PUBLIC_TITLE)
+    }
+
+    @Test
+    fun deliverHealthAlertRetriesOnceOnFailureAndReportsAttempts() = runBlocking {
+        // 首次失败 -> 延迟重试一次成功：attempts=2，posted=true。
+        var retryCalls = 0
+        val retried = YuyNotifications.deliverHealthAlert(
+            post = {
+                retryCalls += 1
+                retryCalls == 2
+            },
+            retryDelayMs = 1L,
+        )
+        assertEquals(YuyNotifications.HealthAlertDelivery(posted = true, attempts = 2), retried)
+        assertEquals(2, retryCalls)
+
+        // 首次成功：不重试，attempts=1。
+        var firstCalls = 0
+        val first = YuyNotifications.deliverHealthAlert(
+            post = {
+                firstCalls += 1
+                true
+            },
+            retryDelayMs = 1L,
+        )
+        assertEquals(YuyNotifications.HealthAlertDelivery(posted = true, attempts = 1), first)
+        assertEquals(1, firstCalls)
+
+        // 两次都失败：返回 posted=false 由调用方记录 WARN，不静默、不无限重试。
+        var failingCalls = 0
+        val failed = YuyNotifications.deliverHealthAlert(
+            post = {
+                failingCalls += 1
+                false
+            },
+            retryDelayMs = 1L,
+        )
+        assertEquals(YuyNotifications.HealthAlertDelivery(posted = false, attempts = 2), failed)
+        assertEquals(2, failingCalls)
     }
 }

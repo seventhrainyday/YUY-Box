@@ -59,6 +59,8 @@ class MihomoEngine internal constructor(
     private val random: SecureRandom = SecureRandom(),
     private val connectionsPollMs: Long = 1000L,
     private val proxiesPollMs: Long = 2000L,
+    /** reload 后本地入站监听后验（/proc 优先，读不到时回退 loopback connect）。测试可注入。 */
+    private val listenVerifier: LocalListenVerifier = LocalListenVerifier(),
 ) : Engine {
     override val id: KernelEngine = KernelEngine.MIHOMO
 
@@ -246,9 +248,10 @@ class MihomoEngine internal constructor(
                 this@MihomoEngine.settings = session.settings
                 this@MihomoEngine.groupTags = session.groupTags.values.toSet()
                 startKernel(session, reuseTunFd = reusedFd)
-                // 1.0.14 #3：reload 后真实绑定后验。同端口切换 lanShare 时预检会跳过探测，
-                // 若新监听（0.0.0.0/回环）实际绑定失败，mihomo 只写自身日志；这里以真实 TCP 连接
-                // 确认配置要求的本地混合入站确实已在监听，失败抛出走回滚（旧会话恢复）。
+                // 1.0.14 #3 / 1.0.15 #3、#6：reload 后真实绑定后验。同端口切换 lanShare 时预检会跳过探测，
+                // 若新监听（0.0.0.0/回环）实际绑定失败，mihomo 只写自身日志；这里以 /proc 的 LISTEN
+                // 记录（含属主）确认配置要求的本地混合入站确实已在监听，/proc 读不到时回退真实 TCP 连接，
+                // 确认失败才抛出走回滚（旧会话恢复）——绝不因读不到 /proc 误回滚。
                 verifyReloadLocalMixedListening(session)
             } catch (t: Throwable) {
                 val newFailure = t.message ?: t.javaClass.simpleName
@@ -721,46 +724,37 @@ class MihomoEngine internal constructor(
 
     /**
      * reload 后校验配置要求的本地入站端口确实在监听（配置里有 mixed-port/socks-port/port 时）。
+     *
      * 同端口切换 lanShare 时预检会跳过探测；若新监听实际绑定失败，mihomo 只写自身日志仍返回成功，
-     * 这里以真实 TCP 连接确认，失败抛错走 reload 回滚恢复旧会话。测试/无本地入站的配置直接跳过。
+     * 这里做真实后验，失败抛错走 reload 回滚恢复旧会话。测试/无本地入站的配置直接跳过。
+     *
+     * 判定见 [LocalListenVerifier]：/proc/net/tcp(6) 可读时按 LISTEN + 地址范围（lanShare 要求通配）
+     * + 属主判定；读不到（Android 权限/格式差异）时回退 loopback TCP connect，不因读不到 /proc
+     * 误判绑定失败。UDP（mixed 同端口也监听）只做 trace 参考记录，不参与回滚判定。
      */
     private fun verifyReloadLocalMixedListening(session: EngineSession) {
         if (!session.settings.localMixedEnabled) return
         val port = configuredLocalPort(session.config) ?: return
-        val lanShare = session.settings.lanShareEnabled
-        val deadline = System.currentTimeMillis() + LOCAL_LISTEN_VERIFY_TIMEOUT_MS
-        var last: Throwable? = null
-        while (System.currentTimeMillis() <= deadline) {
-            if (lanShare) {
-                // lanShare 开启时内核监听通配地址（Mihomo bind-address="*" / 0.0.0.0）；检查
-                // /proc/net/tcp(6) 是否存在 0.0.0.0/:: 上该端口的 LISTEN 套接字（只做 loopback connect 会把
-                // “通配绑定失败但回环仍被别的程序监听”误判为成功）。
-                val wildcard = runCatching { wildcardListening(port) }.getOrDefault(false)
-                if (wildcard) return
-                last = IllegalStateException("no wildcard listener on :$port")
-            } else {
-                try {
-                    java.net.Socket().use { sock ->
-                        sock.connect(java.net.InetSocketAddress("127.0.0.1", port), 200)
-                    }
-                    return
-                } catch (t: Throwable) {
-                    last = t
-                }
-            }
-            Thread.sleep(50)
+        // lanShare 开启时内核监听通配地址（Mihomo bind-address="*" / 0.0.0.0），否则仅 127.0.0.1。
+        val requireWildcard = session.settings.lanShareEnabled
+        val result = listenVerifier.verify(port, requireWildcard, LOCAL_LISTEN_VERIFY_TIMEOUT_MS)
+        if (!result.ok) {
+            throw IllegalStateException(
+                "Mihomo reload 后本地入站${if (requireWildcard) "通配地址" else " 127.0.0.1"}:$port 未在监听" +
+                    "（绑定失败，端口可能被占用）：${result.detail}",
+            )
         }
-        throw IllegalStateException(
-            "Mihomo reload 后本地入站${if (lanShare) "通配地址" else " 127.0.0.1"}:$port 未在监听（绑定失败，端口可能被占用）：" +
-                (last?.message ?: "verify failed"),
+        EngineTrace.step(
+            "mihomo",
+            "local mixed listener verified",
+            "port=$port requireWildcard=$requireWildcard path=${result.path} detail=${result.detail}",
         )
-    }
-
-    private fun wildcardListening(port: Int): Boolean =
-        listOf("/proc/net/tcp", "/proc/net/tcp6").any { path ->
-            val lines = runCatching { java.io.File(path).readLines() }.getOrNull() ?: emptyList()
-            parseWildcardListener(lines, port)
+        // UDP 只做参考记录：/proc/net/udp(6) 可能不可读、UDP 无 connect 兜底，失败不触发回滚。
+        val wildcardUdp = runCatching { listenVerifier.observeWildcardUdpBound(port) }.getOrNull()
+        if (wildcardUdp != null) {
+            EngineTrace.step("mihomo", "local mixed udp listener observed", "port=$port wildcardUdp=$wildcardUdp")
         }
+    }
 
     /** 从生成的 YAML 读取 mixed/socks/http 本地监听端口；未配置返回 null。 */
     private fun configuredLocalPort(config: String): Int? {
@@ -782,25 +776,10 @@ class MihomoEngine internal constructor(
 
         /**
          * 解析 /proc/net/tcp(6) 行：是否存在监听状态(0A)且本地地址为通配(00000000 / ::)、指定端口的套接字。
-         * 纯函数，便于 JVM 单测。
+         * 纯函数，实现见 [LocalListenProbe.parseWildcardListener]，保留此入口兼容旧调用/测试。
          */
-        internal fun parseWildcardListener(lines: List<String>, port: Int): Boolean {
-            val hexPort = String.format("%04X", port)
-            for (line in lines) {
-                val parts = line.trim().split(Regex("\\s+"))
-                if (parts.size < 4) continue
-                val local = parts[1]
-                val state = parts[3]
-                if (!state.equals("0A", ignoreCase = true)) continue
-                val idx = local.lastIndexOf(':')
-                if (idx <= 0) continue
-                val addr = local.substring(0, idx)
-                val p = local.substring(idx + 1)
-                if (!p.equals(hexPort, ignoreCase = true)) continue
-                if (addr == "00000000" || addr == "00000000000000000000000000000000") return true
-            }
-            return false
-        }
+        internal fun parseWildcardListener(lines: List<String>, port: Int): Boolean =
+            LocalListenProbe.parseWildcardListener(lines, port)
         private const val API_READY_TIMEOUT_MS = 8000L
         private const val RECONNECT_DELAY_MS = 1000L
         private const val TELEMETRY_WARN_INTERVAL_MS = 30_000L
