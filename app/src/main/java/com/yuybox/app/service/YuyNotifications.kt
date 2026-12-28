@@ -27,8 +27,9 @@ import java.util.Locale
  *   70% 不透明色（R.color.yuy_notification_secondary）13sp，浅色/深色都可读；
  * - 1.0.13：折叠新增标题行「[分组] 节点名」（15sp bold 单行省略），两行速度 14sp、
  *   lineSpacingExtra=3dp，上下 padding=4dp；展开标题 16sp bold，正文/总量 14sp，行距同上；
- *   主文字显式 #FFFFFF、次要 #B3FFFFFF（通知栏按系统深色底渲染，不再用 ?textColorPrimary，
- *   避免 App 浅色主题解析成深字）。保留 DecoratedCustomViewStyle + RemoteViews：
+ *   不再用 ?textColorPrimary，避免 App 浅色主题解析成深字。1.0.14 #3 起通知字色按
+ *   values / values-night 分开定义：浅色 #FF000000 / #B3000000（深字），
+ *   深色 #FFFFFFFF / #B3FFFFFF（白字）。保留 DecoratedCustomViewStyle + RemoteViews：
  *   BigTextStyle 折叠只能保证一行 contentText，无法保证「标题 + 代理/直连两行」三行信息，
  *   也不能指定 15/14/16sp 与显式颜色，故不采用标准模板；
  * - 标题=当前「[分组] 节点名」（无分组只显示节点名，无节点 YUY-Box）；

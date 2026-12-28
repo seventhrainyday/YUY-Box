@@ -16,6 +16,8 @@ data class TrafficSourceHints(
  * 按出站类型（direct vs 其它=代理链路）汇总会话拆分流量。
  * 依赖三引擎将 OutboundTraffic 作为「本进程内该出站累计值」上报；只累加正增量，
  * 计数器归零/引擎重启时新增量从 0 重新累计，不把已累计总量清零、不重复计。
+ * OutboundTraffic 带引擎代次 token：非当前代次的事件直接丢弃，避免 stop/start/reload
+ * 后旧代次累计值串入新会话。
  *
  * 可用性按数据源分别判定：
  * - [TrafficSplit.directKnown]：本代引擎上报过 direct 出站事件，或服务按路由模式确认了
@@ -26,10 +28,16 @@ data class TrafficSourceHints(
  * 零值基线只在本代引擎启动/重载时按可信的模式依据注入，绝不在快照时凭“缺少 direct 事件”
  * 把总量全部算作代理；有 direct 数据时仍从总量中扣除，proxy = total - direct 并钳制。
  *
- * 规则模式另做直连上报自检：零值基线预置 direct known 后，若总流量持续增长而 direct
- * 在本代/本次基线以来没有新增数据（恒为 0），说明直连上报可能静默失效。持续超过时间/采样窗口后主动降级
- * （available=false，通知退回一行总速度）并限频输出 WARN 告警；直连后续有数据即恢复。
- * global/direct 模式不做该判定，仍按已知零值显示两行。降级只影响通知拆分显示，
+ * 规则模式另做直连上报自检：使用 30s 滑动窗口。每次采样把「距上次采样的总流量增量」和
+ * 「距上次采样的 direct 增量」记入窗口；窗口滚动丢弃超过 30s 的旧采样。仅当窗口内
+ * direct 增量 == 0、窗口总流量增量 > [RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES]、窗口时间跨度
+ * 达到 [RULE_DIRECT_SILENCE_WINDOW_MS] 且采样数达到 [RULE_DIRECT_SILENCE_MIN_SAMPLES] 时降级
+ * （available=false，通知退回一行总速度）并限频输出 WARN。
+ *
+ * 窗口滚动续期语义：direct 在当前窗口内有任何增量时不降级，并立即恢复两行；
+ * direct 停止上报后，旧 direct 采样会随窗口滑出，之后新的 30s 窗口再次满足
+ * direct==0/总流量>阈值的条件仍会降级——不会因为历史上出现过 1 字节 direct 就永久解除自检。
+ * global/direct 模式按已知零值显示两行，不参与该判定。降级只影响通知拆分显示，
  * 不影响节点累计与总流量统计。
  */
 class TrafficSplitTracker {
@@ -41,15 +49,29 @@ class TrafficSplitTracker {
     private var lastSampleAt = 0L
     private var lastSampleDirectUpload = 0L
     private var lastSampleDirectDownload = 0L
+    /** 当前接受的引擎代次 token；与事件 generation 不一致的事件直接丢弃。 */
+    private var activeGeneration = 0L
+
     /** 自检当前绑定的路由模式；null 表示尚未注入模式基线。 */
     private var selfCheckMode: RouteMode? = null
-    /** 总流量开始增长后的首个采样时刻；-1 表示尚未开始计时。 */
-    private var selfCheckActiveSinceMs = -1L
-    private var selfCheckActiveSamples = 0
-    private var selfCheckDirectBaseUpload = 0L
-    private var selfCheckDirectBaseDownload = 0L
+    /** 滑动窗口内的采样，按时间升序；仅在规则模式且两侧数据源已确认时追加。 */
+    private val selfCheckSamples = ArrayDeque<SelfCheckSample>()
+    /** 上一次自检采样看到的总流量累计值；null 表示下一次采样只建立基线（增量为 0）。 */
+    private var selfCheckLastTotalUpload: Long? = null
+    private var selfCheckLastTotalDownload: Long? = null
+    private var selfCheckWindowStartMs = -1L
+    private var selfCheckWindowTotalBytes = 0L
+    private var selfCheckWindowDirectBytes = 0L
+    private var selfCheckWindowSamples = 0
     private var directSilenceDegraded = false
     private var lastSelfCheckWarnAtMs = -1L
+    private var lastSelfCheckDiagAtMs = -1L
+
+    private data class SelfCheckSample(
+        val atMs: Long,
+        val totalBytes: Long,
+        val directBytes: Long,
+    )
 
     @Synchronized
     fun reset() {
@@ -61,21 +83,32 @@ class TrafficSplitTracker {
         lastSampleAt = 0L
         lastSampleDirectUpload = 0L
         lastSampleDirectDownload = 0L
+        activeGeneration = 0L
         selfCheckMode = null
-        selfCheckActiveSinceMs = -1L
-        selfCheckActiveSamples = 0
-        selfCheckDirectBaseUpload = 0L
-        selfCheckDirectBaseDownload = 0L
+        clearSelfCheckWindow()
         directSilenceDegraded = false
         lastSelfCheckWarnAtMs = -1L
+        lastSelfCheckDiagAtMs = -1L
     }
 
     /**
      * 新引擎从 0 计数（冷启动/切内核）：清空上一代 per-tag 基线与数据源标记，
      * 但保留会话已累计的直连总量；新代 direct/proxy 事件出现后重新判定可用性。
+     * 同时重置自检滑动窗口，使新引擎代次从零观察。
      */
     @Synchronized
     fun resetBaseline() {
+        resetBaselineInternal()
+    }
+
+    /** 新引擎代次 + 指定的代次 token（新引擎/切内核）。 */
+    @Synchronized
+    fun resetBaseline(generation: Long) {
+        activeGeneration = generation
+        resetBaselineInternal()
+    }
+
+    private fun resetBaselineInternal() {
         lastDirect.clear()
         seenDirect = false
         seenProxy = false
@@ -84,17 +117,29 @@ class TrafficSplitTracker {
         lastSampleDirectDownload = directDownload
         // 新引擎代次重新观察直连上报，窗口与告警状态从头开始。
         selfCheckMode = null
-        selfCheckActiveSinceMs = -1L
-        selfCheckActiveSamples = 0
-        selfCheckDirectBaseUpload = directUpload
-        selfCheckDirectBaseDownload = directDownload
+        clearSelfCheckWindow()
         directSilenceDegraded = false
         lastSelfCheckWarnAtMs = -1L
+        lastSelfCheckDiagAtMs = -1L
+    }
+
+    /**
+     * 同引擎 reload 的新代次：只更新 token，不重置 per-tag 基线与会话累计，
+     * 因为 sing-box/Mihomo 的累计值在 reload 后可能连续；自检窗口也连续观察。
+     */
+    @Synchronized
+    fun beginGeneration(generation: Long) {
+        activeGeneration = generation
     }
 
     @Synchronized
-    fun onOutbound(tag: String, uploadTotal: Long, downloadTotal: Long) {
-        if (tag.isBlank()) return
+    fun onOutbound(
+        tag: String,
+        uploadTotal: Long,
+        downloadTotal: Long,
+        generation: Long = 0L,
+    ) {
+        if (tag.isBlank() || generation != activeGeneration) return
         if (!isDirectTag(tag)) {
             seenProxy = true
             return
@@ -134,16 +179,13 @@ class TrafficSplitTracker {
     @Synchronized
     fun markKnownSources(routeMode: RouteMode, finalTag: String) {
         markKnownSources(knownSourcesFor(routeMode, finalTag))
-        // 自检只看本次基线之后 direct 是否仍有数据；会话累计保留用于总量归因。
-        selfCheckDirectBaseUpload = directUpload
-        selfCheckDirectBaseDownload = directDownload
-        // 仅模式变化时重启自检窗口：同引擎 reload 保留已有观察进度。
+        // 仅模式变化时重启自检窗口：同引擎 reload 保留已有滑动窗口进度。
         if (selfCheckMode != routeMode) {
             selfCheckMode = routeMode
-            selfCheckActiveSinceMs = -1L
-            selfCheckActiveSamples = 0
+            clearSelfCheckWindow()
             directSilenceDegraded = false
             lastSelfCheckWarnAtMs = -1L
+            lastSelfCheckDiagAtMs = -1L
         }
     }
 
@@ -151,17 +193,16 @@ class TrafficSplitTracker {
     fun snapshot(total: TrafficStats, nowMs: Long): TrafficSplit {
         val hasRateBaseline = lastSampleAt > 0
         val dtMs = if (hasRateBaseline) (nowMs - lastSampleAt).coerceAtLeast(1L) else 0L
-        val directUpBps = if (dtMs > 0) {
-            ((directUpload - lastSampleDirectUpload).coerceAtLeast(0L) * 1000L / dtMs)
-        } else 0L
-        val directDownBps = if (dtMs > 0) {
-            ((directDownload - lastSampleDirectDownload).coerceAtLeast(0L) * 1000L / dtMs)
-        } else 0L
+        val directUpDelta = (directUpload - lastSampleDirectUpload).coerceAtLeast(0L)
+        val directDownDelta = (directDownload - lastSampleDirectDownload).coerceAtLeast(0L)
+        val directUpBps = if (dtMs > 0) (directUpDelta * 1000L / dtMs) else 0L
+        val directDownBps = if (dtMs > 0) (directDownDelta * 1000L / dtMs) else 0L
         lastSampleAt = nowMs
         lastSampleDirectUpload = directUpload
         lastSampleDirectDownload = directDownload
-        evaluateRuleDirectSilence(total, nowMs)
-        val warning = selfCheckWarning(total, nowMs)
+        evaluateRuleDirectSilence(total, nowMs, directUpDelta + directDownDelta)
+        val warning = selfCheckWarning(nowMs)
+        val diagnostic = selfCheckDiagnostic(nowMs)
         val directKnown = seenDirect && !directSilenceDegraded
         val proxyKnown = seenProxy
         val available = total.available && directKnown && proxyKnown
@@ -173,6 +214,11 @@ class TrafficSplitTracker {
                 proxyKnown = proxyKnown,
                 directSilenceDegraded = directSilenceDegraded,
                 selfCheckWarning = warning,
+                selfCheckDiagnostic = diagnostic,
+                selfCheckWindowStartMs = selfCheckWindowStartMs,
+                selfCheckWindowTotalBytes = selfCheckWindowTotalBytes,
+                selfCheckWindowDirectBytes = selfCheckWindowDirectBytes,
+                selfCheckWindowSamples = selfCheckWindowSamples,
             )
         }
         val totalUpBps = total.uplinkBps.coerceAtLeast(0L)
@@ -204,48 +250,82 @@ class TrafficSplitTracker {
             directDownloadTotal = directDownTotalClamped,
             directSilenceDegraded = false,
             selfCheckWarning = warning,
+            selfCheckDiagnostic = diagnostic,
+            selfCheckWindowStartMs = selfCheckWindowStartMs,
+            selfCheckWindowTotalBytes = selfCheckWindowTotalBytes,
+            selfCheckWindowDirectBytes = selfCheckWindowDirectBytes,
+            selfCheckWindowSamples = selfCheckWindowSamples,
         )
     }
 
     /**
-     * 规则模式直连上报静默自检。
+     * 规则模式直连上报静默自检（30s 滑动窗口）。
      *
-     * 只在本代 direct/proxy 两侧都已确认时观察；从总流量首次 > 0 的采样开始计时，
-     * 需同时满足时间窗口与最小采样数，且本次基线以来 direct 始终没有新增才降级。
-     * 这样启动初期或完全无流量时不会误降级；direct 一旦有数据立即恢复正常拆分。
+     * 每次采样记录（总流量增量，direct 增量）并滑出超过窗口的旧样本。窗口内 direct 有增量
+     * 时立即恢复两行；窗口内 direct 恒 0 且总增量 > 阈值并持续满窗口才降级。
+     * 这样启动初期、完全无流量或总流量很小时不会误降级；direct 短暂有数据不会让自检
+     * 永久失效（旧 direct 样本滑出后仍会重新判定）。
      * global/direct 模式按模式已知零值处理，不参与判定。
      */
-    private fun evaluateRuleDirectSilence(total: TrafficStats, nowMs: Long) {
+    private fun evaluateRuleDirectSilence(total: TrafficStats, nowMs: Long, directDeltaBytes: Long) {
         if (selfCheckMode != RouteMode.RULE) return
-        val directHasData = directUpload > selfCheckDirectBaseUpload ||
-            directDownload > selfCheckDirectBaseDownload
-        if (directSilenceDegraded) {
-            if (directHasData) {
+        val totalUp = total.uploadTotal.coerceAtLeast(0L)
+        val totalDown = total.downloadTotal.coerceAtLeast(0L)
+        if (!total.available) {
+            // 总流量不可用期间的累计值不可信：下一次可用采样重新建立基线，不把不可用区间算进窗口。
+            selfCheckLastTotalUpload = null
+            selfCheckLastTotalDownload = null
+            return
+        }
+        val prevUpload = selfCheckLastTotalUpload
+        val prevDownload = selfCheckLastTotalDownload
+        val totalDeltaBytes = if (prevUpload != null && prevDownload != null) {
+            (totalUp - prevUpload).coerceAtLeast(0L) + (totalDown - prevDownload).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        selfCheckLastTotalUpload = totalUp
+        selfCheckLastTotalDownload = totalDown
+        if (!seenDirect || !seenProxy) return
+
+        selfCheckSamples.addLast(
+            SelfCheckSample(atMs = nowMs, totalBytes = totalDeltaBytes, directBytes = directDeltaBytes),
+        )
+        val windowStartThreshold = nowMs - RULE_DIRECT_SILENCE_WINDOW_MS
+        while (selfCheckSamples.isNotEmpty() && selfCheckSamples.first().atMs < windowStartThreshold) {
+            selfCheckSamples.removeFirst()
+        }
+        var windowTotal = 0L
+        var windowDirect = 0L
+        for (sample in selfCheckSamples) {
+            windowTotal += sample.totalBytes
+            windowDirect += sample.directBytes
+        }
+        val windowStart = selfCheckSamples.firstOrNull()?.atMs ?: -1L
+        val windowSpanMs = if (windowStart >= 0L) (nowMs - windowStart).coerceAtLeast(0L) else 0L
+        selfCheckWindowStartMs = windowStart
+        selfCheckWindowTotalBytes = windowTotal
+        selfCheckWindowDirectBytes = windowDirect
+        selfCheckWindowSamples = selfCheckSamples.size
+
+        if (windowDirect > 0L) {
+            if (directSilenceDegraded) {
                 directSilenceDegraded = false
-                selfCheckActiveSinceMs = -1L
-                selfCheckActiveSamples = 0
                 lastSelfCheckWarnAtMs = -1L
             }
             return
         }
-        if (directHasData) {
-            selfCheckActiveSinceMs = -1L
-            selfCheckActiveSamples = 0
-            return
+        val windowReady = selfCheckSamples.size >= RULE_DIRECT_SILENCE_MIN_SAMPLES &&
+            windowSpanMs >= RULE_DIRECT_SILENCE_WINDOW_MS &&
+            windowTotal > RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES
+        if (windowReady && !directSilenceDegraded) {
+            directSilenceDegraded = true
+            lastSelfCheckWarnAtMs = -1L
         }
-        if (!seenDirect || !seenProxy) return
-        if (!total.available) return
-        if (total.uploadTotal <= 0L && total.downloadTotal <= 0L) return
-        if (selfCheckActiveSinceMs < 0L) selfCheckActiveSinceMs = nowMs
-        selfCheckActiveSamples += 1
-        if (nowMs - selfCheckActiveSinceMs < RULE_DIRECT_SILENCE_WINDOW_MS) return
-        if (selfCheckActiveSamples < RULE_DIRECT_SILENCE_MIN_SAMPLES) return
-        directSilenceDegraded = true
-        lastSelfCheckWarnAtMs = -1L
     }
 
     /** 降级期间按固定间隔生成一次 WARN 文案，避免 1s 刷新刷屏。 */
-    private fun selfCheckWarning(total: TrafficStats, nowMs: Long): String? {
+    private fun selfCheckWarning(nowMs: Long): String? {
         if (!directSilenceDegraded) return null
         if (lastSelfCheckWarnAtMs >= 0L &&
             nowMs - lastSelfCheckWarnAtMs < RULE_DIRECT_SILENCE_WARN_INTERVAL_MS
@@ -253,21 +333,63 @@ class TrafficSplitTracker {
             return null
         }
         lastSelfCheckWarnAtMs = nowMs
-        val activeMs = (nowMs - selfCheckActiveSinceMs).coerceAtLeast(0L)
-        val totalUp = total.uploadTotal.coerceAtLeast(0L)
-        val totalDown = total.downloadTotal.coerceAtLeast(0L)
-        return "traffic split degraded: rule mode direct outbound stayed 0 for ${activeMs / 1000}s " +
-            "(samples=$selfCheckActiveSamples, totalUp=${totalUp}B, totalDown=${totalDown}B); " +
+        val spanMs = if (selfCheckWindowStartMs >= 0L) {
+            (nowMs - selfCheckWindowStartMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        return "traffic split degraded: rule mode direct outbound delta stayed 0 in " +
+            "${spanMs / 1000}s sliding window (windowTotal=${selfCheckWindowTotalBytes}B, " +
+            "directDelta=${selfCheckWindowDirectBytes}B, samples=$selfCheckWindowSamples, " +
+            "windowStartMs=$selfCheckWindowStartMs); " +
             "notification shows total speed only; node and traffic totals are unaffected"
     }
 
+    /**
+     * 诊断日志（限频）：给出当前滑动窗口的总增量 / direct 增量 / 采样数 / 窗口起点，
+     * 便于真机核对自检为何降级或未降级。只有规则模式且已有窗口采样（或已降级）时输出。
+     */
+    private fun selfCheckDiagnostic(nowMs: Long): String? {
+        if (selfCheckMode != RouteMode.RULE) return null
+        if (selfCheckWindowSamples <= 0 && !directSilenceDegraded) return null
+        if (lastSelfCheckDiagAtMs >= 0L &&
+            nowMs - lastSelfCheckDiagAtMs < RULE_DIRECT_SILENCE_DIAG_INTERVAL_MS
+        ) {
+            return null
+        }
+        lastSelfCheckDiagAtMs = nowMs
+        val spanMs = if (selfCheckWindowStartMs >= 0L) {
+            (nowMs - selfCheckWindowStartMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        return "traffic split selfcheck: mode=rule windowStartMs=$selfCheckWindowStartMs " +
+            "windowSpanMs=$spanMs windowTotal=${selfCheckWindowTotalBytes}B " +
+            "windowDirect=${selfCheckWindowDirectBytes}B samples=$selfCheckWindowSamples " +
+            "degraded=$directSilenceDegraded"
+    }
+
+    private fun clearSelfCheckWindow() {
+        selfCheckSamples.clear()
+        selfCheckLastTotalUpload = null
+        selfCheckLastTotalDownload = null
+        selfCheckWindowStartMs = -1L
+        selfCheckWindowTotalBytes = 0L
+        selfCheckWindowDirectBytes = 0L
+        selfCheckWindowSamples = 0
+    }
+
     companion object {
-        /** 规则模式直连上报静默自检窗口：总流量开始增长后需持续观察到该时长。 */
+        /** 规则模式直连上报静默自检的滑动窗口时长：需持续覆盖该时长。 */
         const val RULE_DIRECT_SILENCE_WINDOW_MS = 30_000L
         /** 窗口内至少需要的有效采样数，避免单次抖动误判。 */
         const val RULE_DIRECT_SILENCE_MIN_SAMPLES = 3
+        /** 窗口内总流量增量必须超过该阈值（100 KiB），避免空闲/极少流量误降级。 */
+        const val RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES = 100L * 1024L
         /** 同一降级告警的最小日志间隔（限频，避免 1s 刷新刷屏）。 */
         const val RULE_DIRECT_SILENCE_WARN_INTERVAL_MS = 5 * 60_000L
+        /** 自检诊断日志的最小输出间隔（限频）。 */
+        const val RULE_DIRECT_SILENCE_DIAG_INTERVAL_MS = 60_000L
 
         fun isDirectTag(tag: String): Boolean = tag.trim().equals("direct", ignoreCase = true)
 

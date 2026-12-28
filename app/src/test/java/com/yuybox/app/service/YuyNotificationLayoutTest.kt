@@ -1,6 +1,7 @@
 package com.yuybox.app.service
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -9,7 +10,7 @@ import java.io.File
 /**
  * 自定义通知布局的纯 JVM 结构断言：
  * RemoteViews 不能在普通 JVM 单测里真实 inflate，这里保证布局 ID/控件与 YuyNotifications 引用一致，
- * 以及 1.0.13 的标题/字号/行距/padding/显式颜色属性（真机截图验收不在此单测内完成），
+ * 以及 1.0.13 的标题/字号/行距/padding、1.0.14 #3 的深浅色通知字色资源（真机截图验收不在此单测内完成），
  * 以及通知仍使用 DecoratedCustomViewStyle + RemoteViews + 脱敏 publicVersion。
  */
 class YuyNotificationLayoutTest {
@@ -54,7 +55,7 @@ class YuyNotificationLayoutTest {
     }
 
     @Test
-    fun collapsedTitleIs15spBoldSingleLinePrimaryWhite() {
+    fun collapsedTitleIs15spBoldSingleLinePrimaryColor() {
         val title = viewBlock(collapsed, "TextView", "notif_collapsed_title")
         assertTrue("折叠标题字号应为 15sp: $title", title.contains("android:textSize=\"15sp\""))
         assertTrue("折叠标题应加粗: $title", title.contains("android:textStyle=\"bold\""))
@@ -63,19 +64,19 @@ class YuyNotificationLayoutTest {
             title.contains("android:maxLines=\"1\"") && title.contains("android:ellipsize=\"end\""),
         )
         assertTrue(
-            "折叠标题主文字应显式 #FFFFFF 资源: $title",
+            "折叠标题主文字应显式主文字色资源: $title",
             title.contains("android:textColor=\"@color/yuy_notification_primary\""),
         )
     }
 
     @Test
-    fun collapsedSpeedLinesAre14spPrimaryWhiteWithLineSpacing() {
+    fun collapsedSpeedLinesAre14spPrimaryColorWithLineSpacing() {
         listOf("notif_collapsed_line1", "notif_collapsed_line2").forEach { id ->
             val block = viewBlock(collapsed, "TextView", id)
             assertTrue("$id 字号应为 14sp: $block", block.contains("android:textSize=\"14sp\""))
             assertTrue("$id 行距应为 3dp: $block", block.contains("android:lineSpacingExtra=\"3dp\""))
             assertTrue(
-                "$id 主文字应显式 #FFFFFF 资源: $block",
+                "$id 主文字应显式主文字色资源: $block",
                 block.contains("android:textColor=\"@color/yuy_notification_primary\""),
             )
             assertTrue(
@@ -108,7 +109,7 @@ class YuyNotificationLayoutTest {
     }
 
     @Test
-    fun expandedTitleIs16spBoldSingleLinePrimaryWhite() {
+    fun expandedTitleIs16spBoldSingleLinePrimaryColor() {
         val title = viewBlock(expanded, "TextView", "notif_expanded_title")
         assertTrue("展开标题字号应为 16sp: $title", title.contains("android:textSize=\"16sp\""))
         assertTrue("展开标题应加粗: $title", title.contains("android:textStyle=\"bold\""))
@@ -117,7 +118,7 @@ class YuyNotificationLayoutTest {
             title.contains("android:maxLines=\"1\"") && title.contains("android:ellipsize=\"end\""),
         )
         assertTrue(
-            "展开标题主文字应显式 #FFFFFF 资源: $title",
+            "展开标题主文字应显式主文字色资源: $title",
             title.contains("android:textColor=\"@color/yuy_notification_primary\""),
         )
         val root = rootTag(expanded, "notif_expanded_root")
@@ -126,23 +127,23 @@ class YuyNotificationLayoutTest {
     }
 
     @Test
-    fun expandedBodyAndTotalsAre14spPrimaryWhiteWithLineSpacing() {
+    fun expandedBodyAndTotalsAre14spPrimaryColorWithLineSpacing() {
         listOf("notif_expanded_line1", "notif_expanded_line2", "notif_expanded_totals").forEach { id ->
             val block = viewBlock(expanded, "TextView", id)
             assertTrue("$id 字号应为 14sp: $block", block.contains("android:textSize=\"14sp\""))
             assertTrue("$id 行距应为 3dp: $block", block.contains("android:lineSpacingExtra=\"3dp\""))
             assertTrue(
-                "$id 正文/总量应显式 #FFFFFF 资源: $block",
+                "$id 正文/总量应显式主文字色资源: $block",
                 block.contains("android:textColor=\"@color/yuy_notification_primary\""),
             )
         }
     }
 
     @Test
-    fun expandedSecondaryLinesUseExplicit70PercentWhiteAnd14sp() {
+    fun expandedSecondaryLinesUseExplicitSecondaryColorAnd14sp() {
         listOf("?android:attr/textColorPrimary", "?android:attr/textColorSecondary").forEach { attr ->
             assertTrue(
-                "通知布局不应依赖主题文本色 $attr（App 浅色主题会解析成深字）",
+                "通知布局不应依赖主题文本色 $attr（主题文本色与通知栏底色可能相反，须用显式资源）",
                 !expanded.contains(attr) && !collapsed.contains(attr),
             )
         }
@@ -153,7 +154,7 @@ class YuyNotificationLayoutTest {
         ).forEach { (tag, id) ->
             val block = viewBlock(expanded, tag, id)
             assertTrue(
-                "$id 次要文字应显式 #B3FFFFFF 资源: $block",
+                "$id 次要文字应显式次要文字色资源: $block",
                 block.contains("android:textColor=\"@color/yuy_notification_secondary\""),
             )
             assertTrue("$id 字号应为 14sp: $block", block.contains("android:textSize=\"14sp\""))
@@ -162,7 +163,7 @@ class YuyNotificationLayoutTest {
     }
 
     @Test
-    fun notificationColorsAreExplicitWhiteAnd70PercentWhiteInLightAndNight() {
+    fun notificationColorsAreDarkOnLightAndWhiteOnNight() {
         val primaryPattern = Regex("""<color\s+name="yuy_notification_primary">#([0-9A-Fa-f]+)</color>""")
         val secondaryPattern = Regex("""<color\s+name="yuy_notification_secondary">#([0-9A-Fa-f]+)</color>""")
         val lightPrimary = primaryPattern.find(lightColors)?.groupValues?.get(1)?.uppercase()
@@ -173,12 +174,15 @@ class YuyNotificationLayoutTest {
         assertNotNull("res/values-night/colors.xml 缺少 yuy_notification_primary", nightPrimary)
         assertNotNull("res/values/colors.xml 缺少 yuy_notification_secondary", lightSecondary)
         assertNotNull("res/values-night/colors.xml 缺少 yuy_notification_secondary", nightSecondary)
-        // 通知栏由系统按深色底渲染：主文字显式不透明白，浅色/深色主题都必须一致。
-        assertEquals("FFFFFF", lightPrimary)
-        assertEquals("FFFFFF", nightPrimary)
-        // alpha 0xB3 = 179/255 ≈ 70.2% 不透明白。
-        assertEquals("B3FFFFFF", lightSecondary)
+        // 1.0.14 #3：浅色通知栏用深字（不透明黑 + 70% 黑），深色通知栏用白字（白 + 70% 白）。
+        assertEquals("FF000000", lightPrimary)
+        assertEquals("FFFFFFFF", nightPrimary)
+        // alpha 0xB3 = 179/255 ≈ 70.2% 不透明。
+        assertEquals("B3000000", lightSecondary)
         assertEquals("B3FFFFFF", nightSecondary)
+        // 浅色与深色主/次色必须分开，不能像 1.0.13 一样同值白字。
+        assertNotEquals("浅色与深色主文字色不应相同", lightPrimary, nightPrimary)
+        assertNotEquals("浅色与深色次要文字色不应相同", lightSecondary, nightSecondary)
     }
 
     @Test
@@ -193,7 +197,7 @@ class YuyNotificationLayoutTest {
             "notif_expanded_node",
         ).forEach { id ->
             assertTrue(
-                "YuyNotifications 应为 $id 套用 70% 次要色",
+                "YuyNotifications 应为 $id 套用次要文字色资源",
                 notificationsSource.contains("views.setTextColor(R.id.$id, secondary)"),
             )
         }

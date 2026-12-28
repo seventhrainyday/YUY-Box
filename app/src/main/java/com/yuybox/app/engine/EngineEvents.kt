@@ -116,6 +116,11 @@ sealed interface EngineEvent {
         val tag: String,
         val uplinkTotal: Long,
         val downloadTotal: Long,
+        /**
+         * 引擎代次 token。stop/start/reload 后旧代次累计值必须被服务与累计器丢弃，
+         * 不能串入新会话。默认 0 兼容未带 token 的旧测试/旧构造方。
+         */
+        val generation: Long = 0L,
     ) : EngineEvent
 
     data class TunRegistered(val name: String) : EngineEvent

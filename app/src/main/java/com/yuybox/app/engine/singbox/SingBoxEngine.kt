@@ -9,6 +9,7 @@ import android.util.Log
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.DefaultInterfaceListener
 import com.yuybox.app.engine.Engine
+import com.yuybox.app.engine.EngineGenerationSource
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLog
@@ -114,6 +115,15 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
     private var ownerNotFoundSuppressed: Int = 0
     private val connectionTotals = LinkedHashMap<String, Pair<Long, Long>>()
     private val outboundCumulative = LinkedHashMap<String, Pair<Long, Long>>()
+    @Volatile
+    private var engineGeneration: Long = 0L
+
+    override val generation: Long get() = engineGeneration
+
+    override fun advanceGeneration(): Long {
+        engineGeneration = EngineGenerationSource.next()
+        return engineGeneration
+    }
 
     @Volatile
     private var commandClient: CommandClient? = null
@@ -157,6 +167,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
 
     override suspend fun start(session: EngineSession, host: EngineHost) {
         stopping = false
+        clearTrafficBaselines()
         this.host = host
         this.session = session
         this.currentSettings = session.settings
@@ -212,6 +223,8 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             EngineTrace.step("singbox", "native reload startOrReloadService before")
             server.startOrReloadService(session.config, OverrideOptions())
             EngineTrace.step("singbox", "native reload startOrReloadService ok")
+            // 内核 reload/重启后连接与出站累计从 0 重新开始；清掉旧会话累计避免重复计入。
+            clearTrafficBaselines()
         } catch (t: Throwable) {
             EngineTrace.error("singbox", "native reload failed", "reason=${t.message ?: t.javaClass.name}")
             // 失败时本引擎状态回到旧会话；由服务决定是否调用 reload(old) 恢复旧配置。
@@ -244,6 +257,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         EngineTrace.step("singbox", "native commandServer.close after", "error=${closeError?.message ?: "null"}")
         commandClient = null
         commandServer = null
+        clearTrafficBaselines()
         val h = host
         host = null
         session = null
@@ -286,6 +300,12 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         val old = commandClient
         commandClient = null
         if (old != null) runCatching { old.disconnect() }
+    }
+
+    /** 新内核会话/重载/停止：清空连接与出站累计基线，避免旧会话累计串入新会话。 */
+    private fun clearTrafficBaselines() {
+        connectionTotals.clear()
+        outboundCumulative.clear()
     }
 
     private suspend fun createCommandClient(): CommandClient {
@@ -497,6 +517,8 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         override fun updateClashMode(newMode: String) = Unit
 
         override fun writeConnectionEvents(events: ConnectionEvents) {
+            // 旧 client（已 retire）的回调不得污染新会话的累计。
+            if (epoch != clientEpoch.get()) return
             val upsert = ArrayList<com.yuybox.app.engine.EngineConnection>()
             val closedIds = ArrayList<String>()
             val changedTags = LinkedHashSet<String>()
@@ -550,7 +572,14 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             emit(EngineEvent.Connections(reset = reset, upsert = upsert, closedIds = closedIds))
             for (tag in changedTags) {
                 val total = outboundCumulative[tag] ?: continue
-                emit(EngineEvent.OutboundTraffic(tag = tag, uplinkTotal = total.first, downloadTotal = total.second))
+                emit(
+                    EngineEvent.OutboundTraffic(
+                        tag = tag,
+                        uplinkTotal = total.first,
+                        downloadTotal = total.second,
+                        generation = generation,
+                    ),
+                )
             }
         }
     }

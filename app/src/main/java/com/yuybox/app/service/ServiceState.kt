@@ -96,6 +96,19 @@ data class TrafficSplit(
      * 仅用于服务日志，不参与通知布局。
      */
     val selfCheckWarning: String? = null,
+    /** 规则模式自检滑动窗口的起点（采样时刻）；无窗口为 -1。诊断用。 */
+    val selfCheckWindowStartMs: Long = -1L,
+    /** 当前滑动窗口内累计的总流量增量（字节）。诊断用。 */
+    val selfCheckWindowTotalBytes: Long = 0L,
+    /** 当前滑动窗口内累计的 direct 流量增量（字节）。诊断用。 */
+    val selfCheckWindowDirectBytes: Long = 0L,
+    /** 当前滑动窗口内的采样数。诊断用。 */
+    val selfCheckWindowSamples: Int = 0,
+    /**
+     * 本次采样需要写入诊断日志的自检窗口信息（已按限频节流）；无诊断为 null。
+     * 仅用于服务日志，不参与通知布局。
+     */
+    val selfCheckDiagnostic: String? = null,
 )
 
 data class GroupView(

@@ -1,0 +1,100 @@
+package com.yuybox.app.test
+
+import android.os.ParcelFileDescriptor
+import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.app.service.ServiceState
+import com.yuybox.app.service.VpnSocketProtector
+import com.yuybox.core.model.ServiceMode
+import java.io.Closeable
+import java.net.InetSocketAddress
+import java.net.Socket
+
+/** 测速用、尚未连接的 TCP 套接字；抽出接口便于 JVM 单测注入，不触碰真实网络。 */
+internal interface ProbeSocket : Closeable {
+    fun setNoDelay()
+
+    /** 底层 fd（未连接状态即可取得）；无法取得时返回 null。 */
+    fun fd(): Int?
+
+    fun connect(address: InetSocketAddress, timeoutMs: Int)
+}
+
+/** 每个测速连接新建一个套接字（批量测速逐连接 protect，不复用）。 */
+internal fun interface ProbeSocketFactory {
+    fun create(): ProbeSocket
+}
+
+/**
+ * 建连前的 VPN 保护决策。返回 false 时 TcpTester 必须中止本次测速：
+ * 关闭 socket，不尝试直连，避免已连接 VPN 时裸 socket 进入 TUN 被本地栈代答。
+ */
+internal fun interface TcpSocketGuard {
+    /** [fd] 延迟读取 fd，只有当前状态确实需要 protect 时才会调用。 */
+    fun beforeConnect(fd: () -> Int?): Boolean
+}
+
+/**
+ * 默认策略：
+ * - VPN 模式且服务处于 STARTING/STARTED/STOPPING：必须先对 fd 调
+ *   YuyVpnService.protectSocket(fd) 且成功，才允许 connect；
+ * - 未连接（STOPPED/FAILED）或仅代理模式（PROXY_ONLY，无 TUN）：无需保护，照常直连；
+ * - protect 失败/抛异常/取不到 fd：一律失败（fail-closed）。
+ */
+internal class VpnSocketGuard(
+    private val needsProtection: () -> Boolean,
+    private val protect: (Int) -> Boolean,
+) : TcpSocketGuard {
+    override fun beforeConnect(fd: () -> Int?): Boolean {
+        if (!needsProtection()) return true
+        val value = runCatching { fd() }.getOrNull() ?: return false
+        return runCatching { protect(value) }.getOrDefault(false)
+    }
+
+    companion object {
+        fun live(): VpnSocketGuard = VpnSocketGuard(
+            needsProtection = {
+                requiresProtection(ServiceState.status.value, ServiceState.serviceMode.value)
+            },
+            protect = { fd -> VpnSocketProtector.protect(fd) },
+        )
+
+        /** 纯策略函数，便于单测覆盖状态矩阵。 */
+        fun requiresProtection(status: ConnectionStatus, mode: ServiceMode): Boolean =
+            mode == ServiceMode.VPN && when (status) {
+                ConnectionStatus.STARTING, ConnectionStatus.STARTED, ConnectionStatus.STOPPING -> true
+                ConnectionStatus.STOPPED, ConnectionStatus.FAILED -> false
+            }
+    }
+}
+
+/**
+ * 真实 socket 实现。fd 通过 public API [ParcelFileDescriptor.fromSocket] 取得
+ * （它只是包装同一个 fd，不 dup）；包装对象必须保留到 socket 关闭，避免 finalizer 提前关闭 fd。
+ * 取不到 fd 时返回 null，由 [VpnSocketGuard] 在 VPN 状态下明确失败。
+ */
+internal class RealProbeSocket : ProbeSocket {
+    private val socket = Socket()
+    private var fdWrapper: ParcelFileDescriptor? = null
+
+    override fun setNoDelay() {
+        socket.tcpNoDelay = true
+    }
+
+    override fun fd(): Int? {
+        fdWrapper?.let { return runCatching { it.fd }.getOrNull()?.takeIf { value -> value >= 0 } }
+        val wrapper = runCatching { ParcelFileDescriptor.fromSocket(socket) }.getOrNull() ?: return null
+        val value = runCatching { wrapper.fd }.getOrNull()?.takeIf { it >= 0 } ?: return null
+        fdWrapper = wrapper
+        return value
+    }
+
+    override fun connect(address: InetSocketAddress, timeoutMs: Int) {
+        socket.connect(address, timeoutMs)
+    }
+
+    override fun close() {
+        runCatching { socket.close() }
+        // socket.close() 已关闭共享 fd；这里只释放包装引用，不再 close 同一 fd。
+        fdWrapper = null
+    }
+}

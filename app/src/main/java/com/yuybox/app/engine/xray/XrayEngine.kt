@@ -2,6 +2,8 @@ package com.yuybox.app.engine.xray
 
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.Engine
+import com.yuybox.app.engine.EngineGenerationSource
+import com.yuybox.app.engine.AdaptivePollPolicy
 import com.yuybox.app.logging.EngineTrace
 import com.yuybox.app.logging.LogReplayDeduplicator
 import com.yuybox.app.logging.NetworkLogClassifier
@@ -104,6 +106,19 @@ class XrayEngine(
     private val logReplayDedup = LogReplayDeduplicator()
     private val pollMutex = Mutex()
     private val statsAccumulator = XrayStatsAccumulator()
+    /** 省电：无流量增量时 stats 轮询逐次退避到 10s，有流量/失败立即回 1s（基础间隔）。 */
+    private val pollPolicy = AdaptivePollPolicy(baseIntervalMs = pollIntervalMs)
+    @Volatile
+    private var pollBackoffLoggedMax: Boolean = false
+    @Volatile
+    private var engineGeneration: Long = 0L
+
+    override val generation: Long get() = engineGeneration
+
+    override fun advanceGeneration(): Long {
+        engineGeneration = EngineGenerationSource.next()
+        return engineGeneration
+    }
 
     @Volatile
     private var host: EngineHost? = null
@@ -242,6 +257,8 @@ class XrayEngine(
             running = false
             nativeRunning = false
             statsConfigured = false
+            statsAccumulator.reset()
+            lastTotals = XrayStatsTotals()
             emitPinnedLog(EngineLogLevel.ERROR, startFailureMessage(t))
             throw t
         }
@@ -349,6 +366,8 @@ class XrayEngine(
         session = null
         tunFd = NO_TUN_FD
         statsConfigured = false
+        statsAccumulator.reset()
+        lastTotals = XrayStatsTotals()
         if (tunFd >= 0 || wasAttached) {
             EngineTrace.step("xray", "closeTun before", "tunFd=$tunFd")
             runCatching { h?.closeTun() }
@@ -450,10 +469,14 @@ class XrayEngine(
 
     private fun startPollLoop() {
         pollJob?.cancel()
+        // 新会话：退避状态归零（首次失败即可能恢复 1s 快轮询）。
+        pollPolicy.reset()
+        pollBackoffLoggedMax = false
         pollJob = scope.launch {
             while (isActive) {
-                delay(pollIntervalMs.coerceAtLeast(1L))
-                pollStatsOnce()
+                delay(pollPolicy.currentIntervalMs.coerceAtLeast(1L))
+                // 每轮读取当前代次：reload 被拒绝（旧内核继续运行）时旧轮询仍以新代次上报，不会被永久丢弃。
+                pollStatsOnce(generation)
             }
         }
     }
@@ -463,16 +486,20 @@ class XrayEngine(
      * 单测可显式调用以控制采样时刻。任何异常都只降级遥测，不重试重启内核、不发 Failed。
      */
     internal suspend fun pollStatsOnce() {
+        pollStatsOnce(generation)
+    }
+
+    private suspend fun pollStatsOnce(gen: Long) {
         if (!running || stopping) return
         pollMutex.withLock {
-            if (!running || stopping) return
+            if (!running || stopping || gen != generation) return
             val raw: String? = try {
                 withContext(ioDispatcher) { bridge.queryStats() }
             } catch (t: Throwable) {
                 handleStatsFailure("查询失败：${errorText(t)}")
                 return
             }
-            if (!running || stopping) return
+            if (!running || stopping || gen != generation) return
             val stats = StatsParser.parseOrNull(raw)
             if (stats == null) {
                 handleStatsFailure("统计返回内容不是有效 JSON 对象")
@@ -480,8 +507,13 @@ class XrayEngine(
             }
             statsWarned = false
             val totals = StatsParser.total(stats)
+            val previousTotals = lastTotals
             val rates = statsAccumulator.next(totals.uplink, totals.downlink, clock())
             lastTotals = totals
+            // 流量累计值有增量：立即恢复 1s 基础轮询；无增量：逐步退避到 5–10s。
+            val trafficChanged = totals.uplink != previousTotals.uplink || totals.downlink != previousTotals.downlink
+            if (trafficChanged) pollPolicy.onActivity() else pollPolicy.onIdle()
+            logPollBackoff(pollPolicy.currentIntervalMs)
             emit(
                 EngineEvent.Traffic(
                     EngineTraffic(
@@ -500,6 +532,7 @@ class XrayEngine(
                         tag = XrayTagMapper.resolve(rawTag, currentSession),
                         uplinkTotal = entry.uplink,
                         downloadTotal = entry.downlink,
+                        generation = gen,
                     ),
                 )
             }
@@ -662,6 +695,8 @@ class XrayEngine(
     }
 
     private fun handleStatsFailure(reason: String) {
+        // 失败按「状态变化」处理：保持/恢复基础间隔轮询，尽快发现 stats 恢复，不影响停止与失败检测时效。
+        pollPolicy.onActivity()
         if (statsWarned) return
         statsWarned = true
         emitPinnedLog(
@@ -684,6 +719,13 @@ class XrayEngine(
 
     private fun errorText(t: Throwable): String =
         LogRedactor.redact(t.message ?: t.javaClass.simpleName)
+
+    private fun logPollBackoff(intervalMs: Long) {
+        val capped = pollPolicy.maxIntervalMs > pollIntervalMs && intervalMs >= pollPolicy.maxIntervalMs
+        if (capped == pollBackoffLoggedMax) return
+        pollBackoffLoggedMax = capped
+        EngineTrace.step("xray", "stats poll backoff", "intervalMs=$intervalMs")
+    }
 
     private fun startFailureMessage(t: Throwable): String = when (t) {
         is EngineException -> t.message ?: "Xray 内核启动失败"

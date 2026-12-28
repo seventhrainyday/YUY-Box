@@ -11,16 +11,18 @@ class PersistentLogCoreTest {
     private fun tempDir(): File = Files.createTempDirectory("yuybox-log-test").toFile()
 
     @Test
-    fun writesEachLineImmediatelyAndRotatesBySizeKeepingLatestFiles() {
+    fun batchFlushRotatesBySizeKeepingLatestFiles() {
         val dir = tempDir()
         val core = PersistentLogCore(dir, maxFiles = 3, maxBytes = 200, redact = { it })
         core.start(pid = 11, version = "1.0.5", device = "test", now = 1_700_000_000_000)
         repeat(30) { i ->
             core.append("INFO", "line-$i " + "x".repeat(40), 1_700_000_000_000 + i)
         }
+        // 1.0.14 #5 起正文先进内存缓冲（64KB 或 1s/停止/崩溃才落盘），单测显式 flush 后检查落盘结果。
+        core.flush()
         val files = core.logFilesForTest()
         assertTrue("应轮转但只保留最近 3 份，实际=${files.map { it.name }}", files.size in 1..3)
-        assertTrue("每行必须实时 flush 到磁盘", files.any { it.readText().contains("line-29") })
+        assertTrue("显式 flush 后最后一行必须落盘", files.any { it.readText().contains("line-29") })
         assertTrue("第一份文件应被轮转淘汰", files.none { it.readText().contains("line-0 ") })
         val exported = core.exportText()
         assertTrue(exported.contains("===== LOG FILE:"))
@@ -56,6 +58,7 @@ class PersistentLogCoreTest {
         core.start(1, "1.0.5", "test", day1)
         core.append("INFO", "day-one", day1 + 1)
         core.append("INFO", "day-two", day2)
+        core.flush()
         val files = core.logFilesForTest()
         assertTrue("跨天应创建新文件，实际=${files.map { it.name }}", files.size >= 2)
         val exported = core.exportText()
@@ -133,5 +136,82 @@ class PersistentLogCoreTest {
         assertFalse("旧日志导出不应包含 ANSI", legacyExported.contains("\u001B"))
         assertTrue(legacyExported.contains("LEGACY-GREEN"))
         assertTrue(legacyExported.contains("plain line"))
+    }
+
+    @Test
+    fun buffersLinesInMemoryUntilFlushOrBatchThreshold() {
+        val dir = tempDir()
+        val core = PersistentLogCore(dir, maxFiles = 3, maxBytes = 1_000_000, redact = { it })
+        core.start(1, "1.0.14", "test", 1_700_000_000_000)
+        core.append("INFO", "batched-line-1", 1_700_000_000_001)
+        core.append("INFO", "batched-line-2", 1_700_000_000_002)
+        assertTrue("未到 64KB 应先留在内存缓冲", core.hasPending())
+        assertTrue("缓冲大小应大于 0", core.pendingBytesForTest() > 0)
+        assertFalse(
+            "未到批大小/1s/停止前不应写日志正文",
+            core.logFilesForTest().any { it.readText().contains("batched-line-1") },
+        )
+        core.flush()
+        assertFalse("flush 后缓冲应清空", core.hasPending())
+        val filesText = core.logFilesForTest().joinToString("\n") { it.readText() }
+        assertTrue(filesText.contains("batched-line-1"))
+        assertTrue("flush 必须保持写入顺序", filesText.indexOf("batched-line-1") < filesText.indexOf("batched-line-2"))
+    }
+
+    @Test
+    fun reachesBatchBytesThresholdAndAutoFlushesInOrder() {
+        val dir = tempDir()
+        val core = PersistentLogCore(
+            dir,
+            maxFiles = 3,
+            maxBytes = 10_000_000,
+            redact = { it },
+            batchBytes = 1024,
+        )
+        core.start(1, "1.0.14", "test", 1_700_000_000_000)
+        repeat(200) { i ->
+            core.append("INFO", "bulk-$i " + "x".repeat(40), 1_700_000_000_000 + i)
+        }
+        assertTrue(
+            "达到批大小应立即落盘，只留不足一批的尾部，实际=${core.pendingBytesForTest()}",
+            core.pendingBytesForTest() < 1024,
+        )
+        val text = core.exportText()
+        assertTrue("首批应已落盘", text.contains("bulk-0 "))
+        assertTrue("最后一行在 flush 导出时必须落盘", text.contains("bulk-199 "))
+        assertTrue("批写不得打乱日志顺序", text.indexOf("bulk-0 ") < text.indexOf("bulk-199 "))
+    }
+
+    @Test
+    fun fatalAndThrowableLinesFlushImmediatelyLikeCrashPath() {
+        val dir = tempDir()
+        val core = PersistentLogCore(dir, maxFiles = 3, maxBytes = 1_000_000, redact = { it })
+        core.start(1, "1.0.14", "test", 1_700_000_000_000)
+        core.append("INFO", "buffered-normal-line", 1_700_000_000_001)
+        core.appendThrowable("UncaughtException", IllegalStateException("boom"), 1_700_000_000_002)
+        // 不调用 flush：FATAL/堆栈必须已经落盘（未捕获异常处理器还会额外 flush 兜底）。
+        val text = core.logFilesForTest().joinToString("\n") { it.readText() }
+        assertTrue("FATAL 应立即落盘", text.contains("IllegalStateException") && text.contains("[fatal]"))
+        assertTrue("FATAL 之前的缓冲日志应随同批写出，不丢关键上下文", text.contains("buffered-normal-line"))
+    }
+
+    @Test
+    fun oneSecondSchedulerFlushesBufferedLineWithoutExplicitFlush() {
+        val dir = tempDir()
+        PersistentLog.initForTest(dir)
+        try {
+            PersistentLog.append("INFO", "scheduled-flush-line", 1_700_000_000_000)
+            val deadline = System.currentTimeMillis() + 3_000L
+            var found = false
+            while (System.currentTimeMillis() < deadline && !found) {
+                found = dir.listFiles()?.any { file ->
+                    file.isFile && runCatching { file.readText().contains("scheduled-flush-line") }.getOrDefault(false)
+                } == true
+                if (!found) Thread.sleep(50L)
+            }
+            assertTrue("外层 1s 调度应把缓冲日志落盘（不依赖显式 flush/导出）", found)
+        } finally {
+            PersistentLog.clear()
+        }
     }
 }

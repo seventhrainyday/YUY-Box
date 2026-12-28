@@ -8,7 +8,6 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.io.IOException
 import java.net.InetSocketAddress
-import java.net.Socket
 import java.util.concurrent.TimeUnit
 
 /** 出口 IP/地区检测（通过当前 VPN/代理网络发出请求）。 */
@@ -47,13 +46,27 @@ class ExitIpChecker(
 }
 
 object TcpTester {
+    private val vpnGuard: TcpSocketGuard = VpnSocketGuard.live()
+    private val realSockets = ProbeSocketFactory { RealProbeSocket() }
+
     /** 直接 TCP 建连耗时（毫秒）；失败返回 null。timeoutMs 建议 ≤ 15000。 */
-    suspend fun test(server: String, port: Int, timeoutMs: Int): Int? = withContext(Dispatchers.IO) {
+    suspend fun test(server: String, port: Int, timeoutMs: Int): Int? =
+        test(server, port, timeoutMs, vpnGuard, realSockets)
+
+    internal suspend fun test(
+        server: String,
+        port: Int,
+        timeoutMs: Int,
+        guard: TcpSocketGuard,
+        sockets: ProbeSocketFactory,
+    ): Int? = withContext(Dispatchers.IO) {
         if (server.isBlank() || port !in 1..65535) return@withContext null
         val host = server.trim().removePrefix("[").removeSuffix("]")
-        val socket = Socket()
+        val socket = sockets.create()
         try {
-            socket.tcpNoDelay = true
+            socket.setNoDelay()
+            // 已连接 VPN 时必须先 protect 成功；保护失败直接中止，绝不落回 TUN 代答。
+            if (!guard.beforeConnect { socket.fd() }) return@withContext null
             val start = System.nanoTime()
             socket.connect(InetSocketAddress(host, port), timeoutMs.coerceIn(500, 30_000))
             ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)

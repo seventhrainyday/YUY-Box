@@ -3,7 +3,10 @@ package com.yuybox.app.service
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.IpPrefix
@@ -13,6 +16,8 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.os.SystemClock
 import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -50,14 +55,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -89,6 +96,9 @@ class YuyVpnService : VpnService(), EngineHost {
     /** 跳板直接启动 ACTION_START 自动恢复：等待服务给出终态后跳板才拉起 UI。 */
     private val trafficSplitTracker = TrafficSplitTracker()
     private val nodeTrafficAccumulator = NodeTrafficAccumulator()
+    /** 当前引擎代次 token：服务在 start/reload/stop 时推进；旧代次 OutboundTraffic 一律丢弃。 */
+    @Volatile
+    private var currentEngineGeneration: Long = 0L
 
     @Volatile
     private var pendingRestoreSignal: Boolean = false
@@ -142,6 +152,27 @@ class YuyVpnService : VpnService(), EngineHost {
     private val notificationManager: NotificationManager by lazy {
         getSystemService(NotificationManager::class.java)
     }
+    private val powerManager: PowerManager by lazy {
+        getSystemService(PowerManager::class.java)
+    }
+    /** 屏幕 ON/OFF 唤醒信号：让通知节奏循环立刻按新的屏幕状态重算间隔（不持 WakeLock）。 */
+    private val screenStateWakeups = Channel<Unit>(Channel.CONFLATED)
+    @Volatile
+    private var screenStateRegistered = false
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_SCREEN_OFF -> {
+                    val screenOn = intent.action == Intent.ACTION_SCREEN_ON
+                    serviceLog(
+                        ServiceState.LEVEL_INFO,
+                        "power: screen ${if (screenOn) "on" else "off"}; notification refresh cadence follows interactive state",
+                    )
+                    screenStateWakeups.trySend(Unit)
+                }
+            }
+        }
+    }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -168,23 +199,57 @@ class YuyVpnService : VpnService(), EngineHost {
 
     override fun onCreate() {
         super.onCreate()
+        VpnSocketProtector.attach(this)
         YuyNotifications.createChannels(this)
+        // 屏幕 ON/OFF 广播：亮屏立即唤醒刷新循环恢复 1s 速度；不持 WakeLock，也不注册屏幕常亮。
+        runCatching {
+            val screenFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, screenFilter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenStateReceiver, screenFilter)
+            }
+            screenStateRegistered = true
+        }.onFailure {
+            Log.w(TAG, "register screen state receiver failed: ${it.javaClass.simpleName}")
+        }
         // 直接监听非 VPN 的 INTERNET 底层网络（而不是默认网络——VPN 下默认网络是 tun 自身）。
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         runCatching { connectivity.registerNetworkCallback(request, networkCallback) }
+        // 速度/总量通知刷新：亮屏 1s，息屏 10s（NotificationRefreshPolicy）。
+        // 不持 WakeLock、不用 AlarmManager；息屏时不做 1s 级重建通知。屏幕 ON/OFF 广播会立刻
+        // 唤醒本循环，因此亮屏后立即恢复 1s 实时速度。状态/节点/模式/错误变化由下方独立收集器立即刷新。
         ioScope.launch {
-            combine(
-                ServiceState.status,
-                ServiceState.traffic,
-                ServiceState.connectedProfileName,
-                ServiceState.connectedGroupName,
-            ) { _, _, _, _ -> Unit }
-                .conflate()
-                .collect {
-                    delay(1000)
+            val policy = NotificationRefreshPolicy(
+                interactive = { runCatching { powerManager.isInteractive }.getOrDefault(true) },
+            )
+            var lastLoggedIntervalMs = -1L
+            var nextRefreshAtMs = SystemClock.elapsedRealtime()
+            while (isActive) {
+                val intervalMs = policy.intervalMs()
+                if (intervalMs != lastLoggedIntervalMs) {
+                    lastLoggedIntervalMs = intervalMs
+                    serviceLog(
+                        ServiceState.LEVEL_INFO,
+                        "power: notification refresh interval=${intervalMs}ms interactive=${policy.isInteractive()} (no wakelock)",
+                    )
+                }
+                val waitMs = (nextRefreshAtMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                val woken = if (waitMs <= 0L) {
+                    false
+                } else {
+                    withTimeoutOrNull(waitMs) { screenStateWakeups.receive() } != null
+                }
+                if (woken) {
+                    // 亮屏/息屏切换：立即按新间隔刷新一次（亮屏恢复 1s 实时速度）。
+                    nextRefreshAtMs = SystemClock.elapsedRealtime()
+                } else {
                     refreshTrafficSplit()
                     if (foregroundStarted && !stopping) {
                         runCatching {
@@ -194,11 +259,16 @@ class YuyVpnService : VpnService(), EngineHost {
                             )
                         }
                     }
+                    nextRefreshAtMs = SystemClock.elapsedRealtime() + intervalMs
                 }
+            }
         }
-        // 引擎/路由/绕过大陆/错误摘要变化时立即刷新通知（不等下一个 1s 速度 tick）。
+        // 引擎/路由/绕过大陆/状态/节点/错误摘要变化时立即刷新通知（不等下一个速度 tick，息屏同样立即）。
         ioScope.launch {
             kotlinx.coroutines.flow.merge(
+                ServiceState.status.map { Unit },
+                ServiceState.connectedProfileName.map { Unit },
+                ServiceState.connectedGroupName.map { Unit },
                 ServiceState.engine.map { Unit },
                 ServiceState.routeMode.map { Unit },
                 ServiceState.bypassCn.map { Unit },
@@ -474,8 +544,28 @@ class YuyVpnService : VpnService(), EngineHost {
         return map
     }
 
-    private fun bindNodeTraffic(meta: ActiveMeta, resetBaseline: Boolean) {
-        nodeTrafficAccumulator.bind(nodeTrafficMapping(meta), resetBaseline)
+    private fun bindNodeTraffic(
+        meta: ActiveMeta,
+        resetBaseline: Boolean,
+        generation: Long,
+    ) {
+        nodeTrafficAccumulator.bind(nodeTrafficMapping(meta), resetBaseline, generation)
+    }
+
+    /**
+     * 推进引擎代次并把 token 同步给流量拆分/节点累计：
+     * 新引擎/切内核 resetBaseline=true（清 per-tag 基线）；同引擎 reload false（保留连续累计基线）。
+     */
+    private fun beginEngineGeneration(engine: Engine, resetBaseline: Boolean): Long {
+        val generation = engine.advanceGeneration()
+        currentEngineGeneration = generation
+        if (resetBaseline) {
+            trafficSplitTracker.resetBaseline(generation)
+        } else {
+            trafficSplitTracker.beginGeneration(generation)
+        }
+        nodeTrafficAccumulator.beginGeneration(generation)
+        return generation
     }
 
     /** 通知栏切换模式失败：routeMode/bypassCn 也在回滚快照内，不能设置/通知显示新模式而旧模式在跑。 */
@@ -658,8 +748,8 @@ class YuyVpnService : VpnService(), EngineHost {
         currentEngine = engine
         currentMeta = meta
         currentSettings = settings
-        bindNodeTraffic(meta, resetBaseline = true)
-        trafficSplitTracker.resetBaseline()
+        val generation = beginEngineGeneration(engine, resetBaseline = true)
+        bindNodeTraffic(meta, resetBaseline = true, generation = generation)
         // 新引擎/切内核：本代出站计数器从 0 开始。按当前路由模式/finalTag 标记可信的
         // 零值数据源（direct 出站固定存在；非直连模式的代理边由 finalTag 确认），
         // 只补 known 标记、不重置 per-tag 基线或会话累计；后续事件仍按正增量累加。
@@ -690,7 +780,7 @@ class YuyVpnService : VpnService(), EngineHost {
         engineEventsJob = ioScope.launch {
             engine.events
                 .catch { t -> serviceLog(ServiceState.LEVEL_WARN, "engine event stream failed: ${t.javaClass.simpleName}") }
-                .collect { event -> handleEngineEvent(event) }
+                .collect { event -> handleEngineEvent(engine, event) }
         }
     }
 
@@ -744,8 +834,9 @@ class YuyVpnService : VpnService(), EngineHost {
             routeMode = oldSettings.routeMode,
             bypassCn = oldSettings.bypassCn,
         )
-        // 1.0.13：reload 增量预检本地入站端口。旧引擎此时仍在运行，只探测与旧监听不重合的新监听
-        // （改端口 / 关闭->开启 localMixed / lanShare 改变监听地址）；同一监听跳过，避免误报自身占用。
+        // 1.0.13/1.0.14：reload 增量预检本地入站端口。旧引擎此时仍在运行，只探测与旧监听不重叠的新监听
+        // （改端口 / 关闭->开启 localMixed）；同端口地址范围重叠（含仅切换 lanShare false↔true）跳过，
+        // 避免把旧引擎自身监听误报为占用。新端口被其它程序占用仍在此拒绝。
         // 失败必须在设置 STARTING、停止旧引擎、调用 engine.reload 之前拒绝，保持旧配置继续运行。
         LocalMixedPortPreflight.reloadFailureMessage(oldSettings, settings)?.let { message ->
             EngineTrace.error("service", "reload local mixed port preflight failed", "reason=$message source=$source")
@@ -896,6 +987,9 @@ class YuyVpnService : VpnService(), EngineHost {
                 settings.serviceMode == ServiceMode.VPN ||
                 oldSettings.serviceMode == ServiceMode.VPN
             deferTunCloseForFailure = EngineSwitchGuardPolicy.deferTunCloseForReload(reloadDefer)
+            // 同引擎 reload 开启新代次：旧代次（含 reload 前缓冲/在途）的 OutboundTraffic 一律丢弃；
+            // per-tag 基线不清，兼容 sing-box/Mihomo 累计值连续、Xray 归零两种行为。
+            val generation = beginEngineGeneration(engine, resetBaseline = false)
             try {
                 engine.reload(newSession)
                 deferTunCloseForFailure = false
@@ -904,7 +998,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     throw IllegalStateException("重载后未建立 VPN TUN")
                 }
                 logSessionSettings(settings, meta)
-                bindNodeTraffic(meta, resetBaseline = false)
+                bindNodeTraffic(meta, resetBaseline = false, generation = generation)
                 // 同引擎 reload 时出站累计值可能连续（sing-box/Mihomo）或归零（Xray）：
                 // TrafficSplitTracker 会按 per-tag 计数回退识别新代次，这里不能强制 resetBaseline，
                 // 否则连续累计会被当成新代次重复计入。
@@ -937,8 +1031,16 @@ class YuyVpnService : VpnService(), EngineHost {
                 //    若引擎已明确告知旧配置仍在运行（如 TUN 参数变化被拒绝），绝不再做第二轮 reload（避免双重黑洞）。
                 val alreadyRestored = (t as? com.yuybox.app.engine.EngineReloadException)?.oldConfigRestored == true
                 var restoreError: String? = null
-                val rawRestored = alreadyRestored || (oldConfig.isNotBlank() && runCatching { engine.reload(oldSession) }
-                    .onFailure { restoreError = humanizeError(it) }.isSuccess)
+                val rawRestored = if (alreadyRestored) {
+                    true
+                } else if (oldConfig.isNotBlank()) {
+                    // 服务层二次 reload 恢复旧配置同样开启新代次，避免失败新会话的在途事件串入恢复后的会话。
+                    beginEngineGeneration(engine, resetBaseline = false)
+                    runCatching { engine.reload(oldSession) }
+                        .onFailure { restoreError = humanizeError(it) }.isSuccess
+                } else {
+                    false
+                }
                 // 恢复旧配置后 VPN 模式必须确实有 TUN；否则不恢复 STARTED/已连接，
                 // 保持 defer 交由 onEngineFailure 决定守卫/现有 TUN 阻断并显示失败通知。
                 val missingTunAfterRestore = rawRestored &&
@@ -999,6 +1101,11 @@ class YuyVpnService : VpnService(), EngineHost {
         currentEngine = null
         if (EngineCommands.engine === engine) EngineCommands.engine = null
         if (engine != null) {
+            // 先推进旧引擎代次：停止过程中/停止前已进入事件流的旧累计值不得再被当作当前代处理。
+            val stoppedGeneration = engine.advanceGeneration()
+            currentEngineGeneration = stoppedGeneration
+            trafficSplitTracker.beginGeneration(stoppedGeneration)
+            nodeTrafficAccumulator.beginGeneration(stoppedGeneration)
             try {
                 engine.stop()
                 EngineTrace.step("service", "engine.stop ok", "engine=${engine.id.wire}")
@@ -1015,6 +1122,8 @@ class YuyVpnService : VpnService(), EngineHost {
             }
         }
         EngineTrace.step("service", "stopEngine end", "engine=${engine?.id?.wire ?: "none"}")
+        // 停止/重载/失败清理引擎时把批量日志缓冲同步落盘，避免关键生命周期日志留在内存里丢失。
+        PersistentLog.flush()
     }
 
     private fun closeTunInternal() {
@@ -1162,10 +1271,17 @@ class YuyVpnService : VpnService(), EngineHost {
 
     // ===================== 引擎事件 → ServiceState =====================
 
-    private fun handleEngineEvent(event: EngineEvent) {
+    private fun handleEngineEvent(engine: Engine, event: EngineEvent) {
         if (event is EngineEvent.OutboundTraffic) {
-            trafficSplitTracker.onOutbound(event.tag, event.uplinkTotal, event.downloadTotal)
-            val nodeDeltas = nodeTrafficAccumulator.onCumulative(event.tag, event.uplinkTotal, event.downloadTotal)
+            // 服务层按当前代次丢弃旧事件：reload/stop/切内核前缓冲或在途的旧累计值不得串入新会话。
+            if (event.generation != currentEngineGeneration || event.generation != engine.generation) return
+            trafficSplitTracker.onOutbound(event.tag, event.uplinkTotal, event.downloadTotal, event.generation)
+            val nodeDeltas = nodeTrafficAccumulator.onCumulative(
+                event.tag,
+                event.uplinkTotal,
+                event.downloadTotal,
+                event.generation,
+            )
             if (nodeDeltas.isNotEmpty()) {
                 (application as YuyBoxApp).nodeTrafficStore.addDeltas(nodeDeltas)
             }
@@ -1239,6 +1355,8 @@ class YuyVpnService : VpnService(), EngineHost {
         ServiceState.trafficSplit.value = split
         // 规则模式直连上报自检降级：限频 WARN（文案/节流由 tracker 生成），只影响通知拆分显示。
         split.selfCheckWarning?.let { serviceLog(ServiceState.LEVEL_WARN, it) }
+        // 自检诊断：窗口内总增量/direct 增量/采样数/窗口起点（限定频，供真机核对）。
+        split.selfCheckDiagnostic?.let { serviceLog(ServiceState.LEVEL_INFO, it) }
     }
 
     private fun notifyStatusNow() {
@@ -1302,11 +1420,13 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     override fun onDestroy() {
+        VpnSocketProtector.detach(this)
         signalRestoreFailed("service-destroyed")
         stopping = true
         deferTunCloseForFailure = false
         guardTakeoverInProgress = false
         runCatching { connectivity.unregisterNetworkCallback(networkCallback) }
+        if (screenStateRegistered) runCatching { unregisterReceiver(screenStateReceiver) }
         engineEventsJob?.cancel()
         engineEventsJob = null
         val engine = currentEngine
@@ -1319,6 +1439,8 @@ class YuyVpnService : VpnService(), EngineHost {
         if (ServiceState.status.value != ConnectionStatus.FAILED) {
             ServiceState.status.value = ConnectionStatus.STOPPED
         }
+        // 服务销毁/停止：同步 flush 批量日志缓冲，不丢最后一批日志。
+        PersistentLog.flush()
         ioScope.cancel()
         super.onDestroy()
     }

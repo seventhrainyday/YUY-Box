@@ -49,4 +49,28 @@ class NodeTrafficAccumulatorTest {
         assertEquals(18000L, split.proxyDownloadTotal)
         assertTrue(split.proxyUpBps >= 0 && split.directUpBps >= 0)
     }
+
+    @Test
+    fun staleGenerationCumulativeEventsAreDiscarded() {
+        val acc = NodeTrafficAccumulator()
+        acc.bind(mapOf("t" to "p"), resetBaseline = true, generation = 3L)
+        assertTrue(
+            "旧代次事件不得累计到节点",
+            acc.onCumulative("t", 100, 100, generation = 2L).isEmpty(),
+        )
+        assertEquals(
+            mapOf("p" to Pair(50L, 60L)),
+            acc.onCumulative("t", 50, 60, generation = 3L),
+        )
+
+        acc.beginGeneration(4L)
+        assertTrue(
+            "reload/换代后旧代次累计值必须丢弃",
+            acc.onCumulative("t", 999, 999, generation = 3L).isEmpty(),
+        )
+        assertEquals(
+            mapOf("p" to Pair(25L, 25L)),
+            acc.onCumulative("t", 75, 85, generation = 4L),
+        )
+    }
 }

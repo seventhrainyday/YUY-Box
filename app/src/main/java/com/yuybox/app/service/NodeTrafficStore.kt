@@ -159,16 +159,34 @@ class NodeTrafficStore(private val file: File, private val now: () -> Long = Sys
 class NodeTrafficAccumulator {
     private var tagToProfile: Map<String, String> = emptyMap()
     private val lastByTag = LinkedHashMap<String, Pair<Long, Long>>()
+    /** 当前接受的引擎代次 token；旧代次累计值不得串入新会话。 */
+    private var activeGeneration = 0L
 
     @Synchronized
     fun bind(mapping: Map<String, String>, resetBaseline: Boolean) {
+        bind(mapping, resetBaseline, activeGeneration)
+    }
+
+    @Synchronized
+    fun bind(mapping: Map<String, String>, resetBaseline: Boolean, generation: Long) {
+        activeGeneration = generation
         tagToProfile = mapping
         if (resetBaseline) lastByTag.clear()
     }
 
     @Synchronized
-    fun onCumulative(tag: String, uploadTotal: Long, downloadTotal: Long): Map<String, Pair<Long, Long>> {
-        if (tag.isBlank()) return emptyMap()
+    fun beginGeneration(generation: Long) {
+        activeGeneration = generation
+    }
+
+    @Synchronized
+    fun onCumulative(
+        tag: String,
+        uploadTotal: Long,
+        downloadTotal: Long,
+        generation: Long = 0L,
+    ): Map<String, Pair<Long, Long>> {
+        if (tag.isBlank() || generation != activeGeneration) return emptyMap()
         val up = uploadTotal.coerceAtLeast(0L)
         val down = downloadTotal.coerceAtLeast(0L)
         val prev = lastByTag[tag]

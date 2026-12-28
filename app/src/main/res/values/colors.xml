@@ -2,8 +2,8 @@
 <resources>
     <color name="yuy_window_background">#FFF7F8FA</color>
     <color name="yuy_launcher_background">#FF1B5E4B</color>
-    <!-- 通知栏按系统深色底渲染：主文字显式不透明白，避免 App 浅色主题把 ?textColorPrimary 解析成深字。 -->
-    <color name="yuy_notification_primary">#FFFFFF</color>
-    <!-- 通知次要文字（meta/Chronometer/节点行）：70% 不透明白（alpha 0xB3）。 -->
-    <color name="yuy_notification_secondary">#B3FFFFFF</color>
+    <!-- 1.0.14 #3：通知字色按浅色/深色主题分开定义。浅色通知栏用不透明近黑主文字。 -->
+    <color name="yuy_notification_primary">#FF000000</color>
+    <!-- 通知次要文字（meta/Chronometer/节点行）：约 70% 不透明明黑（alpha 0xB3）。 -->
+    <color name="yuy_notification_secondary">#B3000000</color>
 </resources>

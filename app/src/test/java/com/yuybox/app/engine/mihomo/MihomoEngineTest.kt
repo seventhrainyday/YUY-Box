@@ -527,4 +527,48 @@ class MihomoEngineTest {
             collector.cancel()
         }
     }
+
+    @Test
+    fun reloadClearsCumulativeBaselinesAndStampsNewGenerationToken() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(
+            bridge = bridge,
+            connectionsPollMs = 100,
+            proxiesPollMs = 100,
+            random = SecureRandom(),
+        )
+        val events = Channel<EngineEvent>(Channel.UNLIMITED)
+        val collector = launch(Dispatchers.Default) { engine.events.collect { events.trySend(it) } }
+        val workingDir = Files.createTempDirectory("mihomo-generation-reset").toFile().absolutePath
+        try {
+            engine.start(sampleSession(workingDir), host)
+            val first = events.awaitEvent {
+                it is EngineEvent.OutboundTraffic && it.tag == "p_exit"
+            } as EngineEvent.OutboundTraffic
+            assertEquals(0L, first.generation)
+            assertEquals(10L, first.uplinkTotal)
+            assertEquals(20L, first.downloadTotal)
+
+            val newGeneration = engine.advanceGeneration()
+            assertTrue("新代次必须递增且全进程唯一", newGeneration > first.generation)
+            assertEquals(newGeneration, engine.generation)
+            engine.reload(
+                sampleSession(workingDir, "mode: rule\nrules:\n  - MATCH,p_exit\n# cleared\n"),
+            )
+
+            // 旧代次缓冲事件被过滤；新代次同一连接必须从 0 重新累计（10/20），不能叠成 20/40 或残留旧值。
+            val second = events.awaitEvent {
+                it is EngineEvent.OutboundTraffic &&
+                    it.tag == "p_exit" &&
+                    it.generation == newGeneration
+            } as EngineEvent.OutboundTraffic
+            assertEquals(newGeneration, second.generation)
+            assertEquals("reload 后 connectionTotals/outboundCumulative 必须清空", 10L, second.uplinkTotal)
+            assertEquals(20L, second.downloadTotal)
+        } finally {
+            runCatching { engine.stop() }
+            collector.cancel()
+        }
+    }
 }

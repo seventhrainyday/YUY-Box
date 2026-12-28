@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="yuy_window_background">#FF101312</color>
-    <!-- 通知栏按系统深色底渲染：主文字显式不透明白。 -->
-    <color name="yuy_notification_primary">#FFFFFF</color>
-    <!-- 通知次要文字（meta/Chronometer/节点行）：70% 不透明白（alpha 0xB3）。 -->
+    <!-- 1.0.14 #3：深色通知栏用不透明白主文字。 -->
+    <color name="yuy_notification_primary">#FFFFFFFF</color>
+    <!-- 通知次要文字（meta/Chronometer/节点行）：约 70% 不透明白（alpha 0xB3）。 -->
     <color name="yuy_notification_secondary">#B3FFFFFF</color>
 </resources>

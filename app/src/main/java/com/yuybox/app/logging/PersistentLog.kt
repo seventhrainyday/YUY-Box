@@ -12,10 +12,14 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 实时落盘日志（files/logs/）：
- * - 每行写入后立即 flush，进程崩溃/被杀不会丢掉已写行；
+ * - 1.0.14 #5：内存缓冲批量落盘（攒到 [batchBytes] 或由外层每 1s / 停止 / 崩溃时 flush），
+ *   避免每条日志一次 write+flush 的 I/O 唤醒；FATAL 行立即落盘，未写出的缓冲在 flush 失败时保留重试；
  * - 按天/大小轮转，仅保留最近 [maxFiles] 份文件；
  * - 每个进程启动写 PROCESS START 边界，导出时按文件时间拼接历史进程日志；
  * - Java 未捕获异常由 [installUncaughtExceptionHandler] 写入 FATAL 堆栈后再交给默认处理器退出。
@@ -27,13 +31,19 @@ class PersistentLogCore(
     private val maxFiles: Int = MAX_FILES,
     private val maxBytes: Long = MAX_FILE_BYTES,
     private val redact: (String) -> String = { it },
+    private val batchBytes: Int = DEFAULT_BATCH_BYTES,
 ) {
+    private data class PendingLine(val time: Long, val entry: String, val bytes: Int)
+
     private val lock = Any()
     private var out: FileOutputStream? = null
     private var currentFile: File? = null
     private var currentDay: String = ""
     private var currentSize: Long = 0L
     private var fileCounter: Int = 0
+    /** 批量日志缓冲：未达到 batchBytes 且未到 flush 周期时先留在内存，顺序与写入顺序一致。 */
+    private val pending = ArrayDeque<PendingLine>()
+    private var pendingBytes: Int = 0
     /** 落盘侧重放去重：内核重连清空内存日志后重放同连接 ID 同内容，导出文件中只保留一次。 */
     private val replayDedup = LogReplayDeduplicator()
 
@@ -62,16 +72,24 @@ class PersistentLogCore(
         val safe = redact(LogRedactor.stripAnsi(message))
         synchronized(lock) {
             if (out == null) openNewFileLocked(time, dayKey(time))
+            val isFatal = level.equals("FATAL", ignoreCase = true)
             for (line in safe.split('\n', '\r')) {
                 if (line.isEmpty()) continue
                 if (!replayDedup.accept(line)) continue
                 val entry = formatTime(time) + " [" + level.lowercase(Locale.US) + "] " + line
                 val bytes = entry.toByteArray(Charsets.UTF_8).size + 1
-                val day = dayKey(time)
-                if (day != currentDay || currentSize + bytes > maxBytes) {
-                    openNewFileLocked(time, day)
-                }
-                writeRawLocked(entry)
+                pending.addLast(PendingLine(time, entry, bytes))
+                pendingBytes += bytes
+            }
+            // 达到批大小或 FATAL（崩溃/致命错误）立即落盘；其余等外层 1s 调度或停止时 flush。
+            if (pendingBytes >= batchBytes || (isFatal && pending.isNotEmpty())) {
+                flushLocked()
+            }
+            // flush 失败（如磁盘满）时不让缓冲无限增长：只保留最新 MAX_PENDING_BYTES，旧的按顺序丢弃。
+            val maxPendingBytes = batchBytes.coerceAtLeast(1) * 4
+            while (pending.isNotEmpty() && pendingBytes > maxPendingBytes) {
+                val dropped = pending.removeFirst()
+                pendingBytes = (pendingBytes - dropped.bytes).coerceAtLeast(0)
             }
         }
     }
@@ -87,13 +105,13 @@ class PersistentLogCore(
 
     fun flush() {
         synchronized(lock) {
-            runCatching { out?.flush() }
+            flushLocked()
         }
     }
 
     fun exportText(): String {
         synchronized(lock) {
-            runCatching { out?.flush() }
+            flushLocked()
             val files = logFilesLocked()
             if (files.isEmpty()) return ""
             val builder = StringBuilder()
@@ -114,6 +132,8 @@ class PersistentLogCore(
             out = null
             currentFile = null
             currentSize = 0L
+            pending.clear()
+            pendingBytes = 0
             replayDedup.reset()
             for (file in logFilesLocked()) runCatching { file.delete() }
         }
@@ -127,6 +147,40 @@ class PersistentLogCore(
     internal fun currentFileForTest(): File? = currentFile
 
     internal fun logFilesForTest(): List<File> = synchronized(lock) { logFilesLocked() }
+
+    internal fun hasPending(): Boolean = synchronized(lock) { pending.isNotEmpty() }
+
+    internal fun pendingBytesForTest(): Int = synchronized(lock) { pendingBytes }
+
+    /**
+     * 把内存缓冲按顺序落盘：逐条判断跨天/超过 maxBytes 需要换文件；
+     * 写失败时保留尚未写出的条目，下一次 flush 重试（不因磁盘异常抛给调用方）。
+     */
+    private fun flushLocked() {
+        try {
+            if (out == null && pending.isNotEmpty()) {
+                val first = pending.first()
+                openNewFileLocked(first.time, dayKey(first.time))
+            }
+            while (pending.isNotEmpty()) {
+                val item = pending.first()
+                val day = dayKey(item.time)
+                if (day != currentDay || currentSize + item.bytes > maxBytes) {
+                    openNewFileLocked(item.time, day)
+                }
+                val stream = out ?: break
+                stream.write(item.entry.toByteArray(Charsets.UTF_8))
+                stream.write('\n'.code)
+                currentSize += item.bytes
+                pending.removeFirst()
+                pendingBytes = (pendingBytes - item.bytes).coerceAtLeast(0)
+            }
+            out?.flush()
+        } catch (_: Throwable) {
+            // 保留未写出的 pending，下一次 flush 重试；日志路径不能拖垮调用方。
+            runCatching { out?.flush() }
+        }
+    }
 
     private fun openAppendLocked(file: File, day: String) {
         runCatching { out?.close() }
@@ -182,14 +236,24 @@ class PersistentLogCore(
     companion object {
         const val MAX_FILES = 3
         const val MAX_FILE_BYTES = 2L * 1024 * 1024
+        /** 一批 64KB：达到后立即落盘，避免大流量日志长时间滞留内存。 */
+        const val DEFAULT_BATCH_BYTES = 64 * 1024
     }
 }
 
 object PersistentLog {
     @Volatile
     private var core: PersistentLogCore? = null
+    /** 批量日志定时 flush：首条缓冲日志后 1s 触发一次（不是常驻每秒 tick，空闲时零唤醒）。 */
+    private const val FLUSH_INTERVAL_MS = 1_000L
+    private val flushExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "yuybox-log-flush").apply { isDaemon = true }
+    }
+    private val flushScheduled = AtomicBoolean(false)
 
     fun init(context: Context) {
+        runCatching { core?.flush() }
+        flushScheduled.set(false)
         val dir = File(context.filesDir, "logs").apply { mkdirs() }
         val c = PersistentLogCore(dir)
         c.start(
@@ -201,13 +265,38 @@ object PersistentLog {
     }
 
     internal fun initForTest(dir: File, maxFiles: Int = PersistentLogCore.MAX_FILES, maxBytes: Long = PersistentLogCore.MAX_FILE_BYTES) {
+        runCatching { core?.flush() }
+        flushScheduled.set(false)
         val c = PersistentLogCore(dir, maxFiles, maxBytes) { LogRedactor.redact(it) }
         c.start(1L, "test", "jvm")
         core = c
     }
 
     fun append(level: String, message: String, time: Long = System.currentTimeMillis()) {
-        core?.append(level, message, time)
+        val c = core ?: return
+        c.append(level, message, time)
+        scheduleFlush(c)
+    }
+
+    /**
+     * 只在有未落盘缓冲时安排一次 1s 后的 flush（AtomicBoolean 合并，多次 append 只排一次）；
+     * 达到 64KB 或 FATAL 时 [PersistentLogCore.append] 已同步落盘，外层调度只是兜底时间上限。
+     */
+    private fun scheduleFlush(c: PersistentLogCore) {
+        if (!c.hasPending()) return
+        if (!flushScheduled.compareAndSet(false, true)) return
+        runCatching {
+            flushExecutor.schedule(
+                {
+                    flushScheduled.set(false)
+                    runCatching { c.flush() }
+                },
+                FLUSH_INTERVAL_MS,
+                TimeUnit.MILLISECONDS,
+            )
+        }.onFailure {
+            flushScheduled.set(false)
+        }
     }
 
     fun appendThrowable(tag: String, throwable: Throwable) {
@@ -221,6 +310,7 @@ object PersistentLog {
     fun exportText(): String = core?.exportText().orEmpty()
 
     fun clear() {
+        flushScheduled.set(false)
         core?.clear()
     }
 

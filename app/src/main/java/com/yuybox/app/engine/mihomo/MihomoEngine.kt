@@ -1,6 +1,8 @@
 package com.yuybox.app.engine.mihomo
 
 import com.yuybox.app.engine.Engine
+import com.yuybox.app.engine.EngineGenerationSource
+import com.yuybox.app.engine.AdaptivePollPolicy
 import com.yuybox.app.logging.EngineTrace
 import com.yuybox.app.logging.NetworkLogClassifier
 import com.yuybox.app.engine.EngineDelay
@@ -29,6 +31,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -119,8 +122,29 @@ class MihomoEngine internal constructor(
     private var lastTelemetryWarnAt: Long = 0L
     private val connectionTotals = LinkedHashMap<String, Pair<Long, Long>>()
     private val outboundCumulative = LinkedHashMap<String, Pair<Long, Long>>()
+    @Volatile
+    private var engineGeneration: Long = 0L
+
+    override val generation: Long get() = engineGeneration
+
+    override fun advanceGeneration(): Long {
+        engineGeneration = EngineGenerationSource.next()
+        return engineGeneration
+    }
 
     private var telemetryJob: Job? = null
+
+    /** 省电：connections(1s)/proxies(2s) 无流量增量时逐次退避到 10s，有流量/状态变化立即回基础间隔。 */
+    private val connectionsPollPolicy = AdaptivePollPolicy(baseIntervalMs = connectionsPollMs)
+    private val proxiesPollPolicy = AdaptivePollPolicy(baseIntervalMs = proxiesPollMs)
+    /** /traffic 流报告有流量时立刻唤醒对应轮询，缩短退避（CONFLATED 只保留最后一次信号）。 */
+    private val connectionsPollWakeup = Channel<Unit>(Channel.CONFLATED)
+    private val proxiesPollWakeup = Channel<Unit>(Channel.CONFLATED)
+    @Volatile
+    private var connectionsBackoffLoggedMax: Boolean = false
+    @Volatile
+    private var proxiesBackoffLoggedMax: Boolean = false
+    private var lastProxiesSnapshot: ClashApiProxies? = null
 
     private fun emit(event: EngineEvent) {
         eventChannel.trySend(event)
@@ -265,6 +289,9 @@ class MihomoEngine internal constructor(
     override suspend fun selectOutbound(groupTag: String, outboundTag: String) {
         val api = client ?: throw IllegalStateException("Mihomo 引擎尚未启动")
         withContext(Dispatchers.IO) { api.selectProxy(groupTag, outboundTag) }
+        // 节点切换属于状态变化：立即唤醒可能处于退避中的 proxies 轮询，尽快回报新分组/延迟。
+        proxiesPollPolicy.onActivity()
+        proxiesPollWakeup.trySend(Unit)
     }
 
     override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {
@@ -328,6 +355,9 @@ class MihomoEngine internal constructor(
 
     private fun startKernel(newSession: EngineSession, reuseTunFd: Int = 0) {
         val engineHost = host ?: throw IllegalStateException("Mihomo 引擎尚未附加 EngineHost")
+        // 每次内核启动都是新会话：清掉上一会话的连接/出站累计，避免 stop 后残留累计到下一次会话。
+        connectionTotals.clear()
+        outboundCumulative.clear()
         val tunRequest = MihomoSession.buildTunRequest(newSession.settings)
         val reuse = reuseTunFd > 0 && tunRequest != null
         val fd = if (reuse) reuseTunFd else if (tunRequest != null) engineHost.openTun(tunRequest) else 0
@@ -437,6 +467,8 @@ class MihomoEngine internal constructor(
             tunFd = 0
         }
         controllerAddress = ""
+        connectionTotals.clear()
+        outboundCumulative.clear()
         lastUploadBps = 0L
         lastDownloadBps = 0L
         lastUploadTotal = 0L
@@ -449,6 +481,12 @@ class MihomoEngine internal constructor(
 
     private fun startTelemetry(api: ClashApiClient) {
         telemetryJob?.cancel()
+        // 新会话/新内核实例：轮询退避与事件去重状态归零，避免上一次会话的退避/残留唤醒影响新会话。
+        connectionsPollPolicy.reset()
+        proxiesPollPolicy.reset()
+        connectionsBackoffLoggedMax = false
+        proxiesBackoffLoggedMax = false
+        lastProxiesSnapshot = null
         telemetryJob = scope.launch {
             launch { trafficLoop(api) }
             launch { logsLoop(api) }
@@ -464,6 +502,13 @@ class MihomoEngine internal constructor(
                     val sample = ClashApiParser.parseTrafficLine(line) ?: return@traffic
                     lastUploadBps = sample.up
                     lastDownloadBps = sample.down
+                    // 有流量：立即把 connections/proxies 轮询从退避恢复到基础间隔，并唤醒正在等待的轮询协程。
+                    if (sample.up > 0L || sample.down > 0L) {
+                        connectionsPollPolicy.onActivity()
+                        proxiesPollPolicy.onActivity()
+                        connectionsPollWakeup.trySend(Unit)
+                        proxiesPollWakeup.trySend(Unit)
+                    }
                     emitTraffic()
                 }
             } catch (t: Throwable) {
@@ -510,7 +555,11 @@ class MihomoEngine internal constructor(
 
     private suspend fun connectionsLoop(api: ClashApiClient) {
         while (currentCoroutineContext().isActive && !stopping) {
+            var nextDelayMs = connectionsPollPolicy.currentIntervalMs
             try {
+                val previousUploadTotal = lastUploadTotal
+                val previousDownloadTotal = lastDownloadTotal
+                val previousConnectionCount = lastConnectionCount
                 val snapshot = api.connections()
                 lastUploadTotal = snapshot.uploadTotal
                 lastDownloadTotal = snapshot.downloadTotal
@@ -550,31 +599,83 @@ class MihomoEngine internal constructor(
                 // 已消失的连接：保留累计值（最终字节可能在下一次 poll 前丢失，属 /connections 快照语义）。
                 connectionTotals.keys.retainAll(activeIds)
                 for ((tag, total) in outboundCumulative) {
-                    emit(EngineEvent.OutboundTraffic(tag = tag, uplinkTotal = total.first, downloadTotal = total.second))
+                    emit(
+                        EngineEvent.OutboundTraffic(
+                            tag = tag,
+                            uplinkTotal = total.first,
+                            downloadTotal = total.second,
+                            generation = generation,
+                        ),
+                    )
                 }
                 emitTraffic()
+                // 流量增量（会话总量/连接字节变化）或连接数变化：立即恢复基础间隔；否则逐步退避。
+                val trafficChanged = snapshot.uploadTotal != previousUploadTotal ||
+                    snapshot.downloadTotal != previousDownloadTotal ||
+                    changedTags.isNotEmpty()
+                val stateChanged = snapshot.connections.size != previousConnectionCount
+                if (trafficChanged || stateChanged) {
+                    nextDelayMs = connectionsPollPolicy.onActivity()
+                    proxiesPollPolicy.onActivity()
+                    proxiesPollWakeup.trySend(Unit)
+                } else {
+                    nextDelayMs = connectionsPollPolicy.onIdle()
+                }
             } catch (t: Throwable) {
                 if (stopping || !currentCoroutineContext().isActive) return
                 warnTelemetry(t)
+                // 轮询失败按「状态变化」处理：立刻回基础间隔，尽快发现恢复/内核失败，不被退避拖慢。
+                nextDelayMs = connectionsPollPolicy.onActivity()
+                proxiesPollPolicy.onActivity()
             }
             if (stopping) return
-            delay(connectionsPollMs)
+            logConnectionsBackoff(nextDelayMs)
+            // 流量流报告有流量时立即唤醒；否则按退避后的间隔等待（不持 WakeLock）。
+            if (withTimeoutOrNull(nextDelayMs) { connectionsPollWakeup.receive() } != null) {
+                connectionsPollPolicy.onActivity()
+                proxiesPollPolicy.onActivity()
+            }
         }
     }
 
     private suspend fun proxiesLoop(api: ClashApiClient) {
         while (currentCoroutineContext().isActive && !stopping) {
+            var nextDelayMs = proxiesPollPolicy.currentIntervalMs
             try {
                 val snapshot = api.proxies()
                 if (snapshot.groups.isNotEmpty()) emit(EngineEvent.Groups(snapshot.groups))
                 if (snapshot.delays.isNotEmpty()) emit(EngineEvent.Delays(snapshot.delays))
+                // 分组/节点/延迟有变化算状态变化，立即恢复基础间隔；完全不变才退避。
+                val changed = lastProxiesSnapshot != snapshot
+                lastProxiesSnapshot = snapshot
+                nextDelayMs = if (changed) proxiesPollPolicy.onActivity() else proxiesPollPolicy.onIdle()
             } catch (t: Throwable) {
                 if (stopping || !currentCoroutineContext().isActive) return
                 warnTelemetry(t)
+                nextDelayMs = proxiesPollPolicy.onActivity()
             }
             if (stopping) return
-            delay(proxiesPollMs)
+            logProxiesBackoff(nextDelayMs)
+            if (withTimeoutOrNull(nextDelayMs) { proxiesPollWakeup.receive() } != null) {
+                proxiesPollPolicy.onActivity()
+            }
         }
+    }
+
+    private fun logConnectionsBackoff(intervalMs: Long) {
+        val capped = connectionsPollPolicy.maxIntervalMs > connectionsPollMs &&
+            intervalMs >= connectionsPollPolicy.maxIntervalMs
+        if (capped == connectionsBackoffLoggedMax) return
+        connectionsBackoffLoggedMax = capped
+        EngineTrace.step("mihomo", "connections poll backoff", "intervalMs=$intervalMs")
+    }
+
+    private fun logProxiesBackoff(intervalMs: Long) {
+        val capped = proxiesPollPolicy.maxIntervalMs > proxiesPollMs &&
+            intervalMs >= proxiesPollPolicy.maxIntervalMs
+        if (capped == proxiesBackoffLoggedMax) return
+        proxiesBackoffLoggedMax = capped
+        EngineTrace.step("mihomo", "proxies poll backoff", "intervalMs=$intervalMs")
     }
 
     private fun emitTraffic() {

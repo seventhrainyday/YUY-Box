@@ -4,6 +4,17 @@ import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import kotlinx.coroutines.flow.Flow
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * 进程内全局单调的引擎代次 token 源：跨引擎实例/切内核也不会复用同一 token，
+ * 旧引擎在途事件不会因新引擎 token 数值碰巧相同而被误收。
+ */
+object EngineGenerationSource {
+    private val nextValue = AtomicLong(0L)
+
+    fun next(): Long = nextValue.incrementAndGet()
+}
 
 /**
  * 一次内核会话的全部输入。配置文本按 [format] 写出到 [configPath]（位于 [workingDir]），
@@ -37,6 +48,16 @@ interface Engine {
     val version: String
     val format: ConfigFormat
     val events: Flow<EngineEvent>
+
+    /**
+     * 当前引擎代次 token。服务在每次 start/reload 前调用 [advanceGeneration] 递增；
+     * 旧代次的事件（尤其累计量）会被服务、流量拆分与节点累计丢弃。
+     * 默认 0：兼容尚未实现代次的引擎与旧测试 fake。
+     */
+    val generation: Long get() = 0L
+
+    /** 开始新一代会话：递增并返回 token。默认 0 表示不支持代次。 */
+    fun advanceGeneration(): Long = 0L
 
     /** 用 [session] 启动内核（会通过 EngineHost 建立 TUN）。 */
     suspend fun start(session: EngineSession, host: EngineHost)

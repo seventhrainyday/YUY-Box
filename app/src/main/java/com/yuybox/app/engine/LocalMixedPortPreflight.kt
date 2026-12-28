@@ -20,6 +20,12 @@ import java.net.SocketTimeoutException
  * 冷启动时在「旧引擎已经停止、新引擎尚未启动」后调用；同引擎热重载时旧引擎仍在监听，
  * 因此额外提供 [reloadFailureMessage]：只检查与旧监听不重合的新监听，避免把当前引擎
  * 自己占用的同一监听误报为冲突。
+ *
+ * 监听地址按设置模型只有两种范围：lanShare=false 时只监听回环 127.0.0.1；
+ * lanShare=true 时 Mihomo 用 bind-address="*"、Xray/sing-box 用 0.0.0.0，统一视为
+ * 覆盖 IPv4/IPv6 全部本机地址的通配范围（现有设置没有单独的本机监听 IPv6 字段）。
+ * 同端口的回环与通配范围必然重叠：热重载关闭旧监听后新监听才能绑定，因此重叠时
+ * （典型是同端口切换 lanShare false↔true）跳过预检，不能把旧引擎自己的监听当占用。
  */
 object LocalMixedPortPreflight {
     private const val LOOPBACK = "127.0.0.1"
@@ -38,13 +44,14 @@ object LocalMixedPortPreflight {
     }
 
     /**
-     * 热重载前的增量预检：只检查新配置里会新占用/改地址的本地入站监听。
+     * 热重载前的增量预检：只检查新配置里与旧监听不重叠的本地入站监听。
      *
-     * 旧引擎在预检时仍在运行，因此新旧完全相同的监听（同为开启、端口相同、lanShare 相同）
-     * 必须跳过，否则会把旧引擎自己的监听当成端口占用。以下变化会触发对新端口的真实探测：
+     * 旧引擎在预检时仍在运行，因此新旧监听地址范围有重叠（同端口，含只切换 lanShare
+     * false↔true 导致回环/通配变化）时必须跳过，否则会把旧引擎自己的监听当成端口占用。
+     * 只有新监听与旧监听不重叠时才做真实 connect+bind 探测：
      * - 旧 [AppSettings.localSocksPort] != 新端口；
      * - [AppSettings.localMixedEnabled] 从 false -> true；
-     * - [AppSettings.lanShareEnabled] 变化导致监听地址从回环变为通配（或相反）。
+     * 新端口被其它程序占用仍会返回错误并拒绝 reload。
      *
      * 返回 null 表示可以继续 reload；非 null 为明确可操作的错误说明。
      * 调用方必须在停止旧引擎/提交新配置之前调用，失败时保持旧配置继续运行。
@@ -53,11 +60,39 @@ object LocalMixedPortPreflight {
         if (!new.localMixedEnabled) return null
         val port = new.localSocksPort
         invalidPortMessage(port)?.let { return it }
-        val sameListener = old.localMixedEnabled &&
-            old.localSocksPort == port &&
-            old.lanShareEnabled == new.lanShareEnabled
-        if (sameListener) return null
+        if (listenersOverlap(old, new)) return null
         return conflictMessage(port, lanShare = new.lanShareEnabled)
+    }
+
+    /** 本地入站监听的地址范围（现有设置只通过 lanShareEnabled 在两者间切换）。 */
+    internal enum class ListenerScope {
+        /** 仅回环 127.0.0.1（lanShare=false）。 */
+        LOOPBACK_V4,
+
+        /** 通配：Mihomo "*"、Xray/sing-box "0.0.0.0"，覆盖本机全部 IPv4/IPv6 地址。 */
+        WILDCARD_ALL,
+    }
+
+    internal fun listenerScope(lanShare: Boolean): ListenerScope =
+        if (lanShare) ListenerScope.WILDCARD_ALL else ListenerScope.LOOPBACK_V4
+
+    /** 同一端口上两个监听地址范围是否有交集。 */
+    internal fun scopesOverlap(a: ListenerScope, b: ListenerScope): Boolean =
+        a == b || a == ListenerScope.WILDCARD_ALL || b == ListenerScope.WILDCARD_ALL
+
+    /**
+     * 新旧配置是否会监听同一端口且地址范围重叠。
+     * 旧配置未开启 localMixed 或端口无效时没有旧监听，返回 false（新监听需要正常探测）。
+     */
+    fun listenersOverlap(old: AppSettings, new: AppSettings): Boolean {
+        if (!old.localMixedEnabled || !new.localMixedEnabled) return false
+        val oldPort = old.localSocksPort
+        if (oldPort != new.localSocksPort) return false
+        if (oldPort !in 1..65535) return false
+        return scopesOverlap(
+            listenerScope(old.lanShareEnabled),
+            listenerScope(new.lanShareEnabled),
+        )
     }
 
     /**
