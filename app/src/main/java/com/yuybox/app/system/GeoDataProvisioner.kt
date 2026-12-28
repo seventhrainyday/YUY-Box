@@ -104,15 +104,19 @@ object GeoDataProvisioner {
             val markerText = runCatching { if (marker.isFile) marker.readText().trim() else "" }
                 .getOrNull().orEmpty()
             if (markerText.isNotEmpty()) {
+                val meta = readMeta(filesDir)
+                val knownMarker = markerText == VERSION || (meta != null && meta.version == markerText)
                 try {
                     // 已有版本标记：严格校验（含 meta 版本），损坏直接 fail-closed，不静默覆盖。
                     ensureLocked(filesDir, openAsset, onProvisioned = onProvisioned, onFailed = onFailed)
                     return
-                } catch (t: GeoDataUnknownMarkerException) {
-                    // 1.0.15 #3：未知 marker（版本不识别且无 meta）不能卡死；记录并走在线自愈更新路径。
+                } catch (t: Throwable) {
+                    if (knownMarker) throw t
+                    // 1.0.15 #3：未知 marker（版本不识别且无匹配 meta）即使无内置资产/校验失败也不能卡死；
+                    // 记录后走在线自愈更新路径（下载校验通过才替换；失败保留旧数据并给出明确提示）。
                     PersistentLog.append(
                         "WARN",
-                        "[geodata] unknown marker '${markerText.take(48)}' is not recognized; attempting self-heal via online update",
+                        "[geodata] unknown marker '${markerText.take(48)}' not recognized (${t.javaClass.simpleName}); attempting self-heal via online update",
                     )
                 }
             }
@@ -206,10 +210,7 @@ object GeoDataProvisioner {
                 ensureExistingOrThrow(filesDir, expected.first, expected.second, onProvisioned)
                 return
             }
-            // 1.0.15 #3：marker 非空但版本不识别且无匹配 meta → 未知标记，交给 ensure() 在线自愈。
-            throw GeoDataUnknownMarkerException(
-                "未知 geodata 标记（版本不识别且缺少对应 meta）：${markerText.take(48)}；将尝试在线自愈更新",
-            )
+            // marker 非空但版本不识别且无匹配 meta：回退到内置资产重装路径（APK 无资产时由 ensure() 捕获并在线自愈）。
         }
 
         // 崩溃可能留下上次的临时文件；只清理本供应器自己的 .tmp 名称，不碰目标文件和其他文件。

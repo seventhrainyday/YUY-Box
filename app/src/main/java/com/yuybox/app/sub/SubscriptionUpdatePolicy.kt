@@ -99,13 +99,13 @@ object SubscriptionUpdatePolicy {
             val host = m.groupValues[2]
             if (scheme.startsWith("http", ignoreCase = true)) "$scheme$host" else m.value
         }
-        // 2) Authorization / Proxy-Authorization 头或参数值。
-        out = Regex("""(?i)\b(authorization|proxy-authorization)\s*[:=]\s*[^\s,;]+""").replace(out) { m ->
-            m.groupValues[1] + "=<redacted>"
-        }
-        // 3) Bearer token。
+        // 2) Bearer token（先于 Authorization 处理，避免留下裸 token）。
         out = Regex("""(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{4,}""").replace(out) { m ->
             m.groupValues[1] + " <redacted>"
+        }
+        // 3) Authorization / Proxy-Authorization 头或参数值（含 Bearer <token> 一并吃掉）。
+        out = Regex("""(?i)\b(authorization|proxy-authorization)\s*[:=]\s*(?:bearer\s+)?[^\s,;]+""").replace(out) { m ->
+            m.groupValues[1] + "=<redacted>"
         }
         // 4) 常见凭据/令牌参数（token/key/secret/password/passwd/auth/uuid 等）。
         out = Regex("""(?i)\b(token|key|secret|password|passwd|auth|uuid|access_token|apikey|api_key)=([^&\s]+)""").replace(out) { m ->

@@ -646,7 +646,6 @@ class MihomoEngineTest {
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
             "   0: 0100007F:0820 00000000:0000 0A 00000000:00000000 00:00000000 00000000  0 0 1",
             "   1: 00000000:0820 00000000:0000 0A 00000000:00000000 00:00000000 00000000  0 0 2",
-            "   2: 00000000:0821 00000000:0000 0A 00000000:00000000 00:00000000 00000000  0 0 3",
         )
         assertTrue("wildcard 0.0.0.0:2080 应识别为 LISTEN", MihomoEngine.parseWildcardListener(lines, 2080))
         assertFalse("只有 127.0.0.1:2080 不算通配监听", MihomoEngine.parseWildcardListener(lines.take(2), 2080))
