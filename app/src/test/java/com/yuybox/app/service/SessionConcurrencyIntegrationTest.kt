@@ -7,6 +7,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +33,15 @@ import org.junit.Test
  * 可控挂起的 fake 引擎/TUN/守卫），以及 StopRequested 代次校验与 onDestroy 排空保留 STOP。
  */
 class SessionConcurrencyIntegrationTest {
+
+    /** runTest 的 backgroundScope 协程需要多次让出调度才会全部跑到挂起点（实测 advanceUntilIdle 单独不够）。 */
+    private suspend fun TestScope.settleScheduler() {
+        repeat(5) {
+            yield()
+            advanceUntilIdle()
+        }
+        runCurrent()
+    }
 
     /** 可控 fake 引擎：按实例区身份、按 generation 区 reload 代次。 */
     private class FakeEngine {
@@ -400,8 +411,7 @@ class SessionConcurrencyIntegrationTest {
         // 同一主线程连续处理 ACTION_STOP(startId=1) 与 ACTION_START(startId=2)
         s.onActionStop(startId = 1)
         s.onActionStart(startId = 2, userInitiated = true)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         // START 没有被吞：STOP 完成后 START 正常执行并提交 STARTED
         assertEquals(ConnectionStatus.STARTED, s.status)
@@ -429,8 +439,7 @@ class SessionConcurrencyIntegrationTest {
 
         s.onActionStop(startId = 1)
         s.onActionStop(startId = 2) // 重复停止：generation 再次前进
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         assertEquals(1, s.engineStopCalls)
         assertEquals(1, s.tunCloseCalls)
@@ -450,8 +459,7 @@ class SessionConcurrencyIntegrationTest {
 
         s.onActionStop(startId = 1) // userStop=true，写 marker
         s.onRevoke() // 系统撤销并发到达：gen 再前进，这次 stop 自身 userStop=false
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         // onRevoke 的 stop 抢到当前代次，但 marker 让 effectiveUserStop=true → 守卫确认不能被吞
         assertEquals(1, s.engineStopCalls)
@@ -472,8 +480,7 @@ class SessionConcurrencyIntegrationTest {
         // 引擎在途 StopRequested 先入队（userStop=false）；用户几乎同时点停止（同步写 marker + 入队）
         s.submitStopRequested(startId = 1)
         s.onActionStop(startId = 2)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         assertEquals(1, s.engineStopCalls)
         assertTrue("stop 自身 userStop=false 也必须按 marker 做守卫确认", s.guardStopCalls >= 1)
@@ -489,8 +496,7 @@ class SessionConcurrencyIntegrationTest {
         backgroundScope.launch { s.consumeLoop() }
 
         s.onActionStop(startId = 1)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
         assertEquals(ConnectionStatus.STOPPED, s.status)
         assertTrue(s.userStopMarker)
 
@@ -503,8 +509,7 @@ class SessionConcurrencyIntegrationTest {
                 userInitiated = false,
             ),
         )
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         assertEquals(1, s.startRejectedUserStop)
         assertEquals(0, s.engineStartCalls)
@@ -518,8 +523,7 @@ class SessionConcurrencyIntegrationTest {
         backgroundScope.launch { s.consumeLoop() }
 
         s.onActionStop(startId = 7)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         assertEquals(listOf<Int?>(7), s.stopSelfCalls)
         assertEquals(0, s.stopSelfSkipped)
@@ -534,8 +538,7 @@ class SessionConcurrencyIntegrationTest {
         s.seedRunning()
         val consumer = backgroundScope.launch { s.consumeLoop() }
         s.onActionStop(startId = 3)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
         assertEquals(listOf<Int?>(3), s.stopSelfCalls)
         assertEquals(ConnectionStatus.STOPPED, s.status)
 
@@ -551,8 +554,7 @@ class SessionConcurrencyIntegrationTest {
         // onDestroy 兜底重新派发 → 新实例处理该 START
         s.queue.submit(drained.first())
         backgroundScope.launch { s.consumeLoop() }
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         assertEquals(ConnectionStatus.STARTED, s.status)
         assertEquals(1, s.engineStartCalls)
@@ -586,8 +588,7 @@ class SessionConcurrencyIntegrationTest {
         )
         backgroundScope.launch { s.consumeLoop() }
         if (mustDispatch) s.onActionStop(startId = 11)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         assertEquals(1, s.engineStopCalls)
         assertFalse(s.engineRunning)
@@ -604,8 +605,7 @@ class SessionConcurrencyIntegrationTest {
         backgroundScope.launch { s.consumeLoop() }
 
         s.onActionStop(startId = 1)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         // 不能写成 STOPPED（引擎在跑而 UI 显示已停止 = 假状态）
         assertEquals(ConnectionStatus.FAILED, s.status)
@@ -637,16 +637,14 @@ class SessionConcurrencyIntegrationTest {
                 startId = 1,
             ),
         )
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
         assertTrue("reload 应已进入挂起点", s.reloadStarted.isCompleted)
         assertEquals(ConnectionStatus.STARTING, s.status)
         assertEquals(0, s.engineReloadCalls)
 
         // reload 挂在 engine.reload 时用户点停止：入口同步推进代次 + 入队 STOP
         s.onActionStop(startId = 2)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         // STOP 被 sessionMutex 挡住：不得绕过锁并发停引擎/关 TUN/停守卫
         assertEquals(0, s.engineStopCalls)
@@ -657,8 +655,7 @@ class SessionConcurrencyIntegrationTest {
 
         // reload 恢复：发现停止代次已推进 → 走被取代收尾，真正停引擎并关闭 TUN
         s.reloadGate.complete(Unit)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         assertEquals(1, s.supersededCleanups)
         assertEquals(0, s.reloadCommitted)
@@ -694,8 +691,7 @@ class SessionConcurrencyIntegrationTest {
         )
         s.onActionStop(startId = 1)
         s.onActionStart(startId = 2, userInitiated = true)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         // 旧代次 StopRequested 被丢弃；真正停止由随后的 ACTION_STOP 执行，随后 START 建立新会话
         assertEquals(1, s.staleStopGenerationIgnored)
@@ -710,8 +706,7 @@ class SessionConcurrencyIntegrationTest {
         val engineB = s.currentEngine
         s.onActionStop(startId = 3)
         s.onActionStart(startId = 4, userInitiated = true)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
         assertEquals(ConnectionStatus.STARTED, s.status)
         val engineC = s.currentEngine
         assertTrue(engineC !== engineB)
@@ -723,8 +718,7 @@ class SessionConcurrencyIntegrationTest {
             expectedEngine = engineB,
             expectedEngineGeneration = engineB?.generation,
         )
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
 
         assertEquals(1, s.staleStopEngineIgnored)
         assertEquals(ConnectionStatus.STARTED, s.status)
@@ -745,8 +739,7 @@ class SessionConcurrencyIntegrationTest {
         s.seedRunning()
         val consumer = backgroundScope.launch { s.consumeLoop() }
         s.onActionStop(startId = 1)
-        yield()
-        advanceUntilIdle()
+        settleScheduler()
         assertEquals(ConnectionStatus.STOPPED, s.status)
         assertEquals(listOf<Int?>(1), s.stopSelfCalls)
 
