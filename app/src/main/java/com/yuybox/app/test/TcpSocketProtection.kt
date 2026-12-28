@@ -83,7 +83,12 @@ internal class RealProbeSocket : ProbeSocket {
     override fun fd(): Int? {
         fdWrapper?.let { return runCatching { it.fd }.getOrNull()?.takeIf { value -> value >= 0 } }
         val wrapper = runCatching { ParcelFileDescriptor.fromSocket(socket) }.getOrNull() ?: return null
-        val value = runCatching { wrapper.fd }.getOrNull()?.takeIf { it >= 0 } ?: return null
+        val value = runCatching { wrapper.fd }.getOrNull()?.takeIf { it >= 0 }
+        if (value == null) {
+            // 取不到有效 fd 时也要关闭刚创建的 dup 包装，否则泄漏（API 29+ fromSocket 会 dup）。
+            if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { wrapper.close() }
+            return null
+        }
         fdWrapper = wrapper
         return value
     }

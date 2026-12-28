@@ -93,10 +93,24 @@ object SubscriptionUpdatePolicy {
      */
     fun redactSecrets(text: String): String {
         if (text.isBlank()) return text
-        var out = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@""").replace(text) { m -> m.groupValues[1] }
-        out = Regex("""(https?://[^\s?#]+)[?#][^\s]*""").replace(out) { m -> m.groupValues[1] + "?<redacted>" }
-        // 其他裸 token/key 参数串
-        out = Regex("""(?i)(token|key|secret|password|passwd)=([^&\s]+)""").replace(out) { m -> m.groupValues[1] + "=<redacted>" }
+        // 1) URL：只保留 scheme://host（去掉 userinfo、路径段 token、query 与 fragment）。
+        var out = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/@\s]+@)?([^/\s?#]+)(?:[/?#][^\s]*)?""").replace(text) { m ->
+            val scheme = m.groupValues[1]
+            val host = m.groupValues[2]
+            if (scheme.startsWith("http", ignoreCase = true)) "$scheme$host" else m.value
+        }
+        // 2) Authorization / Proxy-Authorization 头或参数值。
+        out = Regex("""(?i)\b(authorization|proxy-authorization)\s*[:=]\s*[^\s,;]+""").replace(out) { m ->
+            m.groupValues[1] + "=<redacted>"
+        }
+        // 3) Bearer token。
+        out = Regex("""(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{4,}""").replace(out) { m ->
+            m.groupValues[1] + " <redacted>"
+        }
+        // 4) 常见凭据/令牌参数（token/key/secret/password/passwd/auth/uuid 等）。
+        out = Regex("""(?i)\b(token|key|secret|password|passwd|auth|uuid|access_token|apikey|api_key)=([^&\s]+)""").replace(out) { m ->
+            m.groupValues[1] + "=<redacted>"
+        }
         return out.take(400)
     }
 

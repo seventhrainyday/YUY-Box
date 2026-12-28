@@ -307,6 +307,19 @@ object NodeHealthPolicy {
         }
     }
 
+    /** 冷却期内再次达到失败阈值：说明冷却中未切换及剩余秒数，避免用户误以为“卡住/无提示”。 */
+    fun cooldownNotice(
+        isChinese: Boolean,
+        currentName: String,
+        failures: Int,
+        remainingSeconds: Int,
+        cooldownSeconds: Int,
+    ): String = if (isChinese) {
+        "当前节点「$currentName」连续 $failures 次 URL 探活失败，但距上次自动切换未满 ${'$'}{cooldownSeconds}s 冷却期（剩余约 ${'$'}remainingSeconds s），本次暂不自动切换（防振荡）；冷却结束后仍失败会再尝试。"
+    } else {
+        "Current node "$currentName" failed $failures consecutive URL health checks, but it is still within the ${'$'}{cooldownSeconds}s failover cooldown (~${'$'}remainingSeconds s left); automatic switch is deferred to avoid flapping and will retry after cooldown."
+    }
+
     /** 切换失败：保持旧连接，明确告知原因与目标节点。 */
     fun switchFailedNotice(
         isChinese: Boolean,
@@ -336,6 +349,7 @@ class NodeHealthFailoverGuard(
 ) {
     private var lastSwitchAtMs: Long? = null
     private var lastNoCandidateNotifyAtMs: Long? = null
+    private var lastCooldownNotifyAtMs: Long? = null
 
     /** 冷却期剩余毫秒；0 表示当前允许自动切换。 */
     fun cooldownRemainingMs(cooldownSeconds: Int = NodeHealthPolicy.DEFAULT_COOLDOWN_SECONDS): Long {
@@ -368,9 +382,24 @@ class NodeHealthFailoverGuard(
         lastNoCandidateNotifyAtMs = null
     }
 
+    /** 1.0.15 #4：冷却期抑制切换的通知限频（60s 内最多一次，避免探活周期刷屏）。 */
+    fun shouldNotifyCooldown(): Boolean {
+        val last = lastCooldownNotifyAtMs ?: return true
+        return (nowMs() - last).coerceAtLeast(0L) >= COOLDOWN_NOTIFY_INTERVAL_MS
+    }
+
+    fun onCooldownNotified() {
+        lastCooldownNotifyAtMs = nowMs()
+    }
+
     /** 连接停止/开关关闭等状态变化：冷却与无候选通知状态全部清空。 */
     fun reset() {
         lastSwitchAtMs = null
         lastNoCandidateNotifyAtMs = null
+        lastCooldownNotifyAtMs = null
+    }
+
+    companion object {
+        const val COOLDOWN_NOTIFY_INTERVAL_MS = 60_000L
     }
 }

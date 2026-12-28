@@ -24,13 +24,15 @@ sealed interface GeoDataProxyRoute {
 
 object GeoDataUpdatePolicy {
     const val NO_PROXY_FALLBACK_NOTE = "已开启 geodata 经代理更新，本地入口不可用时不回退直连"
+    const val FIRST_INSTALL_PROXY_HINT =
+        "；新装首次下载如已开启经代理：可先关闭经代理用直连下载，或临时切换 sing-box（不需要 geodata）连接成功后再更新"
 
     fun route(settings: AppSettings, connected: Boolean): GeoDataProxyRoute {
         if (!settings.geoDataUpdateViaProxy) return GeoDataProxyRoute.Direct
         if (!settings.localMixedEnabled) {
             return GeoDataProxyRoute.Unavailable(
                 "已开启 GeoIP/GeoSite 经代理更新，但本地 SOCKS/HTTP 入站未开启；" +
-                    "请先在设置中开启本地入站并连接后再更新（$NO_PROXY_FALLBACK_NOTE）",
+                    "请先在设置中开启本地入站并连接后再更新（$NO_PROXY_FALLBACK_NOTE$FIRST_INSTALL_PROXY_HINT）",
             )
         }
         val port = settings.localSocksPort
@@ -43,7 +45,7 @@ object GeoDataUpdatePolicy {
         if (!connected) {
             return GeoDataProxyRoute.Unavailable(
                 "已开启 GeoIP/GeoSite 经代理更新，但当前未连接代理，本地入口 127.0.0.1:$port 尚未就绪；" +
-                    "请先连接后再更新（$NO_PROXY_FALLBACK_NOTE）",
+                    "请先连接后再更新（$NO_PROXY_FALLBACK_NOTE$FIRST_INSTALL_PROXY_HINT）",
             )
         }
         val useAuth = settings.lanShareEnabled && settings.lanUsername.isNotBlank()

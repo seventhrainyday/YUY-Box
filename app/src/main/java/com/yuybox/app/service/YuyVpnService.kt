@@ -1616,10 +1616,28 @@ class YuyVpnService : VpnService(), EngineHost {
                     val remainingMs = failoverGuard.cooldownRemainingMs(settings.nodeHealthCheckCooldownSeconds)
                     if (remainingMs > 0L) {
                         // 1.0.15 #6 冷却熔断：刚切换过，冷却期内不再切换，防 A/B 振荡与通知刷屏。
+                        val remainingSec = ((remainingMs + 999) / 1000).toInt()
                         serviceLog(
                             ServiceState.LEVEL_WARN,
-                            "health: failover suppressed by cooldown (${(remainingMs + 999) / 1000}s remaining, configured ${settings.nodeHealthCheckCooldownSeconds}s)",
+                            "health: failover suppressed by cooldown (${remainingSec}s remaining, configured ${settings.nodeHealthCheckCooldownSeconds}s)",
                         )
+                        // 1.0.15 #4：冷却抑制不能再静默；限频通知用户当前冷却与剩余时间。
+                        if (failoverGuard.shouldNotifyCooldown()) {
+                            failoverGuard.onCooldownNotified()
+                            val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
+                            val notice = NodeHealthPolicy.cooldownNotice(
+                                isChinese,
+                                current.name,
+                                decision.consecutiveFailures,
+                                remainingSec,
+                                NodeHealthPolicy.normalizeCooldownSeconds(settings.nodeHealthCheckCooldownSeconds),
+                            )
+                            YuyNotifications.postHealthAlert(
+                                this@YuyVpnService,
+                                healthAlertTitle(isChinese),
+                                notice,
+                            )
+                        }
                     } else {
                         failoverNodeHealth(
                             app, settings, profiles, groups, current, failedProfileIds,
@@ -1765,8 +1783,18 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 切换成功（含已发起 reload）即进入冷却期；冷却期内不再自动切换。
                 failoverGuard.onSwitched()
                 failoverGuard.resetNoCandidate()
+            } else {
+                // 1.0.15 #4：切换失败也进入冷却，避免每个探活周期反复尝试/刷通知。
+                failoverGuard.onSwitched()
             }
             val message = when {
+                result.switched && result.error != null -> if (isChinese) {
+                    "当前节点「${current.name}」连续 $failures 次 URL 探活失败；已切换组内节点「${latestCandidate.name}」，" +
+                        "但保存选中节点失败且回滚失败（${result.error}）：内核当前实际使用新节点，重启/重载后可能回退。"
+                } else {
+                    "Current node \"${current.name}\" failed $failures health checks; switched to \"${latestCandidate.name}\" in the group, " +
+                        "but persisting the selection failed and rollback also failed (${result.error}); the kernel now uses the new node while settings may revert after restart."
+                }
                 !result.switched -> NodeHealthPolicy.switchFailedNotice(
                     isChinese, current.name, latestCandidate.name, failures, result.error.orEmpty(),
                 )
@@ -1909,6 +1937,10 @@ class YuyVpnService : VpnService(), EngineHost {
                         "保存选中节点失败：$saveError",
                         rollbackError?.let { "回滚组内选择失败：$it" },
                     ).joinToString("；")
+                    if (rollbackError != null) {
+                        // 1.0.15 #4：回滚失败时内核实际已切到候选节点；通知必须按真实状态报告，不能谎称“保持旧连接”。
+                        return HealthSwitchResult(switched = true, error = detail)
+                    }
                     return HealthSwitchResult(false, detail)
                 }
                 selectorError = LogRedactor.redact(error).take(160)

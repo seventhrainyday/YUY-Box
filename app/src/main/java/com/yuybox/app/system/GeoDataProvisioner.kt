@@ -51,6 +51,9 @@ internal data class GeoDataMeta(
  * 仓库内 `app/src/main/assets/geodata/` 下的 `.dat` 仍保留给 scripts/fetch-geodata.sh、
  * scripts/validate-kernel-configs.sh 与 JVM 单测使用，只是不进入 APK。
  */
+/** 未知/不认识的 `.geodata-version` 标记（例如被清空或来自其它版本）：触发在线自愈而不是卡死。 */
+class GeoDataUnknownMarkerException(message: String) : IllegalStateException(message)
+
 object GeoDataProvisioner {
     const val VERSION = "xray-v26.9.30-geodata-20261227"
 
@@ -101,9 +104,17 @@ object GeoDataProvisioner {
             val markerText = runCatching { if (marker.isFile) marker.readText().trim() else "" }
                 .getOrNull().orEmpty()
             if (markerText.isNotEmpty()) {
-                // 已有版本标记：严格校验（含 meta 版本），损坏直接 fail-closed，不静默覆盖。
-                ensureLocked(filesDir, openAsset, onProvisioned = onProvisioned, onFailed = onFailed)
-                return
+                try {
+                    // 已有版本标记：严格校验（含 meta 版本），损坏直接 fail-closed，不静默覆盖。
+                    ensureLocked(filesDir, openAsset, onProvisioned = onProvisioned, onFailed = onFailed)
+                    return
+                } catch (t: GeoDataUnknownMarkerException) {
+                    // 1.0.15 #3：未知 marker（版本不识别且无 meta）不能卡死；记录并走在线自愈更新路径。
+                    PersistentLog.append(
+                        "WARN",
+                        "[geodata] unknown marker '${markerText.take(48)}' is not recognized; attempting self-heal via online update",
+                    )
+                }
             }
 
             // 无标记：先尝试内置资产（开发/旧构建仍可能包含），不可用时按需首次下载。
@@ -122,7 +133,13 @@ object GeoDataProvisioner {
                 proxyRoute = proxyRoute,
             ).updateBlocking()
             if (!summary.success) {
-                val message = "$MISSING_HINT（下载失败：${summary.message}）"
+                val proxyHint = if (summary.message.contains("经代理") || summary.message.contains("proxy", ignoreCase = true)) {
+                    "；提示：新装首次下载若已开启「经代理更新」，需要先连接代理且本地入站开启；" +
+                        "可先在设置关闭经代理改用直连下载，或临时切换到 sing-box（不依赖 geodata）连接成功后再更新"
+                } else {
+                    ""
+                }
+                val message = "$MISSING_HINT（下载失败：${summary.message}）$proxyHint"
                 PersistentLog.append("ERROR", "[geodata] $message")
                 throw IllegalStateException(message, assetError)
             }
@@ -189,6 +206,10 @@ object GeoDataProvisioner {
                 ensureExistingOrThrow(filesDir, expected.first, expected.second, onProvisioned)
                 return
             }
+            // 1.0.15 #3：marker 非空但版本不识别且无匹配 meta → 未知标记，交给 ensure() 在线自愈。
+            throw GeoDataUnknownMarkerException(
+                "未知 geodata 标记（版本不识别且缺少对应 meta）：${markerText.take(48)}；将尝试在线自愈更新",
+            )
         }
 
         // 崩溃可能留下上次的临时文件；只清理本供应器自己的 .tmp 名称，不碰目标文件和其他文件。

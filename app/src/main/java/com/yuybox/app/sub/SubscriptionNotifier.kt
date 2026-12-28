@@ -38,7 +38,8 @@ object SubscriptionNotifier {
             val isChinese = Locale.getDefault().language.startsWith("zh")
             val notice = SubscriptionUpdateNotificationPolicy.buildFailureNotice(
                 subscriptionName = subscriptionName,
-                reason = reason,
+                // 1.0.15 #2：通知出口统一走脱敏，绝不展示 URL 路径 token / Authorization / Bearer。
+                reason = SubscriptionUpdatePolicy.redactSecrets(reason),
                 path = path,
                 isChinese = isChinese,
             )
@@ -86,7 +87,7 @@ object SubscriptionNotifier {
             context = context,
             subscriptionId = "worker",
             subscriptionName = if (Locale.getDefault().language.startsWith("zh")) "定时更新" else "Scheduled update",
-            reason = reason,
+            reason = SubscriptionUpdatePolicy.redactSecrets(reason),
             path = null,
         )
     }

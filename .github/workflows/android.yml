@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'fix/**']
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -16,7 +16,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  redaction:
+    # 轻量脱敏硬检查：所有分支（含 fix/*）推送都跑，不依赖构建/签名。
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Evidence redaction check
+        run: bash scripts/check-evidence-redaction.sh
+
   build:
+    # fix/* 分支只跑 redaction 轻量检查；main/PR/tag/手动才跑完整构建与发布。
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     outputs:
@@ -24,9 +36,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Evidence redaction check
-        run: bash scripts/check-evidence-redaction.sh
 
       - name: Set up JDK 21 for Gradle
         uses: actions/setup-java@v4

@@ -172,4 +172,20 @@ class SubscriptionUpdatePolicyTest {
         )
         assertTrue(AppJson.decodeFromString(AppSettings.serializer(), encodedSettings).subscriptionUpdateViaProxy)
     }
+
+    @Test
+    fun redactSecretsDropsPathTokensQueryAuthAndBearer() {
+        val raw = "failed https://sub.example.com/abcdef0123456789token/link?token=SECRET123&x=1 " +
+            "Authorization: Bearer abc.def.ghi uuid=11111111-2222-3333-4444-555555555555 auth=zzz"
+        val safe = SubscriptionUpdatePolicy.redactSecrets(raw)
+        assertTrue(safe.contains("https://sub.example.com"))
+        assertTrue("路径段 token 不应泄漏: $safe", !safe.contains("abcdef0123456789token"))
+        assertTrue("query token 不应泄漏: $safe", !safe.contains("SECRET123"))
+        assertTrue("Bearer 值不应泄漏: $safe", !safe.contains("abc.def.ghi"))
+        assertTrue("uuid 不应泄漏: $safe", !safe.contains("11111111-2222"))
+        assertTrue("auth 参数值不应泄漏: $safe", !safe.contains("auth=zzz"))
+        val userinfo = SubscriptionUpdatePolicy.redactSecrets("https://user:pass@host.example/p/token123")
+        assertTrue(userinfo.contains("https://host.example"))
+        assertTrue(!userinfo.contains("pass") && !userinfo.contains("token123"))
+    }
 }

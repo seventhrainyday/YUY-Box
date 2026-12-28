@@ -727,25 +727,40 @@ class MihomoEngine internal constructor(
     private fun verifyReloadLocalMixedListening(session: EngineSession) {
         if (!session.settings.localMixedEnabled) return
         val port = configuredLocalPort(session.config) ?: return
-        val host = "127.0.0.1"
+        val lanShare = session.settings.lanShareEnabled
         val deadline = System.currentTimeMillis() + LOCAL_LISTEN_VERIFY_TIMEOUT_MS
         var last: Throwable? = null
         while (System.currentTimeMillis() <= deadline) {
-            try {
-                java.net.Socket().use { sock ->
-                    sock.connect(java.net.InetSocketAddress(host, port), 200)
+            if (lanShare) {
+                // lanShare 开启时内核监听通配地址（Mihomo bind-address="*" / 0.0.0.0）；检查
+                // /proc/net/tcp(6) 是否存在 0.0.0.0/:: 上该端口的 LISTEN 套接字（只做 loopback connect 会把
+                // “通配绑定失败但回环仍被别的程序监听”误判为成功）。
+                val wildcard = runCatching { wildcardListening(port) }.getOrDefault(false)
+                if (wildcard) return
+                last = IllegalStateException("no wildcard listener on :$port")
+            } else {
+                try {
+                    java.net.Socket().use { sock ->
+                        sock.connect(java.net.InetSocketAddress("127.0.0.1", port), 200)
+                    }
+                    return
+                } catch (t: Throwable) {
+                    last = t
                 }
-                return
-            } catch (t: Throwable) {
-                last = t
-                Thread.sleep(50)
             }
+            Thread.sleep(50)
         }
         throw IllegalStateException(
-            "Mihomo reload 后本地入站 $host:$port 未在监听（绑定失败，端口可能被占用）：" +
-                (last?.message ?: "connect failed"),
+            "Mihomo reload 后本地入站${if (lanShare) "通配地址" else " 127.0.0.1"}:$port 未在监听（绑定失败，端口可能被占用）：" +
+                (last?.message ?: "verify failed"),
         )
     }
+
+    private fun wildcardListening(port: Int): Boolean =
+        listOf("/proc/net/tcp", "/proc/net/tcp6").any { path ->
+            val lines = runCatching { java.io.File(path).readLines() }.getOrNull() ?: emptyList()
+            parseWildcardListener(lines, port)
+        }
 
     /** 从生成的 YAML 读取 mixed/socks/http 本地监听端口；未配置返回 null。 */
     private fun configuredLocalPort(config: String): Int? {
@@ -764,6 +779,28 @@ class MihomoEngine internal constructor(
     companion object {
         private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
         private const val LOCAL_LISTEN_VERIFY_TIMEOUT_MS = 1_500L
+
+        /**
+         * 解析 /proc/net/tcp(6) 行：是否存在监听状态(0A)且本地地址为通配(00000000 / ::)、指定端口的套接字。
+         * 纯函数，便于 JVM 单测。
+         */
+        internal fun parseWildcardListener(lines: List<String>, port: Int): Boolean {
+            val hexPort = String.format("%04X", port)
+            for (line in lines) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size < 4) continue
+                val local = parts[1]
+                val state = parts[3]
+                if (!state.equals("0A", ignoreCase = true)) continue
+                val idx = local.lastIndexOf(':')
+                if (idx <= 0) continue
+                val addr = local.substring(0, idx)
+                val p = local.substring(idx + 1)
+                if (!p.equals(hexPort, ignoreCase = true)) continue
+                if (addr == "00000000" || addr == "00000000000000000000000000000000") return true
+            }
+            return false
+        }
         private const val API_READY_TIMEOUT_MS = 8000L
         private const val RECONNECT_DELAY_MS = 1000L
         private const val TELEMETRY_WARN_INTERVAL_MS = 30_000L
