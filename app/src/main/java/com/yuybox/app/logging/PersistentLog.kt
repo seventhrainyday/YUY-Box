@@ -267,7 +267,7 @@ object PersistentLog {
     internal fun initForTest(dir: File, maxFiles: Int = PersistentLogCore.MAX_FILES, maxBytes: Long = PersistentLogCore.MAX_FILE_BYTES) {
         runCatching { core?.flush() }
         flushScheduled.set(false)
-        val c = PersistentLogCore(dir, maxFiles, maxBytes) { LogRedactor.redact(it) }
+        val c = PersistentLogCore(dir = dir, maxFiles = maxFiles, maxBytes = maxBytes, redact = { LogRedactor.redact(it) })
         c.start(1L, "test", "jvm")
         core = c
     }
