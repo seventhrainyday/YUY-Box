@@ -370,3 +370,14 @@
 - 签名 Release 1.0.13/10013：arm64 64,165,747（`1a787ca1ab410166c9aab4a4be6ea686df8cb17b31a8d2e3b8f30f82157b500b`）、armv7 64,992,021（`548a6cfef6daa08023ee3e058e23d8b83474c6f0f1c135ff6810901a589070e0`）、x86_64 68,143,788（`2e3219e9673846c80f40b6b4cc65b749321f0150e91e01931be0a0cedbb08b7a`）；apksigner v2 通过；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.13-arm64-v8a-release.apk`。
 - 官方解析 13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.13.txt`。
 - **真机待用户验收**：ACCEPTANCE 3.15（通知三行截图/切内核立即锁屏/运行中改占用端口/归因自检/日志/1.0.12→1.0.13 覆盖安装）；`mcp__phone__android_shell` disabled，覆盖安装未验证。
+
+## 2026-12-28 1.0.14：滑动窗口归因/代次、lanShare、通知字色、TCP protect、省电（真机待验收；发 GitHub Release）
+
+> 分支 `fix/1.0.14`；干净 clone 验证代码 commit `300fc4503696c63aa9cb393bffabd7ae194f5378`；已合并 main/tag v1.0.14 触发 GitHub Actions Release。
+
+- 归因：30s 滑动窗口（direct=0、总增量>100KiB、跨度≥30s、采样≥3）降级一行+WARN（诊断60s/WARN5min限频）；OutboundTraffic generation token 三层丢弃旧事件；引擎累计 start/stop/reload 清理；Mihomo stop/start 清空 connectionTotals/outboundCumulative。
+- lanShare：LocalMixedPortPreflight 监听重叠跳过探测，不同端口仍真实 bind。
+- 通知字色：values 浅色深字(#FF000000/#B3000000)、values-night 白字(#FFFFFFFF/#B3FFFFFF)。
+- TCP protect：TcpTester 建连前 protectSocket；VPN 活跃 protect 失败 fail-closed；未连接直连；批量逐连接 protect。
+- 省电：AdaptivePollPolicy（Mihomo connections/proxies、Xray stats 无流量退避10s，有流量1s；sing-box推送不变）；NotificationRefreshPolicy 亮屏1s/息屏10s（状态变化立即刷新）；PersistentLog 1s/64KB批写+FATAL/停止 flush；无 WakeLock。
+- 验证：单测 680（104/177含1skip/50/349）；Go 测试 `mihomo-go-test-1014.log` 通过；签名 Release arm64 64,177,387（80852f03…f74b）/armv7 65,003,661（05eaa53f…6598）/x86_64 68,155,428（a33af186…a096）；日志 `clean-clone-test-build-1014.log`/`clean-clone-post-1014.txt`/`kernel-config-validate-1.0.14.txt`；真机与覆盖安装待用户验收。

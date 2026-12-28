@@ -1,9 +1,9 @@
 # 功能矩阵（FEATURE_MATRIX）
 
-> 状态以 2026-12 全仓审计修复后的 `fix/1.0.13` 为准（干净 clone 验证代码 commit `11d32ca`；其后仅文档提交，HEAD 以 `git log` 为准）；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
+> 状态以 2026-12 全仓审计修复后的 `fix/1.0.14` 为准（干净 clone 验证代码 commit `300fc45`；其后仅文档提交，HEAD 以 `git log` 为准）；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
 > 状态含义：**完成** = 代码 + 单测；**部分** = 有实现但有已知限制/缺实测；**未做/未验证** = 尚未实现或未做真机验证。
 > 参考对象仅限 NekoBox 公开界面结构与 sing-box 官方文档；不复制其代码/素材/商标。
-> **1.0.13 真机状态**：1.0.12 真机/审计残留：通知折叠两行无标题又小又暗、跳板未 resume 写 marker 可能致守卫无限黑洞、reload 改端口绕过预检、规则模式归因预置 known 后 direct 静默失效会错数、Xray 出站失败标 info、导出含 ANSI；1.0.13 已修复并重建 libmihomo.aar。1.0.13 全部真机项与覆盖安装 1.0.12→1.0.13 待用户验收（ACCEPTANCE 3.15），不得写成“已通过真机”。
+> **1.0.14 真机状态**：1.0.14 完成归因滑动窗口/代次、lanShare 同端口 reload、通知浅深字色、TCP protect、省电退避/日志批写；1.0.14 已合并 main/tag v1.0.14 由 GitHub Actions 发 Release（签名证书核对 64181674…）；真机项与覆盖安装 1.0.13→1.0.14 待用户验收（ACCEPTANCE 3.16），不得写成“已通过真机”。
 
 > **三内核阶段的严格区分**：本文的「完成」只表示代码 + 单测/配置解析（含 golden）已完成，**不代表真机通过**；
 > 三内核（sing-box / Mihomo / Xray）与链式增强的真机数据面验收见 `ACCEPTANCE.md`，当前该文件全部数据面条目仍为「未实测」。
@@ -18,7 +18,7 @@
 > **以下「支持」均指代码/生成器/单测/配置 golden 层面；三内核真机数据面全部未实测，不得当作通过。**
 > 生成前校验：Mihomo/Xray 生成器先调用 `EngineCapabilities.validate(request, engine)`；带 `ERROR_` 前缀的消息阻断生成并返回 Failure，
 > 未引用节点产生 `PROFILE_SKIPPED` warning；被选中/链跳/规则引用的不支持项必须是 error。sing-box 生成器仍沿用既有 `validateProfile`/字段校验
-> （保持旧行为零回归；矩阵代码已提供单测，数量以 1.0.13 实测 643 项为准）。以上均不代表真机通过。
+> （保持旧行为零回归；矩阵代码已提供单测，数量以 1.0.14 实测 680 项为准）。以上均不代表真机通过。
 
 ### 1. 协议（出站）
 
@@ -388,7 +388,7 @@
 | S1 | Engine 抽象 + 三内核注册/工厂 | 完成（代码+单测；真机未实测） | `Engine`/`EngineSession`/`EngineHost`/`EngineEvent`/`EngineFactory`/`EngineRegistry`；`SingBoxFactory`/`MihomoFactory`/`XrayFactory` 注册；单内核初始化失败隔离；`EngineRegistryTest`、`EngineTrafficAndLogTest` 通过 |
 | S2 | 默认内核 + 节点级 `engineOverride` | 完成（代码+单测；真机未实测） | `AppSettings.defaultEngine`、`ProxyProfile.engineOverride`；`EngineSelection`/`EngineConfigs` 路由；`EngineSelectionTest`；UI 设置页/节点编辑入口 |
 | S3 | 三内核配置生成器（统一入口） | 完成（代码+单测/配置解析；真机未实测） | `EngineConfigs.generate(request, engine)` → `SingBoxConfigGenerator`(JSON)/`MihomoConfigGenerator`(YAML)/`XrayConfigGenerator`(JSON)；`EngineConfigResult.Success/Failure`、`format`、`profileTags/groupTags/finalTag/chainHopTags` 统一；Mihomo/Xray 生成器先跑 `EngineCapabilities.validate`，sing-box 保留既有 `validateProfile` 字段校验 |
-| S4 | 功能矩阵与生成前校验（E 线） | 完成（代码+矩阵单测；真机未实测） | `EngineCapabilities`/`EngineCapabilityMatrix`/`EngineValidator`；`EngineCapabilitiesTest`（数量以 1.0.13 实测 643 项为准）；error/warning 约定；文档 `core-config/src/test/resources/engine-capability-matrix.md`；Mihomo/Xray 生成器已接入；sing-box 保留既有校验；`core-config:test` 历史通过 |
+| S4 | 功能矩阵与生成前校验（E 线） | 完成（代码+矩阵单测；真机未实测） | `EngineCapabilities`/`EngineCapabilityMatrix`/`EngineValidator`；`EngineCapabilitiesTest`（数量以 1.0.14 实测 680 项为准）；error/warning 约定；文档 `core-config/src/test/resources/engine-capability-matrix.md`；Mihomo/Xray 生成器已接入；sing-box 保留既有校验；`core-config:test` 历史通过 |
 | S5 | 链式构建器与订阅重映射（A 线） | 完成（代码+单测；真机未实测） | `ChainBuilderScreen`、`ChainDraft`、主页链路全貌、整链/逐跳测速；订阅刷新在落库事务内重映射 CHAIN members/规则/选中项；`ChainConfigGeneratorTest`、`ChainSubscriptionRefreshTest`、`ChainUiLogicTest` |
 | S6 | Mihomo YAML 生成器（C 线） | 完成（代码+单测/golden；真机未实测） | `MihomoConfigGenerator`：协议映射/链式 `dialer-proxy`/select+url-test/规则映射/DNS/FakeIP/TUN 占位；拒绝 AnyTLS/Naive/XHTTP 等；golden `mihomo/chain-two-hop.yaml`、`mihomo/clash-import-ruleset.yaml` 已生成并通过 `EngineGoldenTest` |
 | S7 | Xray JSON 生成器（D 线） | 完成（代码+单测/golden；真机未实测） | `XrayConfigGenerator`：VLESS（flow/encryption/xhttp/ws/grpc/httpupgrade/kcp/reality+tls）、VMess/Trojan/SS/SOCKS/HTTP/WireGuard/Hysteria2；链式 `streamSettings.sockopt.dialerProxy`；规则/DNS/FakeDNS/TUN `tun-in`+mixed+stats；不支持字段显式报错；golden `xray/chain-two-hop.json`、`xray/xhttp-vless-encryption.json` |
@@ -435,3 +435,7 @@
 | S48 | 1.0.13 reload 增量端口预检/Mihomo 真实 bind | 完成（代码+Go/Java 单测；真机待验收） | 仅新旧监听不重合时预检；失败拒绝 reload、旧配置继续；Mihomo goStart 真实 net.Listen bind 探测+启动后 registry/TCP 校验；重建 AAR；**运行中改占用端口待验收** |
 | S49 | 1.0.13 归因自检/日志 ANSI/级别 | 完成（代码+单测；真机待验收） | RULE direct 恒0 30s+3采样降级一行+WARN 5min限频、direct恢复；Xray outbound failure→WARN；ANSI 剥离接入落盘/入库/导出/解析；**真机待验收** |
 | S50 | 1.0.13 最终干净 clone 验证 | 完成（commit 11d32ca） | 单测 643（104/177含1skip/50/312）；新 AAR/Go 测试/签名三ABI/apksigner/官方解析13/1；日志 `clean-clone-test-build-1013.log`/`clean-clone-post-1013.txt`/`kernel-config-validate-1.0.13.txt`；**真机/覆盖安装待验收** |
+| S51 | 1.0.14 归因滑动窗口/代次 | 完成（代码+单测；真机待验收） | 30s+100KiB+3采样滚动窗口，direct增量临时恢复/旧样本滑出再降级；OutboundTraffic generation token 丢弃旧事件；引擎累计 start/stop/reload 清空；诊断/WARN 限频；测试 |
+| S52 | 1.0.14 lanShare 重叠/reload 预检 | 完成（代码+单测；真机待验收） | ListenersOverlap 同端口回环/通配重叠跳过探测，不同端口真实 bind；失败旧配置继续 |
+| S53 | 1.0.14 通知字色/TCP protect/省电 | 完成（代码+单测；真机待验收） | values 浅色深字/#B3000000、values-night 白字/#B3FFFFFF；TcpTester protectSocket（VPN 活跃 fail-closed、未连接直连、批量逐连接）；AdaptivePollPolicy/NotificationRefreshPolicy/PersistentLog 批写；无 WakeLock |
+| S54 | 1.0.14 干净验证与发版 | 完成（commit 300fc45） | 单测 680（104/177含1skip/50/349）；Go 测试通过；签名三ABI/apksigner/官方解析13/1；日志 1014；已合并 main/tag v1.0.14 触发 GitHub Release |

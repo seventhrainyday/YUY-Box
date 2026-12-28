@@ -1,5 +1,14 @@
 # 更新日志
 
+## 1.0.14 (2026-12-28)
+
+- **归因自检滑动窗口**：30s 窗口内 direct 增量=0 且总流量增量>100KiB（跨度≥30s、采样≥3）才降级一行+WARN；窗口滚动续期，direct 有增量临时恢复，旧样本滑出后可重新降级（修复涨 1 字节整代解除武装）；诊断日志 60s 限频、WARN 5min 限频。`OutboundTraffic` 带 generation token，service/tracker/accumulator 丢弃旧代次；Mihomo/Sing-box/Xray 累计 start/stop/reload 清理；Mihomo outboundCumulative/connectionTotals stop/start 清空。
+- **lanShare 同端口 reload**：LocalMixedPortPreflight 监听重叠时跳过探测，不撞自身旧监听；新端口占用仍拒绝、旧配置继续。
+- **通知字色深浅分离**：values 浅色 #FF000000/#B3000000，values-night #FFFFFFFF/#B3FFFFFF。
+- **TCP 测速 protect**：TcpTester 建连前对 socket fd 调 YuyVpnService.protectSocket；VPN 活跃 protect 失败/异常/无 fd 直接失败，未连接照常直连，批量逐连接 protect；新增 VpnSocketProtector/TcpSocketGuard seam/测试。
+- **省电**：AdaptivePollPolicy（Mihomo connections/proxies、Xray stats 无流量退避到 10s，有流量恢复 1s，sing-box 推送不变）；NotificationRefreshPolicy 亮屏 1s/息屏 10s（状态变化立即刷新，屏幕广播唤醒）；PersistentLog 1s/64KB 批写、FATAL/停止 flush；无 WakeLock。
+- **验证/发版**：1.0.14/10014；干净 clone 单测 680 项（104/177 含 1 skip/50/349）、Go 测试通过、签名三 ABI、apksigner v2、官方解析 13 PASS/1 FAIL；真机项与覆盖安装 1.0.13→1.0.14 待用户验收。已合并 main/tag v1.0.14 由 GitHub Actions 构建并发布 Release。
+
 ## 1.0.13 (2026-12-28)
 
 - **通知观感/标题（仿 NekoBox）**：保留 DecoratedCustomViewStyle+RemoteViews（BigTextStyle 折叠态不能保证标题+两行速度和显式字号颜色）。折叠标题「[分组] 节点名」15sp bold 单行省略，两行速度 14sp+lineSpacingExtra 3dp，上下 padding 4dp；展开标题 16sp bold，正文/总量 14sp，行距 3dp；主文字显式 #FFFFFF、次要 #B3FFFFFF（values/values-night 同值；浅色通知栏取舍待真机确认）；新增 connectedGroupName/ActiveMeta.groupName 传递与回滚。脱敏 publicVersion/按钮/总量保持。

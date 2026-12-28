@@ -221,3 +221,14 @@
 - **官方解析**：13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.13.txt`。
 - **内容**：通知标题/字号/颜色/padding/组名；守卫 marker onResume+watchdog 重试；reload 增量端口预检+Mihomo 真 bind 探测；规则模式归因自检降级；Xray 出站失败 WARN/ANSI 剥离。
 - **真机待用户验收**：ACCEPTANCE 3.15 全部；`mcp__phone__android_shell` disabled，1.0.12→1.0.13 覆盖安装未验证；**1.0.13 没有真机通过证据**。
+
+## 19. 1.0.14：归因滑动窗口、lanShare、通知字色、TCP protect、省电（已发 GitHub Release；真机待验收）
+
+- **干净 clone 验证 commit**：`300fc4503696c63aa9cb393bffabd7ae194f5378`（分支 `fix/1.0.14`）；`--no-build-cache --rerun-tasks`；`BUILD SUCCESSFUL in 9m 24s`。
+- **全量单测 680 项**：core-link 104 / core-config 177（含 1 个门控 skip）/ core-backup 50 / app 349；0 failures / 0 errors / 1 skipped；日志 `clean-clone-test-build-1014.log`、`clean-clone-post-1014.txt`。
+- **Go 测试**：`mihomo-go-test-1014.log`（mihomo-jni v1.19.0 端口/监听测试全部通过，缓存 ok）。`libmihomo.aar` 沿用 1.0.13 重建产物：41,188,210 bytes SHA256 `9c837b26e0e3e7dda903be6e8ce8a6e205693c4b14b84135b4fe3c1887b12fb6`。
+- **签名 Release 1.0.14 / versionCode 10014**：arm64 64,177,387 bytes（SHA256 `80852f03eb8f29655af97e41634a67556827f86a292aedd21abc6d1f36cdf74b`）、armv7 65,003,661（`05eaa53f95a0566911677553218402c3c956df8e54359b74d6f255576d646598`）、x86_64 68,155,428（`a33af18674c7702e4fc7a44d4e0cb676f749f4f6e31d40f9e74358f56eefa096`）；apksigner v2 通过；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.14-arm64-v8a-release.apk`。
+- **官方解析**：13 PASS / 1 FAIL（multi-protocol 缺 cronet）；报告 `kernel-config-validate-1.0.14.txt`。
+- **发版前核对**：GitHub Actions secrets 名称存在（YUYBOX_KEYSTORE_BASE64/PASSWORD/ALIAS/KEY_PASSWORD）；下载既有 GitHub Release v1.0.3 arm64 APK 用 apksigner 验证证书 SHA-256 = `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`，与开发主机签名一致；已合并 fix/1.0.14 进 main 并打 tag v1.0.14 触发 Actions Release。
+- **内容**：滑动窗口归因+generation token；lanShare 监听重叠跳过；通知浅深字色；TCP socket protect；省电退避/通知刷新/日志批写。
+- **真机待用户验收**：ACCEPTANCE 3.16 全部（归因滑动窗口、lanShare 同端口、通知字色四组合、TCP 测速、省电息屏30分钟/亮屏1s、1.0.13→1.0.14 覆盖安装）；`mcp__phone__android_shell` disabled，覆盖安装未验证；**1.0.14 没有真机通过证据**。

@@ -1,0 +1,29 @@
+Warning: Permanently added '[209.205.228.226]:50801' (ED25519) to the list of known hosts.
+=== RUN   TestCloseProxyListenersReleasesMixedPort
+time="2026-12-28T01:57:04.804841187Z" level=info msg="Mixed(http+socks) proxy listening at: 127.0.0.1:34191"
+--- PASS: TestCloseProxyListenersReleasesMixedPort (0.00s)
+=== RUN   TestWaitTCPClosedReportsStillListeningPort
+--- PASS: TestWaitTCPClosedReportsStillListeningPort (0.15s)
+=== RUN   TestConfiguredProxyPorts
+--- PASS: TestConfiguredProxyPorts (0.00s)
+=== RUN   TestLocalListenDialAddr
+--- PASS: TestLocalListenDialAddr (0.00s)
+=== RUN   TestVerifyConfiguredProxyPortsBindProbeDetectsBusyPort
+--- PASS: TestVerifyConfiguredProxyPortsBindProbeDetectsBusyPort (0.00s)
+=== RUN   TestConfiguredListenAddrFollowsAllowLanAndBindAddress
+=== RUN   TestConfiguredListenAddrFollowsAllowLanAndBindAddress/loopback_by_default
+=== RUN   TestConfiguredListenAddrFollowsAllowLanAndBindAddress/allow-lan_wildcard
+=== RUN   TestConfiguredListenAddrFollowsAllowLanAndBindAddress/allow-lan_star_bind-address
+=== RUN   TestConfiguredListenAddrFollowsAllowLanAndBindAddress/allow-lan_specific_bind-address
+=== RUN   TestConfiguredListenAddrFollowsAllowLanAndBindAddress/bind-address_ignored_without_allow-lan
+--- PASS: TestConfiguredListenAddrFollowsAllowLanAndBindAddress (0.00s)
+    --- PASS: TestConfiguredListenAddrFollowsAllowLanAndBindAddress/loopback_by_default (0.00s)
+    --- PASS: TestConfiguredListenAddrFollowsAllowLanAndBindAddress/allow-lan_wildcard (0.00s)
+    --- PASS: TestConfiguredListenAddrFollowsAllowLanAndBindAddress/allow-lan_star_bind-address (0.00s)
+    --- PASS: TestConfiguredListenAddrFollowsAllowLanAndBindAddress/allow-lan_specific_bind-address (0.00s)
+    --- PASS: TestConfiguredListenAddrFollowsAllowLanAndBindAddress/bind-address_ignored_without_allow-lan (0.00s)
+=== RUN   TestWaitConfiguredProxyPortsListeningDetectsMissingListener
+time="2026-12-28T01:57:04.95784558Z" level=info msg="Mixed(http+socks) proxy listening at: 127.0.0.1:34695"
+--- PASS: TestWaitConfiguredProxyPortsListeningDetectsMissingListener (0.00s)
+PASS
+ok  	yuybox/mihomo-jni	(cached)
