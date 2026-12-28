@@ -76,7 +76,7 @@
 - **节点健康检查+自动故障转移**：`NodeHealthPolicy`/`NodeHealthTracker`；单节点模式默认每 60s URL 探活（息屏×3），连续失败 3 次自动切同 SELECTOR/FOLDER/订阅内延迟最低可用节点（SELECTOR 走 `selectOutbound`，其余经 `ConnectionManager.build`+reload）；通知明确旧节点/失败次数/新节点；无候选或切换失败保持旧连接并通知；`URL_TEST`/`CHAIN` 组不接管；设置可关/调间隔（15–600s）。
 - **IPv6 AUTO 自动跟随**：`Ipv6AutoFollowPolicy` 检测非 VPN 底层网络全局 IPv6 能力变化（去抖 1.5s）自动 `ConnectionManager.build`+校验+`requestReload(IPV6_AUTO_FOLLOW)` 重建 TUN；失败保留旧会话并明确报错；仅 AUTO 生效，DISABLED/ENABLED 不重建；回调风暴合并一次。
 - **App 内检查更新**：`UpdateChecker` 读 GitHub Releases（过滤 draft/prerelease，严格 semver 仅提示新版本，禁降级/预发布误判），显示更新日志；ABI 匹配 APK 走系统浏览器/下载器，另有释放页按钮；自动检查失败静默、手动检查给结果；`UpdateCheckPolicy`。
-- **geodata 更新与体积/启动**：`GeoDataProvisioner` 改 12h 更新通道（`GeoDataUpdater`：SHA256 边车、结构校验、staging 校验、4 目标原子替换、失败回滚保留旧版、数据日期）；设置显示日期/手动更新；APK 用 `ignoreAssetsPatterns` 排除 geodata（arm64 64.18→56.91MB）；首启无 geodata 自动下载，失败 fail-closed 明确提示；`useLegacyPackaging` 实测 false=161MB / true=56.9MB，保留压缩打包（`-Pyuybox.legacyJniPackaging=false` 可切）；加 `baseline-prof.txt`+`profileinstaller 1.4.1`；启动阶段计时 `StartupTimeline`/`StartupTrace` 日志。**<45MB 未达，需重建裁剪三个内核 AAR（libbox 82MB+libmihomo 40MB+libxray 36MB 未压缩）**。
+- **geodata 更新与体积/启动**：`GeoDataProvisioner` 改 12h 更新通道（`GeoDataUpdater`：SHA256 边车、结构校验、staging 校验、4 目标原子替换、失败回滚保留旧版、数据日期）；设置显示日期/手动更新；APK 用 `ignoreAssetsPatterns` 排除 geodata（arm64 64.18→56.91MB）；首启无 geodata 自动下载，失败 fail-closed 明确提示；`useLegacyPackaging` 实测 false=161MB / true=56.9MB，保留压缩打包（`-Pyuybox.legacyJniPackaging=false` 可切）；加 `baseline-prof.txt`+`profileinstaller 1.4.1`（当前仅为手工最小占位 profile，**不是**真机 macrobenchmark 采集的正式 Baseline Profile，属未完成项）；启动阶段计时 `StartupTimeline`/`StartupTrace` 日志。**<45MB 未达，需重建裁剪三个内核 AAR（libbox 82MB+libmihomo 40MB+libxray 36MB 未压缩）**。
 - **节点拖拽排序**：`ProfileOrder`+`Reorderable` 复用链式拖拽：仅 MANUAL 排序显示手柄，搜索/分组过滤下按可见子集移动并合并回全量顺序（不误写其他组），松手 `reorderProfiles` 持久化 sortOrder；非手动排序提示先切回手动。
 - **订阅失败通知/经代理更新**：`SubscriptionUpdatePolicy`/`SubscriptionUpdateNotificationPolicy`/`SubscriptionNotifier`：更新失败通知（原因+旧数据保留+跳订阅页）；每订阅/全局「经代理更新」（需已连接+本地混合入站，失败明确报错不回退直连）；日志/UI 标注 direct/proxy 路径与上次结果；定时 Worker 同步尊重。
 - **路由规则应用选择器**：`AppPicker`（图标/应用名/包名/UID/搜索/多选/失败重试）+ `AppRuleLogic`（选择结果格式化、手动 token 保留、规则列表应用名+图标回退）；PACKAGE/UID 规则可点选应用自动填入；VPN 分应用页可搜索多选/清除；读取在 IO 线程。
@@ -430,9 +430,9 @@ Repository（StateFlow，后台线程）
 | 国内域名 DNS | 既不泄漏也不强制；由 sing-box DNS 规则/缓存决定（保持既有行为） | `nameserver-policy["geosite:cn"]` 走直连 DNS；FakeIP 时 `fake-ip-filter: [geosite:cn]`（不分配 FakeIP，避免直连域名 DNS 走代理） | 直连 DNS server 的 `domains` 加入 `geosite:cn`（走直连 DNS 解析） |
 | 关闭后的行为 | 不生成 bypassCn 规则（其余规则照旧） | 不生成 GEOSITE/geoip bypass 规则 | 不生成 geosite/geoip bypass 规则 |
 | 默认出站 | 最后 `MATCH` → 选中出站/组 | 最后 `MATCH` → 选中出站（规则模式）；`GLOBAL` 模式显式 GLOBAL 组首项即选中节点 | 最后 `network: tcp,udp` → 选中出站/balancer |
-| geodata / 规则集来源 | `RuleSetUpdater` 下载 `.srs` 到 `files/rulesets`（缺失生成期报错，失败保留旧缓存） | **随 APK 离线打包** Xray v26.9.30 官方 `geosite.dat`/`geoip.dat`（解压到 `files/mihomo/`；`geodata-mode: true`，不触发运行时下载） | **随 APK 离线打包**同一套 `geosite.dat`/`geoip.dat`（解压到 `files/`；`xray.location.asset=filesDir`） |
+| geodata / 规则集来源 | `RuleSetUpdater` 下载 `.srs` 到 `files/rulesets`（缺失生成期报错，失败保留旧缓存） | **1.0.15 起不再随 APK 打包**：`geosite.dat`/`geoip.dat` 由首启按需下载 + 12h 更新通道（`GeoDataUpdater`，SHA256/结构校验、原子替换、失败保留旧版；解压到 `files/mihomo/`）；已有旧版解压数据继续可用；无 geo 规则时不强制下载；下载失败 fail-closed 明确提示 | **1.0.15 起不随 APK 打包**同一套 `geosite.dat`/`geoip.dat`（首启下载/12h 更新到 `files/`；`xray.location.asset=filesDir`；离线首启明确提示） |
 
-**离线 geodata 策略（1.0.7/1.0.8）**：`app/src/main/assets/geodata/{geosite.dat,geoip.dat}` 来自 Xray-core `v26.9.30` 官方 Linux 发布包（SHA256 分别 `51211fde…2c2d2` / `3cf2236c…1fc2a`，脚本 `scripts/fetch-geodata.sh` 固定版本并校验）。运行时不下载（Mihomo `geo-auto-update: false`）；首次使用由 `GeoDataProvisioner` 原子解压到 `files/` 和 `files/mihomo/`，标记 `files/.geodata-version`；**1.0.8 起每次启动都重新校验 geosite/geoip 的 SHA-256（即使版本标记匹配）**，资产/解压目标缺失或损坏会在启动 Mihomo/Xray 前明确报错（fail-closed，不静默直连）；`.gitattributes` 将 `*.dat` 标为 binary，避免文本转换破坏资产。升级 Xray 版本或更新 geodata 时执行 `bash scripts/fetch-geodata.sh` 并递增 `GeoDataProvisioner.VERSION`。
+**geodata 策略（1.0.15 起）**：`app/src/main/assets/geodata/{geosite.dat,geoip.dat}` 仍保留在仓库供 `scripts/fetch-geodata.sh`、`scripts/validate-kernel-configs.sh` 与单测使用，但 `app/build.gradle.kts` 的 `ignoreAssetsPatterns` 使其**不再进入 APK**（APK 体积减少约 7.3MB）。已安装数据由 `GeoDataProvisioner` 每次启动校验 SHA-256（`files/.geodata-version`/`files/.geodata-meta`），缺失/损坏 fail-closed 明确提示；新安装由 `GeoDataUpdater` 首启按需下载（可经代理）、之后 12h 定期更新，失败保留旧版；设置页显示数据日期并可手动更新。`.gitattributes` 将 `*.dat` 标为 binary。升级 Xray 版本时执行 `bash scripts/fetch-geodata.sh` 并递增 `GeoDataProvisioner.VERSION`。
 
 ### 1.0.8 DNS / FakeIP / 切内核边界
 
@@ -506,7 +506,7 @@ Repository（StateFlow，后台线程）
 - **XHTTP / SplitHTTP 传输**：Xray v26.9.30 支持（配置生成+golden `xray/xhttp-vless-encryption.json`）；**sing-box 1.14.11 与 Mihomo v1.19.0 不支持**。sing-box 链接解析会保留节点并标注 `unsupportedReason`，生成配置时明确报错（不会伪装成其他传输）；Mihomo 由矩阵校验报错。
 - **tsubasa endpoint**：仅预留类型，尚未从私有分支移植；解析后标记不支持。
 - **Naive 出站 / AnyTLS**：仅 sing-box 支持；Mihomo v1.19.0 与 Xray v26.9.30 无对应出站（矩阵/生成期明确报错）。
-- **规则集**：sing-box 依赖 SagerNet 规则集仓库在线下载 `.srs`，无网络时仅使用本地缓存；**Mihomo 使用随 APK 离线打包的 `GEOSITE/GEOIP` geosite.dat/geoip.dat（不读取 `.srs`，`.srs` 规则集由矩阵报错）**；Xray 使用同一套离线 geodata（`geosite:`/`geoip:`），同样不读取 `.srs`。
+- **规则集**：sing-box 依赖 SagerNet 规则集仓库在线下载 `.srs`，无网络时仅使用本地缓存；**Mihomo 使用 geosite.dat/geoip.dat（1.0.15 起不再随 APK 打包，首启下载/12h 更新，见上；不读取 `.srs`，`.srs` 规则集由矩阵报错）**；Xray 使用同一套 geodata（`geosite:`/`geoip:`），同样不读取 `.srs`。
 - **出口 IP 实测**：本机无法在没有节点凭据的情况下验证「出口 IP = 节点 IP」；应用内提供「出口 IP 与地区」检测按钮（`https://ipwho.is/`）。
 - **按应用规则命中**：依赖 Android 进程查找（`getConnectionOwnerUid`，API 29+）；旧版 sing-box 真机日志已确认 `found package name` 命中，但未逐条验证 PACKAGE/UID 路由结果；**Xray 无 PACKAGE/UID 路由规则（只能走 VpnService 分应用），Mihomo PACKAGE 为 PROCESS-NAME 近似**。1.0.8 的 procfs 回退限制为最多 4 次/秒全扫、查询缓存 5 秒、命中日志 5 秒限频；现代 Android 对 `/proc/net`/他进程 fd 的访问可能受限，**该能力未在真机证实**。
 - **通知栏 PendingIntent 在 Android 12+**：S+ 上 `PendingIntent` 可变性已按 `IMMUTABLE` 处理，部分系统可能不显示快捷断开。

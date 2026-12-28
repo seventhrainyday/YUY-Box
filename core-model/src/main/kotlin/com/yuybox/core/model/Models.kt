@@ -326,6 +326,12 @@ data class AppSettings(
     val testUrl: String = "https://www.gstatic.com/generate_204",
     val testTimeoutMs: Int = 5000,
     val testConcurrency: Int = 8,
+    // GeoIP/GeoSite（Mihomo/Xray 的 geosite.dat/geoip.dat）
+    /**
+     * geodata 更新（主文件与 .sha256 边车）是否经当前代理的本地混合 HTTP 入站下载。
+     * 默认 false = 直连；开启后必须“已连接 + 本地入站已开启”，不可用时明确失败、绝不回退直连。
+     */
+    val geoDataUpdateViaProxy: Boolean = false,
     // 订阅
     val subscriptionAutoUpdate: Boolean = true,
     val subscriptionIntervalHours: Int = 24,

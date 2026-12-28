@@ -25,6 +25,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Evidence redaction check
+        run: bash scripts/check-evidence-redaction.sh
+
       - name: Set up JDK 21 for Gradle
         uses: actions/setup-java@v4
         with:
