@@ -233,9 +233,9 @@
 - **内容**：滑动窗口归因+generation token；lanShare 监听重叠跳过；通知浅深字色；TCP socket protect；省电退避/通知刷新/日志批写。
 - **真机待用户验收**：ACCEPTANCE 3.16 全部（归因滑动窗口、lanShare 同端口、通知字色四组合、TCP 测速、省电息屏30分钟/亮屏1s、1.0.13→1.0.14 覆盖安装）；`mcp__phone__android_shell` disabled，覆盖安装未验证；**1.0.14 没有真机通过证据**。
 
-## 20. 1.0.15：节点健康/故障转移、IPv6 AUTO、检查更新、geodata/体积、拖拽、订阅代理、应用选择器（待合并 main / 待打 tag；真机待验收）
+## 20. 1.0.15：节点健康/故障转移、IPv6 AUTO、检查更新、geodata/体积、拖拽、订阅代理、应用选择器（已发 GitHub Release；真机待验收）
 
-- **状态**：分支 `fix/1.0.15`，**待合并 main / 待打 tag v1.0.15**（尚未合并 main、未打 tag、未发 Release）。
+- **状态**：分支 `fix/1.0.15`；**已合并 main（merge commit `f2a62d2ec35a9c15d4fb24b570db5b057f3e1396`，Merge branch 'fix/1.0.15'）/ 已打 tag `v1.0.15` / 已发 Release**（https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.15 ，非 draft；发布记录见第 21 节）。
 - **最终干净 clone 验证 commit**：`4467f734bbc0788ef284d1197efc563586a489dc`（HEAD=4467f73）；`--no-build-cache --rerun-tasks`；含 `:app:lintDebug`；`BUILD SUCCESSFUL in 41m 42s`（105 tasks）。
 - **全量单测 830 项**：core-link 104 / core-config 177（含 1 个门控 skip）/ core-backup 50 / app 499；0 failures / 0 errors / 1 skipped；日志 `clean-clone-test-build-1015.log`（最终 HEAD 日志）、`clean-clone-post-1015.txt`；evidence 脱敏检查 OK。
 - **签名 Release 1.0.15 / versionCode 10015**：arm64 56,937,929 bytes（SHA256 `7fa246fdb499f666c0b25e94cd1245c6b77a79844d6863d6dbefacc0bda2f7ed`）、armv7 57,764,203（`5323c0b699c870857fdb95b28021eacb36a6732ae0459913bf30b722ccbb86ee`）、x86_64 60,915,970（`f6a2c8c75b84a4b85961fa1b13b02c931cb2dd751b19634e05b31d8d9cca55dc`）；不含 geodata 资源（arm64 去重 7.3MB）；apksigner v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.15-arm64-v8a-release.apk`；体积清单 `apk-size-manifest-1015.txt`。
@@ -246,3 +246,16 @@
 - **第三轮 pre-tag 修复**：(a) `SubscriptionUpdatePolicy.redactSecrets` 顺序修正（Authorization Bearer/Basic 整段、裸 Bearer/Basic、非 http scheme `vless://uuid@` 脱 userinfo/query、http 只留 `scheme://host`）+ 新测试；(b) `GeoDataProvisioner` 未知 marker 分类/自愈（`markerKind`/`recoveryFor`/`ensureWith`，已知 marker 损坏仍 fail-closed，无内置资产时在线自愈；新增测试）；(c) Mihomo `LocalListenProbe`：`/proc/net/tcp(6)` 通配 LISTEN + 属主 uid/inode 校验，`/proc` 不可读回退 loopback connect 不误回滚，UDP 仅 trace；(d) CI：`build` `needs: redaction`，`fix/*` push 跑单测+lint（发布/签名步骤仅 main/tag/PR/dispatch），redaction job 全分支；(e) failover：冷却期通知（限频 60s）、切换失败进冷却、SELECTOR 落盘/回滚失败按真实状态通知（`rollbackUnavailable`/`previousTag`）、健康通知 `postHealthAlert` 失败重试 1 次并 WARN；(f) TCP 测速 fd 泄漏修复、protect 失败/超时/不可达区分；(g) 归因自检 span 允许采样间隔（`silenceSince`）、代次 token 取数前捕获/emit 前复检；(h) 脱敏脚本扩全仓 + auth/bearer 凭据模式 + CI；(i) 旧 evidence 作废标注；(j) README geodata/Baseline Profile 表述纠正（`baseline-prof` 为手工最小占位，非正式 profile）。
 - **内容**：健康检查/故障转移、IPv6 AUTO、检查更新、GeoDataUpdater/首启下载、拖拽排序、订阅经代理/失败通知、应用选择器、baseline profile/启动计时。
 - **真机待用户验收**：ACCEPTANCE 3.17 全部（含第三轮关注点：lanShare reload 不误回滚、冷却期通知弹出、failover 通知重试、`/proc` 不可读时 loopback 兜底不误回滚）；`mcp__phone__android_shell` disabled，覆盖安装未验证；**1.0.15 没有真机通过证据**。
+
+## 21. 1.0.15 发布记录（已发 GitHub Release；真机仍待验收）
+
+- **合并/打 tag**：`fix/1.0.15` 已合并进 `main`，merge commit `f2a62d2ec35a9c15d4fb24b570db5b057f3e1396`（`Merge branch 'fix/1.0.15'`）；tag `v1.0.15`。
+- **GitHub Actions run 52301218166**（https://github.com/seventhrainyday/YUY-Box/actions/runs/52301218166）：`redaction` / `build` / `Attach signed APKs to GitHub Release` 全部 success。
+- **Release**：https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.15 （非 draft）。
+- **GitHub Release 正式资产（CI 构建，已下载核对）**：
+  - `app-arm64-v8a-release.apk` 56,939,469 bytes，SHA256 `fe4ffb8162868b15764f239c40cb624bfe26937f937c257eb99d42c7e5e953e7`
+  - `app-armeabi-v7a-release.apk` 57,763,303 bytes，SHA256 `8184a07da9987297636f036814dc00b817dc69bd22d767471facedb3ec2d9a6b`
+  - `app-x86_64-release.apk` 60,916,226 bytes，SHA256 `4feb33a56890789299a3266eddffde7eadaf5258a8a18cd2258867315510ccf4`
+  - 核对：`apksigner verify` v2 `Verified`；证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；`aapt` versionCode=10015 / versionName=1.0.15；APK 不含 geodata；含 libbox / libmihomo / libxray。
+- **与本地验证构建的区别**：开发主机干净 clone 构建（arm64 56,937,929 bytes，SHA256 `7fa246fd…`，830 项测试验证证据）与 CI 发布的 Release 资产哈希/大小不同（构建环境差异）；两套均记录——**本地构建 = 验证证据，GitHub Release 资产 = 正式发版资产**。
+- **真机**：ACCEPTANCE 3.17 全部仍为 `待用户真机验收`；本发布记录不含真机通过结论。
