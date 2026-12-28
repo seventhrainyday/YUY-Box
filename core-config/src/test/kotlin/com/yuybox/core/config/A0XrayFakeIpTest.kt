@@ -216,8 +216,10 @@ class A0XrayFakeIpTest {
         }
 
         val fakeBlockIndex = rules.indexOfFirst { "198.18.0.0/15" in ipValues(it) }
+        // 注意：私有 IP:53 的 DNS 旁路规则（带 port=53）排在 FakeIP 兜底之前，不属于 bypassLan 直连规则。
         val bypassLanDirectIndex = rules.indexOfFirst {
             "10.0.0.0/8" in ipValues(it) &&
+                it["port"] == null &&
                 it["outboundTag"]?.jsonPrimitive?.content == "direct"
         }
         if (bypassLanDirectIndex >= 0) {
