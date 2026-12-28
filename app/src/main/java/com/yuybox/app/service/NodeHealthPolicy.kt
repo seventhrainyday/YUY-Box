@@ -315,9 +315,9 @@ object NodeHealthPolicy {
         remainingSeconds: Int,
         cooldownSeconds: Int,
     ): String = if (isChinese) {
-        "当前节点「$currentName」连续 $failures 次 URL 探活失败，但距上次自动切换未满 ${'$'}{cooldownSeconds}s 冷却期（剩余约 ${'$'}remainingSeconds s），本次暂不自动切换（防振荡）；冷却结束后仍失败会再尝试。"
+        "当前节点「$currentName」连续 $failures 次 URL 探活失败，但距上次自动切换未满 ${cooldownSeconds}s 冷却期（剩余约 ${remainingSeconds}s），本次暂不自动切换（防振荡）；冷却结束后仍失败会再尝试。"
     } else {
-        "Current node "$currentName" failed $failures consecutive URL health checks, but it is still within the ${'$'}{cooldownSeconds}s failover cooldown (~${'$'}remainingSeconds s left); automatic switch is deferred to avoid flapping and will retry after cooldown."
+        "Current node \"$currentName\" failed $failures consecutive URL health checks, but it is still within the ${cooldownSeconds}s failover cooldown (~${remainingSeconds}s left); automatic switch is deferred to avoid flapping and will retry after cooldown."
     }
 
     /** 切换失败：保持旧连接，明确告知原因与目标节点。 */
