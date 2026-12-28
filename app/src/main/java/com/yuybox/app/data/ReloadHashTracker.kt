@@ -36,7 +36,8 @@ class ReloadHashTracker {
         val applied = appliedHash?.trim().orEmpty()
         if (applied.isEmpty()) return
         lastAppliedHash = applied
-        if (candidateHash != applied) candidateHash = null
+        // 服务确认的 applied（无论与候选一致还是已回滚旧会话）都结束候选等待。
+        candidateHash = null
     }
 
     /** 发送失败/超时：清候选，保持已确认的 applied hash 不变。 */
