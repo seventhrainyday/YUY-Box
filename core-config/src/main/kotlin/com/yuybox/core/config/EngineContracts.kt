@@ -3,6 +3,7 @@ package com.yuybox.core.config
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 

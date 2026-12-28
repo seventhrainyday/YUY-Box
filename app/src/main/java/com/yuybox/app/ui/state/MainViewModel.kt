@@ -2034,6 +2034,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // 与连接路径使用同一 IPv6 检测，AUTO 模式预览/实连配置一致。
                     platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available),
                     packageUidMap = packageUidMapForPreview(repository.snapshotRules()),
+                    geoDataAvailable = GeoDataProvisioner.status(app.filesDir).state == GeoDataState.READY,
                 )
                 // 预览与连接使用同一套选择/生成/校验逻辑：按 EngineSelection 选内核，按对应工厂校验。
                 val engine = EngineSelection.resolve(request)
