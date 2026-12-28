@@ -6,6 +6,8 @@ import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -465,5 +467,269 @@ class NodeHealthPolicyTest {
         )
         assertTrue(english.contains("The kernel now actually uses the new node"))
         assertTrue(english.contains("may revert after restart/reload"))
+    }
+
+    // ===================== 1.0.16 #32 新策略单测 =====================
+
+    @Test
+    fun probePrecheckRequiresValidatedUnderlyingNetwork() {
+        val attribution = NodeHealthPolicy.probePrecheck(
+            serviceStarted = true, vpnMode = true, vpnTunActive = true,
+            hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
+            localInboundAvailable = true, probeTag = "tag",
+            underlyingNetworkValidated = false,
+        )
+        assertEquals(HealthProbeAttribution.UNDERLYING_NETWORK_NOT_VALIDATED, attribution)
+        assertFalse(attribution!!.countsAsNodeFailure)
+        assertTrue(
+            NodeHealthPolicy.probePrecheck(
+                serviceStarted = true, vpnMode = true, vpnTunActive = true,
+                hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
+                localInboundAvailable = true, probeTag = "tag",
+                underlyingNetworkValidated = true,
+            ) == null,
+        )
+    }
+
+    @Test
+    fun triggerErrorStructuredCodeTakesPriorityOverText() {
+        val apiError = HealthProbeErrorCode.encode(HealthProbeErrorCode.ENGINE_API_ERROR, "Clash API HTTP 500")
+        assertEquals(
+            HealthProbeAttribution.ENGINE_API_ERROR,
+            NodeHealthPolicy.skippedAttributionForTriggerError(apiError),
+        )
+        assertFalse(HealthProbeAttribution.ENGINE_API_ERROR.countsAsNodeFailure)
+        // 结构化错误码优先于中文文案：即使文案里含“未连接”，按码归因为 API 异常。
+        val misleading = HealthProbeErrorCode.encode(HealthProbeErrorCode.ENGINE_API_ERROR, "未连接")
+        assertEquals(
+            HealthProbeAttribution.ENGINE_API_ERROR,
+            NodeHealthPolicy.skippedAttributionForTriggerError(misleading),
+        )
+        // 未分类触发失败仍按节点失败处理。
+        assertNull(NodeHealthPolicy.skippedAttributionForTriggerError("应用层 URL 测速失败：请求超时"))
+        // 被手动测速抢占：跳过而非节点失败。
+        assertEquals(
+            HealthProbeAttribution.SKIPPED,
+            NodeHealthPolicy.skippedAttributionForTriggerError(
+                HealthProbeErrorCode.encode(HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED, "superseded"),
+            ),
+        )
+    }
+
+    @Test
+    fun candidateLatencyUsesFreshStoredOnlyAndLiveFailureDoesNotFallBack() {
+        val freshness = NodeHealthPolicy.CANDIDATE_LATENCY_FRESHNESS_SECONDS * 1_000L
+        // live 成功优先。
+        assertEquals(30, NodeHealthPolicy.candidateLatencyMs(30, 200, 1_000L, freshness))
+        // live 明确失败（0/负）不得回退旧正延迟。
+        assertNull(NodeHealthPolicy.candidateLatencyMs(0, 120, 1_000L, freshness))
+        assertNull(NodeHealthPolicy.candidateLatencyMs(-1, 120, 1_000L, freshness))
+        // 没有 live 记录时才用持久化延迟，且必须在新鲜度窗口内。
+        assertEquals(120, NodeHealthPolicy.candidateLatencyMs(null, 120, freshness - 1, freshness))
+        assertNull(NodeHealthPolicy.candidateLatencyMs(null, 120, freshness + 1, freshness))
+        assertNull(NodeHealthPolicy.candidateLatencyMs(null, 120, null, freshness))
+        assertNull(NodeHealthPolicy.candidateLatencyMs(null, 0, 1_000L, freshness))
+    }
+
+    @Test
+    fun failoverAttemptOrderTakesTopNByLatency() {
+        val a = profile("a", sortOrder = 1)
+        val b = profile("b", sortOrder = 2)
+        val c = profile("c", sortOrder = 3)
+        val d = profile("d", sortOrder = 4)
+        val order = NodeHealthPolicy.failoverAttemptOrder(
+            candidates = listOf(a, b, c, d),
+            latencyMs = mapOf("a" to 120, "b" to 40, "c" to 60, "d" to 0),
+            maxAttempts = 2,
+        )
+        assertEquals(listOf("b", "c"), order.map { it.id })
+        // 无正延迟候选：空（调用方走无候选通知）。
+        assertTrue(NodeHealthPolicy.failoverAttemptOrder(listOf(a), mapOf("a" to 0)).isEmpty())
+    }
+
+    @Test
+    fun postSwitchVerificationAndReloadTerminalClassification() {
+        assertEquals(
+            NodeHealthPolicy.FailoverVerification.VERIFIED,
+            NodeHealthPolicy.verificationFor(HealthProbeOutcome.SUCCESS),
+        )
+        assertEquals(
+            NodeHealthPolicy.FailoverVerification.FAILED,
+            NodeHealthPolicy.verificationFor(HealthProbeOutcome.FAILURE),
+        )
+        assertEquals(
+            NodeHealthPolicy.FailoverVerification.UNVERIFIED,
+            NodeHealthPolicy.verificationFor(HealthProbeOutcome.SKIPPED),
+        )
+        assertTrue(NodeHealthPolicy.shouldTryNextCandidate(NodeHealthPolicy.FailoverVerification.FAILED, 1, 3))
+        assertFalse(NodeHealthPolicy.shouldTryNextCandidate(NodeHealthPolicy.FailoverVerification.FAILED, 3, 3))
+        assertFalse(NodeHealthPolicy.shouldTryNextCandidate(NodeHealthPolicy.FailoverVerification.VERIFIED, 1, 3))
+
+        // reload 终态：只有新配置真正生效才算 APPLIED；回滚旧会话是 ROLLED_BACK；未恢复是 FAILED。
+        assertEquals(
+            NodeHealthPolicy.FailoverReloadOutcome.APPLIED,
+            NodeHealthPolicy.classifyFailoverReload(started = true, newConfigApplied = true),
+        )
+        assertEquals(
+            NodeHealthPolicy.FailoverReloadOutcome.ROLLED_BACK,
+            NodeHealthPolicy.classifyFailoverReload(started = true, newConfigApplied = false),
+        )
+        assertEquals(
+            NodeHealthPolicy.FailoverReloadOutcome.FAILED,
+            NodeHealthPolicy.classifyFailoverReload(started = false, newConfigApplied = false),
+        )
+    }
+
+    @Test
+    fun reloadFailureNoticesTellRolledBackOldNode() {
+        val rolledBack = NodeHealthPolicy.switchReloadRolledBackNotice(true, "旧节点", "新节点", 3, "配置校验失败")
+        assertTrue(rolledBack.contains("切换失败已恢复旧节点"))
+        assertTrue(rolledBack.contains("旧节点"))
+        assertTrue(rolledBack.contains("新节点"))
+        assertTrue(rolledBack.contains("配置校验失败"))
+        assertTrue(rolledBack.contains("当前连接保持不变"))
+
+        val failed = NodeHealthPolicy.switchReloadFailedNotice(true, "旧节点", "新节点", 3, "重载异常")
+        assertTrue(failed.contains("未能恢复"))
+        assertFalse(failed.contains("已恢复旧节点"))
+
+        val verified = NodeHealthPolicy.switchVerifiedNotice(true, "旧节点", "新节点", 3)
+        assertTrue(verified.contains("复测通过"))
+        assertTrue(verified.contains("新节点"))
+
+        val postVerify = NodeHealthPolicy.switchPostVerifyFailedNotice(true, "旧节点", "新节点", 3, "请求超时")
+        assertTrue(postVerify.contains("复测失败"))
+        assertTrue(postVerify.contains("请求超时"))
+        assertFalse(postVerify.contains("复测通过"))
+
+        assertTrue(NodeHealthPolicy.longLivedConnectionsNote(true).contains("存量长连接"))
+        assertTrue(NodeHealthPolicy.longLivedConnectionsNote(false).contains("long-lived connections"))
+    }
+
+    @Test
+    fun selectorSwitchMetaUpdatesTitleAndGroup() {
+        val meta = ActiveMeta(
+            profileName = "旧节点",
+            groupName = "节点分组",
+            finalTag = "g_sel",
+            profileTags = mapOf("p1" to "p_p1"),
+        )
+        val updated = NodeHealthPolicy.selectorSwitchedMeta(meta, " 新节点 ", " 节点分组 ")
+        assertEquals("新节点", updated.profileName)
+        assertEquals("节点分组", updated.groupName)
+        // finalTag/tag 映射不变（组内切换不改配置）。
+        assertEquals("g_sel", updated.finalTag)
+        assertEquals(mapOf("p1" to "p_p1"), updated.profileTags)
+    }
+
+    @Test
+    fun failedProfileRegistryExpiresEntries() {
+        var now = 1_000L
+        val registry = FailedProfileRegistry(ttlMs = 10_000L) { now }
+        registry.mark("p1")
+        assertTrue(registry.isFailed("p1"))
+        assertEquals(setOf("p1"), registry.snapshot())
+        now += 10_001L
+        assertFalse(registry.isFailed("p1"))
+        assertTrue(registry.snapshot().isEmpty())
+
+        registry.mark("p2")
+        registry.clear()
+        assertFalse(registry.isFailed("p2"))
+    }
+
+    @Test
+    fun cooldownUsesMonotonicClockAndTryBeginSwitchIsAtomic() {
+        var now = 50_000L
+        val guard = NodeHealthFailoverGuard { now }
+        assertTrue(guard.tryBeginSwitch(60))
+        // 冷却期内再次尝试被原子拒绝（不可绕过）。
+        assertFalse(guard.tryBeginSwitch(60))
+        assertFalse(guard.canSwitch(60))
+        now += 59_999L
+        assertFalse(guard.canSwitch(60))
+        now += 1L
+        assertTrue(guard.canSwitch(60))
+        assertTrue(guard.tryBeginSwitch(60))
+        // 时钟回拨（单调时钟不会发生；即使注入回拨也只会延长冷却，不会缩短/绕过）。
+        now -= 100_000L
+        assertFalse(guard.canSwitch(60))
+        assertEquals(60_000L, guard.cooldownRemainingMs(60))
+    }
+
+    @Test
+    fun healthProbeRequestIdentityRejectsSupersededOrStaleResults() {
+        // 仍是本次请求且记录时间不早于请求发起时间：接受。
+        assertTrue(NodeHealthPolicy.healthProbeResultAccepted(7, 7, 1_700L, 1_700L))
+        assertTrue(NodeHealthPolicy.healthProbeResultAccepted(7, 7, 1_701L, 1_700L))
+        // 被手动测速/候选复测登记了新 token：作废（防冒领）。
+        assertFalse(NodeHealthPolicy.healthProbeResultAccepted(7, 8, 1_701L, 1_700L))
+        // 旧记录（早于请求发起时间）不算本次结果。
+        assertFalse(NodeHealthPolicy.healthProbeResultAccepted(7, 7, 1_699L, 1_700L))
+    }
+
+    @Test
+    fun xrayProbeRouteRiskDetectsDirectRuleForTestUrl() {
+        val directRule = RouteRule(
+            id = "r1", type = RuleType.DOMAIN_SUFFIX, value = "gstatic.com",
+            outbound = com.yuybox.core.model.OutboundRefs.DIRECT,
+        )
+        assertTrue(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, false, listOf(directRule), "www.gstatic.com"))
+        // 代理规则不影响：探活走节点。
+        val proxyRule = directRule.copy(outbound = com.yuybox.core.model.OutboundRefs.PROXY)
+        assertFalse(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, false, listOf(proxyRule), "www.gstatic.com"))
+        // 非 RULE 模式不走规则匹配。
+        assertFalse(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.GLOBAL, false, listOf(directRule), "www.gstatic.com"))
+        // 禁用的规则不算。
+        assertFalse(
+            NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, false, listOf(directRule.copy(enabled = false)), "www.gstatic.com"),
+        )
+        // bypassCn：.cn 域名在 RULE 模式下按直连处理，Xray 探活应跳过。
+        assertTrue(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, true, emptyList(), "example.cn"))
+        assertFalse(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, true, emptyList(), "www.gstatic.com"))
+    }
+
+    @Test
+    fun monitorScopeDescriptionMentionsDetourChainAndRuleMode() {
+        val zh = NodeHealthPolicy.monitorScopeDescription(
+            isChinese = true,
+            engine = KernelEngine.XRAY,
+            routeMode = RouteMode.RULE,
+            groupType = GroupType.SELECTOR,
+        )
+        assertTrue(zh.contains("SELECTOR"))
+        assertTrue(zh.contains("detour"))
+        assertTrue(zh.contains("URL_TEST/CHAIN"))
+        assertTrue(zh.contains("Xray"))
+        assertTrue(zh.contains("路由规则"))
+        val en = NodeHealthPolicy.monitorScopeDescription(
+            isChinese = false,
+            engine = KernelEngine.SING_BOX,
+            routeMode = RouteMode.RULE,
+            groupType = null,
+        )
+        assertTrue(en.contains("single node only"))
+        assertTrue(en.contains("detour chains"))
+        // detour 链节点不接管。
+        val detourProfile = profile("chain-node").copy(detourProfileId = "hop1")
+        assertFalse(
+            NodeHealthPolicy.isEnabled(true, detourProfile.id, listOf(detourProfile), emptyList(), RouteMode.RULE),
+        )
+    }
+
+    @Test
+    fun environmentSkipBreakerTripsAfterConsecutiveSkipsAndResetsOnRealProbe() {
+        val breaker = HealthSkipBreaker(threshold = 3)
+        assertFalse(breaker.tripped)
+        assertFalse(breaker.onSkipped())
+        assertFalse(breaker.onSkipped())
+        assertTrue(breaker.onSkipped())
+        assertTrue(breaker.tripped)
+        assertEquals(3, breaker.consecutiveSkips)
+        // 得到真实探活结果（成功/失败）后复位：下一次环境跳过重新计数。
+        breaker.onProbed()
+        assertFalse(breaker.tripped)
+        assertEquals(0, breaker.consecutiveSkips)
+        assertFalse(breaker.onSkipped())
     }
 }

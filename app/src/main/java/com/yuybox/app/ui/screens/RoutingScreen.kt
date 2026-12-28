@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -35,8 +37,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.yuybox.app.ui.components.AppIcon
 import com.yuybox.app.ui.components.AppPickerDialog
 import com.yuybox.app.ui.components.BannerTone
@@ -46,12 +50,20 @@ import com.yuybox.app.ui.components.LabeledField
 import com.yuybox.app.ui.components.SectionTitle
 import com.yuybox.app.ui.components.SwitchRow
 import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.ui.components.rememberReorderState
+import com.yuybox.app.ui.components.reorderHandle
 import com.yuybox.app.ui.state.AppRuleLogic
 import com.yuybox.app.ui.state.InstalledApp
 import com.yuybox.app.ui.state.MainViewModel
+import com.yuybox.app.ui.state.RulePreflightResult
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.tr
+import com.yuybox.core.config.CapabilityStatus
+import com.yuybox.core.config.ConfigRequest
+import com.yuybox.core.config.EngineCapabilities
+import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.ProfileSource
@@ -60,6 +72,7 @@ import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.RuleSets
+import com.yuybox.core.model.RuleValues
 
 @Composable
 private fun ruleTypeLabel(type: RuleType): String = when (type) {
@@ -93,6 +106,16 @@ private fun ruleValueHint(type: RuleType): String = when (type) {
     RuleType.UID -> tr("例如 10123（多个用逗号分隔）", "e.g. 10123")
 }
 
+private fun compatMark(type: RuleType, engine: KernelEngine): String = when (EngineCapabilities.ruleType(engine, type).status) {
+    CapabilityStatus.SUPPORTED -> "✅"
+    CapabilityStatus.PARTIAL -> "🟡"
+    CapabilityStatus.UNSUPPORTED -> "❌"
+}
+
+/** 三核兼容徽标：S=sing-box / M=Mihomo / X=Xray。 */
+private fun ruleCompatBadge(type: RuleType): String =
+    "S${compatMark(type, KernelEngine.SING_BOX)} M${compatMark(type, KernelEngine.MIHOMO)} X${compatMark(type, KernelEngine.XRAY)}"
+
 @Composable
 private fun outboundLabel(ref: String, ui: UiState): String = when {
     ref == OutboundRefs.PROXY -> tr("当前节点（proxy）", "Active profile (proxy)")
@@ -119,6 +142,7 @@ private fun outboundLabel(ref: String, ui: UiState): String = when {
 fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
     var addRuleOpen by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<RouteRule?>(null) }
+    var pendingDeleteRule by remember { mutableStateOf<RouteRule?>(null) }
     var appPickerOpen by remember { mutableStateOf(false) }
     // 已安装应用列表：规则列表显示、规则选择器、VPN 分应用选择器共用一次读取结果。
     var installedApps by remember { mutableStateOf<List<InstalledApp>?>(null) }
@@ -131,7 +155,23 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         appsLoadFailed = loaded == null
     }
     val sortedRules = remember(ui.rules) { ui.rules.sortedWith(compareBy({ it.sortOrder }, { it.id })) }
+    val listState = rememberLazyListState()
+    val ignoredRulesBanner = ui.settings.routeMode != RouteMode.RULE && ui.rules.isNotEmpty()
+    // 规则卡片在 LazyColumn 中的起始 item 下标（复用 Reorderable 需要绝对 LazyList 下标）。
+    val ruleStartIndex = 1 + (if (ignoredRulesBanner) 1 else 0) + 2
+    val ruleReorderState = rememberReorderState { from, to ->
+        val f = from - ruleStartIndex
+        val t = to - ruleStartIndex
+        if (f in sortedRules.indices && t in sortedRules.indices && f != t) {
+            val ids = sortedRules.map { it.id }.toMutableList()
+            val moved = ids.removeAt(f)
+            ids.add(t, moved)
+            viewModel.reorderRules(ids)
+        }
+    }
+    LaunchedEffect(sortedRules.map { it.id }) { ruleReorderState.cancel() }
     LazyColumn(
+        state = listState,
         modifier = modifier,
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -183,7 +223,10 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                 Spacer(Modifier.height(6.dp))
                 SwitchRow(
                     title = tr("绕过局域网", "Bypass LAN"),
-                    subtitle = tr("私有 IP 段直连（在用户规则之后匹配）", "Private IP ranges go direct (after user rules)"),
+                    subtitle = tr(
+                        "私有 IP 段直连（仅在「规则」模式生效，排在用户规则之后；全局/直连模式不生成）",
+                        "Private IP ranges go direct (rule mode only, after user rules)",
+                    ),
                     checked = ui.settings.bypassLan,
                     onCheckedChange = { checked -> viewModel.updateSettings { it.copy(bypassLan = checked) } },
                 )
@@ -212,23 +255,50 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         item(key = "app-routing-hint") {
             InfoBanner(
                 tr(
-                    "这里的 PACKAGE / UID 规则决定「已经进入隧道（或本地入站）的流量」走哪个出站。它们依赖 sing-box 的进程查找；只对 Android 的 TUN 入站和本机应用有效。",
-                    "PACKAGE / UID rules choose the outbound for traffic that is already inside the tunnel. They rely on sing-box process lookup on Android.",
+                    "这里的 PACKAGE / UID 规则决定「已经进入隧道（或本地入站）的流量」走哪个出站。sing-box/Mihomo 依赖 Android 进程/UID 查找（Mihomo 有应用规则时自动开启 find-process-mode: always；PACKAGE 优先按 UID 匹配）；Xray 无法按应用指定出站：出站为 direct 的 PACKAGE/UID 规则会自动翻译为 VpnService disallowed 名单（这些应用绕过 VPN 直连），出站为代理/分组/节点时会被拦截并弹三选一。只对 Android 的 TUN 入站和本机应用有效。",
+                    "PACKAGE / UID rules choose the outbound for traffic already inside the tunnel. sing-box/Mihomo rely on Android process/UID lookup (Mihomo enables find-process-mode: always when app rules exist; PACKAGE prefers UID matching); Xray does not support per-app outbound rules.",
                 ),
                 tone = BannerTone.INFO,
             )
         }
-        items(sortedRules, key = { "rule-${it.id}" }) { rule ->
-            RuleCard(
-                rule = rule,
-                ui = ui,
-                apps = installedApps.orEmpty(),
-                onEdit = { editingRule = rule },
-                onDelete = { viewModel.deleteRule(rule.id) },
-                onToggle = { enabled -> viewModel.setRuleEnabled(rule, enabled) },
-                onUp = { viewModel.moveRule(rule.id, true) },
-                onDown = { viewModel.moveRule(rule.id, false) },
-            )
+        itemsIndexed(sortedRules, key = { _, rule -> "rule-${rule.id}" }) { index, rule ->
+            val dragIndex = ruleStartIndex + index
+            val isDragging = ruleReorderState.isDraggingIndex(dragIndex)
+            val isTarget = ruleReorderState.isTargetIndex(dragIndex)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { translationY = if (isDragging) ruleReorderState.offsetY else 0f }
+                    .zIndex(if (isDragging) 1f else 0f),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .reorderHandle(ruleReorderState, dragIndex, listState),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        YuyIcons.SwapVert,
+                        contentDescription = tr("长按拖动排序", "Long-press to reorder"),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(2.dp))
+                Box(Modifier.weight(1f)) {
+                    RuleCard(
+                        rule = rule,
+                        ui = ui,
+                        apps = installedApps.orEmpty(),
+                        dragHighlighted = isTarget || isDragging,
+                        onEdit = { editingRule = rule },
+                        onDelete = { pendingDeleteRule = rule },
+                        onToggle = { enabled -> viewModel.setRuleEnabled(rule, enabled) },
+                        onUp = { viewModel.moveRule(rule.id, true) },
+                        onDown = { viewModel.moveRule(rule.id, false) },
+                    )
+                }
+            }
         }
         item(key = "add-rule") {
             OutlinedButton(onClick = { addRuleOpen = true }, modifier = Modifier.fillMaxWidth()) {
@@ -309,7 +379,13 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                     if (vpnAppDisplays.isNotEmpty()) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            vpnAppDisplays.take(4).joinToString(", ") { it.primary } + if (vpnAppDisplays.size > 4) " …" else "",
+                            vpnAppDisplays.take(4).joinToString(", ") { display ->
+                                if (display.app == null && installedApps != null) {
+                                    display.primary + tr("（未安装/已卸载）", " (not installed)")
+                                } else {
+                                    display.primary
+                                }
+                            } + if (vpnAppDisplays.size > 4) " …" else "",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -319,7 +395,14 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                     if (ui.settings.perAppVpnPackages.isEmpty()) {
                         Spacer(Modifier.height(4.dp))
                         InfoBanner(
-                            tr("尚未选择应用：此时不会应用过滤（等同关闭）。", "No apps selected: no filtering is applied."),
+                            if (ui.settings.perAppVpnMode == PerAppVpnMode.ALLOWLIST) {
+                                tr(
+                                    "白名单为空 ≠ 全部应用：空列表会阻断所有 App 进入 VPN，连接前会明确报错中止。请至少选择一个应用。",
+                                    "An empty allowlist is NOT all apps: it blocks every app and connecting is refused with an explicit error. Select at least one app.",
+                                )
+                            } else {
+                                tr("尚未选择应用：黑名单为空时不会排除任何应用（所有应用进入 VPN）。", "No apps selected: nothing is excluded (all apps enter the VPN).")
+                            },
                             tone = BannerTone.WARN,
                         )
                     }
@@ -346,6 +429,9 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
             apps = installedApps,
             appsLoadFailed = appsLoadFailed,
             onRetryApps = { appsLoadAttempt += 1 },
+            onPreflight = { rule -> viewModel.preflightRule(rule) },
+            onDownloadGeoData = { viewModel.updateGeoData() },
+            geodataBusy = ui.geodataBusy,
             onDismiss = {
                 addRuleOpen = false
                 editingRule = null
@@ -355,6 +441,27 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                 addRuleOpen = false
                 editingRule = null
             },
+        )
+    }
+    pendingDeleteRule?.let { rule ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteRule = null },
+            title = { Text(tr("删除路由规则", "Delete routing rule")) },
+            text = {
+                Text(
+                    tr(
+                        "确认删除这条规则（${ruleTypeLabel(rule.type)}：${rule.value.take(80)}）？删除后若有连接会自动重载。",
+                        "Delete this rule (${ruleTypeLabel(rule.type)}: ${rule.value.take(80)})? Connected sessions reload automatically.",
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteRule(rule.id)
+                    pendingDeleteRule = null
+                }) { Text(tr("删除", "Delete")) }
+            },
+            dismissButton = { TextButton(onClick = { pendingDeleteRule = null }) { Text(tr("取消", "Cancel")) } },
         )
     }
     if (appPickerOpen) {
@@ -383,17 +490,22 @@ private fun RuleCard(
     rule: RouteRule,
     ui: UiState,
     apps: List<InstalledApp>,
+    dragHighlighted: Boolean = false,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onToggle: (Boolean) -> Unit,
     onUp: () -> Unit,
     onDown: () -> Unit,
 ) {
-    YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp), selected = false) {
+    YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp), selected = dragHighlighted) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(ruleTypeLabel(rule.type), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    if (rule.name.isNotBlank()) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(rule.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     if (rule.invert) {
                         Spacer(Modifier.width(6.dp))
                         Text("NOT", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
@@ -401,6 +513,14 @@ private fun RuleCard(
                     if (!rule.enabled) {
                         Spacer(Modifier.width(6.dp))
                         Text(tr("已禁用", "Disabled"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                    }
+                    if (rule.unreadable) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            tr("⚠ 数据无法解密（已保留占位）", "⚠ unreadable (placeholder kept)"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
                 }
                 val appRule = rule.type == RuleType.PACKAGE || rule.type == RuleType.UID
@@ -461,12 +581,12 @@ private fun RuleCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Switch(checked = rule.enabled, onCheckedChange = onToggle)
+            Switch(checked = rule.enabled && !rule.unreadable, onCheckedChange = onToggle, enabled = !rule.unreadable)
         }
         Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onUp, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowUpward, contentDescription = tr("上移", "Move up")) }
             IconButton(onClick = onDown, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowDownward, contentDescription = tr("下移", "Move down")) }
-            IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Edit, contentDescription = tr("编辑规则", "Edit rule")) }
+            IconButton(onClick = onEdit, enabled = !rule.unreadable, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Edit, contentDescription = tr("编辑规则", "Edit rule")) }
             IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Delete, contentDescription = tr("删除规则", "Delete rule"), tint = MaterialTheme.colorScheme.error) }
         }
     }
@@ -480,16 +600,40 @@ private fun RuleEditorDialog(
     apps: List<InstalledApp>?,
     appsLoadFailed: Boolean,
     onRetryApps: () -> Unit,
+    onPreflight: (RouteRule) -> RulePreflightResult,
+    onDownloadGeoData: () -> Unit,
+    geodataBusy: Boolean,
     onDismiss: () -> Unit,
     onSave: (RouteRule) -> Unit,
 ) {
-    var type by remember { mutableStateOf(initial?.type ?: RuleType.DOMAIN_SUFFIX) }
-    var value by remember { mutableStateOf(initial?.value ?: "") }
-    var outbound by remember { mutableStateOf(initial?.outbound ?: OutboundRefs.PROXY) }
-    var invert by remember { mutableStateOf(initial?.invert ?: false) }
-    var enabled by remember { mutableStateOf(initial?.enabled ?: true) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var appPickerOpen by remember { mutableStateOf(false) }
+    val editorKey = initial?.id ?: ""
+    var type by remember(editorKey) { mutableStateOf(initial?.type ?: RuleType.DOMAIN_SUFFIX) }
+    var value by remember(editorKey) { mutableStateOf(initial?.value ?: "") }
+    var name by remember(editorKey) { mutableStateOf(initial?.name ?: "") }
+    var outbound by remember(editorKey) { mutableStateOf(initial?.outbound ?: OutboundRefs.PROXY) }
+    var invert by remember(editorKey) { mutableStateOf(initial?.invert ?: false) }
+    var enabled by remember(editorKey) { mutableStateOf(initial?.enabled ?: true) }
+    var error by remember(editorKey) { mutableStateOf<String?>(null) }
+    var appPickerOpen by remember(editorKey) { mutableStateOf(false) }
+    var preflight by remember(editorKey) { mutableStateOf<RulePreflightResult?>(null) }
+    var pendingSave by remember(editorKey) { mutableStateOf<RouteRule?>(null) }
+    // 当前内核（与连接时同一 EngineSelection 口径），用于标注/置灰不支持项与三核兼容徽标。
+    val currentEngine = EngineSelection.resolve(
+        ConfigRequest(
+            profiles = ui.profiles,
+            groups = ui.groups,
+            rules = emptyList(),
+            selectedProfileId = ui.settings.selectedProfileId,
+            settings = ui.settings,
+        ),
+    )
+    val typeCap = EngineCapabilities.ruleType(currentEngine, type)
+    val invertCap = EngineCapabilities.ruleInvert(currentEngine)
+    val dnsOutboundDisabled = EngineCapabilities.ruleOutboundDns(currentEngine).status == CapabilityStatus.UNSUPPORTED
+    val unsupportedTypes = RuleType.values()
+        .filter { EngineCapabilities.ruleType(currentEngine, it).status == CapabilityStatus.UNSUPPORTED }
+        .map { it.name }
+        .toSet()
     val proxyLabel = tr("当前节点（proxy）", "Active profile (proxy)")
     val directLabel = tr("直连（direct）", "Direct")
     val blockLabel = tr("阻断（block）", "Block")
@@ -501,7 +645,7 @@ private fun RuleEditorDialog(
         OutboundRefs.PROXY to proxyLabel,
         OutboundRefs.DIRECT to directLabel,
         OutboundRefs.BLOCK to blockLabel,
-        OutboundRefs.DNS to dnsLabel,
+        OutboundRefs.DNS to if (dnsOutboundDisabled) dnsLabel + tr("（当前内核不支持）", " (unsupported on current engine)") else dnsLabel,
     )
     ui.profiles.filter { it.usable }.forEach { profile ->
         outboundOptions += OutboundRefs.profile(profile.id) to (profilePrefix + profile.name)
@@ -519,19 +663,59 @@ private fun RuleEditorDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 DropdownField(
-                    label = tr("匹配类型", "Match type"),
+                    label = tr("匹配类型（S=sing-box M=Mihomo X=Xray）", "Match type (S=sing-box M=Mihomo X=Xray)"),
                     value = type.name,
-                    options = RuleType.values().map { it.name to ruleTypeLabel(it) },
+                    options = RuleType.values().map { it.name to (ruleTypeLabel(it) + " · " + ruleCompatBadge(it)) },
                     onSelect = { type = RuleType.valueOf(it) },
+                    disabledValues = unsupportedTypes,
+                )
+                Spacer(Modifier.height(4.dp))
+                when (typeCap.status) {
+                    CapabilityStatus.UNSUPPORTED -> InfoBanner(
+                        tr(
+                            "当前内核 ${currentEngine.wire} 不支持该规则类型：${typeCap.detail}。保存前预检会拦截。",
+                            "Current engine ${currentEngine.wire} does not support this rule type: ${typeCap.detail}. Preflight blocks saving.",
+                        ),
+                        tone = BannerTone.WARN,
+                    )
+                    CapabilityStatus.PARTIAL -> InfoBanner(
+                        tr(
+                            "当前内核 ${currentEngine.wire} 对该规则类型部分支持：${typeCap.detail}",
+                            "Current engine ${currentEngine.wire} partially supports this rule type: ${typeCap.detail}",
+                        ),
+                        tone = BannerTone.INFO,
+                    )
+                    CapabilityStatus.SUPPORTED -> Unit
+                }
+                Spacer(Modifier.height(8.dp))
+                LabeledField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = tr("规则名称（可选）", "Rule name (optional)"),
+                    singleLine = true,
                 )
                 Spacer(Modifier.height(8.dp))
                 LabeledField(
                     value = value,
                     onValueChange = { value = it },
-                    label = tr("匹配值（多个用逗号或换行分隔）", "Value (comma or newline separated)"),
+                    label = if (type == RuleType.DOMAIN_REGEX) {
+                        tr("匹配值（每条正则写一行，逗号不拆分）", "Value (one regex per line; commas are not separators)")
+                    } else {
+                        tr("匹配值（多个用逗号或换行分隔）", "Value (comma or newline separated)")
+                    },
                     hint = ruleValueHint(type),
                     singleLine = false,
                 )
+                if (type == RuleType.DOMAIN_REGEX) {
+                    Spacer(Modifier.height(4.dp))
+                    InfoBanner(
+                        tr(
+                            "正则按 RE2 子集校验：不支持环视（lookahead/lookbehind）、反向引用与占有量词。正则内的逗号（如 a{1,3}）不会被拆成多条。",
+                            "Regex uses the RE2 subset: no lookahead/lookbehind, backreferences or possessive quantifiers. Commas inside a regex (e.g. a{1,3}) are not split.",
+                        ),
+                        tone = BannerTone.INFO,
+                    )
+                }
                 if (type == RuleType.PACKAGE || type == RuleType.UID) {
                     Spacer(Modifier.height(4.dp))
                     OutlinedButton(
@@ -566,15 +750,53 @@ private fun RuleEditorDialog(
                         )
                     }
                 }
+                if (type == RuleType.PACKAGE) {
+                    Spacer(Modifier.height(4.dp))
+                    InfoBanner(
+                        tr(
+                            "Mihomo 下包名规则优先翻译为 UID（避免子进程名 `包名:xxx` 漏命中）；无法解析包名时退回 PROCESS-NAME 近似匹配并给出警告。共享 UID 的多个应用会按同一 UID 近似匹配。Xray 不支持按应用路由。",
+                            "Under Mihomo, package rules are translated to UID first (child process names like `package:xxx` would miss); if the package cannot be resolved it falls back to PROCESS-NAME with a warning. Apps sharing a UID match approximately by that UID. Xray does not support per-app routing.",
+                        ),
+                        tone = BannerTone.INFO,
+                    )
+                }
+                if (type == RuleType.UID) {
+                    Spacer(Modifier.height(4.dp))
+                    InfoBanner(
+                        tr(
+                            "UID 规则依赖内核对连接所属进程的查找：sing-box 文档称 Android 需用包名（package_name）规则；若真机上 UID 规则不命中，请改用 PACKAGE 规则。共享 UID 的多个应用会按同一 UID 近似匹配。",
+                            "UID rules rely on connection-owner lookup; sing-box documentation says Android should use package_name rules. If a UID rule does not match on-device, switch to a PACKAGE rule. Apps sharing a UID match approximately by that UID.",
+                        ),
+                        tone = BannerTone.WARN,
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
                 DropdownField(
                     label = tr("命中后发往", "Then send to"),
                     value = outbound,
                     options = outboundOptions,
                     onSelect = { outbound = it },
+                    disabledValues = if (dnsOutboundDisabled) setOf(OutboundRefs.DNS) else emptySet(),
                 )
                 Spacer(Modifier.height(8.dp))
-                SwitchRow(tr("取反（匹配不满足时命中）", "Invert match"), checked = invert, onCheckedChange = { invert = it })
+                SwitchRow(
+                    tr("取反（匹配不满足时命中）", "Invert match"),
+                    checked = invert,
+                    onCheckedChange = { invert = it },
+                    enabled = invertCap.status != CapabilityStatus.UNSUPPORTED,
+                    subtitle = if (invertCap.status == CapabilityStatus.UNSUPPORTED) {
+                        tr("当前内核 ${currentEngine.wire} 不支持取反：${invertCap.detail}", "Current engine ${currentEngine.wire} does not support invert: ${invertCap.detail}")
+                    } else null,
+                )
+                if (invert) {
+                    InfoBanner(
+                        tr(
+                            "风险提示：取反规则会命中所有「不满足条件」的流量（范围可能远大于预期），请确认出站目标正确；部分内核不支持取反，保存前预检会拦截。",
+                            "Risk: an inverted rule matches ALL traffic that does not match the condition (often far broader than expected). Confirm the outbound; some engines do not support invert and preflight will block it.",
+                        ),
+                        tone = BannerTone.WARN,
+                    )
+                }
                 SwitchRow(tr("启用该规则", "Enable"), checked = enabled, onCheckedChange = { enabled = it })
                 InfoBanner(
                     tr(
@@ -591,23 +813,96 @@ private fun RuleEditorDialog(
         },
         confirmButton = {
             TextButton(onClick = {
-                if (value.isBlank()) {
+                // 保存前规范化（去重、域名小写、去首尾点；DOMAIN_REGEX 按行保留逗号），并跑 EngineValidator 单规则预检。
+                val normalized = RuleValues.normalize(type, value)
+                if (normalized.isBlank()) {
                     error = valueRequiredMsg
                     return@TextButton
                 }
-                onSave(
-                    (initial ?: RouteRule(id = "", type = type, value = value)).copy(
-                        type = type,
-                        value = value.trim(),
-                        outbound = outbound,
-                        invert = invert,
-                        enabled = enabled,
-                    ),
+                error = null
+                val candidate = (initial ?: RouteRule(id = "", type = type, value = normalized)).copy(
+                    type = type,
+                    value = normalized,
+                    name = name.trim(),
+                    outbound = outbound,
+                    invert = invert,
+                    enabled = enabled,
                 )
+                val result = onPreflight(candidate)
+                if (result.messages.isEmpty()) {
+                    onSave(candidate)
+                } else {
+                    pendingSave = candidate
+                    preflight = result
+                }
             }) { Text(tr("保存", "Save")) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
     )
+    // 保存前预检弹窗：error 阻断保存（不再「保存成功 reload 才爆」），warning 允许确认后保存。
+    preflight?.let { result ->
+        val preflightErrors = EngineCapabilities.errorsOf(result.messages)
+        val geodataMissing = result.messages.any { it.code == "ERROR_GEODATA_MISSING" || it.code == "GEODATA_MISSING" }
+        AlertDialog(
+            onDismissRequest = { preflight = null },
+            title = {
+                Text(
+                    if (preflightErrors.isNotEmpty()) {
+                        tr("预检未通过，不能保存", "Preflight failed — cannot save")
+                    } else {
+                        tr("兼容性提示", "Compatibility warning")
+                    },
+                )
+            },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        tr("当前内核：${result.engine.wire}", "Current engine: ${result.engine.wire}"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    result.messages.forEach { message ->
+                        val isError = EngineCapabilities.isError(message)
+                        Text(
+                            text = (if (isError) "❌ " else "⚠ ") + message.message +
+                                if (message.hint.isNotBlank()) "\n    " + message.hint else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                    }
+                    if (geodataMissing) {
+                        Spacer(Modifier.height(4.dp))
+                        OutlinedButton(
+                            onClick = { onDownloadGeoData() },
+                            enabled = !geodataBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (geodataBusy) {
+                                    tr("正在下载 GeoIP/GeoSite 数据…", "Downloading GeoIP/GeoSite data…")
+                                } else {
+                                    tr("一键下载 GeoIP/GeoSite 数据", "One-tap download GeoIP/GeoSite data")
+                                },
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (preflightErrors.isEmpty()) {
+                    TextButton(onClick = {
+                        preflight = null
+                        pendingSave?.let { onSave(it) }
+                    }) { Text(tr("仍要保存", "Save anyway")) }
+                } else {
+                    TextButton(onClick = { preflight = null }) { Text(tr("返回修改", "Back")) }
+                }
+            },
+            dismissButton = { TextButton(onClick = { preflight = null }) { Text(tr("取消", "Cancel")) } },
+        )
+    }
     if (appPickerOpen) {
         AppPickerDialog(
             title = if (type == RuleType.UID) {

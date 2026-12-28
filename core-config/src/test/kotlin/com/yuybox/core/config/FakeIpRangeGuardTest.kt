@@ -29,23 +29,62 @@ class FakeIpRangeGuardTest {
     }
 
     @Test
-    fun userFakeIpCidrDirectRuleIsRejectedOnAllEnginesWithFakeIpOnAndOff() {
-        for (fakeIp in listOf(true, false)) {
-            val base = EngineFixtures.bypassCnScenario(bypassCn = false, fakeIp = fakeIp)
+    fun userFakeIpCidrDirectRuleIsRejectedOnAllEnginesWhenFakeIpOn() {
+        val base = EngineFixtures.bypassCnScenario(bypassCn = false, fakeIp = true)
         val conflict = RouteRule(
             id = "r1", type = RuleType.IP_CIDR, value = "198.18.0.0/15",
             outbound = OutboundRefs.DIRECT, sortOrder = 0,
         )
         val request = base.copy(rules = listOf(conflict))
-            for (engine in com.yuybox.core.model.KernelEngine.values()) {
-                val result = EngineConfigs.generate(request, engine)
-                assertTrue("$engine(fakeIp=$fakeIp) 应拦截 FakeIP 段 DIRECT 用户规则：$result", result is EngineConfigResult.Failure)
-                assertTrue(
-                    "$engine(fakeIp=$fakeIp) 错误码应为 FAKEIP_RANGE_DIRECT：${(result as EngineConfigResult.Failure).errors}",
-                    result.errors.any { it.code.endsWith("FAKEIP_RANGE_DIRECT") },
-                )
-            }
+        for (engine in com.yuybox.core.model.KernelEngine.values()) {
+            val result = EngineConfigs.generate(request, engine)
+            assertTrue("$engine(fakeIp=true) 应拦截 FakeIP 段 DIRECT 用户规则：$result", result is EngineConfigResult.Failure)
+            assertTrue(
+                "$engine(fakeIp=true) 错误码应为 FAKEIP_RANGE_DIRECT：${(result as EngineConfigResult.Failure).errors}",
+                result.errors.any { it.code.endsWith("FAKEIP_RANGE_DIRECT") },
+            )
         }
+    }
+
+    @Test
+    fun fakeIpOffAllowsUserIpCidrDirectRuleForSameRange() {
+        // 1.0.16：仅 FakeIP 开启时按当前内核 FakeIP 段判；关闭 FakeIP 时 198.18/15 只是普通 IP-CIDR。
+        val base = EngineFixtures.bypassCnScenario(bypassCn = false, fakeIp = false)
+        val rule = RouteRule(
+            id = "r1", type = RuleType.IP_CIDR, value = "198.18.0.0/15",
+            outbound = OutboundRefs.DIRECT, sortOrder = 0,
+        )
+        val request = base.copy(rules = listOf(rule))
+        for (engine in com.yuybox.core.model.KernelEngine.values()) {
+            val result = EngineConfigs.generate(request, engine)
+            assertTrue("$engine(fakeIp=false) 不应拦截普通 IP-CIDR：$result", result is EngineConfigResult.Success)
+        }
+    }
+
+    @Test
+    fun perEngineFakeIpRangesDifferAndLiteralParserHandlesBareAndMappedAddresses() {
+        val engines = com.yuybox.core.model.KernelEngine.values()
+        for (engine in engines) {
+            assertTrue("$engine 198.18/15 冲突", FakeIpRangeGuard.conflictsWithFakeIpRange("198.18.0.0/15", engine, true, true))
+        }
+        // sing-box / Mihomo 的 IPv6 段是 fc00::/18，Xray 是 2001:2::/48。
+        assertTrue(FakeIpRangeGuard.conflictsWithFakeIpRange("fc00::/18", com.yuybox.core.model.KernelEngine.SING_BOX, true, true))
+        assertFalse(FakeIpRangeGuard.conflictsWithFakeIpRange("fc00::/18", com.yuybox.core.model.KernelEngine.XRAY, true, true))
+        assertTrue(FakeIpRangeGuard.conflictsWithFakeIpRange("2001:2::/48", com.yuybox.core.model.KernelEngine.XRAY, true, true))
+        assertFalse(FakeIpRangeGuard.conflictsWithFakeIpRange("2001:2::/48", com.yuybox.core.model.KernelEngine.MIHOMO, true, true))
+        // IPv6 关闭后 IPv6 FakeIP 段不参与判断。
+        assertFalse(FakeIpRangeGuard.conflictsWithFakeIpRange("fc00::/18", com.yuybox.core.model.KernelEngine.SING_BOX, true, false))
+        // FakeIP 关闭时不判断。
+        assertFalse(FakeIpRangeGuard.conflictsWithFakeIpRange("198.18.0.0/15", com.yuybox.core.model.KernelEngine.SING_BOX, false, true))
+        // 裸 IP 与 IPv4-mapped IPv6 字面量（不得触发真实 DNS）。
+        assertTrue(FakeIpRangeGuard.conflictsWithFakeIpRange("198.18.1.1", com.yuybox.core.model.KernelEngine.SING_BOX, true, true))
+        assertTrue(FakeIpRangeGuard.conflictsWithFakeIpRange("::ffff:198.18.1.1", com.yuybox.core.model.KernelEngine.SING_BOX, true, true))
+        assertTrue(FakeIpRangeGuard.isIpLiteral("::ffff:198.18.1.1"))
+        assertFalse(FakeIpRangeGuard.isIpLiteral("not-an-ip.example.com"))
+        // invert 补集语义：取反规则匹配 cidr 之外的所有地址，补集仍覆盖 FakeIP 段即冲突。
+        assertTrue(FakeIpRangeGuard.conflictsWithFakeIpRange("192.0.2.0/24", com.yuybox.core.model.KernelEngine.SING_BOX, true, true, invert = true))
+        assertFalse(FakeIpRangeGuard.conflictsWithFakeIpRange("0.0.0.0/0", com.yuybox.core.model.KernelEngine.SING_BOX, true, false, invert = true))
+        assertTrue(FakeIpRangeGuard.conflictsWithFakeIpRange("0.0.0.0/0", com.yuybox.core.model.KernelEngine.SING_BOX, true, true, invert = false))
     }
 
     @Test

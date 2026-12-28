@@ -212,7 +212,7 @@ class EngineRestartActivity : Activity() {
                     "INFO",
                     "[ENGINE] trampoline starting YuyVpnService ACTION_START target=${request?.targetEngine ?: "active"} (activity resumed)",
                 )
-                val started = ProcessRestart.startRestoreServiceFromTrampoline(this, request?.targetEngine)
+                val started = ProcessRestart.startRestoreServiceFromTrampoline(this, request?.targetEngine, requestToken)
                 if (!started) {
                     PersistentLog.append(
                         "WARN",

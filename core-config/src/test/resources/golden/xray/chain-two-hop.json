@@ -189,6 +189,29 @@
             },
             {
                 "type": "field",
+                "ip": [
+                    "0.0.0.0/8",
+                    "10.0.0.0/8",
+                    "100.64.0.0/10",
+                    "127.0.0.0/8",
+                    "169.254.0.0/16",
+                    "172.16.0.0/12",
+                    "192.0.0.0/24",
+                    "192.0.2.0/24",
+                    "192.88.99.0/24",
+                    "192.168.0.0/16",
+                    "198.51.100.0/24",
+                    "203.0.113.0/24",
+                    "224.0.0.0/3",
+                    "::/127",
+                    "fe80::/10",
+                    "ff00::/8"
+                ],
+                "port": "53",
+                "outboundTag": "direct"
+            },
+            {
+                "type": "field",
                 "port": "53",
                 "outboundTag": "dns"
             },
@@ -200,6 +223,31 @@
                     "2001:2::/48"
                 ],
                 "outboundTag": "block"
+            },
+            {
+                "type": "field",
+                "domain": [
+                    "domain:lan",
+                    "domain:local",
+                    "domain:home.arpa",
+                    "domain:internal",
+                    "domain:localhost"
+                ],
+                "outboundTag": "direct"
+            },
+            {
+                "type": "field",
+                "domain": [
+                    "domain:example.com"
+                ],
+                "outboundTag": "c_chainmain_1"
+            },
+            {
+                "type": "field",
+                "ip": [
+                    "203.0.113.0/24"
+                ],
+                "outboundTag": "direct"
             },
             {
                 "type": "field",
@@ -222,20 +270,6 @@
                     "fc00::/7",
                     "fe80::/10",
                     "ff00::/8"
-                ],
-                "outboundTag": "direct"
-            },
-            {
-                "type": "field",
-                "domain": [
-                    "domain:example.com"
-                ],
-                "outboundTag": "c_chainmain_1"
-            },
-            {
-                "type": "field",
-                "ip": [
-                    "203.0.113.0/24"
                 ],
                 "outboundTag": "direct"
             },

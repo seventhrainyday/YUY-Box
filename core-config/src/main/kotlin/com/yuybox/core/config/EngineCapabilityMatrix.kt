@@ -275,6 +275,12 @@ internal object EngineMatrix {
             ok("invert: true", SB), ok("用 NOT 逻辑规则包裹", MH), no("Xray routing 规则无取反", XR),
         ),
         row(
+            CapabilityCategory.RULE, "rule.outbound_dns", "规则出站 DNS（hijack-dns）",
+            ok("action: hijack-dns", SB),
+            no("Mihomo rules/parser.go 没有 hijack-dns 动作，规则不能指向 DNS 出站", MH),
+            no("Xray-core v26.9.30 没有等价的 hijack-dns 规则动作；规则出站不能使用 dns", XR),
+        ),
+        row(
             CapabilityCategory.RULE, "rule_set.srs", "本地 .srs 规则集",
             ok("sing-box rule_set binary", SB), no("Mihomo 使用 .mrs/.yaml/.list rule-provider，不读 .srs", MH),
             no("Xray 使用 geosite.dat/geoip.dat 或自定义规则文件，不读 .srs", XR),
@@ -425,8 +431,8 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.DNS, "dns.resolve_proxy_remote", "解析代理域名走远程 DNS",
-            ok("default_domain_resolver", SB), part("proxy-server-nameserver 可填远程服务器，但无独立直连/远程拆分", MH),
-            part("Xray DNS 模块不区分代理域名解析所用的直连/远程服务器", XR),
+            ok("default_domain_resolver", SB), ok("proxy-server-nameserver 指向远程 DNS 列表（resolveProxyDomainsVia=REMOTE 已实现）", MH),
+            no("Xray DNS 模块不区分代理域名解析所用服务器；resolveProxyDomainsVia=REMOTE 生成期明确报 UNSUPPORTED_DNS", XR),
         ),
         row(
             CapabilityCategory.DNS, "dns.detour_proxy", "DNS 查询经代理发出",
@@ -644,39 +650,132 @@ internal object EngineMatrix {
         return merge(caps, "DNS")
     }
 
+    /**
+     * 节点字段级特性引用：矩阵 [profileCapability] 与 EngineValidator 共用同一份判定来源，
+     * 避免“矩阵说支持、校验器说 error”的口径分叉。
+     */
+    internal data class ProfileFeatureRef(
+        val key: String,
+        val field: String,
+        val subject: String,
+        /** 按协议/字段组合细化判定；null 表示直接使用 [capability] 的矩阵项。 */
+        val override: ((KernelEngine) -> Capability)? = null,
+    ) {
+        fun capability(engine: KernelEngine): Capability =
+            override?.invoke(engine) ?: EngineMatrix.capability(engine, key)
+    }
+
+    private fun muxAppliesTo(engine: KernelEngine, type: String): Boolean = when (engine) {
+        KernelEngine.SING_BOX -> type in setOf(Protocols.SHADOWSOCKS, Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)
+        KernelEngine.MIHOMO -> type in Protocols.profileTypes
+        KernelEngine.XRAY -> type in setOf(Protocols.SHADOWSOCKS, Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)
+    }
+
+    internal fun profileFeatureRefs(profile: ProxyProfile): List<ProfileFeatureRef> {
+        val type = profile.type.trim().lowercase()
+        val refs = ArrayList<ProfileFeatureRef>()
+        fun add(key: String, field: String, subject: String, override: ((KernelEngine) -> Capability)? = null) {
+            refs += ProfileFeatureRef(key, field, subject, override)
+        }
+        val reality = profile.fieldBool(FieldKeys.REALITY) ||
+            profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true) ||
+            profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
+        if (reality) {
+            add("feature.reality", "fields.${FieldKeys.REALITY}", "REALITY")
+            if (profile.field("mldsa65Verify").isNotBlank()) {
+                add(
+                    "feature.reality_mlkem", "fields.mldsa65Verify", "REALITY 后量子（ML-DSA-65 证书验证）",
+                    override = { eng ->
+                        when (eng) {
+                            KernelEngine.XRAY -> ok("Xray REALITY 支持 mldsa65Verify（ML-DSA-65 证书签名验证）", XR)
+                            KernelEngine.SING_BOX -> no("sing-box 1.14.11 的 REALITY 选项没有 mldsa65Verify（ML-DSA-65 证书验证）", SB)
+                            KernelEngine.MIHOMO -> no("Mihomo v1.19.0 的 REALITY 选项只有 public-key/short-id，没有 mldsa65Verify（ML-DSA-65）", MH)
+                        }
+                    },
+                )
+            }
+        }
+        val encryption = profile.field(FieldKeys.ENCRYPTION).trim()
+        if (type == Protocols.VLESS && encryption.isNotEmpty() && !encryption.equals("none", ignoreCase = true)) {
+            add("feature.vless_encryption", "fields.${FieldKeys.ENCRYPTION}", "VLESS Encryption（$encryption）")
+        }
+        if (profile.field(FieldKeys.ECH_CONFIG).isNotBlank()) {
+            add("feature.ech", "fields.${FieldKeys.ECH_CONFIG}", "ECH")
+        }
+        if (profile.field(FieldKeys.CERT_PIN_SHA256).isNotBlank()) {
+            add("feature.cert_pin", "fields.${FieldKeys.CERT_PIN_SHA256}", "证书 pin")
+        }
+        val muxRaw = profile.field(FieldKeys.MUX).trim().lowercase()
+        if (muxRaw.isNotEmpty() && muxRaw !in setOf("none", "off", "false", "0")) {
+            add(
+                "feature.mux", "fields.${FieldKeys.MUX}", "mux",
+                override = { eng ->
+                    if (!muxAppliesTo(eng, type)) {
+                        no("${eng.wire} 的 ${Protocols.displayName(type)} 出站不支持 mux 设置", "")
+                    } else {
+                        EngineMatrix.capability(eng, "feature.mux")
+                    }
+                },
+            )
+        }
+        if (profile.fieldBool(FieldKeys.UDP_OVER_TCP)) {
+            add(
+                "feature.udp_over_tcp", "fields.${FieldKeys.UDP_OVER_TCP}", "UDP over TCP",
+                override = { eng ->
+                    val applicable = when (eng) {
+                        KernelEngine.SING_BOX -> type in setOf(Protocols.SHADOWSOCKS, Protocols.SOCKS, Protocols.NAIVE)
+                        KernelEngine.MIHOMO -> type == Protocols.SHADOWSOCKS
+                        KernelEngine.XRAY -> false
+                    }
+                    if (applicable) {
+                        EngineMatrix.capability(eng, "feature.udp_over_tcp")
+                    } else {
+                        no("${eng.wire} 的 ${Protocols.displayName(type)} 出站不支持 udp-over-tcp", "")
+                    }
+                },
+            )
+        }
+        if ((type == Protocols.HYSTERIA || type == Protocols.HYSTERIA2) &&
+            (profile.field(FieldKeys.SERVER_PORTS).isNotBlank() || profile.field(FieldKeys.HOP_INTERVAL).isNotBlank())
+        ) {
+            val field = if (profile.field(FieldKeys.SERVER_PORTS).isNotBlank()) {
+                "fields.${FieldKeys.SERVER_PORTS}"
+            } else {
+                "fields.${FieldKeys.HOP_INTERVAL}"
+            }
+            add("feature.hop_interval", field, "端口跳跃（serverPorts/hopInterval）")
+        }
+        if (type == Protocols.SHADOWSOCKS && profile.field(FieldKeys.PLUGIN).isNotBlank()) {
+            add("feature.ss_plugin", "fields.${FieldKeys.PLUGIN}", "Shadowsocks 插件「${profile.field(FieldKeys.PLUGIN).take(40)}」")
+        }
+        if (type == Protocols.HYSTERIA2 && profile.field(FieldKeys.OBFS).isNotBlank()) {
+            add("feature.hysteria2_obfs", "fields.${FieldKeys.OBFS}", "Hysteria2 obfs")
+        }
+        if (type == Protocols.SOCKS) {
+            val version = profile.field(FieldKeys.SOCKS_VERSION).trim().ifBlank { "5" }
+            if (version != "5") {
+                add(
+                    "protocol.socks", "fields.${FieldKeys.SOCKS_VERSION}", "socks 出站版本（当前 $version）",
+                    override = { eng ->
+                        if (eng == KernelEngine.SING_BOX && version in setOf("4", "4a")) {
+                            ok("", SB)
+                        } else {
+                            no("${eng.wire} 的 socks 出站仅支持 SOCKS5（当前 $version）", "")
+                        }
+                    },
+                )
+            }
+        }
+        return refs
+    }
+
     fun profileCapability(engine: KernelEngine, profile: ProxyProfile): Capability {
         val type = profile.type.trim().lowercase()
         val caps = ArrayList<Capability>()
         caps += protocolCapability(engine, type)
         val network = normalizeNetwork(profile.field(FieldKeys.NETWORK))
         if (network.isNotEmpty()) caps += transportCapability(engine, type, network)
-        val reality = profile.fieldBool(FieldKeys.REALITY) ||
-            profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true) ||
-            profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
-        if (reality) {
-            caps += capability(engine, "feature.reality")
-            if (profile.field("mldsa65Verify").isNotBlank()) caps += capability(engine, "feature.reality_mlkem")
-        }
-        val encryption = profile.field(FieldKeys.ENCRYPTION).trim()
-        if (type == Protocols.VLESS && encryption.isNotEmpty() && !encryption.equals("none", ignoreCase = true)) {
-            caps += capability(engine, "feature.vless_encryption")
-        }
-        if (profile.field(FieldKeys.ECH_CONFIG).isNotBlank()) caps += capability(engine, "feature.ech")
-        if (profile.field(FieldKeys.CERT_PIN_SHA256).isNotBlank()) caps += capability(engine, "feature.cert_pin")
-        val muxRaw = profile.field(FieldKeys.MUX).trim().lowercase()
-        if (muxRaw.isNotEmpty() && muxRaw !in setOf("none", "off", "false", "0")) caps += capability(engine, "feature.mux")
-        if (profile.fieldBool(FieldKeys.UDP_OVER_TCP)) caps += capability(engine, "feature.udp_over_tcp")
-        if ((type == Protocols.HYSTERIA || type == Protocols.HYSTERIA2) &&
-            (profile.field(FieldKeys.SERVER_PORTS).isNotBlank() || profile.field(FieldKeys.HOP_INTERVAL).isNotBlank())
-        ) {
-            caps += capability(engine, "feature.hop_interval")
-        }
-        if (type == Protocols.SHADOWSOCKS && profile.field(FieldKeys.PLUGIN).isNotBlank()) {
-            caps += capability(engine, "feature.ss_plugin")
-        }
-        if (type == Protocols.HYSTERIA2 && profile.field(FieldKeys.OBFS).isNotBlank()) {
-            caps += capability(engine, "feature.hysteria2_obfs")
-        }
+        for (ref in profileFeatureRefs(profile)) caps += ref.capability(engine)
         return merge(caps, "节点")
     }
 

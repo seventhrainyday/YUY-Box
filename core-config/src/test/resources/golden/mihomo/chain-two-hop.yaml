@@ -15,6 +15,9 @@ dns:
   enhanced-mode: "redir-host"
   nameserver:
     - "https://1.1.1.1:443/dns-query#c_chainmain_1"
+  direct-nameserver:
+    - "udp://223.5.5.5:53"
+  direct-nameserver-follow-policy: true
   proxy-server-nameserver:
     - "udp://223.5.5.5:53"
   default-nameserver:
@@ -67,6 +70,13 @@ rules:
   - "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
   - "IP-CIDR6,fc00::/18,REJECT,no-resolve"
   - "IP-CIDR6,2001:2::/48,REJECT,no-resolve"
+  - "DOMAIN-SUFFIX,lan,DIRECT"
+  - "DOMAIN-SUFFIX,local,DIRECT"
+  - "DOMAIN-SUFFIX,home.arpa,DIRECT"
+  - "DOMAIN-SUFFIX,internal,DIRECT"
+  - "DOMAIN-SUFFIX,localhost,DIRECT"
+  - "DOMAIN-SUFFIX,example.com,c_chainmain_1"
+  - "IP-CIDR,203.0.113.0/24,DIRECT"
   - "IP-CIDR,0.0.0.0/8,DIRECT,no-resolve"
   - "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
   - "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
@@ -84,8 +94,6 @@ rules:
   - "IP-CIDR6,fc00::/7,DIRECT,no-resolve"
   - "IP-CIDR6,fe80::/10,DIRECT,no-resolve"
   - "IP-CIDR6,ff00::/8,DIRECT,no-resolve"
-  - "DOMAIN-SUFFIX,example.com,c_chainmain_1"
-  - "IP-CIDR,203.0.113.0/24,DIRECT"
   - "MATCH,c_chainmain_1"
 tun:
   enable: true

@@ -19,6 +19,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -89,6 +90,23 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
                     ui.configWarnings.joinToString("\n") { it.message },
                     tone = BannerTone.WARN,
                 )
+            }
+        }
+        // 25：界面设置与运行中会话分叉时明确提示「待重连生效」，不能假装新设置已经生效。
+        if (!ui.pendingRestartNotice.isNullOrBlank()) {
+            item(key = "pending-restart") {
+                InfoBanner(ui.pendingRestartNotice!!, tone = BannerTone.WARN)
+            }
+        }
+        // 1.0.16 #34：通知权限关闭/通知渠道禁用时健康告警的替代提示（不静默丢失）。
+        ui.healthAlertBanner?.takeIf { it.isNotBlank() }?.let { banner ->
+            item(key = "health-alert") {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    InfoBanner(banner, tone = BannerTone.WARN)
+                    TextButton(onClick = { viewModel.dismissHealthAlertBanner() }) {
+                        Text(tr("知道了", "Dismiss"), style = MaterialTheme.typography.labelLarge)
+                    }
+                }
             }
         }
         item(key = "hero") { StatusHeroCard(ui, viewModel, selected, selectedChain, profilesById) }

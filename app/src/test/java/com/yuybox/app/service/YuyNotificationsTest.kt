@@ -418,4 +418,118 @@ class YuyNotificationsTest {
         assertEquals(YuyNotifications.HealthAlertDelivery(posted = false, attempts = 2), failed)
         assertEquals(2, failingCalls)
     }
+
+    @Test
+    fun deliverHealthAlertFallsBackToInAppBannerWhenNotificationsDisabled() = runBlocking {
+        // 1.0.16 #34：通知权限关闭/渠道禁用时不得重试、不得返回 posted=true；
+        // 返回 fallback=IN_APP_BANNER，由调用方写 ServiceState.healthAlertBanner 显示应用内横幅。
+        var calls = 0
+        val delivery = YuyNotifications.deliverHealthAlert(
+            post = {
+                calls += 1
+                true
+            },
+            retryDelayMs = 1L,
+            notificationsEnabled = { false },
+        )
+        assertEquals(
+            YuyNotifications.HealthAlertDelivery(
+                posted = false,
+                attempts = 0,
+                fallback = YuyNotifications.HealthAlertFallback.IN_APP_BANNER,
+            ),
+            delivery,
+        )
+        assertEquals("通知权限关闭时不应调用 post", 0, calls)
+
+        // 权限正常时行为不变：走 post，fallback=NONE。
+        val normal = YuyNotifications.deliverHealthAlert(
+            post = { true },
+            retryDelayMs = 1L,
+            notificationsEnabled = { true },
+        )
+        assertEquals(YuyNotifications.HealthAlertDelivery(posted = true, attempts = 1), normal)
+    }
+
+    @Test
+    fun healthAlertBannerTextContainsTitleAndMessage() {
+        val zh = YuyNotifications.healthAlertBannerText("节点健康检查（自动切换）", "已切换到节点 B", true)
+        assertTrue(zh.contains("节点健康检查（自动切换）"))
+        assertTrue(zh.contains("已切换到节点 B"))
+        val en = YuyNotifications.healthAlertBannerText("Node health check", "Switched to node B", false)
+        assertTrue(en.contains("Node health check: Switched to node B"))
+    }
+
+    // ===================== 1.0.16 #33 通知文案/投递前检查/ID 覆盖 =====================
+
+    @Test
+    fun failureNotificationContentIsLocalizedAndSanitized() {
+        val zh = YuyNotifications.buildFailureNotificationContent("引擎启动失败：配置校验失败", isChinese = true)
+        assertTrue(zh.title.contains("连接失败"))
+        assertEquals("引擎启动失败：配置校验失败", zh.text)
+        assertEquals("重试连接", zh.retryLabel)
+        assertEquals("连接失败（解锁查看详情）", zh.publicText)
+        // 锁屏脱敏文案不含节点/详情。
+        assertFalse(zh.publicText.contains("配置校验失败"))
+
+        val en = YuyNotifications.buildFailureNotificationContent("engine start failed", isChinese = false)
+        assertTrue(en.title.contains("connection failed"))
+        assertEquals("Retry connection", en.retryLabel)
+        assertEquals("Connection failed (unlock for details)", en.publicText)
+
+        // 空消息也给可读兜底，不出现空白通知。
+        val blank = YuyNotifications.buildFailureNotificationContent("   ", isChinese = true)
+        assertTrue(blank.text.isNotBlank())
+        // 超长消息截断（不把整段日志塞进通知）。
+        val long = YuyNotifications.buildFailureNotificationContent("x".repeat(2000), isChinese = true)
+        assertEquals(800, long.text.length)
+    }
+
+    @Test
+    fun alertDeliveryBlockerChecksPermissionAndChannelBeforePosting() {
+        assertEquals(
+            YuyNotifications.AlertDeliveryBlocker.NOTIFICATIONS_DISABLED,
+            YuyNotifications.alertDeliveryBlocker(
+                notificationsEnabled = false, channelExists = true, channelImportance = 3,
+            ),
+        )
+        assertEquals(
+            YuyNotifications.AlertDeliveryBlocker.CHANNEL_BLOCKED,
+            YuyNotifications.alertDeliveryBlocker(
+                notificationsEnabled = true, channelExists = true,
+                channelImportance = android.app.NotificationManager.IMPORTANCE_NONE,
+            ),
+        )
+        // 渠道尚未创建不算阻断（post 失败仍会返回 false 由调用方 WARN/横幅兜底）。
+        assertEquals(
+            YuyNotifications.AlertDeliveryBlocker.NONE,
+            YuyNotifications.alertDeliveryBlocker(
+                notificationsEnabled = true, channelExists = false, channelImportance = 0,
+            ),
+        )
+        assertEquals(
+            YuyNotifications.AlertDeliveryBlocker.NONE,
+            YuyNotifications.alertDeliveryBlocker(
+                notificationsEnabled = true, channelExists = true, channelImportance = 3,
+            ),
+        )
+        // 被阻断时有可读原因（写 WARN 日志，不静默）；NONE 无原因。
+        assertNull(YuyNotifications.alertBlockerReason(YuyNotifications.AlertDeliveryBlocker.NONE, true))
+        assertTrue(
+            YuyNotifications.alertBlockerReason(YuyNotifications.AlertDeliveryBlocker.NOTIFICATIONS_DISABLED, true)!!
+                .contains("通知权限"),
+        )
+        assertTrue(
+            YuyNotifications.alertBlockerReason(YuyNotifications.AlertDeliveryBlocker.CHANNEL_BLOCKED, false)!!
+                .contains(YuyNotifications.CHANNEL_MISC),
+        )
+    }
+
+    @Test
+    fun healthAlertUsesFixedIdSoNewAlertsOverwritePrevious() {
+        // 同 ID 覆盖：健康提示固定 ID（与常驻状态通知/失败通知互不覆盖）。
+        assertEquals(YuyNotifications.NOTIFICATION_ID + 2, YuyNotifications.HEALTH_ALERT_NOTIFICATION_ID)
+        assertTrue(YuyNotifications.HEALTH_ALERT_NOTIFICATION_ID != YuyNotifications.NOTIFICATION_ID)
+        assertTrue(YuyNotifications.HEALTH_ALERT_NOTIFICATION_ID != YuyNotifications.NOTIFICATION_ID + 1)
+    }
 }

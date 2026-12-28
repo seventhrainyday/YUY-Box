@@ -1,10 +1,13 @@
 package com.yuybox.app.ui.state
 
 import android.app.Application
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.yuybox.app.BuildConfig
@@ -54,6 +57,7 @@ import com.yuybox.core.config.ConfigMessage
 import com.yuybox.core.config.ConfigPlatform
 import com.yuybox.core.config.ConfigRedactor
 import com.yuybox.core.config.ConfigRequest
+import com.yuybox.core.config.EngineCapabilities
 import com.yuybox.core.config.EngineConfigResult
 import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.EngineSelection
@@ -71,6 +75,7 @@ import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.MIHOMO_VERSION
 import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.PerAppVpnMode
+import com.yuybox.core.model.ProfileImportDedupe
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
@@ -78,8 +83,10 @@ import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.RuleValues
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.SubscriptionDedupe
 import com.yuybox.core.model.XRAY_VERSION
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -122,6 +129,9 @@ data class ImportReport(
 )
 
 data class TestProgress(val label: String, val done: Int, val total: Int)
+
+/** 单条规则保存前预检结果（引擎 + EngineValidator 的 error/warning 混合列表）。 */
+data class RulePreflightResult(val engine: KernelEngine, val messages: List<ConfigMessage>)
 
 data class ConfigPreviewState(
     val loading: Boolean = false,
@@ -201,6 +211,8 @@ data class UiState(
     val serviceStatus: ConnectionStatus = ConnectionStatus.STOPPED,
     val serviceError: String? = null,
     val serviceWarnings: List<String> = emptyList(),
+    /** 1.0.16 #34：通知权限关闭时健康告警的替代提示（主页应用内横幅）；null=无。 */
+    val healthAlertBanner: String? = null,
     val outboundDelays: Map<String, DelayInfo> = emptyMap(),
     val groupsState: Map<String, GroupView> = emptyMap(),
     val outboundTraffic: Map<String, OutboundTraffic> = emptyMap(),
@@ -222,6 +234,8 @@ data class UiState(
     val actionMessage: String? = null,
     val configErrors: List<ConfigMessage> = emptyList(),
     val configWarnings: List<ConfigMessage> = emptyList(),
+    /** 25：界面设置与运行中会话分叉（新配置已提交但服务尚未确认 applied）时显示「待重连生效」。 */
+    val pendingRestartNotice: String? = null,
     val selectedScreen: AppScreen = AppScreen.DASHBOARD,
     val importReport: ImportReport? = null,
     val testProgress: TestProgress? = null,
@@ -236,6 +250,8 @@ data class UiState(
     val about: AboutInfo? = null,
     /** 等待用户确认的深链接动作（toggle/on/off/import/subscription/profile）。 */
     val pendingDeepLink: DeepLinkAction? = null,
+    /** 不支持规则降级三选一弹窗（跳过本次 / 自动禁用 / 取消阻断）。 */
+    val ruleDegradePrompt: RuleDegradePrompt? = null,
 )
 
 /**
@@ -274,9 +290,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // 状态收集 lambda（status STOPPED），若此处尚未初始化，`lastReloadHash = null` 会通过 setter
     // 访问未初始化的 reloadHashes 导致启动 NPE（v1.0.2 闪退根因）。
     private val reloadHashes = ReloadHashTracker()
+    /** 用户选择「跳过不支持的规则（本次）」的规则 id；规则被编辑/增删/启停后清空重算。 */
+    private var skippedRuleIds: Set<String> = emptySet()
 
     private val _vpnConsent = Channel<Intent>(Channel.BUFFERED)
     val vpnConsentRequests: Flow<Intent> = _vpnConsent.receiveAsFlow()
+
+    /** 1.0.16 首次连接时运行时申请通知权限（Android 13+ POST_NOTIFICATIONS）。 */
+    private val _notificationPermissionRequests = Channel<Unit>(Channel.BUFFERED)
+    val notificationPermissionRequests: Flow<Unit> = _notificationPermissionRequests.receiveAsFlow()
+    private var notificationPermissionRequested = false
 
     private val _backupExports = Channel<BackupExport>(Channel.BUFFERED)
     val backupExports: Flow<BackupExport> = _backupExports.receiveAsFlow()
@@ -319,6 +342,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         collectData()
+        // 旧版规则 payload 是明文 JSON：启动后一次性迁移为密文（不升 Room schema；失败跳过不丢规则）。
+        viewModelScope.launch {
+            val migrated = runCatching { repository.migratePlaintextRulePayloads() }.getOrDefault(0)
+            if (migrated > 0) {
+                PersistentLog.append("INFO", "[RULE] migrated $migrated legacy plaintext rule payload(s) to encrypted storage")
+            }
+        }
         collectServiceState()
         collectSettings()
         collectDelayResults()
@@ -354,8 +384,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (status == ConnectionStatus.FAILED || status == ConnectionStatus.STOPPED) {
                     userWantsConnected = false
                     lastReloadHash = null
+                    reloadHashes.clearCandidate()
                     // 失败/阻断/停止都必须退出 busy，绝不能永久转圈；错误通过 serviceError/actionError 显示。
-                    _ui.update { it.copy(busy = false) }
+                    _ui.update { it.copy(busy = false, pendingRestartNotice = null) }
                 }
             }
         }
@@ -366,8 +397,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!e.isNullOrBlank()) lastReloadHash = null
             }
         }
+        // 23：只把服务确认回写的 applied hash 记为已应用；确认后清「待重连生效」提示。
+        viewModelScope.launch {
+            ServiceState.appliedConfigHash.collect { applied ->
+                if (!applied.isNullOrBlank()) {
+                    reloadHashes.onServiceApplied(applied)
+                    _ui.update { it.copy(pendingRestartNotice = null) }
+                }
+            }
+        }
         viewModelScope.launch {
             ServiceState.warnings.collect { w -> _ui.update { it.copy(serviceWarnings = w) } }
+        }
+        viewModelScope.launch {
+            ServiceState.healthAlertBanner.collect { banner ->
+                _ui.update { it.copy(healthAlertBanner = banner) }
+            }
         }
         viewModelScope.launch {
             ServiceState.outboundDelays.collect { d -> _ui.update { it.copy(outboundDelays = d) } }
@@ -467,6 +512,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(actionError = null) }
     }
 
+    /** 1.0.16 #34：关闭主页的健康告警应用内横幅（同时清 ServiceState，避免重新进入又出现）。 */
+    fun dismissHealthAlertBanner() {
+        ServiceState.healthAlertBanner.value = null
+        _ui.update { it.copy(healthAlertBanner = null) }
+    }
+
     fun clearActionMessage() {
         _ui.update { it.copy(actionMessage = null) }
     }
@@ -523,25 +574,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connect() {
         if (ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING) return
+        maybeRequestNotificationPermission()
         connectionJob?.cancel()
         userWantsConnected = true
         connectionJob = viewModelScope.launch {
             connectionMutex.withLock {
                 _ui.update { it.copy(busy = true, actionError = null, configErrors = emptyList()) }
-                val outcome = ConnectionManager.build(app)
+                val outcome = ConnectionManager.build(app, skippedRuleIds = skippedRuleIds)
                 if (!userWantsConnected) {
                     _ui.update { it.copy(busy = false) }
                     return@withLock
                 }
                 when (outcome) {
                     is ConnectionManager.BuildOutcome.Failure -> {
-                        userWantsConnected = false
-                        _ui.update {
-                            it.copy(
-                                busy = false,
-                                configErrors = outcome.errors,
-                                actionError = summarize(outcome.errors),
-                            )
+                        val degrade = ruleDegradeItems(outcome.errors)
+                        if (degrade != null) {
+                            // fail-closed：不生成/应用配置，弹出三选一由用户决定跳过、自动禁用或取消。
+                            _ui.update {
+                                it.copy(
+                                    busy = false,
+                                    configErrors = outcome.errors,
+                                    ruleDegradePrompt = RuleDegradePrompt(degrade, retryConnect = true),
+                                )
+                            }
+                        } else {
+                            userWantsConnected = false
+                            _ui.update {
+                                it.copy(
+                                    busy = false,
+                                    configErrors = outcome.errors,
+                                    actionError = summarize(outcome.errors),
+                                )
+                            }
                         }
                     }
                     is ConnectionManager.BuildOutcome.Success -> {
@@ -616,14 +680,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * 1.0.16 通知权限运行时申请（首次连接）：
+     * Android 13+ 未授予 POST_NOTIFICATIONS 时，首次连接请求一次（同一进程只问一次，不反复打扰）；
+     * 拒绝后连接仍继续，只是健康/失败告警改为应用内横幅（ServiceState.healthAlertBanner）。
+     */
+    private fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (notificationPermissionRequested) return
+        val granted = ContextCompat.checkSelfPermission(app, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) return
+        notificationPermissionRequested = true
+        _notificationPermissionRequests.trySend(Unit)
+    }
+
+    /** 1.0.16 通知权限申请结果：未授予时明确提示（不静默），并记录日志。 */
+    fun onNotificationPermissionResult(granted: Boolean) {
+        PersistentLog.append(
+            "INFO",
+            "[NOTIFY] runtime notification permission result: granted=$granted",
+        )
+        if (!granted) {
+            note("未授予通知权限：健康检查/故障转移等提醒不会出现在通知栏，改为主页应用内横幅提示（可在系统设置中开启通知）。")
+        }
+    }
+
     fun disconnect() {
         lastReloadHash = null
+        reloadHashes.clearCandidate()
         reloadJob?.cancel()
         userWantsConnected = false
         connectionJob?.cancel()
         pendingOutcome = null
         ConnectionManager.stopService(app)
-        _ui.update { it.copy(busy = false) }
+        _ui.update { it.copy(busy = false, pendingRestartNotice = null) }
     }
 
     private var reloadJob: Job? = null
@@ -651,16 +742,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             connectionMutex.withLock {
                 val current = ServiceState.status.value
                 if (current != ConnectionStatus.STARTED && current != ConnectionStatus.STARTING) return@withLock
-                when (val outcome = ConnectionManager.build(app)) {
+                when (val outcome = ConnectionManager.build(app, skippedRuleIds = skippedRuleIds)) {
                     is ConnectionManager.BuildOutcome.Failure -> {
                         lastReloadHash = null
-                        _ui.update {
-                            it.copy(
-                                configErrors = outcome.errors,
-                                configWarnings = emptyList(),
-                                actionError = "配置未生效，当前连接保持不变：${summarize(outcome.errors)}",
-                                busy = false,
-                            )
+                        reloadHashes.clearCandidate()
+                        val degrade = ruleDegradeItems(outcome.errors)
+                        if (degrade != null) {
+                            // 运行中切内核/reload：保持旧连接不动（fail-closed），弹三选一。
+                            _ui.update {
+                                it.copy(
+                                    configErrors = outcome.errors,
+                                    configWarnings = emptyList(),
+                                    actionError = "配置未生效，当前连接保持不变：存在当前内核不支持的规则",
+                                    ruleDegradePrompt = RuleDegradePrompt(degrade, retryConnect = false),
+                                    busy = false,
+                                )
+                            }
+                        } else {
+                            _ui.update {
+                                it.copy(
+                                    configErrors = outcome.errors,
+                                    configWarnings = emptyList(),
+                                    actionError = "配置未生效，当前连接保持不变：${summarize(outcome.errors)}",
+                                    busy = false,
+                                )
+                            }
                         }
                     }
                     is ConnectionManager.BuildOutcome.Success -> {
@@ -671,7 +777,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val effectiveSettingsForHash = outcome.effectiveIpv6Mode?.let { mode ->
                             runCatching { outcome.settings.copy(ipv6Mode = com.yuybox.core.model.Ipv6Mode.valueOf(mode)) }.getOrNull()
                         } ?: outcome.settings
-                        val tunFingerprint = com.yuybox.app.engine.TunFingerprint.of(outcome.engine, effectiveSettingsForHash)
+                        // Xray 翻译出的 VpnService disallowed 包名同样影响 TUN 参数，必须纳入指纹（否则规则变化被幂等跳过）。
+                        val xrayPkgs = outcome.xrayDisallowedPackages.filter { it.isNotBlank() }
+                        val hashSettings = if (xrayPkgs.isEmpty()) {
+                            effectiveSettingsForHash
+                        } else if (effectiveSettingsForHash.perAppVpnEnabled &&
+                            effectiveSettingsForHash.perAppVpnMode == PerAppVpnMode.ALLOWLIST
+                        ) {
+                            effectiveSettingsForHash
+                        } else {
+                            effectiveSettingsForHash.copy(
+                                perAppVpnEnabled = true,
+                                perAppVpnMode = PerAppVpnMode.DENYLIST,
+                                perAppVpnPackages = (effectiveSettingsForHash.perAppVpnPackages + xrayPkgs).distinct(),
+                            )
+                        }
+                        val tunFingerprint = com.yuybox.app.engine.TunFingerprint.of(outcome.engine, hashSettings)
                         val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson, tunFingerprint)
                         if (hash == lastReloadHash) {
                             _ui.update { it.copy(configWarnings = outcome.warnings) }
@@ -698,10 +819,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             return@withLock
                         }
                         ConnectionManager.startService(app, outcome, reload = true)
-                        // 先记录候选 hash；服务 reload 失败会写入 serviceError，收集器会清空它，
-                        // 保证失败后同样的配置可以重试（成功才视为已应用）。
-                        lastReloadHash = hash
-                        _ui.update { it.copy(configWarnings = outcome.warnings) }
+                        // 23：发送 reload 只记候选 hash；只有服务回写 applied hash/generation 后才算已应用。
+                        // 发送失败/超时（服务未确认）清候选，保证同一配置可重试；界面明确显示「待重连生效」。
+                        reloadHashes.markCandidate(hash)
+                        _ui.update {
+                            it.copy(
+                                configWarnings = outcome.warnings,
+                                pendingRestartNotice = "新配置已提交，等待服务确认生效（待重连生效）",
+                            )
+                        }
                     }
                 }
             }
@@ -712,7 +838,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val profiles = repository.snapshotProfiles()
             val profile = profiles.firstOrNull { it.id == id }
-            val chainGroup = repository.snapshotGroups().firstOrNull { it.id == id && it.type == GroupType.CHAIN }
+            val targetGroup = repository.snapshotGroups().firstOrNull { it.id == id }
+            val chainGroup = targetGroup?.takeIf { it.type == GroupType.CHAIN }
+            // 保存选中前做引用校验：必须是真实存在的节点/分组（否则生成期 NO_ACTIVE_PROFILE），
+            // 文件夹分组不能作为出站，也不能写进 selectedProfileId。
+            if (profile == null && targetGroup == null) {
+                fail("选中的节点/分组不存在（可能已被删除），未更改当前选中")
+                return@launch
+            }
+            if (targetGroup != null && targetGroup.type == GroupType.FOLDER) {
+                fail("文件夹分组不能作为出站，请选择具体节点、选择组或链式组")
+                return@launch
+            }
             val settings = settingsRepository.current()
             settingsRepository.update { it.copy(selectedProfileId = id) }
             if (chainGroup != null) {
@@ -720,10 +857,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 reloadIfConnected()
                 return@launch
             }
+            if (targetGroup != null) {
+                // 直接选中 selector / urltest 组（三核一致支持）：最终出站就是该组出站。
+                note("已设为当前分组：${targetGroup.name}")
+                reloadIfConnected()
+                return@launch
+            }
+            // 组内节点：把默认成员持久化到组上（三内核生成器据此排首位/作默认项），reload/重启后选中不漂移。
+            val groupId = profile?.groupId
+            if (groupId != null) {
+                val ownerGroup = repository.snapshotGroups().firstOrNull { it.id == groupId }
+                if (ownerGroup != null && ownerGroup.type != GroupType.FOLDER && ownerGroup.type != GroupType.CHAIN &&
+                    ownerGroup.defaultMemberId != id
+                ) {
+                    repository.saveGroup(ownerGroup.copy(defaultMemberId = id))
+                }
+            }
             // 同组选节点：若运行中的该分组是选择组（selector），直接通过内核 selectOutbound 切换，
             // 不重建隧道；其他情况才 reload。tag 必须使用生成器输出（groupTags/profileTags），不再手拼 g_/p_。
             // 若目标节点的内核覆盖变化导致内核切换，则必须走 reload（由服务完成引擎切换）。
-            val groupId = profile?.groupId
             val desiredEngine = if (profile != null) {
                 EngineSelection.forProfile(profile, settings)
             } else {
@@ -741,16 +893,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (groupTag != null && profileTag != null && active != null && active.selectable) {
                         val error = EngineCommands.selectOutbound(groupTag, profileTag)
                         if (error == null) {
-                            if (ServiceState.engine.value == KernelEngine.MIHOMO) {
-                                note("已在分组内切换节点（Mihomo 的 store-selected=false：reload/重启后组内手动选择会回到配置顺序首节点）")
-                            } else {
-                                note("已在分组内切换节点")
-                            }
+                            // 组内切换成功：同步 ServiceState 与 active meta（selectedMemberTag），
+                            // 且组上 defaultMemberId 已更新，reload 后按同一成员生成，不漂移。
+                            ConnectionManager.syncGroupSelection(
+                                app = app,
+                                groupId = groupId,
+                                groupName = group.name,
+                                profileName = profile?.name ?: "",
+                                groupTag = groupTag,
+                                profileTag = profileTag,
+                            )
+                            note("已在分组内切换节点")
                             return@launch
                         }
-                        if (ServiceState.engine.value == KernelEngine.MIHOMO) {
-                            note("内核内切换分组节点失败，已改为重载配置（Mihomo 的 store-selected=false：reload/重启后组内手动选择会回到配置顺序首节点）：$error")
-                        }
+                        note("内核内切换分组节点失败，已改为重载配置：$error")
                     }
                 }
             }
@@ -769,6 +925,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val existing = snapshot.firstOrNull { it.id == profile.id && it.id.isNotBlank() }
             val cleanName = profile.name.trim().ifBlank { profile.server.trim().ifBlank { "未命名节点" } }
             val server = profile.server.trim()
+            // 保存前引用校验：链式代理目标/所属分组必须存在（否则生成期报错整条连接不可用）。
+            val detourId = profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
+            if (detourId != null && detourId != profile.id && snapshot.none { it.id == detourId }) {
+                fail("链式代理目标节点不存在，请重新选择或清除「先经由」设置")
+                return@launch
+            }
+            val ownerGroupId = profile.groupId?.trim()?.takeIf { it.isNotEmpty() }
+            if (ownerGroupId != null && repository.snapshotGroups().none { it.id == ownerGroupId }) {
+                fail("所属分组不存在，请重新选择分组或设为未分组")
+                return@launch
+            }
             if (existing == null) {
                 val id = UUID.randomUUID().toString()
                 val created = profile.copy(
@@ -912,15 +1079,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteGroup(id: String) {
         viewModelScope.launch {
-            val wasSelectedChain = _ui.value.settings.selectedProfileId == id &&
-                repository.snapshotGroups().firstOrNull { it.id == id }?.type == GroupType.CHAIN
+            val wasSelectedGroup = _ui.value.settings.selectedProfileId == id
             repository.deleteGroup(id)
-            if (wasSelectedChain) {
+            if (wasSelectedGroup) {
                 settingsRepository.update { settings ->
                     if (settings.selectedProfileId == id) settings.copy(selectedProfileId = null) else settings
                 }
             }
-            note("分组已删除；组内节点已移到未分组，相关规则改为指向当前节点")
+            val cleanupReports = repository.lastReferenceReport()
+            if (cleanupReports.isEmpty()) {
+                note("分组已删除；组内节点已移到未分组，相关规则改为指向当前节点")
+            } else {
+                note("分组已删除；组内节点已移到未分组，相关引用已清理：${cleanupReports.joinToString("；")}")
+            }
             reloadIfConnected()
         }
     }
@@ -1006,27 +1177,122 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ======================= 路由规则 =======================
+    /** 把 build 失败归类为「不支持规则」降级候选；含其它阻断错误时返回 null（不提供降级）。 */
+    private suspend fun ruleDegradeItems(errors: List<ConfigMessage>): List<RuleDegradePolicy.Item>? =
+        RuleDegradePolicy.candidates(errors, repository.snapshotRules())
+
+    /** 三选一 · 跳过不支持的规则（仅本次，不落库）：把规则 id 排除出本次 build 后重试。 */
+    fun skipUnsupportedRulesOnce() {
+        val prompt = _ui.value.ruleDegradePrompt ?: return
+        skippedRuleIds = skippedRuleIds + prompt.items.map { it.ruleId }
+        _ui.update {
+            it.copy(
+                ruleDegradePrompt = null,
+                actionMessage = "已跳过 ${prompt.items.size} 条不支持的规则（仅本次生效，未修改存储）",
+            )
+        }
+        retryAfterRuleDegrade(prompt.retryConnect)
+    }
+
+    /** 三选一 · 自动禁用这些规则（落库 enabled=false）后重试。 */
+    fun disableUnsupportedRules() {
+        val prompt = _ui.value.ruleDegradePrompt ?: return
+        viewModelScope.launch {
+            val ids = prompt.items.map { it.ruleId }.toSet()
+            val rules = repository.snapshotRules().filter { it.id in ids }
+            rules.forEach { repository.saveRule(it.copy(enabled = false)) }
+            skippedRuleIds = skippedRuleIds - ids
+            _ui.update { it.copy(ruleDegradePrompt = null) }
+            note("已自动禁用 ${rules.size} 条当前内核不支持的规则")
+            retryAfterRuleDegrade(prompt.retryConnect)
+        }
+    }
+
+    /** 三选一 · 取消：保持 fail-closed（不生成/不应用新配置）。 */
+    fun cancelRuleDegrade() {
+        _ui.update { it.copy(ruleDegradePrompt = null) }
+        userWantsConnected = false
+        note("已取消：保持 fail-closed，未应用新配置")
+    }
+
+    private fun retryAfterRuleDegrade(fromConnect: Boolean) {
+        if (fromConnect) connect() else reloadIfConnected()
+    }
+
+    /**
+     * 规则编辑器保存前的单规则预检：按连接时会用的同一内核/同一 EngineValidator 规则校验口径执行。
+     */
+    fun preflightRule(rule: RouteRule): RulePreflightResult {
+        val state = _ui.value
+        val settings = state.settings
+        val engine = EngineSelection.resolve(
+            ConfigRequest(
+                profiles = state.profiles,
+                groups = state.groups,
+                rules = emptyList(),
+                selectedProfileId = settings.selectedProfileId,
+                settings = settings,
+            ),
+        )
+        val messages = EngineCapabilities.rulePreflight(
+            engine = engine,
+            rule = rule,
+            profiles = state.profiles,
+            groups = state.groups,
+            settings = settings,
+            availableRuleSets = app.ruleSetUpdater.cachedTags(),
+            geoDataAvailable = state.geodataStatus.state == GeoDataState.READY,
+        )
+        return RulePreflightResult(engine, messages)
+    }
+
     fun saveRule(rule: RouteRule) {
         viewModelScope.launch {
+            skippedRuleIds = emptySet()
+            // 保存前引用校验：节点/分组出站必须存在；未知出站拒绝保存（避免生成期悬空）。
+            val ref = rule.outbound.trim()
+            when {
+                OutboundRefs.isProfile(ref) -> {
+                    if (repository.snapshotProfiles().none { it.id == OutboundRefs.profileId(ref) }) {
+                        fail("规则引用的节点不存在，请重新选择出站")
+                        return@launch
+                    }
+                }
+                OutboundRefs.isGroup(ref) -> {
+                    if (repository.snapshotGroups().none { it.id == OutboundRefs.groupId(ref) }) {
+                        fail("规则引用的分组不存在，请重新选择出站")
+                        return@launch
+                    }
+                }
+                ref == OutboundRefs.DIRECT || ref == OutboundRefs.BLOCK || ref == OutboundRefs.DNS ||
+                    ref == OutboundRefs.PROXY -> Unit
+                else -> {
+                    fail("规则出站无效，请重新选择出站")
+                    return@launch
+                }
+            }
             val all = repository.snapshotRules()
             val existing = all.firstOrNull { it.id == rule.id && it.id.isNotBlank() }
             val toSave = if (existing == null) {
                 rule.copy(
                     id = UUID.randomUUID().toString(),
-                    sortOrder = (all.maxOfOrNull { it.sortOrder } ?: -1) + 1,
-                    value = rule.value.trim(),
+                    // 新规则默认插入列表顶部：PACKAGE/UID 等按应用规则若追加到域名/GEOSITE
+                    // 规则后面会被提前截胡，用户会误以为规则无效。需要时可在列表里拖拽/上下移调整。
+                    sortOrder = (all.minOfOrNull { it.sortOrder } ?: 1) - 1,
+                    value = RuleValues.normalize(rule.type, rule.value),
                 )
             } else {
-                rule.copy(sortOrder = existing.sortOrder, value = rule.value.trim())
+                rule.copy(sortOrder = existing.sortOrder, value = RuleValues.normalize(rule.type, rule.value))
             }
             repository.saveRule(toSave)
-            note("规则已保存")
+            note(if (existing == null) "规则已保存（默认插入列表顶部，可拖拽调整顺序）" else "规则已保存")
             reloadIfConnected()
         }
     }
 
     fun deleteRule(id: String) {
         viewModelScope.launch {
+            skippedRuleIds = emptySet()
             repository.deleteRules(setOf(id))
             reloadIfConnected()
         }
@@ -1034,6 +1300,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setRuleEnabled(rule: RouteRule, enabled: Boolean) {
         viewModelScope.launch {
+            skippedRuleIds = emptySet()
             repository.saveRule(rule.copy(enabled = enabled))
             reloadIfConnected()
         }
@@ -1041,6 +1308,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun moveRule(id: String, up: Boolean) {
         viewModelScope.launch {
+            skippedRuleIds = emptySet()
             val ordered = repository.snapshotRules().sortedWith(compareBy({ it.sortOrder }, { it.id })).toMutableList()
             val index = ordered.indexOfFirst { it.id == id }
             if (index < 0) return@launch
@@ -1049,6 +1317,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val item = ordered.removeAt(index)
             ordered.add(target, item)
             repository.reorderRules(ordered.map { it.id })
+            reloadIfConnected()
+        }
+    }
+
+    /** 拖拽排序：order 为完整规则 id 顺序（payload 与索引列一起写回）。 */
+    fun reorderRules(orderedIds: List<String>) {
+        viewModelScope.launch {
+            repository.reorderRules(orderedIds)
             reloadIfConnected()
         }
     }
@@ -1097,9 +1373,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ======================= 设置 =======================
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch {
-            val before = settingsRepository.current()
-            val after = transform(before)
-            settingsRepository.update { after }
+            // 24：transform 在 DataStore edit 内对最新值执行并返回 (before, after)；
+            // 禁止先 current() 再整对象写回（并发连改/通知切模式/健康检查会互相覆盖回滚）。
+            val (before, after) = settingsRepository.update { transform(it) }
             if (before.subscriptionAutoUpdate != after.subscriptionAutoUpdate ||
                 before.subscriptionIntervalHours != after.subscriptionIntervalHours
             ) {
@@ -1244,23 +1520,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            val imported = result.profiles.map { it.copy(source = ProfileSource.MANUAL, subscriptionId = null) }
-            repository.insertProfiles(imported)
-            if (_ui.value.settings.selectedProfileId == null) {
+            val importedRaw = result.profiles.map { it.copy(source = ProfileSource.MANUAL, subscriptionId = null) }
+            // 导入去重：与库中或本批重复的连接参数（协议/服务器/端口/全部 fields）跳过并明确报告，
+            // 不重复写入第二条一样的节点（本地已有节点不会被改名/覆盖）。
+            val (imported, duplicateCount) = ProfileImportDedupe.filter(repository.snapshotProfiles(), importedRaw)
+            if (imported.isNotEmpty()) repository.insertProfiles(imported)
+            if (imported.isNotEmpty() && _ui.value.settings.selectedProfileId == null) {
                 settingsRepository.update { it.copy(selectedProfileId = imported.first().id) }
             }
+            val dedupeDetail = if (duplicateCount > 0) "有 $duplicateCount 个节点与现有节点连接参数相同（重复），已跳过。" else ""
             _ui.update {
                 it.copy(
                     importReport = ImportReport(
-                        title = if (issues.isEmpty()) "导入完成" else "部分导入完成",
+                        title = if (issues.isEmpty() && duplicateCount == 0) "导入完成" else if (imported.isEmpty()) "导入完成（无新增）" else "部分导入完成",
                         added = imported.size,
                         errors = issues,
                         format = result.format,
-                        detail = if (issues.isEmpty()) "" else "有 ${issues.size} 行解析失败，已保留其余 ${imported.size} 个节点（不会静默丢弃）。",
+                        detail = listOf(
+                            if (issues.isEmpty()) "" else "有 ${issues.size} 行解析失败，已保留其余 ${imported.size} 个节点（不会静默丢弃）。",
+                            dedupeDetail,
+                        ).filter { it.isNotEmpty() }.joinToString(" "),
                     ),
                 )
             }
-            reloadIfConnected()
+            if (imported.isNotEmpty()) reloadIfConnected()
         }
     }
 
@@ -1296,6 +1579,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
+            // 添加去重：同一地址（trim 后）已有订阅时明确拒绝，不新建第二条重复订阅。
+            val duplicate = SubscriptionDedupe.duplicateOf(repository.snapshotSubscriptions(), trimmed)
+            if (duplicate != null) {
+                fail("该订阅地址已存在（订阅「${duplicate.name}」），未重复添加")
+                return@launch
+            }
             _ui.update { it.copy(busy = true) }
             val sub = app.subscriptionManager.newSubscription(name, trimmed)
             repository.saveSubscription(sub)
@@ -1356,6 +1645,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val sub = repository.snapshotSubscriptions().firstOrNull { it.id == id } ?: return@launch
             repository.updateSubscription(sub.copy(enabled = enabled))
+            // 订阅启停传播：禁用时该订阅节点立即不可用（ConnectionManager 生成前过滤），
+            // 若当前选中的节点属于该订阅则明确断开或切换到其他可用节点，不静默继续用旧配置。
+            val affected = repository.snapshotProfiles().filter { it.subscriptionId == id }.map { it.id }.toSet()
+            val selected = _ui.value.settings.selectedProfileId
+            val wasConnected = ServiceState.status.value == ConnectionStatus.STARTED ||
+                ServiceState.status.value == ConnectionStatus.STARTING
+            if (!enabled && selected != null && selected in affected) {
+                val fallback = repository.snapshotProfiles()
+                    .firstOrNull { it.enabled && it.id !in affected && it.usable }?.id
+                if (fallback != null) {
+                    settingsRepository.update { it.copy(selectedProfileId = fallback) }
+                    note("已禁用订阅；当前节点属于该订阅，已切换到「${repository.snapshotProfiles().firstOrNull { p -> p.id == fallback }?.name ?: fallback}」")
+                    if (wasConnected) reloadIfConnected()
+                } else if (wasConnected) {
+                    settingsRepository.update { it.copy(selectedProfileId = null) }
+                    ConnectionManager.stopService(app)
+                    note("已禁用订阅；当前节点属于该订阅且没有其他可用节点，连接已断开")
+                } else {
+                    settingsRepository.update { it.copy(selectedProfileId = null) }
+                }
+            } else {
+                reloadIfConnected()
+            }
         }
     }
 
@@ -1368,8 +1680,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveSubscription(subscription: Subscription) {
         viewModelScope.launch {
+            val trimmedUrl = subscription.url.trim()
+            // 编辑订阅同样按地址去重（排除自身），避免两条订阅指向同一地址互相覆盖节点。
+            val duplicate = SubscriptionDedupe.duplicateOf(repository.snapshotSubscriptions(), trimmedUrl)
+            if (duplicate != null && duplicate.id != subscription.id) {
+                fail("该订阅地址已存在（订阅「${duplicate.name}」），未保存")
+                return@launch
+            }
             repository.updateSubscription(
-                subscription.copy(name = subscription.name.trim().ifBlank { subscription.name }, url = subscription.url.trim()),
+                subscription.copy(name = subscription.name.trim().ifBlank { subscription.name }, url = trimmedUrl),
             )
             note("订阅已保存")
         }
@@ -1714,6 +2033,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     workingDir = app.filesDir.absolutePath,
                     // 与连接路径使用同一 IPv6 检测，AUTO 模式预览/实连配置一致。
                     platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available),
+                    packageUidMap = packageUidMapForPreview(repository.snapshotRules()),
                 )
                 // 预览与连接使用同一套选择/生成/校验逻辑：按 EngineSelection 选内核，按对应工厂校验。
                 val engine = EngineSelection.resolve(request)
@@ -1853,11 +2173,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _ui.update { it.copy(backupBusy = true) }
             val incoming = preview.incoming
+            var restoreReports: List<String> = emptyList()
             try {
                 withContext(Dispatchers.IO) {
                     val importSensitive = preview.importSensitive
                     val currentSubs = repository.snapshotSubscriptions()
-                    repository.restoreAll(
+                    restoreReports = repository.restoreAll(
                         RepoSnapshot(
                             profiles = incoming.profiles,
                             groups = incoming.groups,
@@ -1878,7 +2199,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update { it.copy(restorePreview = null, backupBusy = false, locked = false) }
                 unlockedInSession = true
                 _ui.value.settings.let { scheduleWorkersIfNeeded(it) }
-                note("备份已恢复：${incoming.profiles.size} 个节点、${incoming.groups.size} 个分组、${incoming.rules.size} 条规则")
+                note(
+                    "备份已恢复：${incoming.profiles.size} 个节点、${incoming.groups.size} 个分组、${incoming.rules.size} 条规则" +
+                        if (restoreReports.isEmpty()) "" else "（${restoreReports.joinToString("；")}）",
+                )
                 reloadIfConnected()
             } catch (t: Throwable) {
                 _ui.update { it.copy(backupBusy = false) }
@@ -2083,6 +2407,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 兼容旧调用：失败时按空列表处理。 */
     suspend fun installedApps(): List<InstalledApp> = installedAppsOrNull().orEmpty()
+
+    /** 预览用包名 → uid 映射（仅查询 PACKAGE 规则引用的包名；查询失败则缺省，由生成器 warning 兜底）。 */
+    private fun packageUidMapForPreview(rules: List<RouteRule>): Map<String, Int> {
+        val packages = rules.asSequence()
+            .filter { it.enabled && it.type == RuleType.PACKAGE }
+            .flatMap { it.value.split(',', '\n', '\r').asSequence() }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+        if (packages.isEmpty()) return emptyMap()
+        val pm = app.packageManager
+        val map = LinkedHashMap<String, Int>()
+        for (pkg in packages) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                map[pkg] = pm.getPackageInfo(pkg, 0).applicationInfo.uid
+            }
+        }
+        return map
+    }
 
     // ======================= 深链接 / 启动意图 =======================
     /**

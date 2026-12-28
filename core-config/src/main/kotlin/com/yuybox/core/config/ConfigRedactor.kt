@@ -12,7 +12,8 @@ import kotlinx.serialization.json.JsonPrimitive
  * - [redactJson] 用于「配置预览」，保留结构但把凭据替换为 ***；
  * - [redactText] 用于日志/导出文本，覆盖 UUID、分享链接、订阅链接、令牌与长 base64 串。
  *
- * 宁可多打码，不可漏凭据。日志出口默认调用 [LogRedactor.redact]。
+ * 宁可多打码，不可漏凭据。日志出口（含 PersistentLog 落盘/导出）统一调用 [LogRedactor.redact]，
+ * 它直接委托 [ConfigRedactor.redactText]——**只有这一份文本脱敏实现**，不要在别处再写一套正则。
  */
 object ConfigRedactor {
     private val SENSITIVE_KEYS = setOf(
@@ -117,6 +118,12 @@ object ConfigRedactor {
             val scheme = full.substringBefore("://")
             "$scheme://[REDACTED]"
         }
+        // 1.0.16 #34：Bearer 令牌必须先于键值/冒号规则脱敏。
+        // 反例（修复前）：`authorization=Bearer <token>` 先被 KV_REGEX 吃成 `authorization=*** <token>`，
+        // 之后 BEARER_REGEX 已看不到 "Bearer"，真 token 原样漏出；`Authorization: Bearer <token>`
+        // 在多行/非冒号形式下也同理。现在先整段把 `Bearer <token>` 换成 `Bearer ***`，后续键值规则
+        // 再把 `authorization=...` / `Authorization: ...` 的值打到 `***`，不会残留 token。
+        out = BEARER_REGEX.replace(out, "Bearer ***")
         out = JSON_KV_REGEX.replace(out) { match ->
             val prefix = match.groupValues[1]
             val quoted = match.value.contains("\"")
@@ -126,13 +133,13 @@ object ConfigRedactor {
         out = COLON_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}: ***" }
         out = YAML_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}***" }
         out = BARE_KEY_REGEX.replace(out) { m -> m.value.replace(m.groupValues[1], "***") }
-        out = BEARER_REGEX.replace(out, "Bearer ***")
         out = LONG_BLOB_REGEX.replace(out, "[REDACTED-BLOB]")
         return out
     }
 }
 
 object LogRedactor {
+    /** 日志/诊断/通知文本脱敏的唯一入口；实现见 [ConfigRedactor.redactText]。 */
     fun redact(line: String): String = ConfigRedactor.redactText(line)
 
     /** 日志导出/入口兜底：只移除 ANSI 转义序列，不改动其他文本（脱敏由 [redact] 负责）。 */

@@ -1,10 +1,12 @@
 package com.yuybox.core.config
 
+import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.DnsProtocol
 import com.yuybox.core.model.DnsSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 
@@ -108,6 +110,22 @@ object EngineCapabilities {
 
     fun ruleInvert(engine: KernelEngine): Capability = capability(engine, "rule.invert")
 
+    /** 规则出站 dns（sing-box hijack-dns）能力；Mihomo/Xray 均不支持，必须报错拦截。 */
+    fun ruleOutboundDns(engine: KernelEngine): Capability = capability(engine, "rule.outbound_dns")
+
+    /**
+     * 规则直接引用选择组（SELECTOR）的能力：Xray 无动态 selector，规则不能引用（error）；
+     * 其余内核沿用矩阵 selector 组能力。校验器与生成器共用该单点判定。
+     */
+    fun ruleSelectorGroupRef(engine: KernelEngine): Capability = when (engine) {
+        KernelEngine.XRAY -> Capability(
+            CapabilityStatus.UNSUPPORTED,
+            "Xray 没有 selector 组，规则不能引用选择器分组（只能引用当前选中节点或链式组）",
+            "",
+        )
+        else -> capability(engine, "feature.selector_group")
+    }
+
     fun ruleSetSrs(engine: KernelEngine): Capability = capability(engine, "rule_set.srs")
 
     fun dns(engine: KernelEngine, settings: DnsSettings): Capability = EngineMatrix.dnsCapability(engine, settings)
@@ -170,6 +188,31 @@ object EngineCapabilities {
      */
     fun validate(request: ConfigRequest, engine: KernelEngine): List<ConfigMessage> =
         EngineValidator(request, engine).run()
+
+    /**
+     * 规则编辑器保存前的单规则预检：复用 [EngineValidator] 同一套规则校验逻辑（路径为 `rules[0]`），
+     * 只校验这一条规则，不触发选中项/分组/DNS 等全局检查。
+     */
+    fun rulePreflight(
+        engine: KernelEngine,
+        rule: RouteRule,
+        profiles: List<ProxyProfile>,
+        groups: List<ProxyGroup>,
+        settings: AppSettings,
+        availableRuleSets: Set<String> = emptySet(),
+        geoDataAvailable: Boolean = true,
+    ): List<ConfigMessage> = EngineValidator(
+        ConfigRequest(
+            profiles = profiles,
+            groups = groups,
+            rules = listOf(rule),
+            selectedProfileId = settings.selectedProfileId,
+            settings = settings.copy(routeMode = RouteMode.RULE),
+            availableRuleSets = availableRuleSets,
+            geoDataAvailable = geoDataAvailable,
+        ),
+        engine,
+    ).runRulePreflight()
 
     /** [validate] 的别名，供生成器开头调用。 */
     fun preflight(request: ConfigRequest, engine: KernelEngine): List<ConfigMessage> =

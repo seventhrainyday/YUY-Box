@@ -150,9 +150,6 @@ internal object EngineFixtures {
         port = 443,
         fields = mapOf(
             FieldKeys.UUID to FAKE_UUID,
-            FieldKeys.NETWORK to "ws",
-            FieldKeys.PATH to "/ws",
-            FieldKeys.HOST to "cdn.example.com",
             FieldKeys.SNI to "www.example.com",
             FieldKeys.FINGERPRINT to "chrome",
             FieldKeys.REALITY to "true",
@@ -345,7 +342,11 @@ internal object EngineFixtures {
         return request(
             profiles = listOf(xhttp, realityVision),
             groups = emptyList(),
-            rules = emptyList(),
+            // 1.0.16：Xray 生成器只写被引用节点的出站；用规则显式引用 Reality/Vision 节点，
+            // 保证该 golden 场景同时覆盖 XHTTP 与 Reality+Vision 两种出站。
+            rules = listOf(
+                EngineFixtures.rule("r-reality", RuleType.DOMAIN_SUFFIX, "vision.example.com", OutboundRefs.profile("reality-vision-1")),
+            ),
             selected = "xhttp-1",
             settings = baseSettings(),
         )

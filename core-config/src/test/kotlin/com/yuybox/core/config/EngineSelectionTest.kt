@@ -94,4 +94,66 @@ class EngineSelectionTest {
         // 当前分支 Mihomo 生成器仍是桩，返回 Failure 也足以证明路由到了 Mihomo。
         assertEquals(KernelEngine.MIHOMO, result.engine)
     }
+
+    @Test
+    fun chainLastHopWithProfilePrefixUsesItsEngineOverride() {
+        val settings = EngineFixtures.baseSettings().copy(defaultEngine = KernelEngine.SING_BOX)
+        val first = node("first")
+        val last = node("last", engineOverride = KernelEngine.XRAY)
+        val chain = ProxyGroup(
+            id = "chain",
+            name = "chain",
+            type = GroupType.CHAIN,
+            members = listOf("profile:first", "profile:last"),
+        )
+        val request = EngineFixtures.request(
+            profiles = listOf(first, last),
+            groups = listOf(chain),
+            selected = "chain",
+            settings = settings,
+        )
+        // 链末跳可能是 `profile:` / 裸 id / 嵌套 group: 引用，必须归一化后取覆盖值，不能静默回退默认内核。
+        assertEquals(KernelEngine.XRAY, EngineSelection.resolve(request))
+    }
+
+    @Test
+    fun chainNestedGroupLastHopUsesDefaultMemberOverride() {
+        val settings = EngineFixtures.baseSettings().copy(defaultEngine = KernelEngine.SING_BOX)
+        val a = node("a")
+        val b = node("b", engineOverride = KernelEngine.MIHOMO)
+        val selector = ProxyGroup(
+            id = "sel",
+            name = "sel",
+            type = GroupType.SELECTOR,
+            defaultMemberId = "b",
+        )
+        val chain = ProxyGroup(id = "chain", name = "chain", type = GroupType.CHAIN, members = listOf("profile:a", "group:sel"))
+        val request = EngineFixtures.request(
+            profiles = listOf(a, b),
+            groups = listOf(selector, chain),
+            selected = "chain",
+            settings = settings,
+        )
+        assertEquals(KernelEngine.MIHOMO, EngineSelection.resolve(request))
+    }
+
+    @Test
+    fun directlySelectedSelectorGroupUsesDefaultMemberOverride() {
+        val settings = EngineFixtures.baseSettings().copy(defaultEngine = KernelEngine.SING_BOX)
+        val a = node("a")
+        val b = node("b", engineOverride = KernelEngine.XRAY)
+        val selector = ProxyGroup(
+            id = "sel",
+            name = "sel",
+            type = GroupType.SELECTOR,
+            defaultMemberId = "b",
+        )
+        val request = EngineFixtures.request(
+            profiles = listOf(a, b),
+            groups = listOf(selector),
+            selected = "sel",
+            settings = settings,
+        )
+        assertEquals(KernelEngine.XRAY, EngineSelection.resolve(request))
+    }
 }

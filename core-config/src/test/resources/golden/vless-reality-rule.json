@@ -23,7 +23,15 @@
                 "server_port": 53
             }
         ],
-        "rules": [],
+        "rules": [
+            {
+                "rule_set": [
+                    "geosite-cn"
+                ],
+                "action": "route",
+                "server": "dns-direct"
+            }
+        ],
         "final": "dns-remote",
         "strategy": "prefer_ipv4"
     },
@@ -50,7 +58,8 @@
     "outbounds": [
         {
             "type": "direct",
-            "tag": "direct"
+            "tag": "direct",
+            "domain_resolver": "dns-direct"
         },
         {
             "type": "block",
@@ -61,6 +70,7 @@
             "type": "vless",
             "server": "example.com",
             "server_port": 443,
+            "domain_resolver": "dns-direct",
             "uuid": "11111111-2222-3333-4444-555555555555",
             "tls": {
                 "enabled": true,
@@ -93,6 +103,7 @@
             "type": "shadowsocks",
             "server": "example.com",
             "server_port": 8388,
+            "domain_resolver": "dns-direct",
             "method": "2022-blake3-aes-128-gcm",
             "password": "MDEyMzQ1Njc4OWFiY2RlZg==",
             "multiplex": {
@@ -105,6 +116,7 @@
             "type": "trojan",
             "server": "example.com",
             "server_port": 443,
+            "domain_resolver": "dns-direct",
             "password": "test-password",
             "tls": {
                 "enabled": true,
@@ -120,6 +132,7 @@
             "type": "vmess",
             "server": "example.com",
             "server_port": 443,
+            "domain_resolver": "dns-direct",
             "uuid": "11111111-2222-3333-4444-555555555555",
             "security": "auto",
             "tls": {
@@ -157,6 +170,7 @@
             },
             {
                 "protocol": "dns",
+                "ip_is_private": false,
                 "action": "hijack-dns"
             },
             {
@@ -165,7 +179,19 @@
                     "fc00::/18",
                     "2001:2::/48"
                 ],
-                "action": "reject"
+                "action": "reject",
+                "no_drop": true
+            },
+            {
+                "domain_suffix": [
+                    "lan",
+                    "local",
+                    "home.arpa",
+                    "internal",
+                    "localhost"
+                ],
+                "action": "route",
+                "outbound": "direct"
             },
             {
                 "domain_suffix": [

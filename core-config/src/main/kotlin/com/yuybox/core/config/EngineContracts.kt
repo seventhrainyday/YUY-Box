@@ -79,24 +79,49 @@ object EngineSelection {
             val last = chain.members.lastOrNull()?.let { id -> resolveLastHop(id, request.profiles, request.groups) }
             return last?.engineOverride ?: settings.defaultEngine
         }
+        val selectedGroup = request.groups.firstOrNull {
+            it.id == selectedId && (it.type == GroupType.SELECTOR || it.type == GroupType.URL_TEST)
+        }
+        if (selectedGroup != null) {
+            // 直接选中 selector/urltest 组：按组默认成员（defaultMemberId）的内核覆盖选择内核。
+            val defaultMember = selectedGroup.defaultMemberId?.trim()?.takeIf { it.isNotEmpty() }
+            val member = defaultMember?.let { id -> request.profiles.firstOrNull { it.id == id } }
+            return member?.engineOverride ?: settings.defaultEngine
+        }
         val profile = request.profiles.firstOrNull { it.id == selectedId }
         if (profile != null) return profile.engineOverride ?: settings.defaultEngine
         return settings.defaultEngine
     }
 
+    private fun normalizeRef(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        return when {
+            trimmed.startsWith("group:") -> OutboundRefs.groupId(trimmed)
+            trimmed.startsWith("profile:") -> OutboundRefs.profileId(trimmed)
+            else -> trimmed
+        }
+    }
+
     private fun resolveLastHop(id: String, profiles: List<ProxyProfile>, groups: List<ProxyGroup>): ProxyProfile? {
-        profiles.firstOrNull { it.id == id }?.let { return it }
-        var current: String? = id
+        var current: String? = normalizeRef(id)
         val seen = HashSet<String>()
-        while (current != null && seen.add(current)) {
-            val group = groups.firstOrNull { it.id == current } ?: return null
-            if (group.type == GroupType.CHAIN) {
-                current = group.members.lastOrNull()
-                profiles.firstOrNull { it.id == current }?.let { return it }
-                continue
+        while (current != null) {
+            val cur = current
+            if (!seen.add(cur)) return null
+            profiles.firstOrNull { it.id == cur }?.let { return it }
+            val group = groups.firstOrNull { it.id == cur } ?: return null
+            when (group.type) {
+                GroupType.CHAIN -> {
+                    // 链末跳可能是 `profile:` / `group:` 前缀或裸 id，统一归一化后继续解析。
+                    current = normalizeRef(group.members.lastOrNull())
+                }
+                GroupType.SELECTOR, GroupType.URL_TEST -> {
+                    val memberId = normalizeRef(group.defaultMemberId) ?: normalizeRef(group.members.firstOrNull())
+                    return memberId?.let { mid -> profiles.firstOrNull { it.id == mid } }
+                }
+                GroupType.FOLDER -> return null
             }
-            // 非链式组：取该组当前选中的节点（无法得知时返回 null，走默认内核）。
-            return null
         }
         return null
     }

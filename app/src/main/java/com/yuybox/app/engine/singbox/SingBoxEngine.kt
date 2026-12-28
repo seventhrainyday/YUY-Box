@@ -172,32 +172,52 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         this.session = session
         this.currentSettings = session.settings
         EngineTrace.step("singbox", "start begin", "mode=${session.settings.serviceMode}")
-        val server = commandServer ?: run {
-            EngineTrace.step("singbox", "native newCommandServer before")
-            val created = Libbox.newCommandServer(this, this)
-            try {
-                EngineTrace.step("singbox", "native commandServer.start before")
-                created.start()
-                EngineTrace.step("singbox", "native commandServer.start ok")
-            } catch (t: Throwable) {
-                EngineTrace.error("singbox", "native commandServer.start failed", "reason=${t.message ?: t.javaClass.name}")
-                runCatching { created.close() }
-                throw t
-            }
-            commandServer = created
-            created
-        }
-        EngineTrace.step("singbox", "native startOrReloadService before")
         try {
+            val server = commandServer ?: run {
+                EngineTrace.step("singbox", "native newCommandServer before")
+                val created = Libbox.newCommandServer(this, this)
+                try {
+                    EngineTrace.step("singbox", "native commandServer.start before")
+                    created.start()
+                    EngineTrace.step("singbox", "native commandServer.start ok")
+                } catch (t: Throwable) {
+                    EngineTrace.error("singbox", "native commandServer.start failed", "reason=${t.message ?: t.javaClass.name}")
+                    runCatching { created.close() }
+                    throw t
+                }
+                commandServer = created
+                created
+            }
+            EngineTrace.step("singbox", "native startOrReloadService before")
             // 先启动/重载服务，再订阅 CommandClient；服务未就绪就 connect 会得到
             // "get default log level: invalid argument" 并触发一轮无效重连。
             server.startOrReloadService(session.config, OverrideOptions())
             EngineTrace.step("singbox", "native startOrReloadService ok")
+            // 27：统一本地 mixed 入站监听后验；失败抛错由 catch 回滚，不报已连接。
+            com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
+            ensureClientConnected()
         } catch (t: Throwable) {
             EngineTrace.error("singbox", "native startOrReloadService failed", "reason=${t.message ?: t.javaClass.name}")
+            // 27：start 失败必须回滚已部分启动的 server / TUN / session，恢复到未启动状态（stop 后可再 start）。
+            rollbackFailedStart(host = host, reason = t.message ?: t.javaClass.name)
             throw t
         }
-        ensureClientConnected()
+    }
+
+    /** 27：start 失败回滚（关闭半启动的 service/server，关 TUN，清会话字段）。 */
+    private fun rollbackFailedStart(host: EngineHost?, reason: String) {
+        runCatching { commandServer?.closeService() }
+        runCatching { commandServer?.close() }
+        commandServer = null
+        retireClient()
+        commandClient = null
+        clientConnected = false
+        clearTrafficBaselines()
+        this.host = null
+        this.session = null
+        this.stopping = true
+        runCatching { host?.closeTun() }
+        emitPinnedLog(EngineLogLevel.ERROR, "sing-box start failed and rolled back: $reason")
     }
 
     override suspend fun reload(session: EngineSession) {
@@ -205,6 +225,36 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         EngineTrace.step("singbox", "reload begin")
         val previous = this.session
         if (previous != null) {
+            // 27：VPN <-> 仅代理 模式切换必须全重启（关闭旧服务重建内核服务），不能只热换配置。
+            if (previous.settings.serviceMode != session.settings.serviceMode) {
+                EngineTrace.step(
+                    "singbox",
+                    "reload full restart (service mode changed)",
+                    "${previous.settings.serviceMode} -> ${session.settings.serviceMode}",
+                )
+                emitPinnedLog(
+                    EngineLogLevel.INFO,
+                    "sing-box service mode changed (${previous.settings.serviceMode} -> ${session.settings.serviceMode}): full restart",
+                )
+                retireClient()
+                clientConnected = false
+                runCatching { server.closeService() }
+                clearTrafficBaselines()
+                this.session = session
+                this.currentSettings = session.settings
+                try {
+                    server.startOrReloadService(session.config, OverrideOptions())
+                    com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
+                } catch (t: Throwable) {
+                    EngineTrace.error("singbox", "native full restart failed", "reason=${t.message ?: t.javaClass.name}")
+                    this.session = previous
+                    this.currentSettings = previous.settings
+                    ensureClientConnected()
+                    throw t
+                }
+                ensureClientConnected()
+                return
+            }
             if (previous.settings.serviceMode == ServiceMode.VPN && session.settings.serviceMode == ServiceMode.VPN &&
                 com.yuybox.app.engine.TunFingerprint.singBox(previous.settings) !=
                     com.yuybox.app.engine.TunFingerprint.singBox(session.settings)
@@ -225,6 +275,8 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             EngineTrace.step("singbox", "native reload startOrReloadService ok")
             // 内核 reload/重启后连接与出站累计从 0 重新开始；清掉旧会话累计避免重复计入。
             clearTrafficBaselines()
+            // 27：reload 后同样做本地 mixed 入站监听后验，失败抛错由服务层回滚旧配置。
+            com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
         } catch (t: Throwable) {
             EngineTrace.error("singbox", "native reload failed", "reason=${t.message ?: t.javaClass.name}")
             // 失败时本引擎状态回到旧会话；由服务决定是否调用 reload(old) 恢复旧配置。
@@ -262,8 +314,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         host = null
         session = null
         runCatching { h?.closeTun() }
-        scope.cancel()
-        eventChannel.close()
+        // 27：stop 后可再 start：不关闭事件通道/协程作用域（仅在服务销毁时整体丢弃本引擎实例）。
         EngineTrace.step("singbox", "stop ok")
     }
 
@@ -442,11 +493,14 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         }
 
         override fun clearLogs() {
+            if (epoch != clientEpoch.get()) return
             // 内核启动/reload 时会发 clearLogs 清掉它自己的旧日志；服务收到 LogsCleared 后只清非 pinned 行。
             emit(EngineEvent.LogsCleared)
         }
 
         override fun writeLogs(messageList: LogIterator) {
+            // 27：旧 CommandClient 回调 epoch 门控（reload/stop 后旧 client 的日志不得串入新会话）。
+            if (epoch != clientEpoch.get()) return
             if (!messageList.hasNext()) return
             val now = System.currentTimeMillis()
             val entries = ArrayList<EngineLog>(messageList.len().coerceAtLeast(0))
@@ -463,6 +517,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         }
 
         override fun writeStatus(message: StatusMessage) {
+            if (epoch != clientEpoch.get()) return
             emit(
                 EngineEvent.Traffic(
                     com.yuybox.app.engine.EngineTraffic(
@@ -481,6 +536,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         }
 
         override fun writeGroups(message: OutboundGroupIterator) {
+            if (epoch != clientEpoch.get()) return
             val map = LinkedHashMap<String, com.yuybox.app.engine.EngineGroup>()
             while (message.hasNext()) {
                 val group = message.next() ?: continue
@@ -496,6 +552,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         }
 
         override fun writeOutbounds(message: OutboundGroupItemIterator) {
+            if (epoch != clientEpoch.get()) return
             val delays = LinkedHashMap<String, com.yuybox.app.engine.EngineDelay>()
             while (message.hasNext()) {
                 val item = message.next() ?: continue
@@ -632,7 +689,12 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
     override fun autoDetectInterfaceControl(fd: Int) {
         val protected = runCatching { host?.protectSocket(fd) == true }.getOrDefault(false)
         if (!protected) {
-            Log.w(TAG, "protect(fd) returned false")
+            // 27：protect 失败必须抛异常中止拨号并 emit 错误（绝不静默继续，造成出站回环/直连泄漏）。
+            val message = SingBoxTunPolicy.protectFailedMessage(fd)
+            Log.e(TAG, message)
+            emitPinnedLog(EngineLogLevel.ERROR, message)
+            emit(EngineEvent.Failed(message, fatal = true))
+            throw IllegalStateException(message)
         }
     }
 
@@ -642,7 +704,35 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         val inet4 = options.getInet4Address().toList()
         val inet6 = options.getInet6Address().toList()
         val autoRoute = options.getAutoRoute()
-        val dnsModeDisabled = runCatching { options.getDNSMode()?.value == Libbox.DNSModeDisabled }.getOrDefault(false)
+        val dnsModeResult = runCatching { options.getDNSMode() }
+        val dnsModeDisabled = dnsModeResult.getOrNull()?.value == Libbox.DNSModeDisabled
+        val dnsModeError = dnsModeResult.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
+        val optionsMtu = options.getMTU()
+        // Android < 13 不能 excludeRoute：统计内核请求的排除路由，非零必须报错而不是静默忽略。
+        val requestedExcludeRouteCount = runCatching {
+            options.getInet4RouteExcludeAddress().toList().size +
+                options.getInet6RouteExcludeAddress().toList().size
+        }.getOrDefault(0)
+        val inputs = SingBoxTunPolicy.Inputs(
+            ipv4AddressCount = inet4.size,
+            ipv6AddressCount = inet6.size,
+            autoRoute = autoRoute,
+            requestedExcludeRouteCount = requestedExcludeRouteCount,
+            sdkInt = Build.VERSION.SDK_INT,
+            optionsMtu = optionsMtu,
+            settingsMtu = settings.tunMtu,
+            dnsModeError = dnsModeError,
+        )
+        when (val check = SingBoxTunPolicy.validateBuilderInputs(inputs)) {
+            is SingBoxTunPolicy.Check.Ok -> Unit
+            is SingBoxTunPolicy.Check.Error -> {
+                // 27：空名单 / autoRoute=false / Android<13 exclude / MTU 不一致 / getDNSMode 异常
+                // 一律 error，不静默降级成另一个 TUN。
+                emitPinnedLog(EngineLogLevel.ERROR, check.message)
+                emit(EngineEvent.Failed(check.message, fatal = true))
+                throw IllegalStateException(check.message)
+            }
+        }
         val dnsServers = if (autoRoute) {
             runCatching { options.getDNSServerAddress().toList() }.getOrDefault(emptyList())
         } else {
@@ -668,15 +758,16 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             exclude4 = emptyList()
             exclude6 = emptyList()
         }
-        val packages = settings.perAppVpnPackages.filter { it.isNotBlank() }
-        val perApp = if (autoRoute && settings.perAppVpnEnabled && packages.isNotEmpty()) {
+        val packages = com.yuybox.app.engine.normalizePerAppPackages(settings.perAppVpnPackages)
+        // 分应用策略与 autoRoute 解耦：autoRoute=false 时也不能静默忽略用户配置的分应用过滤。
+        val perApp = if (settings.perAppVpnEnabled && packages.isNotEmpty()) {
             PerAppPolicy(settings.perAppVpnMode, packages)
         } else {
             null
         }
         val request = TunRequest(
             sessionName = "YUY-Box",
-            mtu = options.getMTU().coerceIn(1280, 65535),
+            mtu = optionsMtu.coerceIn(1280, 65535),
             ipv4Addresses = inet4.map { Cidr(it.address(), it.prefix()) },
             ipv6Addresses = inet6.map { Cidr(it.address(), it.prefix()) },
             dnsServers = dnsServers,
@@ -690,7 +781,16 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             metered = false,
             perApp = perApp,
         )
-        return host.openTun(request)
+        val fd = host.openTun(request)
+        when (val fdCheck = SingBoxTunPolicy.validateFd(fd)) {
+            is SingBoxTunPolicy.Check.Ok -> Unit
+            is SingBoxTunPolicy.Check.Error -> {
+                emitPinnedLog(EngineLogLevel.ERROR, fdCheck.message)
+                emit(EngineEvent.Failed(fdCheck.message, fatal = true))
+                throw IllegalStateException(fdCheck.message)
+            }
+        }
+        return fd
     }
 
     override fun findConnectionOwner(

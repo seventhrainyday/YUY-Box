@@ -15,6 +15,29 @@ object EngineCommands {
     @Volatile
     var reloadHandler: (() -> Unit)? = null
 
+    /**
+     * 1.0.16 探活请求身份：每次 URL 测速（健康探活/手动测速/候选复测）登记一个新 token。
+     * 健康探活只认自己发起时拿到的 token——手动测速会登记新 token 使在途探活结果作废，
+     * 防止手动测速的延迟被健康探活冒领（误判成节点健康或死亡）。
+     */
+    private val urlTestRequestSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val lastUrlTestRequest = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    fun beginUrlTestRequest(tag: String): Long {
+        val token = urlTestRequestSeq.incrementAndGet()
+        lastUrlTestRequest[tag] = token
+        return token
+    }
+
+    /** 该 tag 最近一次 URL 测速请求的 token（null=从未测速）。 */
+    fun latestUrlTestRequest(tag: String): Long? = lastUrlTestRequest[tag]
+
+    /** 健康探活专用触发：返回本次请求 token 与触发错误（null=已触发），供调用方核对结果归属。 */
+    suspend fun urlTestForHealth(targetTag: String, url: String? = null, timeoutMs: Int? = null): Pair<Long, String?> {
+        val token = beginUrlTestRequest(targetTag)
+        return token to dispatchUrlTest(targetTag, url, timeoutMs)
+    }
+
     suspend fun selectOutbound(groupTag: String, outboundTag: String): String? {
         val current = engine ?: return "内核未运行，无法切换节点"
         return runCatching { current.selectOutbound(groupTag, outboundTag) }
@@ -22,6 +45,12 @@ object EngineCommands {
     }
 
     suspend fun urlTest(targetTag: String, url: String? = null, timeoutMs: Int? = null): String? {
+        beginUrlTestRequest(targetTag)
+        return dispatchUrlTest(targetTag, url, timeoutMs)
+    }
+
+    /** 触发内核 URL 测速（不登记 token，由调用方决定请求身份）。 */
+    private suspend fun dispatchUrlTest(targetTag: String, url: String?, timeoutMs: Int?): String? {
         val current = engine ?: return "内核未运行，无法 URL 测速"
         return runCatching { current.urlTest(targetTag, url, timeoutMs) }
             .fold(onSuccess = { null }, onFailure = { it.message ?: "测速失败" })

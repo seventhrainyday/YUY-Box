@@ -3,8 +3,9 @@ package com.yuybox.core.model
 import java.util.UUID
 
 /**
- * 订阅节点 id：由订阅 + 全部连接要素（协议、服务器、端口、全部 fields 排序后、detour 目标）确定。
+ * 订阅节点 id：由订阅 + 全部连接要素（协议、名称、服务器、端口、全部 fields 排序后、detour 目标）确定。
  * 任何字段变化都会得到新 id，避免不同节点因只比较 uuid/password 而撞 id 互相覆盖。
+ * 名称纳入哈希：同一连接但不同名称的两条节点不再被静默合并成同一条（各自保留，UI 可见）。
  */
 object SubscriptionIds {
     /**
@@ -16,7 +17,8 @@ object SubscriptionIds {
             .sortedBy { it.key }
             .joinToString("\u0002") { "${it.key}\u0003${it.value}" }
         val detour = detourRef?.trim().orEmpty()
-        val raw = "sub\u0001$subscriptionId\u0001${profile.type.lowercase()}\u0001${profile.server.lowercase()}" +
+        val name = profile.name.trim()
+        val raw = "sub\u0001$subscriptionId\u0001${profile.type.lowercase()}\u0001$name\u0001${profile.server.lowercase()}" +
             "\u0001${profile.port}\u0001$fields\u0001detour\u0003$detour"
         return "s-" + UUID.nameUUIDFromBytes(raw.toByteArray(Charsets.UTF_8)).toString()
     }

@@ -220,6 +220,8 @@ class XrayEngine(
                 val error = bridge.start(session.config, fd, session.workingDir)
                 EngineTrace.step("xray", "native start after", "error=${error ?: "null"}")
                 if (error != null) throw EngineException(classifyStartError(error))
+                // 27：统一本地 mixed 入站监听后验；失败抛错由 catch 清理并上报，不报已连接。
+                com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
                 this@XrayEngine.host = host
                 this@XrayEngine.session = session
                 tunFd = fd
@@ -311,6 +313,8 @@ class XrayEngine(
                 synchronized(logFileLock) { logReplayDedup.reset() }
                 val error = bridge.start(session.config, fd, session.workingDir)
                 if (error != null) throw EngineException("Xray 配置重载失败：$error")
+                // 27：reload 后同样做本地 mixed 入站监听后验，失败抛错由服务层回滚旧配置。
+                com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
                 this@XrayEngine.session = session
                 this@XrayEngine.host = attachedHost
                 nativeRunning = true
@@ -789,7 +793,7 @@ internal fun buildXrayTunRequest(settings: AppSettings): TunRequest {
     } else {
         emptyList()
     }
-    val packages = settings.perAppVpnPackages.map { it.trim() }.filter { it.isNotEmpty() }
+    val packages = com.yuybox.app.engine.normalizePerAppPackages(settings.perAppVpnPackages)
     val perApp = if (settings.perAppVpnEnabled && packages.isNotEmpty()) {
         PerAppPolicy(settings.perAppVpnMode, packages)
     } else {

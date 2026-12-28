@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import com.yuybox.app.MainActivity
 import com.yuybox.app.R
 import com.yuybox.core.model.KernelEngine
@@ -41,7 +42,11 @@ object YuyNotifications {
     const val CHANNEL_STATUS = "yuy_status"
     const val CHANNEL_MISC = "yuy_misc"
     const val NOTIFICATION_ID = 11001
-    /** 1.0.15 #1 健康检查/自动故障转移的独立提示通知（与常驻状态通知分开，不静默）。 */
+    /**
+     * 1.0.15 #1 健康检查/自动故障转移的独立提示通知（与常驻状态通知分开，不静默）。
+     * 1.0.16 同 ID 覆盖：所有健康提示共用这一个固定 ID，新告警直接覆盖上一条（不堆叠、不刷屏）；
+     * 与常驻状态通知（NOTIFICATION_ID）、失败通知（NOTIFICATION_ID+1）互不覆盖。
+     */
     const val HEALTH_ALERT_NOTIFICATION_ID = NOTIFICATION_ID + 2
     /** 1.0.15 #6 健康提示通知投递失败后的一次延迟重试间隔（毫秒）。 */
     const val HEALTH_ALERT_RETRY_DELAY_MS = 1_500L
@@ -278,8 +283,11 @@ object YuyNotifications {
      * 锁屏 publicVersion 仅显示隐藏文案（不泄露节点名）。
      * 1.0.15 #6：返回通知是否真正发出；通知服务缺失或 notify 抛异常时返回 false，
      * 调用方必须延迟重试并/或记录 WARN，不能静默丢弃。
+     * 1.0.16 #34：系统通知权限关闭 / Alerts 渠道被禁用时 `notify` 不抛异常但也**不会显示**，
+     * 因此先检查 [notificationsEnabled] 并返回 false——调用方据此改为应用内横幅，不能误报已投递。
      */
     fun postHealthAlert(context: Context, title: String, text: String): Boolean {
+        if (!notificationsEnabled(context)) return false
         val manager = runCatching { context.getSystemService(NotificationManager::class.java) }.getOrNull()
             ?: return false
         return runCatching {
@@ -310,22 +318,111 @@ object YuyNotifications {
         }.isSuccess
     }
 
-    /** 健康提示通知投递结果：是否最终送达、共尝试次数（1=首次成功，2=延迟重试后成功/仍失败）。 */
-    data class HealthAlertDelivery(val posted: Boolean, val attempts: Int)
+    /**
+     * 1.0.16 #34：应用级通知开关 + Alerts 渠道是否都允许展示。
+     * 读取失败时按「允许」处理（不因查询异常阻断原有通知路径；post 失败仍返回 false）。
+     */
+    fun notificationsEnabled(context: Context): Boolean {
+        val appEnabled = runCatching { NotificationManagerCompat.from(context).areNotificationsEnabled() }
+            .getOrDefault(true)
+        if (!appEnabled) return false
+        val manager = runCatching { context.getSystemService(NotificationManager::class.java) }.getOrNull()
+            ?: return true
+        val channel = runCatching { manager.getNotificationChannel(CHANNEL_MISC) }.getOrNull() ?: return true
+        return channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    /**
+     * 1.0.16 投递前置检查结果：通知权限关闭或告警渠道被禁用时不得投递、也不得误报“已投递”。
+     */
+    enum class AlertDeliveryBlocker { NONE, NOTIFICATIONS_DISABLED, CHANNEL_BLOCKED }
+
+    /** 1.0.16 纯逻辑投递前检查（权限 + 渠道）。 */
+    fun alertDeliveryBlocker(
+        notificationsEnabled: Boolean,
+        channelExists: Boolean,
+        channelImportance: Int,
+    ): AlertDeliveryBlocker = when {
+        !notificationsEnabled -> AlertDeliveryBlocker.NOTIFICATIONS_DISABLED
+        channelExists && channelImportance == NotificationManager.IMPORTANCE_NONE -> AlertDeliveryBlocker.CHANNEL_BLOCKED
+        else -> AlertDeliveryBlocker.NONE
+    }
+
+    /** 1.0.16 投递被阻断时的可读原因（写 WARN 日志，不静默）。 */
+    fun alertBlockerReason(blocker: AlertDeliveryBlocker, isChinese: Boolean): String? = when (blocker) {
+        AlertDeliveryBlocker.NONE -> null
+        AlertDeliveryBlocker.NOTIFICATIONS_DISABLED ->
+            if (isChinese) "系统通知权限已关闭（POST_NOTIFICATIONS/应用通知）" else "notifications are disabled by the system"
+        AlertDeliveryBlocker.CHANNEL_BLOCKED ->
+            if (isChinese) "告警渠道 $CHANNEL_MISC 已被关闭" else "alert channel $CHANNEL_MISC is blocked"
+    }
+
+    /** 1.0.16 连接失败通知文案（标题/正文/按钮/锁屏脱敏文案；纯逻辑便于单测）。 */
+    data class FailureNotificationContent(
+        val title: String,
+        val text: String,
+        val retryLabel: String,
+        val publicText: String,
+    )
+
+    fun buildFailureNotificationContent(message: String, isChinese: Boolean): FailureNotificationContent {
+        val body = message.trim().take(800).ifBlank {
+            if (isChinese) "连接失败（无详细信息）" else "Connection failed (no details)"
+        }
+        return FailureNotificationContent(
+            title = if (isChinese) "YUY-Box 连接失败" else "YUY-Box connection failed",
+            text = body,
+            retryLabel = if (isChinese) "重试连接" else "Retry connection",
+            publicText = if (isChinese) "连接失败（解锁查看详情）" else "Connection failed (unlock for details)",
+        )
+    }
+
+    /** 健康告警通知不可达时的替代提示方式（1.0.16 #34）。 */
+    enum class HealthAlertFallback {
+        NONE,
+
+        /** 通知权限关闭/渠道禁用：必须改用应用内横幅（ServiceState.healthAlertBanner），不得记为已投递。 */
+        IN_APP_BANNER,
+    }
+
+    /**
+     * 健康提示通知投递结果：是否最终送达、共尝试次数（1=首次成功，2=延迟重试后成功/仍失败）、
+     * 以及不可达时的替代方式（IN_APP_BANNER=调用方必须显示应用内横幅）。
+     */
+    data class HealthAlertDelivery(
+        val posted: Boolean,
+        val attempts: Int,
+        val fallback: HealthAlertFallback = HealthAlertFallback.NONE,
+    )
 
     /**
      * 1.0.15 #6 健康提示通知投递（纯逻辑，post 由调用方注入，可 JVM 单测）：
      * 首次 post 返回 false（通知服务不可用/notify 抛异常）时等待 [retryDelayMs] 重试一次；
      * 仍失败返回 posted=false，由调用方记录 WARN，不静默丢弃。
+     * 1.0.16 #34：[notificationsEnabled] 为 false 时不重试，直接返回
+     * `posted=false, attempts=0, fallback=IN_APP_BANNER`，调用方改为应用内横幅；
+     * 绝不在未送达时返回 posted=true。
      */
     suspend fun deliverHealthAlert(
         post: suspend () -> Boolean,
         retryDelayMs: Long = HEALTH_ALERT_RETRY_DELAY_MS,
+        notificationsEnabled: () -> Boolean = { true },
     ): HealthAlertDelivery {
+        if (!notificationsEnabled()) {
+            return HealthAlertDelivery(
+                posted = false,
+                attempts = 0,
+                fallback = HealthAlertFallback.IN_APP_BANNER,
+            )
+        }
         if (post()) return HealthAlertDelivery(posted = true, attempts = 1)
         delay(retryDelayMs)
         return HealthAlertDelivery(posted = post(), attempts = 2)
     }
+
+    /** 1.0.16 #34：通知不可达时主页应用内横幅文案（纯函数，便于单测）。 */
+    fun healthAlertBannerText(title: String, text: String, isChinese: Boolean): String =
+        if (isChinese) "$title：$text" else "$title: $text"
 
     /** 锁屏脱敏文案（纯函数，便于单测确认不含节点/详情/速度）。 */
     fun publicStatusText(isChinese: Boolean): String =

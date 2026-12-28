@@ -4,9 +4,12 @@ import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
 
 /**
  * 一次 URL 探活的结果：
@@ -36,10 +39,60 @@ enum class HealthProbeAttribution {
     /** 节点尚未参与当前配置 / 没有探活 tag，被跳过。 */
     NOT_PROBEABLE,
 
+    /** 1.0.16 底层网络存在但系统尚未 VALIDATED（有链路但可能无互联网出口）。 */
+    UNDERLYING_NETWORK_NOT_VALIDATED,
+
+    /** 1.0.16 Xray 应用层探活会命中路由规则且测速 URL 被判直连/阻断，测不到节点真实状态。 */
+    XRAY_ROUTE_BYPASSED,
+
+    /** 1.0.16 内核本地 API（如 Mihomo Clash API）异常：不是节点自身 URL 探活失败。 */
+    ENGINE_API_ERROR,
+
     /** 其它环境原因被跳过（如探测期间连接/内核变化）。 */
     SKIPPED;
 
     val countsAsNodeFailure: Boolean get() = this == NODE_FAILURE
+}
+
+/**
+ * 1.0.16 探活触发错误的结构化错误码：引擎/命令层在错误文本前缀
+ * `[HEALTH_ERR:<CODE>]` 上报，服务层按码归因，不再只靠中文子串匹配。
+ */
+enum class HealthProbeErrorCode {
+    /** 内核本地 API（如 Mihomo Clash API）异常：不是节点自身 URL 探活失败。 */
+    ENGINE_API_ERROR,
+
+    /** 本地混合入站不可用/未开启（Xray 应用层 URL 探活依赖）。 */
+    LOCAL_INBOUND_UNAVAILABLE,
+
+    /** 内核未运行/未连接/未 STARTED。 */
+    ENGINE_NOT_RUNNING,
+
+    /** 引擎不支持该测速目标（非当前链路等）。 */
+    UNSUPPORTED,
+
+    /** 健康探活等待期间被手动测速/候选复测抢占（请求身份不匹配），本轮结果作废。 */
+    PROBE_REQUEST_SUPERSEDED,
+
+    /** 其它未分类触发失败（按节点失败处理）。 */
+    UNKNOWN,
+    ;
+
+    companion object {
+        fun parse(text: String?): HealthProbeErrorCode? {
+            val raw = text?.trim().orEmpty()
+            if (raw.isEmpty()) return null
+            val marker = "[HEALTH_ERR:"
+            val start = raw.indexOf(marker)
+            if (start < 0) return null
+            val end = raw.indexOf(']', start)
+            if (end < 0) return null
+            val name = raw.substring(start + marker.length, end).trim().uppercase()
+            return entries.firstOrNull { it.name == name }
+        }
+
+        fun encode(code: HealthProbeErrorCode, message: String): String = "[HEALTH_ERR:${code.name}] $message"
+    }
 }
 
 /** 探活计数器的决策：健康、失败累计、达到阈值需要故障转移。 */
@@ -116,6 +169,16 @@ object NodeHealthPolicy {
     const val MAX_COOLDOWN_SECONDS = 600
     /** 1.0.15 #6 连续无候选通知限频间隔（秒）：首次立即，之后同一连续无候选每 10 分钟最多一次。 */
     const val NO_CANDIDATE_NOTIFY_INTERVAL_SECONDS = 600
+    /** 1.0.16 候选延迟新鲜度窗口（秒）：持久化的旧延迟超过该窗口不再参与候选挑选。 */
+    const val CANDIDATE_LATENCY_FRESHNESS_SECONDS = 600
+    /** 1.0.16 failedProfileIds 过期时间（秒）：过期后该节点重新参与候选，避免永久拉黑。 */
+    const val FAILED_PROFILE_TTL_SECONDS = 1_800
+    /** 1.0.16 单次故障转移最多依次尝试的候选数（top-N 复测依次试）。 */
+    const val MAX_FAILOVER_ATTEMPTS = 3
+    /** 1.0.16 对照探活熔断阈值：连续 N 次被环境原因跳过即放大探活间隔。 */
+    const val SKIP_BREAKER_THRESHOLD = 3
+    /** 1.0.16 对照探活熔断后的间隔倍数（避免在无网/未 VALIDATED 环境下每轮触发探活与日志刷屏）。 */
+    const val SKIP_BREAKER_MULTIPLIER = 3
 
     fun normalizeIntervalSeconds(seconds: Int): Int =
         seconds.coerceIn(MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)
@@ -145,9 +208,13 @@ object NodeHealthPolicy {
         engine: KernelEngine,
         localInboundAvailable: Boolean,
         probeTag: String?,
+        underlyingNetworkValidated: Boolean = true,
     ): HealthProbeAttribution? = when {
         !serviceStarted || (vpnMode && !vpnTunActive) -> HealthProbeAttribution.VPN_NOT_CONNECTED
         !hasUnderlyingNetwork -> HealthProbeAttribution.NO_UNDERLYING_NETWORK
+        // 1.0.16 底层网络存在但系统未 VALIDATED：连得上 Wi-Fi 但没有互联网出口，
+        // 不能因此把节点记为失败（探活归因应为环境跳过，等待系统完成连通性校验）。
+        !underlyingNetworkValidated -> HealthProbeAttribution.UNDERLYING_NETWORK_NOT_VALIDATED
         engine == KernelEngine.XRAY && !localInboundAvailable ->
             HealthProbeAttribution.LOCAL_INBOUND_UNAVAILABLE
         probeTag.isNullOrBlank() -> HealthProbeAttribution.NOT_PROBEABLE
@@ -160,6 +227,15 @@ object NodeHealthPolicy {
      */
     fun skippedAttributionForTriggerError(error: String?): HealthProbeAttribution? {
         if (error.isNullOrBlank()) return null
+        // 1.0.16 结构化错误码优先（引擎/命令层显式上报，不依赖文案）。
+        when (HealthProbeErrorCode.parse(error)) {
+            HealthProbeErrorCode.ENGINE_API_ERROR -> return HealthProbeAttribution.ENGINE_API_ERROR
+            HealthProbeErrorCode.LOCAL_INBOUND_UNAVAILABLE -> return HealthProbeAttribution.LOCAL_INBOUND_UNAVAILABLE
+            HealthProbeErrorCode.ENGINE_NOT_RUNNING -> return HealthProbeAttribution.VPN_NOT_CONNECTED
+            HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED -> return HealthProbeAttribution.SKIPPED
+            HealthProbeErrorCode.UNSUPPORTED -> return HealthProbeAttribution.NOT_PROBEABLE
+            else -> Unit
+        }
         val text = error.lowercase()
         return when {
             "本地混合入站" in text ||
@@ -176,8 +252,98 @@ object NodeHealthPolicy {
     }
 
     /**
+     * 1.0.16 候选延迟取值：live（本次会话内核上报）优先，但 live 明确失败（<=0）时
+     * **不得回退**到旧的持久化正延迟；没有 live 记录时才使用持久化延迟，且必须仍在
+     * [CANDIDATE_LATENCY_FRESHNESS_SECONDS] 新鲜度窗口内（时间未知视为不新鲜）。
+     */
+    fun candidateLatencyMs(
+        liveDelayMs: Int?,
+        storedDelayMs: Int?,
+        storedAgeMs: Long?,
+        freshnessMs: Long = CANDIDATE_LATENCY_FRESHNESS_SECONDS * 1_000L,
+    ): Int? = when {
+        liveDelayMs != null -> liveDelayMs.takeIf { it > 0 }
+        storedDelayMs != null && storedDelayMs > 0 && storedAgeMs != null && storedAgeMs in 0..freshnessMs -> storedDelayMs
+        else -> null
+    }
+
+    /**
+     * 1.0.16 top-N 复测依次试：按延迟升序取前 [maxAttempts] 个候选，切换/验证失败时顺序尝试下一个。
+     * 只包含有已知正延迟的候选（与 [selectLowestLatency] 同口径）。
+     */
+    fun failoverAttemptOrder(
+        candidates: List<ProxyProfile>,
+        latencyMs: Map<String, Int>,
+        maxAttempts: Int = MAX_FAILOVER_ATTEMPTS,
+    ): List<ProxyProfile> {
+        if (maxAttempts <= 0) return emptyList()
+        return candidates.mapNotNull { profile ->
+            val delay = latencyMs[profile.id]?.takeIf { it > 0 } ?: return@mapNotNull null
+            profile to delay
+        }
+            .sortedWith(compareBy<Pair<ProxyProfile, Int>>({ it.second }, { it.first.sortOrder }, { it.first.name }))
+            .take(maxAttempts)
+            .map { it.first }
+    }
+
+    /**
+     * 1.0.16 探活结果请求身份：延迟事件只有在「仍是该 tag 最新 URL 测速请求（token 一致）」
+     * 且「延迟记录时间不早于本次请求发起时间」时才归本次健康探活，
+     * 防止手动测速/候选复测的结果被健康探活冒领（误判成节点健康或死亡）。
+     */
+    fun healthProbeResultAccepted(
+        requestToken: Long,
+        latestTokenForTag: Long?,
+        delayTimeSeconds: Long,
+        requestStartedAtSeconds: Long,
+    ): Boolean = latestTokenForTag == requestToken && delayTimeSeconds >= requestStartedAtSeconds
+
+    /**
+     * 1.0.16 Xray 探活不经路由规则测直连：Xray 只能经本地 mixed 入站做应用层 HEAD，
+     * 会命中当前路由规则。若当前 RULE 模式下已启用规则把测速 URL 判为直连/阻断，
+     * 测到的不是节点健康 → 返回 true，调用方应跳过本轮探活（不算节点失败）。
+     */
+    fun xrayProbeRouteRisk(
+        routeMode: RouteMode,
+        bypassCn: Boolean,
+        rules: List<RouteRule>,
+        testUrlHost: String,
+    ): Boolean {
+        val host = testUrlHost.trim().lowercase().trimEnd('.')
+        if (routeMode != RouteMode.RULE || host.isEmpty()) return false
+        if (bypassCn && (host == "cn" || host.endsWith(".cn"))) return true
+        val ordered = rules.withIndex()
+            .filter { it.value.enabled }
+            .sortedWith(compareBy({ it.value.sortOrder }, { it.index }))
+        for ((_, rule) in ordered) {
+            if (!ruleDirectsAway(rule)) continue
+            val values = rule.value.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+            val matched = when (rule.type) {
+                RuleType.DOMAIN -> values.any { host == it.lowercase() }
+                RuleType.DOMAIN_SUFFIX -> values.any {
+                    val suffix = it.lowercase().trimStart('.', '*')
+                    host == suffix || host.endsWith(".$suffix")
+                }
+                RuleType.DOMAIN_KEYWORD -> values.any { it.lowercase() in host }
+                RuleType.DOMAIN_REGEX -> values.any { pattern ->
+                    runCatching { Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(host) }.getOrDefault(false)
+                }
+                else -> false
+            }
+            if (matched) return true
+        }
+        return false
+    }
+
+    private fun ruleDirectsAway(rule: RouteRule): Boolean {
+        val outbound = rule.outbound.trim()
+        return outbound == OutboundRefs.DIRECT || outbound == OutboundRefs.BLOCK
+    }
+
+    /**
      * 是否允许健康检查接管。selectedProfileId 可能直接指向 CHAIN 组 id（链式代理按组选中），
      * 或者当前节点属于 URL_TEST/CHAIN 组，这些情况都不接管。
+     * 1.0.16：带 detourProfileId 的 detour 链节点同样不接管（监控范围明示在设置页/日志）。
      */
     fun isEnabled(
         enabled: Boolean,
@@ -190,6 +356,8 @@ object NodeHealthPolicy {
         // selectedProfileId 直接指向组：CHAIN 组是链式选中；URL_TEST 组由内核自动接管；其他组不是单节点。
         if (groups.any { it.id == selectedId }) return false
         val profile = profiles.firstOrNull { it.id == selectedId } ?: return false
+        // 1.0.16 detour 链（节点经另一节点出站）：探活的是整条链，按监控范围明示不接管。
+        if (!profile.detourProfileId.isNullOrBlank()) return false
         val group = profile.groupId?.let { gid -> groups.firstOrNull { it.id == gid } }
         return group == null || (group.type != GroupType.URL_TEST && group.type != GroupType.CHAIN)
     }
@@ -366,6 +534,140 @@ object NodeHealthPolicy {
     } else {
         "Current node \"$fromName\" failed $failures consecutive URL health checks; switched to \"$toName\" in the group; $detail. The kernel now actually uses the new node while settings still point to the old one; it may revert after restart/reload."
     }
+
+    // ===================== 1.0.16 故障转移终态确认 / 复测 / 监控范围 =====================
+
+    /** 1.0.16 切换后立即验证的结果分类：环境跳过视为未验证（不惩罚节点）。 */
+    enum class FailoverVerification { VERIFIED, FAILED, UNVERIFIED }
+
+    fun verificationFor(outcome: HealthProbeOutcome): FailoverVerification = when (outcome) {
+        HealthProbeOutcome.SUCCESS -> FailoverVerification.VERIFIED
+        HealthProbeOutcome.FAILURE -> FailoverVerification.FAILED
+        HealthProbeOutcome.SKIPPED -> FailoverVerification.UNVERIFIED
+    }
+
+    /** top-N 复测依次试：本次候选验证失败且还有剩余尝试次数时继续试下一个候选。 */
+    fun shouldTryNextCandidate(
+        verification: FailoverVerification,
+        attemptsUsed: Int,
+        maxAttempts: Int = MAX_FAILOVER_ATTEMPTS,
+    ): Boolean = verification == FailoverVerification.FAILED && attemptsUsed < maxAttempts
+
+    /**
+     * 1.0.16 非 SELECTOR 路径的 reload 终态：
+     * - [APPLIED] 新配置已生效（STARTED、无错误、currentConfigHash 为新 hash）；
+     * - [ROLLED_BACK] 服务已回滚到旧会话（STARTED 且带错误，currentConfigHash 仍是旧 hash）；
+     * - [FAILED] 未能恢复旧会话（FAILED/阻断等）。
+     * 只有 [APPLIED] 才算切换成功；其余必须先通知再进冷却，不能提前说“已切换”。
+     */
+    enum class FailoverReloadOutcome { APPLIED, ROLLED_BACK, FAILED }
+
+    fun classifyFailoverReload(
+        started: Boolean,
+        newConfigApplied: Boolean,
+    ): FailoverReloadOutcome = when {
+        started && newConfigApplied -> FailoverReloadOutcome.APPLIED
+        started -> FailoverReloadOutcome.ROLLED_BACK
+        else -> FailoverReloadOutcome.FAILED
+    }
+
+    /** 1.0.16 切换后立即复测失败（新节点已生效但未通过复测）：如实说明，不谎称成功。 */
+    fun switchPostVerifyFailedNotice(
+        isChinese: Boolean,
+        fromName: String,
+        toName: String,
+        failures: Int,
+        detail: String,
+    ): String = if (isChinese) {
+        "当前节点「$fromName」连续 $failures 次 URL 探活失败，已切换到「$toName」，但切换后立即复测失败：$detail；已尝试的候选均未通过复测，请手动检查节点或重新测速。"
+    } else {
+        "Current node \"$fromName\" failed $failures URL health checks; switched to \"$toName\" but the immediate post-switch probe failed: $detail. No tried candidate passed verification; check nodes or run a speed test manually."
+    }
+
+    /** 1.0.16 切换后立即复测通过：通知明确“已复测通过”，不再只是“已发起切换”。 */
+    fun switchVerifiedNotice(isChinese: Boolean, fromName: String, toName: String, failures: Int): String =
+        if (isChinese) {
+            "当前节点「$fromName」连续 $failures 次 URL 探活失败，已自动切换到同订阅/分组内延迟最低且可用的节点「$toName」，并已立即复测通过。"
+        } else {
+            "Current node \"$fromName\" failed $failures consecutive URL health checks; switched to the lowest-latency available node \"$toName\" in the same group/subscription and the immediate re-probe passed."
+        }
+
+    /**
+     * 1.0.16 reload 失败且已回滚旧会话：通知必须写明「切换失败已恢复旧节点」，
+     * 不能沿用“正在重载/已切换”或谎称切换成功。
+     */
+    fun switchReloadRolledBackNotice(
+        isChinese: Boolean,
+        fromName: String,
+        toName: String,
+        failures: Int,
+        detail: String,
+    ): String = if (isChinese) {
+        "当前节点「$fromName」连续 $failures 次 URL 探活失败，自动切换到「$toName」后重载失败：$detail；切换失败已恢复旧节点「$fromName」，当前连接保持不变。"
+    } else {
+        "Current node \"$fromName\" failed $failures URL health checks; automatic switch to \"$toName\" failed on reload: $detail. Switch failed and the old node \"$fromName\" has been restored; the current connection is kept."
+    }
+
+    /** 1.0.16 reload 失败且旧会话也未能恢复：如实说明，不能声称“已恢复旧节点”。 */
+    fun switchReloadFailedNotice(
+        isChinese: Boolean,
+        fromName: String,
+        toName: String,
+        failures: Int,
+        detail: String,
+    ): String = if (isChinese) {
+        "当前节点「$fromName」连续 $failures 次 URL 探活失败，自动切换到「$toName」后重载失败：$detail；切换失败且旧节点「$fromName」会话未能恢复，请检查连接状态或手动重连。"
+    } else {
+        "Current node \"$fromName\" failed $failures URL health checks; automatic switch to \"$toName\" failed on reload: $detail. Switch failed and the old node \"$fromName\" session could not be restored; check the connection or reconnect manually."
+    }
+
+    /** 1.0.16 切换后存量长连接处理明示：已建立的连接不会自动迁移到新节点。 */
+    fun longLivedConnectionsNote(isChinese: Boolean): String = if (isChinese) {
+        "注意：已建立的存量长连接不会自动断开，仍走旧节点，断开/重连后才会迁移到新节点。"
+    } else {
+        "Note: existing long-lived connections are not closed and keep using the old node until they reconnect."
+    }
+
+    /**
+     * 1.0.16 SELECTOR 组内切换后同步 active meta：finalTag/profileTags 不变，只把
+     * 通知标题节点名（profileName）与分组名（groupName）更新为新选中的节点，
+     * 并同步 ServiceState（connectedProfileName/connectedGroupName）避免标题仍显示旧节点。
+     */
+    fun selectorSwitchedMeta(meta: ActiveMeta, nodeName: String, groupName: String): ActiveMeta =
+        meta.copy(
+            profileName = nodeName.trim(),
+            groupName = groupName.trim(),
+        )
+
+    /**
+     * 1.0.16 监控范围说明（设置页/日志明示）：
+     * 仅单节点（未分组/文件夹节点、SELECTOR 组当前选中节点）被健康检查接管；
+     * URL_TEST/CHAIN 组与 detour 链不接管；RULE 模式下 sing-box/Mihomo 按节点 tag 直接测速
+     * 不受路由规则影响，Xray 经本地 mixed 应用层 HEAD 会命中路由规则（测速 URL 被判直连则跳过）。
+     */
+    fun monitorScopeDescription(
+        isChinese: Boolean,
+        engine: KernelEngine,
+        routeMode: RouteMode,
+        groupType: GroupType?,
+    ): String {
+        val groupLabel = when (groupType) {
+            GroupType.SELECTOR -> if (isChinese) "SELECTOR 组当前选中节点" else "the SELECTOR group's current node"
+            GroupType.FOLDER -> if (isChinese) "文件夹内当前选中节点" else "the selected node inside a folder"
+            GroupType.URL_TEST -> if (isChinese) "URL_TEST 组（内核自动测速挑选，不接管）" else "URL_TEST group (kernel-managed, not taken over)"
+            GroupType.CHAIN -> if (isChinese) "CHAIN 链式组（不接管）" else "CHAIN group (not taken over)"
+            null -> if (isChinese) "未分组单节点" else "ungrouped single node"
+        }
+        return if (isChinese) {
+            "健康检查范围：仅单节点（当前为 $groupLabel）；URL_TEST/CHAIN 组与 detour 链不接管；路由模式=${routeMode.name}。" +
+                "sing-box/Mihomo 按节点 tag 直接 URL 测速，不经路由规则；Xray 只能经本地 mixed 应用层 HEAD，" +
+                "会命中当前路由规则，若测速 URL 被规则判为直连/阻断则跳过探活（不计节点失败）。"
+        } else {
+            "Health-check scope: single node only ($groupLabel); URL_TEST/CHAIN groups and detour chains are not taken over; routeMode=${routeMode.name}. " +
+                "sing-box/Mihomo URL-test the node tag directly (routing rules bypassed); Xray can only do an app-layer HEAD through the local mixed inbound, " +
+                "which follows routing rules — if the test URL is routed direct/blocked the probe is skipped (not counted as a node failure)."
+        }
+    }
 }
 
 /**
@@ -378,7 +680,9 @@ object NodeHealthPolicy {
  * - 节点恢复健康 / 切换成功 / 连接状态变化时由调用方 resetNoCandidate / reset 清空状态。
  */
 class NodeHealthFailoverGuard(
-    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    // 1.0.16 单调时钟计时：默认用 SystemClock.elapsedRealtime（JVM 单测回退 nanoTime），
+    // 系统时间被手动调整/回拨都不会缩短或绕过冷却（wall clock 不再参与冷却判定）。
+    private val nowMs: () -> Long = { monotonicNowMs() },
 ) {
     private var lastSwitchAtMs: Long? = null
     private var lastNoCandidateNotifyAtMs: Long? = null
@@ -397,6 +701,17 @@ class NodeHealthFailoverGuard(
     /** 自动切换成功（内核已接受 selectOutbound 或已发起 reload）后记录冷却起点。 */
     fun onSwitched() {
         lastSwitchAtMs = nowMs()
+    }
+
+    /**
+     * 1.0.16 冷却不可绕过：提交前原子检查冷却，允许时立即记录本次切换起点。
+     * 冷却期内返回 false（调用方不得继续切换）；终态再以 [onSwitched] 落最终时间。
+     */
+    @Synchronized
+    fun tryBeginSwitch(cooldownSeconds: Int = NodeHealthPolicy.DEFAULT_COOLDOWN_SECONDS): Boolean {
+        if (cooldownRemainingMs(cooldownSeconds) > 0L) return false
+        lastSwitchAtMs = nowMs()
+        return true
     }
 
     /** 连续无候选通知是否允许发出：首次立即，之后按间隔限频。 */
@@ -434,5 +749,82 @@ class NodeHealthFailoverGuard(
 
     companion object {
         const val COOLDOWN_NOTIFY_INTERVAL_MS = 60_000L
+    }
+}
+
+/**
+ * 1.0.16 failedProfileIds 过期机制：失败节点只在 TTL 内被排除出候选，
+ * 过期后自动重新参与候选挑选（避免一次失败永久拉黑），单调时钟计时。
+ */
+class FailedProfileRegistry(
+    private val ttlMs: Long = NodeHealthPolicy.FAILED_PROFILE_TTL_SECONDS * 1_000L,
+    private val nowMs: () -> Long = { monotonicNowMs() },
+) {
+    private val failedAt = LinkedHashMap<String, Long>()
+
+    fun mark(profileId: String) {
+        if (profileId.isNotBlank()) failedAt[profileId] = nowMs()
+    }
+
+    fun isFailed(profileId: String): Boolean {
+        expire()
+        return failedAt.containsKey(profileId)
+    }
+
+    /** 当前仍有效的失败节点 id 快照（自动先清理过期项）。 */
+    fun snapshot(): Set<String> {
+        expire()
+        return LinkedHashSet(failedAt.keys)
+    }
+
+    fun expire() {
+        if (failedAt.isEmpty()) return
+        val now = nowMs()
+        val iterator = failedAt.entries.iterator()
+        while (iterator.hasNext()) {
+            val (_, at) = iterator.next()
+            if (now - at > ttlMs) iterator.remove()
+        }
+    }
+
+    fun clear() {
+        failedAt.clear()
+    }
+}
+
+/** 1.0.16 单调时钟（不受系统时间调整影响）；JVM 单测环境回退 System.nanoTime。 */
+internal fun monotonicNowMs(): Long =
+    runCatching { android.os.SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
+
+/**
+ * 1.0.16 对照探活熔断：连续多次探活被环境原因跳过（无底层网络 / 底层未 VALIDATED / 本地入站不可用 /
+ * VPN 未连接等对照前置不满足）后进入熔断退避，调用方按 [NodeHealthPolicy.SKIP_BREAKER_MULTIPLIER]
+ * 放大探活间隔，避免每轮都触发探活与日志刷屏；任一真实探活结果（成功/失败）即复位。
+ */
+class HealthSkipBreaker(
+    private val threshold: Int = NodeHealthPolicy.SKIP_BREAKER_THRESHOLD,
+) {
+    init {
+        require(threshold >= 1) { "threshold must be >= 1" }
+    }
+
+    var consecutiveSkips: Int = 0
+        private set
+
+    val tripped: Boolean get() = consecutiveSkips >= threshold
+
+    /** 记录一次环境跳过；返回是否已触发熔断。 */
+    fun onSkipped(): Boolean {
+        consecutiveSkips += 1
+        return tripped
+    }
+
+    /** 得到真实探活结果（成功/失败计数）：复位熔断。 */
+    fun onProbed() {
+        consecutiveSkips = 0
+    }
+
+    fun reset() {
+        consecutiveSkips = 0
     }
 }

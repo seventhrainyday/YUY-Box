@@ -12,6 +12,14 @@ data class PerAppPolicy(
 )
 
 /**
+ * 分应用包名统一规范化：trim、去空、去重、排序。
+ * 三核构建 [PerAppPolicy] 与 TUN 指纹必须使用同一口径，避免同一组包名因顺序/空白/重复
+ * 产生不同指纹或重复调用 addAllowed/DisallowedApplication。
+ */
+fun normalizePerAppPackages(packages: List<String>): List<String> =
+    packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+
+/**
  * 引擎创建 TUN 所需的一切，与 libbox / Android VpnService.Builder 的类型解耦。
  * [EngineHost.openTun] 负责把这些地址、路由、DNS、分应用策略落到 Android VpnService.Builder。
  */
@@ -68,7 +76,7 @@ fun TunRequest.tunFingerprint(): String = buildString {
     field("ipv6ExcludeRoutes", cidrs(ipv6ExcludeRoutes))
     field("allowBypass", allowBypass.toString())
     field("metered", metered.toString())
-    field("perApp", perApp?.let { "${it.mode}:${it.packages.sorted().joinToString(",")}" } ?: "all")
+    field("perApp", perApp?.let { "${it.mode}:${normalizePerAppPackages(it.packages).joinToString(",")}" } ?: "all")
     field("excludeSelf", excludeSelf.toString())
 }
 

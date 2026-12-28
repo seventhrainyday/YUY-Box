@@ -7,6 +7,7 @@ import com.yuybox.app.logging.EngineTrace
 import com.yuybox.app.logging.NetworkLogClassifier
 import com.yuybox.app.engine.EngineDelay
 import com.yuybox.app.engine.EngineEvent
+import com.yuybox.app.engine.EngineException
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLog
 import com.yuybox.app.engine.EngineLogLevel
@@ -18,6 +19,7 @@ import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
+import com.yuybox.app.service.HealthProbeErrorCode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -190,6 +192,8 @@ class MihomoEngine internal constructor(
         withContext(Dispatchers.IO) {
             try {
                 startKernel(session)
+                // 27：三核 start/reload/restore 统一本地 mixed 入站监听后验；失败抛错由 catch 回滚，不报已连接。
+                verifyReloadLocalMixedListening(session)
                 EngineTrace.step("mihomo", "start ok", "tunFd=$tunFd")
             } catch (t: Throwable) {
                 EngineTrace.error("mihomo", "start failed", "reason=${t.message ?: t.javaClass.name}")
@@ -302,17 +306,23 @@ class MihomoEngine internal constructor(
     }
 
     override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {
-        val api = client ?: return
+        // 1.0.16 Mihomo API 异常不吞成 delay=0：Clash API 客户端缺失/异常必须抛错（服务层按结构化
+        // 错误码归因为环境问题跳过），只有 Clash API 明确返回 504/408（测速超时）才算节点测速失败。
+        val api = client ?: throw EngineException(
+            HealthProbeErrorCode.encode(HealthProbeErrorCode.ENGINE_API_ERROR, "Mihomo Clash API 客户端未连接，无法 URL 测速"),
+        )
         val testUrl = url?.takeIf { it.isNotBlank() } ?: settings.testUrl.ifBlank { DEFAULT_TEST_URL }
         val timeout = (timeoutMs ?: settings.testTimeoutMs).coerceIn(1000, 30000)
         val nowSeconds = System.currentTimeMillis() / 1000
         withContext(Dispatchers.IO) {
             if (targetTag in groupTags) {
-                val delays = runCatching { api.groupDelay(targetTag, testUrl, timeout) }
-                    .getOrElse {
-                        warnTelemetry(it)
-                        emptyMap()
-                    }
+                val delays = try {
+                    api.groupDelay(targetTag, testUrl, timeout)
+                } catch (t: Throwable) {
+                    warnTelemetry(t)
+                    if (!isDelayTimeoutFailure(t)) throw apiError(t)
+                    emptyMap()
+                }
                 if (delays.isNotEmpty()) {
                     emit(
                         EngineEvent.Delays(
@@ -329,11 +339,13 @@ class MihomoEngine internal constructor(
                     )
                 }
             } else {
-                val delayMs = runCatching { api.delay(targetTag, testUrl, timeout) }
-                    .getOrElse {
-                        warnTelemetry(it)
-                        0
-                    }
+                val delayMs = try {
+                    api.delay(targetTag, testUrl, timeout)
+                } catch (t: Throwable) {
+                    warnTelemetry(t)
+                    if (!isDelayTimeoutFailure(t)) throw apiError(t)
+                    0
+                }
                 emit(
                     EngineEvent.Delays(
                         mapOf(targetTag to EngineDelay(tag = targetTag, type = "", delayMs = delayMs, timeSeconds = nowSeconds)),
@@ -342,6 +354,18 @@ class MihomoEngine internal constructor(
             }
         }
     }
+
+    /** 1.0.16 只有 Clash API 504/408（测速超时/无响应）才算节点测速失败；其它异常都是 API 异常。 */
+    private fun isDelayTimeoutFailure(t: Throwable): Boolean =
+        t is ClashApiException && (t.status == 504 || t.status == 408)
+
+    private fun apiError(t: Throwable): EngineException = EngineException(
+        HealthProbeErrorCode.encode(
+            HealthProbeErrorCode.ENGINE_API_ERROR,
+            "Mihomo Clash API 异常：${LogRedactor.redact(t.message ?: t.javaClass.simpleName)}",
+        ),
+        t,
+    )
 
     override suspend fun closeConnection(id: String) {
         val api = client ?: return
@@ -730,7 +754,9 @@ class MihomoEngine internal constructor(
      *
      * 判定见 [LocalListenVerifier]：/proc/net/tcp(6) 可读时按 LISTEN + 地址范围（lanShare 要求通配）
      * + 属主判定；读不到（Android 权限/格式差异）时回退 loopback TCP connect，不因读不到 /proc
-     * 误判绑定失败。UDP（mixed 同端口也监听）只做 trace 参考记录，不参与回滚判定。
+     * 误判绑定失败。1.0.16 #34：lanShare + /proc 不可读的兜底通过**不是**通配已校验
+     * （`wildcardVerified=false`），trace 也要如实写 unverified，不得写 "verified"。
+     * UDP（mixed 同端口也监听）只做 trace 参考记录，不参与回滚判定。
      */
     private fun verifyReloadLocalMixedListening(session: EngineSession) {
         if (!session.settings.localMixedEnabled) return
@@ -744,11 +770,20 @@ class MihomoEngine internal constructor(
                     "（绑定失败，端口可能被占用）：${result.detail}",
             )
         }
-        EngineTrace.step(
-            "mihomo",
-            "local mixed listener verified",
-            "port=$port requireWildcard=$requireWildcard path=${result.path} detail=${result.detail}",
-        )
+        if (requireWildcard && !result.wildcardVerified) {
+            // /proc 不可读、回退 loopback connect 通过：不能报告成已校验通配（1.0.16 #34）。
+            EngineTrace.step(
+                "mihomo",
+                "local mixed listener unverified fallback (lanShare wildcard not confirmed)",
+                "port=$port requireWildcard=$requireWildcard path=${result.path} detail=${result.detail}",
+            )
+        } else {
+            EngineTrace.step(
+                "mihomo",
+                "local mixed listener verified",
+                "port=$port requireWildcard=$requireWildcard path=${result.path} detail=${result.detail}",
+            )
+        }
         // UDP 只做参考记录：/proc/net/udp(6) 可能不可读、UDP 无 connect 兜底，失败不触发回滚。
         val wildcardUdp = runCatching { listenVerifier.observeWildcardUdpBound(port) }.getOrNull()
         if (wildcardUdp != null) {

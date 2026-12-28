@@ -232,9 +232,16 @@ object SubscriptionParser {
                 )
             }
         }
-        // dialer-proxy 引用回填：按 Clash proxy 名称解析为节点 id；目标不存在时标记不支持。
-        val idByName = LinkedHashMap<String, String>()
-        profiles.forEach { idByName.putIfAbsent(it.name, it.id) }
+        // dialer-proxy 引用回填：按 Clash proxy 名称解析为节点 id；目标不存在或同名歧义时标记不支持。
+        val idsByName = LinkedHashMap<String, MutableList<String>>()
+        profiles.forEach { p ->
+            if (p.name.isNotBlank()) idsByName.getOrPut(p.name) { ArrayList() }.add(p.id)
+        }
+        // 同名节点报告（名称绑定 dialer-proxy/分组会歧义；不静默按首个匹配绑定）。
+        val duplicateNames = idsByName.filter { it.key.isNotBlank() && it.value.size > 1 }.keys
+        for (name in duplicateNames) {
+            errors.add(ParseError(1, "proxies[$name]", "Clash 订阅存在同名节点「$name」，名称无法唯一绑定（dialer-proxy 等可能错位）", "name"))
+        }
         val dialerByProfileName = LinkedHashMap<String, String>()
         for (item in proxies) {
             val map = item as? Map<Any?, Any?> ?: continue
@@ -245,11 +252,22 @@ object SubscriptionParser {
         for (i in profiles.indices) {
             val item = profiles[i]
             val targetName = dialerByProfileName[item.name] ?: continue
-            val targetId = idByName[targetName]
-            profiles[i] = if (targetId != null && targetId != item.id) {
-                item.copy(detourProfileId = targetId)
-            } else {
-                item.copy(unsupportedReason = appendReason(item.unsupportedReason, "Clash dialer-proxy 指向不存在的节点「$targetName」"))
+            val candidates = idsByName[targetName].orEmpty()
+            val targetId = if (candidates.size == 1) candidates.first() else null
+            profiles[i] = when {
+                candidates.size > 1 -> item.copy(
+                    unsupportedReason = appendReason(
+                        item.unsupportedReason,
+                        "Clash dialer-proxy 目标名称「$targetName」匹配到多个节点，无法确定绑定（请改名后重新导入）",
+                    ),
+                )
+                targetId != null && targetId != item.id -> item.copy(detourProfileId = targetId)
+                else -> item.copy(
+                    unsupportedReason = appendReason(
+                        item.unsupportedReason,
+                        "Clash dialer-proxy 指向不存在的节点「$targetName」",
+                    ),
+                )
             }
         }
         return ParseResult(profiles, errors)

@@ -5,6 +5,7 @@
 > 参考对象仅限 NekoBox 公开界面结构与 sing-box 官方文档；不复制其代码/素材/商标。
 > **1.0.14 真机状态**：1.0.14 完成归因滑动窗口/代次、lanShare 同端口 reload、通知浅深字色、TCP protect、省电退避/日志批写；1.0.14 已合并 main/tag v1.0.14 由 GitHub Actions 发 Release（签名证书核对 64181674…）；真机项与覆盖安装 1.0.13→1.0.14 待用户验收（ACCEPTANCE 3.16），不得写成“已通过真机”。
 > **1.0.15 真机状态**：1.0.15 完成节点健康检查/故障转移（含冷却期通知/回滚真实状态通知）、IPv6 AUTO 跟随、应用内检查更新、geodata 12h 更新/APK 去 geodata、节点拖拽排序、订阅失败通知/经代理更新、路由规则应用选择器，以及第三轮 pre-tag 修复（订阅脱敏顺序、geodata marker 分类/自愈、Mihomo LocalListenProbe、failover 冷却/通知重试、TCP 测速 fd 泄漏、归因 span/代次、脱敏脚本+CI）；**已合并 main（`f2a62d2ec35a9c15d4fb24b570db5b057f3e1396`，Merge branch 'fix/1.0.15'）/ 已打 tag `v1.0.15` / 已发 Release**（https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.15 ，非 draft；Actions run 52301218166：redaction / build / Attach signed APKs to GitHub Release 全部 success）；真机项与覆盖安装 1.0.14→1.0.15 待用户验收（ACCEPTANCE 3.17），不得写成“已通过真机”。
+> **1.0.16 状态（进行中；尚未构建/发版）**：分支 `fix/1.0.16`；H 线完成 1.0.15 三残留（ConfigRedactor Bearer 顺序、Mihomo lanShare `/proc` 兜底不误报已校验通配、通知权限关闭时健康告警应用内横幅）与发版准备（默认 versionName 1.0.16、模式语义矩阵/规则顺序语义文档、`docs/1.0.16-audit-notes.md` 大纲）；**A–G 线待填**；**未合并 main、未打 tag、未发 Release、未跑 1.0.16 全量构建/单测**；测试数/哈希等由主代理构建后填。
 
 > **三内核阶段的严格区分**：本文的「完成」只表示代码 + 单测/配置解析（含 golden）已完成，**不代表真机通过**；
 > 三内核（sing-box / Mihomo / Xray）与链式增强的真机数据面验收见 `ACCEPTANCE.md`，当前该文件全部数据面条目仍为「未实测」。
@@ -219,6 +220,25 @@
 | E5 | 规则排序/启停/任意出站或分组 | 完成 | RoutingScreen |
 | E6 | 规则集下载/缓存/失败保留旧缓存 | 完成 | RuleSetUpdater 原子替换 |
 | E7 | 无条件 hijack-dns + FakeIP 豁免顺序（v1.0.2 移到用户规则之前） | 完成 | `auditHijackDns*` / `auditFakeIp*` 测试 |
+
+### E0. 模式语义矩阵与规则顺序语义（1.0.16 文档化）
+
+> 完整表与说明见 README「模式语义矩阵与规则顺序语义」；以 `fix/1.0.16` 当前生成器为准（只描述生成的配置语义，不代表真机通过）。1.0.16 起三核规则顺序统一，旧行 E1 中“GLOBAL 下 ip_is_private 仍直连”的表述以本表为准：bypassLan/bypassCn 仅在 RULE 模式生成。
+
+| 行为 | RULE | GLOBAL | DIRECT |
+|---|---|---|---|
+| 用户路由规则 | 三核生成（按 `sortOrder`） | 三核不生成（warning `RULES_IGNORED_ROUTE_MODE`） | 不生成 |
+| bypassLan | 三核生成（sing-box `ip_is_private`；Mihomo/Xray 私有 IP CIDR） | 不生成 | 不生成 |
+| bypassCn | 三核生成（Mihomo 离线 geodata；sing-box `rule_set`；Xray geosite/geoip；DNS 侧国内域名→直连 DNS） | 不生成 | 不生成 |
+| DNS | 远程+直连按设置，用户 DNS 规则生效，FakeIP 可选 | 同 RULE | 仅直连 DNS（sing-box 不生成用户 DNS 规则；FakeIP 服务/映射保留） |
+| final | 选中节点/组 | sing-box/Xray：选中节点/组；Mihomo：`mode: rule` + 显式 GLOBAL 组 + `MATCH,GLOBAL` | `direct` |
+
+规则顺序（三核统一，1.0.16）：**FakeIP 段 REJECT / DNS 劫持 → 用户规则（sortOrder）→ bypassLan → bypassCn → final**
+
+- sing-box：`sniff` → `protocol=dns` hijack-dns → FakeIP 段 reject → 用户规则 → bypassLan → bypassCn → `final`
+- Mihomo：FakeIP 段 REJECT → 用户规则 → bypassLan → bypassCn → `MATCH`（DNS 劫持由 `tun.dns-hijack: any:53` + DNS 配置承担）
+- Xray：`inboundTag dns-remote/dns-direct` 路由 → `port 53 → dns` → FakeIP 段 block → 用户规则 → bypassLan → bypassCn → `final`（`network tcp,udp`）
+- 限制：Mihomo 内核原生 `mode: global/direct` 会忽略 `rules`（本应用三模式统一 `mode: rule`，直连/全局用 `MATCH,DIRECT`/`MATCH,GLOBAL` 表达）；Mihomo `store-selected: false` 导致 reload/重启后组内手选回到配置首项；真机数据面未验收。
 
 ## F. 按应用代理（两套，界面区分）
 
@@ -447,3 +467,8 @@
 | S59 | 1.0.15 最终干净验证 | 完成（commit 4467f73，HEAD） | 单测 830（104/177含1skip/50/499；0 failures/0 errors/1 skipped）、`BUILD SUCCESSFUL in 41m 42s`（105 tasks，含 lintDebug）、签名三ABI（arm64 56,937,929 `7fa246fd…f7ed` / armv7 57,764,203 `5323c0b6…86ee` / x86_64 60,915,970 `f6a2c8c7…55dc`）、apksigner v2、官方解析13/1、Go测试 ok 0.235s、evidence 脱敏 OK；日志 `clean-clone-test-build-1015.log`（HEAD）、`clean-clone-post-1015.txt`、`kernel-config-validate-1.0.15.txt`、`mihomo-go-test-1015.log`、`apk-size-manifest-1015.txt`；旧 `4d78b86/772/5de1ece3…` 证据已改名 `superseded-4d78b86-*` 仅留档不引用；已合并 main（`f2a62d2`）/ 已打 tag `v1.0.15` / 已发 Release（见 S61）；真机/覆盖安装待验收 |
 | S60 | 1.0.15 第三轮 pre-tag 修复 | 完成（代码+单测；真机待验收） | (a) SubscriptionUpdatePolicy.redactSecrets 顺序修正 + 测试；(b) GeoDataProvisioner 未知 marker 分类/自愈 + 测试；(c) Mihomo LocalListenProbe `/proc/net/tcp(6)` 通配 LISTEN+属主 uid/inode，`/proc` 不可读回退 loopback connect 不误回滚，UDP 仅 trace；(d) CI build `needs: redaction`、fix/* push 跑单测+lint、发布/签名仅 main/tag/PR/dispatch、redaction 全分支；(e) failover 冷却期通知/切换失败进冷却/SELECTOR 回滚真实状态通知/postHealthAlert 重试 1 次 WARN；(f) TCP 测速 fd 泄漏修复、protect 失败/超时/不可达区分；(g) 归因 span 允许采样间隔（silenceSince）、代次 token 取数前捕获/emit 前复检；(h) 脱敏脚本扩全仓+auth/bearer+CI；(i) 旧 evidence 作废标注；(j) README geodata/Baseline Profile 表述纠正 |
 | S61 | 1.0.15 发版与 Release 资产核对 | 完成（tag v1.0.15，已发 Release） | 合并 main `f2a62d2ec35a9c15d4fb24b570db5b057f3e1396`（Merge branch 'fix/1.0.15'）；tag `v1.0.15`；Actions run [52301218166](https://github.com/seventhrainyday/YUY-Box/actions/runs/52301218166)：redaction / build / Attach signed APKs to GitHub Release 全部 success；Release https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.15 （非 draft）；GitHub Release 正式资产（CI 构建，已下载 apksigner 核对 v2 Verified、证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`、aapt versionCode=10015/versionName=1.0.15、不含 geodata、含 libbox/libmihomo/libxray）：app-arm64-v8a-release.apk 56,939,469 bytes `fe4ffb8162868b15764f239c40cb624bfe26937f937c257eb99d42c7e5e953e7`、app-armeabi-v7a-release.apk 57,763,303 `8184a07da9987297636f036814dc00b817dc69bd22d767471facedb3ec2d9a6b`、app-x86_64-release.apk 60,916,226 `4feb33a56890789299a3266eddffde7eadaf5258a8a18cd2258867315510ccf4`；与本地干净 clone 验证构建（arm64 56,937,929 `7fa246fd…`，830 测试验证证据）哈希/大小不同，本地=验证证据、GitHub Release=正式发版资产；真机/覆盖安装仍待验收 |
+| S62 | 1.0.16 脱敏 Bearer 顺序（H 线） | 完成（代码+单测；未构建/未发版） | `ConfigRedactor.redactText` 先跑 `BEARER_REGEX` 再跑 JSON/键值/冒号规则：`authorization=Bearer <token>` 不再漏真 token；`PersistentLog` 落盘/导出仍只走 `LogRedactor.redact`→`ConfigRedactor.redactText` 同一实现；测试 `redactTextRedactsBearerTokenBeforeKeyValueRules`、`logRedactorSharesTheSameBearerRuleAsConfigRedactor`、`appendRedactsAuthorizationBearerThroughSharedLogRedactor` |
+| S63 | 1.0.16 lanShare `/proc` 兜底不误报通配（H 线） | 完成（代码+单测；未构建/未发版） | `/proc` 不可读仍回退 loopback connect（不误回滚），但 lanShare 返回 `FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED` + `wildcardVerified=false`、detail `wildcard NOT verified`、trace unverified；修正 IPv4-mapped IPv6 常量（`0000000000000000FFFF000000000000` / `0000000000000000FFFF00000100007F`）与照抄错误值断言；测试 `verifierFallsBackToLoopbackConnectWhenProcUnreadable`、`verifierFallbackWithoutWildcardRequirementKeepsPlainFallbackPath`、`reloadLanShareWithUnreadableProcStillPassesViaLoopbackFallbackNotWildcardVerified` 等 |
+| S64 | 1.0.16 健康告警通知权限替代提示（H 线） | 完成（代码+单测；未构建/未发版） | `YuyNotifications.notificationsEnabled`（应用开关 + Alerts 渠道）；`postHealthAlert` 关闭时返回 false 不再误报；`deliverHealthAlert(notificationsEnabled=…)` 返回 `fallback=IN_APP_BANNER`、attempts=0 不重试；YuyVpnService 写 `ServiceState.healthAlertBanner`；主页 InfoBanner + 知道了；测试 `deliverHealthAlertFallsBackToInAppBannerWhenNotificationsDisabled`、`healthAlertBannerTextContainsTitleAndMessage` |
+| S65 | 1.0.16 版本/语义文档/审计大纲（H 线） | 完成（文档；未构建/未发版） | `app/build.gradle.kts` 默认 versionName 1.0.16（versionCode 10016）；README/CHANGELOG/ACCEPTANCE/FEATURE_MATRIX/PROGRESS 1.0.16 章节骨架（不写合并/发版/测试数）；README + 本文件「模式语义矩阵、规则顺序语义」；`docs/1.0.16-audit-notes.md` 大纲（A–H 分线、验证数字占位 `TBD`） |
+| S66 | 1.0.16 最终验证与发版 | 待主代理构建后填 | TBD（单测数、构建、签名 Release、APK 体积/哈希、官方解析、evidence 脱敏、真机/覆盖安装） |

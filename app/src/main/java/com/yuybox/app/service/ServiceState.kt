@@ -138,6 +138,11 @@ object ServiceState {
     val status = MutableStateFlow(ConnectionStatus.STOPPED)
     val error = MutableStateFlow<String?>(null)
     val warnings = MutableStateFlow<List<String>>(emptyList())
+    /**
+     * 1.0.16 #34：通知权限关闭/通知渠道被禁用时，健康检查/自动故障转移告警的替代提示
+     * （主页应用内横幅）。null=无；由 YuyVpnService 在通知未能送达时写入，用户可关闭。
+     */
+    val healthAlertBanner = MutableStateFlow<String?>(null)
     val serviceMode = MutableStateFlow(ServiceMode.VPN)
     /** 当前生效的路由模式/绕过大陆（供通知栏展示；由服务在读取设置时同步）。 */
     val routeMode = MutableStateFlow(RouteMode.RULE)
@@ -156,6 +161,12 @@ object ServiceState {
     val outboundDelays = MutableStateFlow<Map<String, DelayInfo>>(emptyMap())
     val groups = MutableStateFlow<Map<String, GroupView>>(emptyMap())
     val outboundTraffic = MutableStateFlow<Map<String, OutboundTraffic>>(emptyMap())
+    /**
+     * 23：服务确认「已生效」的配置 hash 与会话代次（仅引擎启动/重载成功提交后写入）。
+     * ViewModel 只把这里回写的 hash 记为 applied，发送失败/超时不得自行记 applied。
+     */
+    val appliedConfigHash = MutableStateFlow("")
+    val appliedGeneration = MutableStateFlow(0L)
     val trafficSplit = MutableStateFlow(TrafficSplit())
     val exitIp = MutableStateFlow<ExitIpInfo?>(null)
     /** profileId -> tag（由生成配置时记录，用于把内核 tag 映射回节点）。 */
@@ -299,6 +310,8 @@ object ServiceState {
         connectedGroupName.value = ""
         engine.value = KernelEngine.SING_BOX
         engineVersion.value = ""
+        appliedConfigHash.value = ""
+        appliedGeneration.value = 0L
     }
 
     /** 切换内核/重载时重置内核级状态（连接/延迟/分组/出站流量），保留会话总流量与计时。 */

@@ -28,6 +28,7 @@ object ProcessRestart {
     const val RESTORE_STATUS_FILE = "restore-status"
     const val RESTORE_REQUEST_FILE = "restore-request"
     const val TRAMPOLINE_GENERATION_FILE = "restart-trampoline-generation"
+    const val USER_STOP_MARKER_FILE = "guard-user-stop"
     private const val RESTORE_WAIT_INTERVAL_MS = 100L
     private const val RESTORE_WAIT_ATTEMPTS = 80
     private const val GUARD_WAIT_INTERVAL_MS = 100L
@@ -37,6 +38,8 @@ object ProcessRestart {
     // :restart 进程可能是冷启动；等待跳板写出 ready marker 的时间放宽到 4 秒，
     // 避免旧进程过早 abort 导致守卫已建立但新进程永不启动。
     private const val TRAMPOLINE_WAIT_ATTEMPTS = 80
+    /** 26：进程重启单飞（同一时刻只允许一轮切核重启在尝试）。 */
+    private val restartInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun markAutoConnect(context: Context, enabled: Boolean, targetEngine: String? = null) {
         val normalizedTarget = targetEngine?.trim().orEmpty()
@@ -72,11 +75,16 @@ object ProcessRestart {
     fun peekTargetEngine(context: Context): String? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_TARGET_ENGINE, null)?.takeIf { it.isNotBlank() }
 
-    private fun writeRestoreRequest(context: Context, enabled: Boolean, targetEngine: String?) {
+    private fun writeRestoreRequest(
+        context: Context,
+        enabled: Boolean,
+        targetEngine: String?,
+        generation: String? = null,
+    ) {
         runCatching {
             val file = java.io.File(context.filesDir, RESTORE_REQUEST_FILE)
             val tmp = java.io.File(context.filesDir, RESTORE_REQUEST_FILE + ".tmp")
-            tmp.writeText(RestoreHandoffPolicy.encodeRestoreRequest(enabled, targetEngine))
+            tmp.writeText(RestoreHandoffPolicy.encodeRestoreRequest(enabled, targetEngine, generation))
             if (file.exists()) file.delete()
             if (!tmp.renameTo(file)) {
                 tmp.copyTo(file, overwrite = true)
@@ -120,6 +128,22 @@ object ProcessRestart {
     fun isTrampolineGenerationCurrent(context: Context, generation: String?): Boolean =
         RestoreHandoffPolicy.trampolineGenerationMatches(readTrampolineGeneration(context), generation)
 
+    /** 26：用户主动停止标记（守卫看门狗据此不再自动恢复，只保持阻断等待用户操作）。 */
+    fun writeUserStopMarker(context: Context) {
+        val app = context.applicationContext ?: context
+        runCatching { java.io.File(app.filesDir, USER_STOP_MARKER_FILE).writeText(System.currentTimeMillis().toString()) }
+    }
+
+    fun clearUserStopMarker(context: Context) {
+        val app = context.applicationContext ?: context
+        runCatching { java.io.File(app.filesDir, USER_STOP_MARKER_FILE).delete() }
+    }
+
+    fun hasUserStopMarker(context: Context): Boolean {
+        val app = context.applicationContext ?: context
+        return runCatching { java.io.File(app.filesDir, USER_STOP_MARKER_FILE).isFile }.getOrDefault(false)
+    }
+
     /**
      * 重启 App 进程以切换内核。调用前 active 配置（新内核）已落盘。
      * @param wasConnected 重启前是否需要自动恢复连接
@@ -133,6 +157,12 @@ object ProcessRestart {
         onFailure: ((String) -> Unit)? = null,
     ) {
         val app = context.applicationContext
+        // 26：单飞：并发切核请求只保留第一轮（其余明确失败回调，不产生多轮杀进程/守卫竞态）。
+        if (!restartInFlight.compareAndSet(false, true)) {
+            PersistentLog.append("WARN", "[ENGINE] process restart rejected: another engine-switch restart is already in flight")
+            runCatching { onFailure?.invoke("切内核重启已在进行中，已忽略重复请求") }
+            return
+        }
         PersistentLog.append(
             "INFO",
             "[ENGINE] process restart requested for engine switch (wasConnected=$wasConnected, vpnMode=$vpnMode); old process will exit",
@@ -188,10 +218,18 @@ object ProcessRestart {
     }
 
     private fun abortRestart(app: Context, reason: String, guardActive: Boolean, onFailure: ((String) -> Unit)?) {
+        restartInFlight.set(false)
         // 即使调用方认为守卫未就绪，也要再按存活校验确认一次：绝不停止已经接管 TUN 的守卫。
         val guardBlocking = guardActive || GuardVpnService.isBlocking(app)
         PersistentLog.append("ERROR", "[ENGINE] engine switch aborted: $reason")
         markAutoConnect(app, false)
+        // 26：abort 递增/替换 generation，使已发出的旧跳板/旧守卫自动恢复请求立即失效。
+        runCatching {
+            writeTrampolineGeneration(
+                app,
+                com.yuybox.app.system.GuardRestorePolicy.abortedGeneration(readTrampolineGeneration(app)),
+            )
+        }
         if (EngineSwitchGuardPolicy.shouldStopGuardOnAbort(guardBlocking)) {
             // 让 :guard 进程自己串行判断：只有尚未建立 TUN 才停止，已接管则忽略停止请求；
             // 避免「本进程检查时未就绪、stopService 到达时刚好接管」的竞态把 VPN 关掉。
@@ -224,12 +262,25 @@ object ProcessRestart {
         }
         val oldPid = Process.myPid()
         // 跳板必须写出 ready marker 才能确认 Activity 真正启动；未确认前绝不杀旧进程。
-        runCatching { java.io.File(app.filesDir, TRAMPOLINE_READY_MARKER).delete() }
+        // 26：删旧 marker 失败直接 abort（残留旧 marker 会让旧进程误以为跳板已就绪而提前自杀）。
+        val staleReadyMarker = java.io.File(app.filesDir, TRAMPOLINE_READY_MARKER)
+        if (staleReadyMarker.exists() && !staleReadyMarker.delete()) {
+            abortRestart(
+                app,
+                "无法删除旧的跳板 ready marker；已取消切内核并保留旧连接",
+                guardActive,
+                onFailure,
+            )
+            RestartExitLock.release()
+            return
+        }
         // 每轮切核唯一令牌：防止上一轮残留/被系统复用的跳板实例抢跑本轮恢复。
         val generation = "${System.currentTimeMillis()}-${oldPid}"
         writeTrampolineGeneration(app, generation)
         val restoreAfterSwitch = peekAutoConnect(app)
         val targetEngine = peekTargetEngine(app)
+        // 26：把本轮 generation 写进 restore-request，守卫看门狗重试前校验 generation/target。
+        writeRestoreRequest(app, restoreAfterSwitch, targetEngine, generation)
         PersistentLog.append(
             "INFO",
             "[ENGINE] launching restart trampoline restore=$restoreAfterSwitch target=${targetEngine ?: "active"} generation=$generation",
@@ -309,8 +360,21 @@ object ProcessRestart {
      * 恢复参数由跳板从 Intent extras / restore-request 文件解析后显式传入，绝不在此重新读
      * SharedPreferences（:restart 进程缓存可能停留在上一次切内核的旧值）。
      */
-    fun startRestoreServiceFromTrampoline(context: Context, targetEngine: String?): Boolean {
+    fun startRestoreServiceFromTrampoline(
+        context: Context,
+        targetEngine: String?,
+        generation: String? = null,
+    ): Boolean {
         val app = context.applicationContext ?: context
+        // 26：跳板恢复启动前做最后一次 generation 校验，旧请求/被更新重启取代时必须放弃。
+        if (!isTrampolineGenerationCurrent(app, generation)) {
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] auto-restore generation check failed: incoming=${generation.orEmpty().ifBlank { "legacy" }} current=${readTrampolineGeneration(app) ?: "none"}; abort restore",
+            )
+            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("stale-generation"))
+            return false
+        }
         val intent = Intent(app, com.yuybox.app.service.YuyVpnService::class.java)
             .setAction(com.yuybox.app.service.YuyVpnService.ACTION_START)
             .putExtra(EXTRA_RESTORE_AFTER_SWITCH, true)

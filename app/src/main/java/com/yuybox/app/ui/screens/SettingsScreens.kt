@@ -169,7 +169,10 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 Spacer(Modifier.height(4.dp))
                 SwitchRow(
                     title = tr("允许应用绕过 VPN（allowBypass）", "Allow apps to bypass VPN"),
-                    subtitle = tr("部分系统应用可绕过 VPN 直连；普通场景不必开启", "Some system apps may bypass the VPN; usually unnecessary"),
+                    subtitle = tr(
+                        "泄漏面开关：开启后部分应用可绕过 VPN 直接出网（不受代理/规则约束）；与 DENYLIST 分应用叠加时，被排除应用同样直连。普通场景不必开启。",
+                        "Leak-surface switch: lets some apps send traffic outside the VPN (bypassing proxy/rules); stacks with per-app DENYLIST exclusions. Usually unnecessary.",
+                    ),
                     checked = ui.settings.allowBypass,
                     onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(allowBypass = checked) } },
                 )
@@ -381,8 +384,14 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 SwitchRow(
                     title = tr("节点健康检查（自动故障转移）", "Node health check (auto failover)"),
                     subtitle = tr(
-                        "单节点模式下周期 URL 探活；连续 3 次失败自动切换到同订阅/分组内延迟最低且已启用的可用节点，并通知原因与新节点。自动测速组/链式组不接管；息屏时探活间隔拉长。",
-                        "Periodic URL probes in single-node mode; after 3 consecutive failures, switches to the lowest-latency enabled usable node in the same group/subscription and notifies the reason and new node. URL-test/chain groups are not taken over; probe interval is longer with the screen off.",
+                        "默认开启。单节点模式下周期 URL 探活；连续 3 次失败自动切换到同订阅/分组内延迟最低且已启用的可用节点，并通知原因与新节点。" +
+                            "监控范围：仅单节点（未分组/文件夹节点、SELECTOR 组当前选中节点）；URL_TEST/CHAIN 组与 detour 链不接管；" +
+                            "RULE 模式下 sing-box/Mihomo 按节点 tag 直接测速，Xray 经本地 mixed 应用层探活会走路由规则（测速 URL 被判直连/阻断时跳过本轮、不计失败）。" +
+                            "切换后已建立的存量长连接不会自动断开，仍走旧节点直到重连；息屏时探活间隔拉长。",
+                        "On by default. Periodic URL probes in single-node mode; after 3 consecutive failures, switches to the lowest-latency enabled usable node in the same group/subscription and notifies the reason and new node. " +
+                            "Scope: single node only (ungrouped/folder node, SELECTOR group's current node); URL_TEST/CHAIN groups and detour chains are not taken over; " +
+                            "in RULE mode sing-box/Mihomo URL-test the node tag directly while Xray's app-layer probe through the local mixed inbound follows routing rules (skipped when the test URL is routed direct/blocked). " +
+                            "Existing long-lived connections are not closed and keep using the old node until they reconnect; probe interval is longer with the screen off.",
                     ),
                     checked = ui.settings.nodeHealthCheckEnabled,
                     onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(nodeHealthCheckEnabled = checked) } },

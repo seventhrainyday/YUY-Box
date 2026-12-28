@@ -51,6 +51,9 @@ data class SessionRollbackSnapshot(
     /** 通知栏切模式时需随会话一起回滚的设置（默认值兼容旧测试/调用）。 */
     val routeMode: RouteMode = RouteMode.RULE,
     val bypassCn: Boolean = false,
+    /** 25：服务已确认生效的 applied 配置（失败回滚时随旧会话一起恢复）。 */
+    val appliedConfigHash: String = "",
+    val appliedGeneration: Long = 0L,
 )
 
 /**
@@ -91,5 +94,7 @@ object SessionRollback {
     /** 回滚 ServiceState 的 engine/engineVersion/tags/profileName 到旧快照。 */
     fun restoreState(snapshot: SessionRollbackSnapshot) {
         snapshot.state.restore()
+        ServiceState.appliedConfigHash.value = snapshot.appliedConfigHash
+        ServiceState.appliedGeneration.value = snapshot.appliedGeneration
     }
 }

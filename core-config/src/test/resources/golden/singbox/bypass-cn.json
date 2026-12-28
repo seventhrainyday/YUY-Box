@@ -23,7 +23,15 @@
                 "server_port": 53
             }
         ],
-        "rules": [],
+        "rules": [
+            {
+                "rule_set": [
+                    "geosite-cn"
+                ],
+                "action": "route",
+                "server": "dns-direct"
+            }
+        ],
         "final": "dns-remote",
         "strategy": "prefer_ipv4"
     },
@@ -50,7 +58,8 @@
     "outbounds": [
         {
             "type": "direct",
-            "tag": "direct"
+            "tag": "direct",
+            "domain_resolver": "dns-direct"
         },
         {
             "type": "block",
@@ -61,6 +70,7 @@
             "type": "vless",
             "server": "example.com",
             "server_port": 443,
+            "domain_resolver": "dns-direct",
             "uuid": "11111111-2222-3333-4444-555555555555",
             "tls": {
                 "enabled": true,
@@ -85,6 +95,7 @@
             },
             {
                 "protocol": "dns",
+                "ip_is_private": false,
                 "action": "hijack-dns"
             },
             {
@@ -93,7 +104,19 @@
                     "fc00::/18",
                     "2001:2::/48"
                 ],
-                "action": "reject"
+                "action": "reject",
+                "no_drop": true
+            },
+            {
+                "domain_suffix": [
+                    "lan",
+                    "local",
+                    "home.arpa",
+                    "internal",
+                    "localhost"
+                ],
+                "action": "route",
+                "outbound": "direct"
             },
             {
                 "ip_is_private": true,
@@ -131,7 +154,6 @@
         ],
         "final": "p_bypassnode",
         "auto_detect_interface": true,
-        "find_process": true,
         "default_domain_resolver": "dns-direct"
     },
     "experimental": {

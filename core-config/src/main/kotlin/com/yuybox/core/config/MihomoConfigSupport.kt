@@ -191,12 +191,20 @@ internal object MihomoFormats {
         else -> null
     }
 
-    fun logLevelWire(level: LogLevel): String = when (level) {
-        LogLevel.DEBUG -> "debug"
-        LogLevel.INFO -> "info"
-        // Mihomo 只认 warning，不认 warn。
-        LogLevel.WARN -> "warning"
-        LogLevel.ERROR -> "error"
+    fun logLevelWire(level: LogLevel): String = logLevelWire(level.wire)
+
+    /**
+     * Mihomo log-level：silent / error / warning / info / debug / trace。
+     * 复用 [LogLevel.wire]（mihomo 只认 warning，不认 warn）；未知值回退 info，不静默写非法枚举。
+     */
+    fun logLevelWire(wire: String): String = when (wire.trim().lowercase(Locale.ROOT)) {
+        "debug" -> "debug"
+        "info" -> "info"
+        "warn", "warning" -> "warning"
+        "error" -> "error"
+        "silent" -> "silent"
+        "trace" -> "trace"
+        else -> "info"
     }
 
     fun modeWire(mode: RouteMode): String = when (mode) {

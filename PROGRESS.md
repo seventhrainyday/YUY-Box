@@ -392,3 +392,15 @@
 - 功能：NodeHealthPolicy 故障转移、Ipv6AutoFollowPolicy、UpdateChecker 严格 semver、GeoDataUpdater/首启下载、ProfileOrder 拖拽、SubscriptionUpdatePolicy 经代理+失败通知、AppPicker/AppRuleLogic。
 - 第三轮 pre-tag 修复：① SubscriptionUpdatePolicy.redactSecrets 顺序修正（Authorization Bearer/Basic 整段、裸 Bearer/Basic、非 http scheme vless://uuid@ 脱 userinfo/query、http 只留 scheme://host）+ 新测试；② GeoDataProvisioner 未知 marker 分类/自愈（markerKind/recoveryFor/ensureWith，已知 marker 损坏仍 fail-closed，无内置资产在线自愈）+ 新测试；③ Mihomo LocalListenProbe `/proc/net/tcp(6)` 通配 LISTEN+属主 uid/inode 校验，`/proc` 不可读回退 loopback connect 不误回滚，UDP 仅 trace；④ CI `build` `needs: redaction`，`fix/*` push 跑单测+lint（发布/签名仅 main/tag/PR/dispatch），redaction job 全分支；⑤ failover 冷却期通知（限频 60s）、切换失败进冷却、SELECTOR 落盘/回滚失败按真实状态通知（rollbackUnavailable/previousTag）、健康通知 postHealthAlert 失败重试 1 次并 WARN；⑥ TCP 测速 fd 泄漏修复、protect 失败/超时/不可达区分；⑦ 归因自检 span 允许采样间隔（silenceSince）、代次 token 取数前捕获/emit 前复检；⑧ 脱敏脚本扩全仓+auth/bearer 凭据模式+CI；⑨ 旧 evidence 作废标注；⑩ README geodata/Baseline Profile 表述纠正（baseline-prof 为手工最小占位，非正式 profile）。
 - 真机待验收：ACCEPTANCE 3.17 全部（含第三轮关注点：lanShare reload 不误回滚、冷却期通知弹出、failover 通知重试、/proc 不可读时 loopback 兜底不误回滚）；`mcp__phone__android_shell` disabled，覆盖安装 1.0.14→1.0.15 未验证；**1.0.15 没有真机通过证据**。
+
+## 2026-12-28 1.0.16：1.0.15 三残留 + 发版准备（进行中；尚未构建/发版）
+
+> 分支 `fix/1.0.16`；默认 versionName `1.0.16`（versionCode 派生 `10016`）。**尚未合并 main、未打 tag、未发 Release、未执行 1.0.16 全量构建/单测**；单测数/构建/APK 哈希与真机结论由主代理构建后填（`TBD`）；分线 A–H 大纲见 `docs/1.0.16-audit-notes.md`。
+
+- **H 线（line-h-redact-docs）**：
+  - 脱敏：`ConfigRedactor.redactText` 先跑 Bearer 规则再跑 JSON/键值/冒号规则——`authorization=Bearer <token>` 等号形式不再漏真 token；`PersistentLog` 落盘/导出只走 `LogRedactor.redact`→`ConfigRedactor.redactText` 同一实现（新增 core-config 单测与 `PersistentLogCoreTest.appendRedactsAuthorizationBearerThroughSharedLogRedactor`）。
+  - Mihomo lanShare 监听后验：`/proc/net/tcp(6)` 不可读仍回退 loopback connect（不误回滚），但 lanShare（requireWildcard）返回 `FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED` + `wildcardVerified=false`，detail `wildcard NOT verified`，`MihomoEngine` trace 改 `local mixed listener unverified fallback (lanShare wildcard not confirmed)`；修正 IPv4-mapped IPv6 常量（`0000000000000000FFFF000000000000` / `0000000000000000FFFF00000100007F`）与照抄错误值的旧断言。
+  - 健康告警通知权限：`notificationsEnabled`（应用开关 + Alerts 渠道）为 false 时 `postHealthAlert` 返回 false（不再与 `notify` 静默 no-op 混为已投递）；`deliverHealthAlert(notificationsEnabled=…)` 返回 `fallback=IN_APP_BANNER`、attempts=0 不重试；`YuyVpnService.postHealthAlertWithRetry` 写 `ServiceState.healthAlertBanner`，主页 `InfoBanner` + “知道了”关闭（`MainViewModel.dismissHealthAlertBanner`）。
+  - 版本/文档：`app/build.gradle.kts` 默认 versionName 1.0.16（本地默认）；README/CHANGELOG/ACCEPTANCE/FEATURE_MATRIX/PROGRESS 加 1.0.16 章节骨架（不写合并/发版/测试数）；README + FEATURE_MATRIX 新增「模式语义矩阵、规则顺序语义」章节（GLOBAL/RULE/DIRECT 下 DNS/规则/bypassLan/bypassCn 行为表；三核统一规则顺序 FakeIP REJECT/DNS 劫持→用户规则→bypassLan→bypassCn→final；Mihomo 原生 global/direct 忽略 rules 等限制如实写）；新增 `docs/1.0.16-audit-notes.md` 大纲（A–H 分线、验证数字占位 `TBD`）。
+- **A–G 线**：待填。
+- **验证**：TBD（待主代理构建后填真实单测数/构建/签名 Release/APK/官方解析/evidence 脱敏）；真机项见 ACCEPTANCE 3.18，全部待用户真机验收。

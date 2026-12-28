@@ -188,6 +188,8 @@ fun DropdownField(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    /** 这些 optionValue 对应的选项置灰不可选（例如当前内核不支持的规则类型/出站）。 */
+    disabledValues: Set<String> = emptySet(),
 ) {
     var expanded by remember { mutableStateOf(false) }
     val selectedLabel = options.firstOrNull { it.first == value }?.second ?: value
@@ -219,6 +221,7 @@ fun DropdownField(
                             expanded = false
                             onSelect(optionValue)
                         },
+                        enabled = optionValue !in disabledValues,
                         trailingIcon = {
                             if (optionValue == value) Icon(YuyIcons.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         },

@@ -231,4 +231,20 @@ class PersistentLogCoreTest {
         assertTrue("异常堆栈中的 token 不应明文落盘", !text.contains("ghp_abcdefghijklmnopqrstuvwxyz012345"))
         assertTrue("堆栈本身仍应保留", text.contains("IllegalStateException"))
     }
+
+    @Test
+    fun appendRedactsAuthorizationBearerThroughSharedLogRedactor() {
+        // 1.0.16 #34：PersistentLog 不维护第二套脱敏正则，落盘脱敏走 LogRedactor→ConfigRedactor 同一实现；
+        // `authorization=Bearer <token>` 这种等号形式也不得把真 token 写进日志文件。
+        val dir = tempDir()
+        val token = "plog-bearer-token-abcdef-0123456789"
+        val core = PersistentLogCore(dir = dir, redact = { com.yuybox.core.config.LogRedactor.redact(it) })
+        core.start(1L, "1.0.16", "jvm", 1_700_000_000_000L)
+        core.append("WARN", "health: retry authorization=Bearer $token", 1_700_000_000_001L)
+        core.append("WARN", "Authorization: Bearer $token", 1_700_000_000_002L)
+        core.flush()
+        val text = core.exportText()
+        assertFalse("Bearer token 不得明文落盘: $text", text.contains(token))
+        assertTrue("其余日志正文仍应保留", text.contains("health: retry"))
+    }
 }

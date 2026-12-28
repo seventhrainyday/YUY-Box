@@ -89,6 +89,12 @@ data class ProxyGroup(
      * 其他类型组忽略该字段（成员仍由 ProxyProfile.groupId 决定）。
      */
     val members: List<String> = emptyList(),
+    /**
+     * SELECTOR / URL_TEST 组的默认成员（节点 id），三内核共用：
+     * 生成配置时该成员排组内首位 / 作为默认选中项，reload 后选中不漂移。
+     * 为空（旧数据）时回退到当前 selectedProfileId（若属于该组）或成员列表首项。
+     */
+    val defaultMemberId: String? = null,
 )
 
 @Serializable
@@ -138,18 +144,18 @@ enum class UpdatePath(val wire: String) {
 
 @Serializable
 enum class RuleType {
-    DOMAIN,
-    DOMAIN_SUFFIX,
-    DOMAIN_KEYWORD,
-    DOMAIN_REGEX,
-    IP_CIDR,
-    PORT,
-    PROTOCOL,
-    INBOUND,
-    GEOSITE,
-    GEOIP,
-    PACKAGE,
-    UID,
+    @SerialName("DOMAIN") DOMAIN,
+    @SerialName("DOMAIN_SUFFIX") DOMAIN_SUFFIX,
+    @SerialName("DOMAIN_KEYWORD") DOMAIN_KEYWORD,
+    @SerialName("DOMAIN_REGEX") DOMAIN_REGEX,
+    @SerialName("IP_CIDR") IP_CIDR,
+    @SerialName("PORT") PORT,
+    @SerialName("PROTOCOL") PROTOCOL,
+    @SerialName("INBOUND") INBOUND,
+    @SerialName("GEOSITE") GEOSITE,
+    @SerialName("GEOIP") GEOIP,
+    @SerialName("PACKAGE") PACKAGE,
+    @SerialName("UID") UID,
 }
 
 /**
@@ -162,10 +168,17 @@ data class RouteRule(
     val type: RuleType,
     /** 多个值可用英文逗号或换行分隔。 */
     val value: String,
+    /** 可选显示名（只用于 UI，不影响匹配与生成）。 */
+    val name: String = "",
     val outbound: String = OutboundRefs.PROXY,
     val enabled: Boolean = true,
     val invert: Boolean = false,
     val sortOrder: Int = 0,
+    /**
+     * 存储层解码失败时生成的占位标记（不写入数据库）。UI 必须显式标注并禁止覆盖原密文。
+     */
+    @kotlinx.serialization.Transient
+    val unreadable: Boolean = false,
 )
 
 @Serializable

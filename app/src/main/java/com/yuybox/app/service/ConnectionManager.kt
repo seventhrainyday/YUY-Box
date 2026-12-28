@@ -18,6 +18,7 @@ import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineConfigResult
 import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.EngineSelection
+import com.yuybox.core.config.XrayAppRuleTranslation
 import com.yuybox.core.config.resolvedIpv6
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
@@ -57,6 +58,8 @@ object ConnectionManager {
             val chainHopProfiles: Map<String, List<String>> = emptyMap(),
             val configuredIpv6Mode: String? = null,
             val effectiveIpv6Mode: String? = null,
+            /** Xray：出站为 direct 的 PACKAGE/UID 规则被自动翻译成的 VpnService disallowed 包名。 */
+            val xrayDisallowedPackages: List<String> = emptyList(),
         ) : BuildOutcome
 
         data class Failure(val errors: List<ConfigMessage>) : BuildOutcome
@@ -112,6 +115,30 @@ object ConnectionManager {
 
     private fun activeDir(app: YuyBoxApp): File = File(app.filesDir, YuyVpnService.ACTIVE_DIR).apply { mkdirs() }
 
+    /**
+     * 包名 → uid 映射：只查询 PACKAGE 规则实际引用的包名（查询失败/未安装则缺省，
+     * 由 Mihomo 生成器退回 PROCESS-NAME 并显式 warning，不静默）。
+     */
+    private fun packageUidMap(app: Context, rules: List<RouteRule>): Map<String, Int> {
+        val packages = rules.asSequence()
+            .filter { it.enabled && it.type == RuleType.PACKAGE }
+            .flatMap { it.value.split(',', '\n', '\r').asSequence() }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+        if (packages.isEmpty()) return emptyMap()
+        val pm = app.packageManager
+        val map = LinkedHashMap<String, Int>()
+        for (pkg in packages) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                map[pkg] = pm.getPackageInfo(pkg, 0).applicationInfo.uid
+            }
+        }
+        return map
+    }
+
     fun neededRuleSetTags(settings: AppSettings, rules: List<RouteRule>): Set<String> {
         val tags = LinkedHashSet<String>()
         if (settings.bypassCn) {
@@ -139,8 +166,26 @@ object ConnectionManager {
         app: YuyBoxApp,
         ensureRuleSets: Boolean = true,
         kernelCheck: Boolean = true,
+        /** 1.0.16 健康检查故障转移：在锁外按候选节点预先构建配置，不改写用户设置。 */
+        selectedProfileIdOverride: String? = null,
+        /** 用户选择「跳过不支持的规则（本次）」时排除的规则 id（不落库）。 */
+        skippedRuleIds: Set<String> = emptySet(),
     ): BuildOutcome = withContext(Dispatchers.IO) {
         val settings = app.settingsRepository.current()
+        val selectionId = selectedProfileIdOverride ?: settings.selectedProfileId
+        // ALLOWLIST 空列表 ≠ 全部应用：白名单模式下没有选择任何应用会阻断所有 App，必须明确阻止连接。
+        VpnTunPolicy.validationError(settings)?.let { message ->
+            return@withContext BuildOutcome.Failure(
+                listOf(
+                    ConfigMessage(
+                        "PER_APP_ALLOWLIST_EMPTY",
+                        "settings.perAppVpnPackages",
+                        message,
+                        "在「按应用路由 / VPN 分应用」里选择至少一个应用，或改用黑名单/关闭分应用",
+                    ),
+                ),
+            )
+        }
         val ipv6Available = hasGlobalIpv6(app)
         val effectiveSettings = settings.resolvedIpv6(ipv6Available)
         val autoIpv6Warnings = if (settings.ipv6Mode == Ipv6Mode.AUTO) {
@@ -160,9 +205,26 @@ object ConnectionManager {
                 },
             )
         } else emptyList()
-        val profiles = app.repository.snapshotProfiles()
+        val profilesRaw = app.repository.snapshotProfiles()
+        // 禁用订阅的节点不可用（按禁用处理并明确告警），不依赖 UI 逐条禁用。
+        val disabledSubIds = app.repository.snapshotSubscriptions().filter { !it.enabled }.map { it.id }.toSet()
+        val disabledSubscriptionCount = if (disabledSubIds.isEmpty()) 0 else
+            profilesRaw.count { it.subscriptionId != null && it.subscriptionId in disabledSubIds }
+        val profiles = if (disabledSubscriptionCount == 0) profilesRaw else
+            profilesRaw.map { p ->
+                if (p.subscriptionId != null && p.subscriptionId in disabledSubIds) p.copy(enabled = false) else p
+            }
+        val subscriptionWarnings = if (disabledSubscriptionCount == 0) emptyList() else listOf(
+            ConfigMessage(
+                "SUBSCRIPTION_DISABLED_NODES",
+                "profiles",
+                "有 $disabledSubscriptionCount 个节点属于已禁用的订阅，已按禁用处理（不可用于连接、规则或链）",
+                "在订阅页面重新启用该订阅，或把选中节点/规则改到其他出站",
+            ),
+        )
         val groups = app.repository.snapshotGroups()
-        val rules = app.repository.snapshotRules()
+        val allRules = app.repository.snapshotRules()
+        val rules = if (skippedRuleIds.isEmpty()) allRules else allRules.filterNot { it.id in skippedRuleIds }
         val needed = neededRuleSetTags(settings, rules)
         if (ensureRuleSets && needed.isNotEmpty()) {
             val failed = app.ruleSetUpdater.ensureAvailable(needed)
@@ -174,14 +236,40 @@ object ConnectionManager {
             profiles = profiles,
             groups = groups,
             rules = rules,
-            selectedProfileId = settings.selectedProfileId,
+            selectedProfileId = selectionId,
             settings = effectiveSettings,
             ruleSetDir = app.ruleSetUpdater.directoryPath(),
             availableRuleSets = app.ruleSetUpdater.cachedTags(),
             workingDir = app.filesDir.absolutePath,
             platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available),
+            packageUidMap = packageUidMap(app, rules),
+            geoDataAvailable = runCatching {
+                com.yuybox.app.system.GeoDataProvisioner.status(app.filesDir).state == com.yuybox.app.system.GeoDataState.READY
+            }.getOrDefault(false),
         )
         val engine = EngineSelection.resolve(request)
+        // Xray 无法按应用指定出站：出站为 direct 的 PACKAGE/UID 规则翻译为 VpnService disallowed 名单。
+        // 只在规则模式翻译：GLOBAL/DIRECT 下用户规则不生效，不能把应用悄悄移出 VPN。
+        val xrayTranslation = if (engine == KernelEngine.XRAY && settings.routeMode == com.yuybox.core.model.RouteMode.RULE) {
+            XrayAppRuleTranslation.translate(rules) { uid ->
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    app.packageManager.getPackagesForUid(uid.toInt())?.toList().orEmpty()
+                }.getOrDefault(emptyList())
+            }
+        } else {
+            null
+        }
+        val xrayTranslationWarnings = if (xrayTranslation != null && xrayTranslation.unresolvedUids.isNotEmpty()) {
+            listOf(
+                ConfigMessage(
+                    "XRAY_UID_UNRESOLVED",
+                    "rules",
+                    "Xray PACKAGE/UID 出站为 direct 的规则里，UID ${xrayTranslation.unresolvedUids.joinToString()} 无法解析到包名，未加入 VpnService disallowed 名单",
+                    "改用 PACKAGE 规则，或确认这些 UID 对应的应用已安装后再连接",
+                ),
+            )
+        } else emptyList()
         // 本进程已加载另一个内核原生库时不能在此加载新内核（会触发多 Go runtime 崩溃）；
         // 构建阶段只做生成校验，真正的内核初始化留给新进程的 service（切内核走进程重启）。
         val restartRequired = EngineRegistry.requiresProcessRestart(engine)
@@ -220,7 +308,7 @@ object ConnectionManager {
                         )
                     }
                 }
-                val selected = profiles.firstOrNull { it.id == settings.selectedProfileId }
+                val selected = profiles.firstOrNull { it.id == selectionId }
                 val finalGroup = groups.firstOrNull { result.groupTags[it.id] == result.finalTag }
                 val selectedGroupName = selected?.groupId
                     ?.let { id -> groups.firstOrNull { it.id == id }?.name }
@@ -233,7 +321,7 @@ object ConnectionManager {
                 }
                 BuildOutcome.Success(
                     configJson = result.content,
-                    warnings = result.warnings + autoIpv6Warnings,
+                    warnings = result.warnings + autoIpv6Warnings + subscriptionWarnings + xrayTranslationWarnings,
                     profileTags = result.profileTags,
                     groupTags = result.groupTags,
                     finalTag = result.finalTag,
@@ -247,6 +335,7 @@ object ConnectionManager {
                     chainHopProfiles = result.chainHopProfiles,
                     configuredIpv6Mode = settings.ipv6Mode.name,
                     effectiveIpv6Mode = effectiveSettings.ipv6Mode.name,
+                    xrayDisallowedPackages = xrayTranslation?.disallowedPackages.orEmpty(),
                 )
             }
         }
@@ -265,19 +354,57 @@ object ConnectionManager {
             finalTag = outcome.finalTag,
             profileName = outcome.profileName,
             groupName = outcome.groupName,
+            selectedMemberTag = outcome.settings.selectedProfileId?.let { outcome.profileTags[it] }.orEmpty(),
             mode = outcome.settings.serviceMode.name,
             engine = outcome.engine,
             format = outcome.format,
             version = outcome.version,
             configuredIpv6Mode = outcome.configuredIpv6Mode,
             effectiveIpv6Mode = outcome.effectiveIpv6Mode,
+            xrayDisallowedPackages = outcome.xrayDisallowedPackages,
         )
         PersistentLog.append(
             "INFO",
             "[ENGINE] active config prepared: engine=${outcome.engine.wire} routeMode=${outcome.settings.routeMode.name} bypassCn=${outcome.settings.bypassCn} ipv6Configured=${outcome.configuredIpv6Mode} ipv6Effective=${outcome.effectiveIpv6Mode}",
         )
         // 先写 config 再写 meta（meta 是提交点）；服务在 reload/切内核失败时会把这两个文件回滚到旧会话。
-        ActiveSessionStore(dir).write(meta, outcome.configJson)
+        // 25：写入 configHash/generation，读取时校验防新旧混搭；两阶段：config → generation → meta（提交点）。
+        ActiveSessionStore(dir).writeCommitted(meta, outcome.configJson)
+    }
+
+    /**
+     * selectOutbound 在组内切换成功后同步运行态与 active meta：
+     * - ServiceState.groups 中该组的 selectedTag 更新为新成员 tag；
+     * - 通知用的 connectedProfileName/connectedGroupName 更新为新节点/组名；
+     * - meta.json 的 selectedMemberTag 写回，进程重建后仍能确认组内选中成员。
+     */
+    fun syncGroupSelection(
+        app: YuyBoxApp,
+        groupId: String,
+        groupName: String,
+        profileName: String,
+        groupTag: String,
+        profileTag: String,
+    ) {
+        val current = ServiceState.groups.value
+        val view = current[groupTag]
+        if (view != null && view.selectedTag != profileTag) {
+            ServiceState.groups.value = current.toMutableMap().also { map ->
+                map[groupTag] = view.copy(selectedTag = profileTag)
+            }
+        }
+        ServiceState.connectedProfileName.value = profileName
+        ServiceState.connectedGroupName.value = groupName
+        try {
+            ActiveSessionStore(activeDir(app)).rewriteMeta { meta ->
+                meta.copy(selectedMemberTag = profileTag)
+            }
+        } catch (t: Throwable) {
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] sync group selection meta failed: group=$groupId profileTag=$profileTag error=${t.javaClass.simpleName}",
+            )
+        }
     }
 
     /** 启动或热重载服务。initial=true 时先置 STARTING，让 UI 立即反馈。 */
@@ -313,6 +440,8 @@ object ConnectionManager {
     }
 
     fun stopService(context: Context) {
+        // 26：用户主动停止标记（守卫看门狗见到后不再自动恢复；由下一次 ACTION_START 清除）。
+        runCatching { ProcessRestart.writeUserStopMarker(context) }
         // 用户主动停止是唯一允许恢复直连的路径：同时停止切内核守卫 VPN（若处于阻断状态）。
         runCatching { GuardVpnService.stop(context) }
         val intent = Intent(context, YuyVpnService::class.java).setAction(YuyVpnService.ACTION_STOP)

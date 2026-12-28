@@ -6,12 +6,16 @@ import com.yuybox.core.link.SubscriptionUserInfo
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.SubscriptionRefreshPolicy
 import com.yuybox.core.model.UpdatePath
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 sealed interface SubscriptionUpdateResult {
     data class Updated(val count: Int, val warnings: List<ParseError>, val format: String) : SubscriptionUpdateResult
@@ -28,6 +32,12 @@ interface SubscriptionUpdateStore {
         profiles: List<ProxyProfile>,
         now: Long = System.currentTimeMillis(),
     ): List<ProxyProfile>
+
+    /** 该订阅当前已落库节点数（用于数量骤降阈值与「304 但本地缺失」检测）；未知返回 -1。 */
+    suspend fun countProfiles(subscriptionId: String): Int = -1
+
+    /** 最近一次 replaceSubscriptionProfiles 事务内做引用清理的报告（节点消失时改指/移除的说明）。 */
+    suspend fun lastReferenceReport(): List<String> = emptyList()
 }
 
 /**
@@ -120,6 +130,15 @@ class SubscriptionManager(
                 val etag = response.header("ETag")
                 val lastModified = response.header("Last-Modified")
                 val info = SubscriptionUserInfo.parse(response.header("subscription-userinfo"))
+                // 重定向降级拦截：原始地址 https 却最终落到 http（明文）→ 拒绝，不把订阅凭据降级传输。
+                val finalUrl = response.request.url.toString()
+                if (SubscriptionRefreshPolicy.isRedirectDowngrade(url, finalUrl)) {
+                    return FetchOutcome(
+                        error = "订阅发生 HTTPS→HTTP 重定向降级（${SubscriptionUpdatePolicy.redactSecrets(finalUrl)}），已拒绝并保留旧节点",
+                        path = path,
+                        endpoint = endpoint,
+                    )
+                }
                 if (response.code == 304) {
                     return FetchOutcome(
                         notModified = true,
@@ -137,7 +156,29 @@ class SubscriptionManager(
                         endpoint = endpoint,
                     )
                 }
-                val body = (response.body?.string() ?: "")
+                // 响应体大小上限：先看 Content-Length，再按 8 KiB 分块有界读取（超过 8 MiB 立即中止）。
+                SubscriptionRefreshPolicy.declaredSizeError(response.body?.contentLength())?.let { tooLarge ->
+                    return FetchOutcome(error = "$tooLarge", path = path, endpoint = endpoint)
+                }
+                val byteOut = java.io.ByteArrayOutputStream()
+                val stream = response.body?.byteStream()
+                var tooLarge: String? = null
+                if (stream != null) {
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n == -1) break
+                        byteOut.write(buf, 0, n)
+                        if (byteOut.size().toLong() > SubscriptionRefreshPolicy.MAX_RESPONSE_BYTES) {
+                            tooLarge = SubscriptionRefreshPolicy.readSizeError(byteOut.size().toLong())
+                            break
+                        }
+                    }
+                }
+                if (tooLarge != null) {
+                    return FetchOutcome(error = tooLarge, path = path, endpoint = endpoint)
+                }
+                val body = String(byteOut.toByteArray(), Charsets.UTF_8)
                 if (body.isBlank()) {
                     return FetchOutcome(error = "订阅内容为空（旧节点已保留）", path = path, endpoint = endpoint)
                 }
@@ -173,15 +214,51 @@ class SubscriptionManager(
         }
     }
 
+    private val updateLocks = ConcurrentHashMap<String, Mutex>()
+
+    private fun lockFor(subscriptionId: String): Mutex = updateLocks.computeIfAbsent(subscriptionId) { Mutex() }
+
+    /** 更新单个订阅：同一订阅串行（每订阅锁）+ fetch 前后版本校验，防并发更新互相覆盖/复活旧节点。 */
     suspend fun update(subscriptionId: String): SubscriptionUpdateResult = withContext(Dispatchers.IO) {
+        lockFor(subscriptionId).withLock { updateLocked(subscriptionId) }
+    }
+
+    private suspend fun updateLocked(subscriptionId: String): SubscriptionUpdateResult {
         val sub = repository.snapshotSubscriptions().firstOrNull { it.id == subscriptionId }
-            ?: return@withContext SubscriptionUpdateResult.Failed("订阅不存在")
-        if (!sub.enabled) return@withContext SubscriptionUpdateResult.Failed("订阅已禁用")
+            ?: return SubscriptionUpdateResult.Failed("订阅不存在")
+        if (!sub.enabled) return SubscriptionUpdateResult.Failed("订阅已禁用")
+        val token = SubscriptionRefreshPolicy.UpdateToken.of(sub)
         val settings = settingsProvider()
         val now = System.currentTimeMillis()
-        val outcome = fetch(sub, settings)
+        var outcome = fetch(sub, settings)
         val path = outcome.path
         val pathLog = SubscriptionUpdatePolicy.logPath(path, outcome.endpoint)
+
+        // 版本校验：fetch 期间订阅被用户改 URL / 其他任务完成更新 → 放弃本次结果（不覆盖、不复活旧节点）。
+        val latest = repository.snapshotSubscriptions().firstOrNull { it.id == subscriptionId }
+        val concurrentChange = latest == null || latest.url.trim() != token.url ||
+            latest.etag != token.etag || latest.lastModified != token.lastModified ||
+            latest.lastUpdatedAt != token.lastUpdatedAt
+        if (concurrentChange) {
+            val msg = "订阅在更新期间被修改（地址/缓存或其他任务已更新），已放弃本次结果并保留当前节点"
+            logger("WARN", "[SUB] subscription ${sub.name} update discarded: concurrent change detected $pathLog")
+            return SubscriptionUpdateResult.Failed(msg)
+        }
+
+        // 304 不能掩盖本地节点缺失（例如节点被删/事务回滚后只剩 etag）：去掉条件头重新拉取一次。
+        if (outcome.notModified && repository.countProfiles(subscriptionId) == 0) {
+            logger("WARN", "[SUB] subscription ${sub.name} returned 304 but local profiles are missing; retrying without conditional headers")
+            val retry = fetch(sub.copy(etag = null, lastModified = null), settings)
+            outcome = if (retry.notModified) {
+                FetchOutcome(
+                    error = "服务器返回 304，但本地没有该订阅的节点（可能已被删除）；已清除条件缓存，请稍后重试或重新添加订阅（旧节点已保留）",
+                    path = retry.path,
+                    endpoint = retry.endpoint,
+                )
+            } else {
+                retry
+            }
+        }
         val outcomeError = outcome.error?.let { SubscriptionUpdatePolicy.redactSecrets(it) }
         if (outcomeError != null) {
             // 失败只写订阅元数据（lastAttemptAt/lastError/lastPath），旧节点原样保留。
@@ -194,7 +271,7 @@ class SubscriptionManager(
             }
             logger("WARN", "[SUB] subscription ${sub.name} update failed: $pathLog reason=$outcomeError")
             notifyFailure(settings, sub, outcomeError, path, now)
-            return@withContext SubscriptionUpdateResult.Failed(outcomeError)
+            return SubscriptionUpdateResult.Failed(outcomeError)
         }
         if (outcome.notModified) {
             repository.updateSubscription(
@@ -208,17 +285,32 @@ class SubscriptionManager(
                 ),
             )
             logger("INFO", "[SUB] subscription ${sub.name} not modified (304): $pathLog")
-            return@withContext SubscriptionUpdateResult.NotModified
+            return SubscriptionUpdateResult.NotModified
         }
+
+        // 解析数量骤降阈值：旧节点 >= 4 且新数量 <= 旧/4 时拒绝全量替换（例如订阅返回错误页/被截断）。
+        val oldCount = repository.countProfiles(subscriptionId)
+        if (oldCount > 0 && SubscriptionRefreshPolicy.shouldRejectCountDrop(oldCount, outcome.profiles.size)) {
+            val msg = SubscriptionRefreshPolicy.countDropMessage(oldCount, outcome.profiles.size)
+            logger("WARN", "[SUB] subscription ${sub.name} update rejected: $msg $pathLog")
+            runCatching {
+                repository.updateSubscription(SubscriptionUpdatePolicy.failedSubscription(sub, msg, path, now))
+            }
+            notifyFailure(settings, sub, msg, path, now)
+            return SubscriptionUpdateResult.Failed(msg)
+        }
+
         try {
             // replaceSubscriptionProfiles 内部已把 CHAIN 组 members、规则 profile:<old>、选中节点
             // 以及其他节点的 detour 引用重映射到新的确定性 id（selectedProfileId 为链组 id 时保持不变），
             // 并把 NodeTrafficStore 里旧 profileId 的累计流量迁移到新 id（旧键删除、目标键合并）。
             repository.replaceSubscriptionProfiles(sub.id, outcome.profiles, now)
-            val warning = if (outcome.errors.isEmpty()) {
-                null
-            } else {
-                "有 ${outcome.errors.size} 条节点解析失败，已导入其余 ${outcome.profiles.size} 条（第 ${outcome.errors.first().line} 行：${outcome.errors.first().message}）"
+            // 节点消失时事务内扫描规则/链/detour/选中引用并改指/移除；把清理报告写入 lastError 供 UI 展示。
+            val cleanupReports = runCatching { repository.lastReferenceReport() }.getOrDefault(emptyList())
+            val warning = when {
+                cleanupReports.isNotEmpty() -> cleanupReports.joinToString("；")
+                outcome.errors.isEmpty() -> null
+                else -> "有 ${outcome.errors.size} 条节点解析失败，已导入其余 ${outcome.profiles.size} 条（第 ${outcome.errors.first().line} 行：${outcome.errors.first().message}）"
             }
             repository.updateSubscription(
                 sub.copy(
@@ -234,7 +326,8 @@ class SubscriptionManager(
             )
             logger(
                 "INFO",
-                "[SUB] subscription ${sub.name} updated: ${outcome.profiles.size} nodes, ${outcome.errors.size} errors, format=${outcome.format}, $pathLog",
+                "[SUB] subscription ${sub.name} updated: ${outcome.profiles.size} nodes, ${outcome.errors.size} errors, format=${outcome.format}, $pathLog" +
+                    if (cleanupReports.isEmpty()) "" else ", referenceFixes=${cleanupReports.size}",
             )
             SubscriptionUpdateResult.Updated(outcome.profiles.size, outcome.errors, outcome.format)
         } catch (t: Throwable) {
@@ -266,19 +359,43 @@ class SubscriptionManager(
     }
 
     /** 更新全部启用且自动更新的订阅，返回 (成功数, 失败数)。 */
-    suspend fun updateAll(autoOnly: Boolean = true): Pair<Int, Int> {
+    suspend fun updateAll(autoOnly: Boolean = true): Pair<Int, Int> =
+        updateAllDetailed(autoOnly).let { it.ok to it.failed }
+
+    /**
+     * 同上，但区分「实际更新了节点（Updated）」与「304 未变化（NotModified）」。
+     * 后台任务用 [updated] 判断数据是否真的变化：只有变化才触发会话 reload（无连接只落盘）。
+     */
+    suspend fun updateAllDetailed(autoOnly: Boolean = true): UpdateAllSummary {
         val subs = repository.snapshotSubscriptions().filter {
             it.enabled && (!autoOnly || it.autoUpdate)
         }
         var ok = 0
         var failed = 0
+        var updated = 0
+        var notModified = 0
         for (sub in subs) {
             when (update(sub.id)) {
-                is SubscriptionUpdateResult.Updated, SubscriptionUpdateResult.NotModified -> ok++
+                is SubscriptionUpdateResult.Updated -> {
+                    ok++
+                    updated++
+                }
+                SubscriptionUpdateResult.NotModified -> {
+                    ok++
+                    notModified++
+                }
                 is SubscriptionUpdateResult.Failed -> failed++
             }
         }
-        return ok to failed
+        return UpdateAllSummary(ok = ok, failed = failed, updated = updated, notModified = notModified)
     }
 
 }
+
+/** [SubscriptionManager.updateAllDetailed] 的结果（ok 含 304 未变化）。 */
+data class UpdateAllSummary(
+    val ok: Int,
+    val failed: Int,
+    val updated: Int,
+    val notModified: Int,
+)

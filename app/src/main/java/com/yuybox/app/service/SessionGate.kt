@@ -1,0 +1,122 @@
+package com.yuybox.app.service
+
+import com.yuybox.core.model.ServiceMode
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * 22：会话状态迁移共用的会话代次（session generation）。
+ * - 停止（ACTION_STOP / stopEverything / onRevoke）必须先 [next] 递增，使此前已进入队列的
+ *   start/reload 在下一阶段或提交前校验失败被丢弃；
+ * - start/reload 入口捕获 token，在各阶段与提交前用 [SessionGatePolicy.decideCommit] 校验；
+ * - 默认从 0 开始，JVM 单测直接可用。
+ */
+class SessionGeneration(initial: Long = 0L) {
+    private val value = AtomicLong(initial)
+
+    fun current(): Long = value.get()
+
+    fun next(): Long = value.incrementAndGet()
+
+    fun isCurrent(token: Long): Boolean = token == value.get()
+}
+
+/** 22/27：start/reload 请求进入会话队列后的明确结果，禁止静默 return。 */
+sealed interface SessionRequestResult {
+    data class Accepted(val token: Long) : SessionRequestResult
+    /** stopping=true：调用方必须写终态（STOPPED）并记录原因/恢复失败状态。 */
+    data object RejectedStopping : SessionRequestResult
+    /** 入队后 generation 已被停止/新请求推进：旧请求必须丢弃，不得复活会话。 */
+    data object DiscardedOldGeneration : SessionRequestResult
+}
+
+/** 22/27：提交前 generation 校验失败（会话已被停止/新代次取代），必须丢弃本次提交且不复活会话。 */
+class SessionSupersededException(message: String) : Exception(message)
+
+object SessionGatePolicy {
+    enum class CommitDecision { COMMIT, DISCARD_STOPPING, DISCARD_SUPERSEDED }
+
+    fun decideStart(stopping: Boolean, requestGeneration: Long, currentGeneration: Long): SessionRequestResult = when {
+        stopping -> SessionRequestResult.RejectedStopping
+        requestGeneration != currentGeneration -> SessionRequestResult.DiscardedOldGeneration
+        else -> SessionRequestResult.Accepted(requestGeneration)
+    }
+
+    /** 提交前校验：返回 COMMIT 才允许写 STARTED/元数据/hash。 */
+    fun decideCommit(stopping: Boolean, token: Long, currentGeneration: Long): CommitDecision = when {
+        stopping -> CommitDecision.DISCARD_STOPPING
+        token != currentGeneration -> CommitDecision.DISCARD_SUPERSEDED
+        else -> CommitDecision.COMMIT
+    }
+
+    /** stopping=true 时写入的终态状态（不许把服务留在 STARTING/STARTED 假连接）。 */
+    fun stoppingTerminalStatus(): ConnectionStatus = ConnectionStatus.STOPPED
+
+    /** stopping=true 的明确拒绝原因（供 serviceLog / restore status failed 文本）。 */
+    fun stoppingReason(source: String, generation: Long): String =
+        "会话请求被拒绝：服务正在停止（source=$source, generation=$generation），未启动/重载任何引擎"
+}
+
+/**
+ * 23：同 hash reload 跳过门控。
+ * 只有「健康 STARTED + 引擎仍在 + TUN 校验通过 + 守卫未阻断」才允许跳过；
+ * 守卫阻断态（黑洞 TUN）下绝不能因为 hash 相同而把状态改写成 STARTED/已连接，必须完整重建。
+ */
+data class ReloadSkipState(
+    val hashMatches: Boolean,
+    val status: ConnectionStatus,
+    val hasEngine: Boolean,
+    val serviceMode: ServiceMode,
+    val tunEstablished: Boolean,
+    val guardBlocking: Boolean,
+)
+
+object ReloadSkipPolicy {
+    enum class Decision { SKIP_HEALTHY, REBUILD }
+
+    fun decide(state: ReloadSkipState): Decision {
+        if (!state.hashMatches) return Decision.REBUILD
+        if (state.status != ConnectionStatus.STARTED) return Decision.REBUILD
+        if (!state.hasEngine) return Decision.REBUILD
+        if (state.guardBlocking) return Decision.REBUILD
+        // VPN 模式必须有本服务建立的 TUN；仅代理模式没有 TUN 才是健康状态。
+        if (state.serviceMode == ServiceMode.VPN && !state.tunEstablished) return Decision.REBUILD
+        return Decision.SKIP_HEALTHY
+    }
+
+    /** 同 hash 跳过时仍必须提交新 meta（节点名/分组名/标签），不能只记 debug 日志。 */
+    const val COMMIT_META_ON_SKIP: Boolean = true
+}
+
+/** 27：一次 debounce 窗口内的 reload 请求：携带 generation 与全部来源（可合并）。 */
+data class PendingReloadRequest(
+    val generation: Long,
+    val sources: Set<String>,
+) {
+    fun hasSource(source: String): Boolean = source in sources
+}
+
+object ReloadRequestMerger {
+    /** 终态回调来源：合并/去抖不能把它们吞掉（IPv6 跟随、通知切模式）。 */
+    val TERMINAL_SOURCES: Set<String> = setOf("IPV6_AUTO_FOLLOW", "NOTIFICATION_CYCLE_MODE")
+
+    fun merge(current: PendingReloadRequest?, generation: Long, source: String): PendingReloadRequest {
+        if (current == null || current.generation != generation) {
+            return PendingReloadRequest(generation, linkedSetOf(source))
+        }
+        val merged = LinkedHashSet(current.sources)
+        merged += source
+        return current.copy(sources = merged)
+    }
+
+    fun isStale(request: PendingReloadRequest, currentGeneration: Long): Boolean =
+        request.generation != currentGeneration
+
+    fun hasTerminalSource(sources: Set<String>): Boolean = sources.any { it in TERMINAL_SOURCES }
+
+    /** 日志/策略分支用来源标签：优先终态来源，其次是最后到达的来源。 */
+    fun primarySource(sources: Set<String>): String =
+        sources.firstOrNull { it in TERMINAL_SOURCES } ?: sources.lastOrNull().orEmpty()
+
+    /** 合并后请求是否需要通知 IPv6 跟随策略「本次重载成功/失败」。 */
+    fun shouldNotifyIpv6Follow(sources: Set<String>): Boolean = "IPV6_AUTO_FOLLOW" in sources
+}

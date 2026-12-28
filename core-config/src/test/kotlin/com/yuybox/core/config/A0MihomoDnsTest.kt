@@ -75,6 +75,14 @@ class A0MihomoDnsTest {
             .filter { it.startsWith("- ") }
             .map { it.removePrefix("- ").trim().trim('"') }
 
+    private val lanRules = listOf(
+        "DOMAIN-SUFFIX,lan,DIRECT",
+        "DOMAIN-SUFFIX,local,DIRECT",
+        "DOMAIN-SUFFIX,home.arpa,DIRECT",
+        "DOMAIN-SUFFIX,internal,DIRECT",
+        "DOMAIN-SUFFIX,localhost,DIRECT",
+    )
+
     @Test
     fun allRouteModesAndBypassCnAndFakeIpMatrixIsSafe() {
         val directBootstrap = "default-nameserver:\n    - \"udp://223.5.5.5:53\""
@@ -139,7 +147,8 @@ class A0MihomoDnsTest {
                         assertTrue("$label global 必须用 MATCH,GLOBAL 保持显式 GLOBAL 组/选中语义:\n$rules", rules.contains("MATCH,GLOBAL"))
                         assertTrue(
                             "$label global 不得生成 LAN/bypassCn 直连规则（此前 mode: global 时被忽略）:\n$rules",
-                            !rules.contains("IP-CIDR,192.168") && !rules.contains("GEOSITE,cn") && !rules.contains("GEOIP,cn") && !rules.contains(",DIRECT"),
+                            !rules.contains("IP-CIDR,192.168") && !rules.contains("GEOSITE,cn") && !rules.contains("GEOIP,cn") &&
+                                !rules.lines().any { it.trim().removePrefix("- ").contains(",DIRECT") && !it.contains("DOMAIN-SUFFIX,") },
                         )
                     }
                     if (mode != RouteMode.DIRECT && fakeIp) {
@@ -183,7 +192,7 @@ class A0MihomoDnsTest {
                     !rules.contains("198.18.0.0/15,DIRECT") && !rules.contains("198.18.0.0/15, final"),
                 )
                 assertTrue("$label 全局模式不得生成 bypassCn 路由:\n$rules", !rules.contains("GEOSITE,cn,DIRECT") && !rules.contains("GEOIP,cn,DIRECT"))
-                assertTrue("$label 全局模式不得生成 LAN/其它 DIRECT 规则:\n$rules", !rules.contains(",DIRECT"))
+                assertTrue("$label 全局模式不得生成 LAN IP/其它 DIRECT 规则:\n$rules", !rules.contains("IP-CIDR,192.168") && !rules.lines().any { it.trim().removePrefix("- ").contains(",DIRECT") && !it.contains("DOMAIN-SUFFIX,") })
                 assertTrue("$label 全局模式不得生成 bypassCn DNS policy:\n$dns", !dns.contains("nameserver-policy:"))
                 assertTrue("$label 全局模式不得生成 fake-ip-filter:\n$dns", !dns.contains("fake-ip-filter:"))
                 val globalIdx = yaml.indexOf("name: \"GLOBAL\"")
@@ -209,15 +218,15 @@ class A0MihomoDnsTest {
             val directYaml = success(scenario(RouteMode.DIRECT, bypassCn = true, fakeIp = fakeIp, rules = userRules)).content
             assertTrue("$label direct 顶层必须为 mode: rule:\n$directYaml", directYaml.contains("mode: \"rule\""))
             assertEquals(
-                "$label direct 只能有 FakeIP 安全规则 + MATCH,DIRECT（全直连语义，不继承用户/绕过大陆/局域网规则）",
-                safety + "MATCH,DIRECT",
+                "$label direct 只能有 FakeIP 安全规则 + 局域网域名常驻直连 + MATCH,DIRECT（全直连语义，不继承用户/绕过大陆/局域网 IP 规则）",
+                safety + lanRules + "MATCH,DIRECT",
                 ruleValues(directYaml),
             )
             val globalYaml = success(scenario(RouteMode.GLOBAL, bypassCn = true, fakeIp = fakeIp, rules = userRules)).content
             assertTrue("$label global 顶层必须为 mode: rule:\n$globalYaml", globalYaml.contains("mode: \"rule\""))
             assertEquals(
-                "$label global 只能有 FakeIP 安全规则 + MATCH,GLOBAL（显式 GLOBAL 组选中语义）",
-                safety + "MATCH,GLOBAL",
+                "$label global 只能有 FakeIP 安全规则 + 局域网域名常驻直连 + MATCH,GLOBAL（显式 GLOBAL 组选中语义）",
+                safety + lanRules + "MATCH,GLOBAL",
                 ruleValues(globalYaml),
             )
             assertTrue("$label global 必须保留显式 GLOBAL 组:\n$globalYaml", globalYaml.contains("name: \"GLOBAL\""))
@@ -229,7 +238,7 @@ class A0MihomoDnsTest {
         val invalidServers = listOf(
             DnsServerConfig(
                 protocol = DnsProtocol.HTTPS,
-                host = "223.5.5.5",
+                host = "dns.example.com",
                 port = 443,
                 path = "/dns-query",
                 detour = DnsDetour.DIRECT,
@@ -259,6 +268,38 @@ class A0MihomoDnsTest {
                     failure.errors.any { it.code == "DNS_BOOTSTRAP_INVALID" },
                 )
             }
+        }
+    }
+
+    @Test
+    fun directInitialDnsMayBeDohOrDotWithIpLiteralBootstrap() {
+        // 1.0.16：允许 DoH/DoT 直连（不强制明文 53），只要求 host 是 IP 字面量作为 default-nameserver bootstrap。
+        val directServers = listOf(
+            DnsServerConfig(
+                protocol = DnsProtocol.HTTPS,
+                host = "223.5.5.5",
+                port = 443,
+                path = "/dns-query",
+                detour = DnsDetour.DIRECT,
+            ),
+            DnsServerConfig(
+                protocol = DnsProtocol.TLS,
+                host = "223.5.5.5",
+                port = 853,
+                path = "",
+                detour = DnsDetour.DIRECT,
+            ),
+        )
+        for (server in directServers) {
+            val base = scenario(RouteMode.RULE, bypassCn = false, fakeIp = false)
+            val request = base.copy(
+                settings = base.settings.copy(dns = base.settings.dns.copy(direct = server)),
+            )
+            val result = EngineConfigs.generate(request, KernelEngine.MIHOMO)
+            assertTrue("${server.protocol} IP bootstrap 应允许：$result", result is EngineConfigResult.Success)
+            val dns = block((result as EngineConfigResult.Success).content, "dns")
+            assertTrue("缺少 direct-nameserver: $dns", dns.contains("direct-nameserver:"))
+            assertTrue("缺少 default-nameserver: $dns", dns.contains("default-nameserver:"))
         }
     }
 

@@ -24,6 +24,11 @@ data class ActiveMeta(
     val profileName: String = "",
     /** 通知标题分组名（「[分组] 节点名」）；旧 meta 缺省为空，不影响兼容。 */
     val groupName: String = "",
+    /**
+     * SELECTOR 组当前选中的成员出站 tag（selectOutbound 成功后同步写回 meta）；
+     * 进程重建后可按它恢复组内选中状态，避免 reload/重启后选中漂移。旧 meta 缺省为空。
+     */
+    val selectedMemberTag: String = "",
     val mode: String = "VPN",
     val engine: KernelEngine = KernelEngine.SING_BOX,
     val format: ConfigFormat = ConfigFormat.SING_BOX_JSON,
@@ -32,6 +37,15 @@ data class ActiveMeta(
     val configuredIpv6Mode: String? = null,
     /** 当前会话实际生效的 IPv6 模式（AUTO 按网络能力解析后的 ENABLED/DISABLED）。 */
     val effectiveIpv6Mode: String? = null,
+    /**
+     * 25：active 配置内容的 SHA-256（防 meta 与 config 两个文件新旧混搭）。
+     * 空表示旧版 meta（不做校验，保持兼容）。
+     */
+    val configHash: String = "",
+    /** 25：active 发布代次（两阶段提交/新旧混搭校验）。0 表示旧版 meta。 */
+    val generation: Long = 0L,
+    /** Xray：出站为 direct 的 PACKAGE/UID 规则翻译出的 VpnService disallowed 包名（旧 meta 缺省为空）。 */
+    val xrayDisallowedPackages: List<String> = emptyList(),
 ) {
     companion object {
         /** 旧安装只有 meta.json 无新字段/无 meta 时使用的兜底元数据。 */

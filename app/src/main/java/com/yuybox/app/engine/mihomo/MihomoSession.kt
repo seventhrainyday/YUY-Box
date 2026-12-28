@@ -3,6 +3,7 @@ package com.yuybox.app.engine.mihomo
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
+import com.yuybox.app.engine.normalizePerAppPackages
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.ServiceMode
@@ -83,7 +84,7 @@ internal object MihomoSession {
         } else {
             emptyList()
         }
-        val packages = settings.perAppVpnPackages.filter { it.isNotBlank() }
+        val packages = normalizePerAppPackages(settings.perAppVpnPackages)
         val perApp = if (settings.perAppVpnEnabled && packages.isNotEmpty()) {
             PerAppPolicy(settings.perAppVpnMode, packages)
         } else {

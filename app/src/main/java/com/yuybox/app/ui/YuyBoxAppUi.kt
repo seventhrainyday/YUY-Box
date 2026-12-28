@@ -30,6 +30,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
@@ -140,6 +142,15 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
     LaunchedEffect(Unit) {
         viewModel.vpnConsentRequests.collect { intent -> vpnLauncher.launch(intent) }
     }
+    // 1.0.16 首次连接时运行时申请通知权限（Android 13+ POST_NOTIFICATIONS）。
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted -> viewModel.onNotificationPermissionResult(granted) }
+    LaunchedEffect(Unit) {
+        viewModel.notificationPermissionRequests.collect {
+            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     YuyBoxTheme(ui.settings) {
         when {
             !ui.settingsLoaded -> LoadingSplash()
@@ -154,7 +165,69 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
                 onDismiss = { viewModel.cancelDeepLink() },
             )
         }
+        ui.ruleDegradePrompt?.let { prompt ->
+            RuleDegradeDialog(
+                prompt = prompt,
+                onSkipOnce = { viewModel.skipUnsupportedRulesOnce() },
+                onDisable = { viewModel.disableUnsupportedRules() },
+                onCancel = { viewModel.cancelRuleDegrade() },
+            )
+        }
     }
+}
+
+/**
+ * 三选一降级弹窗：一条不支持规则不许绑架整份配置。
+ * 取消是默认/阻断选项（fail-closed）；未选择前不会生成或应用新配置。
+ */
+@Composable
+private fun RuleDegradeDialog(
+    prompt: com.yuybox.app.ui.state.RuleDegradePrompt,
+    onSkipOnce: () -> Unit,
+    onDisable: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(tr("有当前内核不支持的规则", "Rules unsupported by the current engine")) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    tr(
+                        "新配置因下列规则被阻断（当前保持 fail-closed，旧连接/配置未改动）。请选择处理方式：",
+                        "The new config is blocked by the rules below (fail-closed: the current connection/config is untouched). Choose how to proceed:",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(6.dp))
+                prompt.items.forEach { item ->
+                    Text(
+                        "• ${item.label}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        "   ${item.reason}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Column(horizontalAlignment = Alignment.End) {
+                TextButton(onClick = onSkipOnce) {
+                    Text(tr("跳过这些规则（仅本次）", "Skip these rules (this time)"))
+                }
+                TextButton(onClick = onDisable) {
+                    Text(tr("自动禁用这些规则", "Disable these rules"))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) { Text(tr("取消（保持阻断）", "Cancel (keep blocked)")) }
+        },
+    )
 }
 
 /** 深链接确认弹窗：有副作用的链接必须由用户明确确认后才执行。 */

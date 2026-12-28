@@ -69,6 +69,8 @@ class PersistentLogCore(
     fun append(level: String, message: String, time: Long = System.currentTimeMillis()) {
         // 落盘前统一去掉 ANSI 控制序列（FATAL 彩色码等），避免导出文件带终端转义；
         // 先移除再脱敏，防止颜色码夹在凭据键值中间导致脱敏规则漏匹配。
+        // 1.0.16 #34：脱敏只走 LogRedactor.redact（→ ConfigRedactor.redactText 唯一实现），
+        // 这里不再维护第二套正则，避免两处 Bearer/键值规则漂移。
         val safe = redact(LogRedactor.stripAnsi(message))
         synchronized(lock) {
             if (out == null) openNewFileLocked(time, dayKey(time))

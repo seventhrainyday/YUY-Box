@@ -18,6 +18,9 @@ import java.net.Socket
  *    `socket:[inode]`）。属主明确是别的进程/uid → 端口被占用，判失败。
  * 2. /proc 不可读（权限/格式差异/一行都解析不出）→ 回退 loopback TCP connect：能连通即视为通过。
  *    该回退无法区分「通配绑定成功」与「仅回环/被别的程序占用」，属已知限制（Android 上的常态路径）。
+ *    1.0.16 #34：回退成功**不能**被当作「通配已校验」——`requireWildcard=true`（lanShare）时返回
+ *    `FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED` 且 `wildcardVerified=false`，trace 文案也不再写
+ *    “local mixed listener verified”；只有 /proc 真的看到通配 LISTEN 才置 `wildcardVerified=true`。
  *
  * UDP：mihomo 的 mixed 入站同端口也监听 UDP（Go 侧 listener.ReCreateMixed 同时关 TCP/UDP），
  * 但 /proc/net/udp(6) 同样可能不可读、UDP 没有 connect 语义可兜底、且是否绑 UDP 取决于内核实现，
@@ -78,8 +81,14 @@ internal enum class ListenVerifyPath {
     /** /proc 确认 LISTEN，属主未知。 */
     PROC_CONFIRMED,
 
-    /** /proc 不可读，回退 loopback TCP connect 成功。 */
+    /** /proc 不可读，回退 loopback TCP connect 成功（本次不要求通配）。 */
     FALLBACK_LOOPBACK_CONNECT,
+
+    /**
+     * 1.0.16 #34：/proc 不可读、lanShare 要求通配，回退 loopback TCP connect 成功。
+     * 只证明「本地端口可连」，**没有**校验通配绑定（`wildcardVerified=false`）；调用方不得把它记成已校验通配。
+     */
+    FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED,
 
     /** 超时未确认 → 由调用方抛错回滚。 */
     FAILED,
@@ -89,6 +98,11 @@ internal data class ListenVerifyResult(
     val ok: Boolean,
     val path: ListenVerifyPath,
     val detail: String,
+    /**
+     * 是否真的确认了通配地址绑定（lanShare 要求）。只有 /proc 看到通配 LISTEN 才为 true；
+     * `/proc` 不可读时的 loopback connect 兜底恒为 false（不能误报已校验通配）。
+     */
+    val wildcardVerified: Boolean = false,
 )
 
 internal object LocalListenProbe {
@@ -105,14 +119,17 @@ internal object LocalListenProbe {
     val WILDCARD_ADDRESS_HEX: Set<String> = setOf(
         "00000000",
         "00000000000000000000000000000000",
-        "00000000000000000000FFFF00000000",
+        // IPv4-mapped IPv6：/proc/net/tcp6 按 32 位字、主机字节序打印，little-endian 下
+        // ::ffff:0.0.0.0 的第三字是 0xFFFF0000 → "FFFF0000"（旧值 "0000FFFF" 是字节序写错，实际读不到）。
+        "0000000000000000FFFF000000000000",
     )
 
     /** 回环地址（127.0.0.1 / ::1 / ::ffff:127.0.0.1）。 */
     val LOOPBACK_ADDRESS_HEX: Set<String> = setOf(
         "0100007F",
         "00000000000000000000000001000000",
-        "00000000000000000000FFFF0100007F",
+        // ::ffff:127.0.0.1 → 第三字 FFFF0000 + 第四字 0100007F（little-endian /proc 实际输出）。
+        "0000000000000000FFFF00000100007F",
     )
 
     private val WHITESPACE = Regex("\\s+")
@@ -264,21 +281,35 @@ internal class LocalListenVerifier(
                     ok = true,
                     path = ListenVerifyPath.PROC_OWNED,
                     detail = "proc listen owned (requireWildcard=$requireWildcard)",
+                    wildcardVerified = requireWildcard,
                 )
 
                 ListenVerdict.LISTEN_CONFIRMED -> return ListenVerifyResult(
                     ok = true,
                     path = ListenVerifyPath.PROC_CONFIRMED,
                     detail = "proc listen confirmed (requireWildcard=$requireWildcard)",
+                    wildcardVerified = requireWildcard,
                 )
 
                 ListenVerdict.PROC_UNAVAILABLE -> {
                     fallbackAttempted = true
                     if (loopbackConnect(port, CONNECT_TIMEOUT_MS)) {
+                        // 1.0.16 #34：connect 兜底只能证明「127.0.0.1:port 可连」。
+                        // lanShare 要求通配时不能把它当成通配已校验，单独给 unverified 路径（ok 仍为 true，
+                        // 不能因为读不到 /proc 就回滚打断用户隧道）。
+                        if (requireWildcard) {
+                            return ListenVerifyResult(
+                                ok = true,
+                                path = ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED,
+                                detail = "proc unavailable, loopback connect ok; wildcard NOT verified (lanShare requires 0.0.0.0/::)",
+                                wildcardVerified = false,
+                            )
+                        }
                         return ListenVerifyResult(
                             ok = true,
                             path = ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT,
                             detail = "proc unavailable, loopback connect ok (requireWildcard=$requireWildcard)",
+                            wildcardVerified = false,
                         )
                     }
                 }

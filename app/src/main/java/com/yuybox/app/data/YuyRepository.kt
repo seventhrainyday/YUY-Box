@@ -9,7 +9,10 @@ import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.SubscriptionReferenceCleanup
+import com.yuybox.core.model.SubscriptionRefreshPolicy
 import com.yuybox.core.model.SubscriptionRemap
 import com.yuybox.app.service.NodeTrafficStore
 import com.yuybox.app.sub.SubscriptionUpdateStore
@@ -50,6 +53,14 @@ class YuyRepository(
     private val ruleDao = db.ruleDao()
     private val subscriptionDao = db.subscriptionDao()
     private val latencyDao = db.latencyDao()
+
+    /** 最近一次节点删除/订阅刷新/去重事务内的引用清理报告（不落库，供 UI/日志展示）。 */
+    private val referenceReports = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
+
+    override suspend fun countProfiles(subscriptionId: String): Int =
+        profileDao.getAll().count { it.subscriptionId == subscriptionId }
+
+    override suspend fun lastReferenceReport(): List<String> = referenceReports.get()
 
     /** 进程内节点流量库；兼容未通过构造注入的现有调用方，JVM 单测/初始化前返回 null。 */
     private fun trafficStore(): NodeTrafficStore? =
@@ -95,12 +106,46 @@ class YuyRepository(
         }
     }
 
-    private fun decodeRule(entity: RuleEntity): RouteRule? {
+    /**
+     * 规则 payload 用同一 [cipher] 加密落盘；旧版明文 payload 由 [SecretCipher.decrypt] 原样返回（兼容读取，
+     * 由 [migratePlaintextRulePayloads] 一次性迁移为密文，不涉及数据库 schema 变更）。
+     * 解码失败绝不静默丢弃：返回 unreadable 占位（禁用、UI 标记、WARN 日志），原密文不被覆盖。
+     */
+    private fun decodeRule(entity: RuleEntity): RouteRule {
         return try {
-            AppJson.decodeFromString(RouteRule.serializer(), entity.payload)
+            AppJson.decodeFromString(RouteRule.serializer(), cipher.decrypt(entity.payload))
         } catch (t: Throwable) {
-            null
+            Log.w(TAG, "rule ${entity.id} unreadable: ${t.javaClass.simpleName}")
+            RouteRule(
+                id = entity.id,
+                type = RuleType.DOMAIN_SUFFIX,
+                value = "",
+                outbound = OutboundRefs.PROXY,
+                enabled = false,
+                sortOrder = entity.sortOrder,
+                unreadable = true,
+            )
         }
+    }
+
+    /**
+     * 旧版规则 payload 为明文 JSON：一次性重写为密文（已加密的 encrypt 会原样返回）。
+     * 不改变表结构/不升 Room schemaVersion；返回迁移条数。失败条目跳过并保留原样。
+     */
+    suspend fun migratePlaintextRulePayloads(): Int {
+        var migrated = 0
+        for (entity in ruleDao.getAll()) {
+            val encrypted = runCatching { cipher.encrypt(entity.payload) }.getOrNull() ?: continue
+            if (encrypted == entity.payload) continue
+            // 只有明文能正常解码成 RouteRule 才迁移，损坏的密文/明文绝不改写。
+            val readable = runCatching {
+                AppJson.decodeFromString(RouteRule.serializer(), cipher.decrypt(entity.payload))
+            }.isSuccess
+            if (!readable) continue
+            runCatching { ruleDao.upsert(entity.copy(payload = encrypted)) }
+                .onSuccess { migrated++ }
+        }
+        return migrated
     }
 
     private fun decodeLatency(entity: LatencyEntity): LatencyRecord =
@@ -146,7 +191,7 @@ class YuyRepository(
     private fun ruleEntity(rule: RouteRule): RuleEntity =
         RuleEntity(
             id = rule.id,
-            payload = AppJson.encodeToString(RouteRule.serializer(), rule),
+            payload = cipher.encrypt(AppJson.encodeToString(RouteRule.serializer(), rule.copy(unreadable = false))),
             sortOrder = rule.sortOrder,
         )
 
@@ -158,7 +203,7 @@ class YuyRepository(
         groupDao.observeAll().map { list -> list.map(::decodeGroup) }.flowOn(Dispatchers.Default)
 
     val rules: Flow<List<RouteRule>> =
-        ruleDao.observeAll().map { list -> list.mapNotNull(::decodeRule) }.flowOn(Dispatchers.Default)
+        ruleDao.observeAll().map { list -> list.map(::decodeRule) }.flowOn(Dispatchers.Default)
 
     val subscriptions: Flow<List<Subscription>> =
         subscriptionDao.observeAll().map { list -> list.map(::decodeSubscription) }.flowOn(Dispatchers.Default)
@@ -170,7 +215,7 @@ class YuyRepository(
     // ---------- 快照读取（配置生成/备份/服务） ----------
     suspend fun snapshotProfiles(): List<ProxyProfile> = profileDao.getAll().map(::decodeProfile)
     suspend fun snapshotGroups(): List<ProxyGroup> = groupDao.getAll().map(::decodeGroup)
-    suspend fun snapshotRules(): List<RouteRule> = ruleDao.getAll().mapNotNull(::decodeRule)
+    suspend fun snapshotRules(): List<RouteRule> = ruleDao.getAll().map(::decodeRule)
     override suspend fun snapshotSubscriptions(): List<Subscription> =
         subscriptionDao.getAll().map(::decodeSubscription)
 
@@ -187,28 +232,50 @@ class YuyRepository(
 
     /**
      * 恢复备份：单事务清空并写入节点/分组/规则/订阅与延迟缓存。
-     * 调用方（ViewModel）在事务成功后写入设置；任何一步失败都会抛出，旧数据在事务回滚后保留。
+     * 返回备份内重复 ID 的报告（重复项只保留首个，不静默覆盖）；调用方（ViewModel）在事务成功后写入设置；
+     * 任何一步失败都会抛出，旧数据在事务回滚后保留。
      */
-    suspend fun restoreAll(snapshot: RepoSnapshot, now: Long = System.currentTimeMillis()) {
+    suspend fun restoreAll(snapshot: RepoSnapshot, now: Long = System.currentTimeMillis()): List<String> {
+        val reports = ArrayList<String>()
+        fun <T> dedupe(items: List<T>, idOf: (T) -> String, label: String): List<T> {
+            val seen = HashSet<String>()
+            val out = ArrayList<T>()
+            var duplicates = 0
+            for (item in items) {
+                val id = idOf(item)
+                if (id.isNotBlank() && !seen.add(id)) {
+                    duplicates++
+                    continue
+                }
+                out += item
+            }
+            if (duplicates > 0) reports += "备份中 $label 有 $duplicates 个重复 ID，已只保留首个并跳过其余重复项"
+            return out
+        }
+        val profiles = dedupe(snapshot.profiles, { it.id }, "节点")
+        val groups = dedupe(snapshot.groups, { it.id }, "分组")
+        val rules = dedupe(snapshot.rules, { it.id }, "规则")
+        val subscriptions = dedupe(snapshot.subscriptions, { it.id }, "订阅")
         db.withTransaction {
             profileDao.clearAll()
             groupDao.clearAll()
             ruleDao.clearAll()
             subscriptionDao.clearAll()
             latencyDao.clearAll()
-            if (snapshot.profiles.isNotEmpty()) {
-                profileDao.upsertAll(snapshot.profiles.map { profileEntity(it.copy(updatedAt = now)) })
+            if (profiles.isNotEmpty()) {
+                profileDao.upsertAll(profiles.map { profileEntity(it.copy(updatedAt = now)) })
             }
-            if (snapshot.groups.isNotEmpty()) {
-                groupDao.upsertAll(snapshot.groups.map { groupEntity(it) })
+            if (groups.isNotEmpty()) {
+                groupDao.upsertAll(groups.map { groupEntity(it) })
             }
-            if (snapshot.rules.isNotEmpty()) {
-                ruleDao.upsertAll(snapshot.rules.map { ruleEntity(it) })
+            if (rules.isNotEmpty()) {
+                ruleDao.upsertAll(rules.map { ruleEntity(it) })
             }
-            if (snapshot.subscriptions.isNotEmpty()) {
-                subscriptionDao.upsertAll(snapshot.subscriptions.map { subscriptionEntity(it) })
+            if (subscriptions.isNotEmpty()) {
+                subscriptionDao.upsertAll(subscriptions.map { subscriptionEntity(it) })
             }
         }
+        return reports
     }
 
     // ---------- 节点 ----------
@@ -267,12 +334,31 @@ class YuyRepository(
     suspend fun deleteProfiles(ids: Set<String>) {
         if (ids.isEmpty()) return
         val idList = ids.toList()
+        // 删除节点同样清引用：规则改指当前节点、链跳/默认成员移除、detour 清除、选中项切换并报告。
+        val cleanup = SubscriptionReferenceCleanup.clean(
+            removedProfileIds = ids,
+            groups = groupDao.getAll().map(::decodeGroup),
+            rules = ruleDao.getAll().mapNotNull(::decodeRule),
+            profiles = snapshotProfiles().filter { it.id !in ids },
+            selectedProfileId = settingsRepository.current().selectedProfileId,
+        )
         db.withTransaction {
             profileDao.deleteByIds(idList)
             latencyDao.deleteByIds(idList)
+            val allGroups = groupDao.getAll().map(::decodeGroup)
+            val changedGroups = cleanup.groups.filterIndexed { i, g -> g != allGroups.getOrNull(i) }
+            if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
+            val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
+            val changedRules = cleanup.rules.filterIndexed { i, r -> r != allRules.getOrNull(i) }
+            if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
+            val allProfiles = profileDao.getAll().map(::decodeProfile)
+            val changedProfiles = cleanup.profiles.filter { p -> allProfiles.firstOrNull { it.id == p.id } != p }
+            if (changedProfiles.isNotEmpty()) profileDao.upsertAll(changedProfiles.map(::profileEntity))
         }
-        clearSelectedIfDeleted(ids)
-        clearDetoursIfDeleted(ids)
+        if (cleanup.selectedChanged) {
+            settingsRepository.update { it.copy(selectedProfileId = cleanup.selectedProfileId) }
+        }
+        referenceReports.set(cleanup.reports)
         pruneNodeTraffic()
     }
 
@@ -335,11 +421,31 @@ class YuyRepository(
             if (!seen.add(key)) duplicates += profile.id
         }
         if (duplicates.isNotEmpty()) {
+            val dupSet = duplicates.toSet()
+            val cleanup = SubscriptionReferenceCleanup.clean(
+                removedProfileIds = dupSet,
+                groups = groupDao.getAll().map(::decodeGroup),
+                rules = ruleDao.getAll().mapNotNull(::decodeRule),
+                profiles = snapshotProfiles().filter { it.id !in dupSet },
+                selectedProfileId = settingsRepository.current().selectedProfileId,
+            )
             db.withTransaction {
                 profileDao.deleteByIds(duplicates)
                 latencyDao.deleteByIds(duplicates)
+                val allGroups = groupDao.getAll().map(::decodeGroup)
+                val changedGroups = cleanup.groups.filterIndexed { i, g -> g != allGroups.getOrNull(i) }
+                if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
+                val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
+                val changedRules = cleanup.rules.filterIndexed { i, r -> r != allRules.getOrNull(i) }
+                if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
+                val allProfiles = profileDao.getAll().map(::decodeProfile)
+                val changedProfiles = cleanup.profiles.filter { p -> allProfiles.firstOrNull { it.id == p.id } != p }
+                if (changedProfiles.isNotEmpty()) profileDao.upsertAll(changedProfiles.map(::profileEntity))
             }
-            clearSelectedIfDeleted(duplicates.toSet())
+            if (cleanup.selectedChanged) {
+                settingsRepository.update { it.copy(selectedProfileId = cleanup.selectedProfileId) }
+            }
+            referenceReports.set(cleanup.reports)
             pruneNodeTraffic()
         }
         return duplicates.size
@@ -371,31 +477,59 @@ class YuyRepository(
 
     // ---------- 分组 ----------
     suspend fun saveGroup(group: ProxyGroup, now: Long = System.currentTimeMillis()) {
-        val stamped = group.copy(
-            id = group.id.ifBlank { UUID.randomUUID().toString() },
-            createdAt = if (group.createdAt == 0L) now else group.createdAt,
+        val existing = groupDao.getAll().firstOrNull { it.id == group.id }?.let(::decodeGroup)
+        val memberIds = if (existing != null && existing.type != group.type) {
+            snapshotProfiles().filter { it.groupId == group.id }.map { it.id }
+        } else {
+            emptyList()
+        }
+        val migrated = if (existing != null && existing.type != group.type) {
+            com.yuybox.core.model.GroupTypeMigration.migrate(existing, group, memberIds)
+        } else {
+            group
+        }
+        val stamped = migrated.copy(
+            id = migrated.id.ifBlank { UUID.randomUUID().toString() },
+            createdAt = if (migrated.createdAt == 0L) now else migrated.createdAt,
         )
         groupDao.upsert(groupEntity(stamped))
     }
 
     suspend fun deleteGroup(groupId: String) {
         val groupProfiles = snapshotProfiles().filter { it.groupId == groupId }
+        val groupSnapshot = groupDao.getAll().map(::decodeGroup)
+        val cleaned = SubscriptionReferenceCleanup.removeGroupRefs(groupSnapshot, setOf(groupId))
         db.withTransaction {
             groupDao.deleteByIds(listOf(groupId))
+            // 清链式组里引用被删分组的跳（否则生成配置时报 CHAIN_HOP_MISSING 悬空整条连接）。
+            val allGroups = groupDao.getAll().map(::decodeGroup)
+            val byId = allGroups.associateBy { it.id }
+            val changedGroups = cleaned.first.filter { g ->
+                g.id in byId && byId[g.id] != g
+            }
+            if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
             if (groupProfiles.isNotEmpty()) {
                 profileDao.upsertAll(groupProfiles.map { profileEntity(it.copy(groupId = null)) })
             }
             val rules = ruleDao.getAll()
             val affected = rules.mapNotNull { entity ->
-                val rule = decodeRule(entity) ?: return@mapNotNull null
+                val rule = decodeRule(entity)
+                if (rule.unreadable) return@mapNotNull null
                 if (rule.outbound == OutboundRefs.group(groupId)) rule.copy(outbound = OutboundRefs.PROXY) else null
             }
             if (affected.isNotEmpty()) ruleDao.upsertAll(affected.map(::ruleEntity))
         }
+        if (cleaned.second.isNotEmpty()) referenceReports.set(cleaned.second)
     }
 
     // ---------- 规则 ----------
     suspend fun saveRule(rule: RouteRule) {
+        val existing = ruleDao.getAll().firstOrNull { it.id == rule.id }
+        if (existing != null && decodeRule(existing).unreadable) {
+            // 占位规则（解码失败）绝不能被保存覆盖原密文。
+            Log.w(TAG, "refusing to overwrite unreadable rule ${rule.id}")
+            return
+        }
         ruleDao.upsert(ruleEntity(rule))
     }
 
@@ -404,21 +538,57 @@ class YuyRepository(
     }
 
     suspend fun reorderRules(orderedIds: List<String>) {
-        orderedIds.forEachIndexed { index, id -> ruleDao.updateSortOrder(id, index) }
+        if (orderedIds.isEmpty()) return
+        val entities = ruleDao.getAll()
+        if (entities.isEmpty()) return
+        // 单一事实源：payload 内 sortOrder 与索引列必须同时写回（与 reorderProfiles 双写一致），
+        // 否则生成器（读 payload）、DAO 排序（读列）与 UI 列表会出现三套不同顺序。
+        // 只传过滤后的部分 id 时仅重排这些 id 原占的槽位，未列出的规则保持原位。
+        val currentOrder = entities.sortedWith(compareBy({ it.sortOrder }, { it.id })).map { it.id }
+        val effectiveOrder = ProfileOrder.mergeSubset(currentOrder, orderedIds)
+        val byId = entities.associateBy { it.id }
+        db.withTransaction {
+            effectiveOrder.forEachIndexed { index, id ->
+                val entity = byId[id] ?: return@forEachIndexed
+                val decoded = decodeRule(entity)
+                if (decoded.unreadable) {
+                    // payload 无法解析：只更新索引列，绝不能用占位数据重写 payload。
+                    if (entity.sortOrder != index) ruleDao.upsert(entity.copy(sortOrder = index))
+                    return@forEachIndexed
+                }
+                if (decoded.sortOrder != index || entity.sortOrder != index) {
+                    ruleDao.upsert(ruleEntity(decoded.copy(sortOrder = index)))
+                }
+            }
+        }
     }
 
     // ---------- 订阅 ----------
     suspend fun saveSubscription(subscription: Subscription) {
-        subscriptionDao.upsert(subscriptionEntity(subscription))
+        upsertSubscriptionClearingCache(subscription)
     }
 
     override suspend fun updateSubscription(subscription: Subscription) {
-        subscriptionDao.upsert(subscriptionEntity(subscription))
+        upsertSubscriptionClearingCache(subscription)
+    }
+
+    /** 改 URL 必须清掉旧 ETag/Last-Modified：旧条件缓存对新地址无效，可能拿到 304 掩盖节点未更新。 */
+    private suspend fun upsertSubscriptionClearingCache(subscription: Subscription) {
+        val existing = subscriptionDao.getAll().firstOrNull { it.id == subscription.id }?.let(::decodeSubscription)
+        val toSave = if (existing != null) {
+            SubscriptionRefreshPolicy.clearedConditionalCacheOnUrlChange(existing.url, subscription)
+        } else {
+            subscription
+        }
+        subscriptionDao.upsert(subscriptionEntity(toSave))
     }
 
     /**
      * 用新解析出的节点列表替换某个订阅的节点（事务）：只删除该订阅名下节点，
      * 绝不触碰手动节点或其他订阅；失败时事务回滚，旧节点保留。
+     * - 保留本地定制（名称/enabled/tags/engineOverride/groupId/detour/sortOrder），只合并远端字段；
+     * - 消失的旧节点在事务内清理规则/链/detour/选中引用（改指/移除并报告），不留下悬空连接；
+     * - latency 与累计流量随 idMap 迁移到新确定性 id。
      */
     override suspend fun replaceSubscriptionProfiles(
         subscriptionId: String,
@@ -431,11 +601,47 @@ class YuyRepository(
         val oldProfiles = snapshotProfiles().filter { it.subscriptionId == subscriptionId }
         val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, remapped)
         val oldIds = oldProfiles.map { it.id }.toSet()
-        val otherSortOrders = snapshotProfiles().filter { it.subscriptionId != subscriptionId }.map { it.sortOrder }
-        val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, remapped, otherSortOrders)
+        val oldById = oldProfiles.associateBy { it.id }
+        val oldIdByNewId = HashMap<String, String>()
+        for ((oldId, newId) in idMap) oldIdByNewId.putIfAbsent(newId, oldId)
+        val newIds = remapped.mapTo(HashSet()) { it.id }
+        // 本地定制合并：上游同名节点保留用户的改名/禁用状态/分组/标签/内核覆盖/detour/排序。
+        val merged = remapped.map { remote ->
+            val old = oldIdByNewId[remote.id]?.let { oldById[it] }
+            SubscriptionRefreshPolicy.mergeLocalCustomization(remote, old, idMap, newIds)
+        }
+        // 消失的旧节点：扫描规则/链/detour/选中引用并在事务内改指/移除/报告。
+        val removedOldIds = oldIds - idMap.keys
+        val otherProfilesSnapshot = snapshotProfiles().filter { it.subscriptionId != subscriptionId }
+        val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, merged, otherProfilesSnapshot.map { it.sortOrder })
+        val oldLatencies = latencyDao.getAll().associateBy { it.profileId }
+        val selectedBefore = settingsRepository.current().selectedProfileId
+        val selectedIsChain = selectedBefore != null &&
+            groupDao.getAll().map(::decodeGroup).any { it.id == selectedBefore && it.type == GroupType.CHAIN }
+        val cleanupSelected = if (selectedIsChain) null else selectedBefore
+        var selectedAfter: String? = selectedBefore
+        var selectedChanged = false
+        var finalProfiles: List<ProxyProfile> = merged
+        var report: List<String> = emptyList()
         db.withTransaction {
             profileDao.deleteBySubscription(subscriptionId)
-            val entities = remapped.mapIndexed { index, profile ->
+            val allGroups = groupDao.getAll().map(::decodeGroup)
+            val remappedGroups = SubscriptionRemap.remapChainGroups(allGroups, idMap)
+            val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
+            val remappedRules = SubscriptionRemap.remapRules(allRules, idMap)
+            val otherProfiles = profileDao.getAll().filter { it.subscriptionId != subscriptionId }.map(::decodeProfile)
+            val remappedOthers = SubscriptionRemap.remapProfileDetours(otherProfiles, idMap)
+            val cleanup = SubscriptionReferenceCleanup.clean(
+                removedProfileIds = removedOldIds,
+                groups = remappedGroups,
+                rules = remappedRules,
+                profiles = merged + remappedOthers,
+                selectedProfileId = cleanupSelected,
+            )
+            val cleanupById = cleanup.profiles.associateBy { it.id }
+            val finalMerged = merged.map { m -> cleanupById[m.id] ?: m }
+            finalProfiles = finalMerged
+            val entities = finalMerged.mapIndexed { index, profile ->
                 profileEntity(
                     profile.copy(
                         subscriptionId = subscriptionId,
@@ -447,52 +653,47 @@ class YuyRepository(
                 )
             }
             if (entities.isNotEmpty()) profileDao.upsertAll(entities)
-            if (idMap.isNotEmpty()) {
-                // 订阅刷新后保留 CHAIN 组跳引用、规则 profile:<old>、其他节点 detour 引用。
-                val allGroups = groupDao.getAll().map(::decodeGroup)
-                val remappedGroups = SubscriptionRemap.remapChainGroups(allGroups, idMap)
-                val changedGroups = remappedGroups.filterIndexed { index, group -> group != allGroups[index] }
-                if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
-
-                val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
-                val remappedRules = SubscriptionRemap.remapRules(allRules, idMap)
-                val changedRules = remappedRules.filterIndexed { index, rule -> rule != allRules[index] }
-                if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
-
-                val otherProfiles = profileDao.getAll()
-                    .filter { it.subscriptionId != subscriptionId }
-                    .map(::decodeProfile)
-                val remappedOthers = SubscriptionRemap.remapProfileDetours(otherProfiles, idMap)
-                val changedOthers = remappedOthers.filterIndexed { index, p -> p != otherProfiles[index] }
-                if (changedOthers.isNotEmpty()) profileDao.upsertAll(changedOthers.map(::profileEntity))
+            val groupByIdBefore = allGroups.associateBy { it.id }
+            val changedGroups = cleanup.groups.filter { g -> groupByIdBefore[g.id] != g }
+            if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
+            val ruleByIdBefore = allRules.associateBy { it.id }
+            val changedRules = cleanup.rules.filter { r -> ruleByIdBefore[r.id] != r }
+            if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
+            val finalOthers = remappedOthers.map { p -> cleanupById[p.id] ?: p }
+            val changedOthers = finalOthers.filterIndexed { i, p -> p != otherProfiles.getOrNull(i) }
+            if (changedOthers.isNotEmpty()) profileDao.upsertAll(changedOthers.map(::profileEntity))
+            // latency 随确定性 id 迁移：旧 id 记录搬到新 id（新 id 已有则保留新记录），消失节点记录删除。
+            for ((oldId, newId) in idMap) {
+                if (oldId == newId) continue
+                val record = oldLatencies[oldId] ?: continue
+                if (oldLatencies[newId] == null) latencyDao.upsert(record.copy(profileId = newId))
+                latencyDao.deleteByIds(listOf(oldId))
+            }
+            if (removedOldIds.isNotEmpty()) latencyDao.deleteByIds(removedOldIds.toList())
+            selectedAfter = cleanup.selectedProfileId
+            selectedChanged = cleanup.selectedChanged
+            report = cleanup.reports
+        }
+        if (selectedChanged) {
+            settingsRepository.update { it.copy(selectedProfileId = selectedAfter) }
+        } else if (selectedBefore != null && !selectedIsChain) {
+            val mapped = idMap[selectedBefore]
+            if (mapped != null && mapped != selectedBefore) {
+                settingsRepository.update { it.copy(selectedProfileId = mapped) }
+            } else if (selectedBefore in removedOldIds) {
+                val fallback = finalProfiles.firstOrNull { it.enabled }?.id ?: finalProfiles.firstOrNull()?.id
+                settingsRepository.update { it.copy(selectedProfileId = fallback) }
             }
         }
+        referenceReports.set(report)
         // 订阅刷新换确定性 id：累计流量随 idMap 迁移到新 id（旧键删除、目标键已有记录则合并），
         // 刷新后消失的旧节点记录一并清理；手动节点/其他订阅记录不受影响。
-        val newIds = remapped.mapTo(HashSet()) { it.id }
-        val removedIds = oldIds - newIds
+        val finalIds = finalProfiles.mapTo(HashSet()) { it.id }
+        val removedIds = oldIds - finalIds
         if (idMap.isNotEmpty() || removedIds.isNotEmpty()) {
             trafficStore()?.remapProfileIds(idMap, removedIds)
         }
-        if (oldIds.isNotEmpty()) {
-            val settings = settingsRepository.current()
-            val selectedId = settings.selectedProfileId
-            // 选中项是 CHAIN 组 id 时保持不变（组 id 不随订阅刷新变化，即使恰好与旧节点 id 同名也优先按链组处理）。
-            val selectedIsChain = selectedId != null &&
-                snapshotGroups().any { it.id == selectedId && it.type == GroupType.CHAIN }
-            if (!selectedIsChain) {
-                val newSelected = SubscriptionRemap.remapSelected(
-                    selectedProfileId = selectedId,
-                    idMap = idMap,
-                    replacedOldIds = oldIds,
-                    fallbackId = remapped.firstOrNull()?.id,
-                )
-                if (newSelected != selectedId) {
-                    settingsRepository.update { it.copy(selectedProfileId = newSelected) }
-                }
-            }
-        }
-        return remapped
+        return finalProfiles
     }
 
     /**
@@ -508,12 +709,31 @@ class YuyRepository(
             .filter { it.subscriptionId == subscriptionId }
             .map { it.id }
             .toSet()
+        val cleanup = SubscriptionReferenceCleanup.clean(
+            removedProfileIds = affectedIds,
+            groups = groupDao.getAll().map(::decodeGroup),
+            rules = ruleDao.getAll().mapNotNull(::decodeRule),
+            profiles = snapshotProfiles().filter { it.id !in affectedIds },
+            selectedProfileId = settingsRepository.current().selectedProfileId,
+        )
         db.withTransaction {
             profileDao.deleteBySubscription(subscriptionId)
             subscriptionDao.deleteById(subscriptionId)
+            val allGroups = groupDao.getAll().map(::decodeGroup)
+            val changedGroups = cleanup.groups.filterIndexed { i, g -> g != allGroups.getOrNull(i) }
+            if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
+            val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
+            val changedRules = cleanup.rules.filterIndexed { i, r -> r != allRules.getOrNull(i) }
+            if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
+            val allProfiles = profileDao.getAll().map(::decodeProfile)
+            val changedProfiles = cleanup.profiles.filter { p -> allProfiles.firstOrNull { it.id == p.id } != p }
+            if (changedProfiles.isNotEmpty()) profileDao.upsertAll(changedProfiles.map(::profileEntity))
         }
         latencyDao.deleteOrphans()
-        if (affectedIds.isNotEmpty()) clearSelectedIfDeleted(affectedIds)
+        if (cleanup.selectedChanged) {
+            settingsRepository.update { it.copy(selectedProfileId = cleanup.selectedProfileId) }
+        }
+        referenceReports.set(cleanup.reports)
         pruneNodeTraffic()
     }
 

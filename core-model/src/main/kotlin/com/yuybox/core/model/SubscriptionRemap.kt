@@ -11,7 +11,9 @@ object SubscriptionRemap {
     /**
      * 计算旧订阅节点 id → 新确定性 id 的映射。
      * 1. 新节点 id 与旧 id 相同（节点内容未变，确定性 id 稳定）时直接保持；
-     * 2. 否则按名称匹配（订阅刷新常保留节点名称），多个同名时优先 type/server/port 一致者；
+     * 2. 否则按名称匹配（订阅刷新常保留节点名称），但名称匹配必须叠加协议/服务器/端口核对：
+     *    同名但换了服务器/协议/端口的条目视为不同节点，不做映射（避免把引用悄悄指到另一个节点）；
+     *    多个同名且端点一致时优先全部 fields 也一致者，仍无法唯一确定则不做映射；
      * 3. 仍无法唯一匹配则不做映射（保持旧 id，让配置生成报错而不是悄悄指向别的节点）。
      */
     fun buildProfileIdMap(oldProfiles: List<ProxyProfile>, newProfiles: List<ProxyProfile>): Map<String, String> {
@@ -29,19 +31,16 @@ object SubscriptionRemap {
                 unmatchedOld += old
             }
         }
-        // 剩余旧节点按名称匹配尚未被认领的新节点。
+        // 剩余旧节点按名称匹配尚未被认领的新节点；必须同时核对协议/服务器/端口。
         val remainingNew = newProfiles.filter { it.id !in claimedNewIds }.toMutableList()
         for (old in unmatchedOld) {
             val sameName = remainingNew.filter { it.name == old.name && it.name.isNotBlank() }
+            val endpointMatches = sameName.filter {
+                it.type == old.type && it.server == old.server && it.port == old.port
+            }
             val chosen = when {
-                sameName.size == 1 -> sameName.first()
-                sameName.size > 1 -> {
-                    val exact = sameName.filter {
-                        it.type == old.type && it.server == old.server && it.port == old.port && it.fields == old.fields
-                    }
-                    exact.singleOrNull()
-                        ?: sameName.filter { it.type == old.type && it.server == old.server && it.port == old.port }.singleOrNull()
-                }
+                endpointMatches.size == 1 -> endpointMatches.single()
+                endpointMatches.size > 1 -> endpointMatches.filter { it.fields == old.fields }.singleOrNull()
                 else -> null
             }
             if (chosen != null) {

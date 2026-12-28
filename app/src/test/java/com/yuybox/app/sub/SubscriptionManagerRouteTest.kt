@@ -302,4 +302,33 @@ class SubscriptionManagerRouteTest {
             assertEquals(UpdatePath.PROXY, notified.single().path)
         }
     }
+
+    @Test
+    fun updateAllDetailedSeparatesUpdatedFromNotModified() = runBlocking {
+        // 1.0.16 F 线 31：后台 worker 用 updated 判断是否真的变化（304 不该触发 reload）。
+        FakeHttpServer().use { server ->
+            server.responder = { request ->
+                if (request.headers["if-none-match"] == "\"v1\"") FakeHttpResponse(304, "")
+                else FakeHttpResponse(200, ssLink, mapOf("ETag" to "\"v1\""))
+            }
+            val sub = baseSubscription.copy(url = server.baseUrl + "/sub")
+            val store = FakeStore(listOf(sub), listOf(oldProfile))
+            val manager = SubscriptionManager(
+                repository = store,
+                settingsProvider = { AppSettings() },
+                http = SubscriptionHttpClients.direct(),
+                proxyConnected = { false },
+            )
+            val first = manager.updateAllDetailed(autoOnly = false)
+            assertEquals(1, first.ok)
+            assertEquals(0, first.failed)
+            assertEquals(1, first.updated)
+            assertEquals(0, first.notModified)
+            val second = manager.updateAllDetailed(autoOnly = false)
+            assertEquals(1, second.ok)
+            assertEquals(0, second.failed)
+            assertEquals(0, second.updated)
+            assertEquals(1, second.notModified)
+        }
+    }
 }

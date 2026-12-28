@@ -2,14 +2,17 @@ package com.yuybox.core.config
 
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.DnsDetour
+import com.yuybox.core.model.DnsProtocol
 import com.yuybox.core.model.DnsRuleType
 import com.yuybox.core.model.DnsServerConfig
 import com.yuybox.core.model.DnsTarget
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.IpStrategy
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
@@ -18,6 +21,8 @@ import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleSetKind
 import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.ServiceMode
+import com.yuybox.core.model.RuleValues
 import java.net.InetAddress
 
 /**
@@ -33,7 +38,8 @@ internal class EngineValidator(
     private val profiles: List<ProxyProfile> = request.profiles
     private val groups: List<ProxyGroup> = request.groups
     private val rules: List<RouteRule> = request.rules
-    private val settings: AppSettings = request.settings
+    /** 与生成器共用 resolvedIpv6（AUTO 按当前网络能力解析为 ENABLED/DISABLED）。 */
+    private val settings: AppSettings = request.settings.resolvedIpv6(request.platform.ipv6Available)
 
     private val isDirect: Boolean = settings.routeMode == RouteMode.DIRECT
     private val isRuleMode: Boolean = settings.routeMode == RouteMode.RULE
@@ -139,6 +145,16 @@ internal class EngineValidator(
         return messages.values.toList()
     }
 
+    /**
+     * 单条规则预检（规则编辑器保存前）：只跑规则校验，不触发选中项/分组/DNS 等全局检查。
+     * 调用方（[EngineCapabilities.rulePreflight]）会把 routeMode 设为 RULE，保证与连接前口径一致。
+     */
+    fun runRulePreflight(): List<ConfigMessage> {
+        indexEntities()
+        validateRules()
+        return messages.values.toList()
+    }
+
     private fun indexEntities() {
         for ((index, profile) in profiles.withIndex()) {
             val id = profile.id
@@ -150,7 +166,7 @@ internal class EngineValidator(
         }
     }
 
-    /** 解析当前选中项；返回选中节点所在的 selector/urltest 分组 id（最终出站为组的情况）。 */
+    /** 解析当前选中项；返回被选中的 selector/urltest 分组 id（最终出站为组的情况）。 */
     private fun resolveSelection(hardRefs: MutableSet<String>): Set<String> {
         val selectedGroups = LinkedHashSet<String>()
         if (isDirect) return selectedGroups
@@ -159,32 +175,46 @@ internal class EngineValidator(
             addError("NO_ACTIVE_PROFILE", "selectedProfileId", "尚未选择节点", "在节点列表点击一个节点，或把路由模式切换为「直连」")
             return selectedGroups
         }
-        val chain = groupIndexById[selectedId]?.let { groups[it] }?.takeIf { it.type == GroupType.CHAIN }
-        if (chain != null) {
-            if (chain.members.none { it.isNotBlank() }) {
-                addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的链式分组「${safeName(chain.name)}」没有可用的跳", "在链式代理编辑器里设置首跳→末跳")
-            }
-            return selectedGroups
-        }
+        // 解析顺序与三个生成器一致：先按节点 id 找，再按分组 id 找。
+        // 同 id 同时是节点与分组时按节点处理，避免「校验说选中的是分组、生成说选中的是节点」的分歧。
         val index = profileIndexById[selectedId]
-        if (index == null) {
-            addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点不存在（可能已被删除）", "重新选择一个节点")
-            return selectedGroups
-        }
-        val profile = profiles[index]
-        if (!profile.enabled) {
-            addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点「${safeName(profile)}」已被禁用", "启用该节点或选择其他节点")
-            return selectedGroups
-        }
-        addProfileRef(selectedId, hardRefs)
-        val gid = profile.groupId
-        if (gid != null) {
-            val gi = groupIndexById[gid]
-            if (gi == null) {
-                addWarning("MISSING_GROUP_FALLBACK", "profiles[$index].groupId", "选中节点所属的分组不存在，已按未分组节点处理")
-            } else if (groups[gi].type == GroupType.SELECTOR || groups[gi].type == GroupType.URL_TEST) {
-                selectedGroups += gid
+        if (index != null) {
+            val profile = profiles[index]
+            if (!profile.enabled) {
+                addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点「${safeName(profile)}」已被禁用", "启用该节点或选择其他节点")
+                return selectedGroups
             }
+            addProfileRef(selectedId, hardRefs)
+            val gid = profile.groupId
+            if (gid != null) {
+                val gi = groupIndexById[gid]
+                if (gi == null) {
+                    addWarning("MISSING_GROUP_FALLBACK", "profiles[$index].groupId", "选中节点所属的分组不存在，已按未分组节点处理")
+                } else if (groups[gi].type == GroupType.SELECTOR || groups[gi].type == GroupType.URL_TEST) {
+                    selectedGroups += gid
+                }
+            }
+            return selectedGroups
+        }
+        val selectedGroup = groupIndexById[selectedId]?.let { groups[it] }
+        when {
+            selectedGroup == null -> addError(
+                "NO_ACTIVE_PROFILE", "selectedProfileId",
+                "选中的节点不存在（可能已被删除）",
+                "重新选择一个节点",
+            )
+            selectedGroup.type == GroupType.CHAIN -> {
+                if (selectedGroup.members.none { it.isNotBlank() }) {
+                    addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的链式分组「${safeName(selectedGroup.name)}」没有可用的跳", "在链式代理编辑器里设置首跳→末跳")
+                }
+            }
+            // 直接选中 selector / urltest 组（三内核一致支持）：最终出站就是该组出站。
+            selectedGroup.type == GroupType.SELECTOR || selectedGroup.type == GroupType.URL_TEST -> selectedGroups += selectedId
+            else -> addError(
+                "NO_ACTIVE_PROFILE", "selectedProfileId",
+                "选中的分组「${safeName(selectedGroup.name)}」是普通文件夹，不能作为出站",
+                "选择具体节点、选择/自动测速组或链式组",
+            )
         }
         return selectedGroups
     }
@@ -213,22 +243,44 @@ internal class EngineValidator(
         if (group.type != GroupType.CHAIN) return
         if (!visiting.add(groupId)) return
         for (rawMember in group.members) {
-            val memberId = rawMember.trim()
-            if (memberId.isEmpty()) continue
-            if (profileIndexById.containsKey(memberId)) {
+            val parsed = parseChainMember(rawMember) ?: continue
+            val memberId = parsed.first
+            val memberType = parsed.second
+            if (memberType == null) {
                 addProfileRef(memberId, hardRefs)
                 continue
             }
-            val mgi = groupIndexById[memberId] ?: continue
-            val mg = groups[mgi]
             referencedGroupIds += memberId
-            when (mg.type) {
+            when (memberType) {
                 GroupType.CHAIN -> collectChainRefs(memberId, hardRefs, referencedGroupIds, hopGroupIds, visiting)
                 GroupType.SELECTOR, GroupType.URL_TEST -> hopGroupIds += memberId
                 GroupType.FOLDER -> Unit
             }
         }
         visiting.remove(groupId)
+    }
+
+    /**
+     * 解析 CHAIN 组的一个 member，与生成器 parseChainMember 口径一致：
+     * 支持 `profile:<id>` / `group:<id>` 前缀（ChainDraft 会保存 `group:<id>`），也兼容裸 id。
+     * 返回 (id, 分组类型)；null 表示无法解析（不存在/空）。
+     */
+    private fun parseChainMember(raw: String): Pair<String, GroupType?>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (OutboundRefs.isProfile(trimmed)) {
+            val id = OutboundRefs.profileId(trimmed)
+            if (id.isEmpty() || profileIndexById[id] == null) return null
+            return id to null
+        }
+        if (OutboundRefs.isGroup(trimmed)) {
+            val id = OutboundRefs.groupId(trimmed)
+            val group = groupIndexById[id]?.let { groups[it] } ?: return null
+            return id to group.type
+        }
+        profileIndexById[trimmed]?.let { return trimmed to null }
+        groupIndexById[trimmed]?.let { return trimmed to groups[it].type }
+        return null
     }
 
     // ------------------------------------------------------------------ 节点校验
@@ -253,17 +305,17 @@ internal class EngineValidator(
             out += ConfigMessage(code, "$path.$field", message, hint)
         }
 
-        fun feature(key: String, field: String, subject: String) {
-            val cap = EngineCapabilities.capability(engine, key)
+        fun feature(ref: EngineMatrix.ProfileFeatureRef) {
+            val cap = ref.capability(engine)
             when (cap.status) {
                 CapabilityStatus.SUPPORTED -> Unit
                 CapabilityStatus.PARTIAL -> warning(
-                    EngineCapabilities.CODE_PARTIAL_FEATURE, field,
-                    "$subject 在 ${engine.wire} 下部分支持：${cap.detail}", hintFor(key),
+                    EngineCapabilities.CODE_PARTIAL_FEATURE, ref.field,
+                    "${ref.subject} 在 ${engine.wire} 下部分支持：${cap.detail}", hintFor(ref.key),
                 )
                 CapabilityStatus.UNSUPPORTED -> error(
-                    "UNSUPPORTED_FEATURE", field,
-                    "$subject 不受 ${engine.wire} 支持：${cap.detail}", hintFor(key),
+                    "UNSUPPORTED_FEATURE", ref.field,
+                    "${ref.subject} 不受 ${engine.wire} 支持：${cap.detail}", hintFor(ref.key),
                 )
             }
         }
@@ -316,7 +368,6 @@ internal class EngineValidator(
             profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
         val ech = profile.field(FieldKeys.ECH_CONFIG).trim()
         if (reality) {
-            feature("feature.reality", "fields.${FieldKeys.REALITY}", "REALITY")
             if (EngineMatrix.isV2RayTransportProtocol(type) && network.isNotEmpty()) {
                 if (engine == KernelEngine.XRAY && network !in setOf("tcp", "xhttp", "grpc")) {
                     error(
@@ -333,42 +384,9 @@ internal class EngineValidator(
                     )
                 }
             }
-            if (profile.field("mldsa65Verify").isNotBlank()) {
-                when (engine) {
-                    KernelEngine.XRAY -> Unit
-                    KernelEngine.SING_BOX -> error(
-                        "UNSUPPORTED_FEATURE", "fields.mldsa65Verify",
-                        "sing-box 1.14.11 的 REALITY 选项没有 mldsa65Verify（ML-DSA-65 证书验证）",
-                        "改用标准 REALITY 或切换 Xray",
-                    )
-                    KernelEngine.MIHOMO -> error(
-                        "UNSUPPORTED_FEATURE", "fields.mldsa65Verify",
-                        "Mihomo v1.19.0 的 REALITY 选项只有 public-key/short-id，没有 mldsa65Verify（ML-DSA-65）",
-                        "改用标准 REALITY 或切换 Xray",
-                    )
-                }
-            }
             if (ech.isNotEmpty()) {
                 error("INVALID_FIELD", "fields.${FieldKeys.ECH_CONFIG}", "REALITY 与 ECH 不能同时启用", "移除其中之一")
             }
-        }
-
-        // VLESS Encryption
-        if (type == Protocols.VLESS) {
-            val encryption = profile.field(FieldKeys.ENCRYPTION).trim()
-            if (encryption.isNotEmpty() && !encryption.equals("none", ignoreCase = true)) {
-                feature("feature.vless_encryption", "fields.${FieldKeys.ENCRYPTION}", "VLESS Encryption（$encryption）")
-            }
-        }
-
-        // ECH
-        if (ech.isNotEmpty() && !reality) {
-            feature("feature.ech", "fields.${FieldKeys.ECH_CONFIG}", "ECH")
-        }
-
-        // 证书 pin
-        if (profile.field(FieldKeys.CERT_PIN_SHA256).isNotBlank()) {
-            feature("feature.cert_pin", "fields.${FieldKeys.CERT_PIN_SHA256}", "证书 pin")
         }
 
         // mux
@@ -379,73 +397,16 @@ internal class EngineValidator(
             if (!off) {
                 if (muxNormalized !in setOf("true", "1", "smux", "yamux", "h2mux")) {
                     error("INVALID_FIELD", "fields.${FieldKeys.MUX}", "多路复用协议不受支持：$muxRaw", "可用值：smux、yamux、h2mux，留空或 none 关闭")
-                } else if (!muxAppliesTo(engine, type)) {
-                    error(
-                        "UNSUPPORTED_FEATURE", "fields.${FieldKeys.MUX}",
-                        "${engine.wire} 的 ${Protocols.displayName(type)} 出站不支持 mux 设置",
-                        "关闭 mux，或更换节点类型/内核",
-                    )
-                } else {
-                    feature("feature.mux", "fields.${FieldKeys.MUX}", "mux")
                 }
             }
         }
 
-        // UDP over TCP
-        if (profile.fieldBool(FieldKeys.UDP_OVER_TCP)) {
-            val applicable = when (engine) {
-                KernelEngine.SING_BOX -> type in setOf(Protocols.SHADOWSOCKS, Protocols.SOCKS, Protocols.NAIVE)
-                KernelEngine.MIHOMO -> type == Protocols.SHADOWSOCKS
-                KernelEngine.XRAY -> false
-            }
-            if (!applicable) {
-                error(
-                    "UNSUPPORTED_FEATURE", "fields.${FieldKeys.UDP_OVER_TCP}",
-                    "${engine.wire} 的 ${Protocols.displayName(type)} 出站不支持 udp-over-tcp",
-                    "关闭 udpOverTcp，或切换内核",
-                )
-            }
-        }
-
-        // Hysteria 端口跳跃
-        if (type == Protocols.HYSTERIA || type == Protocols.HYSTERIA2) {
-            val serverPorts = profile.field(FieldKeys.SERVER_PORTS)
-            val hopInterval = profile.field(FieldKeys.HOP_INTERVAL)
-            if (serverPorts.isNotBlank() || hopInterval.isNotBlank()) {
-                val field = if (serverPorts.isNotBlank()) "fields.${FieldKeys.SERVER_PORTS}" else "fields.${FieldKeys.HOP_INTERVAL}"
-                feature("feature.hop_interval", field, "端口跳跃（serverPorts/hopInterval）")
-            }
-        }
-
-        // Hysteria2 obfs
-        if (type == Protocols.HYSTERIA2 && profile.field(FieldKeys.OBFS).isNotBlank()) {
-            feature("feature.hysteria2_obfs", "fields.${FieldKeys.OBFS}", "Hysteria2 obfs")
-        }
-
-        // Shadowsocks 插件
-        if (type == Protocols.SHADOWSOCKS && profile.field(FieldKeys.PLUGIN).isNotBlank()) {
-            feature("feature.ss_plugin", "fields.${FieldKeys.PLUGIN}", "Shadowsocks 插件「${safeName(profile.field(FieldKeys.PLUGIN))}」")
-        }
-
-        // SOCKS 版本
-        if (type == Protocols.SOCKS) {
-            val version = profile.field(FieldKeys.SOCKS_VERSION).trim().ifBlank { "5" }
-            if (version != "5" && engine != KernelEngine.SING_BOX) {
-                error(
-                    "UNSUPPORTED_FEATURE", "fields.${FieldKeys.SOCKS_VERSION}",
-                    "${engine.wire} 的 socks 出站仅支持 SOCKS5（当前 $version）",
-                    "把 SOCKS 版本改为 5，或切换内核",
-                )
-            }
+        // 字段级特性统一由矩阵 profileFeatureRefs 驱动（与 EngineCapabilities.profile / 生成器口径一致）
+        for (ref in EngineMatrix.profileFeatureRefs(profile)) {
+            feature(ref)
         }
 
         return out
-    }
-
-    private fun muxAppliesTo(engine: KernelEngine, type: String): Boolean = when (engine) {
-        KernelEngine.SING_BOX -> type in setOf(Protocols.SHADOWSOCKS, Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)
-        KernelEngine.MIHOMO -> type in Protocols.profileTypes
-        KernelEngine.XRAY -> type in setOf(Protocols.SHADOWSOCKS, Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)
     }
 
     // ------------------------------------------------------------------ 链式（节点 detour）
@@ -583,12 +544,19 @@ internal class EngineValidator(
             }
             CapabilityStatus.SUPPORTED -> Unit
         }
-        if (group.type == GroupType.URL_TEST) {
-            if (group.testIntervalSeconds < 10) {
-                addError("INVALID_FIELD", "$path.testIntervalSeconds", "URL 测速间隔不能小于 10 秒（当前 ${group.testIntervalSeconds}）", "建议 60 到 300 秒")
-            }
-            if (group.toleranceMs < 0) {
-                addError("INVALID_FIELD", "$path.toleranceMs", "URL 测速容差不能为负数", "填写 0 或更大的毫秒数")
+        // URL_TEST 组参数校验与三个生成器同一实现（[GroupParamRules]：上下限 + testUrl 格式）。
+        // 被规则/选中项引用的组参数错误是 error；未被引用的组只给 warning 并跳过，不阻断整条连接生成。
+        for (problem in GroupParamRules.validate(group)) {
+            val problemPath = "$path.${problem.field}"
+            if (referenced) {
+                addError("INVALID_FIELD", problemPath, problem.message, problem.hint)
+            } else {
+                addWarning(
+                    "GROUP_PARAM_INVALID",
+                    problemPath,
+                    problem.message + GroupParamRules.UNREFERENCED_NOTE,
+                    problem.hint,
+                )
             }
         }
         if (supportedMemberCount(group.id) == 0) {
@@ -621,8 +589,15 @@ internal class EngineValidator(
             if (!seen.add(memberId)) {
                 fail("CHAIN_DUPLICATE", memberPath, "链式分组重复引用同一跳（${safeName(memberId)}）", "删除重复的跳；同一跳不能在一条链中出现两次")
             }
-            val profileIndex = profileIndexById[memberId]
-            if (profileIndex != null) {
+            val parsed = parseChainMember(rawMember)
+            if (parsed == null) {
+                fail("CHAIN_NOT_READY", memberPath, "链式分组引用的节点/分组不存在（${safeName(memberId)}）", "在链式代理编辑器里重新选择这一跳")
+                continue
+            }
+            val refId = parsed.first
+            val groupType = parsed.second
+            if (groupType == null) {
+                val profileIndex = profileIndexById[refId] ?: continue
                 val profile = profiles[profileIndex]
                 if (!profile.enabled) {
                     fail("CHAIN_NOT_READY", memberPath, "链式分组引用的节点「${safeName(profile)}」已被禁用", "启用该节点或移除这一跳")
@@ -636,7 +611,7 @@ internal class EngineValidator(
                 }
                 continue
             }
-            val groupIndex = groupIndexById[memberId]
+            val groupIndex = groupIndexById[refId]
             if (groupIndex != null) {
                 val member = groups[groupIndex]
                 when (member.type) {
@@ -697,7 +672,9 @@ internal class EngineValidator(
             val group = index?.let { groups[it] }
             if (group != null && group.type == GroupType.CHAIN) {
                 for (rawMember in group.members) {
-                    val memberId = rawMember.trim()
+                    val parsed = parseChainMember(rawMember) ?: continue
+                    val memberId = parsed.first
+                    if (parsed.second != GroupType.CHAIN) continue
                     val memberIndex = groupIndexById[memberId] ?: continue
                     val member = groups[memberIndex]
                     if (member.type != GroupType.CHAIN) continue
@@ -725,95 +702,168 @@ internal class EngineValidator(
 
     // ------------------------------------------------------------------ 路由规则校验
     private fun validateRules() {
-        if (!isRuleMode) return
         for ((index, rule) in rules.withIndex()) {
             if (!rule.enabled) continue
-            val path = "rules[$index]"
-            val values = splitValues(rule.value)
-            if (values.isEmpty()) {
-                addError("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
-                continue
-            }
-            val ruleCap = EngineCapabilities.ruleType(engine, rule.type)
-            when (ruleCap.status) {
-                CapabilityStatus.UNSUPPORTED -> addError(
-                    "UNSUPPORTED_RULE", "$path.type",
-                    "规则类型 ${rule.type} 在 ${engine.wire} 下不支持：${ruleCap.detail}",
-                    "改用其他规则类型，或为该规则切换内核",
+            validateRule(rule, "rules[$index]")
+        }
+    }
+
+    /**
+     * 单条规则校验（与编辑器保存前 [EngineCapabilities.rulePreflight] 共用）：
+     * - RULE 模式：error 阻断生成（fail-closed）；
+     * - 非 RULE 模式（GLOBAL / DIRECT）：规则本次不生效，但预检仍执行，所有 error 降级为
+     *   warning（RULE_DEGRADED_INACTIVE），不阻断当前连接；
+     * - Xray 的 PACKAGE/UID 出站为 direct：自动翻译为 VpnService disallowed 名单（warning）；
+     *   出站为代理/分组/节点时无法翻译，仍报 error 并说明 Xray 无法按应用指定出站。
+     */
+    private fun validateRule(rule: RouteRule, path: String) {
+        val blocked = isRuleMode
+        fun ruleError(code: String, at: String, message: String, hint: String = "") {
+            if (blocked) {
+                addError(code, at, message, hint)
+            } else {
+                addWarning(
+                    "RULE_DEGRADED_INACTIVE", at,
+                    "当前不是规则模式（该规则本次不生效）；切到规则模式后会报错：$message",
+                    hint,
                 )
-                CapabilityStatus.PARTIAL -> addWarning(
-                    EngineCapabilities.CODE_PARTIAL_FEATURE, "$path.type",
-                    "规则类型 ${rule.type} 在 ${engine.wire} 下部分支持：${ruleCap.detail}",
-                    "确认生成器已按矩阵说明映射该规则",
-                )
-                CapabilityStatus.SUPPORTED -> Unit
             }
-            if (rule.invert) {
-                val invertCap = EngineCapabilities.ruleInvert(engine)
-                when (invertCap.status) {
-                    CapabilityStatus.UNSUPPORTED -> addError(
-                        "UNSUPPORTED_RULE", "$path.invert",
-                        "当前内核不支持规则取反：${invertCap.detail}",
-                        "关闭取反，或把语义展开为显式规则",
+        }
+        val values = RuleValues.split(rule.type, rule.value)
+        if (values.isEmpty()) {
+            ruleError("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
+            return
+        }
+        val ruleCap = EngineCapabilities.ruleType(engine, rule.type)
+        val outboundRef = rule.outbound.trim()
+        val xrayAppDirect = engine == KernelEngine.XRAY &&
+            (rule.type == RuleType.PACKAGE || rule.type == RuleType.UID) &&
+            outboundRef == OutboundRefs.DIRECT
+        when {
+            xrayAppDirect -> {
+                if (!isRuleMode) {
+                    addWarning(
+                        "RULE_DEGRADED_INACTIVE", "$path.type",
+                        "当前不是规则模式（该规则本次不生效）；切到规则模式后 Xray 会把出站为 direct 的 ${rule.type} 规则翻译为 VpnService disallowed 名单",
+                        "切换到「规则」模式后生效",
                     )
-                    CapabilityStatus.PARTIAL -> addWarning(EngineCapabilities.CODE_PARTIAL_FEATURE, "$path.invert", "规则取反在当前内核下部分支持：${invertCap.detail}")
-                    CapabilityStatus.SUPPORTED -> Unit
+                } else if (settings.perAppVpnEnabled && settings.perAppVpnMode == PerAppVpnMode.ALLOWLIST) {
+                    ruleError(
+                        "UNSUPPORTED_RULE", "$path.type",
+                        "Xray 无法按应用指定出站：出站为 direct 的 ${rule.type} 规则只能翻译为 VpnService disallow 名单，当前 VPN 分应用是白名单（allowed/disallowed 不能混用）",
+                        "改用 VPN 分应用黑名单/关闭分应用，或改用 sing-box / Mihomo",
+                    )
+                } else {
+                    addWarning(
+                        "XRAY_APP_RULE_TO_VPN",
+                        "$path.type",
+                        "${rule.type} 规则出站为 direct：Xray 无法按应用路由，已自动翻译为 VpnService disallowed 名单（这些应用绕过 VPN 直连）",
+                        "需要进入隧道后按应用选代理请改用 sing-box / Mihomo；UID 规则需能解析到包名",
+                    )
                 }
             }
-            if (ruleCap.status != CapabilityStatus.UNSUPPORTED) {
-                validateRuleValues(rule, values, path)
+            ruleCap.status == CapabilityStatus.UNSUPPORTED -> {
+                val message = if (engine == KernelEngine.XRAY && (rule.type == RuleType.PACKAGE || rule.type == RuleType.UID)) {
+                    "Xray 无法按应用指定出站：${rule.type} 规则只能把出站设为 direct（翻译为 VpnService disallowed 名单），不能指向代理/分组/节点（当前 ${rule.outbound}）；请改用 sing-box / Mihomo"
+                } else {
+                    "规则类型 ${rule.type} 在 ${engine.wire} 下不支持：${ruleCap.detail}"
+                }
+                ruleError("UNSUPPORTED_RULE", "$path.type", message, "改用其他规则类型，或为该规则切换内核")
             }
-            validateRuleOutbound(rule.outbound, "$path.outbound")
-            // FakeIP 段不能被用户 IP-CIDR 规则指向 DIRECT：假 IP 正式映射前/记录缺失时直连会失败或泄漏，
-            // 必须先经 sniffing 还原域名再走域名/真实 IP 规则。显式拦截而不是静默生成。
-            if (rule.type == RuleType.IP_CIDR && !isDirect &&
-                rule.outbound.trim() == OutboundRefs.DIRECT &&
-                values.any { FakeIpRangeGuard.overlapsFakeIpRange(it) }
-            ) {
-                addError(
+            ruleCap.status == CapabilityStatus.PARTIAL -> addWarning(
+                EngineCapabilities.CODE_PARTIAL_FEATURE, "$path.type",
+                "规则类型 ${rule.type} 在 ${engine.wire} 下部分支持：${ruleCap.detail}",
+                "确认生成器已按矩阵说明映射该规则",
+            )
+        }
+        if (rule.invert) {
+            val invertCap = EngineCapabilities.ruleInvert(engine)
+            when (invertCap.status) {
+                CapabilityStatus.UNSUPPORTED -> ruleError(
+                    "UNSUPPORTED_RULE", "$path.invert",
+                    "当前内核不支持规则取反：${invertCap.detail}",
+                    "关闭取反，或把语义展开为显式规则",
+                )
+                CapabilityStatus.PARTIAL -> addWarning(EngineCapabilities.CODE_PARTIAL_FEATURE, "$path.invert", "规则取反在当前内核下部分支持：${invertCap.detail}")
+                CapabilityStatus.SUPPORTED -> Unit
+            }
+        }
+        if (ruleCap.status != CapabilityStatus.UNSUPPORTED || xrayAppDirect) {
+            validateRuleValues(rule, values, path) { code, at, message, hint -> ruleError(code, at, message, hint) }
+        }
+        validateRuleOutbound(rule.outbound, "$path.outbound") { code, at, message, hint -> ruleError(code, at, message, hint) }
+        // FakeIP 开启时，当前内核的 FakeIP 段不能被用户 IP-CIDR 规则指向 DIRECT：
+        // 假 IP 正式映射前/记录缺失时直连会失败或泄漏，必须先经 sniffing 还原域名。
+        // 仅按当前内核段判断（sing-box/Mihomo: 198.18/15 + fc00::/18；Xray: 198.18/15 + 2001:2::/48），
+        // 且仅在 FakeIP 开启时判断（关闭 FakeIP 时 IP-CIDR 针对真实 IP）。
+        if (rule.type == RuleType.IP_CIDR && !isDirect &&
+            outboundRef == OutboundRefs.DIRECT &&
+            settings.dns.fakeIp
+        ) {
+            val ipv6On = settings.ipv6Mode != Ipv6Mode.DISABLED
+            val conflict = values.any {
+                FakeIpRangeGuard.conflictsWithFakeIpRange(it, engine, true, ipv6On, rule.invert)
+            }
+            if (conflict && !rule.invert) {
+                ruleError(
                     "FAKEIP_RANGE_DIRECT", "$path.value",
-                    "用户 IP-CIDR 规则命中 FakeIP 段（198.18.0.0/15 / fc00::/18 / 2001:2::/48）且出站为 direct；FakeIP 连接必须经 sniffing 还原域名后路由，不能直接直连假 IP",
+                    "用户 IP-CIDR 规则命中当前内核 FakeIP 段且出站为 direct；FakeIP 连接必须经 sniffing 还原域名后路由，不能直接直连假 IP",
                     "把该规则改为域名/geosite/geoip 规则，或关闭 FakeIP 后使用真实 IP/CIDR 规则",
+                )
+            } else if (conflict && rule.invert) {
+                addWarning(
+                    "FAKEIP_RANGE_DIRECT_INVERT", "$path.value",
+                    "取反的 IP-CIDR 规则补集覆盖 FakeIP 段；FakeIP 段兜底 reject 排在用户规则之前会优先拒绝假 IP",
+                    "建议显式排除 FakeIP 段，或改用域名规则",
                 )
             }
         }
     }
 
-    private fun validateRuleValues(rule: RouteRule, values: List<String>, path: String) {
+    private fun validateRuleValues(
+        rule: RouteRule,
+        values: List<String>,
+        path: String,
+        error: (String, String, String, String) -> Unit,
+    ) {
         when (rule.type) {
+            RuleType.DOMAIN, RuleType.DOMAIN_SUFFIX, RuleType.DOMAIN_KEYWORD,
+            RuleType.PACKAGE, RuleType.INBOUND -> for (value in values) {
+                val message = RuleValues.formatError(rule.type, value) ?: continue
+                error("INVALID_RULE", "$path.value", message, "格式示例：域名 example.com、包名 com.example.app、入站 tun-in / mixed-in")
+                return
+            }
             RuleType.DOMAIN_REGEX -> for (value in values) {
-                if (runCatching { Regex(value) }.isFailure) {
-                    addError("INVALID_RULE", "$path.value", "域名正则表达式非法", "检查正则括号与转义")
-                    return
-                }
+                val message = RuleValues.regexError(value) ?: continue
+                error("INVALID_RULE", "$path.value", message, "只接受 RE2 子集；每条正则写一行（正则内的逗号不会被拆分）")
+                return
             }
             RuleType.IP_CIDR -> for (value in values) {
                 if (!isValidIpOrCidr(value)) {
-                    addError("INVALID_RULE", "$path.value", "IP CIDR 格式非法", "示例：192.168.1.0/24 或 2001:db8::/32")
+                    error("INVALID_RULE", "$path.value", "IP CIDR 格式非法", "示例：192.168.1.0/24 或 2001:db8::/32")
                     return
                 }
             }
             RuleType.PORT -> for (value in values) {
-                if (!isValidPortValue(value)) {
-                    addError("INVALID_RULE", "$path.value", "端口或端口范围格式非法", "示例：80,443,8000-9000")
-                    return
-                }
+                val message = RuleValues.portError(value) ?: continue
+                error("INVALID_RULE", "$path.value", message, "示例：80,443,8000-9000（端口范围 1..65535）")
+                return
             }
             RuleType.UID -> for (value in values) {
                 val uid = value.toLongOrNull()
                 if (uid == null || uid !in 0..Int.MAX_VALUE.toLong()) {
-                    addError("INVALID_RULE", "$path.value", "UID 必须是 0 到 2147483647 的整数")
+                    error("INVALID_RULE", "$path.value", "UID 必须是 0 到 2147483647 的整数", "")
                     return
                 }
             }
             RuleType.PROTOCOL -> {
                 val allowed = EngineMatrix.protocolRuleValues(engine)
                 if (allowed.isNotEmpty()) {
-                    val bad = values.map { it.lowercase() }.filter { it !in allowed }
-                    if (bad.isNotEmpty()) {
-                        addError(
+                    val badValues = values.map { it.lowercase() }.filter { it !in allowed }
+                    if (badValues.isNotEmpty()) {
+                        error(
                             "INVALID_RULE", "$path.value",
-                            "协议规则值不受支持：${bad.joinToString()}",
+                            "协议规则值不受支持：${badValues.joinToString()}",
                             "当前内核可用值：${allowed.joinToString()}",
                         )
                     }
@@ -824,14 +874,22 @@ internal class EngineValidator(
                 for (value in values) {
                     val definition = RuleSets.definition(kind, value)
                     if (definition == null) {
-                        addError("INVALID_RULE", "$path.value", "规则集名称非法（只允许字母、数字与 !@._-）", "示例：cn、geolocation-!cn、gfw、category-ads-all")
+                        error("INVALID_RULE", "$path.value", "规则集名称非法（只允许字母、数字与 !@._-）", "示例：cn、geolocation-!cn、gfw、category-ads-all")
                         continue
                     }
-                    if (engine == KernelEngine.SING_BOX && definition.tag !in request.availableRuleSets) {
-                        addError(
-                            "RULESET_MISSING", "$path.value",
-                            "规则集 ${definition.tag} 尚未缓存，无法生成使用该规则集的规则",
-                            "先在「规则集」页面更新/下载该规则集，或删除这条规则",
+                    if (engine == KernelEngine.SING_BOX) {
+                        if (definition.tag !in request.availableRuleSets) {
+                            error(
+                                "RULESET_MISSING", "$path.value",
+                                "规则集 ${definition.tag} 尚未缓存，无法生成使用该规则集的规则",
+                                "先在「规则集」页面更新/下载该规则集，或删除这条规则",
+                            )
+                        }
+                    } else if (!request.geoDataAvailable) {
+                        error(
+                            "GEODATA_MISSING", "$path.value",
+                            "GEOSITE/GEOIP 规则需要随包离线 geosite.dat/geoip.dat，当前 geodata 缺失或损坏",
+                            "打开 设置 → GeoIP/GeoSite 数据 一键下载更新后再保存/连接",
                         )
                     }
                 }
@@ -840,40 +898,47 @@ internal class EngineValidator(
         }
     }
 
-    private fun validateRuleOutbound(raw: String, path: String) {
+    private fun validateRuleOutbound(raw: String, path: String, error: (String, String, String, String) -> Unit) {
         val ref = raw.trim()
         when {
-            ref.isEmpty() -> addError("MISSING_OUTBOUND", path, "规则出站为空", "选择 direct/代理/具体节点或分组")
+            ref.isEmpty() -> error("MISSING_OUTBOUND", path, "规则出站为空", "选择 direct/代理/具体节点或分组")
             ref == OutboundRefs.DIRECT || ref == OutboundRefs.BLOCK || ref == OutboundRefs.PROXY -> Unit
             ref == OutboundRefs.DNS -> {
-                if (engine == KernelEngine.XRAY) {
-                    addError(
+                val cap = EngineCapabilities.ruleOutboundDns(engine)
+                when (cap.status) {
+                    CapabilityStatus.SUPPORTED -> Unit
+                    CapabilityStatus.PARTIAL -> addWarning(
+                        EngineCapabilities.CODE_PARTIAL_FEATURE, path,
+                        "规则出站 dns 在 ${engine.wire} 下部分支持：${cap.detail}",
+                        hintFor("rule.outbound_dns"),
+                    )
+                    CapabilityStatus.UNSUPPORTED -> error(
                         "UNSUPPORTED_RULE", path,
-                        "Xray-core v26.9.30 没有等价的 hijack-dns 规则动作；规则出站不能使用 dns",
+                        "${engine.wire} 不支持规则出站 dns（hijack-dns）：${cap.detail}",
                         "把该规则改为直连/代理，或改用 DNS 模块配置",
                     )
                 }
             }
-            OutboundRefs.isProfile(ref) -> validateProfileOutbound(OutboundRefs.profileId(ref), path)
-            OutboundRefs.isGroup(ref) -> validateGroupOutbound(OutboundRefs.groupId(ref), path)
-            else -> addError("MISSING_OUTBOUND", path, "规则引用了未知的出站", "可选：direct、block、proxy、dns、profile:<节点>、group:<分组>")
+            OutboundRefs.isProfile(ref) -> validateProfileOutbound(OutboundRefs.profileId(ref), path, error)
+            OutboundRefs.isGroup(ref) -> validateGroupOutbound(OutboundRefs.groupId(ref), path, error)
+            else -> error("MISSING_OUTBOUND", path, "规则引用了未知的出站", "可选：direct、block、proxy、dns、profile:<节点>、group:<分组>")
         }
     }
 
-    private fun validateProfileOutbound(id: String, path: String) {
+    private fun validateProfileOutbound(id: String, path: String, error: (String, String, String, String) -> Unit) {
         val index = profileIndexById[id]
         if (index == null) {
-            addError("MISSING_OUTBOUND", path, "规则引用的节点不存在", "把规则指向一个可用节点/分组，或删除该规则")
+            error("MISSING_OUTBOUND", path, "规则引用的节点不存在", "把规则指向一个可用节点/分组，或删除该规则")
             return
         }
         val profile = profiles[index]
         if (!profile.enabled) {
-            addError("MISSING_OUTBOUND", path, "规则引用的节点「${safeName(profile)}」已被禁用", "启用该节点或修改规则出站")
+            error("MISSING_OUTBOUND", path, "规则引用的节点「${safeName(profile)}」已被禁用", "启用该节点或修改规则出站")
             return
         }
         if (id in invalidProfileIds) {
             val issue = profileIssues(profile, index).firstOrNull { EngineCapabilities.isError(it) }
-            addError(
+            error(
                 "MISSING_OUTBOUND", path,
                 "规则引用的节点「${safeName(profile)}」在当前内核不可用：${issue?.message ?: "链式代理无效或配置不完整"}",
                 "把规则指向一个可用节点/分组，或切换内核",
@@ -881,15 +946,15 @@ internal class EngineValidator(
         }
     }
 
-    private fun validateGroupOutbound(id: String, path: String) {
+    private fun validateGroupOutbound(id: String, path: String, error: (String, String, String, String) -> Unit) {
         val index = groupIndexById[id]
         if (index == null) {
-            addError("MISSING_OUTBOUND", path, "规则引用的分组不存在", "重新选择规则出站")
+            error("MISSING_OUTBOUND", path, "规则引用的分组不存在", "重新选择规则出站")
             return
         }
         val group = groups[index]
         when (group.type) {
-            GroupType.FOLDER -> addError(
+            GroupType.FOLDER -> error(
                 "GROUP_NOT_OUTBOUND", path,
                 "分组「${safeName(group.name)}」是普通文件夹，不能作为规则出站",
                 "把该分组类型改为「选择组」或「自动测速组」，或让规则指向具体节点",
@@ -897,39 +962,38 @@ internal class EngineValidator(
             GroupType.CHAIN -> {
                 val problem = chainProblems[group.id]
                 if (problem != null) {
-                    addError("CHAIN_NOT_READY", path, "链式分组「${safeName(group.name)}」尚未就绪：$problem", "在链式代理编辑器中选择可用的跳并重新生成配置")
+                    error("CHAIN_NOT_READY", path, "链式分组「${safeName(group.name)}」尚未就绪：$problem", "在链式代理编辑器中选择可用的跳并重新生成配置")
                 } else if (EngineCapabilities.chain(engine).status == CapabilityStatus.UNSUPPORTED) {
-                    addError("UNSUPPORTED_CHAIN", path, "链式分组「${safeName(group.name)}」在当前内核不支持", "改用具体节点")
+                    error("UNSUPPORTED_CHAIN", path, "链式分组「${safeName(group.name)}」在当前内核不支持", "改用具体节点")
                 }
             }
             GroupType.SELECTOR -> {
-                if (engine == KernelEngine.XRAY) {
-                    addError(
+                val cap = EngineCapabilities.ruleSelectorGroupRef(engine)
+                when (cap.status) {
+                    CapabilityStatus.UNSUPPORTED -> error(
                         "UNSUPPORTED_GROUP", path,
-                        "Xray 没有 selector 组，规则不能引用选择器分组「${safeName(group.name)}」",
+                        "规则引用的分组「${safeName(group.name)}」在当前内核不支持：${cap.detail}",
                         "把规则固定到具体节点，或切换内核",
                     )
-                } else {
-                    val cap = EngineCapabilities.group(engine, group)
-                    if (cap.status == CapabilityStatus.PARTIAL) {
-                        addWarning(EngineCapabilities.CODE_PARTIAL_FEATURE, path, "规则引用的分组「${safeName(group.name)}」：${cap.detail}", hintFor("feature.selector_group"))
-                    } else if (cap.status == CapabilityStatus.UNSUPPORTED) {
-                        addError("UNSUPPORTED_GROUP", path, "规则引用的分组「${safeName(group.name)}」在当前内核不支持：${cap.detail}", "改用具体节点/分组")
-                    }
+                    CapabilityStatus.PARTIAL -> addWarning(
+                        EngineCapabilities.CODE_PARTIAL_FEATURE, path,
+                        "规则引用的分组「${safeName(group.name)}」：${cap.detail}", hintFor("feature.selector_group"),
+                    )
+                    CapabilityStatus.SUPPORTED -> Unit
                 }
                 if (supportedMemberCount(group.id) == 0) {
-                    addError("MISSING_OUTBOUND", path, "规则引用的分组「${safeName(group.name)}」没有当前内核可用的成员", "向该分组添加可用节点")
+                    error("MISSING_OUTBOUND", path, "规则引用的分组「${safeName(group.name)}」没有当前内核可用的成员", "向该分组添加可用节点")
                 }
             }
             GroupType.URL_TEST -> {
                 val cap = EngineCapabilities.group(engine, group)
                 when (cap.status) {
-                    CapabilityStatus.UNSUPPORTED -> addError("UNSUPPORTED_GROUP", path, "规则引用的分组「${safeName(group.name)}」在当前内核不支持：${cap.detail}", "改用具体节点/分组")
+                    CapabilityStatus.UNSUPPORTED -> error("UNSUPPORTED_GROUP", path, "规则引用的分组「${safeName(group.name)}」在当前内核不支持：${cap.detail}", "改用具体节点/分组")
                     CapabilityStatus.PARTIAL -> addWarning(EngineCapabilities.CODE_PARTIAL_FEATURE, path, "规则引用的分组「${safeName(group.name)}」：${cap.detail}", hintFor("feature.urltest_group"))
                     CapabilityStatus.SUPPORTED -> Unit
                 }
                 if (supportedMemberCount(group.id) == 0) {
-                    addError("MISSING_OUTBOUND", path, "规则引用的分组「${safeName(group.name)}」没有当前内核可用的成员", "向该分组添加可用节点")
+                    error("MISSING_OUTBOUND", path, "规则引用的分组「${safeName(group.name)}」没有当前内核可用的成员", "向该分组添加可用节点")
                 }
             }
         }
@@ -938,9 +1002,48 @@ internal class EngineValidator(
     // ------------------------------------------------------------------ DNS 校验
     private fun validateDns() {
         val dns = settings.dns
+        if (settings.serviceMode == ServiceMode.PROXY_ONLY) {
+            addWarning(
+                "PROXY_ONLY_SYSTEM_DNS", "settings.serviceMode",
+                "仅代理模式不接管系统 DNS：应用/系统的 DNS 查询可能绕过代理直连（不会走 hijack-dns）",
+                "需要 DNS 防泄漏时使用 VPN 模式，或手动把系统/应用 DNS 指向本地入站",
+            )
+        }
+        // 与生成器共用 resolvedIpv6 后的冲突检查：AUTO+无 IPv6+IPV6_ONLY 等组合必须显式报错/警告。
+        if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
+            if (dns.strategy == IpStrategy.IPV6_ONLY) {
+                addError(
+                    "IPV6_STRATEGY_CONFLICT", "settings.dns.strategy",
+                    "IPv6 已关闭（DISABLED 或 AUTO 解析为关闭），但 DNS 策略为仅 IPv6，无法生成/解析",
+                    "把 DNS 策略改为 IPV4_ONLY / PREFER_IPV4，或开启 IPv6",
+                )
+            } else if (dns.strategy == IpStrategy.PREFER_IPV6) {
+                addWarning(
+                    "IPV6_STRATEGY_CONFLICT", "settings.dns.strategy",
+                    "IPv6 已关闭，DNS 策略 PREFER_IPV6 将按 IPv4 处理（AAAA 被抑制）",
+                    "改用 PREFER_IPV4，或开启 IPv6",
+                )
+            }
+        }
+        if (settings.routeMode == RouteMode.GLOBAL && settings.bypassCn) {
+            addWarning(
+                "DNS_GLOBAL_IGNORED", "settings.bypassCn",
+                "GLOBAL 模式不应用绕过大陆的国内 DNS 直连规则（DNS 规则只按用户规则与 final 生效）",
+                "需要国内域名走直连 DNS 时切换到「规则」模式",
+            )
+        }
         if (isDirect) {
             validateDnsServer(dns.direct, "settings.dns.direct")
             if (!dns.cache) checkDnsCapability("dns.cache_disable", "settings.dns.cache", "关闭 DNS 缓存")
+            // DIRECT 模式下逐项警告被忽略的 DNS 设置（不静默丢弃）。
+            if (dns.rules.any { it.enabled }) {
+                addWarning("DNS_IGNORED_DIRECT", "settings.dns.rules", "直连模式忽略自定义 DNS 规则（统一走直连 DNS）", "需要自定义 DNS 规则时切换到「规则」模式")
+            }
+            addWarning("DNS_IGNORED_DIRECT", "settings.dns.remote", "直连模式忽略远程 DNS 服务器设置（只使用直连 DNS）", "切换回「规则/全局」模式后生效")
+            addWarning("DNS_IGNORED_DIRECT", "settings.dns.finalTarget", "直连模式忽略 DNS final 设置（固定使用直连 DNS）", "切换回「规则/全局」模式后生效")
+            if (dns.resolveProxyDomainsVia == DnsTarget.REMOTE) {
+                addWarning("DNS_IGNORED_DIRECT", "settings.dns.resolveProxyDomainsVia", "直连模式忽略 resolveProxyDomainsVia 设置", "切换回「规则/全局」模式后生效")
+            }
             return
         }
         validateDnsServer(dns.remote, "settings.dns.remote")
@@ -959,6 +1062,13 @@ internal class EngineValidator(
                 addError("INVALID_RULE", "$path.value", "DNS 规则值为空", "填写域名或规则集名称")
                 continue
             }
+            if (rule.type == DnsRuleType.DOMAIN_KEYWORD && values.any { !DnsServerRules.isSafeDnsKeyword(it) }) {
+                addError(
+                    "INVALID_RULE", "$path.value",
+                    "DNS 关键字不能以 geosite:/regexp:/domain: 等规则前缀开头（防止把关键字注入成其他匹配器）",
+                    "只填写普通关键字，如 ads",
+                )
+            }
             checkDnsCapability("dns.rule.${rule.type.name.lowercase()}", "$path.type", "DNS 规则类型 ${rule.type}", "UNSUPPORTED_DNS_RULE")
             if (rule.target == DnsTarget.REJECT) {
                 checkDnsCapability("dns.rule.target_reject", "$path.target", "DNS 规则目标 REJECT", "UNSUPPORTED_DNS_RULE")
@@ -970,11 +1080,19 @@ internal class EngineValidator(
                         addError("INVALID_RULE", "$path.value", "规则集名称非法（只允许字母、数字与 !@._-）", "示例：cn、gfw")
                         continue
                     }
-                    if (engine == KernelEngine.SING_BOX && definition.tag !in request.availableRuleSets) {
+                    if (engine == KernelEngine.SING_BOX) {
+                        if (definition.tag !in request.availableRuleSets) {
+                            addError(
+                                "RULESET_MISSING", "$path.value",
+                                "规则集 ${definition.tag} 尚未缓存，无法生成该 DNS 规则",
+                                "先在「规则集」页面更新/下载该规则集，或删除这条 DNS 规则",
+                            )
+                        }
+                    } else if (!request.geoDataAvailable) {
                         addError(
-                            "RULESET_MISSING", "$path.value",
-                            "规则集 ${definition.tag} 尚未缓存，无法生成该 DNS 规则",
-                            "先在「规则集」页面更新/下载该规则集，或删除这条 DNS 规则",
+                            "GEODATA_MISSING", "$path.value",
+                            "DNS GEOSITE 规则需要随包离线 geosite.dat，当前 geodata 缺失或损坏",
+                            "打开 设置 → GeoIP/GeoSite 数据 一键下载更新后再保存/连接",
                         )
                     }
                 }
@@ -983,6 +1101,15 @@ internal class EngineValidator(
     }
 
     private fun validateDnsServer(config: DnsServerConfig, path: String) {
+        if (config.host.isNotBlank() && !DnsServerRules.isValidHost(config.host)) {
+            addError("INVALID_FIELD", "$path.host", "DNS 服务器地址包含非法字符或格式错误", "只填写 IP 或域名，不要包含空白、/、?、# 等字符")
+        }
+        if (!DnsServerRules.isValidPort(config.port)) {
+            addError("INVALID_PORT", "$path.port", "DNS 端口必须在 0 到 65535 之间", "0 表示使用协议默认端口")
+        }
+        if (config.protocol == DnsProtocol.HTTPS && DnsServerRules.normalizePath(config.path) == null) {
+            addError("INVALID_FIELD", "$path.path", "DoH path 不能包含空白、控制字符或查询串", "示例：/dns-query")
+        }
         val protocolCap = EngineCapabilities.dnsProtocol(engine, config.protocol)
         when (protocolCap.status) {
             CapabilityStatus.UNSUPPORTED -> addError(
@@ -1026,20 +1153,6 @@ internal class EngineValidator(
     }
 
     // ------------------------------------------------------------------ 值校验工具
-    private fun isValidPortValue(value: String): Boolean {
-        val token = value.trim()
-        if (token.isEmpty()) return false
-        val sep = token.indexOfFirst { it == '-' || it == ':' }
-        return if (sep > 0) {
-            val start = token.substring(0, sep).trim().toIntOrNull()
-            val end = token.substring(sep + 1).trim().toIntOrNull()
-            start != null && end != null && start in 1..65535 && end in 1..65535 && start <= end
-        } else {
-            val port = token.toIntOrNull()
-            port != null && port in 0..65535
-        }
-    }
-
     private fun isValidIpOrCidr(value: String): Boolean {
         val v = value.trim()
         val slash = v.indexOf('/')

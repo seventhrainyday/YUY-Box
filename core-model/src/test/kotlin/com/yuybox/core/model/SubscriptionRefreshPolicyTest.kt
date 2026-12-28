@@ -1,0 +1,259 @@
+package com.yuybox.core.model
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** F 线 31：订阅刷新策略纯逻辑（并发/大小/降级/骤降/本地定制合并/引用清理）。 */
+class SubscriptionRefreshPolicyTest {
+    private fun profile(
+        id: String,
+        name: String = "node-$id",
+        server: String = "example.com",
+        port: Int = 443,
+        type: String = Protocols.VLESS,
+        fields: Map<String, String> = mapOf(FieldKeys.UUID to "11111111-2222-3333-4444-555555555555"),
+    ) = ProxyProfile(id = id, type = type, name = name, server = server, port = port, fields = fields)
+
+    @Test
+    fun responseSizeLimitRejectsDeclaredAndReadOverflow() {
+        assertNull(SubscriptionRefreshPolicy.declaredSizeError(-1))
+        assertNull(SubscriptionRefreshPolicy.declaredSizeError(1024))
+        assertTrue(SubscriptionRefreshPolicy.declaredSizeError(SubscriptionRefreshPolicy.MAX_RESPONSE_BYTES + 1) != null)
+        assertNull(SubscriptionRefreshPolicy.readSizeError(SubscriptionRefreshPolicy.MAX_RESPONSE_BYTES))
+        assertTrue(SubscriptionRefreshPolicy.readSizeError(SubscriptionRefreshPolicy.MAX_RESPONSE_BYTES + 1) != null)
+    }
+
+    @Test
+    fun redirectDowngradeBlocksHttpsToHttpOnly() {
+        assertTrue(SubscriptionRefreshPolicy.isRedirectDowngrade("https://sub.example.com/a", "http://sub.example.com/a"))
+        assertFalse(SubscriptionRefreshPolicy.isRedirectDowngrade("https://sub.example.com/a", "https://cdn.example.com/a"))
+        assertFalse(SubscriptionRefreshPolicy.isRedirectDowngrade("http://sub.example.com/a", "http://sub.example.com/a"))
+        assertFalse(SubscriptionRefreshPolicy.isRedirectDowngrade("http://sub.example.com/a", "https://cdn.example.com/a"))
+    }
+
+    @Test
+    fun countDropThresholdRejectsSingleNodeReplacementOfLargeSubscription() {
+        assertTrue(SubscriptionRefreshPolicy.shouldRejectCountDrop(20, 1))
+        assertTrue(SubscriptionRefreshPolicy.shouldRejectCountDrop(4, 1))
+        assertFalse(SubscriptionRefreshPolicy.shouldRejectCountDrop(20, 10))
+        assertFalse(SubscriptionRefreshPolicy.shouldRejectCountDrop(3, 1))
+        assertFalse(SubscriptionRefreshPolicy.shouldRejectCountDrop(10, 0))
+        assertTrue(SubscriptionRefreshPolicy.countDropMessage(20, 1).contains("旧 20 → 新 1"))
+    }
+
+    @Test
+    fun mergeKeepsLocalCustomizationAndUsesRemoteFields() {
+        val old = profile("old", name = "我的改名").copy(
+            enabled = false,
+            groupId = "g-local",
+            tags = listOf("常用"),
+            engineOverride = KernelEngine.MIHOMO,
+            sortOrder = 7,
+            createdAt = 123L,
+            subscriptionId = "sub-1",
+            source = ProfileSource.SUBSCRIPTION,
+            detourProfileId = "old-front",
+        )
+        val remote = profile("new", name = "上游名称", server = "new.example.com", port = 8443)
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = old,
+            idMap = mapOf("old-front" to "new-front"),
+            newIds = setOf("new", "new-front"),
+        )
+        assertEquals("我的改名", merged.name)
+        assertFalse(merged.enabled)
+        assertEquals("g-local", merged.groupId)
+        assertEquals(listOf("常用"), merged.tags)
+        assertEquals(KernelEngine.MIHOMO, merged.engineOverride)
+        assertEquals(7, merged.sortOrder)
+        assertEquals(123L, merged.createdAt)
+        assertEquals("sub-1", merged.subscriptionId)
+        assertEquals(ProfileSource.SUBSCRIPTION, merged.source)
+        // 远端字段更新
+        assertEquals("new.example.com", merged.server)
+        assertEquals(8443, merged.port)
+        // detour 目标随 idMap 迁移
+        assertEquals("new-front", merged.detourProfileId)
+    }
+
+    @Test
+    fun mergeClearsDetourWhoseTargetDisappeared() {
+        val old = profile("old").copy(detourProfileId = "old-front")
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = profile("new"),
+            old = old,
+            idMap = emptyMap(),
+            newIds = setOf("new"),
+        )
+        assertNull(merged.detourProfileId)
+    }
+
+    @Test
+    fun mergeKeepsRemoteDetourWhenProvided() {
+        val old = profile("old").copy(detourProfileId = "old-front")
+        val remote = profile("new").copy(detourProfileId = "new-front-remote")
+        val merged = SubscriptionRefreshPolicy.mergeLocalCustomization(
+            remote = remote,
+            old = old,
+            idMap = mapOf("old-front" to "new-front"),
+            newIds = setOf("new", "new-front", "new-front-remote"),
+        )
+        assertEquals("new-front-remote", merged.detourProfileId)
+    }
+
+    @Test
+    fun urlChangeClearsConditionalCache() {
+        val old = Subscription(id = "s", name = "s", url = "https://a.example.com/sub", etag = "\"v1\"", lastModified = "Mon")
+        val sameUrl = old.copy(name = "renamed")
+        assertEquals("\"v1\"", SubscriptionRefreshPolicy.clearedConditionalCacheOnUrlChange(old.url, sameUrl).etag)
+        val newUrl = old.copy(url = "https://b.example.com/sub")
+        val cleared = SubscriptionRefreshPolicy.clearedConditionalCacheOnUrlChange(old.url, newUrl)
+        assertNull(cleared.etag)
+        assertNull(cleared.lastModified)
+    }
+
+    @Test
+    fun updateTokenDetectsConcurrentChange() {
+        val token = SubscriptionRefreshPolicy.UpdateToken.of(
+            Subscription(id = "s", name = "s", url = "https://a.example.com/sub", etag = "\"v1\"", lastUpdatedAt = 10),
+        )
+        val unchanged = Subscription(id = "s", name = "s", url = "https://a.example.com/sub", etag = "\"v1\"", lastUpdatedAt = 10)
+        assertEquals(token, SubscriptionRefreshPolicy.UpdateToken.of(unchanged))
+        val updated = unchanged.copy(lastUpdatedAt = 11, etag = "\"v2\"")
+        assertNotEquals(token, SubscriptionRefreshPolicy.UpdateToken.of(updated))
+    }
+
+    // ---------- SubscriptionIds / SubscriptionRemap 名称+连接核对 ----------
+
+    @Test
+    fun sameConnectionDifferentNameDoesNotSilentlyMerge() {
+        val a = profile("ignored", name = "节点 A")
+        val b = profile("ignored", name = "节点 B")
+        assertNotEquals(
+            SubscriptionIds.profileId("sub", a),
+            SubscriptionIds.profileId("sub", b),
+        )
+    }
+
+    @Test
+    fun nameMatchRequiresServerAndProtocol() {
+        val old = profile("old", name = "日本", server = "jp.example.com", port = 443)
+        val moved = profile("new", name = "日本", server = "jp2.example.com", port = 443)
+        assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(moved)).isEmpty())
+        val sameEndpoint = profile("new", name = "日本", server = "jp.example.com", port = 443)
+        assertEquals(mapOf("old" to "new"), SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(sameEndpoint)))
+        val otherType = profile("new", name = "日本", server = "jp.example.com", port = 443, type = Protocols.TROJAN)
+        assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(otherType)).isEmpty())
+    }
+
+    // ---------- 引用清理 ----------
+
+    @Test
+    fun cleanupRetargetsRulesRemovesChainMembersClearsDetoursAndSelected() {
+        val groups = listOf(
+            ProxyGroup(id = "chain", name = "链路", type = GroupType.CHAIN, members = listOf("removed", "keep", "group:g1")),
+            ProxyGroup(id = "sel", name = "组", type = GroupType.SELECTOR, defaultMemberId = "removed"),
+        )
+        val rules = listOf(
+            RouteRule(id = "r1", type = RuleType.DOMAIN_SUFFIX, value = "example.com", outbound = OutboundRefs.profile("removed")),
+            RouteRule(id = "r2", type = RuleType.DOMAIN_SUFFIX, value = "keep.example.com", outbound = OutboundRefs.profile("keep")),
+        )
+        val profiles = listOf(
+            profile("keep").copy(detourProfileId = "removed"),
+            profile("other"),
+        )
+        val result = SubscriptionReferenceCleanup.clean(
+            removedProfileIds = setOf("removed"),
+            groups = groups,
+            rules = rules,
+            profiles = profiles,
+            selectedProfileId = "removed",
+        )
+        assertEquals(listOf("keep", "group:g1"), result.groups[0].members)
+        assertNull(result.groups[1].defaultMemberId)
+        assertEquals(OutboundRefs.PROXY, result.rules[0].outbound)
+        assertEquals(OutboundRefs.profile("keep"), result.rules[1].outbound)
+        assertNull(result.profiles.first { it.id == "keep" }.detourProfileId)
+        assertTrue(result.selectedChanged)
+        assertEquals("keep", result.selectedProfileId)
+        assertEquals(5, result.reports.size)
+    }
+
+    @Test
+    fun cleanupFallsBackToNullWhenNoProfilesRemain() {
+        val result = SubscriptionReferenceCleanup.clean(
+            removedProfileIds = setOf("only"),
+            groups = emptyList(),
+            rules = emptyList(),
+            profiles = emptyList(),
+            selectedProfileId = "only",
+        )
+        assertTrue(result.selectedChanged)
+        assertNull(result.selectedProfileId)
+        assertTrue(result.reports.any { it.contains("清空选中项") })
+    }
+
+    @Test
+    fun removeGroupRefsStripsChainMembersPointingToDeletedGroup() {
+        val groups = listOf(
+            ProxyGroup(
+                id = "chain",
+                name = "链路",
+                type = GroupType.CHAIN,
+                members = listOf("profile:a", "group:gone", "gone", "keep"),
+            ),
+            ProxyGroup(id = "keep", name = "保留", type = GroupType.SELECTOR),
+        )
+        val (updated, reports) = SubscriptionReferenceCleanup.removeGroupRefs(groups, setOf("gone"))
+        assertEquals(listOf("profile:a", "keep"), updated[0].members)
+        assertEquals(1, reports.size)
+        assertEquals(1, updated.size)
+    }
+
+    // ---------- 分组默认成员 / 类型转换 ----------
+
+    @Test
+    fun groupDefaultMemberPriority() {
+        val group = ProxyGroup(id = "g", name = "g", type = GroupType.SELECTOR, defaultMemberId = "b")
+        assertEquals("b", GroupDefaults.resolveDefaultMemberId(group, listOf("a", "b", "c"), "a"))
+        // 默认成员不在成员内 → 回退到 selected，再回退首项
+        assertEquals("a", GroupDefaults.resolveDefaultMemberId(group, listOf("a", "c"), "a"))
+        val noDefault = group.copy(defaultMemberId = null)
+        assertEquals("c", GroupDefaults.resolveDefaultMemberId(noDefault, listOf("a", "c"), "c"))
+        assertEquals("a", GroupDefaults.resolveDefaultMemberId(noDefault, listOf("a", "c"), "zzz"))
+        assertNull(GroupDefaults.resolveDefaultMemberId(noDefault, emptyList()))
+    }
+
+    @Test
+    fun orderDefaultFirstMovesOnlyDefault() {
+        val ordered = GroupDefaults.orderDefaultFirst(listOf("a", "b", "c"), "c") { it }
+        assertEquals(listOf("c", "a", "b"), ordered)
+        assertEquals(listOf("a", "b", "c"), GroupDefaults.orderDefaultFirst(listOf("a", "b", "c"), "zzz") { it })
+        assertEquals(listOf("a", "b", "c"), GroupDefaults.orderDefaultFirst(listOf("a", "b", "c"), null) { it })
+    }
+
+    @Test
+    fun groupTypeMigrationMigratesFields() {
+        val folder = ProxyGroup(id = "g", name = "g", type = GroupType.FOLDER)
+        val chain = ProxyGroup(id = "g", name = "g", type = GroupType.CHAIN)
+        val migratedToChain = GroupTypeMigration.migrate(folder, chain.copy(defaultMemberId = "a"), listOf("a", "b"))
+        assertEquals(listOf("a", "b"), migratedToChain.members)
+        assertNull(migratedToChain.defaultMemberId)
+
+        val migratedBack = GroupTypeMigration.migrate(chain, folder.copy(members = listOf("a")), listOf("a"))
+        assertTrue(migratedBack.members.isEmpty())
+        assertNull(migratedBack.defaultMemberId)
+
+        val selector = ProxyGroup(id = "g", name = "g", type = GroupType.SELECTOR, defaultMemberId = "a")
+        val migratedSelector = GroupTypeMigration.migrate(chain, selector, listOf("a"))
+        assertTrue(migratedSelector.members.isEmpty())
+        assertEquals("a", migratedSelector.defaultMemberId)
+        val staleDefault = GroupTypeMigration.migrate(chain, selector.copy(defaultMemberId = "gone"), listOf("a"))
+        assertNull(staleDefault.defaultMemberId)
+    }
+}

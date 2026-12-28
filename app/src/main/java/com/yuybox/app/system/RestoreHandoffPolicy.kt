@@ -25,6 +25,8 @@ object RestoreHandoffPolicy {
     data class RestoreRequest(
         val enabled: Boolean,
         val targetEngine: String?,
+        /** 26：本轮切核 generation 令牌（旧版文件没有该行时为 null）。 */
+        val generation: String? = null,
     )
 
     fun shouldStartRestoreService(wasConnected: Boolean, vpnMode: Boolean): Boolean = wasConnected && vpnMode
@@ -74,8 +76,8 @@ object RestoreHandoffPolicy {
         return incomingToken == recordedToken
     }
 
-    fun encodeRestoreRequest(enabled: Boolean, targetEngine: String?): String =
-        (if (enabled) "1" else "0") + "\n" + targetEngine.orEmpty().trim() + "\n"
+    fun encodeRestoreRequest(enabled: Boolean, targetEngine: String?, generation: String? = null): String =
+        (if (enabled) "1" else "0") + "\n" + targetEngine.orEmpty().trim() + "\n" + generation.orEmpty().trim() + "\n"
 
     fun decodeRestoreRequest(text: String?): RestoreRequest? {
         if (text.isNullOrBlank()) return null
@@ -86,7 +88,8 @@ object RestoreHandoffPolicy {
             else -> return null
         }
         val target = lines.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
-        return RestoreRequest(enabled = enabled, targetEngine = target)
+        val generation = lines.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() }
+        return RestoreRequest(enabled = enabled, targetEngine = target, generation = generation)
     }
 
     /**

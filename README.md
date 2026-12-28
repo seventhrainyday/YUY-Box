@@ -14,6 +14,8 @@
 ## 目录
 
 - [功能概览](#功能概览)
+- [1.0.16 变更摘要（代码+单测；尚未构建/发版）](#1016-变更摘要代码单测尚未构建发版)
+- [模式语义矩阵与规则顺序语义](#模式语义矩阵与规则顺序语义)
 - [1.0.15 变更摘要（代码+单测；真机待用户验收，不是通过记录）](#1015-变更摘要代码单测真机待用户验收不是通过记录)
 - [1.0.14 变更摘要（代码+单测；真机待用户验收，不是通过记录）](#1014-变更摘要代码单测真机待用户验收不是通过记录)
 - [1.0.13 变更摘要（代码+单测；真机待用户验收，不是通过记录）](#1013-变更摘要代码单测真机待用户验收不是通过记录)
@@ -70,6 +72,68 @@
 
 > **1.0.15 状态（2026-12-28，已发布）**：分支 `fix/1.0.15`，**已合并 main（merge commit `f2a62d2ec35a9c15d4fb24b570db5b057f3e1396`，Merge branch 'fix/1.0.15'）/ 已打 tag `v1.0.15` / 已发 Release**（https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.15 ，非 draft）；GitHub Actions run [52301218166](https://github.com/seventhrainyday/YUY-Box/actions/runs/52301218166)：redaction / build / Attach signed APKs to GitHub Release 全部 success。干净 clone 验证代码 commit `4467f734bbc0788ef284d1197efc563586a489dc`（HEAD=4467f73；`--no-build-cache --rerun-tasks`，含 `:app:lintDebug`）：全量单测 **830 项**（core-link 104 / core-config 177 含 1 个门控 skip / core-backup 50 / app 499；0 failures / 0 errors / 1 skipped），`BUILD SUCCESSFUL in 41m 42s`（105 tasks）；签名 Release 1.0.15 / versionCode 10015 构建与 `apksigner verify` v2 通过（证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`），官方解析 13 PASS/1 FAIL（旧 multi-protocol 缺 cronet），evidence 脱敏检查 OK。APK 移除 27MB geodata：arm64-v8a 56,937,929 bytes（SHA256 `7fa246fdb499f666c0b25e94cd1245c6b77a79844d6863d6dbefacc0bda2f7ed`，已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.15-arm64-v8a-release.apk`）、armeabi-v7a 57,764,203 bytes（`5323c0b699c870857fdb95b28021eacb36a6732ae0459913bf30b722ccbb86ee`）、x86_64 60,915,970 bytes（`f6a2c8c75b84a4b85961fa1b13b02c931cb2dd751b19634e05b31d8d9cca55dc`）；`useLegacyPackaging=false` 实测 161MB 故保持压缩打包。**<45MB 目标未达（56.9MB），需重建/裁剪内核 AAR**。最终证据 `evidence/2026-12-27/clean-clone-test-build-1015.log`（最终 HEAD 日志）、`clean-clone-post-1015.txt`、`kernel-config-validate-1.0.15.txt`、`mihomo-go-test-1015.log`（Go 测试 ok 0.235s）、`apk-size-manifest-1015.txt`；旧的 `4d78b86 / 772 单测 / 5de1ece3…` 证据已改名 `superseded-4d78b86-*` 并作废（仅留档不引用）。**发版资产（CI 构建，GitHub Release 正式包）**：app-arm64-v8a-release.apk 56,939,469 bytes（SHA256 `fe4ffb8162868b15764f239c40cb624bfe26937f937c257eb99d42c7e5e953e7`）、app-armeabi-v7a-release.apk 57,763,303 bytes（`8184a07da9987297636f036814dc00b817dc69bd22d767471facedb3ec2d9a6b`）、app-x86_64-release.apk 60,916,226 bytes（`4feb33a56890789299a3266eddffde7eadaf5258a8a18cd2258867315510ccf4`）；已下载 apksigner 核对 v2 Verified、证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`、aapt versionCode=10015 versionName=1.0.15、APK 不含 geodata、含 libbox/libmihomo/libxray。**CI 构建与上面开发主机干净 clone 构建（arm64 56,937,929 bytes `7fa246fd…`，830 测试验证证据）哈希/大小不同，两套均记录：本地=验证证据，GitHub Release=正式发版资产。**
 > **1.0.15 没有真机通过证据**：节点健康检查/故障转移、IPv6 AUTO 跟随、检查更新、geodata 更新/首启下载、节点拖拽、订阅经代理/失败通知、应用选择器、覆盖安装 1.0.14→1.0.15 均待用户真机验收（`ACCEPTANCE.md` 3.17）；第三轮真机关注点：lanShare reload 不误回滚、故障转移冷却期通知弹出、failover 通知失败重试、`/proc` 不可读时 loopback 兜底不误回滚。
+
+> **1.0.16 状态（2026-12-28，进行中；尚未构建/发版）**：分支 `fix/1.0.16`，`app/build.gradle.kts` 默认 versionName `1.0.16`（versionCode 由版本号派生 `10016`）。**1.0.16 尚未合并 main、未打 tag、未发 Release、未执行 1.0.16 全量构建/单测**；单测数、构建产物体积/SHA-256、evidence 与真机结论均由主代理构建后填入（见 `docs/1.0.16-audit-notes.md`，当前为大纲，验证数字占位 `TBD`）。**不得提前写成发布完成或测试通过。**
+
+## 1.0.16 变更摘要（代码+单测；尚未构建/发版）
+
+> 发版准备骨架：A–H 各线改动见 `docs/1.0.16-audit-notes.md`（待填）；**不写测试数/哈希/合并/发版**，构建后由主代理填真实数字。
+
+- **脱敏（H 线）**：`ConfigRedactor` 的 Bearer 规则提前到 JSON/键值/冒号规则之前——`authorization=Bearer <token>` 等号形式不再因 KV 规则先吃成 `authorization=*** <token>` 而漏真 token；`PersistentLog` 落盘/导出只走 `LogRedactor.redact`→`ConfigRedactor.redactText` 同一实现（新增单测，不维护第二套正则）。
+- **Mihomo lanShare 监听后验（H 线）**：`/proc/net/tcp(6)` 不可读时仍回退 loopback connect（不误回滚），但**不再把兜底当作“已校验通配”**：lanShare 返回 `FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED` + `wildcardVerified=false`，detail/trace 明确写 `wildcard NOT verified`；修正 IPv4-mapped IPv6 十六进制常量与照抄错误值的旧测试（`0000000000000000FFFF0000…`）。
+- **健康告警通知权限（H 线）**：系统通知权限关闭 / Alerts 渠道被禁用时 `postHealthAlert` 不再返回成功（Android 的 `notify` 此时静默 no-op）；`deliverHealthAlert` 返回 `fallback=IN_APP_BANNER`（不重试）；服务写 `ServiceState.healthAlertBanner`，主页渲染应用内横幅并可“知道了”关闭——不静默丢失、不误报已投递。
+- **A–G 线**：待填（见 `docs/1.0.16-audit-notes.md`）。
+- **验证**：TBD（待主代理构建后填真实单测数/构建/签名/APK 体积与哈希；本文不声称通过或发布完成）。
+
+## 模式语义矩阵与规则顺序语义
+
+> 1.0.16 文档化章节（以 `fix/1.0.16` 当前 `core-config` 生成器代码为准；只描述**生成的配置语义**，不代表真机通过）。
+> 生成器：sing-box `ConfigGenerator` ｜ Mihomo `MihomoConfigGenerator` ｜ Xray `XrayConfigGenerator`。
+
+### 模式语义矩阵（GLOBAL / RULE / DIRECT）
+
+| 行为 | 模式 | sing-box | Mihomo | Xray |
+|---|---|---|---|---|
+| 用户路由规则 | RULE | 生成（按 `sortOrder`） | 生成（按 `sortOrder`） | 生成（按 `sortOrder`） |
+| | GLOBAL / DIRECT | 不生成（警告 `RULES_IGNORED_ROUTE_MODE`） | 不生成（同左警告） | 不生成（同左警告） |
+| bypassLan（局域网直连） | RULE | 生成（`ip_is_private`→direct） | 生成（`IP-CIDR` 私有段→DIRECT，带 `no-resolve`） | 生成（私有 IP 列表→direct） |
+| | GLOBAL / DIRECT | 不生成 | 不生成 | 不生成 |
+| bypassCn（绕过大陆） | RULE | 生成（需已缓存 `.srs` 规则集；`rule_set` geosite-cn/geoip-cn→direct） | 生成（`GEOSITE,cn` + `GEOIP,cn`→DIRECT，用随包离线 geodata） | 生成（`geosite:cn` + `geoip:cn`→direct） |
+| | GLOBAL / DIRECT | 不生成 | 不生成 | 不生成 |
+| DNS（远程/直连/FakeIP 服务器） | RULE / GLOBAL | 远程+直连 DNS 按设置生成，`dns.rules`（按 `sortOrder`）生效；FakeIP 开时 `A/AAAA`→fakeip；`final` 按 `dns.finalTarget`；RULE+bypassCn 额外 `rule_set geosite-cn`→dns-direct | `nameserver` 按 `finalTarget`；`nameserver-policy` 用户 DNS 规则；RULE+bypassCn 时 `nameserver-policy geosite:cn`→直连 DNS 且 `fake-ip-filter` 含 `geosite:cn`；`default-nameserver`/`proxy-server-nameserver` 必须纯 IP UDP/TCP 直连 DNS | 生成 `dns-remote`/`dns-direct` 服务器（`inboundTag dns-remote/dns-direct` 显式路由上游，remote detour PROXY 且非直连时走 `finalTag`），53 端口劫持到内置 DNS；RULE+bypassCn 时 `geosite:cn` 进直连 DNS domains；FakeIP 开时强制 sniffing（`destOverride` 含 fakedns） |
+| | DIRECT | 只生成 `dns-direct`（`final=dns-direct`），不生成用户 DNS 规则；FakeIP 开时仍保留 fakeip 服务与 A/AAAA→fakeip（用于旧缓存假 IP 还原） | `nameserver`=直连 DNS；用户 DNS 规则的 REMOTE 目标落到直连 DNS；`enhanced-mode` 仍按 `dns.fakeIp`（fake-ip / redir-host） | 只生成 `dns-direct`（finalQuery）；`dns-remote` 服务器不生成、REMOTE 目标 DNS 规则失效；`domainStrategy=AsIs`；FakeIP 开时仍生成 `fakeDns` + 强制 sniffing |
+| final 出站 | RULE | `final` = 选中节点/组 tag | `MATCH,<选中 tag>` | 最后一条 `network tcp,udp`→选中 tag/balancer |
+| | GLOBAL | `final` = 选中节点/组 tag | `mode: rule` + 显式 `GLOBAL` select 组（首位=选中出站）+ `MATCH,GLOBAL` | final = 选中节点/组 tag |
+| | DIRECT | `final=direct` | `MATCH,DIRECT` | final = `direct` |
+| FakeIP 段兜底 | 三模式都生成且最优先 | `ip_cidr 198.18.0.0/15 + fc00::/18 + 2001:2::/48 → reject` | `IP-CIDR,198.18.0.0/15,REJECT,no-resolve`；IPv6 未关时加 `IP-CIDR6 fc00::/18`、`2001:2::/48` | `ip 198.18.0.0/15 + fc00::/18 (+2001:2::/48)`→`block` |
+
+要点（如实）：
+
+- **Mihomo 的 `mode: global` / `mode: direct` 内核语义会完全忽略 `rules`**。本应用 1.0.11 起三模式统一写 `mode: rule`，用 `MATCH,DIRECT` / `MATCH,GLOBAL` 表达直连/全局，因此 FakeIP 段 REJECT 在 GLOBAL/DIRECT 也参与匹配；但 GLOBAL/DIRECT 下不生成用户规则/bypassLan/bypassCn（与 RULE 一致地“只在规则模式生效”）。另：Mihomo `store-selected: false` → reload/重启后组内手动选择回到配置首项，属已知限制。
+- 三个内核的 bypassLan/bypassCn 都**只在 RULE 模式生成**（1.0.16 统一）；GLOBAL 全部流量走选中节点/组，DIRECT 全部直连。
+- `bypassCn` 需要直连 DNS 可用：Mihomo 缺直连 DNS 报 `UNSUPPORTED_DNS`、Xray 报 `UNSUPPORTED_DNS`、sing-box 缺缓存规则集报 `RULESET_MISSING`。
+- 直连模式仍保留 FakeIP 服务与假 IP 段兜底（1.0.10 起），避免切模式后客户端缓存的旧假 IP 直连拨号超时或被发给节点。
+- sing-box 的 DNS 服务器/规则在直连模式完全不同（只有 `dns-direct`），其余两核按上表；GLOBAL 与 RULE 的 DNS 行为基本相同（仅 bypassCn 的 DNS 配套规则只在 RULE 生成）。
+
+### 规则顺序语义
+
+统一口径（1.0.16 起三核一致）：
+
+**FakeIP 段 REJECT / DNS 劫持 → 用户规则（`sortOrder`）→ bypassLan → bypassCn → final（MATCH/选中出站）**
+
+| 内核 | 生成顺序（从上到下匹配） |
+|---|---|
+| sing-box | `sniff`（开 sniff 或 FakeIP 时）→ `protocol=dns` hijack-dns → FakeIP 段 `reject` → 用户规则 → bypassLan（`ip_is_private`→direct）→ bypassCn（`rule_set`→direct）→ `final` |
+| Mihomo | FakeIP 段 `REJECT` → 用户规则 → bypassLan → bypassCn → `MATCH`（DNS 劫持不在 rules 里：`tun.dns-hijack: any:53` + DNS 配置；无 sniff 规则，由 sniffer 配置承担） |
+| Xray | `inboundTag dns-remote` 路由 → `inboundTag dns-direct` 路由 → `port 53 → dns` 劫持 → FakeIP 段 `block` → 用户规则 → bypassLan → bypassCn → `final`（`network tcp,udp`） |
+
+语义边界（如实记录）：
+
+1. FakeIP 段 REJECT/block 永远最先匹配（sing-box 在 `sniff`/`hijack-dns` 之后、用户规则与 bypassLan 之前），三种路由模式都生成，FakeIP 开/关都生效。
+2. 用户规则在 bypassLan/bypassCn **之前**（1.0.16 统一）：一条“私有 IP/国内域名 → 代理”的用户规则会先命中，不再被内置直连规则抢先。
+3. Mihomo 原生 `mode: global/direct` 忽略 rules（见上）；本应用统一写 `mode: rule`。
+4. `no-resolve`：Mihomo 的私有段/FakeIP IP 规则带 `no-resolve`；Xray `domainStrategy=IPIfNonMatch`（DIRECT 为 `AsIs`）。
+5. 规则顺序描述的是**生成的配置顺序**；实际行为还受内核自身匹配语义影响，真机数据面仍待验收。
 
 ## 1.0.15 变更摘要（代码+单测；真机待用户验收，不是通过记录）
 

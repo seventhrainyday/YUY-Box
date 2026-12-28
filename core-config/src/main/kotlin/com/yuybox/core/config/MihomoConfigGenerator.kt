@@ -5,7 +5,9 @@ import com.yuybox.core.model.DnsRuleType
 import com.yuybox.core.model.DnsServerConfig
 import com.yuybox.core.model.DnsTarget
 import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.GroupDefaults
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.IpStrategy
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
@@ -14,7 +16,10 @@ import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleSetKind
+import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.RuleValues
 import com.yuybox.core.model.ServiceMode
 
 /**
@@ -34,15 +39,14 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         Protocols.SSH, Protocols.SOCKS, Protocols.HTTP,
     )
     private val VMESS_CIPHERS = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb")
-    private val PRIVATE_IPV4 = listOf(
-        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-        "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
-        "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3",
+    // 1.0.16：bypassLan 收窄为 RFC1918 + 链路本地（169.254/16），不再把 0/8、127/8、CGNAT、
+    // 文档/组播等整段直连；FakeIP 段 198.18.0.0/15 单独由安全 REJECT 规则处理（绝不 DIRECT）。
+    private val BYPASS_LAN_IPV4 = listOf("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")
+    // IPv6 对应 ULA + 链路本地；不直连 ::1/ff00::/8 等其余段。
+    private val BYPASS_LAN_IPV6 = listOf("fc00::/7", "fe80::/10")
+    private val RESERVED_PROXY_NAMES = setOf(
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "COMPATIBLE",
     )
-    // bypassLan 不能把 FakeIP 段 198.18.0.0/15 直连（否则 FakeIP 连接被 DIRECT 抢走，再解析域名失败）；
-    // 该段仅由 FakeIP 映射/规则处理。
-    private val BYPASS_LAN_IPV4 = PRIVATE_IPV4.filterNot { it == "198.18.0.0/15" }
-    private val PRIVATE_IPV6 = listOf("::/127", "fc00::/7", "fe80::/10", "ff00::/8")
 
     private fun safe(id: String) = MihomoFormats.sanitizeTagId(id)
     private fun pTag(id: String) = "p_" + safe(id)
@@ -50,6 +54,28 @@ object MihomoConfigGenerator : EngineConfigGenerator {
     private fun split(raw: String) = MihomoFormats.splitValues(raw)
 
     private fun isIp(value: String) = MihomoFormats.isIpLiteral(value)
+
+    private fun normalizeDomain(value: String): String? {
+        val v = value.trim().lowercase().removeSuffix(".")
+        if (v.isEmpty() || v.any { it.isWhitespace() } || v.contains('/') || v.contains(',')) return null
+        return v
+    }
+
+    private fun normalizeDnsPolicyDomain(value: String): String? {
+        val v = value.trim().lowercase().removeSuffix(".")
+        if (v.isEmpty() || v.any { it.isWhitespace() } || v.contains('/') || v.contains(':')) return null
+        return v
+    }
+
+    /** nameserver-policy 的 DOMAIN_SUFFIX 值：去掉已有 `+.`/`.`/`*.` 前缀与尾点，返回裸域。 */
+    private fun normalizeDnsPolicySuffix(value: String): String? {
+        var v = value.trim().lowercase()
+        if (v.startsWith("+.")) v = v.substring(2)
+        if (v.startsWith("*.")) v = v.substring(2)
+        v = v.trimStart('.').trimEnd('.')
+        if (v.isEmpty() || v.any { it.isWhitespace() } || v.contains('/') || v.contains(':')) return null
+        return v
+    }
 
     override fun generate(request: ConfigRequest): EngineConfigResult {
         val issues = EngineCapabilities.validate(request, KernelEngine.MIHOMO)
@@ -86,6 +112,20 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         val isRule = settings.routeMode == RouteMode.RULE
         val fakeIpActive = settings.dns.fakeIp
         val selectedId = request.selectedProfileId?.trim().orEmpty()
+        if (settings.tunMtu !in 1280..65535) {
+            err(
+                "INVALID_MTU", "settings.tunMtu",
+                "MTU 必须在 1280 到 65535 之间（当前 ${settings.tunMtu}）",
+                "在 TUN 设置里改回常用值 9000 或 1500",
+            )
+        }
+        if (settings.lanShareEnabled && !settings.localMixedEnabled) {
+            warn(
+                "LAN_SHARE_NO_INBOUND", "settings.lanShareEnabled",
+                "局域网共享已开启但本地混合入站已关闭，Mihomo 不会监听任何局域网端口",
+                "开启本地入站或关闭局域网共享",
+            )
+        }
         var selectedProfile: ProxyProfile? = null
         var selectedGroup: ProxyGroup? = null
         var selectedChain: ProxyGroup? = null
@@ -108,8 +148,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     when {
                         g == null -> err("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的节点不存在（可能已被删除）", "重新选择一个节点")
                         g.type == GroupType.CHAIN -> selectedChain = g
-                        g.type == GroupType.URL_TEST || g.type == GroupType.SELECTOR -> selectedGroup = g
-                        else -> err("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的分组「${g.name}」不能作为出站", "选择具体节点或链式组")
+                        // 直接选中 selector / url-test 组（三内核一致支持）：最终出站就是该组出站。
+                        g.type == GroupType.SELECTOR || g.type == GroupType.URL_TEST -> selectedGroup = g
+                        else -> err("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的分组「${g.name}」是普通文件夹，不能作为出站", "选择具体节点、选择/自动测速组或链式组")
                     }
                 }
             }
@@ -522,8 +563,43 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             return m
         }
 
+        // detour 环检测（Mihomo dialer-proxy 成环会让内核启动失败）
+        val detourCycleIds = HashSet<String>()
+        for (p in profiles) {
+            if (!p.enabled) continue
+            val seen = LinkedHashSet<String>()
+            var cur: String? = p.id
+            while (cur != null) {
+                if (!seen.add(cur)) { detourCycleIds += seen; break }
+                val next = profileById[cur]?.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
+                if (next == null) break
+                if (next == cur) { detourCycleIds += cur; break }
+                cur = next
+            }
+        }
+        val seenProxyTags = HashMap<String, String>()
         for ((i, p) in profiles.withIndex()) {
             if (p.id !in validIds) continue
+            if (p.id in detourCycleIds) {
+                val cyclePath = "profiles[${profileIndex[p.id] ?: i}].detourProfileId"
+                if (p.id in hardProfileIds) {
+                    if (errors.none { it.code == "DETOUR_CYCLE" && it.path == cyclePath }) {
+                        err("DETOUR_CYCLE", cyclePath, "节点「${p.name}」的链式代理形成环", "修正或移除该节点的链式代理设置")
+                    }
+                } else {
+                    warn("PROFILE_SKIPPED", "profiles[${profileIndex[p.id] ?: i}]", "节点「${p.name}」已跳过：链式代理形成环", "修正或移除该节点的链式代理设置")
+                }
+                continue
+            }
+            val tag = pTag(p.id)
+            if (tag in RESERVED_PROXY_NAMES || seenProxyTags.put(tag, p.id) != null) {
+                err(
+                    "DUPLICATE_TAG", "profiles[${profileIndex[p.id] ?: i}]",
+                    "节点「${p.name}」规范化后的出站 tag「$tag」与其它节点/内置名冲突",
+                    "重新创建或修改节点 id",
+                )
+                continue
+            }
             val detour = p.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }?.let { profileById[it] }
             var dialer: String? = null
             if (detour != null) {
@@ -535,9 +611,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 }
                 dialer = pTag(detour.id)
             }
-            val proxy = addProxy(p, pTag(p.id), dialer) ?: continue
+            val proxy = addProxy(p, tag, dialer) ?: continue
             proxies += proxy
-            proxyTags[p.id] = pTag(p.id)
+            proxyTags[p.id] = tag
         }
 
         // 组
@@ -550,23 +626,63 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         selectedGroup?.let { referencedGroupIds += it.id }
         for (g in groups) {
             if (g.type == GroupType.FOLDER || g.type == GroupType.CHAIN) continue
-            val tags = groupMembers(g).mapNotNull { proxyTags[it.id] }.distinct()
+            val members = groupMembers(g)
+            val memberIds = members.map { it.id }
+            val tags = members.mapNotNull { proxyTags[it.id] }.distinct()
             val referenced = g.id in referencedGroupIds
             if (tags.isEmpty()) {
                 if (referenced) err("EMPTY_GROUP", "groups[${groupIndex[g.id]}].members", "分组「${g.name}」没有可用的 Mihomo 节点", "向分组添加可用节点或修改规则/选中项")
                 else warn("EMPTY_GROUP_SKIPPED", "groups[${groupIndex[g.id]}]", "分组「${g.name}」没有可用节点，已跳过")
                 continue
             }
+            val paramProblems = GroupParamRules.validate(g)
+            if (paramProblems.isNotEmpty()) {
+                // 参数问题全量报告（与 sing-box / Xray 同文案）：被引用是 error，未引用是 warning 并跳过该组。
+                for (problem in paramProblems) {
+                    val at = "groups[${groupIndex[g.id]}].${problem.field}"
+                    if (referenced) {
+                        err("INVALID_FIELD", at, problem.message, problem.hint)
+                    } else {
+                        warn("GROUP_PARAM_INVALID", at, problem.message + GroupParamRules.UNREFERENCED_NOTE, problem.hint)
+                    }
+                }
+                continue
+            }
             val name = gTag(g.id)
             groupTags[g.id] = name
+            val defaultMemberId = GroupDefaults.resolveDefaultMemberId(
+                group = g,
+                memberIds = memberIds,
+                selectedMemberId = selectedProfile?.takeIf { it.groupId == g.id }?.id,
+            )
+            val defaultTag = defaultMemberId?.let { proxyTags[it] }
+            // Mihomo store-selected=false：reload/重启后组内选择回到 proxies 首项。把默认成员（组上
+            // defaultMemberId → 当前选中成员 → 原首项）排到首位，保证 reload 后选中不漂移。
+            val orderedTags = if (g.type == GroupType.SELECTOR) {
+                GroupDefaults.orderDefaultFirst(tags, defaultTag) { it }
+            } else {
+                tags
+            }
             val m = LinkedHashMap<String, Any?>()
             m["name"] = name
-            m["type"] = if (g.type == GroupType.URL_TEST) "url-test" else "select"
-            m["proxies"] = tags
-            if (g.type == GroupType.URL_TEST) {
-                m["url"] = g.testUrl.ifBlank { settings.testUrl }.ifBlank { "https://www.gstatic.com/generate_204" }
-                m["interval"] = g.testIntervalSeconds.coerceAtLeast(10)
+            // 直连模式不生成 urltest 探活：URL_TEST 组降级为 select（不写 url/interval/tolerance，不发探测）。
+            val directNoProbe = isDirect && g.type == GroupType.URL_TEST
+            m["type"] = when {
+                directNoProbe -> "select"
+                g.type == GroupType.URL_TEST -> "url-test"
+                else -> "select"
+            }
+            m["proxies"] = orderedTags
+            if (g.type == GroupType.URL_TEST && !directNoProbe) {
+                m["url"] = GroupParamRules.effectiveUrl(g, settings.testUrl)
+                m["interval"] = g.testIntervalSeconds.coerceAtLeast(GroupParamRules.MIN_INTERVAL_SECONDS)
                 m["tolerance"] = g.toleranceMs.coerceAtLeast(0)
+                // Mihomo url-test 默认 lazy=false（启动即测速）；显式写 lazy: true 表示按需测速，并明示这一近似。
+                m["lazy"] = true
+                warn(
+                    "ENGINE_PARTIAL_FEATURE", "groups[${groupIndex[g.id]}]",
+                    "url-test 组已写 lazy: true（按需测速；首次选择或手动测速时才发起探测）",
+                )
             }
             proxyGroups += m
         }
@@ -622,8 +738,12 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         if (settings.routeMode == RouteMode.GLOBAL && finalTag.isNotBlank() && finalTag != "DIRECT") {
             val names = LinkedHashSet<String>()
             names += finalTag
+            // 链中间跳（非末跳）不能作为 GLOBAL 组可选项，否则用户误切会把链路拆成半截。
+            val chainIntermediateTags = chainHopTags.values.flatMap { tags -> tags.dropLast(1) }.toSet()
             for (proxy in proxies) {
-                (proxy["name"] as? String)?.takeIf { it.isNotBlank() }?.let { names += it }
+                val name = (proxy["name"] as? String)?.takeIf { it.isNotBlank() } ?: continue
+                if (name == finalTag || name in chainIntermediateTags) continue
+                names += name
             }
             proxyGroups.add(0, linkedMapOf(
                 "name" to "GLOBAL",
@@ -683,51 +803,155 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             ruleLines += "IP-CIDR6,fc00::/18,REJECT,no-resolve"
             ruleLines += "IP-CIDR6,2001:2::/48,REJECT,no-resolve"
         }
-        // 内置：绕过局域网只在规则模式生效（全局模式语义是所有流量经 GLOBAL 组选中节点，不能因改用
-        // mode: rule 后让此前被忽略的 LAN 直连规则突然生效）。
+        // 局域网域名三内核常驻过滤（规则/全局/直连三种模式都生成）：.lan/.local/.home.arpa/.internal/localhost 直连。
+        for (suffix in DnsServerRules.LAN_DOMAIN_SUFFIXES) ruleLines += "DOMAIN-SUFFIX,$suffix,DIRECT"
+        // IPv6 DISABLED 真阻断：TUN 捕获到 IPv6（::/0）直接 REJECT，不只靠 ipv6:false + AAAA 空应答。
+        if (settings.ipv6Mode == Ipv6Mode.DISABLED) ruleLines += "IP-CIDR6,::/0,REJECT,no-resolve"
+        if (fakeIpActive) {
+            // FakeIP 下 GEOIP/IP-CIDR 规则（含 bypassCn 的 geoip 半边）没有 resolve 动作可用，
+            // 生成期明确警告，绝不静默不命中。
+            val hasIpBasedRule = rules.any { it.enabled && (it.type == RuleType.IP_CIDR || it.type == RuleType.GEOIP) }
+            if (hasIpBasedRule || (isRule && settings.bypassCn)) {
+                warn(
+                    "FAKEIP_IP_RULE_NO_RESOLVE", "settings.dns.fakeIp",
+                    "FakeIP 开启时 GEOIP/IP-CIDR 规则（含绕过大陆 geoip 半边）依赖域名解析，Mihomo 无 resolve 动作，可能无法命中",
+                    "优先使用域名/GEOSITE 规则，或关闭 FakeIP 后使用 IP 规则",
+                )
+            }
+            // DoT 853 可选 reject：FakeIP 模式下 53 劫持覆盖不到 DNS over TLS，规则模式下可选拒绝 853。
+            if (isRule) ruleLines += "DST-PORT,853,REJECT"
+        }
+        // 全局/直连模式下用户路由规则不生效：生成器显式 warning，不静默忽略（UI 横幅另有明示）。
+        if (!isRule) {
+            val enabledRules = rules.count { it.enabled }
+            if (enabledRules > 0) {
+                warn(
+                    "RULES_IGNORED_ROUTE_MODE",
+                    "rules",
+                    "当前为${if (settings.routeMode == RouteMode.DIRECT) "直连" else "全局"}模式：$enabledRules 条已启用的自定义路由规则不会生效",
+                    "切换到「规则」模式后这些规则才会参与匹配",
+                )
+            }
+        }
+        val appRulesEnabled = isRule && rules.any {
+            it.enabled && (it.type == RuleType.PACKAGE || it.type == RuleType.UID)
+        }
+        var packageFallbackWarned = false
+        // 三核统一规则顺序（A 线）：FakeIP 段 REJECT（最前）→ 用户规则（sortOrder）→ bypassLan →
+        // bypassCn → MATCH/final。bypassLan/bypassCn 仅在规则模式生效（全局/直连模式不生成）。
+        if (isRule) {
+            val enabledRules = rules.withIndex().filter { it.value.enabled }
+                .sortedWith(compareBy({ it.value.sortOrder }, { it.index }))
+            for ((index, rule) in enabledRules) {
+                val path = "rules[$index]"
+                val values = RuleValues.split(rule.type, rule.value)
+                if (values.isEmpty()) { err("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值"); continue }
+                val target = resolveTarget(rule.outbound, path) ?: continue
+                // (规则体, 目标后的选项后缀)；Mihomo 的目标在选项中前：IP-CIDR,<cidr>,<target>,no-resolve。
+                val bodies = ArrayList<Pair<String, String>>()
+                for (value in values) {
+                    if (rule.type == RuleType.PACKAGE) {
+                        // PACKAGE 优先翻译为 UID：Mihomo 的 PROCESS-NAME 对子进程名 `包名:xxx`
+                        // 会漏命中；有包名→uid 映射时使用 UID 规则。
+                        val uid = request.packageUidMap[value.trim()]
+                        if (uid != null) {
+                            bodies += "UID,$uid" to ""
+                            continue
+                        }
+                        if (!packageFallbackWarned) {
+                            packageFallbackWarned = true
+                            warn(
+                                "PACKAGE_UID_APPROX",
+                                path,
+                                "Mihomo 无法把包名「$value」解析为 UID，已退回 PROCESS-NAME 近似匹配（子进程名 `包名:xxx` 可能漏命中）",
+                                "在应用内重新选择已安装应用，或改用 UID 规则；共享 UID 的应用会按同一 UID 近似匹配",
+                            )
+                        }
+                    }
+                    if (rule.type == RuleType.IP_CIDR) {
+                        if (!MihomoFormats.isValidCidrOrIp(value)) {
+                            err("INVALID_RULE", "$path.value", "IP CIDR 格式非法", "示例：192.168.1.0/24、2001:db8::/32 或单个 IP")
+                            continue
+                        }
+                        val cidr = MihomoFormats.normalizeCidr(value)
+                        val family = MihomoFormats.ipFamily(cidr.substringBefore('/'))
+                        // IP-CIDR 按 v4/v6 分流：v6 必须写 IP-CIDR6，裸 IP 补 /32(/128)，用户 IP 规则默认 no-resolve。
+                        val ruleName = if (family == 6) "IP-CIDR6" else "IP-CIDR"
+                        bodies += "$ruleName,$cidr" to ",no-resolve"
+                        continue
+                    }
+                    val normalized: String? = when (rule.type) {
+                        RuleType.INBOUND -> when (value.trim().lowercase()) {
+                            "tun-in", "tun" -> "tun"
+                            "mixed-in", "mixed" -> "mixed"
+                            else -> {
+                                err("INVALID_RULE", "$path.value", "Mihomo IN-TYPE 不支持的入站值「$value」", "可用值：tun-in、mixed-in（映射为 tun / mixed）")
+                                null
+                            }
+                        }
+                        RuleType.DOMAIN, RuleType.DOMAIN_SUFFIX, RuleType.DOMAIN_KEYWORD -> {
+                            val d = normalizeDomain(value)
+                            if (d == null) err("INVALID_RULE", "$path.value", "域名值格式非法（不能为空、不能含空白/斜杠）", "示例：example.com")
+                            d
+                        }
+                        RuleType.GEOSITE, RuleType.GEOIP -> {
+                            val kind = if (rule.type == RuleType.GEOSITE) RuleSetKind.GEOSITE else RuleSetKind.GEOIP
+                            // 规则集名规范化：trim + 小写（Mihomo geosite.dat 的 name 均为小写，CN/CN 大小写混写会匹配不到）。
+                            val def = RuleSets.definition(kind, value.trim().lowercase())
+                            if (def == null) {
+                                err("INVALID_RULE", "$path.value", "规则集名称非法（只允许字母、数字与 !@._-）", "示例：cn、geolocation-!cn、gfw")
+                                null
+                            } else def.name
+                        }
+                        RuleType.DOMAIN_REGEX -> value
+                        else -> value.trim()
+                    }
+                    if (normalized == null) continue
+                    val ruleName: String? = when (rule.type) {
+                        RuleType.DOMAIN -> "DOMAIN"
+                        RuleType.DOMAIN_SUFFIX -> "DOMAIN-SUFFIX"
+                        RuleType.DOMAIN_KEYWORD -> "DOMAIN-KEYWORD"
+                        RuleType.DOMAIN_REGEX -> "DOMAIN-REGEX"
+                        RuleType.PORT -> "DST-PORT"
+                        // 矩阵与校验器口径：Mihomo v1.19.0 没有嗅探协议规则（NETWORK 只支持 tcp/udp），
+                        // 不再把 PROTOCOL 误映射成 NETWORK。
+                        RuleType.PROTOCOL -> {
+                            err("UNSUPPORTED_RULE", "$path.type", "Mihomo v1.19.0 无嗅探协议规则（NETWORK 只支持 tcp/udp），不能生成 PROTOCOL 规则", "改用其他规则类型，或切换内核")
+                            null
+                        }
+                        RuleType.GEOSITE -> "GEOSITE"
+                        RuleType.GEOIP -> "GEOIP"
+                        RuleType.PACKAGE -> "PROCESS-NAME"
+                        RuleType.UID -> "UID"
+                        RuleType.INBOUND -> "IN-TYPE"
+                        RuleType.IP_CIDR -> "IP-CIDR"
+                    }
+                    if (ruleName == null) continue
+                    bodies += ("$ruleName,$normalized") to (if (rule.type == RuleType.GEOIP) ",no-resolve" else "")
+                }
+                if (bodies.isEmpty()) continue
+                if (rule.invert) {
+                    // 多值取反必须合并为 NOT(OR(...))；逐值发 NOT 会变成 AND 语义（错误）。
+                    if (bodies.size == 1) {
+                        ruleLines += "NOT,((${bodies[0].first}${bodies[0].second})),$target"
+                    } else {
+                        val clauses = bodies.joinToString(",") { "(${it.first}${it.second})" }
+                        ruleLines += "NOT,((OR,($clauses))),$target"
+                    }
+                } else {
+                    bodies.forEach { ruleLines += "${it.first},$target${it.second}" }
+                }
+            }
+        }
+        // 内置：绕过局域网只在规则模式生效（三核统一；全局/直连模式不生成）。
         if (isRule && settings.bypassLan) {
             for (cidr in BYPASS_LAN_IPV4) ruleLines += "IP-CIDR,$cidr,DIRECT,no-resolve"
-            if (settings.ipv6Mode != Ipv6Mode.DISABLED) for (cidr in PRIVATE_IPV6) ruleLines += "IP-CIDR6,$cidr,DIRECT,no-resolve"
+            if (settings.ipv6Mode != Ipv6Mode.DISABLED) for (cidr in BYPASS_LAN_IPV6) ruleLines += "IP-CIDR6,$cidr,DIRECT,no-resolve"
         }
         // 绕过大陆：Mihomo 使用内置离线 geodata（geosite.dat/geoip.dat），不读取 sing-box .srs。
-        // 顺序：LAN 直连（上方） → GEOSITE,cn → GEOIP,cn → 用户规则 → MATCH 选中节点。
         if (isRule && settings.bypassCn) {
             ruleLines += "GEOSITE,cn,DIRECT"
             ruleLines += "GEOIP,cn,DIRECT,no-resolve"
-        }
-        if (isRule) {
-            for ((index, rule) in rules.withIndex()) {
-                if (!rule.enabled) continue
-                val path = "rules[$index]"
-                val values = split(rule.value)
-                if (values.isEmpty()) { err("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值"); continue }
-                val target = resolveTarget(rule.outbound, path) ?: continue
-                val type = when (rule.type) {
-                    RuleType.DOMAIN -> "DOMAIN"
-                    RuleType.DOMAIN_SUFFIX -> "DOMAIN-SUFFIX"
-                    RuleType.DOMAIN_KEYWORD -> "DOMAIN-KEYWORD"
-                    RuleType.DOMAIN_REGEX -> "DOMAIN-REGEX"
-                    RuleType.IP_CIDR -> "IP-CIDR"
-                    RuleType.PORT -> "DST-PORT"
-                    RuleType.PROTOCOL -> "NETWORK"
-                    RuleType.GEOSITE -> "GEOSITE"
-                    RuleType.GEOIP -> "GEOIP"
-                    RuleType.PACKAGE -> "PROCESS-NAME"
-                    RuleType.UID -> "UID"
-                    RuleType.INBOUND -> "IN-TYPE"
-                }
-                for (value in values) {
-                    val v = if (rule.type == RuleType.INBOUND) {
-                        when (value) {
-                            "tun-in" -> "tun"
-                            "mixed-in" -> "mixed"
-                            else -> value
-                        }
-                    } else value
-                    val body = "$type,$v"
-                    if (rule.invert) ruleLines += "NOT,(($body)),$target" else ruleLines += "$body,$target"
-                }
-            }
         }
         // 最终出站：规则模式用选中节点/组，直连模式 MATCH DIRECT（全直连），全局模式 MATCH GLOBAL
         // （GLOBAL 组首项固定为选中出站，保留显式 GLOBAL 组及 Clash API 选择语义）。
@@ -744,11 +968,27 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         // DNS
         val dns = settings.dns
         val remoteProxy = if (!isDirect) finalTag.takeIf { it.isNotBlank() && it != "DIRECT" } else null
-        fun dnsServer(server: DnsServerConfig, detourProxy: String?): String? {
+        fun dnsServer(server: DnsServerConfig, detourProxy: String?, fieldPath: String): String? {
             if (server.host.isBlank()) return null
-            val host = server.host.trim().removePrefix("[").removeSuffix("]")
+            if (!DnsServerRules.isValidPort(server.port)) {
+                err("INVALID_PORT", "$fieldPath.port", "DNS 端口必须在 0 到 65535 之间", "0 表示使用协议默认端口")
+                return null
+            }
+            if (!DnsServerRules.isValidHost(server.host)) {
+                err("INVALID_FIELD", "$fieldPath.host", "DNS 服务器地址包含非法字符或格式错误", "只填写 IP 或域名，不要包含空白、/、?、# 等字符")
+                return null
+            }
+            val dohPath = if (server.protocol == DnsProtocol.HTTPS) {
+                DnsServerRules.normalizePath(server.path) ?: run {
+                    err("INVALID_FIELD", "$fieldPath.path", "DoH path 不能包含空白、控制字符或查询串", "示例：/dns-query")
+                    return null
+                }
+            } else {
+                ""
+            }
+            val host = DnsServerRules.normalizeHost(server.host)
             // URL 里的 IPv6 必须带方括号，否则 Mihomo 解析 udp://2400:...:53 会报端口错误。
-            val urlHost = if (host.contains(':')) "[$host]" else host
+            val urlHost = DnsServerRules.bracketIfIpv6(host)
             val scheme = when (server.protocol) {
                 DnsProtocol.UDP -> "udp"
                 DnsProtocol.TCP -> "tcp"
@@ -756,27 +996,33 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 DnsProtocol.HTTPS -> "https"
                 DnsProtocol.QUIC -> "quic"
             }
-            val defaultPort = when (server.protocol) {
-                DnsProtocol.TLS, DnsProtocol.QUIC -> 853
-                DnsProtocol.HTTPS -> 443
-                else -> 53
-            }
+            val port = DnsServerRules.resolvePort(server)
             val base = if (server.protocol == DnsProtocol.HTTPS) {
-                val path = server.path.ifBlank { "/dns-query" }
-                "https://$urlHost:${server.port}$path"
-            } else "$scheme://$urlHost:${server.port}"
-            val withDefaults = base
+                "https://$urlHost:$port$dohPath"
+            } else "$scheme://$urlHost:$port"
             val suffix = detourProxy?.let { "#$it" } ?: ""
-            return withDefaults + suffix
+            return base + suffix
         }
-        val remoteDns = dnsServer(dns.remote, if (dns.remote.detour.name == "PROXY") remoteProxy else null)
-        val directDns = dnsServer(dns.direct, null)
+        val remoteDns = dnsServer(dns.remote, if (dns.remote.detour.name == "PROXY") remoteProxy else null, "settings.dns.remote")
+        val directDns = dnsServer(dns.direct, null, "settings.dns.direct")
         // 直连模式不得引用远程 DNS（包括用户 DNS 规则里的 REMOTE 目标）；统一落到直连 DNS。
         val remoteList = if (isDirect) emptyList() else listOfNotNull(remoteDns)
         val directList = listOfNotNull(directDns)
+        // 远程/直连 DNS 缺失必须报错，不能静默丢弃（否则 DNS 规则/ final 会悄悄落到另一侧或空 servers 泄漏）。
+        if (!isDirect && dns.remote.host.isBlank()) {
+            err("MISSING_DNS_SERVER", "settings.dns.remote.host", "远程 DNS 服务器为空；规则/final 引用远程 DNS 时会静默失效", "配置远程 DNS 服务器，或把 DNS final 与规则改为直连/关闭")
+        }
+        if (dns.direct.host.isBlank()) {
+            err("MISSING_DNS_SERVER", "settings.dns.direct.host", "直连 DNS 服务器为空；Mihomo 需要直连 DNS 做 bootstrap 与 DNS 解析", "配置直连 DNS（如 udp://223.5.5.5:53）")
+        }
+        if (!isDirect && remoteList.isEmpty() && directList.isEmpty() && !fakeIpActive) {
+            err("DNS_EMPTY", "settings.dns", "远程与直连 DNS 都为空且 FakeIP 关闭，无法生成有效的 DNS servers", "至少配置一个可用 DNS 服务器，或开启 FakeIP")
+        }
         val policy = LinkedHashMap<String, Any?>()
-        for ((index, rule) in dns.rules.withIndex()) {
-            if (!rule.enabled) continue
+        // DNS 规则按 sortOrder 排序生成（与 sing-box/Xray 及 UI 列表口径一致）。
+        val sortedDnsRules = dns.rules.withIndex().filter { it.value.enabled }
+            .sortedWith(compareBy({ it.value.sortOrder }, { it.index }))
+        for ((index, rule) in sortedDnsRules) {
             val path = "settings.dns.rules[$index]"
             val values = split(rule.value)
             if (values.isEmpty()) { err("INVALID_RULE", "$path.value", "DNS 规则值为空", "填写域名或规则集名称"); continue }
@@ -785,48 +1031,119 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 DnsTarget.DIRECT -> directList
                 DnsTarget.REJECT -> { err("UNSUPPORTED_DNS_RULE", path, "Mihomo DNS 规则不支持 REJECT 目标", "改用其他目标或内核"); emptyList() }
             }
-            if (servers.isEmpty()) continue
+            if (servers.isEmpty()) {
+                err(
+                    "MISSING_DNS_SERVER", "$path.target",
+                    "DNS 规则目标 ${rule.target} 对应的 DNS 服务器为空/不可用，不能静默丢弃（会造成 DNS 走错或直连泄漏）",
+                    "配置对应 DNS 服务器，或修改/删除该 DNS 规则",
+                )
+                continue
+            }
             val keys = when (rule.type) {
-                DnsRuleType.DOMAIN -> values.map { it }
-                DnsRuleType.DOMAIN_SUFFIX -> values.map { "+.$it" }
+                DnsRuleType.DOMAIN -> {
+                    val out = ArrayList<String>(values.size)
+                    for (value in values) {
+                        val v = normalizeDnsPolicyDomain(value)
+                        if (v == null) {
+                            err("INVALID_RULE", "$path.value", "DNS 域名规则值非法", "示例：example.com")
+                        } else {
+                            out += v
+                        }
+                    }
+                    out
+                }
+                DnsRuleType.DOMAIN_SUFFIX -> {
+                    val out = ArrayList<String>(values.size)
+                    for (value in values) {
+                        val v = normalizeDnsPolicySuffix(value)
+                        if (v == null) {
+                            err("INVALID_RULE", "$path.value", "DNS 域名后缀规则值非法", "示例：example.cn")
+                        } else {
+                            // nameserver-policy 的 DOMAIN_SUFFIX 键统一为 +.<domain>，避免重复前缀。
+                            out += "+.$v"
+                        }
+                    }
+                    out
+                }
                 DnsRuleType.DOMAIN_KEYWORD -> {
                     err("UNSUPPORTED_DNS_RULE", "$path.type", "Mihomo nameserver-policy 不支持 DOMAIN_KEYWORD 规则", "改用 DOMAIN/DOMAIN_SUFFIX 规则")
                     emptyList()
                 }
-                DnsRuleType.GEOSITE -> values.map { "geosite:$it" }
+                DnsRuleType.GEOSITE -> values.map { "geosite:" + it.trim().lowercase().removePrefix("geosite:") }
             }
-            for (key in keys) policy[key] = servers
+            for (key in keys) {
+                if (policy.containsKey(key) && policy[key] != servers) {
+                    warn("DNS_POLICY_CONFLICT", path, "DNS 规则重复设置「$key」，后出现的规则覆盖前一条")
+                }
+                policy[key] = servers
+            }
         }
         if (isRule && settings.bypassCn) {
             if (directList.isEmpty()) {
                 err("UNSUPPORTED_DNS", "settings.bypassCn", "绕过大陆需要可用的直连 DNS 来解析国内域名，当前直连 DNS 为空", "配置直连 DNS 或关闭绕过大陆")
             } else {
                 // 国内域名走直连 DNS，和 GEOSITE,cn,DIRECT 的路由保持一致，避免 DNS 走代理泄漏。
-                policy["geosite:cn"] = directList
+                // 用户显式 DNS 规则优先：已有同名 policy（如用户把 geosite:cn 指向 remote）时不覆盖并警告。
+                if (policy.containsKey("geosite:cn") && policy["geosite:cn"] != directList) {
+                    warn(
+                        "DNS_POLICY_USER_PRIORITY", "settings.bypassCn",
+                        "用户 DNS 规则已为 geosite:cn 指定服务器，保留用户设置（绕过大陆不覆盖）",
+                        "删除该用户 DNS 规则或关闭绕过大陆",
+                    )
+                } else if (!policy.containsKey("geosite:cn")) {
+                    policy["geosite:cn"] = directList
+                }
             }
         }
-        // DIRECT 目标域名解析不能依赖走不通的远程 DoH；default-nameserver 必须用纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap。
-        // 三种路由模式都会生成 default-nameserver，因此 GLOBAL 也要校验，否则会在内核启动时才失败。
-        val bootstrapHost = dns.direct.host.trim()
-        val bootstrapOk = (dns.direct.protocol == DnsProtocol.UDP || dns.direct.protocol == DnsProtocol.TCP) && isIp(bootstrapHost)
+        // bootstrap 拆分：default-nameserver 必须用 IP 字面量的直连 DNS 做 bootstrap；
+        // dns.direct 允许 DoH/DoT 直连（不强制明文 53），用 direct-nameserver / direct-nameserver-follow-policy 承担直连解析。
+        val bootstrapHost = DnsServerRules.normalizeHost(dns.direct.host)
+        val bootstrapOk = isIp(bootstrapHost)
         if (!bootstrapOk) {
             err(
                 "DNS_BOOTSTRAP_INVALID",
-                "settings.dns.direct",
-                "Mihomo 的 default-nameserver 必须是纯 IP 的 UDP/TCP 直连 DNS 做 bootstrap（当前 dns.direct=${dns.direct.protocol.name} ${dns.direct.host}）",
-                "把直连 DNS 改为如 udp://223.5.5.5:53，或关闭 DNS/改用其他内核",
+                "settings.dns.direct.host",
+                "Mihomo 的 default-nameserver 必须是 IP 字面量的直连 DNS 做 bootstrap（允许 DoH/DoT，不允许域名 host；当前 dns.direct=${dns.direct.protocol.name} ${dns.direct.host}）",
+                "把直连 DNS 改为 IP（如 udp://223.5.5.5:53 或 https://223.5.5.5/dns-query），或改用其他内核",
             )
         }
-        if (dns.resolveProxyDomainsVia == DnsTarget.REMOTE && remoteList.isNotEmpty()) {
-            warn("DNS_PROXY_RESOLVE_DIRECT", "settings.dns.resolveProxyDomainsVia", "Mihomo 解析代理服务器域名使用直连 DNS(bootstrap) 以避免循环依赖，REMOTE 设置仅对普通 DNS 生效")
+        // 解析代理服务器域名：resolveProxyDomainsVia=REMOTE 时使用远程 DNS 列表；不再只给警告。
+        val proxyServerNameservers: List<String> = if (!isDirect && dns.resolveProxyDomainsVia == DnsTarget.REMOTE) {
+            if (remoteList.isEmpty()) {
+                err(
+                    "DNS_PROXY_RESOLVE_MISSING", "settings.dns.resolveProxyDomainsVia",
+                    "resolveProxyDomainsVia=REMOTE 需要可用的远程 DNS 服务器（当前远程 DNS 为空）",
+                    "配置远程 DNS，或把 resolveProxyDomainsVia 改回直连",
+                )
+                directList
+            } else {
+                remoteList
+            }
+        } else {
+            directList
+        }
+        if (dns.resolveProxyDomainsVia == DnsTarget.REMOTE && isDirect) {
+            warn("DNS_PROXY_RESOLVE_IGNORED_DIRECT", "settings.dns.resolveProxyDomainsVia", "直连模式不使用远程 DNS，解析代理服务器域名固定走直连 DNS")
         }
         val dnsEnabled = remoteList.isNotEmpty() || directList.isNotEmpty()
+        // dns.strategy / dns.cache：Mihomo 只有 ipv6 开关与常开内存缓存，不支持严格策略/关闭缓存；
+        // 能精确映射的（IPV4_ONLY → ipv6:false）直接映射，其余显式警告（PARTIAL）。
+        val dnsIpv6 = settings.ipv6Mode != Ipv6Mode.DISABLED && dns.strategy != IpStrategy.IPV4_ONLY
+        if (dns.strategy == IpStrategy.IPV6_ONLY) {
+            warn("DNS_STRATEGY_APPROX", "settings.dns.strategy", "Mihomo 无法只解析 IPv6（ipv6 开关会同时屏蔽 AAAA），该策略仅近似为双栈")
+        } else if (dns.strategy == IpStrategy.PREFER_IPV4 || dns.strategy == IpStrategy.PREFER_IPV6) {
+            warn("DNS_STRATEGY_APPROX", "settings.dns.strategy", "Mihomo 无严格 IPv4/IPv6 优先开关，仅以 ipv6 双栈近似该策略")
+        }
+        if (!dns.cache) {
+            warn("DNS_CACHE_ALWAYS_ON", "settings.dns.cache", "Mihomo 的 DNS 内存缓存常开，无法关闭（只支持 cache-algorithm 调优）", "缓存禁用仅对单次生成近似生效")
+        }
         val dnsMap: Map<String, Any?>? = if (!dnsEnabled) null else LinkedHashMap<String, Any?>().apply {
             put("enable", true)
-            put("ipv6", settings.ipv6Mode != Ipv6Mode.DISABLED)
+            put("ipv6", dnsIpv6)
             put("enhanced-mode", if (fakeIpActive) "fake-ip" else "redir-host")
             if (fakeIpActive) {
                 put("fake-ip-range", "198.18.0.0/15")
+                if (dnsIpv6) put("fake-ip-range6", "fc00::/18")
                 if (isRule && settings.bypassCn) {
                     // 国内域名不分配 FakeIP，走直连 DNS 解析；与 GEOSITE,cn,DIRECT 语义一致。
                     put("fake-ip-filter", listOf("geosite:cn"))
@@ -838,9 +1155,15 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 DnsTarget.REJECT -> { err("UNSUPPORTED_DNS", "settings.dns.finalTarget", "Mihomo DNS 不支持 REJECT final", "改用远程或直连 DNS"); remoteList }
             }
             if (finalServers.isNotEmpty()) put("nameserver", finalServers)
-            // 代理服务器域名解析只用直连 bootstrap，避免 remote 走代理时循环依赖；DIRECT 目标也用直连 DNS。
+            // direct-nameserver：DIRECT 出站/直连解析专用直连 DNS（可 DoH/DoT），follow-policy 让 nameserver-policy 生效。
             if (directList.isNotEmpty()) {
-                put("proxy-server-nameserver", directList)
+                put("direct-nameserver", directList)
+                put("direct-nameserver-follow-policy", true)
+            }
+            // 代理服务器域名解析：默认直连 bootstrap；resolveProxyDomainsVia=REMOTE 时使用远程 DNS。
+            if (proxyServerNameservers.isNotEmpty()) put("proxy-server-nameserver", proxyServerNameservers)
+            // default-nameserver 只接受 IP 字面量直连 DNS（bootstrap）。
+            if (bootstrapOk && directList.isNotEmpty()) {
                 put("default-nameserver", directList)
             }
             if (policy.isNotEmpty()) put("nameserver-policy", policy)
@@ -853,11 +1176,24 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         // direct 用 MATCH,DIRECT 保持全直连语义，global 用 MATCH,GLOBAL 保持显式 GLOBAL 组/选中语义，
         // 规则模式行为不变；安全规则（FakeIP 段 REJECT）在三种模式下都参与匹配。
         root["mode"] = "rule"
-        root["log-level"] = when (settings.logLevel.wire) {
-            "warn" -> "warning"
-            else -> if (settings.logLevel.wire == "debug") "debug" else if (settings.logLevel.wire == "error") "error" else "info"
-        }
+        // 复用 MihomoFormats.logLevelWire（warn→warning，并支持 silent/trace 取值）。
+        root["log-level"] = MihomoFormats.logLevelWire(settings.logLevel.wire)
         root["ipv6"] = settings.ipv6Mode != Ipv6Mode.DISABLED
+        // sniffEnabled 开关必须真实生效：开启时生成 Mihomo sniffer 块（此前开关无任何效果）。
+        if (settings.sniffEnabled) {
+            root["sniffer"] = linkedMapOf<String, Any?>(
+                "enable" to true,
+                "override-destination" to true,
+                "sniff" to linkedMapOf<String, Any?>(
+                    "HTTP" to linkedMapOf<String, Any?>("ports" to listOf(80, "8080-8880")),
+                    "TLS" to linkedMapOf<String, Any?>("ports" to listOf(443, 8443)),
+                    "QUIC" to linkedMapOf<String, Any?>("ports" to listOf(443, 8443)),
+                ),
+            )
+        }
+        // 有 PACKAGE/UID 规则时必须常开进程查找（find-process-mode: always），
+        // 否则 Mihomo 只在需要时查找/关闭查找，按应用规则会漏命中。
+        if (appRulesEnabled) root["find-process-mode"] = "always"
         // geodata-mode:true -> GEOIP 规则使用随包 geoip.dat，而不是运行时下载/缺失的 MMDB。
         root["geodata-mode"] = true
         // 随 APK 离线 geodata：运行时禁止 Mihomo 自动在线更新，更新只能随发版（scripts/fetch-geodata.sh）。
@@ -875,6 +1211,12 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 if (settings.lanUsername.isBlank() || settings.lanPassword.isBlank()) {
                     err("LAN_NO_AUTH", "settings.lanShareEnabled", "局域网共享需要设置用户名和密码", "填写局域网用户名/密码，或关闭局域网共享")
                 } else {
+                    if (settings.lanUsername.contains(':')) {
+                        err("INVALID_FIELD", "settings.lanUsername", "局域网认证用户名不能包含冒号（Mihomo 以第一个冒号分隔 user:pass）", "修改用户名")
+                    }
+                    if (settings.lanPassword.contains(':')) {
+                        warn("LAN_PASSWORD_COLON", "settings.lanPassword", "局域网密码包含冒号；Mihomo 按第一个冒号拆 user:pass，密码中的冒号会原样保留（若认证失败请避免冒号）")
+                    }
                     root["authentication"] = listOf("${settings.lanUsername}:${settings.lanPassword}")
                 }
             } else {
@@ -898,6 +1240,13 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 put("auto-detect-interface", false)
                 put("mtu", settings.tunMtu)
                 put("dns-hijack", listOf("any:53"))
+                // Mihomo 的 tun.dns-hijack 只支持 any:53（无排除项），无法在配置层放行发往局域网路由器的
+                // 53 查询；这里显式警告而不是静默忽略（sing-box/Xray 已按 ip_is_private/私有 IP 放行）。
+                warn(
+                    "DNS_HIJACK_LAN_LIMITATION", "settings.tun.dnsHijack",
+                    "Mihomo tun.dns-hijack 无法排除发往局域网路由器的 53 查询，路由器本地 DNS 仍会被内置 DNS 劫持",
+                    "需要访问路由器本地 DNS 时请在规则中绕过对应域名/改用 sing-box/Xray，或关闭 TUN 层 DNS 劫持",
+                )
                 put("file-descriptor", 0)
             }
         }

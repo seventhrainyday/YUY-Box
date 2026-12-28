@@ -38,6 +38,25 @@
             },
             {
                 "query_type": [
+                    "HTTPS",
+                    "SVCB"
+                ],
+                "action": "predefined",
+                "rcode": "NOERROR"
+            },
+            {
+                "domain_suffix": [
+                    "lan",
+                    "local",
+                    "home.arpa",
+                    "internal",
+                    "localhost"
+                ],
+                "action": "route",
+                "server": "dns-direct"
+            },
+            {
+                "query_type": [
                     "A"
                 ],
                 "action": "route",
@@ -69,7 +88,8 @@
     "outbounds": [
         {
             "type": "direct",
-            "tag": "direct"
+            "tag": "direct",
+            "domain_resolver": "dns-direct"
         },
         {
             "type": "block",
@@ -78,7 +98,7 @@
         {
             "tag": "p_ss",
             "type": "shadowsocks",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 8388,
             "method": "aes-256-gcm",
             "password": "test-password",
@@ -92,7 +112,7 @@
         {
             "tag": "p_vmess",
             "type": "vmess",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 443,
             "uuid": "11111111-2222-3333-4444-555555555555",
             "security": "auto",
@@ -120,7 +140,7 @@
         {
             "tag": "p_vless",
             "type": "vless",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 443,
             "uuid": "11111111-2222-3333-4444-555555555555",
             "flow": "xtls-rprx-vision",
@@ -140,7 +160,7 @@
         {
             "tag": "p_trojan",
             "type": "trojan",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 443,
             "password": "test-password",
             "tls": {
@@ -156,7 +176,7 @@
         {
             "tag": "p_hy1",
             "type": "hysteria",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 443,
             "auth_str": "test-password",
             "up_mbps": 100,
@@ -170,7 +190,7 @@
         {
             "tag": "p_hy2",
             "type": "hysteria2",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_ports": [
                 "443:443",
                 "20000:30000"
@@ -194,7 +214,7 @@
         {
             "tag": "p_tuic",
             "type": "tuic",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 443,
             "uuid": "11111111-2222-3333-4444-555555555555",
             "password": "test-password",
@@ -212,7 +232,7 @@
         {
             "tag": "p_anytls",
             "type": "anytls",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 443,
             "password": "test-password",
             "tls": {
@@ -231,7 +251,7 @@
         {
             "tag": "p_naive",
             "type": "naive",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 443,
             "username": "tester",
             "password": "test-password",
@@ -244,7 +264,7 @@
         {
             "tag": "p_ssh",
             "type": "ssh",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 22,
             "user": "tester",
             "password": "test-password"
@@ -252,7 +272,7 @@
         {
             "tag": "p_socks",
             "type": "socks",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 1080,
             "version": "5",
             "username": "tester",
@@ -265,7 +285,7 @@
         {
             "tag": "p_http",
             "type": "http",
-            "server": "example.com",
+            "server": "203.0.113.10",
             "server_port": 8443,
             "username": "tester",
             "password": "test-password",
@@ -356,6 +376,7 @@
             },
             {
                 "protocol": "dns",
+                "ip_is_private": false,
                 "action": "hijack-dns"
             },
             {
@@ -363,6 +384,33 @@
                     "198.18.0.0/15",
                     "fc00::/18",
                     "2001:2::/48"
+                ],
+                "action": "reject",
+                "no_drop": true
+            },
+            {
+                "domain_suffix": [
+                    "lan",
+                    "local",
+                    "home.arpa",
+                    "internal",
+                    "localhost"
+                ],
+                "action": "route",
+                "outbound": "direct"
+            },
+            {
+                "ip_cidr": [
+                    "::/0"
+                ],
+                "action": "reject"
+            },
+            {
+                "action": "resolve"
+            },
+            {
+                "port": [
+                    853
                 ],
                 "action": "reject"
             },
@@ -397,7 +445,6 @@
         ],
         "final": "g_grpauto",
         "auto_detect_interface": true,
-        "find_process": true,
         "default_domain_resolver": "dns-remote"
     },
     "experimental": {

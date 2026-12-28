@@ -118,9 +118,16 @@ class YuyVpnService : VpnService(), EngineHost {
     @Volatile
     private var ownerFallbackLogAt: Long = 0L
     private var ownerFallbackSuppressed: Int = 0
+    /** uid → packages 的短 TTL 缓存（避免每条连接都查 PackageManager；共享 UID 仍返回全部包名）。 */
+    private val uidPackagesCache = ConcurrentHashMap<Int, Pair<List<String>, Long>>()
 
     @Volatile
     private var stopping = false
+    /** 27：停止动作进行中（ACTION_STOP/stopEverything）：期间的 start/reload 必须返回明确拒绝结果并写终态。 */
+    @Volatile
+    private var stopInProgress = false
+    /** 22：会话状态迁移的单一 generation（停止先递增；start/reload 每阶段与提交前校验）。 */
+    private val sessionGeneration = SessionGeneration()
     @Volatile
     private var foregroundStarted = false
     @Volatile
@@ -133,6 +140,9 @@ class YuyVpnService : VpnService(), EngineHost {
     private var currentEngine: Engine? = null
     @Volatile
     private var engineEventsJob: Job? = null
+    /** 1.0.16 健康检查循环任务：绑定服务实例生命周期（onDestroy 取消，重建不双循环）。 */
+    @Volatile
+    private var nodeHealthLoopJob: Job? = null
     @Volatile
     private var tunPfd: ParcelFileDescriptor? = null
     @Volatile
@@ -148,7 +158,7 @@ class YuyVpnService : VpnService(), EngineHost {
     @Volatile
     private var reloadDebounceJob: Job? = null
     @Volatile
-    private var pendingReloadSource: String = ""
+    private var pendingReloadRequest: PendingReloadRequest? = null
     /** IPv6 AUTO 跟随：去抖计时任务（可被新回调取消）与串行重载请求队列（不被回调取消）。 */
     @Volatile
     private var ipv6AutoFollowDebounceJob: Job? = null
@@ -328,17 +338,24 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         // 1.0.15 #1：单节点模式定时 URL 探活，连续失败自动切换同订阅/分组内延迟最低的可用节点。
         // 只在 STARTED 时工作；URL_TEST/CHAIN 组不接管；切换走现有 selectOutbound / build+reload 路径。
-        ioScope.launch { runNodeHealthLoop() }
+        // 1.0.16 健康循环绑服务生命周期：ensureNodeHealthLoop 保证同一服务实例只有一条循环（不双循环），
+        // onDestroy 取消。
+        ensureNodeHealthLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                // 22：停止先递增 session generation，使已入队的 start/reload 失效。
+                stopInProgress = true
+                sessionGeneration.next()
+                runCatching { com.yuybox.app.system.ProcessRestart.writeUserStopMarker(applicationContext) }
                 signalRestoreFailed("user-stop")
-                ioScope.launch { stopEverything(stopSelf = true) }
+                ioScope.launch { stopEverything(stopSelf = true, userStop = true) }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                runCatching { com.yuybox.app.system.ProcessRestart.clearUserStopMarker(applicationContext) }
                 val restore = intent.getBooleanExtra(com.yuybox.app.system.ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, false)
                 if (restore) {
                     pendingRestoreSignal = true
@@ -456,39 +473,92 @@ class YuyVpnService : VpnService(), EngineHost {
      * 且拆建失败回滚旧引擎会话。服务未运行才冷启动。同 hash 幂等由锁内 reload/start 判断。
      */
     private suspend fun launchSession(source: String) {
-        val app = application as YuyBoxApp
-        val settings = app.settingsRepository.current()
-        ServiceState.configureLogs(settings.logMaxLines, ServiceState.thresholdFor(settings.logLevel))
-        ServiceState.serviceMode.value = settings.serviceMode
-        ServiceState.routeMode.value = settings.routeMode
-        ServiceState.bypassCn.value = settings.bypassCn
-        stopping = false
-        // 新会话（用户重连/系统重建）从干净的跟随状态开始，不复用上一次失败尝试的标记。
-        ipv6AutoFollowPolicy.reset()
-        when (val load = activeStore().load()) {
-            is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
-            is ActiveLoadResult.Ready -> {
-                val target = pendingRestoreTarget
-                if (pendingRestoreSignal &&
-                    !com.yuybox.app.system.RestoreHandoffPolicy.targetMatches(target, load.meta.engine.wire)
-                ) {
-                    val msg = "自动恢复目标内核(${target ?: "?"})与 active 配置(${load.meta.engine.wire})不一致，拒绝启动（fail-closed）"
-                    serviceLog(ServiceState.LEVEL_ERROR, msg)
-                    signalRestoreFailed("target-mismatch")
-                    if (currentEngine == null) {
-                        ServiceState.status.value = ConnectionStatus.FAILED
-                        postFailureNotification(msg)
-                    }
-                    ServiceState.error.value = msg
-                    return
+        // 22/27：并发 ACTION_START/RELOAD 统一进 sessionMutex 后再读 settings/active；
+        // 停止进行中/旧 generation 的请求必须给出明确结果并写终态，不静默 return。
+        sessionMutex.withLock {
+            val requestGeneration = sessionGeneration.current()
+            when (SessionGatePolicy.decideStart(stopInProgress, requestGeneration, sessionGeneration.current())) {
+                is SessionRequestResult.RejectedStopping -> {
+                    rejectSessionRequestWhileStopping(source, requestGeneration)
+                    return@withLock
                 }
-                ServiceState.connectedProfileName.value = load.meta.profileName
-                ServiceState.connectedGroupName.value = load.meta.groupName
-                when (SessionEntryPolicy.mode(currentEngine != null)) {
-                    SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSession(load.config, settings, load.meta, source)
-                    SessionEntryPolicy.Mode.COLD_START -> startSession(load.config, settings, load.meta, source)
+                is SessionRequestResult.DiscardedOldGeneration -> {
+                    serviceLog(
+                        ServiceState.LEVEL_WARN,
+                        "session start discarded: stale generation=$requestGeneration current=${sessionGeneration.current()} source=$source",
+                    )
+                    return@withLock
+                }
+                is SessionRequestResult.Accepted -> Unit
+            }
+            val app = application as YuyBoxApp
+            val settings = app.settingsRepository.current()
+            ServiceState.configureLogs(settings.logMaxLines, ServiceState.thresholdFor(settings.logLevel))
+            ServiceState.serviceMode.value = settings.serviceMode
+            // 25：routeMode/bypassCn 只在会话成功提交后才更新（见 commitSessionSettings）。
+            stopping = false
+            stopInProgress = false
+            // 新会话（用户重连/系统重建）从干净的跟随状态开始，不复用上一次失败尝试的标记。
+            ipv6AutoFollowPolicy.reset()
+            when (val load = activeStore().load()) {
+                is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
+                is ActiveLoadResult.Ready -> {
+                    val target = pendingRestoreTarget
+                    if (pendingRestoreSignal &&
+                        !com.yuybox.app.system.RestoreHandoffPolicy.targetMatches(target, load.meta.engine.wire)
+                    ) {
+                        val msg = "自动恢复目标内核(${target ?: "?"})与 active 配置(${load.meta.engine.wire})不一致，拒绝启动（fail-closed）"
+                        serviceLog(ServiceState.LEVEL_ERROR, msg)
+                        signalRestoreFailed("target-mismatch")
+                        if (currentEngine == null) {
+                            ServiceState.status.value = ConnectionStatus.FAILED
+                            postFailureNotification(msg)
+                        }
+                        ServiceState.error.value = msg
+                        return@withLock
+                    }
+                    ServiceState.connectedProfileName.value = load.meta.profileName
+                    ServiceState.connectedGroupName.value = load.meta.groupName
+                    when (SessionEntryPolicy.mode(currentEngine != null)) {
+                        SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSessionLocked(load.config, settings, load.meta, source)
+                        SessionEntryPolicy.Mode.COLD_START -> startSessionLocked(load.config, settings, load.meta, source)
+                    }
                 }
             }
+        }
+    }
+
+    /**
+     * 27：stopping=true 时 start/reload 的明确结果：写终态（保留 TUN 的阻断态保持 FAILED）
+     * 并记录日志/恢复失败状态，绝不静默 return 让 UI 永远停在 STARTING。
+     */
+    private fun rejectSessionRequestWhileStopping(source: String, generation: Long) {
+        serviceLog(ServiceState.LEVEL_WARN, SessionGatePolicy.stoppingReason(source, generation))
+        signalRestoreFailed("service-stopping")
+        val blockedByExistingTun = tunPfd != null || deferTunCloseForFailure
+        if (blockedByExistingTun) {
+            ServiceState.status.value = ConnectionStatus.FAILED
+            if (ServiceState.error.value.isNullOrBlank()) {
+                ServiceState.error.value = "服务正在停止/阻断中，未启动新的会话；请稍后重试或手动停止代理"
+            }
+        } else {
+            ServiceState.status.value = SessionGatePolicy.stoppingTerminalStatus()
+        }
+        runCatching { notifyStatusNow() }
+    }
+
+    /** 25：会话成功提交后才同步当前生效的 routeMode/bypassCn（界面与运行一致，失败不提前改显示）。 */
+    private fun commitSessionSettings(settings: AppSettings) {
+        ServiceState.routeMode.value = settings.routeMode
+        ServiceState.bypassCn.value = settings.bypassCn
+    }
+
+    /** 22：会话阶段/提交前 generation 校验（任一阶段发现被停止取代即丢弃本次迁移）。 */
+    private fun ensureSessionGeneration(token: Long, phase: String, source: String) {
+        if (stopInProgress || stopping || sessionGeneration.current() != token) {
+            throw SessionSupersededException(
+                "session superseded at $phase: token=$token current=${sessionGeneration.current()} source=$source",
+            )
         }
     }
 
@@ -522,28 +592,34 @@ class YuyVpnService : VpnService(), EngineHost {
     private suspend fun cycleRouteMode() {
         modeCycleMutex.withLock {
             val app = application as YuyBoxApp
-            val current = app.settingsRepository.current()
-            val next = when (current.routeMode) {
+            val snapshot = app.settingsRepository.current()
+            val next = when (snapshot.routeMode) {
                 com.yuybox.core.model.RouteMode.GLOBAL -> com.yuybox.core.model.RouteMode.RULE
                 com.yuybox.core.model.RouteMode.RULE -> com.yuybox.core.model.RouteMode.DIRECT
                 com.yuybox.core.model.RouteMode.DIRECT -> com.yuybox.core.model.RouteMode.GLOBAL
             }
-            serviceLog(ServiceState.LEVEL_INFO, "notification cycle route mode: ${current.routeMode} -> $next")
-            runCatching { app.settingsRepository.update { it.copy(routeMode = next) } }
+            // 24：transform 在 DataStore edit 内执行，返回 (before, after)；只按返回的 before 条件回滚。
+            val updated = runCatching { app.settingsRepository.update { cur -> cur.copy(routeMode = next) } }
                 .onFailure {
                     ServiceState.error.value = "切换模式失败：无法保存设置（${it.javaClass.simpleName}）"
                     runCatching { notifyStatusNow() }
-                    return@withLock
                 }
-            ServiceState.routeMode.value = next
+            if (updated.isFailure) return@withLock
+            val before = updated.getOrThrow().first
+            val written = updated.getOrThrow().second
+            serviceLog(ServiceState.LEVEL_INFO, "notification cycle route mode: ${before.routeMode} -> ${written.routeMode}")
             when (val outcome = ConnectionManager.build(app)) {
                 is ConnectionManager.BuildOutcome.Failure -> {
                     val reason = outcome.errors.joinToString("；") { it.message }.ifBlank { "配置校验失败" }
                     ServiceState.error.value = "切换模式失败（${next.name.lowercase()}）：$reason"
                     serviceLog(ServiceState.LEVEL_WARN, "notification cycle mode failed: $reason")
-                    // 切模式构建失败：回滚设置与展示模式，当前连接不变；通知显示失败原因（不静默假成功）。
-                    runCatching { app.settingsRepository.update { it.copy(routeMode = current.routeMode) } }
-                    ServiceState.routeMode.value = current.routeMode
+                    // 25：切模式构建失败只条件回滚本次 routeMode 字段（不覆盖并发写入）；ServiceState
+                    // 的 routeMode 只在成功提交后更新，这里没有提前改显示，当前连接不变。
+                    runCatching {
+                        app.settingsRepository.update { cur ->
+                            com.yuybox.app.data.SettingsRollback.routeMode(cur, written.routeMode, before.routeMode)
+                        }
+                    }
                     runCatching { notifyStatusNow() }
                 }
                 is ConnectionManager.BuildOutcome.Success -> {
@@ -556,24 +632,54 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     private suspend fun requestReload(source: String) {
-        serviceLog(ServiceState.LEVEL_INFO, "reload requested: source=$source")
-        pendingReloadSource = source
+        // 27：debounce 请求携带 generation 与 source 集合；合并保留全部终态回调来源。
+        val generation = sessionGeneration.current()
+        val merged = ReloadRequestMerger.merge(pendingReloadRequest, generation, source)
+        pendingReloadRequest = merged
+        serviceLog(
+            ServiceState.LEVEL_INFO,
+            "reload requested: sources=${merged.sources.joinToString(",")} generation=${merged.generation}",
+        )
         reloadDebounceJob?.cancel()
         reloadDebounceJob = ioScope.launch {
             delay(RELOAD_DEBOUNCE_MS)
-            val src = pendingReloadSource
+            val request = pendingReloadRequest ?: return@launch
+            pendingReloadRequest = null
+            if (ReloadRequestMerger.isStale(request, sessionGeneration.current())) {
+                serviceLog(
+                    ServiceState.LEVEL_WARN,
+                    "reload debounce dropped: stale generation=${request.generation} current=${sessionGeneration.current()} sources=${request.sources.joinToString(",")}",
+                )
+                return@launch
+            }
+            val src = request.sources.joinToString("+")
             val app = application as YuyBoxApp
-            val settings = app.settingsRepository.current()
-            ServiceState.routeMode.value = settings.routeMode
-            ServiceState.bypassCn.value = settings.bypassCn
-            when (val load = activeStore().load()) {
-                is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
-                is ActiveLoadResult.Ready -> {
-                    ServiceState.connectedProfileName.value = load.meta.profileName
-                    ServiceState.connectedGroupName.value = load.meta.groupName
-                    when (SessionEntryPolicy.mode(currentEngine != null)) {
-                        SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSession(load.config, settings, load.meta, source = src)
-                        SessionEntryPolicy.Mode.COLD_START -> startSession(load.config, settings, load.meta, source = src)
+            // 22/27：进锁后再读 active/settings，旧 generation 丢弃；stop 进行中明确拒绝并写终态。
+            sessionMutex.withLock {
+                when (SessionGatePolicy.decideStart(stopInProgress || stopping, request.generation, sessionGeneration.current())) {
+                    is SessionRequestResult.RejectedStopping -> {
+                        rejectSessionRequestWhileStopping(src, request.generation)
+                        return@withLock
+                    }
+                    is SessionRequestResult.DiscardedOldGeneration -> {
+                        serviceLog(
+                            ServiceState.LEVEL_WARN,
+                            "reload discarded: stale generation=${request.generation} current=${sessionGeneration.current()} sources=${request.sources.joinToString(",")}",
+                        )
+                        return@withLock
+                    }
+                    is SessionRequestResult.Accepted -> Unit
+                }
+                val settings = app.settingsRepository.current()
+                when (val load = activeStore().load()) {
+                    is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
+                    is ActiveLoadResult.Ready -> {
+                        ServiceState.connectedProfileName.value = load.meta.profileName
+                        ServiceState.connectedGroupName.value = load.meta.groupName
+                        when (SessionEntryPolicy.mode(currentEngine != null)) {
+                            SessionEntryPolicy.Mode.HOT_RELOAD -> reloadSessionLocked(load.config, settings, load.meta, source = src)
+                            SessionEntryPolicy.Mode.COLD_START -> startSessionLocked(load.config, settings, load.meta, source = src)
+                        }
                     }
                 }
             }
@@ -614,19 +720,44 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     /** 通知栏切换模式失败：routeMode/bypassCn 也在回滚快照内，不能设置/通知显示新模式而旧模式在跑。 */
-    private suspend fun rollbackNotificationModeSettings(source: String, rollback: SessionRollbackSnapshot) {
-        if (source != "NOTIFICATION_CYCLE_MODE") return
-        val app = application as YuyBoxApp
+    private suspend fun rollbackNotificationModeSettings(
+        source: String,
+        rollback: SessionRollbackSnapshot,
+        written: AppSettings,
+    ) {
         val old = rollback.settings
+        // 25：reload/切内核失败：按快照回滚本次尝试修改的内核/TUN 设置字段（条件回滚，不覆盖并发修改）。
+        if (written != old) {
+            val app = application as YuyBoxApp
+            runCatching {
+                app.settingsRepository.update { current ->
+                    com.yuybox.app.data.SettingsRollback.kernelFields(current, attempted = written, previous = old)
+                }
+            }.onFailure {
+                serviceLog(
+                    ServiceState.LEVEL_WARN,
+                    "reload settings rollback failed (source=$source): ${it.javaClass.simpleName}",
+                )
+            }
+        }
+        // 27：source 可能是多个合并来源（"A+B"），按包含判断，不能把终态回调吞掉。
+        if (!source.contains("NOTIFICATION_CYCLE_MODE")) return
+        val app = application as YuyBoxApp
         runCatching {
             app.settingsRepository.update { current ->
-                current.copy(routeMode = old.routeMode, bypassCn = old.bypassCn)
+                // 24/25：只回滚本次仍等于写入值的字段（通知切模式写入的是 routeMode/bypassCn）。
+                com.yuybox.app.data.SettingsRollback.notificationMode(
+                    current = current,
+                    writtenRouteMode = written.routeMode,
+                    previousRouteMode = old.routeMode,
+                    writtenBypassCn = written.bypassCn,
+                    previousBypassCn = old.bypassCn,
+                )
             }
         }.onFailure {
             serviceLog(ServiceState.LEVEL_WARN, "notification mode rollback update settings failed: ${it.javaClass.simpleName}")
         }
-        ServiceState.routeMode.value = old.routeMode
-        ServiceState.bypassCn.value = old.bypassCn
+        // 25：ServiceState.routeMode/bypassCn 只在成功提交后更新；失败时保持上一次已提交值。
         serviceLog(ServiceState.LEVEL_INFO, "notification mode switch rolled back routeMode=${old.routeMode} bypassCn=${old.bypassCn}")
     }
 
@@ -638,7 +769,13 @@ class YuyVpnService : VpnService(), EngineHost {
 
     /** 已持有 sessionMutex 时调用，避免 reloadSession 在锁内重入 startSession 造成死锁。 */
     private suspend fun startSessionLocked(config: String, settings: AppSettings, meta: ActiveMeta, source: String) {
-        if (stopping) return
+        if (stopInProgress || stopping) {
+            // 27：stopping=true 必须返回明确结果并写终态，不许静默 return。
+            rejectSessionRequestWhileStopping(source, sessionGeneration.current())
+            return
+        }
+        // 22：入口捕获 generation；提交前/各阶段校验，旧 token 丢弃。
+        val token = sessionGeneration.current()
         if (currentEngine != null) {
             // 锁内兜底：已有运行引擎时绝不冷启动拆 TUN/旧会话，转热重载（已持锁，调用 Locked 版本不重入）。
             reloadSessionLocked(config, settings, meta, source)
@@ -651,10 +788,27 @@ class YuyVpnService : VpnService(), EngineHost {
             config,
             com.yuybox.app.engine.TunFingerprint.of(meta.engine, resolveSessionSettings(settings, meta)),
         )
-        if (ServiceState.status.value == ConnectionStatus.STARTED && startHash == currentConfigHash) {
-            serviceLog(ServiceState.LEVEL_DEBUG, "start ignored: already started with same config (source=$source)")
-            signalRestoreStarted()
-            return
+        if (startHash == currentConfigHash) {
+            val skipState = ReloadSkipState(
+                hashMatches = true,
+                status = ServiceState.status.value,
+                hasEngine = currentEngine != null,
+                serviceMode = settings.serviceMode,
+                tunEstablished = tunPfd != null,
+                guardBlocking = runCatching { GuardVpnService.isBlocking(applicationContext) }.getOrDefault(false),
+            )
+            if (ReloadSkipPolicy.decide(skipState) == ReloadSkipPolicy.Decision.SKIP_HEALTHY) {
+                // 23：同 hash 跳过仍然提交新 meta（节点名/分组名/标签），不能只记 debug 日志。
+                if (ReloadSkipPolicy.COMMIT_META_ON_SKIP) {
+                    currentMeta = meta
+                    SessionRollback.applyMetaToState(meta)
+                }
+                if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) ipv6AutoFollowPolicy.onReloadSucceeded()
+                serviceLog(ServiceState.LEVEL_DEBUG, "start ignored: healthy STARTED with same config hash; meta committed (source=$source)")
+                signalRestoreStarted()
+                return
+            }
+            serviceLog(ServiceState.LEVEL_WARN, "start same-hash skip denied by health gate (status=${skipState.status}, tun=${skipState.tunEstablished}, guardBlocking=${skipState.guardBlocking}); rebuilding session")
         }
         if (EngineRegistry.requiresProcessRestart(meta.engine)) {
             // 服务层兜底：本进程已加载其它内核时，不能同进程加载第二内核；走守卫+进程重启。
@@ -689,6 +843,7 @@ class YuyVpnService : VpnService(), EngineHost {
         currentConfig = config
         currentSettings = settings
         try {
+            ensureSessionGeneration(token, "start-before-engine", source)
             startEngine(config, settings, meta, source)
             // 1.0.10 C2：VPN 模式引擎已起来但没建立 TUN，绝不能报 STARTED/已连接：
             // 置 FAILED+通知；守卫保持阻断（onEngineFailure 根据现有守卫/TUN 决定接管方式）。
@@ -696,7 +851,19 @@ class YuyVpnService : VpnService(), EngineHost {
                 onEngineFailure("引擎已启动但未建立 VPN TUN，无法提供代理；已保持守卫/阻断并显示失败通知")
                 return
             }
+            // 22：提交前 generation 校验（停止先递增 generation → 旧 token 不得复活会话）。
+            when (SessionGatePolicy.decideCommit(stopInProgress || stopping, token, sessionGeneration.current())) {
+                SessionGatePolicy.CommitDecision.COMMIT -> Unit
+                SessionGatePolicy.CommitDecision.DISCARD_STOPPING ->
+                    throw SessionSupersededException("start commit discarded: service stopping (source=$source, generation=$token)")
+                SessionGatePolicy.CommitDecision.DISCARD_SUPERSEDED ->
+                    throw SessionSupersededException("start commit discarded: stale generation=$token current=${sessionGeneration.current()} (source=$source)")
+            }
             currentConfigHash = startHash
+            // 23：只有服务确认启动成功才回写 applied hash/generation（VM 只认这个值）。
+            ServiceState.appliedConfigHash.value = startHash
+            ServiceState.appliedGeneration.value = token
+            commitSessionSettings(settings)
             // 引擎启动成功后才提交会话元数据（engine/version/tags/profileName）。
             SessionRollback.applyMetaToState(meta)
             ServiceState.status.value = ConnectionStatus.STARTED
@@ -708,23 +875,49 @@ class YuyVpnService : VpnService(), EngineHost {
             // 新引擎 VPN 已建立：清理切换期间的守卫 VPN（系统替换后通常已 onRevoke，这里兜底停止进程/通知）。
             // VPN 模式下若没有本服务的 TUN（异常），不能停掉守卫，否则会直接放行。
             if (settings.serviceMode != ServiceMode.VPN || tunPfd != null) {
-                GuardVpnService.stop(this@YuyVpnService)
+                // 26：停守卫必须带原因/generation，并确认新 TUN 已建立。
+                GuardVpnService.stopAfterNewTunEstablished(this@YuyVpnService, token)
                 signalRestoreStarted()
             } else {
                 serviceLog(ServiceState.LEVEL_WARN, "VPN engine started without tun; keeping guard VPN active (fail-closed)")
                 signalRestoreFailed("no-tun")
             }
         } catch (t: Throwable) {
+            if (t is SessionSupersededException) {
+                serviceLog(ServiceState.LEVEL_WARN, t.message ?: "start superseded before commit")
+                ServiceState.status.value = ConnectionStatus.STOPPED
+                ServiceState.appliedConfigHash.value = ""
+                ServiceState.appliedGeneration.value = 0L
+                return
+            }
             Log.e(TAG, "start session failed: ${t.javaClass.simpleName}", t)
             onEngineFailure(humanizeError(t))
         }
     }
 
-    /** 把 active meta 中固化的有效 IPv6 模式（AUTO 解析结果）同步给引擎/TUN 构建，避免配置与 TUN 不一致。 */
+    /**
+     * 把 active meta 中固化的有效 IPv6 模式（AUTO 解析结果）同步给引擎/TUN 构建，避免配置与 TUN 不一致；
+     * Xray 下把「出站为 direct 的 PACKAGE/UID 规则」翻译出的包名并入 VpnService disallowed 名单
+     * （ALLOWLIST 模式 allowed/disallowed 不能混用，此时校验层已报错拦截，不在此静默混用）。
+     */
     private fun resolveSessionSettings(settings: AppSettings, meta: ActiveMeta): AppSettings {
-        val effective = meta.effectiveIpv6Mode?.let { runCatching { com.yuybox.core.model.Ipv6Mode.valueOf(it) }.getOrNull() }
-            ?: return settings
-        return settings.copy(ipv6Mode = effective)
+        var resolved = settings
+        meta.effectiveIpv6Mode?.let { raw ->
+            runCatching { com.yuybox.core.model.Ipv6Mode.valueOf(raw) }.getOrNull()?.let { effective ->
+                resolved = resolved.copy(ipv6Mode = effective)
+            }
+        }
+        val extra = meta.xrayDisallowedPackages.map { it.trim() }.filter { it.isNotEmpty() }
+        if (meta.engine == KernelEngine.XRAY && extra.isNotEmpty() &&
+            !(resolved.perAppVpnEnabled && resolved.perAppVpnMode == com.yuybox.core.model.PerAppVpnMode.ALLOWLIST)
+        ) {
+            resolved = resolved.copy(
+                perAppVpnEnabled = true,
+                perAppVpnMode = com.yuybox.core.model.PerAppVpnMode.DENYLIST,
+                perAppVpnPackages = (resolved.perAppVpnPackages + extra).distinct(),
+            )
+        }
+        return resolved
     }
 
     private fun logSessionSettings(settings: AppSettings, meta: ActiveMeta) {
@@ -857,7 +1050,13 @@ class YuyVpnService : VpnService(), EngineHost {
      * 失败时回滚磁盘 active（旧 meta/config）+ ServiceState + 运行配置，并尽力恢复旧引擎会话。
      */
     private suspend fun reloadSessionLocked(newConfig: String, settings: AppSettings, meta: ActiveMeta, source: String) {
-        if (stopping) return
+        if (stopInProgress || stopping) {
+            // 27：stopping=true 必须返回明确结果并写终态，不许静默 return。
+            rejectSessionRequestWhileStopping(source, sessionGeneration.current())
+            return
+        }
+        // 22：入口捕获 generation；提交前校验，停止后旧 token 不得复活会话。
+        val token = sessionGeneration.current()
         val engine = currentEngine
         if (engine == null) {
             // 已在锁内：直接调用 Locked 版本，绝不能重入 startSession（会死锁）。
@@ -877,13 +1076,29 @@ class YuyVpnService : VpnService(), EngineHost {
         // 不会被这里静默跳过；随后引擎指纹校验会明确拒绝并要求断开重连。
         // currentConfigHash 只在成功启动/重载后记录、失败/清理时清空。
         if (hash == currentConfigHash) {
-            serviceLog(ServiceState.LEVEL_DEBUG, "reload skipped: config hash unchanged (source=$source)")
-            if (ServiceState.status.value != ConnectionStatus.STARTED) {
-                ServiceState.status.value = ConnectionStatus.STARTED
-                notifyStatusNow()
+            val skipState = ReloadSkipState(
+                hashMatches = true,
+                status = ServiceState.status.value,
+                hasEngine = currentEngine != null,
+                serviceMode = settings.serviceMode,
+                tunEstablished = tunPfd != null,
+                guardBlocking = runCatching { GuardVpnService.isBlocking(applicationContext) }.getOrDefault(false),
+            )
+            if (ReloadSkipPolicy.decide(skipState) == ReloadSkipPolicy.Decision.SKIP_HEALTHY) {
+                // 23：同 hash 跳过仍提交新 meta（节点名/分组名/标签）；健康门控保证不会把守卫黑洞报成已连接。
+                if (ReloadSkipPolicy.COMMIT_META_ON_SKIP) {
+                    currentMeta = meta
+                    SessionRollback.applyMetaToState(meta)
+                }
+                if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) ipv6AutoFollowPolicy.onReloadSucceeded()
+                serviceLog(ServiceState.LEVEL_DEBUG, "reload skipped: healthy STARTED, config hash unchanged; meta committed (source=$source)")
+                signalRestoreStarted()
+                return
             }
-            signalRestoreStarted()
-            return
+            serviceLog(
+                ServiceState.LEVEL_WARN,
+                "reload same-hash skip denied by health gate (status=${skipState.status}, tun=${skipState.tunEstablished}, guardBlocking=${skipState.guardBlocking}); rebuilding session (source=$source)",
+            )
         }
         // 失败回滚快照：必须在任何状态变更之前捕获（ServiceState 元数据 / 内存配置 / 旧 hash）。
         val rollback = SessionRollbackSnapshot(
@@ -894,6 +1109,8 @@ class YuyVpnService : VpnService(), EngineHost {
             state = SessionStateSnapshot.capture(),
             routeMode = oldSettings.routeMode,
             bypassCn = oldSettings.bypassCn,
+            appliedConfigHash = ServiceState.appliedConfigHash.value,
+            appliedGeneration = ServiceState.appliedGeneration.value,
         )
         // 1.0.13/1.0.14：reload 增量预检本地入站端口。旧引擎此时仍在运行，只探测与旧监听不重叠的新监听
         // （改端口 / 关闭->开启 localMixed）；同端口地址范围重叠（含仅切换 lanShare false↔true）跳过，
@@ -907,7 +1124,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 append("新配置本地入站端口预检失败，已拒绝重载，旧配置继续运行：$message")
                 if (diskError != null) append("（$diskError）")
             }
-            rollbackNotificationModeSettings(source, rollback)
+            rollbackNotificationModeSettings(source, rollback, settings)
             serviceLog(ServiceState.LEVEL_ERROR, "reload rejected: source=$source, $rejected")
             // 旧引擎/旧会话仍在运行：不能停留在 STARTING/FAILED，UI 应显示 STARTED + 明确错误。
             ServiceState.status.value = ConnectionStatus.STARTED
@@ -920,8 +1137,8 @@ class YuyVpnService : VpnService(), EngineHost {
         currentSettings = settings
         val engineChanged = oldMeta.engine != meta.engine
         // IPv6 AUTO 自动跟随会改变 TUN 的 IPv6 分配/路由参数，内核 reload 会拒绝复用旧 TUN；
-        // 仅对 AUTO_FOLLOW 来源由服务层自动重建 TUN（停旧引擎→新引擎建立新 TUN），不用手动重连。
-        // 其它来源的 TUN 参数变化仍保持原有「拒绝并提示手动重连」行为，不扩大自动重建范围。
+        // 1.0.16 起所有 TUN 参数变化（per-app / allowBypass / MTU / IPv6）统一由服务层重建 TUN
+        // （停旧引擎→新引擎建立新 TUN，旧 TUN 保持到替换完成防直连窗口），不再「改了开关没效果」。
         val oldResolvedSettings = resolveSessionSettings(oldSettings, oldMeta)
         val newResolvedSettings = resolveSessionSettings(settings, meta)
         val oldTunWithNewIpv6 = com.yuybox.app.engine.TunFingerprint.of(
@@ -936,9 +1153,15 @@ class YuyVpnService : VpnService(), EngineHost {
             meta.configuredIpv6Mode == Ipv6Mode.AUTO.name &&
             oldResolvedSettings.ipv6Mode != newResolvedSettings.ipv6Mode &&
             oldTunWithNewIpv6 == newTunFingerprint
-        val ipv6AutoTunRebuild = !engineChanged &&
-            (source == SOURCE_IPV6_AUTO_FOLLOW || autoIpv6EffectiveChanged) &&
+        // 服务层 TUN 重建式重启（A 线）：MTU / IPv6 / allowBypass / per-app 等任何 TUN 参数变化
+        // 都会改变 TUN 指纹，同引擎 reload 无法复用旧 TUN。这里统一走「延迟关旧 TUN → 停旧引擎 →
+        // 起新引擎建新 TUN」的重建路径（旧 TUN 保持到新 TUN 建立，避免直连窗口；失败由
+        // onEngineFailure 交守卫 VPN 兜底），不再让引擎 reload 拒绝后用户感知"改了没效果"。
+        // 变量名沿用 ipv6AutoTunRebuild 以保持后续日志/恢复分支最小改动；语义已覆盖所有 TUN 参数。
+        val tunParamsChanged = !engineChanged &&
             com.yuybox.app.engine.TunFingerprint.of(oldMeta.engine, oldResolvedSettings) != newTunFingerprint
+        val ipv6AutoTunRebuild = !engineChanged && tunParamsChanged &&
+            (source.contains(SOURCE_IPV6_AUTO_FOLLOW) || autoIpv6EffectiveChanged || tunParamsChanged)
         if (engineChanged || ipv6AutoTunRebuild) {
             if (engineChanged) {
                 serviceLog(
@@ -957,7 +1180,7 @@ class YuyVpnService : VpnService(), EngineHost {
                             // 绝不能让 ServiceState 卡在 STARTING（UI 会一直 busy）。
                             ioScope.launch {
                                 sessionMutex.withLock {
-                                    rollbackNotificationModeSettings(source, rollback)
+                                    rollbackNotificationModeSettings(source, rollback, settings)
                                     currentSettings = oldSettings
                                     currentConfig = oldConfig
                                     currentMeta = oldMeta
@@ -979,7 +1202,7 @@ class YuyVpnService : VpnService(), EngineHost {
             } else {
                 serviceLog(
                     ServiceState.LEVEL_INFO,
-                    "ipv6 auto-follow: TUN IPv6 parameters changed; rebuild session/TUN automatically (no manual reconnect): source=$source",
+                    "TUN parameters changed (per-app/allowBypass/MTU/IPv6); rebuild session/TUN automatically (no manual reconnect): source=$source",
                 )
             }
             EngineTrace.step(
@@ -990,6 +1213,7 @@ class YuyVpnService : VpnService(), EngineHost {
             try {
                 // 运行中切内核：VPN 相关模式下先延迟 closeTun，再停旧引擎；旧 TUN 保持到新引擎 openTun
                 // 原子替换（或失败时由 onEngineFailure 交给守卫/保留现有 TUN），避免切换窗口直连。
+                ensureSessionGeneration(token, "switch-before-stop", source)
                 val keepDeferred = tunPfd != null ||
                     settings.serviceMode == ServiceMode.VPN ||
                     oldSettings.serviceMode == ServiceMode.VPN
@@ -1003,11 +1227,23 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 新引擎已成功：非 VPN 模式清掉切换前可能保留的旧 TUN；VPN 模式由 openTun 替换。
                 deferTunCloseForFailure = false
                 if (settings.serviceMode != ServiceMode.VPN) closeTunInternal()
+                // 22：提交前 generation 校验（停止先递增 generation → 旧 token 不得提交/复活会话）。
+                when (SessionGatePolicy.decideCommit(stopInProgress || stopping, token, sessionGeneration.current())) {
+                    SessionGatePolicy.CommitDecision.COMMIT -> Unit
+                    SessionGatePolicy.CommitDecision.DISCARD_STOPPING ->
+                        throw SessionSupersededException("reload commit discarded: service stopping (source=$source, generation=$token)")
+                    SessionGatePolicy.CommitDecision.DISCARD_SUPERSEDED ->
+                        throw SessionSupersededException("reload commit discarded: stale generation=$token current=${sessionGeneration.current()} (source=$source)")
+                }
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
                 currentMeta = meta
                 currentSettings = settings
                 currentConfigHash = hash
+                // 23：服务确认 applied hash/generation；VM 只认这个回写值。
+                ServiceState.appliedConfigHash.value = hash
+                ServiceState.appliedGeneration.value = token
+                commitSessionSettings(settings)
                 ServiceState.status.value = ConnectionStatus.STARTED
                 ServiceState.startedAt.value = System.currentTimeMillis()
                 ServiceState.error.value = null
@@ -1023,9 +1259,16 @@ class YuyVpnService : VpnService(), EngineHost {
                             "${resolveSessionSettings(settings, meta).ipv6Mode.name.lowercase()}, source=$source)",
                     )
                 }
-                if (source == SOURCE_IPV6_AUTO_FOLLOW) ipv6AutoFollowPolicy.onReloadSucceeded()
+                if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) ipv6AutoFollowPolicy.onReloadSucceeded()
                 signalRestoreStarted()
             } catch (t: Throwable) {
+                if (t is SessionSupersededException) {
+                    serviceLog(ServiceState.LEVEL_WARN, t.message ?: "reload superseded before commit")
+                    ServiceState.status.value = ConnectionStatus.STOPPED
+                    ServiceState.appliedConfigHash.value = ""
+                    ServiceState.appliedGeneration.value = 0L
+                    return
+                }
                 val rebuildLabel = if (ipv6AutoTunRebuild) "ipv6 auto-follow rebuild" else "engine switch"
                 Log.e(TAG, "$rebuildLabel failed", t)
                 serviceLog(
@@ -1053,7 +1296,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     }
                 }.onFailure { restoreError = humanizeError(it) }.isSuccess
                 if (restored) {
-                    rollbackNotificationModeSettings(source, rollback)
+                    rollbackNotificationModeSettings(source, rollback, settings)
                     deferTunCloseForFailure = false
                     SessionRollback.restoreState(rollback)
                     currentConfig = oldConfig
@@ -1080,7 +1323,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     notifyStatusNow()
                     signalRestoreStarted()
                 } else {
-                    rollbackNotificationModeSettings(source, rollback)
+                    rollbackNotificationModeSettings(source, rollback, settings)
                     // 无法恢复：明确失败并清理，不留半状态；磁盘已回滚到旧会话。
                     // 按旧会话模式评估防护（仍在运行的旧/新 TUN 不能被当普通失败关闭）。
                     currentSettings = oldSettings
@@ -1111,6 +1354,7 @@ class YuyVpnService : VpnService(), EngineHost {
             // per-tag 基线不清，兼容 sing-box/Mihomo 累计值连续、Xray 归零两种行为。
             val generation = beginEngineGeneration(engine, resetBaseline = false)
             try {
+                ensureSessionGeneration(token, "reload-before-engine", source)
                 engine.reload(newSession)
                 deferTunCloseForFailure = false
                 if (settings.serviceMode != ServiceMode.VPN) closeTunInternal()
@@ -1124,11 +1368,23 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 否则连续累计会被当成新代次重复计入。
                 // 只补 known 标记（同样不动 per-tag 基线），保证改模式后折叠仍有代理/直连两行。
                 trafficSplitTracker.markKnownSources(settings.routeMode, meta.finalTag)
+                // 22：提交前 generation 校验（停止先递增 generation → 旧 token 不得提交/复活会话）。
+                when (SessionGatePolicy.decideCommit(stopInProgress || stopping, token, sessionGeneration.current())) {
+                    SessionGatePolicy.CommitDecision.COMMIT -> Unit
+                    SessionGatePolicy.CommitDecision.DISCARD_STOPPING ->
+                        throw SessionSupersededException("reload commit discarded: service stopping (source=$source, generation=$token)")
+                    SessionGatePolicy.CommitDecision.DISCARD_SUPERSEDED ->
+                        throw SessionSupersededException("reload commit discarded: stale generation=$token current=${sessionGeneration.current()} (source=$source)")
+                }
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
                 currentMeta = meta
                 currentSettings = settings
                 currentConfigHash = hash
+                // 23：服务确认 applied hash/generation；VM 只认这个回写值。
+                ServiceState.appliedConfigHash.value = hash
+                ServiceState.appliedGeneration.value = token
+                commitSessionSettings(settings)
                 ServiceState.status.value = ConnectionStatus.STARTED
                 ServiceState.startedAt.value = System.currentTimeMillis()
                 ServiceState.error.value = null
@@ -1137,9 +1393,16 @@ class YuyVpnService : VpnService(), EngineHost {
                     ServiceState.LEVEL_INFO,
                     "${EngineRegistry.displayName(meta.engine)} reload finished: source=$source, tunnel=(${tunnelNameNow()})",
                 )
-                if (source == SOURCE_IPV6_AUTO_FOLLOW) ipv6AutoFollowPolicy.onReloadSucceeded()
+                if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) ipv6AutoFollowPolicy.onReloadSucceeded()
                 signalRestoreStarted()
             } catch (t: Throwable) {
+                if (t is SessionSupersededException) {
+                    serviceLog(ServiceState.LEVEL_WARN, t.message ?: "reload superseded before commit")
+                    ServiceState.status.value = ConnectionStatus.STOPPED
+                    ServiceState.appliedConfigHash.value = ""
+                    ServiceState.appliedGeneration.value = 0L
+                    return
+                }
                 Log.e(TAG, "reload failed", t)
                 serviceLog(
                     ServiceState.LEVEL_WARN,
@@ -1171,7 +1434,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 由 onEngineFailure 走守卫/现有 TUN 阻断（NORMAL_FAILURE/BLOCKED_BY_GUARD 会再复位）。
                 deferTunCloseForFailure = EngineSwitchGuardPolicy.deferredTunCloseAfterReload(reloadDefer, restored)
                 if (restored) {
-                    rollbackNotificationModeSettings(source, rollback)
+                    rollbackNotificationModeSettings(source, rollback, settings)
                     if (alreadyRestored) {
                         serviceLog(ServiceState.LEVEL_INFO, "${EngineRegistry.displayName(meta.engine)} reload rejected without second reload (old session kept)")
                     }
@@ -1184,7 +1447,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     ServiceState.status.value = ConnectionStatus.STARTED
                     ServiceState.error.value = buildString {
                         append(
-                            if (source == SOURCE_IPV6_AUTO_FOLLOW) {
+                            if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) {
                                 "IPv6 自动跟随重载失败，已恢复上一个配置：$message"
                             } else {
                                 "新配置启动失败，已恢复上一个配置：$message"
@@ -1195,14 +1458,16 @@ class YuyVpnService : VpnService(), EngineHost {
                     notifyStatusNow()
                     signalRestoreStarted()
                 } else {
-                    rollbackNotificationModeSettings(source, rollback)
+                    rollbackNotificationModeSettings(source, rollback, settings)
                     // 失败时清空 hash，确保修复后同样的新配置可以重试；无法恢复则明确失败并清理。
                     currentConfigHash = ""
+                    ServiceState.appliedConfigHash.value = ""
+                    ServiceState.appliedGeneration.value = 0L
                     // 磁盘已回滚旧会话：按旧会话模式评估防护，避免把旧 VPN TUN 当普通失败关闭。
                     currentSettings = oldSettings
                     currentConfig = oldConfig
                     currentMeta = oldMeta
-                    val failurePrefix = if (source == SOURCE_IPV6_AUTO_FOLLOW) "IPv6 自动跟随重载失败" else "新配置启动失败"
+                    val failurePrefix = if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) "IPv6 自动跟随重载失败" else "新配置启动失败"
                     val failureHead = if (missingTunAfterRestore) {
                         "$failurePrefix，旧配置已恢复但未建立 VPN TUN：$message"
                     } else {
@@ -1269,6 +1534,7 @@ class YuyVpnService : VpnService(), EngineHost {
         ipv6AutoFollowPolicy.reset()
         reloadDebounceJob?.cancel()
         reloadDebounceJob = null
+        pendingReloadRequest = null
         stopEngineInternal()
         currentConfigHash = ""
         currentMeta = ActiveMeta.LEGACY
@@ -1380,9 +1646,13 @@ class YuyVpnService : VpnService(), EngineHost {
         stopSelf()
     }
 
-    private suspend fun stopEverything(stopSelf: Boolean) {
+    private suspend fun stopEverything(stopSelf: Boolean, userStop: Boolean = false) {
         if (stopping && !stopSelf) return
+        // 22：停止先递增 session generation，使所有已入队的 start/reload 失效（不得停止后复活）。
+        stopInProgress = true
+        sessionGeneration.next()
         stopping = true
+        pendingReloadRequest = null
         deferTunCloseForFailure = false
         guardTakeoverInProgress = false
         trafficSplitTracker.reset()
@@ -1395,8 +1665,9 @@ class YuyVpnService : VpnService(), EngineHost {
         ServiceState.connectedGroupName.value = ""
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         foregroundStarted = false
-        // 用户主动停止是唯一允许恢复直连的路径之一：同时强制停止守卫 VPN，避免守卫 TUN 残留继续阻断。
-        if (stopSelf) runCatching { GuardVpnService.stop(applicationContext) }
+        // 26：只有用户主动停止（userStop）才允许停守卫 VPN；普通状态清理/内核请求停止绝不停守卫。
+        if (userStop) runCatching { GuardVpnService.stop(applicationContext) }
+        stopInProgress = false
         if (stopSelf) stopSelf()
     }
 
@@ -1430,10 +1701,11 @@ class YuyVpnService : VpnService(), EngineHost {
             }
             is EngineEvent.Failed -> {
                 serviceLog(ServiceState.LEVEL_ERROR, "engine failed: ${LogRedactor.redact(event.message)}")
-                if (event.fatal) ioScope.launch { onEngineFailure(event.message) }
+                // 22：onEngineFailure 走同一 sessionMutex 队列，和 start/reload/stop 串行。
+                if (event.fatal) ioScope.launch { sessionMutex.withLock { onEngineFailure(event.message) } }
             }
             EngineEvent.StopRequested -> {
-                if (!stopping) ioScope.launch { stopEverything(stopSelf = true) }
+                if (!stopping) ioScope.launch { sessionMutex.withLock { stopEverything(stopSelf = true) } }
             }
             EngineEvent.ReloadRequested -> {
                 if (!stopping) ioScope.launch { requestReload(source = "serviceReload") }
@@ -1445,6 +1717,15 @@ class YuyVpnService : VpnService(), EngineHost {
     // ===================== 通知/错误文案 =====================
 
     private fun postFailureNotification(message: String) {
+        // 1.0.16 投递前查权限 + 渠道：通知不可达时明确写 WARN（不静默丢失），也不误报已投递。
+        if (!YuyNotifications.notificationsEnabled(this)) {
+            serviceLog(
+                ServiceState.LEVEL_WARN,
+                "failure notification not shown (notifications disabled/channel blocked): " +
+                    LogRedactor.redact(message).take(160),
+            )
+            return
+        }
         runCatching {
             val contentIntent = PendingIntent.getActivity(
                 this,
@@ -1459,22 +1740,24 @@ class YuyVpnService : VpnService(), EngineHost {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
+            // 1.0.16 失败通知文案统一由 YuyNotifications 生成（本地化标题/按钮/脱敏文案，可单测）。
+            val content = YuyNotifications.buildFailureNotificationContent(message, isChinese)
             val publicNotification = NotificationCompat.Builder(this, YuyNotifications.CHANNEL_MISC)
                 .setSmallIcon(R.drawable.ic_stat_yuy)
                 .setContentTitle("YUY-Box")
-                .setContentText(if (isChinese) "连接失败（解锁查看详情）" else "Connection failed (unlock for details)")
+                .setContentText(content.publicText)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .build()
             val notification = NotificationCompat.Builder(this, YuyNotifications.CHANNEL_MISC)
                 .setSmallIcon(R.drawable.ic_stat_yuy)
-                .setContentTitle("YUY-Box")
-                .setContentText(message.take(180))
-                .setStyle(NotificationCompat.BigTextStyle().bigText(message.take(800)))
+                .setContentTitle(content.title)
+                .setContentText(content.text.take(180))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(content.text))
                 .setAutoCancel(true)
                 .setContentIntent(contentIntent)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setPublicVersion(publicNotification)
-                .addAction(0, "重试连接", retryIntent)
+                .addAction(0, content.retryLabel, retryIntent)
                 .build()
             notificationManager.notify(FAILURE_NOTIFICATION_ID, notification)
         }
@@ -1482,170 +1765,270 @@ class YuyVpnService : VpnService(), EngineHost {
 
     // ===================== 节点健康检查 / 自动故障转移（1.0.15 #1） =====================
 
-    private data class HealthSwitchResult(
+    /** 1.0.16 一次探活的结果：outcome + 结构化错误码（归因不只看文案）。 */
+    private data class HealthProbeResult(
+        val outcome: HealthProbeOutcome,
+        val code: HealthProbeErrorCode? = null,
+    )
+
+    /** 1.0.16 一次切换尝试的终态（成功/回滚/失败/放弃）。 */
+    private data class HealthSwitchAttempt(
         val switched: Boolean,
         val error: String? = null,
-        val reloadRequested: Boolean = false,
-        /** 1.0.15 #6：内核已选新节点但无旧选中 tag 可回滚（设置与内核不一致）。 */
         val rollbackUnavailable: Boolean = false,
+        val reloadOutcome: NodeHealthPolicy.FailoverReloadOutcome? = null,
+        val aborted: Boolean = false,
     )
+
+    /** 1.0.16 锁外预先准备的切换计划（build/规则集下载都在锁外完成）。 */
+    private sealed interface HealthSwitchPlan {
+        data class Selector(
+            val group: ProxyGroup,
+            val groupTag: String,
+            val candidateTag: String,
+            val previousTag: String?,
+            /** selectOutbound 失败/落盘失败时回退 reload 的预构建结果（锁外已构建）。 */
+            val reloadFallback: ConnectionManager.BuildOutcome.Success? = null,
+        ) : HealthSwitchPlan
+
+        data class Reload(val outcome: ConnectionManager.BuildOutcome.Success) : HealthSwitchPlan
+
+        data class Rejected(val error: String) : HealthSwitchPlan
+    }
+
+    private sealed interface CandidateBuild {
+        data class Ready(val outcome: ConnectionManager.BuildOutcome.Success) : CandidateBuild
+        data class Failed(val error: String) : CandidateBuild
+    }
+
+    /** 1.0.16 健康检查循环的跨轮状态（每次服务实例只建一份）。 */
+    private class NodeHealthLoopState {
+        val tracker = NodeHealthTracker()
+        val guard = NodeHealthFailoverGuard()
+        val failedProfiles = FailedProfileRegistry()
+        val skipBreaker = HealthSkipBreaker()
+        var lastCurrentId: String? = null
+        var lastScopeNote: String = ""
+
+        fun resetCurrent() {
+            tracker.reset()
+            failedProfiles.clear()
+            skipBreaker.reset()
+            lastCurrentId = null
+        }
+    }
+
+    /** 1.0.16 健康循环绑服务生命周期：同一服务实例只跑一条循环（重建不双循环）。 */
+    private fun ensureNodeHealthLoop() {
+        if (nodeHealthLoopJob?.isActive == true) return
+        nodeHealthLoopJob = ioScope.launch { runNodeHealthLoop() }
+    }
 
     /**
      * 单节点周期 URL 探活循环。仅在服务 STARTED 时工作；关闭开关后挂起等待重新开启（不轮询）。
      * 每轮重新读取设置（间隔可调、息屏拉长）与节点/分组快照；连续失败 3 次触发一次故障转移。
+     * 1.0.16：每轮整体 try/catch（异常不让循环永久退出），状态/冷却/失败节点过期由 [NodeHealthLoopState] 持有。
      */
     private suspend fun runNodeHealthLoop() {
         val app = application as YuyBoxApp
-        val tracker = NodeHealthTracker()
-        val failoverGuard = NodeHealthFailoverGuard()
-        val failedProfileIds = LinkedHashSet<String>()
-        var lastCurrentId: String? = null
+        val state = NodeHealthLoopState()
         while (currentCoroutineContext().isActive) {
-            if (ServiceState.status.value != ConnectionStatus.STARTED) {
-                tracker.reset()
-                // reload 会短暂进入 STARTING：保持冷却，避免自动切换后立刻被 A/B 振荡绕过。
-                if (ServiceState.status.value != ConnectionStatus.STARTING) failoverGuard.reset()
-                failedProfileIds.clear()
-                lastCurrentId = null
-                // 未连接时挂起等待，不做周期唤醒。
-                ServiceState.status.first { it == ConnectionStatus.STARTED }
-                continue
-            }
-            if (currentEngine == null) {
-                // 状态与引擎换代瞬间不一致：短暂退避，避免紧循环。
-                tracker.reset()
-                failoverGuard.reset()
-                failedProfileIds.clear()
-                lastCurrentId = null
-                delay(HEALTH_IDLE_POLL_MS)
-                continue
-            }
-            val settings = runCatching { app.settingsRepository.current() }.getOrNull()
-            if (settings == null) {
-                delay(HEALTH_IDLE_POLL_MS)
-                continue
-            }
-            if (!settings.nodeHealthCheckEnabled) {
-                tracker.reset()
-                failoverGuard.reset()
-                failedProfileIds.clear()
-                lastCurrentId = null
-                // 开关关闭期间挂起，重新开启后恢复（不轮询、不通知）。
-                app.settingsRepository.settings.first { it.nodeHealthCheckEnabled }
-                continue
-            }
-            val interactive = runCatching { powerManager.isInteractive }.getOrDefault(true)
-            val intervalMs = NodeHealthPolicy.probeIntervalMs(settings.nodeHealthCheckIntervalSeconds, interactive)
-            val profiles = runCatching { app.repository.snapshotProfiles() }.getOrElse { emptyList() }
-            val groups = runCatching { app.repository.snapshotGroups() }.getOrElse { emptyList() }
-            if (!NodeHealthPolicy.isEnabled(true, settings.selectedProfileId, profiles, groups, settings.routeMode)) {
-                // CHAIN / URL_TEST 组由内核自动挑选节点（或链专门管理），不重复接管。
-                tracker.reset()
-                failoverGuard.reset()
-                failedProfileIds.clear()
-                lastCurrentId = null
-                delay(intervalMs)
-                continue
-            }
-            val current = NodeHealthPolicy.currentProfile(
-                selectedId = settings.selectedProfileId,
-                profiles = profiles,
-                groups = groups,
-                groupTags = ServiceState.groupTags.value,
-                groupStates = ServiceState.groups.value,
-                tagProfiles = ServiceState.tagProfiles.value,
-            )
-            if (current == null) {
-                tracker.reset()
-                lastCurrentId = null
-                delay(intervalMs)
-                continue
-            }
-            if (current.id != lastCurrentId) {
-                tracker.reset()
-                lastCurrentId = current.id
-            }
-            val engine = ServiceState.engine.value
-            val probeTag = if (engine == KernelEngine.XRAY) {
-                // Xray 只能测当前链路（应用层 HEAD），必须传实际 finalTag。
-                currentMeta.finalTag.takeIf { it.isNotBlank() && it != "direct" }
-            } else {
-                ServiceState.profileTags.value[current.id]
-            }
-            // 1.0.15 #6 探活失败归因：无网络/底层无网络/本地入站不可用/VPN 未连接/被跳过等
-            // 均不算节点死，不进入失败计数；只有环境正常且 URL 探活真失败/超时才计次。
-            val localInboundAvailable = settings.localMixedEnabled && settings.localSocksPort in 1..65535
-            val hasUnderlyingNetwork = runCatching { pickUnderlyingNetwork() != null }.getOrDefault(false)
-            val skipAttribution = NodeHealthPolicy.probePrecheck(
-                serviceStarted = ServiceState.status.value == ConnectionStatus.STARTED,
-                vpnMode = settings.serviceMode == ServiceMode.VPN,
-                vpnTunActive = tunPfd != null,
-                hasUnderlyingNetwork = hasUnderlyingNetwork,
-                engine = engine,
-                localInboundAvailable = localInboundAvailable,
-                probeTag = probeTag,
-            )
-            if (skipAttribution != null) {
+            try {
+                runNodeHealthRound(app, state)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                // 单轮异常（读设置/快照/探活抛错）只记 WARN，不终止整个健康循环。
                 serviceLog(
-                    ServiceState.LEVEL_INFO,
-                    "health: probe skipped (${skipAttribution.name.lowercase()}) node='${current.name}', not counted as node failure",
-                )
-                delay(intervalMs)
-                continue
-            }
-            val outcome = probeNodeHealth(settings, probeTag.orEmpty())
-            if (ServiceState.status.value != ConnectionStatus.STARTED || currentEngine == null) {
-                // 探测期间连接已停止/重载：本轮结果作废，不累计失败。
-                tracker.reset()
-                delay(intervalMs)
-                continue
-            }
-            when (val decision = tracker.onProbe(outcome)) {
-                is NodeHealthDecision.Healthy -> {
-                    failedProfileIds.clear()
-                    failoverGuard.resetNoCandidate()
-                }
-                is NodeHealthDecision.FailureCounted -> serviceLog(
                     ServiceState.LEVEL_WARN,
-                    "health: node '${current.name}' URL probe failed (${decision.consecutiveFailures}/$HEALTH_FAILURE_THRESHOLD)",
+                    "health: round failed: ${t.javaClass.simpleName}: ${LogRedactor.redact(t.message.orEmpty()).take(160)}",
                 )
-                is NodeHealthDecision.Skipped -> serviceLog(
-                    ServiceState.LEVEL_INFO,
-                    "health: node '${current.name}' probe skipped by environment, failure count not changed",
-                )
-                is NodeHealthDecision.Failover -> {
-                    failedProfileIds += current.id
-                    val remainingMs = failoverGuard.cooldownRemainingMs(settings.nodeHealthCheckCooldownSeconds)
-                    if (remainingMs > 0L) {
-                        // 1.0.15 #6 冷却熔断：刚切换过，冷却期内不再切换，防 A/B 振荡与通知刷屏。
-                        val remainingSec = ((remainingMs + 999) / 1000).toInt()
-                        serviceLog(
-                            ServiceState.LEVEL_WARN,
-                            "health: failover suppressed by cooldown (${remainingSec}s remaining, configured ${settings.nodeHealthCheckCooldownSeconds}s)",
+                state.tracker.reset()
+                delay(HEALTH_IDLE_POLL_MS)
+            }
+        }
+    }
+
+    /** 1.0.16 健康检查单轮（结束时 delay 到下一轮；未连接/开关关闭时挂起等待）。 */
+    private suspend fun runNodeHealthRound(app: YuyBoxApp, state: NodeHealthLoopState) {
+        val tracker = state.tracker
+        val failoverGuard = state.guard
+        val failedProfiles = state.failedProfiles
+        failedProfiles.expire()
+        if (ServiceState.status.value != ConnectionStatus.STARTED) {
+            tracker.reset()
+            // reload 会短暂进入 STARTING：保持冷却，避免自动切换后立刻被 A/B 振荡绕过。
+            if (ServiceState.status.value != ConnectionStatus.STARTING) failoverGuard.reset()
+            failedProfiles.clear()
+            state.lastCurrentId = null
+            // 未连接时挂起等待，不做周期唤醒。
+            ServiceState.status.first { it == ConnectionStatus.STARTED }
+            return
+        }
+        if (currentEngine == null) {
+            // 状态与引擎换代瞬间不一致：短暂退避，避免紧循环。
+            state.resetCurrent()
+            failoverGuard.reset()
+            delay(HEALTH_IDLE_POLL_MS)
+            return
+        }
+        val settings = runCatching { app.settingsRepository.current() }.getOrNull()
+        if (settings == null) {
+            delay(HEALTH_IDLE_POLL_MS)
+            return
+        }
+        if (!settings.nodeHealthCheckEnabled) {
+            state.resetCurrent()
+            failoverGuard.reset()
+            // 开关关闭期间挂起，重新开启后恢复（不轮询、不通知）。
+            app.settingsRepository.settings.first { it.nodeHealthCheckEnabled }
+            return
+        }
+        val interactive = runCatching { powerManager.isInteractive }.getOrDefault(true)
+        val intervalMs = NodeHealthPolicy.probeIntervalMs(settings.nodeHealthCheckIntervalSeconds, interactive)
+        val profiles = runCatching { app.repository.snapshotProfiles() }.getOrElse { emptyList() }
+        val groups = runCatching { app.repository.snapshotGroups() }.getOrElse { emptyList() }
+        if (!NodeHealthPolicy.isEnabled(true, settings.selectedProfileId, profiles, groups, settings.routeMode)) {
+            // CHAIN / URL_TEST 组与 detour 链由内核自动挑选节点（或链专门管理），不重复接管。
+            state.resetCurrent()
+            failoverGuard.reset()
+            delay(intervalMs)
+            return
+        }
+        val current = NodeHealthPolicy.currentProfile(
+            selectedId = settings.selectedProfileId,
+            profiles = profiles,
+            groups = groups,
+            groupTags = ServiceState.groupTags.value,
+            groupStates = ServiceState.groups.value,
+            tagProfiles = ServiceState.tagProfiles.value,
+        )
+        if (current == null) {
+            tracker.reset()
+            state.lastCurrentId = null
+            delay(intervalMs)
+            return
+        }
+        if (current.id != state.lastCurrentId) {
+            tracker.reset()
+            state.lastCurrentId = current.id
+        }
+        val engine = ServiceState.engine.value
+        // 1.0.16 监控范围明示：范围变化时写一次 INFO 日志（设置页有同样说明）。
+        val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
+        val groupType = current.groupId?.let { gid -> groups.firstOrNull { it.id == gid }?.type }
+        val scopeNote = NodeHealthPolicy.monitorScopeDescription(isChinese, engine, settings.routeMode, groupType)
+        if (scopeNote != state.lastScopeNote) {
+            state.lastScopeNote = scopeNote
+            serviceLog(ServiceState.LEVEL_INFO, "health: $scopeNote")
+        }
+        val probeTag = if (engine == KernelEngine.XRAY) {
+            // Xray 只能测当前链路（应用层 HEAD），必须传实际 finalTag。
+            currentMeta.finalTag.takeIf { it.isNotBlank() && it != "direct" }
+        } else {
+            ServiceState.profileTags.value[current.id]
+        }
+        // 1.0.15 #6 探活失败归因：无网络/底层无网络/本地入站不可用/VPN 未连接/被跳过等
+        // 均不算节点死，不进入失败计数；只有环境正常且 URL 探活真失败/超时才计次。
+        // 1.0.16：底层网络还必须由系统 VALIDATED（有网但无互联网出口时不能把节点记为失败）。
+        val localInboundAvailable = settings.localMixedEnabled && settings.localSocksPort in 1..65535
+        val underlying = runCatching { pickUnderlyingNetwork() }.getOrNull()
+        val hasUnderlyingNetwork = underlying != null
+        val underlyingValidated = underlying != null && runCatching {
+            connectivity.getNetworkCapabilities(underlying)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        }.getOrDefault(false)
+        val skipAttribution = NodeHealthPolicy.probePrecheck(
+            serviceStarted = ServiceState.status.value == ConnectionStatus.STARTED,
+            vpnMode = settings.serviceMode == ServiceMode.VPN,
+            vpnTunActive = tunPfd != null,
+            hasUnderlyingNetwork = hasUnderlyingNetwork,
+            engine = engine,
+            localInboundAvailable = localInboundAvailable,
+            probeTag = probeTag,
+            underlyingNetworkValidated = underlyingValidated,
+        )
+        if (skipAttribution != null) {
+            serviceLog(
+                ServiceState.LEVEL_INFO,
+                "health: probe skipped (${skipAttribution.name.lowercase()}) node='${current.name}', not counted as node failure",
+            )
+            // 1.0.16 对照探活熔断：连续环境跳过 → 放大间隔，避免无网/未 VALIDATED 环境每轮刷探活与日志。
+            val tripped = state.skipBreaker.onSkipped()
+            delay(if (tripped) intervalMs * NodeHealthPolicy.SKIP_BREAKER_MULTIPLIER else intervalMs)
+            return
+        }
+        // 1.0.16 Xray 探活不经路由规则测直连：测速 URL 若被当前 RULE 规则判直连/阻断则跳过（不算失败）。
+        if (engine == KernelEngine.XRAY && NodeHealthPolicy.xrayProbeRouteRisk(
+                routeMode = settings.routeMode,
+                bypassCn = settings.bypassCn,
+                rules = runCatching { app.repository.snapshotRules() }.getOrElse { emptyList() },
+                testUrlHost = testUrlHost(settings.testUrl),
+            )
+        ) {
+            serviceLog(
+                ServiceState.LEVEL_INFO,
+                "health: probe skipped (${HealthProbeAttribution.XRAY_ROUTE_BYPASSED.name.lowercase()}) node='${current.name}': " +
+                    "Xray 应用层探活会命中路由规则并被判直连/阻断，测不到节点真实状态，本轮不计失败",
+            )
+            val tripped = state.skipBreaker.onSkipped()
+            delay(if (tripped) intervalMs * NodeHealthPolicy.SKIP_BREAKER_MULTIPLIER else intervalMs)
+            return
+        }
+        val probe = probeNodeHealth(settings, probeTag.orEmpty())
+        if (probe.outcome != HealthProbeOutcome.SKIPPED) state.skipBreaker.onProbed()
+        if (ServiceState.status.value != ConnectionStatus.STARTED || currentEngine == null) {
+            // 探测期间连接已停止/重载：本轮结果作废，不累计失败。
+            tracker.reset()
+            delay(intervalMs)
+            return
+        }
+        when (val decision = tracker.onProbe(probe.outcome)) {
+            is NodeHealthDecision.Healthy -> {
+                failedProfiles.clear()
+                failoverGuard.resetNoCandidate()
+            }
+            is NodeHealthDecision.FailureCounted -> serviceLog(
+                ServiceState.LEVEL_WARN,
+                "health: node '${current.name}' URL probe failed (${decision.consecutiveFailures}/$HEALTH_FAILURE_THRESHOLD)" +
+                    (probe.code?.takeIf { it != HealthProbeErrorCode.UNKNOWN }?.let { " code=${it.name}" } ?: ""),
+            )
+            is NodeHealthDecision.Skipped -> serviceLog(
+                ServiceState.LEVEL_INFO,
+                "health: node '${current.name}' probe skipped by environment, failure count not changed" +
+                    (probe.code?.let { " (code=${it.name})" } ?: ""),
+            )
+            is NodeHealthDecision.Failover -> {
+                failedProfiles.mark(current.id)
+                val remainingMs = failoverGuard.cooldownRemainingMs(settings.nodeHealthCheckCooldownSeconds)
+                if (remainingMs > 0L) {
+                    // 1.0.15 #6 冷却熔断：刚切换过，冷却期内不再切换，防 A/B 振荡与通知刷屏。
+                    val remainingSec = ((remainingMs + 999) / 1000).toInt()
+                    serviceLog(
+                        ServiceState.LEVEL_WARN,
+                        "health: failover suppressed by cooldown (${remainingSec}s remaining, configured ${settings.nodeHealthCheckCooldownSeconds}s)",
+                    )
+                    // 1.0.15 #4：冷却抑制不能再静默；限频通知用户当前冷却与剩余时间。
+                    if (failoverGuard.shouldNotifyCooldown()) {
+                        failoverGuard.onCooldownNotified()
+                        val notice = NodeHealthPolicy.cooldownNotice(
+                            isChinese,
+                            current.name,
+                            decision.consecutiveFailures,
+                            remainingSec,
+                            NodeHealthPolicy.normalizeCooldownSeconds(settings.nodeHealthCheckCooldownSeconds),
                         )
-                        // 1.0.15 #4：冷却抑制不能再静默；限频通知用户当前冷却与剩余时间。
-                        if (failoverGuard.shouldNotifyCooldown()) {
-                            failoverGuard.onCooldownNotified()
-                            val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
-                            val notice = NodeHealthPolicy.cooldownNotice(
-                                isChinese,
-                                current.name,
-                                decision.consecutiveFailures,
-                                remainingSec,
-                                NodeHealthPolicy.normalizeCooldownSeconds(settings.nodeHealthCheckCooldownSeconds),
-                            )
-                            postHealthAlertWithRetry(isChinese, notice)
-                        }
-                    } else {
-                        failoverNodeHealth(
-                            app, settings, profiles, groups, current, failedProfileIds,
-                            decision.consecutiveFailures, failoverGuard,
-                        )
+                        postHealthAlertWithRetry(isChinese, notice)
                     }
+                } else {
+                    failoverNodeHealth(
+                        app, settings, profiles, groups, current, failedProfiles,
+                        decision.consecutiveFailures, failoverGuard,
+                    )
                 }
             }
-            delay(intervalMs)
         }
+        delay(intervalMs)
     }
 
     /**
@@ -1653,53 +2036,118 @@ class YuyVpnService : VpnService(), EngineHost {
      * 不新建裸 socket、不绕过 VPN；新延迟 > 0 视为成功，0/超时视为失败。
      * 1.0.15 #6：触发错误若属于环境原因（内核未运行/未连接/本地入站不可用）返回 [HealthProbeOutcome.SKIPPED]，
      * 不算节点死；其余触发失败才算节点失败。
+     * 1.0.16：结果带请求身份（[EngineCommands.urlTestForHealth] 的 token）——手动测速/候选复测会登记新
+     * token，使在途健康探活结果作废（SKIPPED，不误判节点死亡或健康）；触发错误按结构化错误码归因。
      */
-    private suspend fun probeNodeHealth(settings: AppSettings, probeTag: String): HealthProbeOutcome {
+    private suspend fun probeNodeHealth(settings: AppSettings, probeTag: String): HealthProbeResult {
         val baseline = ServiceState.outboundDelays.value[probeTag]
-        val triggerError = EngineCommands.urlTest(probeTag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs)
+        val requestStartedAtSeconds = System.currentTimeMillis() / 1000
+        val (requestToken, triggerError) = EngineCommands.urlTestForHealth(
+            probeTag,
+            url = settings.testUrl,
+            timeoutMs = settings.testTimeoutMs,
+        )
         if (triggerError != null) {
             val skipAttribution = NodeHealthPolicy.skippedAttributionForTriggerError(triggerError)
+            val code = HealthProbeErrorCode.parse(triggerError) ?: HealthProbeErrorCode.UNKNOWN
             serviceLog(
                 if (skipAttribution == null) ServiceState.LEVEL_WARN else ServiceState.LEVEL_INFO,
-                "health: URL probe trigger failed (${skipAttribution?.name?.lowercase() ?: "node_failure"}): " +
+                "health: URL probe trigger failed (${skipAttribution?.name?.lowercase() ?: "node_failure"}, code=${code.name}): " +
                     LogRedactor.redact(triggerError).take(160),
             )
-            return if (skipAttribution == null) HealthProbeOutcome.FAILURE else HealthProbeOutcome.SKIPPED
+            return if (skipAttribution == null) {
+                HealthProbeResult(HealthProbeOutcome.FAILURE, code)
+            } else {
+                HealthProbeResult(HealthProbeOutcome.SKIPPED, code)
+            }
         }
         val waitMs = settings.testTimeoutMs.coerceIn(500, 30_000).toLong() + HEALTH_PROBE_GRACE_MS
         val updated = withTimeoutOrNull(waitMs) {
             ServiceState.outboundDelays.first { delays ->
-                val current = delays[probeTag]
-                current != null && (
-                    baseline == null ||
-                        current.timeSeconds != baseline.timeSeconds ||
-                        current.delayMs != baseline.delayMs
+                val current = delays[probeTag] ?: return@first false
+                // 1.0.16 请求身份：只有仍是本次请求（未被手动测速/候选复测抢占）且晚于发起时间的延迟才算数。
+                if (!NodeHealthPolicy.healthProbeResultAccepted(
+                        requestToken = requestToken,
+                        latestTokenForTag = EngineCommands.latestUrlTestRequest(probeTag),
+                        delayTimeSeconds = current.timeSeconds,
+                        requestStartedAtSeconds = requestStartedAtSeconds,
                     )
+                ) {
+                    return@first false
+                }
+                baseline == null ||
+                    current.timeSeconds != baseline.timeSeconds ||
+                    current.delayMs != baseline.delayMs
             }[probeTag]
         }
         return when {
             updated == null -> {
-                serviceLog(ServiceState.LEVEL_WARN, "health: URL probe timed out waiting for result")
-                HealthProbeOutcome.FAILURE
+                if (EngineCommands.latestUrlTestRequest(probeTag) != requestToken) {
+                    serviceLog(
+                        ServiceState.LEVEL_INFO,
+                        "health: probe result superseded by a newer URL test (manual/candidate), not counted",
+                    )
+                    HealthProbeResult(HealthProbeOutcome.SKIPPED, HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED)
+                } else {
+                    serviceLog(ServiceState.LEVEL_WARN, "health: URL probe timed out waiting for result")
+                    HealthProbeResult(HealthProbeOutcome.FAILURE)
+                }
             }
-            updated.delayMs > 0 -> HealthProbeOutcome.SUCCESS
-            else -> HealthProbeOutcome.FAILURE
+            updated.delayMs > 0 -> HealthProbeResult(HealthProbeOutcome.SUCCESS)
+            else -> HealthProbeResult(HealthProbeOutcome.FAILURE)
         }
     }
 
-    /** 连续失败达到阈值：选同订阅/分组内延迟最低且可用的候选并切换；无候选/失败明确通知且保持旧连接。 */
+    /** 1.0.16 切换后立即验证：对新节点触发一次 URL 探活并等待结果（在 sessionMutex 锁外执行）。 */
+    private suspend fun verifySwitchedCandidate(
+        app: YuyBoxApp,
+        settings: AppSettings,
+        candidate: ProxyProfile,
+    ): HealthProbeOutcome {
+        val engine = ServiceState.engine.value
+        val tag = if (engine == KernelEngine.XRAY) {
+            currentMeta.finalTag.takeIf { it.isNotBlank() && it != "direct" }
+        } else {
+            ServiceState.profileTags.value[candidate.id] ?: currentMeta.profileTags[candidate.id]
+        }
+        if (tag.isNullOrBlank()) return HealthProbeOutcome.SKIPPED
+        if (engine == KernelEngine.XRAY && NodeHealthPolicy.xrayProbeRouteRisk(
+                routeMode = settings.routeMode,
+                bypassCn = settings.bypassCn,
+                rules = runCatching { app.repository.snapshotRules() }.getOrElse { emptyList() },
+                testUrlHost = testUrlHost(settings.testUrl),
+            )
+        ) {
+            return HealthProbeOutcome.SKIPPED
+        }
+        return probeNodeHealth(settings, tag).outcome
+    }
+
+    /** 从设置里的测速 URL 取 host（供 Xray 探活路由风险判定；解析失败回退字符串切分）。 */
+    private fun testUrlHost(url: String): String = runCatching {
+        java.net.URI(url.trim()).host.orEmpty()
+    }.getOrElse {
+        url.trim().substringAfter("://").substringBefore('/').substringBefore(':')
+    }
+
+    /**
+     * 连续失败达到阈值：按延迟升序取 top-N 候选依次尝试（top-N 复测依次试）；每次切换后立即复测；
+     * 只有拿到 reload/select 的终态（成功 / 已回滚旧节点 / 失败）之后才通知与进冷却。
+     * 1.0.16：sessionMutex 锁内只做提交点——build/规则集下载/延迟等待/通知都在锁外。
+     */
     private suspend fun failoverNodeHealth(
         app: YuyBoxApp,
         settings: AppSettings,
         profiles: List<ProxyProfile>,
         groups: List<ProxyGroup>,
         current: ProxyProfile,
-        failedProfileIds: Set<String>,
+        failedProfiles: FailedProfileRegistry,
         failures: Int,
         failoverGuard: NodeHealthFailoverGuard,
     ) {
         val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
-        val candidates = NodeHealthPolicy.candidates(profiles, current, groups, failedProfileIds)
+        val failedIds = failedProfiles.snapshot()
+        val candidates = NodeHealthPolicy.candidates(profiles, current, groups, failedIds)
         // 1.0.15 #6 异内核候选默认不自动切内核：只保留与当前运行内核一致的候选。
         val sameEngineCandidates = NodeHealthPolicy.engineCompatibleCandidates(
             candidates = candidates,
@@ -1719,8 +2167,9 @@ class YuyVpnService : VpnService(), EngineHost {
         } else {
             known
         }
-        val candidate = NodeHealthPolicy.selectLowestLatency(sameEngineCandidates, latencies)
-        if (candidate == null) {
+        // 1.0.16 top-N 复测依次试：只取延迟升序前 MAX_FAILOVER_ATTEMPTS 个候选，失败依次试下一个。
+        val order = NodeHealthPolicy.failoverAttemptOrder(sameEngineCandidates, latencies)
+        if (order.isEmpty()) {
             val message = NodeHealthPolicy.noCandidateNotice(isChinese, current.name, failures, engineSkipped)
             // 1.0.15 #6 连续无候选通知限频：首次立即通知，之后按间隔最多一次，不刷屏。
             if (failoverGuard.shouldNotifyNoCandidate()) {
@@ -1732,85 +2181,146 @@ class YuyVpnService : VpnService(), EngineHost {
             }
             return
         }
-        failoverGuard.resetNoCandidate()
-        sessionMutex.withLock {
-            if (ServiceState.status.value != ConnectionStatus.STARTED || currentEngine == null) {
-                serviceLog(ServiceState.LEVEL_WARN, "health: skip failover, service is no longer STARTED")
-                return@withLock
-            }
-            // 探活/选候选期间用户可能已手动切节点：锁内重新核对，绝不覆盖用户的更新选择。
-            val latestSettings = runCatching { app.settingsRepository.current() }.getOrNull()
-            if (latestSettings == null) {
-                val message = NodeHealthPolicy.switchFailedNotice(
-                    isChinese, current.name, candidate.name, failures, "读取设置失败，已放弃切换",
-                )
-                serviceLog(ServiceState.LEVEL_WARN, "health: $message")
-                postHealthAlertWithRetry(isChinese, message)
-                return@withLock
-            }
-            if (!latestSettings.nodeHealthCheckEnabled) {
-                serviceLog(ServiceState.LEVEL_INFO, "health: disabled during probe, skip failover")
-                return@withLock
-            }
-            val latestProfiles = runCatching { app.repository.snapshotProfiles() }.getOrElse { profiles }
-            val latestGroups = runCatching { app.repository.snapshotGroups() }.getOrElse { groups }
-            val latestCurrent = NodeHealthPolicy.currentProfile(
-                selectedId = latestSettings.selectedProfileId,
-                profiles = latestProfiles,
-                groups = latestGroups,
-                groupTags = ServiceState.groupTags.value,
-                groupStates = ServiceState.groups.value,
-                tagProfiles = ServiceState.tagProfiles.value,
-            )
-            val latestCandidate = latestProfiles.firstOrNull { it.id == candidate.id && it.usable }
-            if (latestCandidate == null || latestCurrent?.id != current.id ||
-                !NodeHealthPolicy.isEnabled(
-                    true, latestSettings.selectedProfileId, latestProfiles, latestGroups, latestSettings.routeMode,
-                ) ||
-                latestSettings.selectedProfileId != settings.selectedProfileId
-            ) {
-                val message = NodeHealthPolicy.switchFailedNotice(
-                    isChinese, current.name, candidate.name, failures, "节点或选中设置已变化，已放弃切换",
-                )
-                serviceLog(ServiceState.LEVEL_WARN, "health: $message")
-                postHealthAlertWithRetry(isChinese, message)
-                return@withLock
-            }
-            val result = switchToHealthCandidate(app, latestSettings, latestGroups, latestCandidate)
-            if (result.switched) {
-                // 切换成功（含已发起 reload）即进入冷却期；冷却期内不再自动切换。
-                failoverGuard.onSwitched()
-                failoverGuard.resetNoCandidate()
-            } else {
-                // 1.0.15 #4：切换失败也进入冷却，避免每个探活周期反复尝试/刷通知。
-                failoverGuard.onSwitched()
-            }
-            val message = when {
-                result.switched && result.error != null && result.rollbackUnavailable ->
-                    NodeHealthPolicy.switchRollbackUnavailableNotice(
-                        isChinese, current.name, latestCandidate.name, failures, result.error,
-                    )
-                result.switched && result.error != null -> if (isChinese) {
-                    "当前节点「${current.name}」连续 $failures 次 URL 探活失败；已切换组内节点「${latestCandidate.name}」，" +
-                        "但保存选中节点失败且回滚失败（${result.error}）：内核当前实际使用新节点，重启/重载后可能回退。"
-                } else {
-                    "Current node \"${current.name}\" failed $failures health checks; switched to \"${latestCandidate.name}\" in the group, " +
-                        "but persisting the selection failed and rollback also failed (${result.error}); the kernel now uses the new node while settings may revert after restart."
-                }
-                !result.switched -> NodeHealthPolicy.switchFailedNotice(
-                    isChinese, current.name, latestCandidate.name, failures, result.error.orEmpty(),
-                )
-                result.reloadRequested -> NodeHealthPolicy.switchRequestedNotice(
-                    isChinese, current.name, latestCandidate.name, failures,
-                )
-                else -> NodeHealthPolicy.switchNotice(isChinese, current.name, latestCandidate.name, failures)
-            }
+        // 1.0.16 冷却不可绕过：进入切换前原子检查并占位（冷却期内不切换、不通知）。
+        val cooldownSeconds = NodeHealthPolicy.normalizeCooldownSeconds(settings.nodeHealthCheckCooldownSeconds)
+        if (!failoverGuard.tryBeginSwitch(cooldownSeconds)) {
             serviceLog(
-                if (result.switched && result.error == null) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN,
-                "health: $message",
+                ServiceState.LEVEL_WARN,
+                "health: failover skipped, cooldown still active (${failoverGuard.cooldownRemainingMs(cooldownSeconds)}ms remaining)",
             )
-            postHealthAlertWithRetry(isChinese, message)
+            return
         }
+        failoverGuard.resetNoCandidate()
+
+        var attempted = 0
+        var success = false
+        var verified = false
+        var successName = ""
+        var lastError: String? = null
+        var lastTargetName = order.first().name
+        var lastReloadOutcome: NodeHealthPolicy.FailoverReloadOutcome? = null
+        var lastRollbackUnavailable = false
+        var postVerifyFailed: String? = null
+        // top-N 依次试期间当前节点/选中设置会随每次成功切换变化：提交点按最新期望值重验。
+        var expectedSelected = settings.selectedProfileId
+        var expectedCurrentId = current.id
+
+        for (candidate in order) {
+            if (attempted >= NodeHealthPolicy.MAX_FAILOVER_ATTEMPTS) break
+            attempted += 1
+            lastTargetName = candidate.name
+            // 1) 锁外准备：构建候选配置（可能触发规则集下载/内核校验，耗时操作不得持 sessionMutex）。
+            val plan = prepareHealthSwitch(app, settings, groups, candidate)
+            if (plan is HealthSwitchPlan.Rejected) {
+                lastError = plan.error
+                failedProfiles.mark(candidate.id)
+                continue
+            }
+            // 2) 锁内只做提交点：重验状态/设置/当前节点未变 → selectOutbound/落盘/reload 终态确认。
+            val attempt = sessionMutex.withLock {
+                commitHealthSwitch(app, expectedCurrentId, candidate, plan, expectedSelected)
+            }
+            lastReloadOutcome = attempt.reloadOutcome
+            lastRollbackUnavailable = attempt.rollbackUnavailable
+            if (attempt.aborted) {
+                lastError = attempt.error ?: "已放弃切换"
+                serviceLog(ServiceState.LEVEL_WARN, "health: failover aborted: $lastError")
+                break
+            }
+            if (!attempt.switched) {
+                lastError = attempt.error
+                failedProfiles.mark(candidate.id)
+                if (lastReloadOutcome == NodeHealthPolicy.FailoverReloadOutcome.ROLLED_BACK ||
+                    lastReloadOutcome == NodeHealthPolicy.FailoverReloadOutcome.FAILED
+                ) {
+                    // reload 未生效（已回滚或失败）：不再试其它候选，直接按终态通知。
+                    break
+                }
+                continue
+            }
+            if (attempt.error != null) {
+                // 已切到新节点但落盘/回滚异常：按 1.0.15 语义作为“已切换 + 异常”终态。
+                success = true
+                successName = candidate.name
+                lastError = attempt.error
+                break
+            }
+            // 3) 切换后立即验证（锁外，包含等待延迟事件）。
+            val verification = NodeHealthPolicy.verificationFor(verifySwitchedCandidate(app, settings, candidate))
+            expectedSelected = candidate.id
+            expectedCurrentId = candidate.id
+            when (verification) {
+                NodeHealthPolicy.FailoverVerification.VERIFIED -> {
+                    success = true
+                    verified = true
+                    successName = candidate.name
+                    lastError = null
+                    postVerifyFailed = null
+                }
+                NodeHealthPolicy.FailoverVerification.UNVERIFIED -> {
+                    success = true
+                    verified = false
+                    successName = candidate.name
+                }
+                NodeHealthPolicy.FailoverVerification.FAILED -> {
+                    postVerifyFailed = "新节点「${candidate.name}」切换后立即探活失败"
+                    lastError = postVerifyFailed
+                    lastReloadOutcome = NodeHealthPolicy.FailoverReloadOutcome.APPLIED
+                    failedProfiles.mark(candidate.id)
+                    serviceLog(
+                        ServiceState.LEVEL_WARN,
+                        "health: candidate '${candidate.name}' failed immediate verification after switch",
+                    )
+                    if (NodeHealthPolicy.shouldTryNextCandidate(verification, attempted)) continue
+                    // top-N 用尽：新节点已生效但未通过复测，按失败终态通知。
+                    break
+                }
+            }
+            break
+        }
+
+        // 4) 终态确认后才进冷却与通知（成功/回滚/失败都必须先有终态）。
+        failoverGuard.onSwitched()
+        if (success) failoverGuard.resetNoCandidate()
+        val message: String = when {
+            success && successName.isNotEmpty() && lastError == null ->
+                (if (verified) {
+                    NodeHealthPolicy.switchVerifiedNotice(isChinese, current.name, successName, failures)
+                } else {
+                    NodeHealthPolicy.switchNotice(isChinese, current.name, successName, failures)
+                }) + " " + NodeHealthPolicy.longLivedConnectionsNote(isChinese)
+            success && successName.isNotEmpty() && lastRollbackUnavailable ->
+                NodeHealthPolicy.switchRollbackUnavailableNotice(
+                    isChinese, current.name, successName, failures, lastError.orEmpty(),
+                )
+            success && successName.isNotEmpty() -> if (isChinese) {
+                "当前节点「${current.name}」连续 $failures 次 URL 探活失败；已切换组内节点「$successName」，" +
+                    "但保存选中节点失败且回滚失败（${lastError.orEmpty()}）：内核当前实际使用新节点，重启/重载后可能回退。"
+            } else {
+                "Current node \"${current.name}\" failed $failures health checks; switched to \"$successName\" in the group, " +
+                    "but persisting the selection failed and rollback also failed (${lastError.orEmpty()}); the kernel now uses the new node while settings may revert after restart."
+            }
+            lastReloadOutcome == NodeHealthPolicy.FailoverReloadOutcome.ROLLED_BACK ->
+                NodeHealthPolicy.switchReloadRolledBackNotice(
+                    isChinese, current.name, lastTargetName, failures, lastError.orEmpty(),
+                )
+            lastReloadOutcome == NodeHealthPolicy.FailoverReloadOutcome.FAILED ->
+                NodeHealthPolicy.switchReloadFailedNotice(
+                    isChinese, current.name, lastTargetName, failures, lastError.orEmpty(),
+                )
+            !postVerifyFailed.isNullOrBlank() ->
+                NodeHealthPolicy.switchPostVerifyFailedNotice(
+                    isChinese, current.name, lastTargetName, failures, postVerifyFailed.orEmpty(),
+                )
+            else -> NodeHealthPolicy.switchFailedNotice(
+                isChinese, current.name, lastTargetName, failures, lastError.orEmpty(),
+            )
+        }
+        serviceLog(
+            if (success && lastError == null) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN,
+            "health: $message",
+        )
+        postHealthAlertWithRetry(isChinese, message)
     }
 
     private fun healthAlertTitle(isChinese: Boolean): String =
@@ -1819,26 +2329,44 @@ class YuyVpnService : VpnService(), EngineHost {
     /**
      * 1.0.15 #6 健康提示通知投递不静默：postHealthAlert 返回 false（通知服务缺失/notify 异常）时
      * 延迟重试一次；仍失败记录 WARN（含脱敏后的正文摘要），成功重试记录 INFO。
+     * 1.0.16 #34：系统通知权限关闭/渠道禁用时不再徒劳重试，也不误报「已投递」——
+     * 改为写入 [ServiceState.healthAlertBanner]（主页应用内横幅）并记 WARN。
      */
     private suspend fun postHealthAlertWithRetry(isChinese: Boolean, message: String) {
         val title = healthAlertTitle(isChinese)
         val delivery = YuyNotifications.deliverHealthAlert(
             post = { YuyNotifications.postHealthAlert(this@YuyVpnService, title, message) },
+            notificationsEnabled = { YuyNotifications.notificationsEnabled(this@YuyVpnService) },
         )
         when {
-            !delivery.posted -> serviceLog(
-                ServiceState.LEVEL_WARN,
-                "health: alert notification not delivered after ${delivery.attempts} attempt(s): " +
-                    LogRedactor.redact(message).take(160),
-            )
-            delivery.attempts > 1 -> serviceLog(
-                ServiceState.LEVEL_INFO,
-                "health: alert notification delivered on retry attempt ${delivery.attempts}",
-            )
+            !delivery.posted -> {
+                // 替代提示：应用内横幅（哪怕通知权限在重试期间被关掉，也绝不静默丢失）。
+                ServiceState.healthAlertBanner.value = YuyNotifications.healthAlertBannerText(title, message, isChinese)
+                val reason = if (delivery.fallback == YuyNotifications.HealthAlertFallback.IN_APP_BANNER) {
+                    "notifications disabled (fallback=in-app banner)"
+                } else {
+                    "not delivered after ${delivery.attempts} attempt(s) (fallback=in-app banner)"
+                }
+                serviceLog(
+                    ServiceState.LEVEL_WARN,
+                    "health: alert $reason: " + LogRedactor.redact(message).take(160),
+                )
+            }
+            else -> {
+                // 通知已送达：清掉此前因通知权限关闭留下的应用内横幅（避免过期提示）。
+                ServiceState.healthAlertBanner.value = null
+                if (delivery.attempts > 1) serviceLog(
+                    ServiceState.LEVEL_INFO,
+                    "health: alert notification delivered on retry attempt ${delivery.attempts}",
+                )
+            }
         }
     }
 
-    /** 候选延迟：优先取内核最新 URL 延迟（运行中事件），否则取已持久化的 URL 延迟；无正延迟的不参与。 */
+    /**
+     * 候选延迟：优先取内核最新 URL 延迟（运行中事件）；live 明确失败（<=0）时**不回退**旧正延迟。
+     * 没有 live 记录时才用持久化 URL 延迟，且必须在 [NodeHealthPolicy.CANDIDATE_LATENCY_FRESHNESS_SECONDS] 新鲜度窗口内。
+     */
     private suspend fun healthCandidateLatencies(
         app: YuyBoxApp,
         candidates: List<ProxyProfile>,
@@ -1846,11 +2374,17 @@ class YuyVpnService : VpnService(), EngineHost {
         if (candidates.isEmpty()) return emptyMap()
         val persisted = runCatching { app.repository.snapshotLatencies() }.getOrElse { emptyMap() }
         val live = ServiceState.outboundDelays.value
+        val now = System.currentTimeMillis()
         val result = LinkedHashMap<String, Int>()
         for (profile in candidates) {
             val liveDelay = ServiceState.profileTags.value[profile.id]?.let { tag -> live[tag]?.delayMs }
-            val storedDelay = persisted[profile.id]?.urlMs
-            val delay = liveDelay?.takeIf { it > 0 } ?: storedDelay?.takeIf { it > 0 }
+            val record = persisted[profile.id]
+            val storedAgeMs = record?.testedAt?.takeIf { it > 0 }?.let { (now - it).coerceAtLeast(0L) }
+            val delay = NodeHealthPolicy.candidateLatencyMs(
+                liveDelayMs = liveDelay,
+                storedDelayMs = record?.urlMs,
+                storedAgeMs = storedAgeMs,
+            )
             if (delay != null) result[profile.id] = delay
         }
         return result
@@ -1900,116 +2434,288 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     /**
-     * 切换到候选：SELECTOR 组且内核一致走现有 selectOutbound（同步），成功后把 selectedProfileId
-     * 落盘为新节点（保存失败则把组内 selectOutbound 回滚到切换前的节点，保持运行态与设置一致）；
-     * 否则（未分组/文件夹/组内切换失败回退）改 selectedProfileId 后走 ConnectionManager.build +
-     * 现有 reload 路径（含内核/守卫处理）。
-     * 1.0.15 #6：异内核候选默认不自动切内核，即使上层漏过滤也在这里直接拒绝。
-     * 任何失败都回滚选中设置并保持旧连接；reload 失败由服务现有回滚/错误通知兜底。
+     * 1.0.16 锁外准备一次候选切换计划（只读快照 + 可能的 build/规则集下载，绝不持 sessionMutex）。
+     * SELECTOR 组且内核一致：优先 selectOutbound（同步）；同时锁外预构建 reload 结果做失败回退。
+     * 其余（未分组/文件夹/组内切换失败回退）：走 ConnectionManager.build 预构建 + reload 终态确认。
+     * 1.0.15 #6：异内核候选默认不自动切内核，在此直接拒绝。
      */
-    private suspend fun switchToHealthCandidate(
+    private suspend fun prepareHealthSwitch(
         app: YuyBoxApp,
         settings: AppSettings,
         groups: List<ProxyGroup>,
         candidate: ProxyProfile,
-    ): HealthSwitchResult {
+    ): HealthSwitchPlan {
         val activeEngine = ServiceState.engine.value
         val candidateEngine = EngineSelection.forProfile(candidate, settings)
         if (candidateEngine != activeEngine) {
-            return HealthSwitchResult(
-                false,
+            return HealthSwitchPlan.Rejected(
                 "候选需要切换内核（${activeEngine.wire} → ${candidateEngine.wire}），默认不自动切换内核",
             )
         }
         val group = candidate.groupId?.let { gid -> groups.firstOrNull { it.id == gid } }
         val selector = group?.takeIf { it.type == GroupType.SELECTOR }
-        val previousSelected = settings.selectedProfileId
-        var selectorError: String? = null
         if (selector != null) {
             val groupTag = ServiceState.groupTags.value[selector.id]
             val candidateTag = ServiceState.profileTags.value[candidate.id]
             if (groupTag != null && candidateTag != null) {
                 val previousTag = ServiceState.groups.value[groupTag]?.selectedTag?.takeIf { it.isNotBlank() }
-                    ?: previousSelected?.let { ServiceState.profileTags.value[it] }
-                val error = EngineCommands.selectOutbound(groupTag, candidateTag)
-                if (error == null) {
-                    // 1.0.15 #6：引擎 selectOutbound 切组内节点后同步落盘 selectedProfileId，
-                    // 避免 UI/重启仍回旧值；保存失败则把内核组内选择回滚到切换前的节点。
-                    val saved = runCatching {
-                        app.settingsRepository.update { it.copy(selectedProfileId = candidate.id) }
-                    }
-                    if (saved.isSuccess) return HealthSwitchResult(switched = true)
-                    val saveError = LogRedactor.redact(saved.exceptionOrNull()?.message ?: "保存选中节点失败")
-                    var rollbackError: String? = null
-                    if (previousTag != null && previousTag != candidateTag) {
-                        rollbackError = EngineCommands.selectOutbound(groupTag, previousTag)?.let {
-                            LogRedactor.redact(it).take(160)
-                        }
-                        if (rollbackError == null) {
-                            serviceLog(
-                                ServiceState.LEVEL_WARN,
-                                "health: persist selectedProfileId failed, rolled back selectOutbound to previous group selection",
-                            )
-                        } else {
-                            serviceLog(
-                                ServiceState.LEVEL_WARN,
-                                "health: persist selectedProfileId failed and selectOutbound rollback failed: $rollbackError",
-                            )
-                        }
-                    } else if (previousTag == null) {
-                        serviceLog(
-                            ServiceState.LEVEL_WARN,
-                            "health: persist selectedProfileId failed and no previous selected tag to roll back; " +
-                                "kernel now selects candidate '${candidate.name}'",
-                        )
-                    }
-                    runCatching {
-                        app.settingsRepository.update { it.copy(selectedProfileId = previousSelected) }
-                    }
-                    val detail = NodeHealthPolicy.persistSelectionFailedDetail(
-                        saveError = saveError,
-                        rollbackError = rollbackError,
-                        hasPreviousTag = previousTag != null,
-                    )
-                    if (rollbackError != null) {
-                        // 1.0.15 #4：回滚失败时内核实际已切到候选节点；通知必须按真实状态报告，不能谎称“保持旧连接”。
-                        return HealthSwitchResult(switched = true, error = detail)
-                    }
-                    if (previousTag == null) {
-                        // 1.0.15 #6：无旧选中 tag 无法回滚；内核已选新节点但设置未保存，detail 已如实说明，按已切换报告。
-                        return HealthSwitchResult(switched = true, error = detail, rollbackUnavailable = true)
-                    }
-                    return HealthSwitchResult(false, detail)
-                }
-                selectorError = LogRedactor.redact(error).take(160)
-                serviceLog(ServiceState.LEVEL_WARN, "health: selectOutbound failed, falling back to reload: $selectorError")
-            } else {
-                selectorError = "分组或节点尚未参与当前配置"
+                    ?: settings.selectedProfileId?.let { ServiceState.profileTags.value[it] }
+                val fallback = (buildCandidateConfig(app, candidate) as? CandidateBuild.Ready)?.outcome
+                return HealthSwitchPlan.Selector(
+                    group = selector,
+                    groupTag = groupTag,
+                    candidateTag = candidateTag,
+                    previousTag = previousTag,
+                    reloadFallback = fallback,
+                )
             }
         }
+        return when (val build = buildCandidateConfig(app, candidate)) {
+            is CandidateBuild.Ready -> HealthSwitchPlan.Reload(build.outcome)
+            is CandidateBuild.Failed -> HealthSwitchPlan.Rejected(build.error)
+        }
+    }
+
+    /** 1.0.16 按候选节点在锁外预构建配置（不改写用户设置：selectedProfileIdOverride）。 */
+    private suspend fun buildCandidateConfig(app: YuyBoxApp, candidate: ProxyProfile): CandidateBuild =
+        when (val outcome = ConnectionManager.build(app, selectedProfileIdOverride = candidate.id)) {
+            is ConnectionManager.BuildOutcome.Success -> CandidateBuild.Ready(outcome)
+            is ConnectionManager.BuildOutcome.Failure -> CandidateBuild.Failed(
+                outcome.errors.joinToString("；") { it.message }.ifBlank { "配置校验失败" },
+            )
+        }
+
+    /**
+     * 1.0.16 锁内提交点：只做重验（设置/当前节点未变）→ selectOutbound/落盘/reload 终态确认。
+     * 任何 build/下载/等待/通知都在锁外；这里绝不 delay 或做重 IO。
+     */
+    private suspend fun commitHealthSwitch(
+        app: YuyBoxApp,
+        expectedCurrentId: String,
+        candidate: ProxyProfile,
+        plan: HealthSwitchPlan,
+        expectedSelectedId: String?,
+    ): HealthSwitchAttempt {
+        if (ServiceState.status.value != ConnectionStatus.STARTED || currentEngine == null) {
+            return HealthSwitchAttempt(false, "连接状态已变化，已放弃切换", aborted = true)
+        }
+        // 探活/选候选/构建期间用户可能已手动切节点：锁内重新核对，绝不覆盖用户的更新选择。
+        val latestSettings = runCatching { app.settingsRepository.current() }.getOrNull()
+            ?: return HealthSwitchAttempt(false, "读取设置失败，已放弃切换", aborted = true)
+        if (!latestSettings.nodeHealthCheckEnabled) {
+            serviceLog(ServiceState.LEVEL_INFO, "health: disabled during probe, skip failover")
+            return HealthSwitchAttempt(false, "健康检查已关闭，已放弃切换", aborted = true)
+        }
+        if (latestSettings.selectedProfileId != expectedSelectedId) {
+            return HealthSwitchAttempt(false, "节点或选中设置已变化，已放弃切换", aborted = true)
+        }
+        val latestProfiles = runCatching { app.repository.snapshotProfiles() }.getOrElse { emptyList() }
+        val latestGroups = runCatching { app.repository.snapshotGroups() }.getOrElse { emptyList() }
+        val latestCurrent = NodeHealthPolicy.currentProfile(
+            selectedId = latestSettings.selectedProfileId,
+            profiles = latestProfiles,
+            groups = latestGroups,
+            groupTags = ServiceState.groupTags.value,
+            groupStates = ServiceState.groups.value,
+            tagProfiles = ServiceState.tagProfiles.value,
+        )
+        val latestCandidate = latestProfiles.firstOrNull { it.id == candidate.id && it.usable }
+        if (latestCandidate == null || latestCurrent?.id != expectedCurrentId ||
+            !NodeHealthPolicy.isEnabled(
+                true, latestSettings.selectedProfileId, latestProfiles, latestGroups, latestSettings.routeMode,
+            )
+        ) {
+            return HealthSwitchAttempt(false, "节点或选中设置已变化，已放弃切换", aborted = true)
+        }
+        return when (plan) {
+            is HealthSwitchPlan.Selector -> commitSelectorSwitch(app, latestSettings, plan, latestCandidate)
+            is HealthSwitchPlan.Reload -> commitReloadSwitch(app, latestSettings, plan.outcome, latestCandidate.id)
+            is HealthSwitchPlan.Rejected -> HealthSwitchAttempt(false, plan.error)
+        }
+    }
+
+    /** 1.0.16 SELECTOR 组内切换：selectOutbound 同步成功后落盘 selectedProfileId 并同步标题/active meta。 */
+    private suspend fun commitSelectorSwitch(
+        app: YuyBoxApp,
+        settings: AppSettings,
+        plan: HealthSwitchPlan.Selector,
+        candidate: ProxyProfile,
+    ): HealthSwitchAttempt {
+        val previousSelected = settings.selectedProfileId
+        val error = EngineCommands.selectOutbound(plan.groupTag, plan.candidateTag)
+        if (error == null) {
+            // 1.0.15 #6：引擎 selectOutbound 切组内节点后同步落盘 selectedProfileId，
+            // 避免 UI/重启仍回旧值；保存失败则把内核组内选择回滚到切换前的节点。
+            val saved = runCatching {
+                app.settingsRepository.update { cur -> cur.copy(selectedProfileId = candidate.id) }
+            }
+            if (saved.isSuccess) {
+                syncSelectorMetaAfterSwitch(app, plan, candidate)
+                return HealthSwitchAttempt(switched = true, reloadOutcome = NodeHealthPolicy.FailoverReloadOutcome.APPLIED)
+            }
+            val saveError = LogRedactor.redact(saved.exceptionOrNull()?.message ?: "保存选中节点失败")
+            var rollbackError: String? = null
+            if (plan.previousTag != null && plan.previousTag != plan.candidateTag) {
+                rollbackError = EngineCommands.selectOutbound(plan.groupTag, plan.previousTag)?.let {
+                    LogRedactor.redact(it).take(160)
+                }
+                if (rollbackError == null) {
+                    serviceLog(
+                        ServiceState.LEVEL_WARN,
+                        "health: persist selectedProfileId failed, rolled back selectOutbound to previous group selection",
+                    )
+                } else {
+                    serviceLog(
+                        ServiceState.LEVEL_WARN,
+                        "health: persist selectedProfileId failed and selectOutbound rollback failed: $rollbackError",
+                    )
+                }
+            } else if (plan.previousTag == null) {
+                serviceLog(
+                    ServiceState.LEVEL_WARN,
+                    "health: persist selectedProfileId failed and no previous selected tag to roll back; " +
+                        "kernel now selects candidate '${candidate.name}'",
+                )
+            }
+            runCatching {
+                // 24：只回滚本次写入且仍等于候选值的 selectedProfileId（不覆盖并发切节点）。
+                app.settingsRepository.update { cur ->
+                    com.yuybox.app.data.SettingsRollback.selectedProfileId(
+                        cur, written = candidate.id, previous = previousSelected,
+                    )
+                }
+            }
+            val detail = NodeHealthPolicy.persistSelectionFailedDetail(
+                saveError = saveError,
+                rollbackError = rollbackError,
+                hasPreviousTag = plan.previousTag != null,
+            )
+            if (rollbackError != null) {
+                // 1.0.15 #4：回滚失败时内核实际已切到候选节点；通知必须按真实状态报告，不能谎称“保持旧连接”。
+                syncSelectorMetaAfterSwitch(app, plan, candidate)
+                return HealthSwitchAttempt(
+                    switched = true,
+                    error = detail,
+                    reloadOutcome = NodeHealthPolicy.FailoverReloadOutcome.APPLIED,
+                )
+            }
+            if (plan.previousTag == null) {
+                // 1.0.15 #6：无旧选中 tag 无法回滚；内核已选新节点但设置未保存，detail 已如实说明，按已切换报告。
+                syncSelectorMetaAfterSwitch(app, plan, candidate)
+                return HealthSwitchAttempt(
+                    switched = true,
+                    error = detail,
+                    rollbackUnavailable = true,
+                    reloadOutcome = NodeHealthPolicy.FailoverReloadOutcome.APPLIED,
+                )
+            }
+            return HealthSwitchAttempt(false, detail)
+        }
+        val selectorError = LogRedactor.redact(error).take(160)
+        serviceLog(ServiceState.LEVEL_WARN, "health: selectOutbound failed, falling back to reload: $selectorError")
+        val fallback = plan.reloadFallback
+            ?: return HealthSwitchAttempt(false, "切换组内节点失败：$selectorError")
+        val reloadAttempt = commitReloadSwitch(app, settings, fallback, candidate.id)
+        return if (reloadAttempt.error != null) {
+            reloadAttempt.copy(error = listOfNotNull(selectorError, reloadAttempt.error).joinToString("；"))
+        } else {
+            reloadAttempt
+        }
+    }
+
+    /**
+     * 1.0.16 SELECTOR 切换成功后同步通知标题/active meta：
+     * 更新磁盘 active meta 的 profileName/groupName（finalTag/profileTags 不变）并同步 ServiceState，
+     * 避免通知标题仍显示旧节点。
+     */
+    private fun syncSelectorMetaAfterSwitch(
+        app: YuyBoxApp,
+        plan: HealthSwitchPlan.Selector,
+        candidate: ProxyProfile,
+    ) {
+        val group = plan.group
+        // 1) ServiceState.groups.selectedTag / connectedProfileName / connectedGroupName +
+        //    active meta 的 selectedMemberTag（与 UI 手动组内切换同一路径）。
+        ConnectionManager.syncGroupSelection(
+            app = app,
+            groupId = group.id,
+            groupName = group.name,
+            profileName = candidate.name,
+            groupTag = plan.groupTag,
+            profileTag = plan.candidateTag,
+        )
+        // 2) active meta 的 profileName/groupName 同步为新选中节点（只改 meta，不动配置/generation）。
+        val updated = runCatching {
+            activeStore().rewriteMeta { meta -> NodeHealthPolicy.selectorSwitchedMeta(meta, candidate.name, group.name) }
+        }.getOrNull()
+        currentMeta = NodeHealthPolicy.selectorSwitchedMeta(currentMeta, candidate.name, group.name)
+        if (updated == null) {
+            serviceLog(
+                ServiceState.LEVEL_WARN,
+                "health: rewrite selector active meta failed (meta missing/corrupt)",
+            )
+        }
+        runCatching { notifyStatusNow() }
+    }
+
+    /**
+     * 1.0.16 reload 路径切换：直接走服务内 reloadSessionLocked（已持 sessionMutex）并等终态，
+     * 不再用 ACTION_RELOAD 异步发 Intent——成功 / 已回滚旧节点 / 失败都要确认后才通知与进冷却。
+     */
+    private suspend fun commitReloadSwitch(
+        app: YuyBoxApp,
+        settings: AppSettings,
+        outcome: ConnectionManager.BuildOutcome.Success,
+        candidateId: String,
+    ): HealthSwitchAttempt {
+        val previousSelected = settings.selectedProfileId
         val saved = runCatching {
-            app.settingsRepository.update { it.copy(selectedProfileId = candidate.id) }
+            app.settingsRepository.update { cur -> cur.copy(selectedProfileId = candidateId) }
         }
         if (saved.isFailure) {
             val saveError = LogRedactor.redact(saved.exceptionOrNull()?.message ?: "保存选中节点失败")
-            return HealthSwitchResult(false, listOfNotNull(selectorError, saveError).joinToString("；"))
+            return HealthSwitchAttempt(false, saveError)
         }
-        return when (val outcome = ConnectionManager.build(app)) {
-            is ConnectionManager.BuildOutcome.Failure -> {
-                runCatching { app.settingsRepository.update { it.copy(selectedProfileId = previousSelected) } }
-                val reason = outcome.errors.joinToString("；") { it.message }.ifBlank { "配置校验失败" }
-                HealthSwitchResult(false, listOfNotNull(selectorError, reason).joinToString("；"))
-            }
-            is ConnectionManager.BuildOutcome.Success -> {
-                if (ServiceState.status.value != ConnectionStatus.STARTED || currentEngine == null) {
-                    runCatching { app.settingsRepository.update { it.copy(selectedProfileId = previousSelected) } }
-                    HealthSwitchResult(false, "连接状态已变化，已放弃切换")
-                } else {
-                    ConnectionManager.startService(app, outcome, reload = true)
-                    HealthSwitchResult(switched = true, reloadRequested = true)
+        // persistActive 里的 selectedMemberTag 按选中节点计算：用候选节点覆盖后的 settings 持久化。
+        ConnectionManager.persistActive(
+            app,
+            outcome.copy(settings = outcome.settings.copy(selectedProfileId = candidateId)),
+        )
+        val load = activeStore().load()
+        if (load !is ActiveLoadResult.Ready) {
+            runCatching {
+                app.settingsRepository.update { cur ->
+                    com.yuybox.app.data.SettingsRollback.selectedProfileId(
+                        cur, written = candidateId, previous = previousSelected,
+                    )
                 }
             }
+            val message = (load as? ActiveLoadResult.Unavailable)?.message ?: "活动配置读取失败"
+            return HealthSwitchAttempt(false, message)
         }
+        val expectedHash = ConfigHash.of(
+            load.meta.engine,
+            load.meta.format,
+            load.config,
+            com.yuybox.app.engine.TunFingerprint.of(load.meta.engine, resolveSessionSettings(settings, load.meta)),
+        )
+        reloadSessionLocked(load.config, settings, load.meta, source = SOURCE_HEALTH_FAILOVER)
+        val started = ServiceState.status.value == ConnectionStatus.STARTED
+        val applied = started && currentConfigHash == expectedHash
+        val reloadOutcome = NodeHealthPolicy.classifyFailoverReload(started, applied)
+        if (reloadOutcome == NodeHealthPolicy.FailoverReloadOutcome.APPLIED) {
+            return HealthSwitchAttempt(switched = true, reloadOutcome = reloadOutcome)
+        }
+        // 未生效（已回滚或失败）：设置恢复为旧节点，不留下 selectedProfileId 指向未运行的新节点。
+        runCatching {
+            app.settingsRepository.update { cur ->
+                com.yuybox.app.data.SettingsRollback.selectedProfileId(
+                    cur, written = candidateId, previous = previousSelected,
+                )
+            }
+        }
+        val detail = ServiceState.error.value?.takeIf { it.isNotBlank() } ?: "重载未生效"
+        return HealthSwitchAttempt(false, error = detail, reloadOutcome = reloadOutcome)
     }
 
     private fun refreshTrafficSplit() {
@@ -2050,6 +2756,8 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     override fun onRevoke() {
+        // 22：onRevoke 与 start/reload/stop 走同一 sessionMutex 队列；先递增 generation 使旧请求失效。
+        sessionGeneration.next()
         // 守卫接管期间系统会用守卫 VPN 替换本服务的 TUN 并触发本回调；这不是权限撤销，
         // 必须保持 FAILED/阻断状态。除布尔窗口外再用存活校验兜底，避免回调晚于窗口关闭时
         // 把守卫阻断态覆盖成 STOPPED（甚至把 TUN 收掉）。
@@ -2072,15 +2780,17 @@ class YuyVpnService : VpnService(), EngineHost {
                     "守卫 VPN 已接管但状态确认失败（可能 marker 写入失败），网络保持阻断以防直连；请在应用中重试连接或手动停止代理"
             }
             if (!guardTakeoverInProgress) {
-                ioScope.launch { runCatching { stopEngineInternal(closeTun = false) } }
+                ioScope.launch { sessionMutex.withLock { runCatching { stopEngineInternal(closeTun = false) } } }
             }
             return
         }
         Log.w(TAG, "VPN permission revoked by system")
         ioScope.launch {
-            stopEverything(stopSelf = true)
-            // stopEverything 会清空 error；撤销原因必须在停止完成后回写，UI 才能看到。
-            ServiceState.error.value = "VPN 权限已被系统或其他应用撤销"
+            sessionMutex.withLock {
+                stopEverything(stopSelf = true)
+                // stopEverything 会清空 error；撤销原因必须在停止完成后回写，UI 才能看到。
+                ServiceState.error.value = "VPN 权限已被系统或其他应用撤销"
+            }
         }
     }
 
@@ -2094,6 +2804,8 @@ class YuyVpnService : VpnService(), EngineHost {
         if (screenStateRegistered) runCatching { unregisterReceiver(screenStateReceiver) }
         engineEventsJob?.cancel()
         engineEventsJob = null
+        nodeHealthLoopJob?.cancel()
+        nodeHealthLoopJob = null
         val engine = currentEngine
         currentEngine = null
         if (EngineCommands.engine === engine) EngineCommands.engine = null
@@ -2113,6 +2825,9 @@ class YuyVpnService : VpnService(), EngineHost {
     // ===================== EngineHost =====================
 
     override fun openTun(request: TunRequest): Int {
+        // openTun / closeTun 必须用同一把锁串行：避免 closeTunInternal 在 establish() 之后、
+        // 赋值之前/之后把刚建立的 fd 误关，导致内核拿到已关闭的 fd。
+        synchronized(tunLock) {
         val builder = Builder()
             .setSession(request.sessionName)
             .setMtu(request.mtu.coerceIn(1280, 65535))
@@ -2148,27 +2863,26 @@ class YuyVpnService : VpnService(), EngineHost {
                 request.ipv4ExcludeRoutes.forEach { builder.excludeRoute(it.toIpPrefix()) }
                 request.ipv6ExcludeRoutes.forEach { builder.excludeRoute(it.toIpPrefix()) }
             }
-            val selfPolicy = VpnTunPolicy.selfPolicy(request.perApp, request.excludeSelf)
-            applyPerAppPolicy(builder, request.perApp, selfPolicy)
-            // ALLOWLIST 下 allowed/disallowed 不能混用：自身不加入 allowed 即被排除，不能再调用 disallowed。
-            // 显式 disallow 失败必须中止 TUN 建立并记录错误，不能吞掉造成 Mihomo/Xray 出站回环。
-            VpnTunPolicy.applyExplicitDisallow(selfPolicy, packageName) { pkg ->
-                try {
-                    builder.addDisallowedApplication(pkg)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "addDisallowedApplication(self) failed; aborting TUN setup", t)
-                    throw t
-                }
+        }
+        // 分应用与自身排除与 autoRoute 解耦：autoRoute=false 时也不能静默忽略用户配置。
+        val selfPolicy = VpnTunPolicy.selfPolicy(request.perApp, request.excludeSelf)
+        applyPerAppPolicy(builder, request.perApp, selfPolicy)
+        // ALLOWLIST 下 allowed/disallowed 不能混用：自身不加入 allowed 即被排除，不能再调用 disallowed。
+        // 显式 disallow 失败必须中止 TUN 建立并记录错误，不能吞掉造成 Mihomo/Xray 出站回环。
+        VpnTunPolicy.applyExplicitDisallow(selfPolicy, packageName) { pkg ->
+            try {
+                builder.addDisallowedApplication(pkg)
+            } catch (t: Throwable) {
+                Log.e(TAG, "addDisallowedApplication(self) failed; aborting TUN setup", t)
+                throw t
             }
         }
         val pfd = builder.establish()
             ?: throw IllegalStateException(
                 "android: the application is not prepared or is revoked (VpnService.Builder.establish returned null)",
             )
-        synchronized(tunLock) {
-            runCatching { tunPfd?.close() }
-            tunPfd = pfd
-        }
+        runCatching { tunPfd?.close() }
+        tunPfd = pfd
         // 告诉系统本 VPN 的底层网络（优先 VALIDATED），帮助系统路由/计量判断。
         val underlying = runCatching { underlyingNetworks() }.getOrDefault(emptyList())
         runCatching {
@@ -2176,6 +2890,7 @@ class YuyVpnService : VpnService(), EngineHost {
             setUnderlyingNetworks(if (underlying.isEmpty()) null else underlying.toTypedArray())
         }.onFailure { Log.w(TAG, "setUnderlyingNetworks failed: ${it.javaClass.simpleName}") }
         return pfd.fd
+        }
     }
 
     override fun closeTun() {
@@ -2224,14 +2939,26 @@ class YuyVpnService : VpnService(), EngineHost {
             }
         }
         if (uid == android.os.Process.INVALID_UID) return null
-        val packages = runCatching { packageManager.getPackagesForUid(uid)?.toList().orEmpty() }
-            .getOrDefault(emptyList())
+        val packages = packagesForUid(uid)
         return SocketOwner(
             userId = uid,
             userName = packages.firstOrNull() ?: "",
             processPath = "",
             packages = packages,
         )
+    }
+
+    /** uid → packages（TTL 缓存；缓存的是 uid 与包名的映射，不缓存连接归属）。 */
+    private fun packagesForUid(uid: Int): List<String> {
+        val now = SystemClock.elapsedRealtime()
+        uidPackagesCache[uid]?.let { (cached, at) ->
+            if (now >= at && now - at < UID_PACKAGES_CACHE_TTL_MS) return cached
+        }
+        val packages = runCatching { packageManager.getPackagesForUid(uid)?.toList().orEmpty() }
+            .getOrDefault(emptyList())
+        if (uidPackagesCache.size >= UID_PACKAGES_CACHE_MAX) uidPackagesCache.clear()
+        uidPackagesCache[uid] = packages to now
+        return packages
     }
 
     override fun interfaces(): List<HostInterface> {
@@ -2322,23 +3049,48 @@ class YuyVpnService : VpnService(), EngineHost {
 
     private fun applyPerAppPolicy(builder: Builder, perApp: PerAppPolicy?, selfPolicy: SelfVpnPolicy) {
         if (perApp == null) return
-        val packages = perApp.packages.filter { it.isNotBlank() }
+        // 三核统一：trim + 去空 + distinct + 排序后再建 policy。
+        val packages = com.yuybox.app.engine.normalizePerAppPackages(perApp.packages)
         if (packages.isEmpty()) return
+        val failed = ArrayList<String>()
         when (perApp.mode) {
             PerAppVpnMode.ALLOWLIST -> {
                 // 仅允许列表中的应用进入 VPN。sing-box（自保护 protect）下自身也加入 allowed 以做出口检测；
                 // Mihomo/Xray（无 protect 回调）下自身不加入 allowed 即被排除，且不得再 mix disallowed。
                 val includeSelf = selfPolicy == SelfVpnPolicy.INCLUDED
                 (if (includeSelf) packages + packageName else packages).distinct().forEach { pkg ->
-                    runCatching { builder.addAllowedApplication(pkg) }
-                        .onFailure { Log.w(TAG, "addAllowedApplication($pkg) failed: ${it.javaClass.simpleName}") }
+                    try {
+                        builder.addAllowedApplication(pkg)
+                    } catch (t: Throwable) {
+                        failed += pkg
+                        Log.w(TAG, "addAllowedApplication($pkg) failed: ${t.javaClass.simpleName}")
+                    }
+                }
+                // ALLOWLIST 任一失败必须明确报错中止并通知（不能吞掉后建立不完整的白名单 VPN）。
+                if (failed.isNotEmpty()) {
+                    val message = "分应用白名单建立失败：以下应用无法加入 VPN（可能已卸载或包名无效）：" +
+                        failed.joinToString("、") + "；已中止建立 TUN"
+                    serviceLog(ServiceState.LEVEL_ERROR, message)
+                    ServiceState.error.value = message
+                    throw IllegalStateException(message)
                 }
             }
             PerAppVpnMode.DENYLIST -> {
                 // 列表中的应用绕过 VPN；自身归属由 openTun 中的 selfPolicy 统一处理（显式 disallow 失败即中止）。
                 packages.filter { it != packageName }.forEach { pkg ->
-                    runCatching { builder.addDisallowedApplication(pkg) }
-                        .onFailure { Log.w(TAG, "addDisallowedApplication($pkg) failed: ${it.javaClass.simpleName}") }
+                    try {
+                        builder.addDisallowedApplication(pkg)
+                    } catch (t: Throwable) {
+                        failed += pkg
+                        Log.w(TAG, "addDisallowedApplication($pkg) failed: ${t.javaClass.simpleName}")
+                    }
+                }
+                // DENYLIST 失败（常见：应用已卸载）：不中止隧道，但必须明确通知/标记，不能静默。
+                if (failed.isNotEmpty()) {
+                    val message = "以下排除应用无法加入 VPN（可能已卸载或包名无效），其余设置继续生效：" +
+                        failed.joinToString("、")
+                    serviceLog(ServiceState.LEVEL_WARN, message)
+                    ServiceState.error.value = message
                 }
             }
         }
@@ -2582,10 +3334,14 @@ class YuyVpnService : VpnService(), EngineHost {
         private const val FAILURE_NOTIFICATION_ID = YuyNotifications.NOTIFICATION_ID + 1
         private const val RELOAD_DEBOUNCE_MS = 300L
         private const val SOURCE_IPV6_AUTO_FOLLOW = "IPV6_AUTO_FOLLOW"
+        /** 1.0.16 健康检查故障转移的 reload 来源（终态确认路径）。 */
+        private const val SOURCE_HEALTH_FAILOVER = "HEALTH_FAILOVER"
         private const val HEALTH_PROBE_GRACE_MS = 2_000L
         private const val HEALTH_IDLE_POLL_MS = 5_000L
         private const val HEALTH_MAX_CANDIDATE_TESTS = 5
         private const val HEALTH_FAILURE_THRESHOLD = NodeHealthPolicy.DEFAULT_FAILURE_THRESHOLD
+        private const val UID_PACKAGES_CACHE_TTL_MS = 30_000L
+        private const val UID_PACKAGES_CACHE_MAX = 256
     }
 }
 

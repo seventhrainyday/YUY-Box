@@ -16,6 +16,8 @@
 >
 > **当前结论（2026-12-28，1.0.15）**：1.0.15 新增节点健康检查/故障转移、IPv6 AUTO 跟随、应用内检查更新、geodata 12h 更新/APK 去 geodata、节点拖拽排序、订阅失败通知/经代理更新、路由规则应用选择器，以及第三轮 pre-tag 修复（订阅脱敏顺序、geodata marker 分类/自愈、Mihomo LocalListenProbe、failover 冷却/通知重试、TCP 测速 fd 泄漏、归因 span/代次、脱敏脚本+CI）；最终干净 clone（commit `4467f73`）单测 830（0 failures / 0 errors / 1 skipped）、`BUILD SUCCESSFUL in 41m 42s`（105 tasks，含 lint）、签名构建/验签通过、官方解析 13 PASS/1 FAIL、Go 测试 ok 0.235s、evidence 脱敏 OK。**状态：已合并 main（merge commit `f2a62d2ec35a9c15d4fb24b570db5b057f3e1396`，Merge branch 'fix/1.0.15'）/ 已打 tag `v1.0.15` / 已发 Release**（https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.15 ，非 draft；Actions run 52301218166：redaction / build / Attach signed APKs to GitHub Release 全部 success）；**1.0.15 全部真机项与覆盖安装 1.0.14→1.0.15 仍保持 `待用户真机验收`**（3.17）。
 
+> **1.0.16 状态（2026-12-28，进行中；尚未构建/发版）**：分支 `fix/1.0.16`，默认 versionName `1.0.16`（versionCode 派生 `10016`）。H 线完成 1.0.15 三残留（`ConfigRedactor` Bearer 脱敏顺序、Mihomo lanShare `/proc` 不可读不误报已校验通配、通知权限关闭时健康告警应用内横幅）与发版准备（模式语义矩阵/规则顺序语义文档、`docs/1.0.16-audit-notes.md` 大纲）；A–G 线待填。**未合并 main、未打 tag、未发 Release、未执行 1.0.16 全量构建/单测**——单测数/构建/APK 哈希与真机结论待主代理构建后填（`TBD`）；本节及 3.18 不得写成通过或发布完成。
+
 ## 1. 基线、构建与运行入口
 
 | 项目 | 值 / 命令 |
@@ -437,6 +439,18 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | SB-1015 | 订阅失败通知/经代理 | 断网更新失败通知+点击进订阅页+旧节点保留；设置经代理更新需连接+本地入站，关闭时明确失败不回退直连；日志标注 direct/proxy | 待用户真机验收 |
 | UP2-1015 | 1.0.14→1.0.15 覆盖安装 | 同签名覆盖安装 v1.0.15，数据/节点/设置/累计流量保留、可连接；已有 geodata 仍可用（1.0.15 已发 Release：https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.15 ，可下载 CI 构建的签名 Release 包） | 待用户真机验收 |
 
+### 3.18 1.0.16 用户真机验收清单（骨架；全部 `待用户真机验收`，不得写成通过）
+
+> **本节不是通过记录**。1.0.16 尚未构建/未发版；以下为发版准备骨架（H 线条目已定义，A–G 线待补）。真机/覆盖安装结论由主代理构建后按实际证据更新。
+
+| item-id | 项目 | 步骤/期望（日志关键字） | 状态 |
+|---|---|---|---|
+| RD-1016 | Bearer 脱敏顺序（ConfigRedactor / PersistentLog） | 日志/导出出现 `authorization=Bearer <token>`、`Authorization: Bearer <token>` 或裸 `Bearer <token>` 时：导出文件与界面日志不含真 token（只剩 `***`/`Bearer ***`）；`password=`/`uuid=` 等既有规则无回归 | 待用户真机验收 |
+| LS-1016 | lanShare `/proc` 不可读兜底不误报通配 | 运行中同端口开 lanShare 且 `/proc/net/tcp(6)` 不可读：reload 不误回滚；日志/trace 写 `wildcard NOT verified` / `unverified fallback`，不得写 `local mixed listener verified`；`/proc` 可读且通配 LISTEN 时才写 verified | 待用户真机验收 |
+| NF-1016 | 通知权限关闭时健康告警替代提示 | 系统关闭 App 通知（或禁用 Alerts 渠道）后触发一次健康检查切换/失败告警：不出现“已投递”日志；主页出现应用内横幅（含标题+告警正文）可“知道了”关闭；日志 WARN 记 `fallback=in-app banner`；重新授权后恢复通知 | 待用户真机验收 |
+| SEM-1016 | 模式语义与规则顺序 | RULE 模式下用户规则（如“私有 IP/国内域名→代理”）先于 bypassLan/bypassCn 命中；GLOBAL/DIRECT 不生成用户规则/bypassLan/bypassCn（有 `RULES_IGNORED_ROUTE_MODE` 警告）；三核 final 与 FakeIP 段兜底符合 README「模式语义矩阵与规则顺序语义」；真机日志核对 | 待用户真机验收 |
+| UP2-1016 | 1.0.15→1.0.16 覆盖安装 | 同签名覆盖安装 v1.0.16（构建后由主代理提供 APK/Release 链接），数据/节点/设置/累计流量保留、可连接 | 待用户真机验收 |
+
 ## 4. 补充验证（不能替代真机实测）
 
 以下结果可作为合并门禁与回归证据，但**不得**用于把上表状态改为 `通过`：
@@ -508,3 +522,4 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 |---|---|---|
 | 2026-12-27 | 初版：建立 36 项三内核矩阵、链式、Xray/Mihomo 专有、切内核、分应用/FakeIP/绕过局域网、不支持组合、覆盖安装、版本展示条目；全部状态默认 `未实测`；补齐证据规范与脚本/模板索引 | G 线（line-g-tests） |
 | 2026-12-27 | 按 main 合并状态更新：生成器/矩阵/引擎已合并并单测/golden 通过；记录三 ABI AAR 与 Debug/Release APK 构建/验签证据、官方二进制解析结果；更新阻塞原因（手机操控未开启/android_shell disabled/无 Redroid/无真实服务端）；所有真机数据面保持 `未实测`；修正 Xray 链式字段为 `streamSettings.sockopt.dialerProxy`、Xray 原生 TUN（非 tun2socks）、Mihomo 规则集为内置 GEOSITE/GEOIP、PA-XR 负向口径 | G 线（line-g-tests） |
+| 2026-12-28 | 新增 1.0.16 发版准备骨架：1.0.16 状态提示与 3.18 真机清单（RD-1016/LS-1016/NF-1016/SEM-1016/UP2-1016，全部待验收）；不写测试数/合并/发版（构建后由主代理填） | H 线（line-h-redact-docs） |

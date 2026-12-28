@@ -731,14 +731,33 @@ class MihomoEngineTest {
     @Test
     fun parseWildcardListenerAcceptsIpv6WildcardButNotIpv6Loopback() {
         val ipv6Wildcard = listOf(procTcpHeader, procLine(0, "00000000000000000000000000000000", 2080, inode = 11))
-        val ipv6MappedWildcard = listOf(procTcpHeader, procLine(0, "00000000000000000000FFFF00000000", 2080, inode = 12))
+        // /proc/net/tcp6 按 32 位字、主机字节序（little-endian）打印：::ffff:0.0.0.0 的第三字是 FFFF0000。
+        // 1.0.16 #34：旧测试照抄了字节序写错的常量 "00000000000000000000FFFF00000000"，已修正为内核实际输出。
+        val ipv6MappedWildcard = listOf(procTcpHeader, procLine(0, "0000000000000000FFFF000000000000", 2080, inode = 12))
         val ipv6Loopback = listOf(procTcpHeader, procLine(0, "00000000000000000000000001000000", 2080, inode = 13))
-        val ipv6MappedLoopback = listOf(procTcpHeader, procLine(0, "00000000000000000000FFFF0100007F", 2080, inode = 14))
+        val ipv6MappedLoopback = listOf(procTcpHeader, procLine(0, "0000000000000000FFFF00000100007F", 2080, inode = 14))
         assertTrue(":: LISTEN 是通配", LocalListenProbe.parseWildcardListener(ipv6Wildcard, 2080))
         assertTrue("::ffff:0.0.0.0 LISTEN（双栈绑 IPv4 通配）也是通配", LocalListenProbe.parseWildcardListener(ipv6MappedWildcard, 2080))
         assertFalse("::1 仅回环", LocalListenProbe.parseWildcardListener(ipv6Loopback, 2080))
         assertFalse("::ffff:127.0.0.1 仅回环", LocalListenProbe.parseWildcardListener(ipv6MappedLoopback, 2080))
         assertFalse("端口不同不算", LocalListenProbe.parseWildcardListener(ipv6Wildcard, 2081))
+        // 映射形式回环在 evaluate 里应被认作回环（非 lanShare 时可通过，lanShare 要求通配时地址不匹配）。
+        val mappedLoopbackOwned = listOf(procTcpHeader, procLine(0, "0000000000000000FFFF00000100007F", 2080, state = "0A", uid = 10123, inode = 15))
+        assertEquals(
+            "::ffff:127.0.0.1 是非 lanShare 的合法回环监听",
+            ListenVerdict.LISTEN_OWNED,
+            LocalListenProbe.evaluate(listOf(mappedLoopbackOwned, listOf(procTcpHeader)), 2080, requireWildcard = false, selfUid = 10123),
+        )
+        assertEquals(
+            "lanShare 要求通配时 ::ffff:127.0.0.1 不算通配",
+            ListenVerdict.ADDRESS_MISMATCH,
+            LocalListenProbe.evaluate(listOf(mappedLoopbackOwned, listOf(procTcpHeader)), 2080, requireWildcard = true, selfUid = 10123),
+        )
+        // 字节序写错的旧常量不是合法回环/通配值，不能被当成通配。
+        assertFalse(
+            "旧错误常量不是有效映射通配",
+            LocalListenProbe.WILDCARD_ADDRESS_HEX.contains("00000000000000000000FFFF00000000"),
+        )
     }
 
     @Test
@@ -899,6 +918,7 @@ class MihomoEngineTest {
     @Test
     fun verifierFallsBackToLoopbackConnectWhenProcUnreadable() {
         // Android 10+ 应用读不到 /proc/net/tcp(6)：不能因为读不到 /proc 就回滚旧会话。
+        // 1.0.16 #34：lanShare（requireWildcard=true）下兜底通过必须标记为「通配未校验」，不能假报已校验通配。
         val connectCalls = AtomicInteger(0)
         val verifier = verifierWith(
             mapOf("/proc/net/tcp" to null, "/proc/net/tcp6" to null),
@@ -908,9 +928,24 @@ class MihomoEngineTest {
             },
         )
         val result = verifier.verify(2080, requireWildcard = true, timeoutMs = 0)
-        assertTrue("读不到 /proc 时应回退 loopback connect 兜底并通过：$result", result.ok)
-        assertEquals(ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT, result.path)
+        assertTrue("读不到 /proc 时应回退 loopback connect 兜底并通过（不因读不到而回滚）：$result", result.ok)
+        assertEquals(ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED, result.path)
+        assertFalse("兜底路径不得声称已校验通配：$result", result.wildcardVerified)
+        assertTrue("detail 必须写明通配未校验：${result.detail}", result.detail.contains("wildcard NOT verified"))
         assertTrue("兜底探测应被调用", connectCalls.get() >= 1)
+    }
+
+    @Test
+    fun verifierFallbackWithoutWildcardRequirementKeepsPlainFallbackPath() {
+        // 非 lanShare（requireWildcard=false）的 /proc 不可读兜底：不需要通配，路径为普通 FALLBACK_LOOPBACK_CONNECT。
+        val verifier = verifierWith(
+            mapOf("/proc/net/tcp" to null, "/proc/net/tcp6" to null),
+            connect = { _, _ -> true },
+        )
+        val result = verifier.verify(2080, requireWildcard = false, timeoutMs = 0)
+        assertTrue("非 lanShare 读不到 /proc 时 loopback connect 通过即可：$result", result.ok)
+        assertEquals(ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT, result.path)
+        assertFalse("connect 兜底从不宣称已校验通配", result.wildcardVerified)
     }
 
     @Test
@@ -1070,6 +1105,52 @@ class MihomoEngineTest {
             bridge.api!!.requests.clear()
             engine.selectOutbound("g_sel", "p_exit")
             assertTrue("后验通过后会话应可用", bridge.api!!.requests.any { it.method == "PUT" })
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
+    @Test
+    fun reloadLanShareWithUnreadableProcStillPassesViaLoopbackFallbackNotWildcardVerified() = runBlocking {
+        // 1.0.16 #34：Android 10+ 常读不到 /proc/net/tcp(6)。lanShare reload 时不能因此回滚打断隧道：
+        // 回退 loopback connect 通过 → reload 成功，但结果只是「通配未校验」的兜底（wildcardVerified=false）。
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val connectCalls = AtomicInteger(0)
+        val verifier = verifierWith(
+            mapOf("/proc/net/tcp" to null, "/proc/net/tcp6" to null),
+            connect = { _, _ ->
+                connectCalls.incrementAndGet()
+                true
+            },
+        )
+        val fallback = verifier.verify(2080, requireWildcard = true, timeoutMs = 0)
+        assertTrue("兜底 connect 通过时仍判通过（不误回滚）", fallback.ok)
+        assertEquals(ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED, fallback.path)
+        assertFalse("lanShare 兜底不能误报已校验通配", fallback.wildcardVerified)
+        assertEquals(1, connectCalls.get())
+
+        val engine = MihomoEngine(
+            bridge = bridge,
+            connectionsPollMs = 60_000,
+            proxiesPollMs = 60_000,
+            random = SecureRandom(),
+            listenVerifier = verifierWith(
+                mapOf("/proc/net/tcp" to null, "/proc/net/tcp6" to null),
+                connect = { _, _ -> true },
+            ),
+        )
+        val workingDir = Files.createTempDirectory("mihomo-lan-proc-unreadable").toFile().absolutePath
+        val old = sampleSession(workingDir, localMixedConfig)
+        try {
+            engine.start(old, host)
+            val lanSession = old.copy(
+                config = lanShareConfig,
+                settings = old.settings.copy(lanShareEnabled = true, lanUsername = "u", lanPassword = "p"),
+            )
+            engine.reload(lanSession)
+            assertEquals("读不到 /proc 时 loopback 兜底通过应完成 reload（不误回滚）", 2, bridge.startCalls.size)
+            assertEquals(lanSession.config, bridge.startCalls[1].configYaml)
         } finally {
             runCatching { engine.stop() }
         }

@@ -27,6 +27,25 @@
             },
             {
                 "query_type": [
+                    "HTTPS",
+                    "SVCB"
+                ],
+                "action": "predefined",
+                "rcode": "NOERROR"
+            },
+            {
+                "domain_suffix": [
+                    "lan",
+                    "local",
+                    "home.arpa",
+                    "internal",
+                    "localhost"
+                ],
+                "action": "route",
+                "server": "dns-direct"
+            },
+            {
+                "query_type": [
                     "A"
                 ],
                 "action": "route",
@@ -54,7 +73,8 @@
     "outbounds": [
         {
             "type": "direct",
-            "tag": "direct"
+            "tag": "direct",
+            "domain_resolver": "dns-direct"
         },
         {
             "type": "block",
@@ -68,6 +88,7 @@
             },
             {
                 "protocol": "dns",
+                "ip_is_private": false,
                 "action": "hijack-dns"
             },
             {
@@ -76,12 +97,29 @@
                     "fc00::/18",
                     "2001:2::/48"
                 ],
+                "action": "reject",
+                "no_drop": true
+            },
+            {
+                "domain_suffix": [
+                    "lan",
+                    "local",
+                    "home.arpa",
+                    "internal",
+                    "localhost"
+                ],
+                "action": "route",
+                "outbound": "direct"
+            },
+            {
+                "ip_cidr": [
+                    "::/0"
+                ],
                 "action": "reject"
             }
         ],
         "final": "direct",
         "auto_detect_interface": true,
-        "find_process": true,
         "default_domain_resolver": "dns-direct"
     },
     "experimental": {

@@ -26,6 +26,18 @@ data class ConfigRequest(
     val availableRuleSets: Set<String> = emptySet(),
     val workingDir: String = "/data/user/0/com.yuybox.app/files",
     val platform: ConfigPlatform = ConfigPlatform(),
+    /**
+     * 包名 → Android uid 映射（仅 Android 宿主能提供；纯 JVM 测试可注入）。
+     * Mihomo 生成器优先把 PACKAGE 规则翻译成 UID（避免子进程名 `包名:xxx` 漏命中），
+     * 找不到映射时退回 PROCESS-NAME 并产生显式 warning（近似语义，不静默）。
+     */
+    val packageUidMap: Map<String, Int> = emptyMap(),
+    /**
+     * 离线 geodata（geosite.dat / geoip.dat）是否可用。
+     * Mihomo/Xray 的 GEOSITE/GEOIP 规则依赖它们；缺失时校验层必须报 GEODATA_MISSING（不能等内核启动才失败）。
+     * 默认 true 保持既有调用方/单测兼容；生产路径由 GeoDataProvisioner 状态传入。
+     */
+    val geoDataAvailable: Boolean = true,
 )
 
 /** 可读的配置错误/警告。path 采用 `profiles[2].fields.uuid` 这类定位格式，绝不包含凭据原值。 */

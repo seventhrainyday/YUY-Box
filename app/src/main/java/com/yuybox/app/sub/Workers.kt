@@ -23,9 +23,14 @@ class SubscriptionUpdateWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as YuyBoxApp
         return runCatching {
-            val (ok, failed) = app.subscriptionManager.updateAll(autoOnly = true)
-            Log.i(TAG, "subscription worker done: ok=$ok failed=$failed")
-            PersistentLog.append("INFO", "[SUB] scheduled worker done: ok=$ok failed=$failed")
+            val summary = app.subscriptionManager.updateAllDetailed(autoOnly = true)
+            Log.i(TAG, "subscription worker done: ok=${summary.ok} failed=${summary.failed} updated=${summary.updated} notModified=${summary.notModified}")
+            PersistentLog.append(
+                "INFO",
+                "[SUB] scheduled worker done: ok=${summary.ok} failed=${summary.failed} updated=${summary.updated} notModified=${summary.notModified}",
+            )
+            // 只有节点数据实际变化（Updated，不是 304 未变化）才触发 reload；无连接只落盘。
+            BackgroundUpdateReload.afterDataUpdate(app, "subscription-worker", dataChanged = summary.updated > 0)
             Result.success()
         }.getOrElse {
             val reason = "定时订阅更新异常：${it.message ?: it.javaClass.simpleName}（旧节点已保留）"
@@ -59,6 +64,8 @@ class RuleSetUpdateWorker(
         return runCatching {
             val summary = app.ruleSetUpdater.refreshCached()
             Log.i(TAG, "ruleset worker: updated=${summary.updated} failed=${summary.failed}")
+            // 规则集缓存实际更新（updated>0）才触发 reload；无连接只落盘（缓存已写入磁盘）。
+            BackgroundUpdateReload.afterDataUpdate(app, "ruleset-worker", dataChanged = summary.updated > 0)
             Result.success()
         }.getOrElse {
             Log.e(TAG, "ruleset worker error", it)
@@ -87,6 +94,8 @@ class GeoDataUpdateWorker(
             val summary = app.geoDataUpdater.update()
             if (summary.success) {
                 Log.i(TAG, "geodata worker: changed=${summary.changed} date=${summary.dataDate ?: "-"}")
+                // 只有数据真的变了（SHA256 边车确认 changed）才触发 reload；无连接只落盘。
+                BackgroundUpdateReload.afterDataUpdate(app, "geodata-worker", dataChanged = summary.changed)
             } else {
                 Log.w(TAG, "geodata worker failed (old data kept): ${summary.message}")
             }

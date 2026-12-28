@@ -65,15 +65,24 @@ class SettingsRepository(
     suspend fun current(): AppSettings =
         withContext(Dispatchers.IO) { decode(context.settingsDataStore.data.first()[key]) }
 
-    /** 原子读改写；传入的函数应保持纯函数。 */
-    suspend fun update(transform: (AppSettings) -> AppSettings) {
+    /**
+     * 24：原子读改写；transform 在 DataStore.edit 内对「最新值」执行，禁止调用方先 current()
+     * 再整对象写回（会被并发的通知切模式/健康检查选节点覆盖）。返回 (before, after)，
+     * 调用方只能按返回的 before/after 做差异判断与条件回滚。
+     */
+    suspend fun update(transform: (AppSettings) -> AppSettings): Pair<AppSettings, AppSettings> =
         withContext(Dispatchers.IO) {
+            var before: AppSettings? = null
+            var after: AppSettings? = null
             context.settingsDataStore.edit { prefs ->
                 val current = decode(prefs[key])
-                prefs[key] = encode(transform(current))
+                val next = transform(current)
+                before = current
+                after = next
+                prefs[key] = encode(next)
             }
+            (before ?: AppSettings()) to (after ?: AppSettings())
         }
-    }
 
     companion object {
         private const val TAG = "SettingsRepository"

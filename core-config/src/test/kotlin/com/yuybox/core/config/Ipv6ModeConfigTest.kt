@@ -57,7 +57,10 @@ class Ipv6ModeConfigTest {
         val autoOn = content(request(Ipv6Mode.AUTO, true), KernelEngine.MIHOMO)
         val on = content(request(Ipv6Mode.ENABLED, true), KernelEngine.MIHOMO)
         assertTrue(off.contains("ipv6: false"))
-        assertFalse(off.contains("IP-CIDR6"))
+        // 1.0.16：IPv6 DISABLED 时 TUN 若捕获 IPv6 流量会 REJECT（::/0），但仍不得生成 IPv6 私有/FakeIP 段规则。
+        assertTrue(off.contains("IP-CIDR6,::/0,REJECT,no-resolve"))
+        assertFalse(off.contains("IP-CIDR6,fc00::/18"))
+        assertFalse(off.contains("IP-CIDR6,2001:2::/48"))
         assertEquals(off, autoOff)
         assertEquals(on, autoOn)
         assertTrue(on.contains("ipv6: true"))

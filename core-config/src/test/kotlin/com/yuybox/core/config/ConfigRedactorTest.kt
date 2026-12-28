@@ -119,6 +119,39 @@ class ConfigRedactorTest {
     }
 
     @Test
+    fun redactTextRedactsBearerTokenBeforeKeyValueRules() {
+        // 1.0.16 #34：`authorization=Bearer <token>` 曾因 KV 规则先吃成 `authorization=*** <token>` 而漏真 token。
+        val equalsToken = "BearerEqToken-abcdef-0123456789"
+        val colonToken = "BearerColonToken-abcdef-0123456789"
+        val bareToken = "BearerBareToken-abcdef-0123456789"
+        val text = buildString {
+            appendLine("authorization=Bearer $equalsToken")
+            appendLine("proxy-authorization=Bearer $colonToken")
+            appendLine("Authorization: Bearer $colonToken")
+            appendLine("upstream rejected: Bearer $bareToken")
+            appendLine("normal text stays visible")
+        }
+        val out = ConfigRedactor.redactText(text)
+        assertFalse("等号形式不得漏 Bearer token: $out", out.contains(equalsToken))
+        assertFalse("代理鉴权等号形式不得漏 Bearer token: $out", out.contains(colonToken))
+        assertFalse("冒号形式不得漏 Bearer token: $out", out.contains(bareToken))
+        assertFalse("Bearer 关键字后的令牌必须整体打码", out.contains("Bearer $equalsToken"))
+        assertTrue("普通文本不受影响: $out", out.contains("normal text stays visible"))
+        // 幂等：再次脱敏不会把已打码结果里的非敏感文本破坏。
+        assertFalse(ConfigRedactor.redactText(out).contains(equalsToken))
+    }
+
+    @Test
+    fun logRedactorSharesTheSameBearerRuleAsConfigRedactor() {
+        val token = "SharedImplBearerToken-abcdef-998877"
+        val line = "WARN health: authorization=Bearer $token"
+        val viaLog = LogRedactor.redact(line)
+        val viaConfig = ConfigRedactor.redactText(line)
+        assertEquals("LogRedactor 必须就是 ConfigRedactor 同一实现（不得两份正则漂移）", viaConfig, viaLog)
+        assertFalse(viaLog.contains(token))
+    }
+
+    @Test
     fun redactTextCoversYamlKeyValueCredentials() {
         // Mihomo YAML 配置预览：未加引号的冒号键值凭据也必须脱敏。
         val yaml = """

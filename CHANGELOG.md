@@ -1,5 +1,17 @@
 # 更新日志
 
+## 1.0.16 (未发版；构建/验证数字由主代理构建后填)
+
+> 发版准备骨架：**尚未合并 main、未打 tag、未发 Release、未跑 1.0.16 全量构建/单测**；不写测试数/哈希/发版。分线 A–H 大纲见 `docs/1.0.16-audit-notes.md`。
+
+- **脱敏（H 线）**：`ConfigRedactor` 的 Bearer 规则提前到 JSON/键值/冒号规则之前，`authorization=Bearer <token>` 等号形式不再漏真 token；`PersistentLog` 落盘/导出继续共用 `LogRedactor.redact`→`ConfigRedactor.redactText` 同一实现（新增单测）。
+- **Mihomo lanShare 监听后验（H 线）**：`/proc/net/tcp(6)` 不可读仍回退 loopback connect（不误回滚），但不再假报“已校验通配”：返回 `FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED` + `wildcardVerified=false`，trace 写 unverified；修正 IPv4-mapped IPv6 常量与照抄错误值的测试。
+- **健康告警通知权限（H 线）**：通知权限关闭/渠道禁用时 `postHealthAlert` 不再误报成功；`deliverHealthAlert` 返回 `fallback=IN_APP_BANNER` 不重试；YuyVpnService 写 `ServiceState.healthAlertBanner`，主页显示应用内横幅（可关闭）。
+- **文档**：README/FEATURE_MATRIX 新增「模式语义矩阵、规则顺序语义」章节；`docs/1.0.16-audit-notes.md` 大纲（A–H 分线、验证数字占位 `TBD`）。
+- **版本**：`app/build.gradle.kts` 默认 versionName 1.0.16（versionCode 派生 10016）。
+- **A–G 线**：待填。
+- **验证**：TBD。
+
 ## 1.0.15 (2026-12-28)
 
 - **节点健康检查/自动故障转移**：单节点默认 60s URL 探活（息屏×3），连续失败 3 次自动切同组/订阅延迟最低节点并通知；URL_TEST/CHAIN 不接管；可关/调间隔。

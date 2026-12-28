@@ -5,9 +5,16 @@ import com.yuybox.app.engine.xray.buildXrayTunRequest
 import com.yuybox.app.util.ConfigHash
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.DnsProtocol
+import com.yuybox.core.model.DnsRule
+import com.yuybox.core.model.DnsRuleType
+import com.yuybox.core.model.DnsTarget
+import com.yuybox.core.model.IpStrategy
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.PerAppVpnMode
+import com.yuybox.core.model.RouteMode
+import com.yuybox.core.model.TunStack
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
@@ -172,5 +179,62 @@ class TunFingerprintTest {
                 ConfigHash.of(engine, format, "same-config", bypassFp),
             )
         }
+    }
+
+    @Test
+    fun singBoxFingerprintCoversEveryTunAffectingSettingField() {
+        // 27：sing-box TUN 指纹字段完备性：下面每个字段都影响 TunOptions/Builder 入参（tunStack、
+        // DNS 参数、地址/路由/exclude 对应的 dns/route 设置等），任一变化都必须改变指纹。
+        val base = AppSettings()
+        val baseFp = TunFingerprint.singBox(base)
+        val mutations = listOf(
+            "tunStack" to base.copy(tunStack = TunStack.GVISOR),
+            "tunMtu" to base.copy(tunMtu = 1400),
+            "ipv6Mode" to base.copy(ipv6Mode = Ipv6Mode.DISABLED),
+            "allowBypass" to base.copy(allowBypass = true),
+            "perAppVpnEnabled" to base.copy(perAppVpnEnabled = true, perAppVpnPackages = listOf("com.example.a")),
+            "perAppVpnMode" to base.copy(
+                perAppVpnEnabled = true,
+                perAppVpnMode = PerAppVpnMode.ALLOWLIST,
+                perAppVpnPackages = listOf("com.example.a"),
+            ),
+            "perAppVpnPackages" to base.copy(perAppVpnEnabled = true, perAppVpnPackages = listOf("com.example.b")),
+            "routeMode" to base.copy(routeMode = RouteMode.GLOBAL),
+            "bypassLan" to base.copy(bypassLan = false),
+            "bypassCn" to base.copy(bypassCn = true),
+            "sniffEnabled" to base.copy(sniffEnabled = false),
+            "dns.fakeIp" to base.copy(dns = base.dns.copy(fakeIp = !base.dns.fakeIp)),
+            "dns.cache" to base.copy(dns = base.dns.copy(cache = false)),
+            "dns.strategy" to base.copy(dns = base.dns.copy(strategy = IpStrategy.IPV4_ONLY)),
+            "dns.finalTarget" to base.copy(dns = base.dns.copy(finalTarget = DnsTarget.REJECT)),
+            "dns.resolveProxyDomainsVia" to base.copy(dns = base.dns.copy(resolveProxyDomainsVia = DnsTarget.REMOTE)),
+            "dns.remote.protocol" to base.copy(dns = base.dns.copy(remote = base.dns.remote.copy(protocol = DnsProtocol.UDP))),
+            "dns.remote.host" to base.copy(dns = base.dns.copy(remote = base.dns.remote.copy(host = "9.9.9.9"))),
+            "dns.remote.port" to base.copy(dns = base.dns.copy(remote = base.dns.remote.copy(port = 8443))),
+            "dns.remote.path" to base.copy(dns = base.dns.copy(remote = base.dns.remote.copy(path = "/dns"))),
+            "dns.remote.detour" to base.copy(dns = base.dns.copy(remote = base.dns.remote.copy(detour = com.yuybox.core.model.DnsDetour.DIRECT))),
+            "dns.remote.serverName" to base.copy(dns = base.dns.copy(remote = base.dns.remote.copy(serverName = "dns.example"))),
+            "dns.remote.insecure" to base.copy(dns = base.dns.copy(remote = base.dns.remote.copy(insecure = true))),
+            "dns.direct.host" to base.copy(dns = base.dns.copy(direct = base.dns.direct.copy(host = "8.8.8.8"))),
+            "dns.rules" to base.copy(
+                dns = base.dns.copy(
+                    rules = listOf(
+                        DnsRule(
+                            id = "r1",
+                            type = DnsRuleType.DOMAIN_SUFFIX,
+                            value = "example.com",
+                            target = DnsTarget.DIRECT,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        for ((name, changed) in mutations) {
+            assertNotEquals("sing-box TUN 指纹必须覆盖 $name", baseFp, TunFingerprint.singBox(changed))
+        }
+
+        // 不相关字段（主题/日志/测速）不得改变 TUN 指纹，避免误拒绝 reload
+        val irrelevant = base.copy(logLevel = com.yuybox.core.model.LogLevel.DEBUG, testTimeoutMs = 9999)
+        assertEquals(baseFp, TunFingerprint.singBox(irrelevant))
     }
 }

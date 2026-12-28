@@ -18,7 +18,9 @@ import androidx.core.app.ServiceCompat
 import com.yuybox.app.R
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.system.EngineSwitchGuardPolicy
+import com.yuybox.app.system.GuardRestorePolicy
 import com.yuybox.app.system.ProcessRestart
+import com.yuybox.core.model.AppJson
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.channels.FileChannel
@@ -32,6 +34,10 @@ import java.nio.channels.OverlappingFileLockException
  * - 新进程引擎调用 VpnService.Builder.establish 成功后由系统替换守卫 VPN，守卫 onRevoke/stop 退出；
  * - 不自动退出：超过 8 秒后按固定间隔有限次重发 YuyVpnService ACTION_START 尝试恢复，
  *   重试耗尽仍保持阻断并持续通知用户手动重试/停止，绝不关闭 TUN 放行直连。
+ *
+ * 设计选择（1.0.16 明确）：守卫 TUN 是「全阻断」黑洞，**有意不继承** perApp / allowBypass /
+ * MTU / IPv6 设置——切换期间所有 App 流量都必须被丢弃（不能因 allowBypass 或 perApp 白名单
+ * 出现直连泄漏面）。UI/通知文案必须写明「切换期间全阻断」，不允许把守卫当成普通代理隧道。
  */
 class GuardVpnService : VpnService() {
     private var pfd: ParcelFileDescriptor? = null
@@ -41,6 +47,9 @@ class GuardVpnService : VpnService() {
     /** 守卫存活锁：:guard 进程持有，进程死亡时由内核释放，用于识别残留的 ready marker。 */
     private var aliveChannel: FileChannel? = null
     private var aliveLock: FileLock? = null
+    /** 26：marker 写失败时的明确 blocked 状态（给重试/停止入口）。 */
+    @Volatile
+    private var blockedStateReason: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -74,6 +83,23 @@ class GuardVpnService : VpnService() {
     }
 
     private fun onGuardWatchdogTimeout() {
+        // 26：看门狗重试自动恢复前校验 restore-request/generation/target/用户停止标记；
+        // 不满足（已被 abort、用户已停止、目标不一致）只保持阻断并通知，绝不自动恢复。
+        val gate = GuardRestorePolicy.watchdogGate(
+            restoreRequestText = ProcessRestart.readRestoreRequestText(this),
+            trampolineGeneration = ProcessRestart.readTrampolineGeneration(this),
+            activeEngineWire = activeEngineWire(),
+            userStopMarker = ProcessRestart.hasUserStopMarker(this),
+        )
+        if (gate != GuardRestorePolicy.WatchdogGate.ALLOW_RETRY) {
+            notifyBlockedWatchdog(delivered = false, exhausted = true)
+            PersistentLog.append(
+                "WARN",
+                "[guard] watchdog auto-restore skipped by gate=$gate (TUN kept blocking, no direct passthrough)",
+            )
+            handler.postDelayed(watchdog, EngineSwitchGuardPolicy.GUARD_RETRY_INTERVAL_MS)
+            return
+        }
         when (EngineSwitchGuardPolicy.guardWatchdogAction(pfd != null, watchdogAttempts)) {
             EngineSwitchGuardPolicy.GuardWatchdogAction.NOTHING -> {
                 PersistentLog.append("INFO", "[guard] watchdog stopped: guard no longer owns tunnel")
@@ -167,6 +193,13 @@ class GuardVpnService : VpnService() {
                 .putExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val stopIntent = PendingIntent.getForegroundService(
+            this,
+            93,
+            Intent(this, YuyVpnService::class.java)
+                .setAction(YuyVpnService.ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val text = when {
             exhausted -> "自动恢复未成功，网络仍阻断以防直连；请打开 YUY-Box 重试或停止"
             delivered ->
@@ -182,6 +215,7 @@ class GuardVpnService : VpnService() {
             .setContentIntent(contentIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .addAction(0, "重试连接", retryIntent)
+            .addAction(0, "停止代理", stopIntent)
             .build()
         runCatching { nm.notify(NOTIFICATION_ID, notification) }
     }
@@ -218,11 +252,20 @@ class GuardVpnService : VpnService() {
             }
             fd = established
             pfd = established
+            // 26：TUN 已建立就先写 blocking marker（即使 ready marker 写失败，isBlocking 也必须
+            // 与实际 TUN 状态一致，不能把阻断中的守卫误判为未阻断而放行直连）。
+            writeBlockingMarker()
             // 不给守卫 VPN 读 TUN fd：只保留 fd 阻止系统回收，流量由内核路由到 TUN 后丢弃。
             if (writeReadyMarker()) {
+                blockedStateReason = null
+                runCatching { File(filesDir, BLOCKED_MARKER).delete() }
                 PersistentLog.append("INFO", "[guard] guard VPN established (traffic fail-closed during engine switch)")
             } else {
+                val blocked = GuardRestorePolicy.blockedState(markerWriteOk = false, tunEstablished = true)
+                blockedStateReason = blocked?.reason ?: GuardRestorePolicy.BLOCKED_MARKER_WRITE_FAILED
+                runCatching { File(filesDir, BLOCKED_MARKER).writeText(blockedStateReason.orEmpty()) }
                 PersistentLog.append("ERROR", "[guard] guard VPN established but ready marker write failed; TUN remains blocking (fail-closed) and onRevoke will mark old service FAILED")
+                notifyBlockedWatchdog(delivered = false, exhausted = false)
             }
         } catch (t: Throwable) {
             runCatching { fd?.close() }
@@ -244,6 +287,27 @@ class GuardVpnService : VpnService() {
         PersistentLog.append("ERROR", "[guard] unable to write ready marker: ${it.javaClass.simpleName}: ${it.message}")
         false
     }
+
+    /** 26：TUN 建立即写 blocking marker（isBlocking 与实际 TUN 一致，不依赖 ready marker 写成功）。 */
+    private fun writeBlockingMarker(): Boolean = runCatching {
+        val target = File(filesDir, BLOCKING_MARKER)
+        val tmp = File(filesDir, BLOCKING_MARKER + ".tmp")
+        tmp.writeText(System.currentTimeMillis().toString())
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+        target.isFile
+    }.onFailure {
+        PersistentLog.append("ERROR", "[guard] unable to write blocking marker: ${it.javaClass.simpleName}: ${it.message}")
+    }.getOrDefault(false)
+
+    /** 当前 active meta 的内核 wire（守卫看门狗校验目标内核与恢复请求一致用）。 */
+    private fun activeEngineWire(): String? = runCatching {
+        val file = File(filesDir, "active/${ConnectionManager.ACTIVE_META}")
+        AppJson.decodeFromString(ActiveMeta.serializer(), file.readText()).engine.wire
+    }.getOrNull()
 
     private fun acquireAliveLock(): Boolean {
         releaseAliveLock()
@@ -281,6 +345,7 @@ class GuardVpnService : VpnService() {
 
     override fun onRevoke() {
         runCatching { File(filesDir, READY_MARKER).delete() }
+        runCatching { File(filesDir, BLOCKING_MARKER).delete() }
         shutdown()
         super.onRevoke()
     }
@@ -291,6 +356,8 @@ class GuardVpnService : VpnService() {
         pfd = null
         releaseAliveLock()
         runCatching { File(filesDir, READY_MARKER).delete() }
+        runCatching { File(filesDir, BLOCKING_MARKER).delete() }
+        runCatching { File(filesDir, BLOCKED_MARKER).delete() }
         stopForegroundCompat()
         super.onDestroy()
     }
@@ -301,6 +368,8 @@ class GuardVpnService : VpnService() {
         pfd = null
         releaseAliveLock()
         runCatching { File(filesDir, READY_MARKER).delete() }
+        runCatching { File(filesDir, BLOCKING_MARKER).delete() }
+        runCatching { File(filesDir, BLOCKED_MARKER).delete() }
         stopForegroundCompat()
         stopSelf()
     }
@@ -314,6 +383,10 @@ class GuardVpnService : VpnService() {
         const val ACTION_STOP = "com.yuybox.app.action.GUARD_STOP"
         const val ACTION_STOP_IF_IDLE = "com.yuybox.app.action.GUARD_STOP_IF_IDLE"
         const val READY_MARKER = "guard-ready"
+        /** 26：TUN 已建立即写（不依赖 ready marker），isBlocking 与实际 TUN 状态一致。 */
+        const val BLOCKING_MARKER = "guard-blocking"
+        /** 26：marker 写失败的明确 blocked 状态文件（内容为原因）。 */
+        const val BLOCKED_MARKER = "guard-blocked"
         private const val ALIVE_LOCK = "guard-alive.lock"
         private const val CHANNEL_ID = "yuy_guard"
         private const val NOTIFICATION_ID = 0x4755
@@ -326,8 +399,9 @@ class GuardVpnService : VpnService() {
          */
         fun isBlocking(context: Context): Boolean {
             val app = context.applicationContext ?: context
-            val marker = File(app.filesDir, READY_MARKER)
-            if (!marker.isFile) return false
+            val ready = File(app.filesDir, READY_MARKER)
+            val blocking = File(app.filesDir, BLOCKING_MARKER)
+            if (!ready.isFile && !blocking.isFile) return false
             val aliveFile = File(app.filesDir, ALIVE_LOCK)
             var channel: FileChannel? = null
             return try {
@@ -344,7 +418,8 @@ class GuardVpnService : VpnService() {
                     true
                 } else {
                     // 无人持锁：marker 是守卫进程死亡后的残留，先删 marker 再释放探测锁。
-                    runCatching { marker.delete() }
+                    runCatching { ready.delete() }
+                    runCatching { blocking.delete() }
                     runCatching { lock.release() }
                     false
                 }
@@ -387,9 +462,57 @@ class GuardVpnService : VpnService() {
             }
         }
 
+        /** 26：marker 写失败后的明确 blocked 状态（给 UI/通知重试/停止入口用）。 */
+        fun blockedReason(context: Context): String? = runCatching {
+            val file = File(context.applicationContext?.filesDir ?: context.filesDir, BLOCKED_MARKER)
+            if (file.isFile) file.readText().trim().ifEmpty { GuardRestorePolicy.BLOCKED_MARKER_WRITE_FAILED } else null
+        }.getOrNull()
+
         /** 用户主动停止代理时使用：删除 marker 并强制停止守卫服务（唯一允许恢复直连的路径之一）。 */
         fun stop(context: Context) {
+            val decision = GuardRestorePolicy.decideStop(
+                GuardRestorePolicy.GuardStopReason.USER_STOP,
+                generationValid = false,
+                newTunEstablished = false,
+            )
+            if (decision == GuardRestorePolicy.GuardStopDecision.ALLOW) stopInternal(context)
+        }
+
+        /**
+         * 26：新引擎已建立 TUN 后停止守卫（必须带 generation 并确认新 TUN 已建立）。
+         * 条件不满足时拒绝停止（保留守卫阻断，防止直连窗口）。
+         */
+        fun stopAfterNewTunEstablished(context: Context, generation: Long): Boolean {
+            val decision = GuardRestorePolicy.decideStop(
+                GuardRestorePolicy.GuardStopReason.NEW_TUN_ESTABLISHED,
+                generationValid = generation > 0L,
+                newTunEstablished = true,
+            )
+            if (decision != GuardRestorePolicy.GuardStopDecision.ALLOW) {
+                PersistentLog.append(
+                    "WARN",
+                    "[guard] stop after new TUN denied by policy (generation=$generation); guard keeps blocking",
+                )
+                return false
+            }
+            stopInternal(context)
+            return true
+        }
+
+        /** 26：普通状态清理绝不允许停守卫（CLEANUP 永远 DENY），避免形成直连窗口。 */
+        fun stopForCleanup(context: Context) {
+            val decision = GuardRestorePolicy.decideStop(
+                GuardRestorePolicy.GuardStopReason.CLEANUP,
+                generationValid = false,
+                newTunEstablished = false,
+            )
+            if (decision == GuardRestorePolicy.GuardStopDecision.ALLOW) stopInternal(context)
+        }
+
+        private fun stopInternal(context: Context) {
             runCatching { File(context.filesDir, READY_MARKER).delete() }
+            runCatching { File(context.filesDir, BLOCKING_MARKER).delete() }
+            runCatching { File(context.filesDir, BLOCKED_MARKER).delete() }
             runCatching { context.stopService(Intent(context, GuardVpnService::class.java)) }
         }
 

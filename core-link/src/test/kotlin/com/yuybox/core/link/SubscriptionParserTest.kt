@@ -6,6 +6,7 @@ import com.yuybox.core.model.Protocols
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Base64
@@ -799,5 +800,34 @@ class SubscriptionParserTest {
         assertEquals(front.id, again.first { it.name == "Front" }.id)
         assertEquals(back.id, again.first { it.name == "Back" }.id)
         assertEquals(front.id, again.first { it.name == "Back" }.detourProfileId)
+    }
+
+    @Test
+    fun auditClashDuplicateNameDialerProxyIsReportedInsteadOfBindingFirst() {
+        val yaml = """
+            proxies:
+              - name: Front
+                type: socks5
+                server: front1.example.com
+                port: 1080
+              - name: Front
+                type: socks5
+                server: front2.example.com
+                port: 1080
+              - name: Back
+                type: ss
+                server: back.example.com
+                port: 8388
+                cipher: aes-256-gcm
+                password: test-password
+                dialer-proxy: Front
+        """.trimIndent()
+        val parsed = SubscriptionParser.parseClashYaml(yaml)
+        // 同名节点必须报告，不能静默按首个匹配绑定 dialer-proxy
+        assertTrue(parsed.errors.any { it.field == "name" })
+        val back = parsed.profiles.first { it.name == "Back" }
+        assertNull(back.detourProfileId)
+        assertTrue(back.unsupportedReason?.contains("匹配到多个节点") == true)
+        assertEquals(2, parsed.profiles.count { it.name == "Front" })
     }
 }
