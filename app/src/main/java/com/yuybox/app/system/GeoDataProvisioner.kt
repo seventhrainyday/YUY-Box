@@ -38,10 +38,13 @@ internal data class GeoDataMeta(
  * 1.0.15 起 APK 不再打包 27MB 的 .dat（app/build.gradle.kts 的
  * `androidResources.ignoreAssetsPatterns.add("geodata")`）：
  * - 已安装的数据用 `.geodata-version`（版本）+ `.geodata-meta`（SHA256/数据日期）描述；
- *   每次启动都对 4 个目标文件做真实 SHA256 校验，缺失/损坏 fail-closed，不静默回退。
- * - 有标记但校验失败：拒绝启动（不自动覆盖，保留取证现场），用户可在设置页手动更新。
- * - 无标记且无内置资产（正常新安装）：按需首次下载，下载先校验 SHA256 + 结构后原子替换；
+ *   每次启动都对主文件做真实 SHA256 校验，主文件缺失/损坏 fail-closed，不静默回退。
+ * - mihomo/ 副本按 SHA256 校验（不是只看长度 > 0）；缺失/损坏时从已校验的主文件原子重装（自愈）。
+ * - 有标记但主文件校验失败：拒绝启动（不自动覆盖，保留取证现场），用户可在设置页手动更新。
+ * - 无标记且无内置资产（正常新安装）：按需首次下载（默认直连，可经代理），下载先校验 SHA256 + 结构后原子替换；
  *   离线/下载失败时抛出带明确指引的异常，Mihomo/Xray 不启动，绝不静默直连。
+ * - 1.0.15 首装兜底：调用方（YuyVpnService）用 [configRequiresGeoData] 判断当前配置是否引用 geosite/geoip；
+ *   不引用时不强制 ensure/下载，允许离线启动；引用则必须 ensure 且缺失/损坏明确失败（不能 fail-open）。
  * - 旧版本（1.0.7–1.0.14）已解压的 `.geodata-version == VERSION` 数据继续可用，
  *   升级后无需联网（保留 [VERSION]/[GEOSITE_SHA256]/[GEOIP_SHA256] 的兼容校验）。
  *
@@ -65,12 +68,28 @@ object GeoDataProvisioner {
     const val GEOIP_SHA256 = "3cf2236c19063c1c80803368cca5ff589c5033129fdf9ba154230c689b81fc2a"
 
     const val MISSING_HINT =
-        "尚未下载 GeoIP/GeoSite 数据。请联网后在「设置 → GeoIP/GeoSite 数据」点击更新；" +
-            "Mihomo/Xray 的绕过大陆依赖 geosite.dat/geoip.dat，未就绪时会拒绝启动（不会回退直连）。"
+        "尚未下载 GeoIP/GeoSite 数据，而当前配置引用了 geosite/geoip 规则。请联网后在「设置 → GeoIP/GeoSite 数据」点击更新；" +
+            "未就绪时拒绝启动 Mihomo/Xray（不会回退直连）。若配置不使用 geo 规则，可不依赖 geodata 直接启动。"
+
+    /**
+     * 配置文本是否真的引用了 geodata（Mihomo 的 `GEOSITE,` / `GEOIP,` 规则、`geosite:` / `geoip:` 列出项，
+     * Xray 的 `"geosite:..."` / `"geoip:..."`）。只匹配独立 token，不会把 `geodata-mode`、`geo-auto-update`
+     * 或名字里带 geo 的节点当成引用。
+     *
+     * 1.0.15 首装兜底：配置不引用 geodata 时启动流程不强制 ensure/在线下载（离线也能启动 Mihomo/Xray）；
+     * 一旦配置引用（例如 bypassCn 或用户 GEOSITE/GEOIP 规则）则必须走 ensure，缺失/损坏明确失败（不回退直连）。
+     */
+    fun configRequiresGeoData(config: String): Boolean = GEO_REFERENCE.containsMatchIn(config)
+
+    private val GEO_REFERENCE = Regex("""(?i)(?<![a-z0-9_-])(geosite|geoip)(?![a-z0-9_-])""")
 
     private val lock = Any()
 
-    fun ensure(context: Context) {
+    /**
+     * 启动前 geodata 供应/校验（调用方只在配置引用了 geo 规则时调用，见 [configRequiresGeoData]）。
+     * [proxyRoute] 为 null 表示首次下载走直连；非 null 时每次下载前解析（默认直连 / 可经代理 / 明确失败）。
+     */
+    fun ensure(context: Context, proxyRoute: (() -> GeoDataProxyRoute)? = null) {
         synchronized(lock) {
             val filesDir = context.filesDir
             val assets = context.assets
@@ -100,6 +119,7 @@ object GeoDataProvisioner {
             val summary = GeoDataUpdater(
                 filesDir = filesDir,
                 log = { level, message -> PersistentLog.append(level, message) },
+                proxyRoute = proxyRoute,
             ).updateBlocking()
             if (!summary.success) {
                 val message = "$MISSING_HINT（下载失败：${summary.message}）"
@@ -113,8 +133,9 @@ object GeoDataProvisioner {
 
     /**
      * 可单测的供应入口（不依赖 Android Context/AssetManager）：
-     * - 已有 marker：若 `.geodata-meta` 与 marker 版本一致，按 meta 的 SHA256 校验；
-     *   若 marker == [VERSION]，按传入的（默认常量）SHA256 校验；失败抛错且不覆盖。
+     * - 已有 marker：若 `.geodata-meta` 与 marker 版本一致，按 meta 的 SHA256 校验主文件；
+     *   若 marker == [VERSION]，按传入的（默认常量）SHA256 校验主文件；主文件失败抛错且不覆盖，
+     *   mihomo 副本缺失/哈希不符时从已校验的 files 主文件原子重装（自愈）。
      * - marker 缺失/版本不识别：从内置资产复制到临时文件并校验 SHA256，通过后才原子替换目标。
      * - 任一步失败都抛 IllegalStateException，调用方必须拒绝启动 Mihomo/Xray（fail-closed）。
      */
@@ -133,8 +154,8 @@ object GeoDataProvisioner {
                 onFailed("[geodata] failed to provision bundled geodata: ${t.javaClass.name}: ${t.message}")
             }
             throw IllegalStateException(
-                "离线 geodata 资产缺失或无法解压（Mihomo/Xray 需要 geosite.dat/geoip.dat；" +
-                    "也可在 设置 → GeoIP/GeoSite 数据 在线更新）：${t.message}",
+                "geodata 未就绪或被篡改（Mihomo/Xray 需要 geosite.dat/geoip.dat；" +
+                    "可在 设置 → GeoIP/GeoSite 数据 在线更新）：${t.message}",
                 t,
             )
         }
@@ -153,14 +174,19 @@ object GeoDataProvisioner {
 
         if (markerText.isNotEmpty()) {
             val meta = readMeta(filesDir)
-            if (meta != null && meta.version == markerText) {
-                // 在线更新写入的数据：按 meta 记录的 SHA256 严格校验 4 个目标。
-                verifyAll(filesDir, meta.geositeSha256, meta.geoipSha256)
-                return
+            val expected = when {
+                meta != null && meta.version == markerText -> {
+                    // 在线更新写入的数据：按 meta 记录的 SHA256 校验主文件。
+                    meta.geositeSha256 to meta.geoipSha256
+                }
+                markerText == VERSION -> {
+                    // 1.0.7–1.0.14 解压的内置数据：继续按固定常量校验，升级后离线可用。
+                    geositeSha256 to geoipSha256
+                }
+                else -> null
             }
-            if (markerText == VERSION) {
-                // 1.0.7–1.0.14 解压的内置数据：继续按固定常量校验，升级后离线可用。
-                verifyAll(filesDir, geositeSha256, geoipSha256)
+            if (expected != null) {
+                ensureExistingOrThrow(filesDir, expected.first, expected.second, onProvisioned)
                 return
             }
         }
@@ -196,6 +222,65 @@ object GeoDataProvisioner {
         }
     }
 
+    /**
+     * 已有版本标记时的校验（1.0.15 副本自愈）：
+     * - files/ 主文件（geosite.dat/geoip.dat）按 SHA256 严格校验；缺失/损坏一律 fail-closed，
+     *   明确提示文件名与处理方式，不静默覆盖现场。
+     * - mihomo/ 副本按 SHA256（不是只看长度 > 0）比对；缺失或哈希不符时从已校验的主文件
+     *   原子重装（同目录临时文件 → 校验 → ATOMIC_MOVE），自愈成功后记 INFO 日志。
+     */
+    private fun ensureExistingOrThrow(
+        filesDir: File,
+        geositeSha256: String,
+        geoipSha256: String,
+        onProvisioned: (String) -> Unit,
+    ) {
+        val mihomoDir = File(filesDir, MIHOMO_DIR)
+        val mainGeosite = File(filesDir, GEOSITE_FILE)
+        val mainGeoip = File(filesDir, GEOIP_FILE)
+        verifyOrThrow(mainGeosite, geositeSha256, GEOSITE_FILE)
+        verifyOrThrow(mainGeoip, geoipSha256, GEOIP_FILE)
+        val healedGeosite = healMihomoCopyOrThrow(
+            mainGeosite,
+            File(mihomoDir, GEOSITE_FILE),
+            geositeSha256,
+            "$MIHOMO_DIR/$GEOSITE_FILE",
+        )
+        val healedGeoip = healMihomoCopyOrThrow(
+            mainGeoip,
+            File(mihomoDir, GEOIP_FILE),
+            geoipSha256,
+            "$MIHOMO_DIR/$GEOIP_FILE",
+        )
+        if (healedGeosite || healedGeoip) {
+            val names = buildList {
+                if (healedGeosite) add("$MIHOMO_DIR/$GEOSITE_FILE")
+                if (healedGeoip) add("$MIHOMO_DIR/$GEOIP_FILE")
+            }
+            runCatching {
+                onProvisioned(
+                    "[geodata] restored mihomo copies from files main data: ${names.joinToString(",")} " +
+                        "geosite=$geositeSha256 geoip=$geoipSha256",
+                )
+            }
+        }
+    }
+
+    private fun healMihomoCopyOrThrow(
+        source: File,
+        copy: File,
+        expectedSha256: String,
+        label: String,
+    ): Boolean {
+        if (copy.isFile && copy.length() > 0L) {
+            val actual = runCatching { sha256Hex(copy) }.getOrNull()
+            if (actual != null && actual.equals(expectedSha256, ignoreCase = true)) return false
+        }
+        // 主文件已通过 SHA256 校验：从主文件原子重装副本（写入临时文件 → 再校验 SHA256 → 替换）。
+        installFromFile(source, copy, expectedSha256, label)
+        return true
+    }
+
     /** 设置页/状态展示（不联网、不做全量哈希）。 */
     fun status(context: Context): GeoDataStatus = status(context.filesDir, verifySha = false)
 
@@ -214,7 +299,10 @@ object GeoDataProvisioner {
 
         if (markerText.isEmpty()) {
             return if (!anyTarget) {
-                GeoDataStatus(GeoDataState.MISSING, detail = "尚未下载（首次启用 Mihomo/Xray 前需联网更新）")
+                GeoDataStatus(
+                    GeoDataState.MISSING,
+                    detail = "尚未下载（仅在配置引用 geosite/geoip 规则时需要联网更新；未引用可直接启动）",
+                )
             } else {
                 GeoDataStatus(GeoDataState.MISSING, detail = "geodata 版本标记缺失，需要重新更新")
             }

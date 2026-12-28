@@ -214,4 +214,21 @@ class PersistentLogCoreTest {
             PersistentLog.clear()
         }
     }
+
+    @Test
+    fun appendThrowableRedactsCredentials() {
+        val dir = java.nio.file.Files.createTempDirectory("plog-throw").toFile()
+        val core = PersistentLogCore(dir = dir, redact = { com.yuybox.core.config.LogRedactor.redact(it) })
+        core.start(1L, "test", "jvm")
+        core.appendThrowable(
+            "UncaughtException",
+            IllegalStateException("password=SuperSecret123 token=ghp_abcdefghijklmnopqrstuvwxyz012345"),
+            1_700_000_000_000L,
+        )
+        core.flush()
+        val text = dir.listFiles()!!.filter { it.name.endsWith(".log") }.joinToString("\n") { it.readText() }
+        assertTrue("异常堆栈中的密码不应明文落盘", !text.contains("SuperSecret123"))
+        assertTrue("异常堆栈中的 token 不应明文落盘", !text.contains("ghp_abcdefghijklmnopqrstuvwxyz012345"))
+        assertTrue("堆栈本身仍应保留", text.contains("IllegalStateException"))
+    }
 }

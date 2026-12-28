@@ -36,6 +36,7 @@ import com.yuybox.app.system.GeoDataProvisioner
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.system.GeoDataStatus
 import com.yuybox.app.test.ExitIpChecker
+import com.yuybox.app.test.TcpProbeOutcome
 import com.yuybox.app.test.TcpTester
 import com.yuybox.app.util.ConfigHash
 import com.yuybox.app.util.UpdateChecker
@@ -1445,12 +1446,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun testTcp(profileId: String) {
         val profile = _ui.value.profiles.firstOrNull { it.id == profileId } ?: return
         viewModelScope.launch {
-            val ms = TcpTester.test(profile.server, profile.port, _ui.value.settings.testTimeoutMs)
+            val outcome = TcpTester.testDetailed(profile.server, profile.port, _ui.value.settings.testTimeoutMs)
+            val ms = (outcome as? TcpProbeOutcome.Ok)?.ms
             repository.recordTcpLatency(profileId, ms)
-            note(
-                if (ms == null) "「${profile.name}」TCP 测速失败（超时或不可达）"
-                else "「${profile.name}」TCP ${ms}ms",
-            )
+            when (outcome) {
+                is TcpProbeOutcome.Ok -> note("「${profile.name}」TCP ${outcome.ms}ms")
+                TcpProbeOutcome.ProtectFailed -> {
+                    PersistentLog.append("WARN", "[tcp] protect failed for ${profile.name}; test aborted (not through TUN)")
+                    fail("「${profile.name}」TCP 测速失败：VPN 保护失败，已中止测速（不会进入 TUN 代答）")
+                }
+                TcpProbeOutcome.Timeout -> note("「${profile.name}」TCP 测速失败（超时）")
+                TcpProbeOutcome.Unreachable -> note("「${profile.name}」TCP 测速失败（不可达）")
+            }
         }
     }
 
@@ -1468,13 +1475,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val done = AtomicInteger(0)
             _ui.update { it.copy(testProgress = TestProgress("TCP 测速", 0, profiles.size)) }
             var okCount = 0
+            var protectFailed = 0
             coroutineScope {
                 for (profile in profiles) {
                     launch(Dispatchers.IO) {
                         semaphore.withPermit {
-                            val ms = TcpTester.test(profile.server, profile.port, timeout)
+                            val outcome = TcpTester.testDetailed(profile.server, profile.port, timeout)
+                            val ms = (outcome as? TcpProbeOutcome.Ok)?.ms
                             repository.recordTcpLatency(profile.id, ms)
                             if (ms != null) synchronized(this@MainViewModel) { okCount++ }
+                            if (outcome == TcpProbeOutcome.ProtectFailed) {
+                                synchronized(this@MainViewModel) { protectFailed++ }
+                            }
                             val current = done.incrementAndGet()
                             _ui.update { it.copy(testProgress = TestProgress("TCP 测速", current, profiles.size)) }
                         }
@@ -1482,7 +1494,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             _ui.update { it.copy(testProgress = null) }
-            note("TCP 测速完成：${synchronized(this@MainViewModel) { okCount }}/${profiles.size} 成功")
+            val ok = synchronized(this@MainViewModel) { okCount }
+            val pf = synchronized(this@MainViewModel) { protectFailed }
+            if (pf > 0) {
+                PersistentLog.append("WARN", "[tcp] batch protect failed count=$pf/${profiles.size}")
+                fail("TCP 测速完成：$ok/${profiles.size} 成功，$pf 个因 VPN 保护失败中止（不进入 TUN）")
+            } else {
+                note("TCP 测速完成：$ok/${profiles.size} 成功")
+            }
         }
     }
 

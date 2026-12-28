@@ -100,12 +100,21 @@ class SubscriptionManager(
         if (!(url.startsWith("http://") || url.startsWith("https://"))) {
             return FetchOutcome(error = "订阅地址必须以 http:// 或 https:// 开头", path = path, endpoint = endpoint)
         }
-        val builder = Request.Builder()
-            .url(url)
-            .header("User-Agent", "YUY-Box/1.0 (Android; sing-box 1.14.11)")
-            .header("Accept", "*/*")
-        subscription.etag?.takeIf { it.isNotBlank() }?.let { builder.header("If-None-Match", it) }
-        subscription.lastModified?.takeIf { it.isNotBlank() }?.let { builder.header("If-Modified-Since", it) }
+        val builder = try {
+            Request.Builder()
+                .url(url)
+                .header("User-Agent", "YUY-Box/1.0 (Android; sing-box 1.14.11)")
+                .header("Accept", "*/*")
+                .also { b ->
+                    subscription.etag?.takeIf { it.isNotBlank() }?.let { b.header("If-None-Match", it) }
+                    subscription.lastModified?.takeIf { it.isNotBlank() }?.let { b.header("If-Modified-Since", it) }
+                }
+        } catch (t: Throwable) {
+            // 畸形订阅 URL（非法字符/端口/主机）此前会抛 IllegalArgumentException 使协程崩溃；
+            // 这里明确失败并脱敏，不泄露含 token 的原始 URL。
+            val detail = SubscriptionUpdatePolicy.redactSecrets(t.message ?: t.javaClass.simpleName)
+            return FetchOutcome(error = "订阅地址无效：$detail（旧节点已保留）", path = path, endpoint = endpoint)
+        }
         return try {
             client.newCall(builder.build()).execute().use { response ->
                 val etag = response.header("ETag")
@@ -173,18 +182,19 @@ class SubscriptionManager(
         val outcome = fetch(sub, settings)
         val path = outcome.path
         val pathLog = SubscriptionUpdatePolicy.logPath(path, outcome.endpoint)
-        if (outcome.error != null) {
+        val outcomeError = outcome.error?.let { SubscriptionUpdatePolicy.redactSecrets(it) }
+        if (outcomeError != null) {
             // 失败只写订阅元数据（lastAttemptAt/lastError/lastPath），旧节点原样保留。
             runCatching {
                 repository.updateSubscription(
-                    SubscriptionUpdatePolicy.failedSubscription(sub, outcome.error, path, now),
+                    SubscriptionUpdatePolicy.failedSubscription(sub, outcomeError, path, now),
                 )
             }.onFailure {
                 logger("ERROR", "[SUB] subscription ${sub.name} failure metadata write failed: ${it.javaClass.simpleName}")
             }
-            logger("WARN", "[SUB] subscription ${sub.name} update failed: $pathLog reason=${outcome.error}")
-            notifyFailure(settings, sub, outcome.error, path, now)
-            return@withContext SubscriptionUpdateResult.Failed(outcome.error)
+            logger("WARN", "[SUB] subscription ${sub.name} update failed: $pathLog reason=$outcomeError")
+            notifyFailure(settings, sub, outcomeError, path, now)
+            return@withContext SubscriptionUpdateResult.Failed(outcomeError)
         }
         if (outcome.notModified) {
             repository.updateSubscription(
@@ -228,7 +238,7 @@ class SubscriptionManager(
             )
             SubscriptionUpdateResult.Updated(outcome.profiles.size, outcome.errors, outcome.format)
         } catch (t: Throwable) {
-            val msg = "写入节点失败：${t.message ?: t.javaClass.simpleName}（旧节点已保留）"
+            val msg = "写入节点失败：${SubscriptionUpdatePolicy.redactSecrets(t.message ?: t.javaClass.simpleName)}（旧节点已保留）"
             logger("ERROR", "[SUB] subscription ${sub.name} update transaction failed: $pathLog error=${t.javaClass.simpleName}")
             runCatching {
                 repository.updateSubscription(

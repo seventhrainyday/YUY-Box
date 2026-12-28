@@ -1,12 +1,46 @@
 package com.yuybox.app.service
 
+import com.yuybox.core.config.EngineSelection
+import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
 
-/** 一次 URL 探活的结果（应用层成功 / 失败或超时）。 */
-enum class HealthProbeOutcome { SUCCESS, FAILURE }
+/**
+ * 一次 URL 探活的结果：
+ * - [SUCCESS] 延迟恢复；
+ * - [FAILURE] 连接/环境正常但 URL 探活真失败或超时；
+ * - [SKIPPED] 环境原因（无网络/未连接/本地入站不可用等）未完成探活，不算节点死、不计数。
+ */
+enum class HealthProbeOutcome { SUCCESS, FAILURE, SKIPPED }
+
+/**
+ * 1.0.15 #6 探活失败归因：只有 [countsAsNodeFailure] 为 true 的 [NODE_FAILURE]
+ * 才允许计入节点连续失败；其余都是环境/前置条件问题，不算节点死。
+ */
+enum class HealthProbeAttribution {
+    /** 连接正常且 URL 探活真失败/超时：计入节点连续失败。 */
+    NODE_FAILURE,
+
+    /** 服务未 STARTED，或 VPN 模式 TUN 未建立（VPN 未连接）。 */
+    VPN_NOT_CONNECTED,
+
+    /** 没有可用的非 VPN 底层网络（无网络 / 底层无网络）。 */
+    NO_UNDERLYING_NETWORK,
+
+    /** 本地 mixed 入站不可用（Xray 应用层 URL 探活依赖，或端口/开关不可用）。 */
+    LOCAL_INBOUND_UNAVAILABLE,
+
+    /** 节点尚未参与当前配置 / 没有探活 tag，被跳过。 */
+    NOT_PROBEABLE,
+
+    /** 其它环境原因被跳过（如探测期间连接/内核变化）。 */
+    SKIPPED;
+
+    val countsAsNodeFailure: Boolean get() = this == NODE_FAILURE
+}
 
 /** 探活计数器的决策：健康、失败累计、达到阈值需要故障转移。 */
 sealed interface NodeHealthDecision {
@@ -18,6 +52,9 @@ sealed interface NodeHealthDecision {
 
     /** 连续失败达到阈值，需要切换节点；[consecutiveFailures] 为触发阈值。 */
     data class Failover(val consecutiveFailures: Int) : NodeHealthDecision
+
+    /** 环境原因被跳过：不累计、也不清零失败计数。 */
+    data object Skipped : NodeHealthDecision
 }
 
 /**
@@ -39,6 +76,7 @@ class NodeHealthTracker(
             consecutiveFailures = 0
             NodeHealthDecision.Healthy
         }
+        HealthProbeOutcome.SKIPPED -> NodeHealthDecision.Skipped
         HealthProbeOutcome.FAILURE -> {
             consecutiveFailures += 1
             if (consecutiveFailures >= failureThreshold) {
@@ -72,14 +110,69 @@ object NodeHealthPolicy {
     const val MAX_INTERVAL_SECONDS = 600
     const val DEFAULT_FAILURE_THRESHOLD = 3
     const val SCREEN_OFF_MULTIPLIER = 3
+    /** 1.0.15 #6 自动切换后的冷却期（秒）：防 A/B 节点振荡与通知刷屏；设置值会被夹紧到上下限。 */
+    const val DEFAULT_COOLDOWN_SECONDS = 60
+    const val MIN_COOLDOWN_SECONDS = 10
+    const val MAX_COOLDOWN_SECONDS = 600
+    /** 1.0.15 #6 连续无候选通知限频间隔（秒）：首次立即，之后同一连续无候选每 10 分钟最多一次。 */
+    const val NO_CANDIDATE_NOTIFY_INTERVAL_SECONDS = 600
 
     fun normalizeIntervalSeconds(seconds: Int): Int =
         seconds.coerceIn(MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)
+
+    fun normalizeCooldownSeconds(seconds: Int): Int =
+        seconds.coerceIn(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS)
+
+    fun cooldownMs(seconds: Int): Long = normalizeCooldownSeconds(seconds) * 1_000L
 
     /** 当前屏幕状态下的探活间隔：亮屏按设置值，息屏拉长（不持 WakeLock，由服务自然休眠唤醒）。 */
     fun probeIntervalMs(intervalSeconds: Int, interactive: Boolean): Long {
         val baseMs = normalizeIntervalSeconds(intervalSeconds) * 1_000L
         return if (interactive) baseMs else baseMs * SCREEN_OFF_MULTIPLIER
+    }
+
+    /**
+     * 1.0.15 #6 探活前置检查（纯函数）：返回 null 表示环境正常可以探活；
+     * 非 null 为跳过归因，调用方不得把本次探活计入节点失败。
+     * 覆盖：VPN 未连接/服务未 STARTED、无网络或底层非 VPN 网络不可用、
+     * Xray 应用层探活所需的本地 mixed 入站不可用、节点无探活 tag（被跳过）。
+     */
+    fun probePrecheck(
+        serviceStarted: Boolean,
+        vpnMode: Boolean,
+        vpnTunActive: Boolean,
+        hasUnderlyingNetwork: Boolean,
+        engine: KernelEngine,
+        localInboundAvailable: Boolean,
+        probeTag: String?,
+    ): HealthProbeAttribution? = when {
+        !serviceStarted || (vpnMode && !vpnTunActive) -> HealthProbeAttribution.VPN_NOT_CONNECTED
+        !hasUnderlyingNetwork -> HealthProbeAttribution.NO_UNDERLYING_NETWORK
+        engine == KernelEngine.XRAY && !localInboundAvailable ->
+            HealthProbeAttribution.LOCAL_INBOUND_UNAVAILABLE
+        probeTag.isNullOrBlank() -> HealthProbeAttribution.NOT_PROBEABLE
+        else -> null
+    }
+
+    /**
+     * URL 探活触发错误的归因：内核未运行/未连接、本地混合入站未开启等环境原因返回跳过归因，
+     * 返回 null 才表示是节点自身的 URL 探活失败（应计入失败次数）。
+     */
+    fun skippedAttributionForTriggerError(error: String?): HealthProbeAttribution? {
+        if (error.isNullOrBlank()) return null
+        val text = error.lowercase()
+        return when {
+            "本地混合入站" in text ||
+                "本地入站" in text ||
+                "local mixed" in text ||
+                "local inbound" in text -> HealthProbeAttribution.LOCAL_INBOUND_UNAVAILABLE
+            "未运行" in text ||
+                "未连接" in text ||
+                "请先连接" in text ||
+                "not running" in text ||
+                "not connected" in text -> HealthProbeAttribution.VPN_NOT_CONNECTED
+            else -> null
+        }
     }
 
     /**
@@ -146,6 +239,24 @@ object NodeHealthPolicy {
         return scope.filter { it.id != current.id && it.id !in excludedIds && it.usable }
     }
 
+    /**
+     * 1.0.15 #6 异内核候选默认不自动切内核：
+     * 候选按 [EngineSelection.forProfile]（节点内核覆盖优先，否则默认内核）解析出的内核
+     * 必须与当前运行内核一致；需要不同内核的候选默认跳过。
+     */
+    fun isSameEngineCandidate(
+        candidate: ProxyProfile,
+        settings: AppSettings,
+        currentEngine: KernelEngine,
+    ): Boolean = EngineSelection.forProfile(candidate, settings) == currentEngine
+
+    /** 过滤出不需要切换内核的候选；被过滤掉的候选不参与延迟挑选。 */
+    fun engineCompatibleCandidates(
+        candidates: List<ProxyProfile>,
+        settings: AppSettings,
+        currentEngine: KernelEngine,
+    ): List<ProxyProfile> = candidates.filter { isSameEngineCandidate(it, settings, currentEngine) }
+
     /** 取已知正延迟最低的候选；延迟相同按排序/名称稳定；没有已知延迟的候选不参与（无候选返回 null）。 */
     fun selectLowestLatency(candidates: List<ProxyProfile>, latencyMs: Map<String, Int>): ProxyProfile? =
         candidates.asSequence()
@@ -172,13 +283,29 @@ object NodeHealthPolicy {
             "Current node \"$fromName\" failed $failures consecutive URL health checks; requested a switch to the lowest-latency available node \"$toName\" in the same group/subscription and is reloading the config."
         }
 
-    /** 无候选：保持旧连接，明确告知不切换。 */
-    fun noCandidateNotice(isChinese: Boolean, currentName: String, failures: Int): String =
-        if (isChinese) {
-            "当前节点「$currentName」连续 $failures 次 URL 探活失败，但同订阅/分组内没有延迟已知、已启用且可用的候选节点；已保持当前连接，请手动检查节点或重新测速。"
+    /** 无候选：保持旧连接，明确告知不切换；[engineSkipped] 为因异内核被默认跳过的候选数量。 */
+    fun noCandidateNotice(
+        isChinese: Boolean,
+        currentName: String,
+        failures: Int,
+        engineSkipped: Int = 0,
+    ): String {
+        val engineNoteZh = if (engineSkipped > 0) {
+            "另有 $engineSkipped 个候选需要切换内核，已按默认策略跳过（不自动切换内核）。"
         } else {
-            "Current node \"$currentName\" failed $failures consecutive URL health checks, but there is no known-latency, enabled and usable candidate in the same group/subscription; the current connection is kept. Check nodes or run a speed test manually."
+            ""
         }
+        val engineNoteEn = if (engineSkipped > 0) {
+            " $engineSkipped candidate(s) require a different kernel and were skipped by default (no automatic kernel switch)."
+        } else {
+            ""
+        }
+        return if (isChinese) {
+            "当前节点「$currentName」连续 $failures 次 URL 探活失败，但同订阅/分组内没有延迟已知、已启用且可用的候选节点；已保持当前连接，请手动检查节点或重新测速。$engineNoteZh"
+        } else {
+            "Current node \"$currentName\" failed $failures consecutive URL health checks, but there is no known-latency, enabled and usable candidate in the same group/subscription; the current connection is kept. Check nodes or run a speed test manually.$engineNoteEn"
+        }
+    }
 
     /** 切换失败：保持旧连接，明确告知原因与目标节点。 */
     fun switchFailedNotice(
@@ -193,4 +320,57 @@ object NodeHealthPolicy {
         } else {
             "Current node \"$fromName\" failed $failures consecutive URL health checks; automatic switch to \"$toName\" failed: $error. The current connection is kept."
         }
+}
+
+/**
+ * 1.0.15 #6 故障转移冷却与连续无候选通知限频（纯 JVM，时钟可注入，可单测）：
+ * - 一次自动切换（selectOutbound 或 reload）成功后进入冷却期：冷却期内不再自动切换，
+ *   避免 A/B 两个节点来回振荡，也避免连续切换通知刷屏；冷却秒数可配置但夹紧到
+ *   [NodeHealthPolicy.MIN_COOLDOWN_SECONDS, NodeHealthPolicy.MAX_COOLDOWN_SECONDS]；
+ * - 连续无候选只在首次立即通知，之后同一连续无候选每
+ *   [NodeHealthPolicy.NO_CANDIDATE_NOTIFY_INTERVAL_SECONDS] 最多通知一次；
+ * - 节点恢复健康 / 切换成功 / 连接状态变化时由调用方 resetNoCandidate / reset 清空状态。
+ */
+class NodeHealthFailoverGuard(
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private var lastSwitchAtMs: Long? = null
+    private var lastNoCandidateNotifyAtMs: Long? = null
+
+    /** 冷却期剩余毫秒；0 表示当前允许自动切换。 */
+    fun cooldownRemainingMs(cooldownSeconds: Int = NodeHealthPolicy.DEFAULT_COOLDOWN_SECONDS): Long {
+        val last = lastSwitchAtMs ?: return 0L
+        val elapsed = (nowMs() - last).coerceAtLeast(0L)
+        return (NodeHealthPolicy.cooldownMs(cooldownSeconds) - elapsed).coerceAtLeast(0L)
+    }
+
+    fun canSwitch(cooldownSeconds: Int = NodeHealthPolicy.DEFAULT_COOLDOWN_SECONDS): Boolean =
+        cooldownRemainingMs(cooldownSeconds) == 0L
+
+    /** 自动切换成功（内核已接受 selectOutbound 或已发起 reload）后记录冷却起点。 */
+    fun onSwitched() {
+        lastSwitchAtMs = nowMs()
+    }
+
+    /** 连续无候选通知是否允许发出：首次立即，之后按间隔限频。 */
+    fun shouldNotifyNoCandidate(): Boolean {
+        val last = lastNoCandidateNotifyAtMs ?: return true
+        val elapsed = (nowMs() - last).coerceAtLeast(0L)
+        return elapsed >= NodeHealthPolicy.NO_CANDIDATE_NOTIFY_INTERVAL_SECONDS * 1_000L
+    }
+
+    fun onNoCandidateNotified() {
+        lastNoCandidateNotifyAtMs = nowMs()
+    }
+
+    /** 当前节点恢复健康或切换成功：结束连续无候选，下次无候选通知立即发出。 */
+    fun resetNoCandidate() {
+        lastNoCandidateNotifyAtMs = null
+    }
+
+    /** 连接停止/开关关闭等状态变化：冷却与无候选通知状态全部清空。 */
+    fun reset() {
+        lastSwitchAtMs = null
+        lastNoCandidateNotifyAtMs = null
+    }
 }

@@ -109,32 +109,120 @@ class GeoDataProvisionerTest {
     }
 
     @Test
-    fun markerHitRejectsTamperedTargetEvenWhenLengthIsUnchanged() {
-        val filesDir = tempDir("geodata-tampered-test")
+    fun markerHitHealsTamperedMihomoCopyFromMainFileEvenWhenLengthIsUnchanged() {
+        val filesDir = tempDir("geodata-tampered-copy-test")
         provisionGood(filesDir)
-        val target = File(filesDir, "mihomo/geosite.dat")
-        target.writeBytes(ByteArray(geositeBytes.size) { 'X'.code.toByte() })
-        assertEquals(geositeBytes.size.toLong(), target.length())
+        val copy = File(filesDir, "mihomo/geosite.dat")
+        copy.writeBytes(ByteArray(geositeBytes.size) { 'X'.code.toByte() })
+        assertEquals(geositeBytes.size.toLong(), copy.length())
 
         var opened = 0
         val failedLogs = mutableListOf<String>()
+        val provisionedLogs = mutableListOf<String>()
+        // 副本同长度篡改：校验 SHA256 发现不一致，从已校验的 files/ 主文件原子重装（不重新读资产）。
+        GeoDataProvisioner.ensureLocked(
+            filesDir = filesDir,
+            openAsset = {
+                opened += 1
+                throw AssertionError("副本自愈应从 files 主文件重装，不应重新读取资产")
+            },
+            geositeSha256 = sha256(geositeBytes),
+            geoipSha256 = sha256(geoipBytes),
+            onProvisioned = { provisionedLogs += it },
+            onFailed = { failedLogs += it },
+        )
+
+        assertEquals(0, opened)
+        assertTrue(failedLogs.isEmpty())
+        assertBytes(geositeBytes, copy)
+        assertBytes(geoipBytes, File(filesDir, "mihomo/geoip.dat"))
+        assertTrue(provisionedLogs.single().contains("restored mihomo copies"))
+        assertTrue(provisionedLogs.single().contains("mihomo/geosite.dat"))
+        assertTrue(tmpFiles(filesDir).isEmpty())
+    }
+
+    @Test
+    fun markerHitHealsMissingMihomoCopyFromMainFile() {
+        val filesDir = tempDir("geodata-missing-copy-test")
+        provisionGood(filesDir)
+        File(filesDir, "mihomo/geoip.dat").delete()
+
+        var opened = 0
+        GeoDataProvisioner.ensureLocked(
+            filesDir = filesDir,
+            openAsset = {
+                opened += 1
+                throw AssertionError("副本缺失应从 files 主文件重装，不应重新读取资产")
+            },
+            geositeSha256 = sha256(geositeBytes),
+            geoipSha256 = sha256(geoipBytes),
+        )
+
+        assertEquals(0, opened)
+        assertBytes(geoipBytes, File(filesDir, "mihomo/geoip.dat"))
+        assertBytes(geositeBytes, File(filesDir, "mihomo/geosite.dat"))
+        assertTrue(tmpFiles(filesDir).isEmpty())
+    }
+
+    @Test
+    fun mainFileTamperedFailsClosedEvenWhenMihomoCopiesIntact() {
+        val filesDir = tempDir("geodata-main-tampered-test")
+        provisionGood(filesDir)
+        val main = File(filesDir, "geosite.dat")
+        main.writeBytes(ByteArray(geositeBytes.size) { 'X'.code.toByte() })
+        assertEquals(geositeBytes.size.toLong(), main.length())
+        val copyBefore = File(filesDir, "mihomo/geosite.dat").readBytes()
+
+        var opened = 0
         val error = assertThrows(IllegalStateException::class.java) {
             GeoDataProvisioner.ensureLocked(
                 filesDir = filesDir,
                 openAsset = {
                     opened += 1
-                    throw AssertionError("目标被篡改时必须拒绝启动，而不是重新复制资产掩盖问题")
+                    throw AssertionError("主文件损坏必须 fail-closed，不能静默重装")
                 },
                 geositeSha256 = sha256(geositeBytes),
                 geoipSha256 = sha256(geoipBytes),
-                onFailed = { failedLogs += it },
             )
         }
 
         assertEquals(0, opened)
         assertTrue(error.message.orEmpty().contains("SHA256 校验失败"))
-        assertTrue(error.message.orEmpty().contains("mihomo/geosite.dat"))
-        assertTrue(failedLogs.single().contains("failed to provision bundled geodata"))
+        assertTrue(error.message.orEmpty().contains("geosite.dat"))
+        // 主文件保持损坏现场，未被副本或资产覆盖；副本也没被动过。
+        assertTrue(geositeBytes.contentEquals(copyBefore))
+        assertEquals(GeoDataState.INVALID, GeoDataProvisioner.status(filesDir, verifySha = true).state)
+    }
+
+    @Test
+    fun configRequiresGeoDataMatchesOnlyRealGeoReferences() {
+        // 不引用 geodata 的 Mihomo 配置：只有 geodata-mode / geo-auto-update 和普通规则。
+        val noGeo = """
+            mode: rule
+            geodata-mode: true
+            geo-auto-update: false
+            rules:
+              - DOMAIN-SUFFIX,example.com,DIRECT
+              - IP-CIDR,198.18.0.0/15,REJECT,no-resolve
+              - MATCH,PROXY
+        """.trimIndent()
+        assertFalse(GeoDataProvisioner.configRequiresGeoData(noGeo))
+
+        val mihomoBypassCn = "rules:\n  - GEOSITE,cn,DIRECT\n  - GEOIP,cn,DIRECT,no-resolve\n"
+        assertTrue(GeoDataProvisioner.configRequiresGeoData(mihomoBypassCn))
+
+        val mihomoDnsPolicy = "nameserver-policy:\n  geosite:cn:\n    - udp://223.5.5.5:53\n"
+        assertTrue(GeoDataProvisioner.configRequiresGeoData(mihomoDnsPolicy))
+
+        val xrayRoute = """{"routing":{"rules":[{"domain":["geosite:cn"],"outboundTag":"direct"}]}}"""
+        assertTrue(GeoDataProvisioner.configRequiresGeoData(xrayRoute))
+
+        val xrayGeoip = """{"routing":{"rules":[{"ip":["geoip:cn"],"outboundTag":"direct"}]}}"""
+        assertTrue(GeoDataProvisioner.configRequiresGeoData(xrayGeoip))
+
+        // 名字里带 geo 的节点/分组不算引用。
+        val nodeNames = "proxies:\n  - name: geoip-hk-node\n  - name: mygeosite\nrules:\n  - MATCH,geo\n"
+        assertFalse(GeoDataProvisioner.configRequiresGeoData(nodeNames))
     }
 
     @Test

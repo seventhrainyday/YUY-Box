@@ -246,6 +246,10 @@ class MihomoEngine internal constructor(
                 this@MihomoEngine.settings = session.settings
                 this@MihomoEngine.groupTags = session.groupTags.values.toSet()
                 startKernel(session, reuseTunFd = reusedFd)
+                // 1.0.14 #3：reload 后真实绑定后验。同端口切换 lanShare 时预检会跳过探测，
+                // 若新监听（0.0.0.0/回环）实际绑定失败，mihomo 只写自身日志；这里以真实 TCP 连接
+                // 确认配置要求的本地混合入站确实已在监听，失败抛出走回滚（旧会话恢复）。
+                verifyReloadLocalMixedListening(session)
             } catch (t: Throwable) {
                 val newFailure = t.message ?: t.javaClass.simpleName
                 val fdStillOpen = tunFd
@@ -556,11 +560,20 @@ class MihomoEngine internal constructor(
     private suspend fun connectionsLoop(api: ClashApiClient) {
         while (currentCoroutineContext().isActive && !stopping) {
             var nextDelayMs = connectionsPollPolicy.currentIntervalMs
+            // 1.0.15 #1-B：取数前捕获代次快照。本批 /connections 累计值只属于该代次；
+            // 采样期间代次被推进（reload/stop/切内核）时，整批丢弃——
+            // 绝不在 emit 时现读 generation 给旧代次数据盖新戳。
+            val generationSnapshot = engineGeneration
             try {
                 val previousUploadTotal = lastUploadTotal
                 val previousDownloadTotal = lastDownloadTotal
                 val previousConnectionCount = lastConnectionCount
                 val snapshot = api.connections()
+                if (generationSnapshot != engineGeneration) {
+                    // 旧代次批次：不更新任何累计/总流量、不 emit；下轮按新代次重新取数。
+                    awaitNextConnectionsPoll(nextDelayMs)
+                    continue
+                }
                 lastUploadTotal = snapshot.uploadTotal
                 lastDownloadTotal = snapshot.downloadTotal
                 lastMemory = snapshot.memory
@@ -598,13 +611,18 @@ class MihomoEngine internal constructor(
                 }
                 // 已消失的连接：保留累计值（最终字节可能在下一次 poll 前丢失，属 /connections 快照语义）。
                 connectionTotals.keys.retainAll(activeIds)
+                // emit 前复检同代：处理期间代次被推进则整批丢弃，不 emit 任何 OutboundTraffic。
+                if (generationSnapshot != engineGeneration) {
+                    awaitNextConnectionsPoll(nextDelayMs)
+                    continue
+                }
                 for ((tag, total) in outboundCumulative) {
                     emit(
                         EngineEvent.OutboundTraffic(
                             tag = tag,
                             uplinkTotal = total.first,
                             downloadTotal = total.second,
-                            generation = generation,
+                            generation = generationSnapshot,
                         ),
                     )
                 }
@@ -629,12 +647,17 @@ class MihomoEngine internal constructor(
                 proxiesPollPolicy.onActivity()
             }
             if (stopping) return
-            logConnectionsBackoff(nextDelayMs)
-            // 流量流报告有流量时立即唤醒；否则按退避后的间隔等待（不持 WakeLock）。
-            if (withTimeoutOrNull(nextDelayMs) { connectionsPollWakeup.receive() } != null) {
-                connectionsPollPolicy.onActivity()
-                proxiesPollPolicy.onActivity()
-            }
+            awaitNextConnectionsPoll(nextDelayMs)
+        }
+    }
+
+    /** 连接轮询等待：流量流报告有流量时立即唤醒；否则按退避后的间隔等待（不持 WakeLock）。 */
+    private suspend fun awaitNextConnectionsPoll(nextDelayMs: Long) {
+        if (stopping) return
+        logConnectionsBackoff(nextDelayMs)
+        if (withTimeoutOrNull(nextDelayMs) { connectionsPollWakeup.receive() } != null) {
+            connectionsPollPolicy.onActivity()
+            proxiesPollPolicy.onActivity()
         }
     }
 
@@ -696,8 +719,51 @@ class MihomoEngine internal constructor(
         )
     }
 
+    /**
+     * reload 后校验配置要求的本地入站端口确实在监听（配置里有 mixed-port/socks-port/port 时）。
+     * 同端口切换 lanShare 时预检会跳过探测；若新监听实际绑定失败，mihomo 只写自身日志仍返回成功，
+     * 这里以真实 TCP 连接确认，失败抛错走 reload 回滚恢复旧会话。测试/无本地入站的配置直接跳过。
+     */
+    private fun verifyReloadLocalMixedListening(session: EngineSession) {
+        if (!session.settings.localMixedEnabled) return
+        val port = configuredLocalPort(session.config) ?: return
+        val host = "127.0.0.1"
+        val deadline = System.currentTimeMillis() + LOCAL_LISTEN_VERIFY_TIMEOUT_MS
+        var last: Throwable? = null
+        while (System.currentTimeMillis() <= deadline) {
+            try {
+                java.net.Socket().use { sock ->
+                    sock.connect(java.net.InetSocketAddress(host, port), 200)
+                }
+                return
+            } catch (t: Throwable) {
+                last = t
+                Thread.sleep(50)
+            }
+        }
+        throw IllegalStateException(
+            "Mihomo reload 后本地入站 $host:$port 未在监听（绑定失败，端口可能被占用）：" +
+                (last?.message ?: "connect failed"),
+        )
+    }
+
+    /** 从生成的 YAML 读取 mixed/socks/http 本地监听端口；未配置返回 null。 */
+    private fun configuredLocalPort(config: String): Int? {
+        val patterns = listOf(
+            Regex("""(?m)^\s*mixed-port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
+            Regex("""(?m)^\s*socks-port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
+            Regex("""(?m)^\s*port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
+        )
+        for (p in patterns) {
+            val v = p.find(config)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (v != null && v in 1..65535) return v
+        }
+        return null
+    }
+
     companion object {
         private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
+        private const val LOCAL_LISTEN_VERIFY_TIMEOUT_MS = 1_500L
         private const val API_READY_TIMEOUT_MS = 8000L
         private const val RECONNECT_DELAY_MS = 1000L
         private const val TELEMETRY_WARN_INTERVAL_MS = 30_000L

@@ -772,13 +772,29 @@ class YuyVpnService : VpnService(), EngineHost {
             throw IllegalStateException(message)
         }
         if (meta.engine == com.yuybox.core.model.KernelEngine.MIHOMO || meta.engine == com.yuybox.core.model.KernelEngine.XRAY) {
-            EngineTrace.step(engineTrace, "geodata ensure before", "engine=${meta.engine.wire}")
-            try {
-                com.yuybox.app.system.GeoDataProvisioner.ensure(applicationContext)
-                EngineTrace.step(engineTrace, "geodata ensure ok", "engine=${meta.engine.wire}")
-            } catch (t: Throwable) {
-                EngineTrace.error(engineTrace, "geodata ensure failed", "reason=${t.message ?: t.javaClass.name}")
-                throw t
+            // 1.0.15 首装兜底：只有当前配置真的引用 geosite/geoip 时才强制 ensure/下载；
+            // 不引用时允许离线启动（不会因为没下载 27MB geodata 而卡死 Mihomo/Xray）。
+            // 配置引用 geo 数据却没有数据时仍由 ensure 明确失败（fail-closed，不回退直连）。
+            if (com.yuybox.app.system.GeoDataProvisioner.configRequiresGeoData(config)) {
+                EngineTrace.step(engineTrace, "geodata required by config; ensure before", "engine=${meta.engine.wire}")
+                try {
+                    com.yuybox.app.system.GeoDataProvisioner.ensure(applicationContext) {
+                        com.yuybox.app.system.GeoDataUpdatePolicy.route(
+                            settings,
+                            ServiceState.status.value == ConnectionStatus.STARTED,
+                        )
+                    }
+                    EngineTrace.step(engineTrace, "geodata ensure ok", "engine=${meta.engine.wire}")
+                } catch (t: Throwable) {
+                    EngineTrace.error(engineTrace, "geodata ensure failed", "reason=${t.message ?: t.javaClass.name}")
+                    throw t
+                }
+            } else {
+                EngineTrace.step(engineTrace, "geodata not referenced by config; skip ensure", "engine=${meta.engine.wire}")
+                serviceLog(
+                    ServiceState.LEVEL_INFO,
+                    "[geodata] 配置未引用 geosite/geoip，跳过 geodata 强制下载（允许离线启动）",
+                )
             }
         }
         EngineTrace.step(engineTrace, "ensureInitialized before create", "engine=${meta.engine.wire}")
@@ -1389,6 +1405,8 @@ class YuyVpnService : VpnService(), EngineHost {
     private fun handleEngineEvent(engine: Engine, event: EngineEvent) {
         if (event is EngineEvent.OutboundTraffic) {
             // 服务层按当前代次丢弃旧事件：reload/stop/切内核前缓冲或在途的旧累计值不得串入新会话。
+            // 引擎侧已在取数前捕获代次快照、emit 前复检同代（1.0.15 #1-B），这里再按当前代次复核：
+            // 事件代次必须同时等于服务当前代次与该引擎当前代次，否则一律丢弃。
             if (event.generation != currentEngineGeneration || event.generation != engine.generation) return
             trafficSplitTracker.onOutbound(event.tag, event.uplinkTotal, event.downloadTotal, event.generation)
             val nodeDeltas = nodeTrafficAccumulator.onCumulative(
@@ -1477,11 +1495,14 @@ class YuyVpnService : VpnService(), EngineHost {
     private suspend fun runNodeHealthLoop() {
         val app = application as YuyBoxApp
         val tracker = NodeHealthTracker()
+        val failoverGuard = NodeHealthFailoverGuard()
         val failedProfileIds = LinkedHashSet<String>()
         var lastCurrentId: String? = null
         while (currentCoroutineContext().isActive) {
             if (ServiceState.status.value != ConnectionStatus.STARTED) {
                 tracker.reset()
+                // reload 会短暂进入 STARTING：保持冷却，避免自动切换后立刻被 A/B 振荡绕过。
+                if (ServiceState.status.value != ConnectionStatus.STARTING) failoverGuard.reset()
                 failedProfileIds.clear()
                 lastCurrentId = null
                 // 未连接时挂起等待，不做周期唤醒。
@@ -1491,6 +1512,7 @@ class YuyVpnService : VpnService(), EngineHost {
             if (currentEngine == null) {
                 // 状态与引擎换代瞬间不一致：短暂退避，避免紧循环。
                 tracker.reset()
+                failoverGuard.reset()
                 failedProfileIds.clear()
                 lastCurrentId = null
                 delay(HEALTH_IDLE_POLL_MS)
@@ -1503,6 +1525,7 @@ class YuyVpnService : VpnService(), EngineHost {
             }
             if (!settings.nodeHealthCheckEnabled) {
                 tracker.reset()
+                failoverGuard.reset()
                 failedProfileIds.clear()
                 lastCurrentId = null
                 // 开关关闭期间挂起，重新开启后恢复（不轮询、不通知）。
@@ -1516,6 +1539,7 @@ class YuyVpnService : VpnService(), EngineHost {
             if (!NodeHealthPolicy.isEnabled(true, settings.selectedProfileId, profiles, groups, settings.routeMode)) {
                 // CHAIN / URL_TEST 组由内核自动挑选节点（或链专门管理），不重复接管。
                 tracker.reset()
+                failoverGuard.reset()
                 failedProfileIds.clear()
                 lastCurrentId = null
                 delay(intervalMs)
@@ -1546,12 +1570,28 @@ class YuyVpnService : VpnService(), EngineHost {
             } else {
                 ServiceState.profileTags.value[current.id]
             }
-            if (probeTag.isNullOrBlank()) {
-                tracker.reset()
+            // 1.0.15 #6 探活失败归因：无网络/底层无网络/本地入站不可用/VPN 未连接/被跳过等
+            // 均不算节点死，不进入失败计数；只有环境正常且 URL 探活真失败/超时才计次。
+            val localInboundAvailable = settings.localMixedEnabled && settings.localSocksPort in 1..65535
+            val hasUnderlyingNetwork = runCatching { pickUnderlyingNetwork() != null }.getOrDefault(false)
+            val skipAttribution = NodeHealthPolicy.probePrecheck(
+                serviceStarted = ServiceState.status.value == ConnectionStatus.STARTED,
+                vpnMode = settings.serviceMode == ServiceMode.VPN,
+                vpnTunActive = tunPfd != null,
+                hasUnderlyingNetwork = hasUnderlyingNetwork,
+                engine = engine,
+                localInboundAvailable = localInboundAvailable,
+                probeTag = probeTag,
+            )
+            if (skipAttribution != null) {
+                serviceLog(
+                    ServiceState.LEVEL_INFO,
+                    "health: probe skipped (${skipAttribution.name.lowercase()}) node='${current.name}', not counted as node failure",
+                )
                 delay(intervalMs)
                 continue
             }
-            val outcome = probeNodeHealth(settings, probeTag)
+            val outcome = probeNodeHealth(settings, probeTag.orEmpty())
             if (ServiceState.status.value != ConnectionStatus.STARTED || currentEngine == null) {
                 // 探测期间连接已停止/重载：本轮结果作废，不累计失败。
                 tracker.reset()
@@ -1559,14 +1599,33 @@ class YuyVpnService : VpnService(), EngineHost {
                 continue
             }
             when (val decision = tracker.onProbe(outcome)) {
-                is NodeHealthDecision.Healthy -> failedProfileIds.clear()
+                is NodeHealthDecision.Healthy -> {
+                    failedProfileIds.clear()
+                    failoverGuard.resetNoCandidate()
+                }
                 is NodeHealthDecision.FailureCounted -> serviceLog(
                     ServiceState.LEVEL_WARN,
                     "health: node '${current.name}' URL probe failed (${decision.consecutiveFailures}/$HEALTH_FAILURE_THRESHOLD)",
                 )
+                is NodeHealthDecision.Skipped -> serviceLog(
+                    ServiceState.LEVEL_INFO,
+                    "health: node '${current.name}' probe skipped by environment, failure count not changed",
+                )
                 is NodeHealthDecision.Failover -> {
                     failedProfileIds += current.id
-                    failoverNodeHealth(app, settings, profiles, groups, current, failedProfileIds, decision.consecutiveFailures)
+                    val remainingMs = failoverGuard.cooldownRemainingMs(settings.nodeHealthCheckCooldownSeconds)
+                    if (remainingMs > 0L) {
+                        // 1.0.15 #6 冷却熔断：刚切换过，冷却期内不再切换，防 A/B 振荡与通知刷屏。
+                        serviceLog(
+                            ServiceState.LEVEL_WARN,
+                            "health: failover suppressed by cooldown (${(remainingMs + 999) / 1000}s remaining, configured ${settings.nodeHealthCheckCooldownSeconds}s)",
+                        )
+                    } else {
+                        failoverNodeHealth(
+                            app, settings, profiles, groups, current, failedProfileIds,
+                            decision.consecutiveFailures, failoverGuard,
+                        )
+                    }
                 }
             }
             delay(intervalMs)
@@ -1575,14 +1634,21 @@ class YuyVpnService : VpnService(), EngineHost {
 
     /**
      * 一次 URL 探活：触发内核现有 URL 测速（Xray 走应用层 HEAD 经当前链路），等待延迟事件更新。
-     * 不新建裸 socket、不绕过 VPN；新延迟 > 0 视为成功，0/超时/触发失败视为失败。
+     * 不新建裸 socket、不绕过 VPN；新延迟 > 0 视为成功，0/超时视为失败。
+     * 1.0.15 #6：触发错误若属于环境原因（内核未运行/未连接/本地入站不可用）返回 [HealthProbeOutcome.SKIPPED]，
+     * 不算节点死；其余触发失败才算节点失败。
      */
     private suspend fun probeNodeHealth(settings: AppSettings, probeTag: String): HealthProbeOutcome {
         val baseline = ServiceState.outboundDelays.value[probeTag]
         val triggerError = EngineCommands.urlTest(probeTag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs)
         if (triggerError != null) {
-            serviceLog(ServiceState.LEVEL_WARN, "health: URL probe trigger failed: ${LogRedactor.redact(triggerError).take(160)}")
-            return HealthProbeOutcome.FAILURE
+            val skipAttribution = NodeHealthPolicy.skippedAttributionForTriggerError(triggerError)
+            serviceLog(
+                if (skipAttribution == null) ServiceState.LEVEL_WARN else ServiceState.LEVEL_INFO,
+                "health: URL probe trigger failed (${skipAttribution?.name?.lowercase() ?: "node_failure"}): " +
+                    LogRedactor.redact(triggerError).take(160),
+            )
+            return if (skipAttribution == null) HealthProbeOutcome.FAILURE else HealthProbeOutcome.SKIPPED
         }
         val waitMs = settings.testTimeoutMs.coerceIn(500, 30_000).toLong() + HEALTH_PROBE_GRACE_MS
         val updated = withTimeoutOrNull(waitMs) {
@@ -1614,18 +1680,43 @@ class YuyVpnService : VpnService(), EngineHost {
         current: ProxyProfile,
         failedProfileIds: Set<String>,
         failures: Int,
+        failoverGuard: NodeHealthFailoverGuard,
     ) {
         val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
         val candidates = NodeHealthPolicy.candidates(profiles, current, groups, failedProfileIds)
-        val known = healthCandidateLatencies(app, candidates)
-        val latencies = if (candidates.isNotEmpty()) refreshCandidateLatencies(settings, candidates, known) else known
-        val candidate = NodeHealthPolicy.selectLowestLatency(candidates, latencies)
+        // 1.0.15 #6 异内核候选默认不自动切内核：只保留与当前运行内核一致的候选。
+        val sameEngineCandidates = NodeHealthPolicy.engineCompatibleCandidates(
+            candidates = candidates,
+            settings = settings,
+            currentEngine = ServiceState.engine.value,
+        )
+        val engineSkipped = candidates.size - sameEngineCandidates.size
+        if (engineSkipped > 0) {
+            serviceLog(
+                ServiceState.LEVEL_INFO,
+                "health: skip $engineSkipped candidate(s) requiring a different kernel (current=${ServiceState.engine.value.wire})",
+            )
+        }
+        val known = healthCandidateLatencies(app, sameEngineCandidates)
+        val latencies = if (sameEngineCandidates.isNotEmpty()) {
+            refreshCandidateLatencies(settings, sameEngineCandidates, known)
+        } else {
+            known
+        }
+        val candidate = NodeHealthPolicy.selectLowestLatency(sameEngineCandidates, latencies)
         if (candidate == null) {
-            val message = NodeHealthPolicy.noCandidateNotice(isChinese, current.name, failures)
-            serviceLog(ServiceState.LEVEL_WARN, "health: $message")
-            YuyNotifications.postHealthAlert(this@YuyVpnService, healthAlertTitle(isChinese), message)
+            val message = NodeHealthPolicy.noCandidateNotice(isChinese, current.name, failures, engineSkipped)
+            // 1.0.15 #6 连续无候选通知限频：首次立即通知，之后按间隔最多一次，不刷屏。
+            if (failoverGuard.shouldNotifyNoCandidate()) {
+                failoverGuard.onNoCandidateNotified()
+                serviceLog(ServiceState.LEVEL_WARN, "health: $message")
+                YuyNotifications.postHealthAlert(this@YuyVpnService, healthAlertTitle(isChinese), message)
+            } else {
+                serviceLog(ServiceState.LEVEL_INFO, "health: $message (no-candidate notification rate-limited)")
+            }
             return
         }
+        failoverGuard.resetNoCandidate()
         sessionMutex.withLock {
             if (ServiceState.status.value != ConnectionStatus.STARTED || currentEngine == null) {
                 serviceLog(ServiceState.LEVEL_WARN, "health: skip failover, service is no longer STARTED")
@@ -1670,6 +1761,11 @@ class YuyVpnService : VpnService(), EngineHost {
                 return@withLock
             }
             val result = switchToHealthCandidate(app, latestSettings, latestGroups, latestCandidate)
+            if (result.switched) {
+                // 切换成功（含已发起 reload）即进入冷却期；冷却期内不再自动切换。
+                failoverGuard.onSwitched()
+                failoverGuard.resetNoCandidate()
+            }
             val message = when {
                 !result.switched -> NodeHealthPolicy.switchFailedNotice(
                     isChinese, current.name, latestCandidate.name, failures, result.error.orEmpty(),
@@ -1749,8 +1845,11 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     /**
-     * 切换到候选：SELECTOR 组且内核一致走现有 selectOutbound（同步）；否则（未分组/文件夹/组内切换失败回退）
-     * 改 selectedProfileId 后走 ConnectionManager.build + 现有 reload 路径（含内核/守卫处理）。
+     * 切换到候选：SELECTOR 组且内核一致走现有 selectOutbound（同步），成功后把 selectedProfileId
+     * 落盘为新节点（保存失败则把组内 selectOutbound 回滚到切换前的节点，保持运行态与设置一致）；
+     * 否则（未分组/文件夹/组内切换失败回退）改 selectedProfileId 后走 ConnectionManager.build +
+     * 现有 reload 路径（含内核/守卫处理）。
+     * 1.0.15 #6：异内核候选默认不自动切内核，即使上层漏过滤也在这里直接拒绝。
      * 任何失败都回滚选中设置并保持旧连接；reload 失败由服务现有回滚/错误通知兜底。
      */
     private suspend fun switchToHealthCandidate(
@@ -1759,24 +1858,65 @@ class YuyVpnService : VpnService(), EngineHost {
         groups: List<ProxyGroup>,
         candidate: ProxyProfile,
     ): HealthSwitchResult {
+        val activeEngine = ServiceState.engine.value
+        val candidateEngine = EngineSelection.forProfile(candidate, settings)
+        if (candidateEngine != activeEngine) {
+            return HealthSwitchResult(
+                false,
+                "候选需要切换内核（${activeEngine.wire} → ${candidateEngine.wire}），默认不自动切换内核",
+            )
+        }
         val group = candidate.groupId?.let { gid -> groups.firstOrNull { it.id == gid } }
         val selector = group?.takeIf { it.type == GroupType.SELECTOR }
-        val sameEngine = selector != null &&
-            EngineSelection.forProfile(candidate, settings) == ServiceState.engine.value
+        val previousSelected = settings.selectedProfileId
         var selectorError: String? = null
-        if (selector != null && sameEngine) {
+        if (selector != null) {
             val groupTag = ServiceState.groupTags.value[selector.id]
             val candidateTag = ServiceState.profileTags.value[candidate.id]
             if (groupTag != null && candidateTag != null) {
+                val previousTag = ServiceState.groups.value[groupTag]?.selectedTag?.takeIf { it.isNotBlank() }
+                    ?: previousSelected?.let { ServiceState.profileTags.value[it] }
                 val error = EngineCommands.selectOutbound(groupTag, candidateTag)
-                if (error == null) return HealthSwitchResult(switched = true)
+                if (error == null) {
+                    // 1.0.15 #6：引擎 selectOutbound 切组内节点后同步落盘 selectedProfileId，
+                    // 避免 UI/重启仍回旧值；保存失败则把内核组内选择回滚到切换前的节点。
+                    val saved = runCatching {
+                        app.settingsRepository.update { it.copy(selectedProfileId = candidate.id) }
+                    }
+                    if (saved.isSuccess) return HealthSwitchResult(switched = true)
+                    val saveError = LogRedactor.redact(saved.exceptionOrNull()?.message ?: "保存选中节点失败")
+                    var rollbackError: String? = null
+                    if (previousTag != null && previousTag != candidateTag) {
+                        rollbackError = EngineCommands.selectOutbound(groupTag, previousTag)?.let {
+                            LogRedactor.redact(it).take(160)
+                        }
+                        if (rollbackError == null) {
+                            serviceLog(
+                                ServiceState.LEVEL_WARN,
+                                "health: persist selectedProfileId failed, rolled back selectOutbound to previous group selection",
+                            )
+                        } else {
+                            serviceLog(
+                                ServiceState.LEVEL_WARN,
+                                "health: persist selectedProfileId failed and selectOutbound rollback failed: $rollbackError",
+                            )
+                        }
+                    }
+                    runCatching {
+                        app.settingsRepository.update { it.copy(selectedProfileId = previousSelected) }
+                    }
+                    val detail = listOfNotNull(
+                        "保存选中节点失败：$saveError",
+                        rollbackError?.let { "回滚组内选择失败：$it" },
+                    ).joinToString("；")
+                    return HealthSwitchResult(false, detail)
+                }
                 selectorError = LogRedactor.redact(error).take(160)
                 serviceLog(ServiceState.LEVEL_WARN, "health: selectOutbound failed, falling back to reload: $selectorError")
             } else {
                 selectorError = "分组或节点尚未参与当前配置"
             }
         }
-        val previousSelected = settings.selectedProfileId
         val saved = runCatching {
             app.settingsRepository.update { it.copy(selectedProfileId = candidate.id) }
         }

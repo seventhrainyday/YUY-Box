@@ -71,6 +71,14 @@ class YuyRepository(
         }
     }
 
+    private fun decodeProfileOrNull(entity: ProfileEntity): ProxyProfile? =
+        try {
+            AppJson.decodeFromString(ProxyProfile.serializer(), cipher.decrypt(entity.payload))
+        } catch (t: Throwable) {
+            Log.w(TAG, "profile ${entity.id} unreadable: ${t.javaClass.simpleName}")
+            null
+        }
+
     private fun decodeGroup(entity: GroupEntity): ProxyGroup {
         return try {
             AppJson.decodeFromString(ProxyGroup.serializer(), cipher.decrypt(entity.payload))
@@ -298,9 +306,14 @@ class YuyRepository(
         db.withTransaction {
             effectiveOrder.forEachIndexed { index, id ->
                 val entity = byId[id] ?: return@forEachIndexed
-                val decoded = decodeProfile(entity)
-                if (decoded.sortOrder != index || entity.sortOrder != index) {
-                    profileDao.upsert(profileEntity(decoded.copy(sortOrder = index)))
+                val decodedOrNull = decodeProfileOrNull(entity)
+                if (decodedOrNull == null) {
+                    // 1.0.14 #8：解密失败节点只更新排序列，绝不能用占位符重写 payload（会覆盖原始密文）。
+                    if (entity.sortOrder != index) profileDao.upsert(entity.copy(sortOrder = index))
+                    return@forEachIndexed
+                }
+                if (decodedOrNull.sortOrder != index || entity.sortOrder != index) {
+                    profileDao.upsert(profileEntity(decodedOrNull.copy(sortOrder = index)))
                 }
             }
         }
@@ -418,6 +431,8 @@ class YuyRepository(
         val oldProfiles = snapshotProfiles().filter { it.subscriptionId == subscriptionId }
         val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, remapped)
         val oldIds = oldProfiles.map { it.id }.toSet()
+        val otherSortOrders = snapshotProfiles().filter { it.subscriptionId != subscriptionId }.map { it.sortOrder }
+        val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, remapped, otherSortOrders)
         db.withTransaction {
             profileDao.deleteBySubscription(subscriptionId)
             val entities = remapped.mapIndexed { index, profile ->
@@ -425,7 +440,7 @@ class YuyRepository(
                     profile.copy(
                         subscriptionId = subscriptionId,
                         source = ProfileSource.SUBSCRIPTION,
-                        sortOrder = index,
+                        sortOrder = orderMap[profile.id] ?: index,
                         createdAt = if (profile.createdAt == 0L) now else profile.createdAt,
                         updatedAt = now,
                     ),

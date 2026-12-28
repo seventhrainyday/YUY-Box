@@ -116,6 +116,14 @@ class YuyBoxApp : Application() {
         geoDataUpdater = GeoDataUpdater(
             filesDir = filesDir,
             log = { level, message -> PersistentLog.append(level, message) },
+            // 默认直连；设置里开启「geodata 更新经代理」后经当前代理本地 mixed 入站，
+            // 未连接/本地入站未开启时明确失败（GeoDataUpdater 不回退直连）。
+            proxyRoute = {
+                com.yuybox.app.system.GeoDataUpdatePolicy.route(
+                    settingsRepository.current(),
+                    ServiceState.status.value == ConnectionStatus.STARTED,
+                )
+            },
         )
         exitIpChecker = ExitIpChecker()
         StartupTrace.mark("storage")

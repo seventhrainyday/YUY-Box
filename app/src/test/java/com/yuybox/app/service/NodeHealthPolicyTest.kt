@@ -2,6 +2,7 @@ package com.yuybox.app.service
 
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
@@ -55,6 +56,110 @@ class NodeHealthPolicyTest {
         assertEquals(NodeHealthDecision.Healthy, reset.onProbe(HealthProbeOutcome.SUCCESS))
         assertEquals(0, reset.consecutiveFailures)
         assertEquals(NodeHealthDecision.FailureCounted(1), reset.onProbe(HealthProbeOutcome.FAILURE))
+    }
+
+    @Test
+    fun skippedProbeIsNotCountedAndKeepsExistingFailureCount() {
+        val tracker = NodeHealthTracker()
+        assertEquals(NodeHealthDecision.FailureCounted(1), tracker.onProbe(HealthProbeOutcome.FAILURE))
+        // 无网络/未连接/本地入站不可用等环境问题：不算节点死、不递增也不清零已有失败计数。
+        assertEquals(NodeHealthDecision.Skipped, tracker.onProbe(HealthProbeOutcome.SKIPPED))
+        assertEquals(1, tracker.consecutiveFailures)
+        assertEquals(NodeHealthDecision.FailureCounted(2), tracker.onProbe(HealthProbeOutcome.FAILURE))
+        assertEquals(NodeHealthDecision.Skipped, tracker.onProbe(HealthProbeOutcome.SKIPPED))
+        assertEquals(NodeHealthDecision.Failover(3), tracker.onProbe(HealthProbeOutcome.FAILURE))
+    }
+
+    @Test
+    fun probePrecheckSkipsEnvironmentProblemsInsteadOfCountingNodeFailure() {
+        assertEquals(
+            HealthProbeAttribution.VPN_NOT_CONNECTED,
+            NodeHealthPolicy.probePrecheck(
+                serviceStarted = false, vpnMode = true, vpnTunActive = true,
+                hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
+                localInboundAvailable = true, probeTag = "tag",
+            ),
+        )
+        assertEquals(
+            HealthProbeAttribution.VPN_NOT_CONNECTED,
+            NodeHealthPolicy.probePrecheck(
+                serviceStarted = true, vpnMode = true, vpnTunActive = false,
+                hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
+                localInboundAvailable = true, probeTag = "tag",
+            ),
+        )
+        assertEquals(
+            HealthProbeAttribution.NO_UNDERLYING_NETWORK,
+            NodeHealthPolicy.probePrecheck(
+                serviceStarted = true, vpnMode = true, vpnTunActive = true,
+                hasUnderlyingNetwork = false, engine = KernelEngine.SING_BOX,
+                localInboundAvailable = true, probeTag = "tag",
+            ),
+        )
+        assertEquals(
+            HealthProbeAttribution.LOCAL_INBOUND_UNAVAILABLE,
+            NodeHealthPolicy.probePrecheck(
+                serviceStarted = true, vpnMode = true, vpnTunActive = true,
+                hasUnderlyingNetwork = true, engine = KernelEngine.XRAY,
+                localInboundAvailable = false, probeTag = "tag",
+            ),
+        )
+        assertEquals(
+            HealthProbeAttribution.NOT_PROBEABLE,
+            NodeHealthPolicy.probePrecheck(
+                serviceStarted = true, vpnMode = true, vpnTunActive = true,
+                hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
+                localInboundAvailable = true, probeTag = null,
+            ),
+        )
+        assertEquals(
+            HealthProbeAttribution.NOT_PROBEABLE,
+            NodeHealthPolicy.probePrecheck(
+                serviceStarted = true, vpnMode = true, vpnTunActive = true,
+                hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
+                localInboundAvailable = true, probeTag = " ",
+            ),
+        )
+        // 环境正常：允许探活（返回 null，由 URL 探活结果决定是否计次）。
+        assertNull(
+            NodeHealthPolicy.probePrecheck(
+                serviceStarted = true, vpnMode = true, vpnTunActive = true,
+                hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
+                localInboundAvailable = true, probeTag = "tag",
+            ),
+        )
+        // PROXY_ONLY（非 VPN）不需要 TUN；非 Xray 不依赖本地入站。
+        assertNull(
+            NodeHealthPolicy.probePrecheck(
+                serviceStarted = true, vpnMode = false, vpnTunActive = false,
+                hasUnderlyingNetwork = true, engine = KernelEngine.MIHOMO,
+                localInboundAvailable = false, probeTag = "tag",
+            ),
+        )
+        assertTrue(HealthProbeAttribution.NODE_FAILURE.countsAsNodeFailure)
+        assertFalse(HealthProbeAttribution.NO_UNDERLYING_NETWORK.countsAsNodeFailure)
+        assertFalse(HealthProbeAttribution.VPN_NOT_CONNECTED.countsAsNodeFailure)
+        assertFalse(HealthProbeAttribution.LOCAL_INBOUND_UNAVAILABLE.countsAsNodeFailure)
+        assertFalse(HealthProbeAttribution.NOT_PROBEABLE.countsAsNodeFailure)
+    }
+
+    @Test
+    fun triggerErrorAttributionSkipsOnlyEnvironmentReasons() {
+        assertEquals(
+            HealthProbeAttribution.LOCAL_INBOUND_UNAVAILABLE,
+            NodeHealthPolicy.skippedAttributionForTriggerError("Xray 需要开启本地混合入站后才能进行应用层 URL 测速"),
+        )
+        assertEquals(
+            HealthProbeAttribution.VPN_NOT_CONNECTED,
+            NodeHealthPolicy.skippedAttributionForTriggerError("内核未运行，无法 URL 测速"),
+        )
+        assertEquals(
+            HealthProbeAttribution.VPN_NOT_CONNECTED,
+            NodeHealthPolicy.skippedAttributionForTriggerError("Xray 请先连接后测速（未连接时不会返回假延迟）"),
+        )
+        // 节点自身 URL 探活失败/超时：返回 null，应由调用方计入节点失败。
+        assertNull(NodeHealthPolicy.skippedAttributionForTriggerError("应用层 URL 测速失败：请求超时"))
+        assertNull(NodeHealthPolicy.skippedAttributionForTriggerError(null))
     }
 
     @Test
@@ -142,6 +247,41 @@ class NodeHealthPolicyTest {
     }
 
     @Test
+    fun candidatesRequiringDifferentKernelAreSkippedByDefault() {
+        val settings = AppSettings(defaultEngine = KernelEngine.SING_BOX)
+        val sameOverride = profile("same").copy(engineOverride = KernelEngine.SING_BOX)
+        val inherited = profile("inherited")
+        val otherKernel = profile("other").copy(engineOverride = KernelEngine.MIHOMO)
+
+        assertEquals(
+            listOf("same", "inherited"),
+            NodeHealthPolicy.engineCompatibleCandidates(
+                listOf(sameOverride, inherited, otherKernel),
+                settings,
+                KernelEngine.SING_BOX,
+            ).map { it.id },
+        )
+        // 候选全部需要切换内核：过滤后为空 -> 调用方走无候选通知，不自动切内核。
+        assertTrue(
+            NodeHealthPolicy.engineCompatibleCandidates(
+                listOf(otherKernel),
+                settings,
+                KernelEngine.SING_BOX,
+            ).isEmpty(),
+        )
+        assertTrue(NodeHealthPolicy.isSameEngineCandidate(inherited, settings, KernelEngine.SING_BOX))
+        assertFalse(NodeHealthPolicy.isSameEngineCandidate(otherKernel, settings, KernelEngine.SING_BOX))
+        // 默认内核与当前运行内核不同（未覆盖候选也解析到默认内核）：同样视为异内核。
+        assertFalse(
+            NodeHealthPolicy.isSameEngineCandidate(
+                inherited,
+                settings.copy(defaultEngine = KernelEngine.XRAY),
+                KernelEngine.SING_BOX,
+            ),
+        )
+    }
+
+    @Test
     fun screenOffIntervalIsLongerAndSettingsAreClamped() {
         assertEquals(60_000L, NodeHealthPolicy.probeIntervalMs(60, interactive = true))
         assertEquals(180_000L, NodeHealthPolicy.probeIntervalMs(60, interactive = false))
@@ -159,11 +299,58 @@ class NodeHealthPolicyTest {
         val defaults = AppSettings()
         assertTrue(defaults.nodeHealthCheckEnabled)
         assertEquals(NodeHealthPolicy.DEFAULT_INTERVAL_SECONDS, defaults.nodeHealthCheckIntervalSeconds)
+        assertEquals(NodeHealthPolicy.DEFAULT_COOLDOWN_SECONDS, defaults.nodeHealthCheckCooldownSeconds)
 
         val p = profile("p1", groupId = "g_sel")
         val groups = listOf(group("g_sel", GroupType.SELECTOR))
         assertFalse(NodeHealthPolicy.isEnabled(false, p.id, listOf(p), groups, RouteMode.RULE))
         assertTrue(NodeHealthPolicy.isEnabled(true, p.id, listOf(p), groups, RouteMode.RULE))
+    }
+
+    @Test
+    fun failoverCooldownBlocksRapidReswitchAndIsClamped() {
+        var now = 1_000_000L
+        val guard = NodeHealthFailoverGuard { now }
+        assertTrue(guard.canSwitch(60))
+        assertEquals(0L, guard.cooldownRemainingMs(60))
+
+        guard.onSwitched()
+        assertFalse(guard.canSwitch(60))
+        assertEquals(60_000L, guard.cooldownRemainingMs(60))
+        now += 59_999L
+        assertFalse(guard.canSwitch(60))
+        now += 1L
+        assertTrue(guard.canSwitch(60))
+        assertEquals(0L, guard.cooldownRemainingMs(60))
+
+        // 冷却秒数夹紧到 10–600：过小/过大不会产生过短或过长熔断。
+        assertEquals(10, NodeHealthPolicy.normalizeCooldownSeconds(1))
+        assertEquals(600, NodeHealthPolicy.normalizeCooldownSeconds(9_999))
+        guard.onSwitched()
+        assertEquals(10_000L, guard.cooldownRemainingMs(1))
+        assertEquals(600_000L, guard.cooldownRemainingMs(9_999))
+
+        guard.reset()
+        assertTrue(guard.canSwitch(60))
+        assertEquals(0L, guard.cooldownRemainingMs(60))
+    }
+
+    @Test
+    fun repeatedNoCandidateNotificationsAreRateLimited() {
+        var now = 5_000_000L
+        val guard = NodeHealthFailoverGuard { now }
+        assertTrue(guard.shouldNotifyNoCandidate())
+        guard.onNoCandidateNotified()
+        assertFalse(guard.shouldNotifyNoCandidate())
+        now += NodeHealthPolicy.NO_CANDIDATE_NOTIFY_INTERVAL_SECONDS * 1_000L - 1
+        assertFalse(guard.shouldNotifyNoCandidate())
+        now += 1L
+        assertTrue(guard.shouldNotifyNoCandidate())
+        guard.onNoCandidateNotified()
+        now += 1_000L
+        // 节点恢复健康/切换成功清空连续无候选状态：下一次无候选立即通知。
+        guard.resetNoCandidate()
+        assertTrue(guard.shouldNotifyNoCandidate())
     }
 
     @Test
@@ -219,5 +406,8 @@ class NodeHealthPolicyTest {
         assertTrue(failed.contains("新节点"))
         assertTrue(failed.contains("配置校验失败"))
         assertTrue(failed.contains("保持当前连接"))
+        val engineSkipped = NodeHealthPolicy.noCandidateNotice(true, "旧节点", 3, engineSkipped = 2)
+        assertTrue(engineSkipped.contains("2 个候选需要切换内核"))
+        assertTrue(engineSkipped.contains("保持当前连接"))
     }
 }

@@ -306,6 +306,8 @@ data class AppSettings(
     val nodeHealthCheckEnabled: Boolean = true,
     /** URL 探活周期（秒）；息屏时由 NodeHealthPolicy 拉长，不在此处改写。 */
     val nodeHealthCheckIntervalSeconds: Int = 60,
+    /** 自动故障转移后的冷却期（秒，默认 60，NodeHealthPolicy 夹紧到 10–600）；防 A/B 振荡与通知刷屏。 */
+    val nodeHealthCheckCooldownSeconds: Int = 60,
     // TUN / 入站
     val tunStack: TunStack = TunStack.MIXED,
     val tunMtu: Int = 9000,

@@ -21,6 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
@@ -566,6 +567,72 @@ class MihomoEngineTest {
             assertEquals(newGeneration, second.generation)
             assertEquals("reload 后 connectionTotals/outboundCumulative 必须清空", 10L, second.uplinkTotal)
             assertEquals(20L, second.downloadTotal)
+        } finally {
+            runCatching { engine.stop() }
+            collector.cancel()
+        }
+    }
+
+    @Test
+    fun outboundTrafficFetchedBeforeGenerationAdvanceIsDiscarded() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(bridge = bridge, connectionsPollMs = 100, proxiesPollMs = 100)
+        val events = Channel<EngineEvent>(Channel.UNLIMITED)
+        val collector = launch(Dispatchers.Default) { engine.events.collect { events.trySend(it) } }
+        val workingDir = Files.createTempDirectory("mihomo-stale-generation").toFile().absolutePath
+        // 本批 /connections 数据只属于「代次推进前」的旧代次：chain 用可识别的 p_stale。
+        val staleBody = """
+            {"uploadTotal":100,"downloadTotal":200,"memory":300,"connections":[{
+              "id":"c_stale","metadata":{"network":"tcp","type":"TUN","sourceIP":"172.19.0.2","sourcePort":"2222",
+                "destinationIP":"2.2.2.2","destinationPort":"443","host":"stale.example.com","inboundName":"DEFAULT-TUN"},
+              "upload":99,"download":99,"start":"2026-12-27T04:00:00Z","chains":["p_stale"],"rule":"Match","rulePayload":""
+            }]}
+        """.trimIndent()
+        try {
+            engine.start(sampleSession(workingDir), host)
+            val first = events.awaitEvent {
+                it is EngineEvent.OutboundTraffic && it.tag == "p_exit"
+            } as EngineEvent.OutboundTraffic
+            assertEquals(0L, first.generation)
+
+            // 取数期间代次被推进（服务 reload/stop）：本批 /connections 属于旧代次，
+            // 必须在 emit 前复检丢弃，绝不能用 emit 时现读的新代次给旧数据盖戳。
+            val promoted = AtomicInteger(0)
+            bridge.api!!.responder = { request ->
+                if (request.method == "GET" && request.path.startsWith("/connections") &&
+                    promoted.compareAndSet(0, 1)
+                ) {
+                    engine.advanceGeneration()
+                    FakeHttpResponse(200, staleBody)
+                } else {
+                    clashRoute(request)
+                }
+            }
+            val deadline = System.currentTimeMillis() + 8_000L
+            while (System.currentTimeMillis() < deadline && promoted.get() == 0) delay(20)
+            assertEquals("假 /connections 必须被取到", 1, promoted.get())
+            val newGeneration = engine.generation
+
+            // 收集代次推进之后收到的所有 OutboundTraffic：旧代次那批（p_stale）不得出现，
+            // 新代次同一连接（p_exit）必须照常上报且代次戳正确。
+            val captured = ArrayList<EngineEvent.OutboundTraffic>()
+            var fresh: EngineEvent.OutboundTraffic? = null
+            val waitUntil = System.currentTimeMillis() + 8_000L
+            while (fresh == null && System.currentTimeMillis() < waitUntil) {
+                val event = withTimeoutOrNull(200L) { events.receive() } ?: continue
+                if (event is EngineEvent.OutboundTraffic) {
+                    captured += event
+                    if (event.tag == "p_exit" && event.generation == newGeneration) fresh = event
+                }
+            }
+            assertNotNull("新代次应恢复上报 OutboundTraffic", fresh)
+            assertEquals(newGeneration, fresh!!.generation)
+            assertTrue(
+                "旧代次取数的 OutboundTraffic 不得 emit：" +
+                    captured.map { "${it.tag}@${it.generation}" },
+                captured.none { it.tag == "p_stale" },
+            )
         } finally {
             runCatching { engine.stop() }
             collector.cancel()

@@ -82,8 +82,22 @@ object SubscriptionUpdatePolicy {
         endpoint: LocalProxyEndpoint?,
         detail: String,
     ): String = when (path) {
-        UpdatePath.DIRECT -> "直连 (direct) 请求失败：$detail（$OLD_PROFILES_KEPT_ZH）"
-        UpdatePath.PROXY -> "经代理 (proxy) 请求失败（${endpoint?.address ?: "本地入口未就绪"}）：$detail（$OLD_PROFILES_KEPT_ZH）"
+        UpdatePath.DIRECT -> "直连 (direct) 请求失败：${redactSecrets(detail)}（$OLD_PROFILES_KEPT_ZH）"
+        UpdatePath.PROXY -> "经代理 (proxy，仍受本地代理规则/路由影响) 请求失败（${endpoint?.address ?: "本地入口未就绪"}）：${redactSecrets(detail)}（$OLD_PROFILES_KEPT_ZH）"
+    }
+
+    /**
+     * 1.0.14 #8：失败原因/通知/日志不得包含订阅 URL 的 token 或 userinfo。
+     * - `scheme://user:pass@host/...` → `scheme://host/...`
+     * - 去掉 query（常见 token=）与 fragment，仅保留 scheme://host/path（path 截断）
+     */
+    fun redactSecrets(text: String): String {
+        if (text.isBlank()) return text
+        var out = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@""").replace(text) { m -> m.groupValues[1] }
+        out = Regex("""(https?://[^\s?#]+)[?#][^\s]*""").replace(out) { m -> m.groupValues[1] + "?<redacted>" }
+        // 其他裸 token/key 参数串
+        out = Regex("""(?i)(token|key|secret|password|passwd)=([^&\s]+)""").replace(out) { m -> m.groupValues[1] + "=<redacted>" }
+        return out.take(400)
     }
 
     /** 保留旧节点的失败订阅副本（只写本次尝试信息，绝不改写节点列表）。 */

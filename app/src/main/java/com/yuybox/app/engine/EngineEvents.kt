@@ -119,6 +119,8 @@ sealed interface EngineEvent {
         /**
          * 引擎代次 token。stop/start/reload 后旧代次累计值必须被服务与累计器丢弃，
          * 不能串入新会话。默认 0 兼容未带 token 的旧测试/旧构造方。
+         * 引擎侧必须在「取数前」捕获代次快照并在「emit 前」复检同代：不一致（取数期间
+         * 代次被推进）就整批丢弃，绝不在这里现读 generation 给旧代次累计盖新戳（1.0.15 #1-B）。
          */
         val generation: Long = 0L,
     ) : EngineEvent

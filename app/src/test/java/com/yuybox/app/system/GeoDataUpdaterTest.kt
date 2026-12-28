@@ -1,5 +1,6 @@
 package com.yuybox.app.system
 
+import com.yuybox.app.sub.LocalProxyEndpoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -235,6 +236,160 @@ class GeoDataUpdaterTest {
         // 缺少 code 字段的 entry 不接受。
         val noCode = field(1, field(2, field(2, "x".toByteArray())))
         assertFalse(GeoDataFormat.isValidDat(noCode))
+    }
+
+    @Test
+    fun corruptMihomoCopyWithSameLengthIsHealedFromMainFileWhenChecksumsUnchanged() {
+        val filesDir = tempDir("geodata-updater-copy-heal")
+        val transport = FakeTransport()
+        val geosite = validDat("CN")
+        val geoip = validDat("CN")
+        transport.putChecksum(sources.geositeChecksumUrl, geosite, "dlc.dat")
+        transport.putChecksum(sources.geoipChecksumUrl, geoip, "geoip.dat")
+        transport.put(sources.geositeUrl, geosite, lastModifiedMs = dateMs)
+        transport.put(sources.geoipUrl, geoip, lastModifiedMs = dateMs)
+        assertTrue(updater(filesDir, transport).updateBlocking().success)
+
+        // mihomo 副本同长度篡改：不能只看 length > 0，应按 SHA256 发现并自愈。
+        val copy = File(filesDir, "mihomo/geosite.dat")
+        copy.writeBytes(ByteArray(geosite.size) { 'Z'.code.toByte() })
+        assertEquals(geosite.size.toLong(), copy.length())
+        transport.calls.clear()
+
+        val result = updater(filesDir, transport).updateBlocking()
+
+        assertTrue(result.success)
+        assertTrue(result.changed)
+        assertTrue(result.message.contains("已修复 Mihomo geodata 副本"))
+        assertBytes(geosite, copy)
+        assertFalse("自愈不应重新下载主文件", transport.calls.any { it == sources.geositeUrl })
+        assertNoWorkLeftovers(filesDir)
+    }
+
+    @Test
+    fun rollbackFailureKeepsBackupDirAndLogsInsteadOfDeletingIt() {
+        val filesDir = tempDir("geodata-updater-rollback-fail")
+        val transport = FakeTransport()
+        val oldGeosite = validDat("CN")
+        val oldGeoip = validDat("CN")
+        transport.putChecksum(sources.geositeChecksumUrl, oldGeosite, "dlc.dat")
+        transport.putChecksum(sources.geoipChecksumUrl, oldGeoip, "geoip.dat")
+        transport.put(sources.geositeUrl, oldGeosite, lastModifiedMs = dateMs)
+        transport.put(sources.geoipUrl, oldGeoip, lastModifiedMs = dateMs)
+        assertTrue(updater(filesDir, transport).updateBlocking().success)
+        val oldMarker = File(filesDir, ".geodata-version").readText()
+
+        val newGeosite = validDat("CN", "y")
+        val newGeoip = validDat("CN", "y")
+        transport.putChecksum(sources.geositeChecksumUrl, newGeosite, "dlc.dat")
+        transport.putChecksum(sources.geoipChecksumUrl, newGeoip, "geoip.dat")
+        transport.put(sources.geositeUrl, newGeosite, lastModifiedMs = dateMs + 86_400_000L)
+        transport.put(sources.geoipUrl, newGeoip, lastModifiedMs = dateMs + 86_400_000L)
+        val logs = mutableListOf<String>()
+        val failing = updater(
+            filesDir,
+            transport,
+            logs = logs,
+            beforeTargetCommit = { idx ->
+                if (idx == 1) {
+                    // 提交阶段删掉一个备份文件，让后面的回滚还原失败（模拟磁盘/权限故障）。
+                    val backupDir = filesDir.listFiles()
+                        ?.firstOrNull { it.isDirectory && it.name.startsWith(".geodata-backup-") }
+                        ?: error("backup dir missing")
+                    File(backupDir, "b2").delete()
+                    throw IOException("simulated commit failure")
+                }
+            },
+        )
+
+        val result = failing.updateBlocking()
+
+        assertFalse(result.success)
+        assertTrue(result.message.contains("simulated commit failure"))
+        assertTrue(result.message.contains("回滚不完整"))
+        assertTrue(result.message.contains("备份保留于"))
+        val backupDir = filesDir.listFiles()
+            ?.firstOrNull { it.isDirectory && it.name.startsWith(".geodata-backup-") }
+            ?: error("回滚失败时必须保留备份目录")
+        assertTrue(File(backupDir, "b0").isFile)
+        assertTrue(logs.any { it.contains("rollback failed") })
+        assertTrue(logs.any { it.contains("备份保留于") })
+        // 已还原的目标回到旧数据；marker 仍是旧版本，状态仍可判定为 READY（旧数据可用）。
+        assertBytes(oldGeosite, File(filesDir, "geosite.dat"))
+        assertBytes(oldGeoip, File(filesDir, "geoip.dat"))
+        assertEquals(oldMarker, File(filesDir, ".geodata-version").readText())
+        assertEquals(GeoDataState.READY, GeoDataProvisioner.status(filesDir, verifySha = true).state)
+    }
+
+    @Test
+    fun proxyRouteUnavailableFailsExplicitlyWithoutFallingBackToDirect() {
+        val filesDir = tempDir("geodata-updater-proxy-unavailable")
+        val transport = FakeTransport()
+        val geosite = validDat("CN")
+        val geoip = validDat("CN")
+        transport.putChecksum(sources.geositeChecksumUrl, geosite, "dlc.dat")
+        transport.putChecksum(sources.geoipChecksumUrl, geoip, "geoip.dat")
+        transport.put(sources.geositeUrl, geosite, lastModifiedMs = dateMs)
+        transport.put(sources.geoipUrl, geoip, lastModifiedMs = dateMs)
+        val logs = mutableListOf<String>()
+
+        val result = GeoDataUpdater(
+            filesDir = filesDir,
+            transport = transport,
+            nowMs = { dateMs },
+            sources = sources,
+            log = { level, message -> logs += "$level $message" },
+            proxyRoute = { GeoDataProxyRoute.Unavailable("本地入站未开启") },
+        ).updateBlocking()
+
+        assertFalse(result.success)
+        assertTrue(result.message.contains("本地入站未开启"))
+        assertTrue(result.message.contains("route=proxy endpoint=unavailable"))
+        assertTrue("经代理不可用时绝不能回退直连请求", transport.calls.isEmpty())
+        assertFalse(File(filesDir, ".geodata-version").exists())
+        assertTrue(logs.any { it.contains("route=proxy endpoint=unavailable") })
+        assertTrue(logs.any { it.contains("keeping existing data") })
+    }
+
+    @Test
+    fun proxyRouteReadyUsesProxyTransportForChecksumsAndMainFiles() {
+        val filesDir = tempDir("geodata-updater-proxy-ready")
+        val direct = FakeTransport()
+        val proxied = FakeTransport()
+        val geosite = validDat("CN")
+        val geoip = validDat("CN")
+        proxied.putChecksum(sources.geositeChecksumUrl, geosite, "dlc.dat")
+        proxied.putChecksum(sources.geoipChecksumUrl, geoip, "geoip.dat")
+        proxied.put(sources.geositeUrl, geosite, lastModifiedMs = dateMs)
+        proxied.put(sources.geoipUrl, geoip, lastModifiedMs = dateMs)
+        val endpoint = LocalProxyEndpoint(port = 2080)
+        var usedEndpoint: LocalProxyEndpoint? = null
+        val logs = mutableListOf<String>()
+
+        val result = GeoDataUpdater(
+            filesDir = filesDir,
+            transport = direct,
+            nowMs = { dateMs },
+            sources = sources,
+            log = { level, message -> logs += "$level $message" },
+            proxyRoute = { GeoDataProxyRoute.Ready(endpoint) },
+            proxyTransportFactory = { e ->
+                usedEndpoint = e
+                proxied
+            },
+        ).updateBlocking()
+
+        assertTrue(result.success)
+        assertEquals(endpoint, usedEndpoint)
+        assertTrue("直连 transport 不应被调用", direct.calls.isEmpty())
+        assertTrue(proxied.calls.contains(sources.geositeChecksumUrl))
+        assertTrue(proxied.calls.contains(sources.geoipChecksumUrl))
+        assertTrue(proxied.calls.contains(sources.geositeUrl))
+        assertTrue(proxied.calls.contains(sources.geoipUrl))
+        assertTrue(logs.any { it.contains("route=proxy endpoint=127.0.0.1:2080") })
+        assertBytes(geosite, File(filesDir, "geosite.dat"))
+        assertBytes(geoip, File(filesDir, "geoip.dat"))
+        assertNoWorkLeftovers(filesDir)
     }
 
     private fun updater(

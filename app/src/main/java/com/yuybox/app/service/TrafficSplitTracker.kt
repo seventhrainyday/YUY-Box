@@ -28,11 +28,17 @@ data class TrafficSourceHints(
  * 零值基线只在本代引擎启动/重载时按可信的模式依据注入，绝不在快照时凭“缺少 direct 事件”
  * 把总量全部算作代理；有 direct 数据时仍从总量中扣除，proxy = total - direct 并钳制。
  *
- * 规则模式另做直连上报自检：使用 30s 滑动窗口。每次采样把「距上次采样的总流量增量」和
- * 「距上次采样的 direct 增量」记入窗口；窗口滚动丢弃超过 30s 的旧采样。仅当窗口内
- * direct 增量 == 0、窗口总流量增量 > [RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES]、窗口时间跨度
- * 达到 [RULE_DIRECT_SILENCE_WINDOW_MS] 且采样数达到 [RULE_DIRECT_SILENCE_MIN_SAMPLES] 时降级
+ * 规则模式另做直连上报自检：使用 30s 滑动窗口 + 静默观察起点计时。每次采样把「距上次采样的
+ * 总流量增量」和「距上次采样的 direct 增量」记入窗口；窗口滚动丢弃超过 30s 的旧采样。
+ * 仅当窗口内 direct 增量 == 0、窗口总流量增量 > [RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES]、
+ * 观察覆盖时长达到 [RULE_DIRECT_SILENCE_WINDOW_MS]（= max(保留样本跨度, 自首个有流量采样起
+ * 的静默时长)）且窗口采样数达到 [RULE_DIRECT_SILENCE_MIN_SAMPLES] 时降级
  * （available=false，通知退回一行总速度）并限频输出 WARN。
+ *
+ * 观察覆盖时长引入静默时长的原因：样本按 30s 滑动淘汰，采样周期只要略大于名义间隔
+ * （1.1s/1.9s 抖动、息屏 10s 刷新），保留样本跨度就恒小于 30s（亮屏约 29s、息屏约 20s），
+ * 只要求跨度 >= 30s 时自检永远无法降级（1.0.14 遗留 #1）。空闲/无流量（总增量为 0 的采样）
+ * 不开启也不需要静默计时，不会降级。
  *
  * 窗口滚动续期语义：direct 在当前窗口内有任何增量时不降级，并立即恢复两行；
  * direct 停止上报后，旧 direct 采样会随窗口滑出，之后新的 30s 窗口再次满足
@@ -63,6 +69,13 @@ class TrafficSplitTracker {
     private var selfCheckWindowTotalBytes = 0L
     private var selfCheckWindowDirectBytes = 0L
     private var selfCheckWindowSamples = 0
+    /**
+     * 静默观察起点（单调时钟毫秒）：首个「总流量有增量、direct 增量为 0」的采样时刻；
+     * 某次采样 direct 有增量时重置为该采样时刻（direct 并未静默）。
+     * -1 表示尚未开始计时（空闲/无流量会一直保持 -1）。
+     * 降级判定的观察覆盖时长取它和「保留样本跨度」的较大值——后者在抖动/息屏采样下恒小于 30s。
+     */
+    private var selfCheckSilenceSinceMs = -1L
     private var directSilenceDegraded = false
     private var lastSelfCheckWarnAtMs = -1L
     private var lastSelfCheckDiagAtMs = -1L
@@ -259,12 +272,20 @@ class TrafficSplitTracker {
     }
 
     /**
-     * 规则模式直连上报静默自检（30s 滑动窗口）。
+     * 规则模式直连上报静默自检（30s 滑动窗口 + 静默观察起点计时）。
      *
      * 每次采样记录（总流量增量，direct 增量）并滑出超过窗口的旧样本。窗口内 direct 有增量
-     * 时立即恢复两行；窗口内 direct 恒 0 且总增量 > 阈值并持续满窗口才降级。
-     * 这样启动初期、完全无流量或总流量很小时不会误降级；direct 短暂有数据不会让自检
-     * 永久失效（旧 direct 样本滑出后仍会重新判定）。
+     * 时立即恢复两行（静默计时从该次 direct 观测重新起算）；窗口内 direct 恒 0、窗口总增量
+     * > [RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES]、采样数 >= [RULE_DIRECT_SILENCE_MIN_SAMPLES]、
+     * 且「观察覆盖时长」达到 [RULE_DIRECT_SILENCE_WINDOW_MS] 时降级。
+     *
+     * 观察覆盖时长 = max(保留样本跨度, 静默时长)：
+     * - 静默时长从「首个总流量有增量的采样」起算（空闲/无流量采样不开启计时、不降级）；
+     * - 只要求「保留样本跨度 >= 30s」时，采样周期一旦略大于名义间隔（1s 抖动、1.1s/1.9s、
+     *   息屏 10s 刷新），淘汰 30s 前样本后跨度就恒小于 30s（亮屏约 29s、息屏约 20s），
+     *   自检永远无法降级（1.0.14 遗留 #1）。静默时长按真实经过的时间计时，与采样周期无关，
+     *   作为跨度判定的兜底；两者取大，不改变原有 1s 采样下的降级时机。
+     * direct 短暂有数据不会让自检永久失效（旧 direct 样本滑出且静默重新满 30s 后再次判定）。
      * global/direct 模式按模式已知零值处理，不参与判定。
      */
     private fun evaluateRuleDirectSilence(total: TrafficStats, nowMs: Long, directDeltaBytes: Long) {
@@ -272,9 +293,11 @@ class TrafficSplitTracker {
         val totalUp = total.uploadTotal.coerceAtLeast(0L)
         val totalDown = total.downloadTotal.coerceAtLeast(0L)
         if (!total.available) {
-            // 总流量不可用期间的累计值不可信：下一次可用采样重新建立基线，不把不可用区间算进窗口。
+            // 总流量不可用期间的累计值不可信：下一次可用采样重新建立基线，不把不可用区间算进窗口，
+            // 也不把不可用区间计入静默时长。
             selfCheckLastTotalUpload = null
             selfCheckLastTotalDownload = null
+            selfCheckSilenceSinceMs = -1L
             return
         }
         val prevUpload = selfCheckLastTotalUpload
@@ -302,12 +325,15 @@ class TrafficSplitTracker {
             windowDirect += sample.directBytes
         }
         val windowStart = selfCheckSamples.firstOrNull()?.atMs ?: -1L
-        val windowSpanMs = if (windowStart >= 0L) (nowMs - windowStart).coerceAtLeast(0L) else 0L
         selfCheckWindowStartMs = windowStart
         selfCheckWindowTotalBytes = windowTotal
         selfCheckWindowDirectBytes = windowDirect
         selfCheckWindowSamples = selfCheckSamples.size
 
+        if (directDeltaBytes > 0L) {
+            // 本次采样 direct 有增量：direct 并未静默，静默计时从这次观测重新起算。
+            selfCheckSilenceSinceMs = nowMs
+        }
         if (windowDirect > 0L) {
             if (directSilenceDegraded) {
                 directSilenceDegraded = false
@@ -315,8 +341,22 @@ class TrafficSplitTracker {
             }
             return
         }
+        if (selfCheckSilenceSinceMs < 0L && totalDeltaBytes > 0L) {
+            // 首个「总流量有增量且 direct 增量为 0」的采样开启静默计时；
+            // 空闲/无流量（总增量 0）既不开启计时，也不累计降级依据。
+            selfCheckSilenceSinceMs = nowMs
+        }
+        val silenceMs = if (selfCheckSilenceSinceMs >= 0L) {
+            (nowMs - selfCheckSilenceSinceMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val windowSpanMs = if (windowStart >= 0L) (nowMs - windowStart).coerceAtLeast(0L) else 0L
+        // 观察覆盖时长取「保留样本跨度」与「静默时长」的较大值：
+        // 采样周期抖动/息屏 10s 时保留样本跨度恒 < 30s，由静默时长兜底达到降级条件。
+        val observedMs = maxOf(windowSpanMs, silenceMs)
         val windowReady = selfCheckSamples.size >= RULE_DIRECT_SILENCE_MIN_SAMPLES &&
-            windowSpanMs >= RULE_DIRECT_SILENCE_WINDOW_MS &&
+            observedMs >= RULE_DIRECT_SILENCE_WINDOW_MS &&
             windowTotal > RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES
         if (windowReady && !directSilenceDegraded) {
             directSilenceDegraded = true
@@ -341,7 +381,7 @@ class TrafficSplitTracker {
         return "traffic split degraded: rule mode direct outbound delta stayed 0 in " +
             "${spanMs / 1000}s sliding window (windowTotal=${selfCheckWindowTotalBytes}B, " +
             "directDelta=${selfCheckWindowDirectBytes}B, samples=$selfCheckWindowSamples, " +
-            "windowStartMs=$selfCheckWindowStartMs); " +
+            "windowStartMs=$selfCheckWindowStartMs, silenceSinceMs=$selfCheckSilenceSinceMs); " +
             "notification shows total speed only; node and traffic totals are unaffected"
     }
 
@@ -366,6 +406,7 @@ class TrafficSplitTracker {
         return "traffic split selfcheck: mode=rule windowStartMs=$selfCheckWindowStartMs " +
             "windowSpanMs=$spanMs windowTotal=${selfCheckWindowTotalBytes}B " +
             "windowDirect=${selfCheckWindowDirectBytes}B samples=$selfCheckWindowSamples " +
+            "silenceSinceMs=$selfCheckSilenceSinceMs " +
             "degraded=$directSilenceDegraded"
     }
 
@@ -377,10 +418,14 @@ class TrafficSplitTracker {
         selfCheckWindowTotalBytes = 0L
         selfCheckWindowDirectBytes = 0L
         selfCheckWindowSamples = 0
+        selfCheckSilenceSinceMs = -1L
     }
 
     companion object {
-        /** 规则模式直连上报静默自检的滑动窗口时长：需持续覆盖该时长。 */
+        /**
+         * 规则模式直连上报静默自检的滑动窗口时长，也是「direct 连续无增量」的静默时长要求
+         * （按静默观察起点计时，不要求保留样本跨度达到该值）。
+         */
         const val RULE_DIRECT_SILENCE_WINDOW_MS = 30_000L
         /** 窗口内至少需要的有效采样数，避免单次抖动误判。 */
         const val RULE_DIRECT_SILENCE_MIN_SAMPLES = 3

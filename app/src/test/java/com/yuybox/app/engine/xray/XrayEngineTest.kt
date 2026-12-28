@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -917,6 +918,46 @@ class XrayEngineTest {
         )
         assertTrue(noIpDns.dnsServers.isEmpty())
         assertFalse(noIpDns.addDnsServers)
+    }
+
+    @Test
+    fun outboundTrafficIsDiscardedWhenGenerationAdvancesDuringStatsFetch() = runBlocking {
+        var engineRef: XrayEngine? = null
+        val bridge = FakeBridge().apply {
+            statsProvider = {
+                // 模拟服务 reload/stop 在取数期间推进代次：本批 stats 属于旧代次。
+                engineRef?.advanceGeneration()
+                """{"p_a":{"uplink":100,"downlink":50}}"""
+            }
+        }
+        val host = FakeHost()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
+        engineRef = engine
+        engine.start(session(), host)
+
+        // start 内首轮采样 + 显式一轮采样都在取数期间被推进代次：整批丢弃，不 emit。
+        engine.pollStatsOnce()
+        val staleOutbound = withTimeoutOrNull(300L) {
+            engine.events.filterIsInstance<EngineEvent.OutboundTraffic>().first()
+        }
+        assertNull("取数期间代次被推进时不得 emit OutboundTraffic", staleOutbound)
+        val staleTraffic = withTimeoutOrNull(200L) {
+            engine.events.filterIsInstance<EngineEvent.Traffic>().first()
+        }
+        assertNull("取数期间代次被推进时不得 emit Traffic", staleTraffic)
+
+        // 代次稳定后同一批 stats 正常上报，且盖的是取数前快照的代次戳（不是 emit 时现读）。
+        bridge.statsProvider = { """{"p_a":{"uplink":100,"downlink":50}}""" }
+        val generationBefore = engine.generation
+        engine.pollStatsOnce()
+        val fresh = withTimeout(2_000L) {
+            engine.events.filterIsInstance<EngineEvent.OutboundTraffic>().first()
+        }
+        assertEquals(generationBefore, fresh.generation)
+        assertEquals("p_a", fresh.tag)
+        assertEquals(100L, fresh.uplinkTotal)
+        assertEquals(50L, fresh.downloadTotal)
+        engine.stop()
     }
 
     companion object {

@@ -10,7 +10,6 @@ import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import com.yuybox.app.MainActivity
 import com.yuybox.app.R
 import com.yuybox.core.model.KernelEngine
@@ -24,7 +23,7 @@ import java.util.Locale
  *   折叠只显示两行（代理/直连速度，或拆分不可用时显式总速度），展开显示总量 / meta / 失败原因；
  * - 1.0.12 #3：展开次要文字对比度；
  *   总量行用系统 primary 文本色 13sp，meta / Chronometer / 节点行用 values 与 values-night 各自的
- *   70% 不透明色（R.color.yuy_notification_secondary）13sp，浅色/深色都可读；
+ *   70% 不透明色（布局 @color/yuy_notification_secondary）13sp，浅色/深色由 values/values-night 分别定义，不做烘焙覆盖；
  * - 1.0.13：折叠新增标题行「[分组] 节点名」（15sp bold 单行省略），两行速度 14sp、
  *   lineSpacingExtra=3dp，上下 padding=4dp；展开标题 16sp bold，正文/总量 14sp，行距同上；
  *   不再用 ?textColorPrimary，避免 App 浅色主题解析成深字。1.0.14 #3 起通知字色按
@@ -434,7 +433,6 @@ object YuyNotifications {
         retryIntent: PendingIntent,
     ): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.notification_expanded)
-        applySecondaryTextColor(views, context)
         views.setTextViewText(R.id.notif_expanded_title, content.displayTitle)
         val lines = columnLines(content)
         views.setTextViewText(R.id.notif_expanded_line1, lines.first())
@@ -509,12 +507,6 @@ object YuyNotifications {
      * 次要文字（meta / Chronometer / 节点行）显式套用 70% 不透明色资源，
      * 颜色值按浅色/深色在 values、values-night 中分别定义；总量行使用布局里的显式主文字色资源。
      */
-    private fun applySecondaryTextColor(views: RemoteViews, context: Context) {
-        val secondary = ContextCompat.getColor(context, R.color.yuy_notification_secondary)
-        views.setTextColor(R.id.notif_expanded_meta, secondary)
-        views.setTextColor(R.id.notif_expanded_chronometer, secondary)
-        views.setTextColor(R.id.notif_expanded_node, secondary)
-    }
 
     private fun setOptionalText(views: RemoteViews, viewId: Int, text: String?) {
         if (text.isNullOrBlank()) {

@@ -519,10 +519,16 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
         override fun writeConnectionEvents(events: ConnectionEvents) {
             // 旧 client（已 retire）的回调不得污染新会话的累计。
             if (epoch != clientEpoch.get()) return
+            // 1.0.15 #1-B：取数（本批内核连接回调）前捕获代次快照，本批累计只属于该代次。
+            // emit 前复检同代，不一致（reload/stop 推进了代次）整批丢弃——
+            // 绝不在 emit 时现读 generation 给旧代次累计盖新戳。
+            val generationSnapshot = engineGeneration
             val upsert = ArrayList<com.yuybox.app.engine.EngineConnection>()
             val closedIds = ArrayList<String>()
             val changedTags = LinkedHashSet<String>()
             fun account(conn: Connection) {
+                // 处理期间代次被推进：旧代次字节不得写入新一代累计。
+                if (generationSnapshot != engineGeneration) return
                 val id = conn.getID() ?: return
                 val view = conn.toView()
                 val targets = (if (view.chain.isEmpty()) listOf(view.outbound) else view.chain)
@@ -553,6 +559,8 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             val iterator = events.iterator()
             while (iterator.hasNext()) {
                 val event = iterator.next() ?: continue
+                // 处理期间代次被推进：本批已属旧代次，停止处理并整批丢弃。
+                if (generationSnapshot != engineGeneration) return
                 val type = event.getType()
                 val connection = event.getConnection()
                 if (type.toLong() == Libbox.ConnectionEventNew || type.toLong() == Libbox.ConnectionEventUpdate) {
@@ -569,6 +577,8 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
                     if (!id.isNullOrEmpty()) closedIds += id
                 }
             }
+            // emit 前复检同代：不一致则整批丢弃（既不 emit Connections 也不 emit OutboundTraffic）。
+            if (generationSnapshot != engineGeneration) return
             emit(EngineEvent.Connections(reset = reset, upsert = upsert, closedIds = closedIds))
             for (tag in changedTags) {
                 val total = outboundCumulative[tag] ?: continue
@@ -577,7 +587,7 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
                         tag = tag,
                         uplinkTotal = total.first,
                         downloadTotal = total.second,
-                        generation = generation,
+                        generation = generationSnapshot,
                     ),
                 )
             }

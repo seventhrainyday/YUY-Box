@@ -1,5 +1,7 @@
 package com.yuybox.app.system
 
+import com.yuybox.app.sub.LocalProxyEndpoint
+import com.yuybox.app.sub.SubscriptionHttpClients
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -63,6 +65,10 @@ internal data class GeoDataSources(
  * - 主文件下载后校验 SHA256 + protobuf 顶层结构，写 staging 并再次校验。
  * - 4 个目标（files/ 与 files/mihomo/）全部用同目录临时文件原子替换；任何一步失败
  *   立即按备份回滚，保留旧数据和旧 marker/meta，错误通过返回值与日志上报。
+ *   回滚本身失败时不再删除备份目录（保留现场 + 记 ERROR 日志并在返回消息里给出备份路径）。
+ * - 路径：默认直连；[proxyRoute] 返回 [GeoDataProxyRoute.Ready] 时主文件与 .sha256 边车都经
+ *   当前代理的本地 mixed HTTP 入站（同 `SubscriptionHttpClients.viaProxy`），并在日志/失败消息里
+ *   标注 `route=proxy endpoint=...`；返回 [GeoDataProxyRoute.Unavailable] 时明确失败、不回退直连。
  * - 数据日期取 HTTP Last-Modified（没有则用本机日期），写入 `.geodata-meta` 供设置页展示。
  * - 不持 WakeLock，由 WorkManager 12h 周期调度（见 Workers.kt）。
  */
@@ -74,20 +80,45 @@ internal class GeoDataUpdater(
     private val log: (level: String, message: String) -> Unit = { _, _ -> },
     /** 测试注入：在第 idx 个目标替换前调用，抛错可验证回滚。 */
     private val beforeTargetCommit: (Int) -> Unit = {},
+    /** 下载路由解析：null = 直连；非 null 时每次更新前解析（默认直连 / 可经代理 / 不可用明确失败）。 */
+    private val proxyRoute: (() -> GeoDataProxyRoute)? = null,
+    /** 经代理时构造传输（测试可注入 FakeTransport）。 */
+    private val proxyTransportFactory: (LocalProxyEndpoint) -> GeoDataTransport = {
+        OkHttpGeoDataTransport.viaProxy(it)
+    },
+    /** 测试注入：在回滚还原第 idx 个目标前调用，抛错可验证“回滚失败保留备份”。 */
+    private val beforeRollbackRestore: (Int) -> Unit = {},
 ) {
     suspend fun update(): GeoDataUpdateResult = withContext(Dispatchers.IO) { updateBlocking() }
 
     fun updateBlocking(): GeoDataUpdateResult = synchronized(updateLock) {
+        // 路由解析失败也按“已要求经代理但不可用”处理，不静默回退直连。
+        val route: GeoDataProxyRoute = runCatching { proxyRoute?.invoke() }.getOrElse { t ->
+            GeoDataProxyRoute.Unavailable(
+                "解析 geodata 下载路径失败：${t.message ?: t.javaClass.simpleName}（不会回退直连）",
+            )
+        } ?: GeoDataProxyRoute.Direct
+        val pathLog = GeoDataUpdatePolicy.logPath(route)
         try {
-            doUpdate()
+            if (route is GeoDataProxyRoute.Unavailable) {
+                // 已要求经代理但本地入口不可用：明确失败，绝不回退直连下载。
+                throw IOException(route.reason)
+            }
+            val activeTransport = when (route) {
+                GeoDataProxyRoute.Direct -> transport
+                is GeoDataProxyRoute.Ready -> proxyTransportFactory(route.endpoint)
+                is GeoDataProxyRoute.Unavailable -> error("unreachable")
+            }
+            log("INFO", "[geodata] update path: $pathLog")
+            doUpdate(activeTransport)
         } catch (t: Throwable) {
             val message = t.message ?: t.javaClass.simpleName
-            log("ERROR", "[geodata] update failed, keeping existing data: $message")
-            GeoDataUpdateResult(success = false, message = message)
+            log("ERROR", "[geodata] update failed, keeping existing data ($pathLog): $message")
+            GeoDataUpdateResult(success = false, message = "$message（$pathLog）")
         }
     }
 
-    private fun doUpdate(): GeoDataUpdateResult {
+    private fun doUpdate(activeTransport: GeoDataTransport): GeoDataUpdateResult {
         requireHttps(sources.geositeUrl, "geosite")
         requireHttps(sources.geositeChecksumUrl, "geosite-checksum")
         requireHttps(sources.geoipUrl, "geoip")
@@ -100,9 +131,9 @@ internal class GeoDataUpdater(
         }.getOrNull().orEmpty()
         val currentUsable = currentMeta != null && markerText == currentMeta.version
 
-        // 先取两边的 SHA256 边车（很小），哈希没变就不下载主文件。
-        val geositeSum = fetchChecksum(sources.geositeChecksumUrl, "geosite")
-        val geoipSum = fetchChecksum(sources.geoipChecksumUrl, "geoip")
+        // 先取两边的 SHA256 边车（很小），哈希没变就不下载主文件。边车与主文件走同一路径（直连/经代理）。
+        val geositeSum = fetchChecksum(activeTransport, sources.geositeChecksumUrl, "geosite")
+        val geoipSum = fetchChecksum(activeTransport, sources.geoipChecksumUrl, "geoip")
 
         val localGeosite = File(filesDir, GeoDataProvisioner.GEOSITE_FILE)
         val localGeoip = File(filesDir, GeoDataProvisioner.GEOIP_FILE)
@@ -118,10 +149,18 @@ internal class GeoDataUpdater(
 
         if (geositeSame && geoipSame && reusableMeta != null) {
             val mihomoDir = File(filesDir, GeoDataProvisioner.MIHOMO_DIR)
+            // 副本校验按 SHA256（不是只看长度 > 0）：副本缺失、被截断或同长度篡改都从 files/ 主文件原子重装。
             val copiesOk = listOf(GeoDataProvisioner.GEOSITE_FILE, GeoDataProvisioner.GEOIP_FILE)
                 .all { name ->
                     val copy = File(mihomoDir, name)
-                    copy.isFile && copy.length() > 0L
+                    val expected = if (name == GeoDataProvisioner.GEOSITE_FILE) {
+                        reusableMeta.geositeSha256
+                    } else {
+                        reusableMeta.geoipSha256
+                    }
+                    copy.isFile && copy.length() > 0L &&
+                        runCatching { GeoDataProvisioner.sha256Hex(copy) }.getOrNull()
+                            ?.equals(expected, ignoreCase = true) == true
                 }
             if (!copiesOk) {
                 // 主文件完好但 mihomo 副本缺失：从 files/ 重新原子安装，仍算一次修复。
@@ -163,19 +202,21 @@ internal class GeoDataUpdater(
         if (!stagingDir.mkdirs() || !backupDir.mkdirs()) {
             throw IOException("无法创建 geodata 临时目录")
         }
+        // 回滚失败时必须保留备份目录（取证现场）；只有本次正常结束/回滚成功才清理。
+        var keepBackupDir = false
         try {
             val lastModified = ArrayList<Long>()
             val stagedGeosite = File(stagingDir, GeoDataProvisioner.GEOSITE_FILE)
             if (geositeSame) {
                 Files.copy(localGeosite.toPath(), stagedGeosite.toPath(), StandardCopyOption.REPLACE_EXISTING)
             } else {
-                downloadToFile(sources.geositeUrl, geositeSum, "geosite", stagedGeosite)?.let(lastModified::add)
+                downloadToFile(activeTransport, sources.geositeUrl, geositeSum, "geosite", stagedGeosite)?.let(lastModified::add)
             }
             val stagedGeoip = File(stagingDir, GeoDataProvisioner.GEOIP_FILE)
             if (geoipSame) {
                 Files.copy(localGeoip.toPath(), stagedGeoip.toPath(), StandardCopyOption.REPLACE_EXISTING)
             } else {
-                downloadToFile(sources.geoipUrl, geoipSum, "geoip", stagedGeoip)?.let(lastModified::add)
+                downloadToFile(activeTransport, sources.geoipUrl, geoipSum, "geoip", stagedGeoip)?.let(lastModified::add)
             }
             // staging 落盘后再校验一次（防止写入/磁盘问题）。
             GeoDataProvisioner.verifyOrThrow(stagedGeosite, geositeSum, "staging/geosite.dat")
@@ -226,7 +267,16 @@ internal class GeoDataUpdater(
                 GeoDataProvisioner.writeMarkerAtomically(markerFile, version)
                 GeoDataProvisioner.verifyAll(filesDir, geositeSum, geoipSum)
             } catch (t: Throwable) {
-                rollback(backupPaths, existed, backupDir)
+                val failures = rollback(backupPaths, existed, backupDir)
+                if (failures.isNotEmpty()) {
+                    // 回滚失败：不删备份目录，保留现场并记 ERROR；返回消息带上备份路径供人工恢复。
+                    keepBackupDir = true
+                    val message = "geodata 更新失败且回滚不完整：${t.message ?: t.javaClass.simpleName}；" +
+                        "未能还原：${failures.joinToString("; ")}；" +
+                        "备份保留于 ${backupDir.absolutePath}（未删除，供取证/手动恢复）"
+                    log("ERROR", "[geodata] $message")
+                    throw IOException(message, t)
+                }
                 throw t
             }
 
@@ -244,13 +294,19 @@ internal class GeoDataUpdater(
             )
         } finally {
             runCatching { stagingDir.deleteRecursively() }
-            runCatching { backupDir.deleteRecursively() }
+            runCatching { if (!keepBackupDir) backupDir.deleteRecursively() }
         }
     }
 
-    private fun rollback(backupPaths: List<File>, existed: BooleanArray, backupDir: File) {
+    /**
+     * 按备份还原目标文件并返回失败项（不吞错）：任何一项还原失败都记 ERROR 并返回给调用方，
+     * 由调用方保留备份目录（不要在回滚失败后删除现场）。
+     */
+    private fun rollback(backupPaths: List<File>, existed: BooleanArray, backupDir: File): List<String> {
+        val failures = ArrayList<String>()
         backupPaths.forEachIndexed { idx, path ->
-            runCatching {
+            val outcome = runCatching {
+                beforeRollbackRestore(idx)
                 if (existed[idx]) {
                     val parent = path.parentFile
                     if (parent != null && !parent.isDirectory) parent.mkdirs()
@@ -269,16 +325,25 @@ internal class GeoDataUpdater(
                     Files.deleteIfExists(path.toPath())
                 }
             }
+            val error = outcome.exceptionOrNull()
+            if (error != null) {
+                val label = runCatching { path.relativeTo(filesDir).path }.getOrDefault(path.name)
+                val detail = "${error.javaClass.simpleName}: ${error.message ?: ""}"
+                failures += "$label ($detail)"
+                runCatching { log("ERROR", "[geodata] rollback failed for $label: $detail") }
+            }
         }
+        return failures
     }
 
     private fun downloadToFile(
+        activeTransport: GeoDataTransport,
         url: String,
         expectedSha256: String,
         label: String,
         target: File,
     ): Long? {
-        val response = transport.get(url, sources.maxBytes)
+        val response = activeTransport.get(url, sources.maxBytes)
         if (response.code !in 200..299) throw IOException("$label HTTP ${response.code}")
         if (response.bytes.isEmpty()) throw IOException("$label 下载内容为空")
         if (response.bytes.size.toLong() > sources.maxBytes) {
@@ -299,8 +364,8 @@ internal class GeoDataUpdater(
         return response.lastModifiedMs
     }
 
-    private fun fetchChecksum(url: String, label: String): String {
-        val response = transport.get(url, 64 * 1024)
+    private fun fetchChecksum(activeTransport: GeoDataTransport, url: String, label: String): String {
+        val response = activeTransport.get(url, 64 * 1024)
         if (response.code !in 200..299) throw IOException("$label checksum HTTP ${response.code}")
         val text = String(response.bytes, Charsets.UTF_8).trim()
         val match = Regex("^([0-9a-fA-F]{64})").find(text)
@@ -332,14 +397,22 @@ internal class GeoDataUpdater(
         for (file in files) {
             if (!file.isDirectory) continue
             val name = file.name
-            if (name.startsWith(".geodata-staging-") || name.startsWith(".geodata-backup-")) {
+            if (name.startsWith(".geodata-staging-")) {
                 runCatching { file.deleteRecursively() }
+            } else if (name.startsWith(".geodata-backup-")) {
+                // 回滚失败保留的备份是取证现场：不在下次更新时立刻删掉，只清理超过保留期的旧备份。
+                if (nowMs() - file.lastModified() > BACKUP_RETENTION_MS) {
+                    runCatching { file.deleteRecursively() }
+                }
             }
         }
     }
 
     companion object {
         private val updateLock = Any()
+
+        /** 回滚失败保留的备份目录保留期（7 天）；未过期不自动清理。 */
+        internal const val BACKUP_RETENTION_MS: Long = 7L * 24 * 60 * 60 * 1000
     }
 }
 
@@ -453,4 +526,20 @@ internal class OkHttpGeoDataTransport(
             .toInstant()
             .toEpochMilli()
     }.getOrNull()
+
+    companion object {
+        /**
+         * 经当前代理本地 mixed HTTP 入站下载 geodata（主文件与 .sha256 边车同一客户端）：
+         * 复用订阅下载的代理客户端构造（`SubscriptionHttpClients.viaProxy`：Proxy.Type.HTTP +
+         * 可选的 Proxy-Authorization），只把读/总超时调到 geodata 需要的大文件值。
+         * 显式 Proxy 不会在代理不通时回退直连；失败由调用方按 `route=proxy` 明确上报。
+         */
+        fun viaProxy(endpoint: LocalProxyEndpoint): OkHttpGeoDataTransport =
+            OkHttpGeoDataTransport(
+                SubscriptionHttpClients.viaProxy(endpoint).newBuilder()
+                    .readTimeout(90, TimeUnit.SECONDS)
+                    .callTimeout(240, TimeUnit.SECONDS)
+                    .build(),
+            )
+    }
 }

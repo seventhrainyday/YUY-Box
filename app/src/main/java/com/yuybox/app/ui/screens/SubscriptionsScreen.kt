@@ -359,7 +359,7 @@ private fun SubEditDialog(subscription: Subscription, onDismiss: () -> Unit, onS
                 Spacer(Modifier.height(4.dp))
                 Text(
                     tr(
-                        "经代理使用当前代理的本地 SOCKS/HTTP 入站，需要已连接且本地入站开启；失败不会回退直连，旧节点保留。",
+                        "经代理使用当前代理的本地 SOCKS/HTTP 入站，需要已连接且本地入站开启；实际路径仍受本地代理/路由规则影响；失败不会回退直连，旧节点保留。",
                         "Via proxy uses the active proxy's local SOCKS/HTTP inbound; a connection and the local inbound are required. Failures never fall back to direct and keep old profiles.",
                     ),
                     style = MaterialTheme.typography.labelSmall,

@@ -475,7 +475,9 @@ class XrayEngine(
         pollJob = scope.launch {
             while (isActive) {
                 delay(pollPolicy.currentIntervalMs.coerceAtLeast(1L))
-                // 每轮读取当前代次：reload 被拒绝（旧内核继续运行）时旧轮询仍以新代次上报，不会被永久丢弃。
+                // 1.0.15 #1-B：取数前捕获代次快照（传参给 pollStatsOnce，emit 时只用该快照盖戳，
+                // 不在 emit 时现读 generation）。每轮重新读取：reload 被拒绝（旧内核继续运行）时
+                // 旧轮询仍以新代次上报，不会被永久丢弃。
                 pollStatsOnce(generation)
             }
         }
@@ -505,6 +507,9 @@ class XrayEngine(
                 handleStatsFailure("统计返回内容不是有效 JSON 对象")
                 return
             }
+            // emit 前复检同代：取数/解析期间代次被推进（reload/stop）时，本批 stats 属于旧代次，
+            // 整批丢弃（不更新速率状态，也不 emit Traffic / OutboundTraffic）。
+            if (gen != generation) return
             statsWarned = false
             val totals = StatsParser.total(stats)
             val previousTotals = lastTotals

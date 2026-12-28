@@ -89,7 +89,9 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     var concurrencyText by remember(ui.settings.testConcurrency) { mutableStateOf(ui.settings.testConcurrency.toString()) }
     var intervalText by remember(ui.settings.subscriptionIntervalHours) { mutableStateOf(ui.settings.subscriptionIntervalHours.toString()) }
     var healthIntervalText by remember(ui.settings.nodeHealthCheckIntervalSeconds) { mutableStateOf(ui.settings.nodeHealthCheckIntervalSeconds.toString()) }
+    var healthCooldownText by remember(ui.settings.nodeHealthCheckCooldownSeconds) { mutableStateOf(ui.settings.nodeHealthCheckCooldownSeconds.toString()) }
     var healthError by remember { mutableStateOf<String?>(null) }
+    var healthCooldownError by remember { mutableStateOf<String?>(null) }
     var tunError by remember { mutableStateOf<String?>(null) }
     var netError by remember { mutableStateOf<String?>(null) }
     var speedError by remember { mutableStateOf<String?>(null) }
@@ -102,6 +104,7 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     val speedConcurrencyErrorMsg = tr("并发数必须在 1 到 32 之间", "Concurrency must be 1..32")
     val intervalErrorMsg = tr("订阅更新间隔必须在 1 到 168 小时之间", "Interval must be 1..168 hours")
     val healthIntervalErrorMsg = tr("健康检查间隔必须在 15 到 600 秒之间", "Health check interval must be 15..600 seconds")
+    val healthCooldownErrorMsg = tr("自动切换冷却必须在 10 到 600 秒之间", "Failover cooldown must be 10..600 seconds")
 
     LazyColumn(
         modifier = modifier,
@@ -358,7 +361,7 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 subError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 Spacer(Modifier.height(6.dp))
                 SwitchRow(
-                    title = tr("订阅更新经代理 (proxy)", "Update subscriptions via proxy (proxy)"),
+                    title = tr("订阅更新经代理 (proxy，仍受本地规则/路由影响)", "Update subscriptions via proxy (proxy)"),
                     subtitle = tr(
                         "默认直连；开启后经当前代理的本地 SOCKS/HTTP 入站下载，需要已连接且本地入站开启。单个订阅可在编辑里覆盖。",
                         "Direct by default; when on, downloads go through the active proxy's local SOCKS/HTTP inbound (requires a connection and local inbound). Each subscription can override this.",
@@ -402,6 +405,24 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     }
                 }) { Text(tr("应用健康检查间隔", "Apply health check interval")) }
                 healthError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Spacer(Modifier.height(4.dp))
+                LabeledField(
+                    healthCooldownText,
+                    { healthCooldownText = it.filter { ch -> ch.isDigit() }.take(3) },
+                    tr("自动切换冷却（秒，10–600）", "Failover cooldown (s, 10–600)"),
+                    keyboardType = KeyboardType.Number,
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(onClick = {
+                    val seconds = healthCooldownText.toIntOrNull()
+                    if (seconds == null || seconds !in 10..600) {
+                        healthCooldownError = healthCooldownErrorMsg
+                    } else {
+                        healthCooldownError = null
+                        viewModel.updateSettings { s -> s.copy(nodeHealthCheckCooldownSeconds = seconds) }
+                    }
+                }) { Text(tr("应用自动切换冷却", "Apply failover cooldown")) }
+                healthCooldownError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(onClick = { viewModel.resetAllTraffic() }, modifier = Modifier.fillMaxWidth()) {
                     Text(tr("重置全部节点流量统计", "Reset all node traffic stats"))
@@ -477,6 +498,18 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     tr("数据来源", "Source"),
                     geodata.source ?: tr("未知", "Unknown"),
                 )
+                Spacer(Modifier.height(6.dp))
+                SwitchRow(
+                    title = tr("geodata 更新经代理 (proxy，仍受本地规则/路由影响)", "Update geodata via proxy (proxy)"),
+                    subtitle = tr(
+                        "默认直连；开启后主文件与 .sha256 边车都经当前代理的本地 SOCKS/HTTP 入站下载，需要已连接且本地入站开启；不可用时明确失败，不回退直连。",
+                        "Direct by default; when on, both the .dat files and their .sha256 sidecars go through the active proxy's local SOCKS/HTTP inbound (requires a connection and local inbound); if unavailable it fails explicitly without falling back to direct.",
+                    ),
+                    checked = ui.settings.geoDataUpdateViaProxy,
+                    onCheckedChange = { checked ->
+                        viewModel.updateSettings { s -> s.copy(geoDataUpdateViaProxy = checked) }
+                    },
+                )
                 if (geodata.state != GeoDataState.READY) {
                     Spacer(Modifier.height(6.dp))
                     InfoBanner(
@@ -505,10 +538,10 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 Spacer(Modifier.height(4.dp))
                 Text(
                     tr(
-                        "Mihomo/Xray 使用 geosite.dat/geoip.dat（sing-box 使用 .srs）。联网时每 12 小时自动检查；" +
-                            "下载先校验 SHA256 与数据格式再原子替换，失败保留旧数据；APK 不再内置 27MB 数据。",
-                        "Mihomo/Xray use geosite.dat/geoip.dat (sing-box uses .srs). Checked every 12 hours when online; " +
-                            "downloads are SHA256/format verified before atomic replacement, failures keep the old data. " +
+                        "Mihomo/Xray 使用 geosite.dat/geoip.dat（sing-box 使用 .srs）。只在实际引用 geosite/geoip 规则时才会要求 geodata；" +
+                            "联网时每 12 小时自动检查；下载先校验 SHA256 与数据格式再原子替换，失败保留旧数据；APK 不再内置 27MB 数据。",
+                        "Mihomo/Xray use geosite.dat/geoip.dat (sing-box uses .srs). Geodata is only required when the active config references geosite/geoip rules; " +
+                            "checked every 12 hours when online; downloads are SHA256/format verified before atomic replacement, failures keep the old data. " +
                             "The 27MB data is no longer bundled in the APK.",
                     ),
                     style = MaterialTheme.typography.labelSmall,
