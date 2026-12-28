@@ -1578,7 +1578,9 @@ class SessionConcurrencyIntegrationTest {
         assertEquals(1, s.supersededCleanups)
         assertEquals(ConnectionStatus.STOPPED, s.status)
         assertFalse(s.stopInProgressFlag)
-        assertFalse(s.stoppingFlag)
+        // 与生产一致：stopFlow 完成后 stopping 由下一次 START（launchSessionLocked）清除，
+        // 这里保留 true 以防旧 reload 复活；关键是旧代次超时没有提前把它清掉。
+        assertTrue(s.stoppingFlag)
         assertFalse(s.engineRunning)
         assertFalse(s.tunOpen)
     }
