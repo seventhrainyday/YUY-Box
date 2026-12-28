@@ -119,8 +119,11 @@ class YuyBoxApp : Application() {
             // 默认直连；设置里开启「geodata 更新经代理」后经当前代理本地 mixed 入站，
             // 未连接/本地入站未开启时明确失败（GeoDataUpdater 不回退直连）。
             proxyRoute = {
+                // 注意：GeoDataUpdater 在后台（WorkManager/IO）调用该 lambda；current() 是 suspend，
+                // 这里用 runBlocking 读取最新设置快照，不在主线程调用。
+                val settings = kotlinx.coroutines.runBlocking { settingsRepository.current() }
                 com.yuybox.app.system.GeoDataUpdatePolicy.route(
-                    settingsRepository.current(),
+                    settings,
                     ServiceState.status.value == ConnectionStatus.STARTED,
                 )
             },

@@ -46,7 +46,7 @@ class ExitIpChecker(
 }
 
 /** TCP 测速结果：区分 VPN 保护失败与超时/不可达，避免 UI 把两者混成一句。 */
-internal sealed interface TcpProbeOutcome {
+sealed interface TcpProbeOutcome {
     data class Ok(val ms: Int) : TcpProbeOutcome
     data object ProtectFailed : TcpProbeOutcome
     data object Timeout : TcpProbeOutcome
