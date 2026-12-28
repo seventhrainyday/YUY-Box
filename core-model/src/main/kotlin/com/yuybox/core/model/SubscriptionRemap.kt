@@ -140,7 +140,7 @@ object SubscriptionRemap {
         val name = old.name.ifBlank { new.name }
         val renamed = old.name.isNotBlank() && new.name.isNotBlank() && old.name != new.name
         val label = if (renamed) "「$name」（上游改名为「${new.name}」）" else "「$name」"
-        return "节点$label的服务端身份（${changed.joinToString("/")}）已变化，未继承本地改名/禁用/分组等定制；请确认是否仍是同一服务器"
+        return "节点${label}的服务端身份（${changed.joinToString("/")}）已变化，未继承本地改名/禁用/分组等定制；请确认是否仍是同一服务器"
     }
 
     /**
