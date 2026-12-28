@@ -72,7 +72,7 @@ class MihomoGeneratorHardBugTest {
         assertFalse("IPv6 不能被写成 IP-CIDR：\n$yaml", yaml.contains("IP-CIDR,2001:db8::/32"))
 
         val bad = failure(request(rules = listOf(EngineFixtures.rule("r-bad", RuleType.IP_CIDR, "999.1.2.0/24", OutboundRefs.DIRECT))))
-        assertTrue("非法 IP-CIDR 必须报错", bad.errors.any { it.code == "INVALID_RULE" && it.path == "rules[0].value" })
+        assertTrue("非法 IP-CIDR 必须报错", bad.errors.any { it.code == "ERROR_INVALID_RULE" && it.path == "rules[0].value" })
     }
 
     @Test
@@ -89,7 +89,7 @@ class MihomoGeneratorHardBugTest {
     @Test
     fun inboundTypeValueIsValidatedAndMapped() {
         val bad = failure(request(rules = listOf(EngineFixtures.rule("r-in", RuleType.INBOUND, "bogus-in", OutboundRefs.DIRECT))))
-        assertTrue("未知 IN-TYPE 必须报错：${bad.errors}", bad.errors.any { it.code == "INVALID_RULE" && it.path == "rules[0].value" })
+        assertTrue("未知 IN-TYPE 必须报错：${bad.errors}", bad.errors.any { it.code == "ERROR_INVALID_RULE" && it.path == "rules[0].value" })
         val ok = success(request(rules = listOf(EngineFixtures.rule("r-in", RuleType.INBOUND, "tun-in,mixed-in", OutboundRefs.DIRECT)))).content
         assertTrue("tun-in 映射为 tun：\n$ok", ok.contains("IN-TYPE,tun,DIRECT"))
         assertTrue("mixed-in 映射为 mixed：\n$ok", ok.contains("IN-TYPE,mixed,DIRECT"))
@@ -108,7 +108,7 @@ class MihomoGeneratorHardBugTest {
         assertTrue("GEOIP 值应规范化 + no-resolve：\n$yaml", yaml.contains("GEOIP,cn,DIRECT,no-resolve"))
 
         val bad = failure(request(rules = listOf(EngineFixtures.rule("r-bad", RuleType.GEOSITE, "../evil", OutboundRefs.DIRECT))))
-        assertTrue("非法 GEOSITE 名称必须报错", bad.errors.any { it.code == "INVALID_RULE" && it.path == "rules[0].value" })
+        assertTrue("非法 GEOSITE 名称必须报错", bad.errors.any { it.code == "ERROR_INVALID_RULE" && it.path == "rules[0].value" })
     }
 
     @Test

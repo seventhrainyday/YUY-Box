@@ -61,7 +61,7 @@ class EngineGoldenTest {
             if ("ENGINE_NOT_CONFIGURED" in codes) {
                 pending("$engine 生成器尚未接入（ENGINE_NOT_CONFIGURED），跳过 golden/结构断言：$detail")
             }
-            if (allowPendingChain && codes.any { it == "CHAIN_NOT_READY" || it == "CHAIN_EMPTY" || it == "NO_ACTIVE_PROFILE" }) {
+            if (allowPendingChain && codes.any { it == "CHAIN_NOT_READY" || it == "ERROR_CHAIN_NOT_READY" || it == "CHAIN_EMPTY" || it == "NO_ACTIVE_PROFILE" }) {
                 pending("$engine 链式代理展开尚未接入（${codes.joinToString()}），等待 A 线合并后再生成 golden：$detail")
             }
             fail("$engine 配置生成失败：$detail")

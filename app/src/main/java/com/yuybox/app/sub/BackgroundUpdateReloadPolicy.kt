@@ -22,6 +22,9 @@ object BackgroundUpdateReloadPolicy {
     fun isConnected(status: ConnectionStatus?): Boolean =
         status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING
 
+    /** 1.0.16 追加审计：user-stop marker 存在时后台 reload 必须跳过，断开后不得复活连接。 */
+    fun shouldSkipForUserStop(userStopMarker: Boolean): Boolean = userStopMarker
+
     fun logMessage(source: String, decision: Decision): String = when (decision) {
         Decision.NOTHING_CHANGED -> "[BG] $source: no data change, reload skipped"
         Decision.WRITE_ONLY_NOT_CONNECTED ->

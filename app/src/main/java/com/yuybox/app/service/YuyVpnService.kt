@@ -127,7 +127,13 @@ class YuyVpnService : VpnService(), EngineHost {
     @Volatile
     private var stopInProgress = false
     /** 22：会话状态迁移的单一 generation（停止先递增；start/reload 每阶段与提交前校验）。 */
-    private val sessionGeneration = SessionGeneration()
+    private val sessionGeneration: SessionGeneration by lazy {
+        // 1.0.16 追加审计：新进程从持久化 generation 恢复（无记录时有效起始值 1），
+        // 不能恒为 0（否则守卫 stopAfterNewTunEstablished 永远判 generation 无效）。
+        SessionGeneration.fromPersisted(
+            com.yuybox.app.system.ProcessRestart.readSessionGeneration(applicationContext),
+        )
+    }
     @Volatile
     private var foregroundStarted = false
     @Volatile
@@ -348,15 +354,30 @@ class YuyVpnService : VpnService(), EngineHost {
             ACTION_STOP -> {
                 // 22：停止先递增 session generation，使已入队的 start/reload 失效。
                 stopInProgress = true
-                sessionGeneration.next()
-                runCatching { com.yuybox.app.system.ProcessRestart.writeUserStopMarker(applicationContext) }
+                advanceSessionGeneration()
+                // 1.0.16 追加审计：用户停止写 restore-request disabled + 失效 generation + user-stop marker。
+                runCatching { com.yuybox.app.system.ProcessRestart.recordUserStop(applicationContext) }
                 signalRestoreFailed("user-stop")
                 ioScope.launch { stopEverything(stopSelf = true, userStop = true) }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                runCatching { com.yuybox.app.system.ProcessRestart.clearUserStopMarker(applicationContext) }
+                val requestGeneration = sessionGeneration.current()
                 val restore = intent.getBooleanExtra(com.yuybox.app.system.ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, false)
+                val userInitiated = intent.getBooleanExtra(
+                    com.yuybox.app.system.ProcessRestart.EXTRA_USER_INITIATED,
+                    false,
+                )
+                val userStopped = com.yuybox.app.system.ProcessRestart.hasUserStopMarker(applicationContext)
+                if (userStopped && !userInitiated) {
+                    // 1.0.16 追加审计：跳板/看门狗/排队 START 在 user-stop 后不得复活连接。
+                    // 只有显式用户发起（UI 连接/通知手动重试）才清除 user-stop 标记并继续。
+                    rejectSessionRequestForUserStop("ACTION_START(restore=$restore)", requestGeneration)
+                    return START_NOT_STICKY
+                }
+                if (userStopped && userInitiated) {
+                    runCatching { com.yuybox.app.system.ProcessRestart.clearUserStopMarker(applicationContext) }
+                }
                 if (restore) {
                     pendingRestoreSignal = true
                     pendingRestoreTarget = intent.getStringExtra(com.yuybox.app.system.ProcessRestart.EXTRA_TARGET_ENGINE)
@@ -384,7 +405,10 @@ class YuyVpnService : VpnService(), EngineHost {
                 }
                 ioScope.launch {
                     try {
-                        launchSession(source = "ACTION_START")
+                        launchSession(
+                            source = "ACTION_START",
+                            requestGeneration = requestGeneration,
+                        )
                     } catch (t: Throwable) {
                         // 任何未预期异常都必须写出 auto-restore 终态，不能让跳板/UI 永远等不到 started|failed。
                         serviceLog(
@@ -396,8 +420,14 @@ class YuyVpnService : VpnService(), EngineHost {
                 }
             }
             ACTION_RELOAD -> {
+                val requestGeneration = sessionGeneration.current()
+                if (com.yuybox.app.system.ProcessRestart.hasUserStopMarker(applicationContext)) {
+                    // 1.0.16 追加审计：断开后后台/排队 RELOAD 不得复活连接。
+                    rejectSessionRequestForUserStop("ACTION_RELOAD", requestGeneration)
+                    return START_NOT_STICKY
+                }
                 startForegroundNow()
-                ioScope.launch { requestReload(source = "ACTION_RELOAD") }
+                ioScope.launch { requestReload(source = "ACTION_RELOAD", requestGeneration = requestGeneration) }
             }
             ACTION_CYCLE_MODE -> {
                 startForegroundNow()
@@ -405,8 +435,13 @@ class YuyVpnService : VpnService(), EngineHost {
             }
             null -> {
                 // 系统重建服务（START_STICKY）：有上次配置则尝试恢复连接（已在运行则热重载）。
+                val requestGeneration = sessionGeneration.current()
+                if (com.yuybox.app.system.ProcessRestart.hasUserStopMarker(applicationContext)) {
+                    rejectSessionRequestForUserStop("SYSTEM_RESTART", requestGeneration)
+                    return START_NOT_STICKY
+                }
                 startForegroundNow()
-                ioScope.launch { launchSession(source = "SYSTEM_RESTART") }
+                ioScope.launch { launchSession(source = "SYSTEM_RESTART", requestGeneration = requestGeneration) }
             }
             else -> {
                 // 未知 action 一律忽略，避免被外部/历史广播触发额外会话。
@@ -472,11 +507,10 @@ class YuyVpnService : VpnService(), EngineHost {
      * 同引擎调用 engine.reload 保留旧 TUN/旧会话、失败恢复旧配置；只有内核变化才拆建，
      * 且拆建失败回滚旧引擎会话。服务未运行才冷启动。同 hash 幂等由锁内 reload/start 判断。
      */
-    private suspend fun launchSession(source: String) {
+    private suspend fun launchSession(source: String, requestGeneration: Long = sessionGeneration.current()) {
         // 22/27：并发 ACTION_START/RELOAD 统一进 sessionMutex 后再读 settings/active；
         // 停止进行中/旧 generation 的请求必须给出明确结果并写终态，不静默 return。
         sessionMutex.withLock {
-            val requestGeneration = sessionGeneration.current()
             when (SessionGatePolicy.decideStart(stopInProgress, requestGeneration, sessionGeneration.current())) {
                 is SessionRequestResult.RejectedStopping -> {
                     rejectSessionRequestWhileStopping(source, requestGeneration)
@@ -490,6 +524,14 @@ class YuyVpnService : VpnService(), EngineHost {
                     return@withLock
                 }
                 is SessionRequestResult.Accepted -> Unit
+            }
+            // 1.0.16 追加审计：排队 START 执行前再查 user-stop（停止后已排队的请求不得复活连接）。
+            if (com.yuybox.app.system.RestoreHandoffPolicy.shouldRejectForUserStop(
+                    com.yuybox.app.system.ProcessRestart.hasUserStopMarker(applicationContext),
+                )
+            ) {
+                rejectSessionRequestForUserStop(source, requestGeneration)
+                return@withLock
             }
             val app = application as YuyBoxApp
             val settings = app.settingsRepository.current()
@@ -547,10 +589,76 @@ class YuyVpnService : VpnService(), EngineHost {
         runCatching { notifyStatusNow() }
     }
 
+    /** 1.0.16 追加审计：user-stop 后拒绝排队 START/RELOAD/内部重载，写终态与恢复失败状态，绝不复活连接。 */
+    private fun rejectSessionRequestForUserStop(source: String, generation: Long) {
+        val reason = "会话请求被拒绝：用户已停止代理（source=$source, generation=$generation），未启动/重载任何引擎"
+        serviceLog(ServiceState.LEVEL_WARN, reason)
+        signalRestoreFailed("user-stop")
+        runCatching {
+            com.yuybox.app.system.ProcessRestart.writeRestoreStatus(
+                applicationContext,
+                com.yuybox.app.system.RestoreHandoffPolicy.failedStatus("user-stop"),
+            )
+        }
+        val blocked = tunPfd != null || deferTunCloseForFailure ||
+            runCatching { GuardVpnService.isBlocking(applicationContext) }.getOrDefault(false)
+        if (blocked) {
+            ServiceState.status.value = ConnectionStatus.FAILED
+            ServiceState.error.value = "已停止代理但仍有阻断态 TUN/守卫 VPN，请重试连接或手动停止代理"
+        } else {
+            ServiceState.status.value = ConnectionStatus.STOPPED
+            ServiceState.error.value = null
+        }
+        runCatching { notifyStatusNow() }
+    }
+
     /** 25：会话成功提交后才同步当前生效的 routeMode/bypassCn（界面与运行一致，失败不提前改显示）。 */
     private fun commitSessionSettings(settings: AppSettings) {
         ServiceState.routeMode.value = settings.routeMode
         ServiceState.bypassCn.value = settings.bypassCn
+    }
+
+    /** 1.0.16 追加审计：停止/撤销递增 generation 后立即持久化，新进程从该值继续。 */
+    private fun advanceSessionGeneration(): Long {
+        val next = sessionGeneration.next()
+        com.yuybox.app.system.ProcessRestart.writeSessionGeneration(applicationContext, next)
+        return next
+    }
+
+    /**
+     * 1.0.16 追加审计：会话成功建立后停守卫并处理返回值（禁止静默忽略）。
+     * 返回 false 表示守卫仍在阻断网络，调用方不得把状态留在 STARTED（已写 FAILED/错误与恢复失败）。
+     */
+    private fun stopGuardAfterSessionEstablished(
+        token: Long,
+        settings: AppSettings,
+        source: String,
+    ): Boolean {
+        val vpnMode = settings.serviceMode == ServiceMode.VPN
+        val tunEstablished = tunPfd != null
+        val stopped = GuardVpnService.stopAfterSessionEstablished(
+            applicationContext,
+            token,
+            vpnMode = vpnMode,
+            tunEstablished = tunEstablished,
+        )
+        if (stopped) return true
+        val reason = GuardVpnService.blockedReason(applicationContext) ?: "guard-stop-denied"
+        val stillBlocking = runCatching { GuardVpnService.isBlocking(applicationContext) }.getOrDefault(false)
+        val message = "会话已建立但守卫 VPN 停止失败（source=$source, generation=$token, vpnMode=$vpnMode, " +
+            "tun=$tunEstablished, reason=$reason）" +
+            if (stillBlocking) "；守卫仍在阻断网络，请重试连接或手动停止代理" else "；守卫已不再阻断"
+        serviceLog(ServiceState.LEVEL_ERROR, message)
+        if (stillBlocking) {
+            ServiceState.status.value = ConnectionStatus.FAILED
+            ServiceState.error.value = message
+            signalRestoreFailed("guard-stop-failed")
+            runCatching { notifyStatusNow() }
+            return false
+        }
+        // 守卫已不再阻断（系统已替换/守卫进程已退出）：只记录并展示错误，不把健康会话误标 FAILED。
+        ServiceState.error.value = message
+        return true
     }
 
     /** 22：会话阶段/提交前 generation 校验（任一阶段发现被停止取代即丢弃本次迁移）。 */
@@ -560,6 +668,34 @@ class YuyVpnService : VpnService(), EngineHost {
                 "session superseded at $phase: token=$token current=${sessionGeneration.current()} source=$source",
             )
         }
+    }
+
+    /**
+     * 22/27 + 1.0.16 审计 #4：SessionSupersededException 的统一收尾。
+     * 提交前被停止/新代次取代时，引擎可能已经启动或重载完成（startEngine/engine.reload 成功但未提交），
+     * 这里必须先真正停掉引擎并关闭会话（不是只改 UI 状态——「引擎在跑而 UI 显示已停止」是假状态），
+     * 再按 [SessionSupersededPolicy] 写终态；停止/守卫阻断态不得被覆盖成 STOPPED。
+     */
+    private suspend fun settleSupersededSession(t: SessionSupersededException, phase: String) {
+        serviceLog(ServiceState.LEVEL_WARN, t.message ?: "$phase superseded before commit")
+        var engineStopFailed = false
+        if (SessionSupersededPolicy.requiresEngineStop(currentEngine != null)) {
+            runCatching { stopEngineInternal() }.onFailure {
+                engineStopFailed = true
+                serviceLog(
+                    ServiceState.LEVEL_ERROR,
+                    "superseded cleanup: engine stop failed ($phase): ${it.javaClass.simpleName}: ${it.message.orEmpty()}",
+                )
+            }
+        }
+        currentConfigHash = ""
+        ServiceState.appliedConfigHash.value = ""
+        ServiceState.appliedGeneration.value = 0L
+        ServiceState.status.value = SessionSupersededPolicy.terminalStatus(
+            ServiceState.status.value,
+            engineStillRunning = engineStopFailed,
+        )
+        runCatching { notifyStatusNow() }
     }
 
     /**
@@ -631,9 +767,14 @@ class YuyVpnService : VpnService(), EngineHost {
         }
     }
 
-    private suspend fun requestReload(source: String) {
+    private suspend fun requestReload(source: String, requestGeneration: Long = sessionGeneration.current()) {
         // 27：debounce 请求携带 generation 与 source 集合；合并保留全部终态回调来源。
-        val generation = sessionGeneration.current()
+        val generation = requestGeneration
+        if (com.yuybox.app.system.ProcessRestart.hasUserStopMarker(applicationContext)) {
+            // 1.0.16 追加审计：user-stop 后任何 reload 请求都不得复活连接。
+            rejectSessionRequestForUserStop(source, generation)
+            return
+        }
         val merged = ReloadRequestMerger.merge(pendingReloadRequest, generation, source)
         pendingReloadRequest = merged
         serviceLog(
@@ -669,6 +810,13 @@ class YuyVpnService : VpnService(), EngineHost {
                         return@withLock
                     }
                     is SessionRequestResult.Accepted -> Unit
+                }
+                if (com.yuybox.app.system.RestoreHandoffPolicy.shouldRejectForUserStop(
+                        com.yuybox.app.system.ProcessRestart.hasUserStopMarker(applicationContext),
+                    )
+                ) {
+                    rejectSessionRequestForUserStop(src, request.generation)
+                    return@withLock
                 }
                 val settings = app.settingsRepository.current()
                 when (val load = activeStore().load()) {
@@ -776,6 +924,13 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         // 22：入口捕获 generation；提交前/各阶段校验，旧 token 丢弃。
         val token = sessionGeneration.current()
+        if (com.yuybox.app.system.RestoreHandoffPolicy.shouldRejectForUserStop(
+                com.yuybox.app.system.ProcessRestart.hasUserStopMarker(applicationContext),
+            )
+        ) {
+            rejectSessionRequestForUserStop(source, token)
+            return
+        }
         if (currentEngine != null) {
             // 锁内兜底：已有运行引擎时绝不冷启动拆 TUN/旧会话，转热重载（已持锁，调用 Locked 版本不重入）。
             reloadSessionLocked(config, settings, meta, source)
@@ -875,8 +1030,9 @@ class YuyVpnService : VpnService(), EngineHost {
             // 新引擎 VPN 已建立：清理切换期间的守卫 VPN（系统替换后通常已 onRevoke，这里兜底停止进程/通知）。
             // VPN 模式下若没有本服务的 TUN（异常），不能停掉守卫，否则会直接放行。
             if (settings.serviceMode != ServiceMode.VPN || tunPfd != null) {
-                // 26：停守卫必须带原因/generation，并确认新 TUN 已建立。
-                GuardVpnService.stopAfterNewTunEstablished(this@YuyVpnService, token)
+                // 26 + 1.0.16 追加审计：停守卫必须带原因/generation、检查返回值并处理失败；
+                // 代理模式无 TUN 也必须停掉残留守卫（不得留黑洞）。
+                if (!stopGuardAfterSessionEstablished(token, settings, source)) return
                 signalRestoreStarted()
             } else {
                 serviceLog(ServiceState.LEVEL_WARN, "VPN engine started without tun; keeping guard VPN active (fail-closed)")
@@ -884,10 +1040,8 @@ class YuyVpnService : VpnService(), EngineHost {
             }
         } catch (t: Throwable) {
             if (t is SessionSupersededException) {
-                serviceLog(ServiceState.LEVEL_WARN, t.message ?: "start superseded before commit")
-                ServiceState.status.value = ConnectionStatus.STOPPED
-                ServiceState.appliedConfigHash.value = ""
-                ServiceState.appliedGeneration.value = 0L
+                // 1.0.16 #4：已启动的引擎必须先停掉/关闭，不能只写 STOPPED 让引擎继续跑。
+                settleSupersededSession(t, phase = "start")
                 return
             }
             Log.e(TAG, "start session failed: ${t.javaClass.simpleName}", t)
@@ -1057,6 +1211,13 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         // 22：入口捕获 generation；提交前校验，停止后旧 token 不得复活会话。
         val token = sessionGeneration.current()
+        if (com.yuybox.app.system.RestoreHandoffPolicy.shouldRejectForUserStop(
+                com.yuybox.app.system.ProcessRestart.hasUserStopMarker(applicationContext),
+            )
+        ) {
+            rejectSessionRequestForUserStop(source, token)
+            return
+        }
         val engine = currentEngine
         if (engine == null) {
             // 已在锁内：直接调用 Locked 版本，绝不能重入 startSession（会死锁）。
@@ -1260,13 +1421,16 @@ class YuyVpnService : VpnService(), EngineHost {
                     )
                 }
                 if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) ipv6AutoFollowPolicy.onReloadSucceeded()
+                // 1.0.16 追加审计：reload 路径同样补停守卫并处理失败（代理模式也不得留黑洞）。
+                if (!stopGuardAfterSessionEstablished(token, settings, source)) return
                 signalRestoreStarted()
             } catch (t: Throwable) {
                 if (t is SessionSupersededException) {
-                    serviceLog(ServiceState.LEVEL_WARN, t.message ?: "reload superseded before commit")
-                    ServiceState.status.value = ConnectionStatus.STOPPED
-                    ServiceState.appliedConfigHash.value = ""
-                    ServiceState.appliedGeneration.value = 0L
+                    // 1.0.16 #4：切内核/TUN 重建路径上引擎已启动（或旧引擎仍在）：先停引擎再写终态。
+                    settleSupersededSession(
+                        t,
+                        phase = if (ipv6AutoTunRebuild) "ipv6 auto-follow rebuild" else "engine switch",
+                    )
                     return
                 }
                 val rebuildLabel = if (ipv6AutoTunRebuild) "ipv6 auto-follow rebuild" else "engine switch"
@@ -1394,13 +1558,13 @@ class YuyVpnService : VpnService(), EngineHost {
                     "${EngineRegistry.displayName(meta.engine)} reload finished: source=$source, tunnel=(${tunnelNameNow()})",
                 )
                 if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) ipv6AutoFollowPolicy.onReloadSucceeded()
+                // 1.0.16 追加审计：reload 路径同样补停守卫并处理失败（代理模式也不得留黑洞）。
+                if (!stopGuardAfterSessionEstablished(token, settings, source)) return
                 signalRestoreStarted()
             } catch (t: Throwable) {
                 if (t is SessionSupersededException) {
-                    serviceLog(ServiceState.LEVEL_WARN, t.message ?: "reload superseded before commit")
-                    ServiceState.status.value = ConnectionStatus.STOPPED
-                    ServiceState.appliedConfigHash.value = ""
-                    ServiceState.appliedGeneration.value = 0L
+                    // 1.0.16 #4：同引擎 reload 已成功但提交被取代：先停引擎（关闭已重载的会话）再写终态。
+                    settleSupersededSession(t, phase = "reload")
                     return
                 }
                 Log.e(TAG, "reload failed", t)
@@ -1650,7 +1814,7 @@ class YuyVpnService : VpnService(), EngineHost {
         if (stopping && !stopSelf) return
         // 22：停止先递增 session generation，使所有已入队的 start/reload 失效（不得停止后复活）。
         stopInProgress = true
-        sessionGeneration.next()
+        advanceSessionGeneration()
         stopping = true
         pendingReloadRequest = null
         deferTunCloseForFailure = false
@@ -1666,7 +1830,11 @@ class YuyVpnService : VpnService(), EngineHost {
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         foregroundStarted = false
         // 26：只有用户主动停止（userStop）才允许停守卫 VPN；普通状态清理/内核请求停止绝不停守卫。
-        if (userStop) runCatching { GuardVpnService.stop(applicationContext) }
+        if (userStop) {
+            // 1.0.16 追加审计：用户停止写 restore-request disabled + 失效 generation + user-stop marker。
+            runCatching { com.yuybox.app.system.ProcessRestart.recordUserStop(applicationContext) }
+            runCatching { GuardVpnService.stop(applicationContext) }
+        }
         stopInProgress = false
         if (stopSelf) stopSelf()
     }
@@ -1736,7 +1904,10 @@ class YuyVpnService : VpnService(), EngineHost {
             val retryIntent = PendingIntent.getForegroundService(
                 this,
                 91,
-                Intent(this, YuyVpnService::class.java).setAction(ACTION_START),
+                Intent(this, YuyVpnService::class.java)
+                    .setAction(ACTION_START)
+                    // 1.0.16 追加审计：用户主动点「重试连接」，允许清除 user-stop 后新开会话。
+                    .putExtra(com.yuybox.app.system.ProcessRestart.EXTRA_USER_INITIATED, true),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
@@ -2757,7 +2928,7 @@ class YuyVpnService : VpnService(), EngineHost {
 
     override fun onRevoke() {
         // 22：onRevoke 与 start/reload/stop 走同一 sessionMutex 队列；先递增 generation 使旧请求失效。
-        sessionGeneration.next()
+        advanceSessionGeneration()
         // 守卫接管期间系统会用守卫 VPN 替换本服务的 TUN 并触发本回调；这不是权限撤销，
         // 必须保持 FAILED/阻断状态。除布尔窗口外再用存活校验兜底，避免回调晚于窗口关闭时
         // 把守卫阻断态覆盖成 STOPPED（甚至把 TUN 收掉）。
@@ -2773,18 +2944,24 @@ class YuyVpnService : VpnService(), EngineHost {
             // 守卫接管或守卫进程存活（即使 ready marker 写失败）时，旧 VPN 已被替换/撤销：
             // 绝不能继续显示 STARTED；标记 FAILED 并保留守卫 TUN 阻断（由用户重试/手动停止）。
             ServiceState.status.value = ConnectionStatus.FAILED
-            ServiceState.error.value = when (outcome) {
+            val baseMessage = when (outcome) {
                 com.yuybox.app.system.EngineSwitchGuardPolicy.RevokeOutcome.KEEP_BLOCKED ->
                     "内核切换中：旧连接已被守卫 VPN 接管，网络暂时阻断以防直连；请重试连接或手动停止代理"
                 else ->
                     "守卫 VPN 已接管但状态确认失败（可能 marker 写入失败），网络保持阻断以防直连；请在应用中重试连接或手动停止代理"
             }
+            val blockedReason = runCatching { GuardVpnService.blockedReason(applicationContext) }.getOrNull()
+            ServiceState.error.value = baseMessage +
+                blockedReason?.takeIf { it.isNotBlank() }?.let { "（原因：$it）" }.orEmpty()
             if (!guardTakeoverInProgress) {
                 ioScope.launch { sessionMutex.withLock { runCatching { stopEngineInternal(closeTun = false) } } }
             }
             return
         }
         Log.w(TAG, "VPN permission revoked by system")
+        // 1.0.16 追加审计：权限撤销导致断开同样写 restore-request disabled + 失效 generation，
+        // 防止跳板/看门狗/后台 reload 在断开后复活连接。
+        runCatching { com.yuybox.app.system.ProcessRestart.recordUserStop(applicationContext) }
         ioScope.launch {
             sessionMutex.withLock {
                 stopEverything(stopSelf = true)

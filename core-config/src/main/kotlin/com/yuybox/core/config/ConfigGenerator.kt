@@ -207,6 +207,23 @@ private class Generator(private val request: ConfigRequest) {
                 finalGroupId = built.group.id
             }
         }
+        // 1.0.16：final 出站必须真实存在。任何被跳过的分组/链都不能让 route.final 悬空到不存在的 tag
+        // （悬空 final 会让 sing-box 直接拒绝加载配置；这里在生成阶段整份报错，绝不输出坏配置）。
+        val knownOutboundTags = HashSet<String>()
+        knownOutboundTags += "direct"
+        knownOutboundTags += "block"
+        generatedProfiles.values.forEach { knownOutboundTags += it.tag }
+        generatedGroups.values.forEach { knownOutboundTags += it.tag }
+        generatedChains.values.forEach { knownOutboundTags += it.lastTag }
+        knownOutboundTags += chainOutbounds.keys
+        if (!isDirectMode && FinalTagGuard.danglingFinal(finalTag, knownOutboundTags)) {
+            addError(
+                "FINAL_OUTBOUND_MISSING",
+                "selectedProfileId",
+                "默认出站「$finalTag」不存在（所属分组/链被跳过或未生成出站），拒绝生成 final 指向不存在出站的配置",
+                "修复选中节点所属分组/链的配置，或改选可用节点 / 直连模式",
+            )
+        }
         // 全局/直连模式下用户路由规则不生效：绝不能静默忽略，必须产生 warning（UI 横幅另有明示）。
         if (!isRuleMode) {
             val enabledRules = rules.count { it.enabled }
@@ -1010,6 +1027,21 @@ private class Generator(private val request: ConfigRequest) {
                 err("INVALID_FIELD", "fields.${FieldKeys.UDP_OVER_TCP_VERSION}", "UDP over TCP 版本只能是 1 或 2")
             }
         }
+        // 1.0.16：sing-box 也跑 EngineCapabilities 矩阵（与 EngineValidator / Mihomo / Xray 同一份判定来源）。
+        // 矩阵判定为 UNSUPPORTED 的节点字段必须明确报错，绝不能被生成器静默丢弃：
+        // 典型如 REALITY 的 mldsa65Verify（sing-box 1.14.11 的 REALITY 选项没有该字段）、
+        // 非支持协议上的 mux / udpOverTcp。已在上面逐字段给出更具体诊断的项不重复报（SING_BOX_MATRIX_HANDLED）。
+        for (ref in EngineMatrix.profileFeatureRefs(profile)) {
+            if (ref.key in SING_BOX_MATRIX_HANDLED) continue
+            val cap = ref.capability(KernelEngine.SING_BOX)
+            if (cap.status != CapabilityStatus.UNSUPPORTED) continue
+            err(
+                "UNSUPPORTED_FEATURE",
+                ref.field,
+                "${ref.subject} 不受 ${KernelEngine.SING_BOX.wire} 支持：${cap.detail}",
+                "改用兼容的节点配置，或改用支持该特性的内核",
+            )
+        }
         return out
     }
 
@@ -1245,8 +1277,21 @@ private class Generator(private val request: ConfigRequest) {
             return
         }
         if (group != null && group.type != GroupType.FOLDER) {
-            finalGroupId = group.id
-            finalTag = groupTag(group.id)
+            if (group.id in invalidGroupIds) {
+                // 1.0.16：该分组未被规则/选中项引用且参数无效，validateGroups 已给 warning、
+                // buildGroups 会跳过它（不写出坏参数出站）；final 绝不能再指向不存在的 g_<id>，
+                // 改指选中节点自身的出站并明确警告（不静默、不悬空）。
+                finalTag = generatedProfiles.getValue(sel.id).tag
+                addWarning(
+                    "GROUP_SKIPPED_FINAL_FALLBACK",
+                    profilePath(selectedIndex) + ".groupId",
+                    "选中节点所属分组「${safeName(group.name)}」参数无效已被跳过，默认出站改指节点自身（$finalTag）",
+                    "修复该分组的测速参数，或把该节点移出该分组",
+                )
+            } else {
+                finalGroupId = group.id
+                finalTag = groupTag(group.id)
+            }
         } else {
             finalTag = generatedProfiles.getValue(sel.id).tag
         }
@@ -1634,7 +1679,7 @@ private class Generator(private val request: ConfigRequest) {
             r == OutboundRefs.DNS -> RuleAction.HijackDns
             r == OutboundRefs.PROXY -> {
                 if (finalTag.isBlank()) {
-                    addError("MISSING_OUTBOUND", "$path.outbound", "规则指向当前节点，但当前没有可用节点", "选择一个节点，或把规则出站改为直连/具体节点")
+                    addError("ERROR_MISSING_OUTBOUND", "$path.outbound", "规则指向当前节点，但当前没有可用节点", "选择一个节点，或把规则出站改为直连/具体节点")
                     null
                 } else {
                     RuleAction.Route(finalTag)
@@ -1652,7 +1697,7 @@ private class Generator(private val request: ConfigRequest) {
                         !known.enabled -> "规则引用的节点「${safeName(known)}」已被禁用"
                         else -> "规则引用的节点「${safeName(known)}」无法生成配置（请检查该节点）"
                     }
-                    addError("MISSING_OUTBOUND", "$path.outbound", reason, "把规则指向一个可用节点/分组，或删除该规则")
+                    addError("ERROR_MISSING_OUTBOUND", "$path.outbound", reason, "把规则指向一个可用节点/分组，或删除该规则")
                     null
                 }
             }
@@ -1661,14 +1706,14 @@ private class Generator(private val request: ConfigRequest) {
                 val group = groups.firstOrNull { it.id == id }
                 when {
                     group == null -> {
-                        addError("MISSING_OUTBOUND", "$path.outbound", "规则引用的分组不存在", "重新选择规则出站")
+                        addError("ERROR_MISSING_OUTBOUND", "$path.outbound", "规则引用的分组不存在", "重新选择规则出站")
                         null
                     }
                     group.type == GroupType.CHAIN -> {
                         val built = generatedChains[id]
                         if (built == null) {
                             addError(
-                                "CHAIN_NOT_READY",
+                                "ERROR_CHAIN_NOT_READY",
                                 "$path.outbound",
                                 "链式分组「${safeName(group.name)}」尚未展开为出站链",
                                 "在链式代理编辑器中选择可用的跳并重新生成配置",
@@ -1680,7 +1725,7 @@ private class Generator(private val request: ConfigRequest) {
                     }
                     group.type == GroupType.FOLDER -> {
                         addError(
-                            "GROUP_NOT_OUTBOUND",
+                            "ERROR_GROUP_NOT_OUTBOUND",
                             "$path.outbound",
                             "分组「${safeName(group.name)}」是普通文件夹，不能作为规则出站",
                             "把该分组类型改为「选择组」或「自动测速组」，或让规则指向具体节点",
@@ -1691,7 +1736,7 @@ private class Generator(private val request: ConfigRequest) {
                         val built = generatedGroups[id]
                         if (built == null) {
                             addError(
-                                "MISSING_OUTBOUND",
+                                "ERROR_MISSING_OUTBOUND",
                                 "$path.outbound",
                                 "规则引用的分组「${safeName(group.name)}」没有可用成员",
                                 "向该分组添加可用节点",
@@ -1705,7 +1750,7 @@ private class Generator(private val request: ConfigRequest) {
             }
             else -> {
                 addError(
-                    "MISSING_OUTBOUND",
+                    "ERROR_MISSING_OUTBOUND",
                     "$path.outbound",
                     "规则引用了未知的出站",
                     "可选：direct、block、proxy、dns、profile:<节点>、group:<分组>",
@@ -1731,7 +1776,7 @@ private class Generator(private val request: ConfigRequest) {
         ) {
             for (value in values) {
                 val message = RuleValues.formatError(rule.type, value) ?: continue
-                addError("INVALID_RULE", "$path.value", message, "检查规则值格式")
+                addError("ERROR_INVALID_RULE", "$path.value", message, "检查规则值格式")
                 return null
             }
         }
@@ -1743,7 +1788,7 @@ private class Generator(private val request: ConfigRequest) {
                 for (value in values) {
                     val message = RuleValues.regexError(value)
                     if (message != null) {
-                        addError("INVALID_RULE", "$path.value", message, "只接受 RE2 子集；每条正则写一行")
+                        addError("ERROR_INVALID_RULE", "$path.value", message, "只接受 RE2 子集；每条正则写一行")
                         return null
                     }
                 }
@@ -1752,7 +1797,7 @@ private class Generator(private val request: ConfigRequest) {
             RuleType.IP_CIDR -> {
                 for (value in values) {
                     if (!isValidCidrOrIp(value)) {
-                        addError("INVALID_RULE", "$path.value", "IP CIDR 格式非法", "示例：192.168.1.0/24 或 2001:db8::/32")
+                        addError("ERROR_INVALID_RULE", "$path.value", "IP CIDR 格式非法", "示例：192.168.1.0/24 或 2001:db8::/32")
                         return null
                     }
                 }
@@ -1764,7 +1809,7 @@ private class Generator(private val request: ConfigRequest) {
                 val bad = allowed.filter { it !in SNIFF_PROTOCOLS }
                 if (bad.isNotEmpty()) {
                     addError(
-                        "INVALID_RULE",
+                        "ERROR_INVALID_RULE",
                         "$path.value",
                         "协议规则值不受支持",
                         "可用值：${SNIFF_PROTOCOLS.joinToString()}",
@@ -1780,7 +1825,7 @@ private class Generator(private val request: ConfigRequest) {
                 for (value in values) {
                     val uid = value.toLongOrNull()
                     if (uid == null || uid !in 0..Int.MAX_VALUE.toLong()) {
-                        addError("INVALID_RULE", "$path.value", "UID 必须是 0 到 2147483647 的整数")
+                        addError("ERROR_INVALID_RULE", "$path.value", "UID 必须是 0 到 2147483647 的整数")
                         return null
                     }
                     ids += uid.toInt()
@@ -1794,7 +1839,7 @@ private class Generator(private val request: ConfigRequest) {
                     val definition = RuleSets.definition(kind, name)
                     if (definition == null) {
                         addError(
-                            "INVALID_RULE",
+                            "ERROR_INVALID_RULE",
                             "$path.value",
                             "规则集名称非法（只允许字母、数字与 !@._-）",
                             "示例：cn、geolocation-!cn、gfw、category-ads-all",
@@ -1806,7 +1851,7 @@ private class Generator(private val request: ConfigRequest) {
                         tags += definition.tag
                     } else {
                         addError(
-                            "RULESET_MISSING",
+                            "ERROR_RULESET_MISSING",
                             "$path.value",
                             "规则集 ${definition.tag} 尚未缓存，无法生成使用该规则集的规则",
                             "先在「规则集」页面更新/下载该规则集，或删除这条规则",
@@ -1830,21 +1875,21 @@ private class Generator(private val request: ConfigRequest) {
                 val start = token.substring(0, rangeSep).trim().toIntOrNull()
                 val end = token.substring(rangeSep + 1).trim().toIntOrNull()
                 if (start == null || end == null || start !in 1..65535 || end !in 1..65535 || start > end) {
-                    addError("INVALID_RULE", "$path.value", "端口范围格式非法", "示例：80,443,8000-9000")
+                    addError("ERROR_INVALID_RULE", "$path.value", "端口范围格式非法", "示例：80,443,8000-9000")
                     return null
                 }
                 ranges += "$start:$end"
             } else {
                 val port = token.toIntOrNull()
                 if (port == null || port !in 1..65535) {
-                    addError("INVALID_RULE", "$path.value", "端口必须是 1 到 65535 的整数", "示例：80,443,8000-9000")
+                    addError("ERROR_INVALID_RULE", "$path.value", "端口必须是 1 到 65535 的整数", "示例：80,443,8000-9000")
                     return null
                 }
                 ports += port
             }
         }
         if (ports.isEmpty() && ranges.isEmpty()) {
-            addError("INVALID_RULE", "$path.value", "端口规则为空")
+            addError("ERROR_INVALID_RULE", "$path.value", "端口规则为空")
             return null
         }
         return when {
@@ -1966,7 +2011,7 @@ private class Generator(private val request: ConfigRequest) {
                 val path = "rules[$ruleIndex]"
                 val values = RuleValues.split(rule.type, rule.value)
                 if (values.isEmpty()) {
-                    addError("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
+                    addError("ERROR_INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
                     continue
                 }
                 if (rule.type == RuleType.IP_CIDR && !isDirectMode &&
@@ -1979,7 +2024,7 @@ private class Generator(private val request: ConfigRequest) {
                     }
                     if (conflict && !rule.invert) {
                         addError(
-                            "FAKEIP_RANGE_DIRECT", "$path.value",
+                            "ERROR_FAKEIP_RANGE_DIRECT", "$path.value",
                             "用户 IP-CIDR 规则命中当前内核 FakeIP 段且出站为 direct；FakeIP 连接必须经 sniffing 还原域名后路由，不能直接直连假 IP",
                             "把该规则改为域名/geosite/geoip 规则，或关闭 FakeIP 后使用真实 IP/CIDR 规则",
                         )
@@ -2006,7 +2051,12 @@ private class Generator(private val request: ConfigRequest) {
         // 规则顺序：sniff → hijack-dns → FakeIP 段 REJECT → 用户规则（sortOrder）→ bypassLan → bypassCn → final。
         if (isRuleMode && settings.bypassLan) {
             jsonRules += buildJsonObject {
-                put("ip_is_private", true)
+                // 1.0.16 #8：bypassLan 私网段与 Mihomo / Xray 共用 [LanBypassRules]（RFC1918 + 链路本地）。
+                // 不再用 sing-box 内置 ip_is_private（其集合还包含 0/8、127/8、CGNAT、198.18/15 FakeIP 等，
+                // 与另外两核口径不一致，且会把 FakeIP 段直连）。
+                putJsonArray("ip_cidr") {
+                    LanBypassRules.ranges(ipv6Enabled).forEach { add(JsonPrimitive(it)) }
+                }
                 put("action", "route")
                 put("outbound", "direct")
             }
@@ -2024,7 +2074,7 @@ private class Generator(private val request: ConfigRequest) {
                         }
                     } else {
                         addError(
-                            "RULESET_MISSING",
+                            "ERROR_RULESET_MISSING",
                             "settings.bypassCn",
                             "规则集 ${definition.tag} 尚未缓存，无法启用「绕过大陆」",
                             "先在「规则集」页面更新/下载该规则集，或关闭「绕过大陆」",
@@ -2724,6 +2774,8 @@ private class Generator(private val request: ConfigRequest) {
                 Protocols.NAIVE -> {
                     put("username", profile.field(FieldKeys.USERNAME).trim())
                     put("password", profile.field(FieldKeys.PASSWORD).trim())
+                    // 矩阵 feature.udp_over_tcp：sing-box 的 Naive 出站支持 udp_over_tcp，不能静默丢弃。
+                    udpOverTcp(profile)?.let { put("udp_over_tcp", it) }
                     val quicOn = profile.fieldBool(FieldKeys.QUIC)
                     if (quicOn) {
                         put("quic", true)
@@ -3180,6 +3232,8 @@ private class Generator(private val request: ConfigRequest) {
         private val TUIC_CONGESTION_CONTROL = setOf("cubic", "new_reno", "bbr")
         private val TUIC_UDP_RELAY_MODES = setOf("native", "quic")
         private val SOCKS_VERSIONS = setOf("4", "4a", "5")
+        /** 矩阵里已由 validateProfile 逐字段给出更具体诊断的节点字段特性（不重复报）。 */
+        private val SING_BOX_MATRIX_HANDLED = setOf("feature.vless_encryption")
         private val HTTP_HEADER_NAME_REGEX = Regex("^[!#%&'*+\\-.^_`|~0-9A-Za-z\\x24]+$")
         private val BOOLEAN_FIELD_KEYS = listOf(
             FieldKeys.TLS,
@@ -3196,4 +3250,16 @@ private class Generator(private val request: ConfigRequest) {
         private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
         private val IPV6_CHARS_REGEX = Regex("""^[0-9a-fA-F:.]+$""")
     }
+}
+
+/**
+ * 1.0.16：sing-box final 出站一致性判定（与 [Generator] 的 finalTag 解析共用）。
+ *
+ * 生成结果绝不允许把 `route.final` 指向不存在的出站 tag：被跳过的未引用坏参数分组、
+ * 未生成的链等都会让 final 悬空，内核加载时直接拒绝（或行为不可预期）。
+ */
+internal object FinalTagGuard {
+    /** finalTag 非空且不在已生成出站 tag 集合内 → 悬空。 */
+    fun danglingFinal(finalTag: String, knownTags: Set<String>): Boolean =
+        finalTag.isNotBlank() && finalTag !in knownTags
 }

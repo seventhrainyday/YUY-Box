@@ -960,6 +960,63 @@ class XrayEngineTest {
         engine.stop()
     }
 
+    @Test
+    fun localMixedPostcheckFailureInStartStopsNativeKernelBeforeReportingFailure() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
+        // 本地入站端口无效 → LocalMixedPostcheck 立即后验失败（不依赖真实 /proc / 端口）。
+        val badSettings = AppSettings(localMixedEnabled = true, localSocksPort = 0)
+        val thrown = runCatching { engine.start(session(settings = badSettings), host) }.exceptionOrNull()
+        assertTrue("后验失败必须抛错：$thrown", thrown is IllegalStateException)
+        assertTrue(thrown!!.message.orEmpty().contains("本地入站端口设置无效"))
+        // 1.0.16 #4：原生内核已 start 成功 → 清理必须 bridge.stop() 关内核，不能留下在跑的内核。
+        assertEquals("后验失败必须关闭原生内核", 1, bridge.stopCalls)
+        assertEquals("TUN 必须关闭", 1, host.closeCount)
+        assertFalse(host.active)
+        // 失败后不得对外表现成在跑（urlTest 明确拒绝，不返回假延迟）。
+        val urlTestError = runCatching { engine.urlTest("p_a") }.exceptionOrNull()
+        assertTrue(urlTestError is EngineException)
+        // 失败后 stop 不应再调用一次原生 stop（内核已关）。
+        engine.stop()
+        assertEquals(1, bridge.stopCalls)
+    }
+
+    @Test
+    fun localMixedPostcheckFailureInReloadStopsNewKernelAndKeepsHostForOldConfigRestore() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
+        val old = session(settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080))
+        engine.start(old, host)
+        assertEquals(1, bridge.startCalls.size)
+        assertEquals(0, bridge.stopCalls)
+
+        val bad = old.copy(
+            config = """{"stats":{},"policy":{"system":{"statsOutboundUplink":true,"statsOutboundDownlink":true}},"changed":true}""",
+            settings = AppSettings(localMixedEnabled = true, localSocksPort = 0),
+        )
+        val thrown = runCatching { engine.reload(bad) }.exceptionOrNull()
+        assertTrue("重载后验失败必须抛错：$thrown", thrown is IllegalStateException)
+        assertTrue(thrown!!.message.orEmpty().contains("本地入站端口设置无效"))
+        // 1.0.16 #4：失败的新内核必须被 bridge.stop() 关掉（不能两个内核同时在跑/继续占端口）。
+        // 1 次是 reload 开头停旧内核，另 1 次是后验失败后关闭新内核。
+        assertEquals("重载后验失败必须关闭新内核", 2, bridge.stopCalls)
+        assertEquals("保留 TUN fd 供旧配置恢复", 0, host.closeCount)
+        assertTrue(host.active)
+
+        // 服务层随后用旧配置恢复：上一个失败内核已停，恢复重载直接 start，不再多调一次 stop。
+        engine.reload(old)
+        assertEquals(3, bridge.startCalls.size)
+        assertEquals(2, bridge.stopCalls)
+        assertEquals(0, host.closeCount)
+
+        engine.stop()
+        assertEquals(3, bridge.stopCalls)
+        assertEquals(1, host.closeCount)
+        assertFalse(host.active)
+    }
+
     companion object {
         private const val CONFIG_WITH_STATS =
             """{"stats":{},"policy":{"system":{"statsOutboundUplink":true,"statsOutboundDownlink":true}}}"""

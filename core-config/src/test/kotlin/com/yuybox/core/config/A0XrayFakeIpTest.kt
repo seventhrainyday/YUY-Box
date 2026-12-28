@@ -217,15 +217,21 @@ class A0XrayFakeIpTest {
 
         val fakeBlockIndex = rules.indexOfFirst { "198.18.0.0/15" in ipValues(it) }
         val bypassLanDirectIndex = rules.indexOfFirst {
-            "198.18.0.0/15" in ipValues(it) &&
+            "10.0.0.0/8" in ipValues(it) &&
                 it["outboundTag"]?.jsonPrimitive?.content == "direct"
         }
         if (bypassLanDirectIndex >= 0) {
             assertTrue(
-                "FakeIP 兜底规则必须排在 bypassLan 直连（其私有表含 198.18.0.0/15）之前",
+                "FakeIP 兜底规则必须排在 bypassLan 直连之前",
                 fakeBlockIndex < bypassLanDirectIndex,
             )
         }
+        assertTrue(
+            "1.0.16 #8：bypassLan 私网段（RFC1918+链路本地）不得含 FakeIP 段，不能有任何 DIRECT 规则覆盖 198.18.0.0/15",
+            rules.none {
+                "198.18.0.0/15" in ipValues(it) && it["outboundTag"]?.jsonPrimitive?.content == "direct"
+            },
+        )
         assertTrue(
             "任何把 FakeIP 段发往节点 $finalTag 的规则都不应存在",
             rules.none { rule ->

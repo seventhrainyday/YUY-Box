@@ -264,8 +264,51 @@ class RuleValidationPreflightTest {
         assertTrue(hasError(mh, "UNSUPPORTED_RULE", "rules[0].type"))
         val generated = EngineConfigs.generate(req, KernelEngine.MIHOMO)
         assertTrue(generated is EngineConfigResult.Failure)
-        val codes = (generated as EngineConfigResult.Failure).errors.map { it.code }
-        assertTrue("Mihomo PROTOCOL 必须以 UNSUPPORTED_RULE 失败：$codes", "UNSUPPORTED_RULE" in codes)
+        val errors = (generated as EngineConfigResult.Failure).errors
+        val codes = errors.map { it.code }
+        assertTrue("Mihomo PROTOCOL 必须以 ERROR_UNSUPPORTED_RULE 失败：$codes", "ERROR_UNSUPPORTED_RULE" in codes)
+        // 生成器与校验器错误码统一 ERROR_ 前缀（否则 RuleDegradePolicy 无法弹出三选一）。
+        assertTrue("Mihomo PROTOCOL 规则级错误必须全是 ERROR_ 前缀：$errors", errors.all { it.code.startsWith("ERROR_") })
+        assertTrue("Mihomo PROTOCOL 错误必须定位到 rules[0]：$errors", errors.all { it.path.startsWith("rules[0]") })
+        assertTrue(EngineCapabilities.CODE_UNSUPPORTED_RULE in codes)
+    }
+
+    @Test
+    fun xrayPackageAndUidProxyRulesUseUnifiedErrorPrefixFromValidatorAndGenerator() {
+        for (routeRule in listOf(
+            rule("r", RuleType.PACKAGE, "com.example.app", OutboundRefs.PROXY),
+            rule("r", RuleType.UID, "10123", OutboundRefs.PROXY),
+        )) {
+            val req = request(listOf(profile("a")), rules = listOf(routeRule), selected = "a")
+            val issues = EngineCapabilities.validate(req, KernelEngine.XRAY)
+            assertTrue(hasError(issues, "UNSUPPORTED_RULE", "rules[0].type"))
+            val generated = EngineConfigs.generate(req, KernelEngine.XRAY)
+            assertTrue("Xray ${routeRule.type} 代理出站必须失败：$generated", generated is EngineConfigResult.Failure)
+            val errors = (generated as EngineConfigResult.Failure).errors
+            assertTrue("Xray ${routeRule.type} 错误必须全是 ERROR_ 前缀：$errors", errors.all { it.code.startsWith("ERROR_") })
+            assertTrue(
+                "Xray ${routeRule.type} 必须统一为 ERROR_UNSUPPORTED_RULE：${errors.map { it.code }}",
+                errors.all { it.code == EngineCapabilities.CODE_UNSUPPORTED_RULE },
+            )
+            assertTrue(errors.all { it.path.startsWith("rules[0]") })
+        }
+    }
+
+    @Test
+    fun xrayInvertRuleUsesUnifiedErrorPrefixFromValidatorAndGenerator() {
+        val inverted = rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.DIRECT, invert = true)
+        val req = request(listOf(profile("a")), rules = listOf(inverted), selected = "a")
+        val issues = EngineCapabilities.validate(req, KernelEngine.XRAY)
+        assertTrue(hasError(issues, "UNSUPPORTED_RULE", "rules[0].invert"))
+        val generated = EngineConfigs.generate(req, KernelEngine.XRAY)
+        assertTrue("Xray invert 必须失败：$generated", generated is EngineConfigResult.Failure)
+        val errors = (generated as EngineConfigResult.Failure).errors
+        assertTrue("Xray invert 错误必须全是 ERROR_ 前缀：$errors", errors.all { it.code.startsWith("ERROR_") })
+        assertTrue(
+            "Xray invert 必须统一为 ERROR_UNSUPPORTED_RULE：${errors.map { it.code }}",
+            errors.all { it.code == EngineCapabilities.CODE_UNSUPPORTED_RULE },
+        )
+        assertTrue(errors.any { it.path == "rules[0].invert" })
     }
 
     @Test

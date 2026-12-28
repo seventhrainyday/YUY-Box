@@ -15,6 +15,23 @@ import org.junit.Test
  */
 class SessionGateTest {
     @Test
+    fun freshProcessGenerationIsValidAndPersistedValueContinuesMonotonically() {
+        // 1.0.16 追加审计：新进程不能恒从 0 开始（守卫 stopAfterNewTunEstablished 会恒判无效）。
+        assertTrue(SessionGeneration().current() > 0L)
+        val restored = SessionGeneration.fromPersisted(0L)
+        assertTrue(restored.current() > 0L)
+        val persisted = SessionGeneration.fromPersisted(7L)
+        assertEquals(7L, persisted.current())
+        val next = persisted.next()
+        assertEquals(8L, next)
+        assertFalse(persisted.isCurrent(7L))
+        assertEquals(8L, persisted.current())
+        // 显式 0 起始仍保持原有同进程递增语义（JVM 单测/旧调用兼容）
+        val explicitZero = SessionGeneration(0L)
+        assertEquals(1L, explicitZero.next())
+    }
+
+    @Test
     fun stopIncrementsGenerationAndInvalidatesInFlightStart() {
         val generation = SessionGeneration(0L)
         val token = generation.current()
@@ -122,5 +139,37 @@ class SessionGateTest {
         assertTrue(ReloadRequestMerger.isStale(withBoth, currentGeneration = 6L))
         assertFalse(ReloadRequestMerger.isStale(newGen, currentGeneration = 6L))
         assertFalse(ReloadRequestMerger.hasTerminalSource(newGen.sources))
+    }
+
+    @Test
+    fun supersededSessionMustStopEngineBeforeShowingStopped() {
+        // 1.0.16 #4：提交前被停止/新代次取代时，引擎可能已经启动/重载完成——
+        // 必须先真的停引擎，绝不允许「引擎在跑而 UI 显示已停止」。
+        assertTrue(SessionSupersededPolicy.requiresEngineStop(engineRunning = true))
+        assertFalse(SessionSupersededPolicy.requiresEngineStop(engineRunning = false))
+
+        // 引擎已停（或本来就没起来）→ 终态 STOPPED。
+        assertEquals(
+            ConnectionStatus.STOPPED,
+            SessionSupersededPolicy.terminalStatus(ConnectionStatus.STARTING, engineStillRunning = false),
+        )
+        assertEquals(
+            ConnectionStatus.STOPPED,
+            SessionSupersededPolicy.terminalStatus(ConnectionStatus.STARTED, engineStillRunning = false),
+        )
+        assertEquals(
+            ConnectionStatus.STOPPED,
+            SessionSupersededPolicy.terminalStatus(ConnectionStatus.STOPPING, engineStillRunning = false),
+        )
+        // 引擎没能停下：绝不能当成已停止，必须 FAILED 明示。
+        assertEquals(
+            ConnectionStatus.FAILED,
+            SessionSupersededPolicy.terminalStatus(ConnectionStatus.STARTING, engineStillRunning = true),
+        )
+        // 守卫 VPN 接管 / 现有 TUN 阻断态（FAILED）不得被覆盖成 STOPPED。
+        assertEquals(
+            ConnectionStatus.FAILED,
+            SessionSupersededPolicy.terminalStatus(ConnectionStatus.FAILED, engineStillRunning = false),
+        )
     }
 }

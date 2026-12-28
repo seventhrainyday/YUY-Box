@@ -11,6 +11,8 @@ import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.system.ProcessRestart
 import com.yuybox.app.engine.EngineRegistry
+import com.yuybox.app.ui.state.RuleDegradePolicy
+import com.yuybox.app.ui.state.RuleSkipState
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.ConfigMessage
 import com.yuybox.core.config.ConfigPlatform
@@ -39,6 +41,21 @@ import java.net.Inet6Address
  * 校验失败不会触碰正在运行的连接或旧配置。
  */
 object ConnectionManager {
+    /**
+     * 「仅本次跳过」的规则 id 进程内会话状态（纯 id，不存 rules[N] 下标）。
+     *
+     * ViewModel 在用户选「跳过这些规则（仅本次）」时写入，并在断开/重连/切核/改规则时清空
+     * （见 RuleSkipState）；服务侧自动重载（IPv6 跟随、通知栏切模式、健康切换）沿用同一集合，
+     * 不会因为没带上跳过集而把同一次连接整份打回失败；每次构建都会带上跳过提示（不静默）。
+     */
+    @Volatile
+    var sessionSkippedRuleIds: Set<String> = emptySet()
+        private set
+
+    fun setSessionSkippedRuleIds(ids: Set<String>) {
+        sessionSkippedRuleIds = ids.filter { it.isNotBlank() }.toSet()
+    }
+
     sealed interface BuildOutcome {
         data class Success(
             /** 配置文本（按 [format] 为 JSON 或 YAML）。字段名沿用 configJson 以保持调用方兼容。 */
@@ -168,9 +185,10 @@ object ConnectionManager {
         kernelCheck: Boolean = true,
         /** 1.0.16 健康检查故障转移：在锁外按候选节点预先构建配置，不改写用户设置。 */
         selectedProfileIdOverride: String? = null,
-        /** 用户选择「跳过不支持的规则（本次）」时排除的规则 id（不落库）。 */
-        skippedRuleIds: Set<String> = emptySet(),
+        /** 用户选择「跳过不支持的规则（本次）」时排除的规则 id（不落库）；null=沿用进程内会话跳过集。 */
+        skippedRuleIds: Set<String>? = null,
     ): BuildOutcome = withContext(Dispatchers.IO) {
+        val effectiveSkippedRuleIds = skippedRuleIds ?: sessionSkippedRuleIds
         val settings = app.settingsRepository.current()
         val selectionId = selectedProfileIdOverride ?: settings.selectedProfileId
         // ALLOWLIST 空列表 ≠ 全部应用：白名单模式下没有选择任何应用会阻断所有 App，必须明确阻止连接。
@@ -224,7 +242,10 @@ object ConnectionManager {
         )
         val groups = app.repository.snapshotGroups()
         val allRules = app.repository.snapshotRules()
-        val rules = if (skippedRuleIds.isEmpty()) allRules else allRules.filterNot { it.id in skippedRuleIds }
+        // 「仅本次跳过」按规则 id 排除（不按下标），并保持原顺序以对齐 EngineValidator 的 rules[N] 下标。
+        val rules = RuleSkipState.effectiveRules(allRules, effectiveSkippedRuleIds)
+        // 只要跳过生效，每次构建都要显式提示（不能静默复用上一次的跳过决定）。
+        val ruleSkipWarnings = listOfNotNull(RuleDegradePolicy.skippedNotice(effectiveSkippedRuleIds, allRules))
         val needed = neededRuleSetTags(settings, rules)
         if (ensureRuleSets && needed.isNotEmpty()) {
             val failed = app.ruleSetUpdater.ensureAvailable(needed)
@@ -321,7 +342,7 @@ object ConnectionManager {
                 }
                 BuildOutcome.Success(
                     configJson = result.content,
-                    warnings = result.warnings + autoIpv6Warnings + subscriptionWarnings + xrayTranslationWarnings,
+                    warnings = result.warnings + autoIpv6Warnings + subscriptionWarnings + xrayTranslationWarnings + ruleSkipWarnings,
                     profileTags = result.profileTags,
                     groupTags = result.groupTags,
                     finalTag = result.finalTag,
@@ -408,7 +429,12 @@ object ConnectionManager {
     }
 
     /** 启动或热重载服务。initial=true 时先置 STARTING，让 UI 立即反馈。 */
-    fun startService(app: YuyBoxApp, outcome: BuildOutcome.Success, reload: Boolean = false) {
+    fun startService(
+        app: YuyBoxApp,
+        outcome: BuildOutcome.Success,
+        reload: Boolean = false,
+        userInitiated: Boolean = true,
+    ) {
         persistActive(app, outcome)
         // 会话元数据（engine/version/tags/profileName）由服务在引擎启动/热重载成功后才提交，
         // 失败时由服务回滚到旧会话；这里只负责磁盘落盘与发动作。
@@ -416,6 +442,8 @@ object ConnectionManager {
         if (!reload) {
             ServiceState.status.value = ConnectionStatus.STARTING
             ServiceState.error.value = null
+            // 1.0.16 追加审计：显式用户发起的新连接才清除 user-stop（等待服务端排队门控通过）。
+            if (userInitiated) runCatching { ProcessRestart.clearUserStopMarker(app) }
         }
         // 兜底：本进程已加载其它内核时，启动服务前必须重启进程（同进程多 Go runtime 会崩溃）。
         if (EngineRegistry.requiresProcessRestart(outcome.engine)) {
@@ -433,15 +461,16 @@ object ConnectionManager {
             return
         }
         val action = if (reload) YuyVpnService.ACTION_RELOAD else YuyVpnService.ACTION_START
-        ContextCompat.startForegroundService(
-            app,
-            Intent(app, YuyVpnService::class.java).setAction(action),
-        )
+        val intent = Intent(app, YuyVpnService::class.java).setAction(action)
+        if (!reload) {
+            intent.putExtra(ProcessRestart.EXTRA_USER_INITIATED, userInitiated)
+        }
+        ContextCompat.startForegroundService(app, intent)
     }
 
     fun stopService(context: Context) {
-        // 26：用户主动停止标记（守卫看门狗见到后不再自动恢复；由下一次 ACTION_START 清除）。
-        runCatching { ProcessRestart.writeUserStopMarker(context) }
+        // 26 + 1.0.16 追加审计：用户主动停止写 user-stop marker、restore-request disabled 并失效 generation。
+        runCatching { ProcessRestart.recordUserStop(context) }
         // 用户主动停止是唯一允许恢复直连的路径：同时停止切内核守卫 VPN（若处于阻断状态）。
         runCatching { GuardVpnService.stop(context) }
         val intent = Intent(context, YuyVpnService::class.java).setAction(YuyVpnService.ACTION_STOP)

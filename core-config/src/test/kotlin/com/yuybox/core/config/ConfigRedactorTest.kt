@@ -152,6 +152,29 @@ class ConfigRedactorTest {
     }
 
     @Test
+    fun redactTextRedactsBasicCredentialsBeforeKeyValueRules() {
+        // 1.0.16 #7：Basic 凭据（Authorization: Basic、authorization=Basic、裸 Basic <base64>）必须脱敏，
+        // 且不能把 "Basic authentication needed" 这类普通英文误伤。
+        val token = "dXNlcjpwYXNz"
+        val mixedToken = "YWxpY2U6c2VjcmV0"
+        val text = buildString {
+            appendLine("Authorization: Basic $token")
+            appendLine("authorization=Basic $token")
+            appendLine("gateway rejected Basic $mixedToken")
+            appendLine("HTTP 407 Proxy Authentication Required: Basic authentication needed")
+        }
+        val out = ConfigRedactor.redactText(text)
+        assertFalse("Authorization: Basic 不得漏凭据: $out", out.contains(token))
+        assertFalse("等号形式/裸 Basic 不得漏凭据: $out", out.contains(mixedToken))
+        assertTrue("Basic 关键字应保留为打码形式: $out", out.contains("Basic ***"))
+        assertTrue("普通英文不应被误伤: $out", out.contains("Basic authentication needed"))
+        // 幂等
+        val again = ConfigRedactor.redactText(out)
+        assertFalse(again.contains(token))
+        assertFalse(again.contains(mixedToken))
+    }
+
+    @Test
     fun redactTextCoversYamlKeyValueCredentials() {
         // Mihomo YAML 配置预览：未加引号的冒号键值凭据也必须脱敏。
         val yaml = """

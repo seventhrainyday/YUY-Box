@@ -103,7 +103,7 @@
 |---|---|---|---|---|
 | 用户路由规则 | RULE | 生成（按 `sortOrder`） | 生成（按 `sortOrder`） | 生成（按 `sortOrder`） |
 | | GLOBAL / DIRECT | 不生成（警告 `RULES_IGNORED_ROUTE_MODE`） | 不生成（同左警告） | 不生成（同左警告） |
-| bypassLan（局域网直连） | RULE | 生成（`ip_is_private`→direct） | 生成（`IP-CIDR` 私有段→DIRECT，带 `no-resolve`） | 生成（私有 IP 列表→direct） |
+| bypassLan（局域网直连） | RULE | 生成（`ip_cidr` 私网段→direct，1.0.16 #8 起不用内置 `ip_is_private`） | 生成（`IP-CIDR` 私网段→DIRECT，带 `no-resolve`） | 生成（`ip` 私网段→direct） |
 | | GLOBAL / DIRECT | 不生成 | 不生成 | 不生成 |
 | bypassCn（绕过大陆） | RULE | 生成（需已缓存 `.srs` 规则集；`rule_set` geosite-cn/geoip-cn→direct） | 生成（`GEOSITE,cn` + `GEOIP,cn`→DIRECT，用本地 geodata：1.0.15 起不随 APK 打包，首启下载/12h 更新） | 生成（`geosite:cn` + `geoip:cn`→direct；同一套 geodata） |
 | | GLOBAL / DIRECT | 不生成 | 不生成 | 不生成 |
@@ -118,21 +118,43 @@
 
 - **Mihomo 的 `mode: global` / `mode: direct` 内核语义会完全忽略 `rules`**。本应用 1.0.11 起三模式统一写 `mode: rule`，用 `MATCH,DIRECT` / `MATCH,GLOBAL` 表达直连/全局，因此 FakeIP 段 REJECT 在 GLOBAL/DIRECT 也参与匹配；但 GLOBAL/DIRECT 下不生成用户规则/bypassLan/bypassCn（与 RULE 一致地“只在规则模式生效”）。另：Mihomo `store-selected: false` → reload/重启后组内手动选择回到配置首项，属已知限制。
 - 三个内核的 bypassLan/bypassCn 都**只在 RULE 模式生成**（1.0.16 统一）；GLOBAL 全部流量走选中节点/组，DIRECT 全部直连。
+- **bypassLan 私网段三核同一常量**（1.0.16 #8，`LanBypassRules`）：IPv4 = RFC1918 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` + 链路本地 `169.254.0.0/16`；IPv6 = ULA `fc00::/7` + 链路本地 `fe80::/10`（IPv6 关闭时不输出 IPv6 段）。**不含** `0.0.0.0/8`、`127.0.0.0/8`、`100.64.0.0/10`（CGNAT）、`198.18.0.0/15`（FakeIP 段，由 FakeIP 段 REJECT/block 在 bypassLan 之前处理，绝不 DIRECT）、文档/组播段。sing-box 不再用内置 `ip_is_private`（其集合与另两核不一致且含 FakeIP 段）。
 - `bypassCn` 需要直连 DNS 可用：Mihomo 缺直连 DNS 报 `UNSUPPORTED_DNS`、Xray 报 `UNSUPPORTED_DNS`、sing-box 缺缓存规则集报 `RULESET_MISSING`。
 - 直连模式仍保留 FakeIP 服务与假 IP 段兜底（1.0.10 起），避免切模式后客户端缓存的旧假 IP 直连拨号超时或被发给节点。
 - sing-box 的 DNS 服务器/规则在直连模式完全不同（只有 `dns-direct`），其余两核按上表；GLOBAL 与 RULE 的 DNS 行为基本相同（仅 bypassCn 的 DNS 配套规则只在 RULE 生成）。
+
+#### 局域网域名常驻 DIRECT 与用户规则的顺序（三核一致）
+
+- 局域网域名后缀 `lan`、`local`、`home.arpa`、`internal`、`localhost`（`DnsServerRules.LAN_DOMAIN_SUFFIXES` 同一常量）在三核、规则/全局/直连**三种模式**都生成直连规则：
+  - sing-box：`domain_suffix` → `direct`（FakeIP 段 `reject` 之后、用户规则之前；IPv6 DISABLED 的 `::/0` reject 在其后）；
+  - Mihomo：`DOMAIN-SUFFIX,<suffix>,DIRECT`（FakeIP 段 `REJECT` 之后、用户规则之前）；
+  - Xray：`domain: <suffix>` → `direct`（FakeIP 段 `block` 之后、用户规则之前）。
+- **顺序语义**：这条常驻规则在用户规则**之前**，因此用户规则无法把 `.lan`/`.local` 等域名改走代理或假 IP（常驻直连优先）；而 bypassLan（私有 IP 直连）排在用户规则**之后**，用户“私有 IP → 代理”规则可以先命中。这是 1.0.16 的刻意口径，不是遗漏。
+- sing-box 在 FakeIP 开启时另有 DNS 层的同后缀规则（`domain_suffix`→`dns-direct`，位于用户 DNS 规则/bypassCn 之后、FakeIP 路由之前），Mihomo/Xray 的 LAN 域直连只在路由层。
+
+#### GLOBAL 不是“纯全局”
+
+三核 GLOBAL 模式都**仍会生成**：FakeIP 段 REJECT/block（最前）、局域网域名常驻 DIRECT、IPv6 DISABLED 时 `::/0` REJECT、DNS 配置（含 FakeIP 服务/规则）以及各核的 DNS 劫持（sing-box `hijack-dns` 规则 / Xray `port 53 → dns` 路由 / Mihomo `tun.dns-hijack: any:53`）；Mihomo 另保留显式 `GLOBAL` select 组（首项=选中出站）+ `MATCH,GLOBAL`，sing-box/Xray 的 `final` 指向选中节点/组 tag。**不生成**：用户路由规则、bypassLan、bypassCn（并给 `RULES_IGNORED_ROUTE_MODE` 警告）。因此 GLOBAL 表示“用户流量默认走选中出口”，不是“所有规则都不生效”。
+
+#### 私有 DNS 三核落点（1.0.16 #8 统一私网段后）
+
+| 内核 | 私有 IP:53（含 LAN 路由器 DNS） | LAN 域后缀 DNS |
+|---|---|---|
+| sing-box | `protocol=dns` + `ip_is_private=false` 的 `hijack-dns` 规则不劫持发往私有 IP 的 53 查询（RULE 模式下交给 bypassLan 直连；GLOBAL/DIRECT 没有 bypassLan，按 final 走） | FakeIP 开启时 DNS 规则 `domain_suffix [lan…]` → `dns-direct`（用户 DNS 规则/bypassCn 之后、FakeIP 路由之前） |
+| Mihomo | `tun.dns-hijack: any:53` 无排除项，私有 IP 的 53 也会被劫持；生成期 `DNS_HIJACK_LAN_LIMITATION` 警告（不静默） | 无 DNS 层规则；由路由层 `DOMAIN-SUFFIX,<suffix>,DIRECT` 直连 |
+| Xray | 路由规则 `ip <LanBypassRules 私网段> + port 53 → direct`（在 `port 53 → dns` 劫持之前）；FakeIP 段不在其中（由 FakeIP block 兜底） | 无 DNS 层规则；由路由层 `domain:<suffix> → direct` 直连 |
 
 ### 规则顺序语义
 
 统一口径（1.0.16 起三核一致）：
 
-**FakeIP 段 REJECT / DNS 劫持 → 用户规则（`sortOrder`）→ bypassLan → bypassCn → final（MATCH/选中出站）**
+**FakeIP 段 REJECT / DNS 劫持 → 局域网域名常驻 DIRECT → 用户规则（`sortOrder`）→ bypassLan → bypassCn → final（MATCH/选中出站）**
 
 | 内核 | 生成顺序（从上到下匹配） |
 |---|---|
-| sing-box | `sniff`（开 sniff 或 FakeIP 时）→ `protocol=dns` hijack-dns → FakeIP 段 `reject` → 用户规则 → bypassLan（`ip_is_private`→direct）→ bypassCn（`rule_set`→direct）→ `final` |
-| Mihomo | FakeIP 段 `REJECT` → 用户规则 → bypassLan → bypassCn → `MATCH`（DNS 劫持不在 rules 里：`tun.dns-hijack: any:53` + DNS 配置；无 sniff 规则，由 sniffer 配置承担） |
-| Xray | `inboundTag dns-remote` 路由 → `inboundTag dns-direct` 路由 → `port 53 → dns` 劫持 → FakeIP 段 `block` → 用户规则 → bypassLan → bypassCn → `final`（`network tcp,udp`） |
+| sing-box | `sniff`（无条件生成）→ `protocol=dns` + `ip_is_private=false` hijack-dns → FakeIP 段 `reject` → 局域网域名常驻 `direct` → 用户规则 → bypassLan（`ip_cidr` 私网段→direct）→ bypassCn（`rule_set`→direct）→ `final` |
+| Mihomo | FakeIP 段 `REJECT` → 局域网域名 `DOMAIN-SUFFIX` 常驻 `DIRECT` → 用户规则 → bypassLan → bypassCn → `MATCH`（DNS 劫持不在 rules 里：`tun.dns-hijack: any:53` + DNS 配置；无 sniff 规则，由 sniffer 配置承担） |
+| Xray | `inboundTag dns-remote` 路由 → `inboundTag dns-direct` 路由 → `ip 私网段 + port 53 → direct`（DNS 不劫持私有 IP）→ `port 53 → dns` 劫持 → FakeIP 段 `block` → 局域网域名常驻 `direct` → 用户规则 → bypassLan → bypassCn → `final`（`network tcp,udp`） |
 
 语义边界（如实记录）：
 
@@ -141,6 +163,8 @@
 3. Mihomo 原生 `mode: global/direct` 忽略 rules（见上）；本应用统一写 `mode: rule`。
 4. `no-resolve`：Mihomo 的私有段/FakeIP IP 规则带 `no-resolve`；Xray `domainStrategy=IPIfNonMatch`（DIRECT 为 `AsIs`）。
 5. 规则顺序描述的是**生成的配置顺序**；实际行为还受内核自身匹配语义影响，真机数据面仍待验收。
+
+> 1.0.16 #7 补：lanShare 开启时本地混合入站要求通配监听（0.0.0.0/::）。`/proc/net/tcp(6)` 可读时按通配 LISTEN 判定；读不到（Android 10+ 常态）回退 loopback connect 仍判通过（不误回滚），但**不视为通配已校验**：三核统一写 trace + WARN「通配监听未校验」（Mihomo 例外路径 `FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED` / `wildcardVerified=false`；Xray/sing-box 经 `LocalMixedPostcheck` 同口径），绝不无痕报成功。
 
 ## 1.0.15 变更摘要（代码+单测；真机待用户验收，不是通过记录）
 

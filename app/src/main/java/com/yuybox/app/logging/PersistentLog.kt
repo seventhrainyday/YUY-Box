@@ -119,8 +119,10 @@ class PersistentLogCore(
             val builder = StringBuilder()
             for (file in files) {
                 builder.append("===== LOG FILE: ").append(file.name).append(" =====\n")
-                // 导出时再剥离一次：兼容升级前已落盘、仍带 ANSI 的旧日志文件。
-                runCatching { builder.append(LogRedactor.stripAnsi(file.readText())) }
+                // 1.0.16 #7：导出做二次脱敏——即使旧日志文件是升级前写的/落盘侧漏了，
+                // 导出文本也统一再过一遍 LogRedactor.redact（→ ConfigRedactor.redactText 唯一实现，
+                // 同时剥离 ANSI）。唯一实现，不再另写正则。
+                runCatching { builder.append(redact(LogRedactor.redact(file.readText()))) }
                     .onFailure { builder.append("<unreadable: ").append(it.javaClass.simpleName).append(">\n") }
                 if (builder.isNotEmpty() && builder.last() != '\n') builder.append('\n')
             }

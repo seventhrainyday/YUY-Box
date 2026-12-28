@@ -381,7 +381,7 @@ class ChainConfigGeneratorTest {
         )
         val codes = failureCodes(result)
         assertTrue("expected CHAIN_HOP_MISSING in $codes", codes.contains("CHAIN_HOP_MISSING"))
-        assertTrue("expected CHAIN_NOT_READY in $codes", codes.contains("CHAIN_NOT_READY"))
+        assertTrue("expected ERROR_CHAIN_NOT_READY in $codes", codes.contains("ERROR_CHAIN_NOT_READY"))
         assertTrue(errorPaths(result).any { it == "rules[0].outbound" })
     }
 

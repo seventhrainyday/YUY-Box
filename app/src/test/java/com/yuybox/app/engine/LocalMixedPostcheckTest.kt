@@ -1,6 +1,9 @@
 package com.yuybox.app.engine
 
+import com.yuybox.app.engine.mihomo.ListenVerifyPath
+import com.yuybox.app.engine.mihomo.ListenVerifyResult
 import com.yuybox.core.model.AppSettings
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -81,5 +84,82 @@ class LocalMixedPostcheckTest {
         assertNotNull(
             LocalMixedPostcheck.failureMessage(base, config = """{"inbounds":[{"port":2080}]}""") { _, _, _ -> false },
         )
+    }
+
+    @Test
+    fun lanShareProcUnreadableFallbackIsWildcardUnverifiedAndWarns() {
+        // 1.0.16 #7：lanShare + /proc 不可读回退 loopback connect 时，三核统一返回
+        // wildcardVerified=false 并明确提示「通配监听未校验」（不得无痕报成功，也不误回滚）。
+        val settings = base.copy(lanShareEnabled = true)
+        val fallback = ListenVerifyResult(
+            ok = true,
+            path = ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT_WILDCARD_UNVERIFIED,
+            detail = "proc unavailable, loopback connect ok; wildcard NOT verified",
+            wildcardVerified = false,
+        )
+        val outcome = LocalMixedPostcheck.evaluate(settings) { _, requireWildcard, _ ->
+            assertTrue("lanShare 必须要求通配", requireWildcard)
+            fallback
+        }
+        assertTrue("读不到 /proc 不能误回滚", outcome.ok)
+        assertFalse("兜底不得声称已校验通配", outcome.wildcardVerified)
+        assertTrue("必须标记为通配未校验", outcome.wildcardUnverified)
+        assertNull(outcome.failure)
+
+        // 带 tag 的引擎入口：写 trace 并给 WARN 提示，不抛错。
+        var warned = ""
+        val traced = LocalMixedPostcheck.verifyOrThrow("xray", settings, probe = { _, _, _ -> fallback }) { message ->
+            warned = message
+        }
+        assertTrue(traced.wildcardUnverified)
+        assertTrue("WARN 提示必须写明通配监听未校验: $warned", warned.contains("通配监听未校验"))
+        assertTrue("WARN 提示必须带上端口: $warned", warned.contains("2080"))
+
+        // /proc 真看到通配 LISTEN 时才是已校验，不应误报未校验。
+        val verified = LocalMixedPostcheck.evaluate(settings) { _, _, _ ->
+            ListenVerifyResult(
+                ok = true,
+                path = ListenVerifyPath.PROC_OWNED,
+                detail = "proc listen owned (requireWildcard=true)",
+                wildcardVerified = true,
+            )
+        }
+        assertTrue(verified.ok)
+        assertTrue(verified.wildcardVerified)
+        assertFalse(verified.wildcardUnverified)
+
+        // 非 lanShare 的 /proc 不可读兜底不算「通配未校验」（本来就不要求通配）。
+        val nonLan = LocalMixedPostcheck.evaluate(base) { _, _, _ ->
+            ListenVerifyResult(
+                ok = true,
+                path = ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT,
+                detail = "proc unavailable, loopback connect ok (requireWildcard=false)",
+                wildcardVerified = false,
+            )
+        }
+        assertTrue(nonLan.ok)
+        assertFalse(nonLan.wildcardUnverified)
+    }
+
+    @Test
+    fun taggedVerifyOrThrowThrowsWithFailureWhenNotListening() {
+        var warned = false
+        val thrown = runCatching {
+            LocalMixedPostcheck.verifyOrThrow(
+                "singbox",
+                base.copy(lanShareEnabled = true),
+                probe = { _, _, _ ->
+                    ListenVerifyResult(
+                        ok = false,
+                        path = ListenVerifyPath.FAILED,
+                        detail = "last=NO_LISTENER",
+                    )
+                },
+            ) { warned = true }
+        }.exceptionOrNull()
+        assertNotNull("后验失败必须抛错（由服务层回滚）", thrown)
+        assertTrue(thrown!!.message.orEmpty().contains("后验失败"))
+        assertFalse("失败路径不应发未校验 WARN", warned)
+        assertTrue(LocalMixedPostcheck.evaluate(base.copy(localMixedEnabled = false)).skipped)
     }
 }

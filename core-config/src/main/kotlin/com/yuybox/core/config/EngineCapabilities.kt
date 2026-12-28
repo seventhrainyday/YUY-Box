@@ -77,6 +77,10 @@ object EngineCapabilities {
     /** error 级别 code 的统一前缀（`EngineConfigs.validate` 已按该前缀过滤）。 */
     const val ERROR_CODE_PREFIX = "ERROR_"
 
+    /** 规则级「当前内核不支持」error code（校验器与三个生成器共用的单点常量）。 */
+    const val CODE_UNSUPPORTED_RULE = ERROR_CODE_PREFIX + "UNSUPPORTED_RULE"
+    const val CODE_UNSUPPORTED_GROUP = ERROR_CODE_PREFIX + "UNSUPPORTED_GROUP"
+
     /** 未引用节点被跳过时的 warning code（沿用 sing-box 生成器语义）。 */
     const val CODE_PROFILE_SKIPPED = "PROFILE_SKIPPED"
 
@@ -91,6 +95,10 @@ object EngineCapabilities {
 
     /** 该 ConfigMessage 是否为阻断性错误。 */
     fun isError(message: ConfigMessage): Boolean = message.code.startsWith(ERROR_CODE_PREFIX)
+
+    /** 统一错误码前缀：生成器/校验器的 error 一律带 `ERROR_`，已带前缀的原样返回（避免重复拼接）。 */
+    fun errorCode(code: String): String =
+        if (code.startsWith(ERROR_CODE_PREFIX)) code else ERROR_CODE_PREFIX + code
 
     fun errorsOf(messages: List<ConfigMessage>): List<ConfigMessage> = messages.filter { isError(it) }
 

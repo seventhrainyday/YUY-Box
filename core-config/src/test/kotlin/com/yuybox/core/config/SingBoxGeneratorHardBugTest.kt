@@ -473,4 +473,95 @@ class SingBoxGeneratorHardBugTest {
         val errors = failure(req(listOf(p))).errors
         assertTrue("ShadowTLS 必须明确报不支持：$errors", errors.any { it.code == "UNSUPPORTED_FEATURE" && it.path.endsWith("fields.plugin") && it.message.contains("ShadowTLS") })
     }
+
+    // ------------------------------------------------------------ 1.0.16 追加审计 #5
+
+    @Test
+    fun matrixUnsupportedProfileFieldsErrorInsteadOfSilentDrop() {
+        // REALITY 后量子：sing-box 1.14.11 的 REALITY 选项没有 mldsa65Verify，必须明确报错，不能静默丢掉。
+        val realityMldsa = vless(fields = mapOf(
+            FieldKeys.REALITY to "true",
+            FieldKeys.TLS to "true",
+            FieldKeys.SNI to "www.example.com",
+            FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY,
+            "mldsa65Verify" to "fake-mldsa65-public-key",
+        ))
+        val mldsaErrors = failure(req(listOf(realityMldsa))).errors
+        assertTrue(
+            "mldsa65Verify 在 sing-box 必须报 UNSUPPORTED_FEATURE：$mldsaErrors",
+            mldsaErrors.any { it.code == "UNSUPPORTED_FEATURE" && it.path == "profiles[0].fields.mldsa65Verify" },
+        )
+
+        // 非支持协议上的 mux / udpOverTcp 同样不能被生成器静默忽略（矩阵判定来源一致）。
+        val hy2Mux = EngineFixtures.profile(
+            id = "hy2-mux", type = Protocols.HYSTERIA2, port = 443,
+            fields = mapOf(FieldKeys.PASSWORD to fakePassword, FieldKeys.MUX to "smux"),
+        )
+        val muxErrors = failure(req(listOf(hy2Mux))).errors
+        assertTrue(
+            "Hysteria2 不支持 mux 必须报错：$muxErrors",
+            muxErrors.any { it.code == "UNSUPPORTED_FEATURE" && it.path == "profiles[0].fields.mux" },
+        )
+
+        val httpUdp = EngineFixtures.profile(
+            id = "http-udp", type = Protocols.HTTP, port = 443,
+            fields = mapOf(
+                FieldKeys.USERNAME to "tester",
+                FieldKeys.PASSWORD to fakePassword,
+                FieldKeys.UDP_OVER_TCP to "true",
+                FieldKeys.UDP_OVER_TCP_VERSION to "2",
+            ),
+        )
+        val udpErrors = failure(req(listOf(httpUdp))).errors
+        assertTrue(
+            "HTTP 出站不支持 udpOverTcp 必须报错：$udpErrors",
+            udpErrors.any { it.code == "UNSUPPORTED_FEATURE" && it.path == "profiles[0].fields.udpOverTcp" },
+        )
+    }
+
+    @Test
+    fun matrixUnsupportedFeatureOnUnreferencedProfileIsSkippedWithWarning() {
+        val selected = vless("sel", mapOf(FieldKeys.TLS to "true", FieldKeys.SNI to "www.example.com"))
+        val skipped = vless("ml", mapOf(
+            FieldKeys.REALITY to "true",
+            FieldKeys.TLS to "true",
+            FieldKeys.SNI to "www.example.com",
+            FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY,
+            "mldsa65Verify" to "fake-mldsa65-public-key",
+        ))
+        val result = success(req(listOf(selected, skipped), selected = "sel"))
+        assertTrue(
+            "未引用节点矩阵不支持应降级为 PROFILE_SKIPPED warning：${result.warnings}",
+            result.warnings.any { it.code == "PROFILE_SKIPPED" && it.path == "profiles[1]" },
+        )
+        assertEquals("不可用节点不得生成出站", setOf("sel"), result.profileTags.keys)
+    }
+
+    @Test
+    fun finalOutboundNeverDanglesWhenSelectedNodesGroupIsSkipped() {
+        // 选中节点属于一个「未被规则/选中项引用、参数无效」的 URL_TEST 组：
+        // validateGroups 只给 warning，buildGroups 跳过该组（不写出坏参数出站），
+        // final 绝不能再指向不存在的 g_utbad（悬空 final 会被 sing-box 直接拒绝加载）。
+        val node = vless("g-node").copy(groupId = "ut-bad")
+        val badGroup = ProxyGroup(id = "ut-bad", name = "坏参数组", type = GroupType.URL_TEST, testIntervalSeconds = 5)
+        val result = success(req(listOf(node), groups = listOf(badGroup), selected = "g-node"))
+        assertEquals(
+            "分组被跳过时 final 必须改指可用出站（节点自身）",
+            "p_gnode",
+            result.finalTag,
+        )
+        assertTrue(
+            "必须明确警告而非静默改指：${result.warnings}",
+            result.warnings.any { it.code == "GROUP_SKIPPED_FINAL_FALLBACK" },
+        )
+        val outboundTags = outbounds(result).keys
+        assertFalse("坏参数组不得写出出站", outboundTags.contains("g_utbad"))
+        assertTrue("final 必须真实存在：${result.finalTag} / $outboundTags", outboundTags.contains(result.finalTag))
+        assertEquals("p_gnode", parse(result)["route"]!!.jsonObject["final"]!!.jsonPrimitive.content)
+
+        // FinalTagGuard 判定口径：非空且不在已生成出站集合内才是悬空。
+        assertTrue(FinalTagGuard.danglingFinal("g_missing", setOf("direct", "block", "p_a")))
+        assertFalse(FinalTagGuard.danglingFinal("p_a", setOf("direct", "block", "p_a")))
+        assertFalse(FinalTagGuard.danglingFinal("", setOf("direct")))
+    }
 }

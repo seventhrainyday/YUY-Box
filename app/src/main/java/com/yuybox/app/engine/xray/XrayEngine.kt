@@ -202,6 +202,9 @@ class XrayEngine(
         stopping = false
         var fd = NO_TUN_FD
         var opened = false
+        // 1.0.16 #4：原生 Xray 是否已成功 start。后验/后续步骤失败时必须 bridge.stop() 关内核，
+        // 绝不能「UI 已标失败/未连接而 Xray 内核仍在跑」（假状态 + 本地端口继续被占）。
+        var nativeStarted = false
         EngineTrace.step("xray", "start begin", "mode=${session.settings.serviceMode}")
         try {
             withContext(ioDispatcher) {
@@ -220,8 +223,14 @@ class XrayEngine(
                 val error = bridge.start(session.config, fd, session.workingDir)
                 EngineTrace.step("xray", "native start after", "error=${error ?: "null"}")
                 if (error != null) throw EngineException(classifyStartError(error))
+                nativeStarted = true
                 // 27：统一本地 mixed 入站监听后验；失败抛错由 catch 清理并上报，不报已连接。
-                com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
+                // 1.0.16 #7：lanShare + /proc 不可读回退 loopback connect 时写 trace + WARN「通配监听未校验」。
+                com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
+                    "xray",
+                    session.settings,
+                    session.config,
+                ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
                 this@XrayEngine.host = host
                 this@XrayEngine.session = session
                 tunFd = fd
@@ -249,6 +258,8 @@ class XrayEngine(
             }
         } catch (t: Throwable) {
             EngineTrace.error("xray", "start failed", "reason=${t.message ?: t.javaClass.name}")
+            // 1.0.16 #4：本地 mixed 后验（或后续步骤）失败但原生内核已起来 → 先关内核再清状态。
+            if (nativeStarted) stopNativeAfterPostcheckFailure("start")
             // 启动失败必须撤掉本次启动前挂好的 tail job 并复位 offset/代次，
             // 否则遗留 job 会在同一 engine 重试 start 后继续读旧目录/旧 offset。
             stopLogTail()
@@ -293,6 +304,9 @@ class XrayEngine(
             }
             running = false
             var fd = tunFd
+            // 1.0.16 #4：新内核是否已 start；后验失败必须 bridge.stop() 关掉它再抛错，
+            // 否则旧会话恢复时会出现「两个 Xray 内核同时在跑」/ 失败内核继续占端口。
+            var nativeStarted = false
             try {
                 if (session.settings.serviceMode == ServiceMode.VPN) {
                     if (fd < 0) {
@@ -313,8 +327,13 @@ class XrayEngine(
                 synchronized(logFileLock) { logReplayDedup.reset() }
                 val error = bridge.start(session.config, fd, session.workingDir)
                 if (error != null) throw EngineException("Xray 配置重载失败：$error")
+                nativeStarted = true
                 // 27：reload 后同样做本地 mixed 入站监听后验，失败抛错由服务层回滚旧配置。
-                com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
+                com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
+                    "xray",
+                    session.settings,
+                    session.config,
+                ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
                 this@XrayEngine.session = session
                 this@XrayEngine.host = attachedHost
                 nativeRunning = true
@@ -337,7 +356,8 @@ class XrayEngine(
                 startPollLoop()
                 startLogTail(session)
             } catch (t: Throwable) {
-                // 保留 host/tunFd 供服务层 reload(oldSession) 恢复；JNI 当前未运行。
+                // 保留 host/tunFd 供服务层 reload(oldSession) 恢复；JNI 必须已停（后验失败也关内核）。
+                if (nativeStarted) stopNativeAfterPostcheckFailure("reload")
                 running = false
                 nativeRunning = false
                 emitPinnedLog(EngineLogLevel.ERROR, reloadFailureMessage(t))
@@ -725,6 +745,21 @@ class XrayEngine(
     }
 
     // ===================== helpers =====================
+
+    /**
+     * 1.0.16 #4：本地 mixed 入站后验（或后续步骤）失败后的内核清理。
+     * 原生 Xray 已经 start 成功时，必须先 bridge.stop() 关内核——绝不允许「引擎在跑而 UI 显示未连接/失败」，
+     * 也避免下次 start/旧配置恢复时两个内核同时占端口。停止异常如实写 WARN，不掩盖。
+     */
+    private fun stopNativeAfterPostcheckFailure(stage: String) {
+        val stopError = runCatching { bridge.stop() }.getOrNull()
+        if (stopError != null) {
+            emitPinnedLog(
+                EngineLogLevel.WARN,
+                "Xray $stage 后验失败后关闭内核返回错误（端口可能仍被占用）：$stopError",
+            )
+        }
+    }
 
     private fun errorText(t: Throwable): String =
         LogRedactor.redact(t.message ?: t.javaClass.simpleName)

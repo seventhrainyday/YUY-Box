@@ -31,7 +31,9 @@ class BootReceiver : BroadcastReceiver() {
                     return@launch
                 }
                 when (val outcome = ConnectionManager.build(app)) {
-                    is ConnectionManager.BuildOutcome.Success -> ConnectionManager.startService(app, outcome)
+                    // 1.0.16 追加审计：开机自启不是用户刚刚的显式连接，不能清除 user-stop 标记复活连接。
+                    is ConnectionManager.BuildOutcome.Success ->
+                        ConnectionManager.startService(app, outcome, userInitiated = false)
                     is ConnectionManager.BuildOutcome.Failure -> Log.w(TAG, "autoConnectOnBoot build failed: ${outcome.errors.firstOrNull()?.code}")
                 }
             } catch (t: Throwable) {

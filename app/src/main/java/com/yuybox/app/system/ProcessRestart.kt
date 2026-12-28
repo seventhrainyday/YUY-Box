@@ -22,12 +22,15 @@ object ProcessRestart {
     const val EXTRA_RESTORE_AFTER_SWITCH = "com.yuybox.app.extra.RESTORE_AFTER_SWITCH"
     const val EXTRA_TARGET_ENGINE = "com.yuybox.app.extra.TARGET_ENGINE"
     const val EXTRA_RESTART_GENERATION = "com.yuybox.app.extra.RESTART_GENERATION"
+    /** 1.0.16 追加审计：显式用户发起的 ACTION_START（UI 连接/通知重试）才清除 user-stop marker。 */
+    const val EXTRA_USER_INITIATED = "com.yuybox.app.extra.USER_INITIATED"
     const val PREFS = "process_restart"
     const val KEY_AUTO_CONNECT = "auto_connect_after_restart"
     const val KEY_TARGET_ENGINE = "target_engine"
     const val RESTORE_STATUS_FILE = "restore-status"
     const val RESTORE_REQUEST_FILE = "restore-request"
     const val TRAMPOLINE_GENERATION_FILE = "restart-trampoline-generation"
+    const val SESSION_GENERATION_FILE = "session-generation"
     const val USER_STOP_MARKER_FILE = "guard-user-stop"
     private const val RESTORE_WAIT_INTERVAL_MS = 100L
     private const val RESTORE_WAIT_ATTEMPTS = 80
@@ -128,6 +131,28 @@ object ProcessRestart {
     fun isTrampolineGenerationCurrent(context: Context, generation: String?): Boolean =
         RestoreHandoffPolicy.trampolineGenerationMatches(readTrampolineGeneration(context), generation)
 
+    /** 1.0.16 追加审计：跨进程持久化 session generation，新进程从上次值继续递增（不恒为 0）。 */
+    fun readSessionGeneration(context: Context): Long =
+        runCatching {
+            java.io.File((context.applicationContext ?: context).filesDir, SESSION_GENERATION_FILE)
+                .readText().trim().toLongOrNull()
+        }.getOrNull() ?: 0L
+
+    fun writeSessionGeneration(context: Context, generation: Long) {
+        if (generation <= 0L) return
+        val app = context.applicationContext ?: context
+        runCatching {
+            val file = java.io.File(app.filesDir, SESSION_GENERATION_FILE)
+            val tmp = java.io.File(app.filesDir, SESSION_GENERATION_FILE + ".tmp")
+            tmp.writeText(generation.toString())
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
     /** 26：用户主动停止标记（守卫看门狗据此不再自动恢复，只保持阻断等待用户操作）。 */
     fun writeUserStopMarker(context: Context) {
         val app = context.applicationContext ?: context
@@ -145,6 +170,30 @@ object ProcessRestart {
     }
 
     /**
+     * 1.0.16 追加审计：用户主动停止时一次性完成防复活记录：
+     * - 写 user-stop marker（看门狗/跳板/排队 START/后台 reload 都据此拒绝自动恢复）；
+     * - restore-request 写回 enabled=false（旧恢复请求立即失效）；
+     * - trampoline generation 失效（已发出的跳板/看门狗恢复请求全部作废）；
+     * - 清 auto-connect 标记，避免下一进程重启后自动复活连接。
+     */
+    fun recordUserStop(context: Context) {
+        val app = context.applicationContext ?: context
+        writeUserStopMarker(app)
+        val target = peekTargetEngine(app)
+        val aborted = GuardRestorePolicy.abortedGeneration(readTrampolineGeneration(app))
+        writeTrampolineGeneration(app, aborted)
+        writeRestoreRequest(app, enabled = false, targetEngine = target, generation = aborted)
+        writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"))
+        runCatching {
+            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_AUTO_CONNECT, false)
+                .remove(KEY_TARGET_ENGINE)
+                .commit()
+        }
+    }
+
+    /**
      * 重启 App 进程以切换内核。调用前 active 配置（新内核）已落盘。
      * @param wasConnected 重启前是否需要自动恢复连接
      * @param vpnMode 当前/目标是否为 VPN 服务模式（true 时用守卫 VPN 防直连泄漏）
@@ -157,6 +206,15 @@ object ProcessRestart {
         onFailure: ((String) -> Unit)? = null,
     ) {
         val app = context.applicationContext
+        if (hasUserStopMarker(app)) {
+            // 1.0.16 追加审计：用户已停止代理时不得再启动切内核重启（断开后不复活连接）。
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] process restart rejected: user-stop marker present (disconnected; no restart)",
+            )
+            runCatching { onFailure?.invoke("用户已停止代理，已取消切内核重启") }
+            return
+        }
         // 26：单飞：并发切核请求只保留第一轮（其余明确失败回调，不产生多轮杀进程/守卫竞态）。
         if (!restartInFlight.compareAndSet(false, true)) {
             PersistentLog.append("WARN", "[ENGINE] process restart rejected: another engine-switch restart is already in flight")
@@ -168,6 +226,15 @@ object ProcessRestart {
             "[ENGINE] process restart requested for engine switch (wasConnected=$wasConnected, vpnMode=$vpnMode); old process will exit",
         )
         PersistentLog.flush()
+        if (!vpnMode && GuardVpnService.isBlocking(app)) {
+            // 1.0.16 追加审计：代理模式切核没有系统 TUN 会替换守卫，必须先释放，
+            // 否则新代理内核无法联网且守卫黑洞永久残留。
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] proxy-only engine switch: releasing leftover guard VPN before process restart",
+            )
+            runCatching { GuardVpnService.stopForProxyModeSwitch(app) }
+        }
         if (!wasConnected || !vpnMode) {
             markAutoConnect(app, wasConnected, targetEngine)
             launchTrampolineAndKill(app, guardActive = false, onFailure = onFailure)
@@ -196,6 +263,10 @@ object ProcessRestart {
     private fun waitGuardReady(app: Context, attempt: Int, targetEngine: String?, onFailure: ((String) -> Unit)?) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
+            if (hasUserStopMarker(app)) {
+                abortRestart(app, "用户已停止代理，已取消切内核并保持（不复活连接）", guardActive = false, onFailure = onFailure)
+                return@postDelayed
+            }
             // 必须做存活校验（marker + :guard 进程文件锁），不能只看 marker 文件：守卫进程死亡后
             // 残留 marker 会把「没有 VPN」误判为「守卫已阻断」，随后杀旧进程就会造成直连。
             if (GuardVpnService.isBlocking(app)) {
@@ -230,7 +301,11 @@ object ProcessRestart {
                 com.yuybox.app.system.GuardRestorePolicy.abortedGeneration(readTrampolineGeneration(app)),
             )
         }
-        if (EngineSwitchGuardPolicy.shouldStopGuardOnAbort(guardBlocking)) {
+        if (hasUserStopMarker(app)) {
+            // 1.0.16 追加审计：用户已停止代理时取消切内核必须释放守卫，不能留下黑洞。
+            PersistentLog.append("WARN", "[ENGINE] engine switch aborted after user stop; stopping guard VPN")
+            runCatching { GuardVpnService.stop(app) }
+        } else if (EngineSwitchGuardPolicy.shouldStopGuardOnAbort(guardBlocking)) {
             // 让 :guard 进程自己串行判断：只有尚未建立 TUN 才停止，已接管则忽略停止请求；
             // 避免「本进程检查时未就绪、stopService 到达时刚好接管」的竞态把 VPN 关掉。
             GuardVpnService.cancelStartIfNotBlocking(app)
@@ -328,6 +403,11 @@ object ProcessRestart {
     ) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
+            if (hasUserStopMarker(app)) {
+                abortRestart(app, "用户已停止代理，已取消切内核且不杀旧进程", guardActive = guardActive, onFailure = onFailure)
+                RestartExitLock.release()
+                return@postDelayed
+            }
             val ready = java.io.File(app.filesDir, TRAMPOLINE_READY_MARKER).isFile
             if (ready && EngineSwitchGuardPolicy.shouldKillOldProcess(ready)) {
                 PersistentLog.append("INFO", "[ENGINE] restart trampoline ready; killing old process for engine switch")
@@ -366,6 +446,15 @@ object ProcessRestart {
         generation: String? = null,
     ): Boolean {
         val app = context.applicationContext ?: context
+        if (hasUserStopMarker(app)) {
+            // 1.0.16 追加审计：用户停止后跳板不得再发 ACTION_START 复活连接。
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] auto-restore blocked by user-stop marker; abort restore (no resurrection)",
+            )
+            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"))
+            return false
+        }
         // 26：跳板恢复启动前做最后一次 generation 校验，旧请求/被更新重启取代时必须放弃。
         if (!isTrampolineGenerationCurrent(app, generation)) {
             PersistentLog.append(

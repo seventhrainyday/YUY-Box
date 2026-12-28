@@ -97,7 +97,7 @@
 
 期望（按模式区分）：
 
-- **全局（GL）**：所有代理流量经选中节点（出口 IP = 节点出口）；自定义规则不生效（界面有提示），但内置 `hijack-dns`、FakeIP 豁免（若开）与 `ip_is_private -> direct` 仍生效；TCP/UDP/DNS 均可用。
+- **全局（GL）**：代理流量经选中节点（出口 IP = 节点出口）；自定义规则、bypassLan、bypassCn 不生效（界面有提示、生成期 `RULES_IGNORED_ROUTE_MODE` 警告），但 FakeIP 段 REJECT/block、局域网域名常驻 DIRECT、DNS 劫持等安全/局域网规则仍生成（GLOBAL 非“纯全局”，见 README 模式语义矩阵）；TCP/UDP/DNS 均可用。
 - **规则（RU）**：命中规则按规则出站，未命中走选中节点/默认出站；出口 IP 与规则预期一致；TCP/UDP/DNS 均可用。
 - **直连（DI）**：不生成代理出站/不依赖节点；出口 IP = 本地公网出口；TCP/UDP/DNS 直连可用（DNS 仍被接管但走直连 DNS 配置）。
 
@@ -250,7 +250,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | PA-XR | Xray 按应用路由规则（负向） | 1) 在 Xray 内核下添加 PACKAGE/UID 规则并尝试连接；2) 记录生成期明确错误（矩阵 `rule.package`/`rule.uid` 不支持）；3) 确认不启动、不回退直连；4) 分应用需求改用 PV-XR 的 VpnService 分应用验证 | Xray PACKAGE/UID 规则生成期明确报错、不启动；不得静默丢弃规则；VPN 分应用另行验证 | 错误截图/文本 + 日志无启动 + 配置预览 | 未实测 | `evidence/TBD/PA-XR/` | 矩阵单测；Xray 生成器单测；真机未测 |
 | PV-SB / PV-MH / PV-XR | VPN 分应用白名单/黑名单（三内核各一次） | 1) 设置→分应用 VPN 选白名单或黑名单，勾选测试 App；2) 连接并分别验证勾选/未勾选 App 是否进入隧道（出口 IP 或日志有无该 UID/包名流量）；3) 各内核重复 | 白名单仅勾选 App 进隧道；黑名单勾选 App 绕过；与“按应用路由规则”互不混淆（VpnService 层，与内核无关） | 设置页截图 + 两 App 出口对比/日志 | 未实测 | `evidence/TBD/PV-SB/`、`PV-MH/`、`PV-XR/` | 单测/清单检查；三内核真机未测 |
 | FK-SB / FK-MH / FK-XR | FakeIP 域名规则（三内核各一次） | 1) 开启 FakeIP（sing-box dns fakeip / Mihomo enhanced-mode fake-ip / Xray fakeDns+sniffing destOverride）；2) 添加域名规则（如 `DOMAIN-SUFFIX example.com` 指定出站）并确保该域名需经 FakeIP 解析；3) 访问该域名，核对规则按域名命中而非按假 IP 落入 `ip_is_private`/错误出站；4) 导出日志定位 fakeip/域名规则命中（如 `198.18.x.x`、fakeip domain 还原） | 域名规则生效；FakeIP 地址不导致规则误判/绕过；解析与出站符合预期 | 访问结果 + 日志 fakeip/规则行 + 配置预览 | 未实测 | `evidence/TBD/FK-SB/`、`FK-MH/`、`FK-XR/` | 单测（FakeIP 豁免顺序/配置生成）；真机未测 |
-| BL-SB / BL-MH / BL-XR | 绕过局域网（三内核各一次） | 1) 开启“绕过局域网”（bypassLan）并保持代理连接；2) 从设备访问局域网受控主机（私有 IP），确认直连成功且不走代理；3) 对照关闭 bypassLan 时行为；4) 日志定位 `ip_is_private`/私有地址直连 | 私有地址直连成功、不经过代理节点；全局/规则模式均生效 | 局域网访问结果截图/输出 + 日志 + 配置预览 | 未实测 | `evidence/TBD/BL-SB/`、`BL-MH/`、`BL-XR/` | 单测（ip_is_private 规则/生成）；真机未测 |
+| BL-SB / BL-MH / BL-XR | 绕过局域网（三内核各一次） | 1) 开启“绕过局域网”（bypassLan）并保持代理连接；2) 从设备访问局域网受控主机（私有 IP），确认直连成功且不走代理；3) 对照关闭 bypassLan 时行为；4) 日志定位私有地址直连规则（sing-box `ip_cidr` 私网段 / Mihomo `IP-CIDR` / Xray `ip` 列表，三核同一 `LanBypassRules`：RFC1918 + 链路本地） | 私有地址直连成功、不经过代理节点；**仅规则模式生效**（全局/直连不生成 bypassLan） | 局域网访问结果截图/输出 + 日志 + 配置预览 | 未实测 | `evidence/TBD/BL-SB/`、`BL-MH/`、`BL-XR/` | 单测（私网段生成/顺序）；真机未测 |
 
 ### 3.7 不支持组合：明确报错、不启动（负向）
 

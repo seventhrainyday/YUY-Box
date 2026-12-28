@@ -476,7 +476,13 @@ class ConfigGeneratorTest {
         assertEquals("reject", rules[7].jsonObject["action"]!!.jsonPrimitive.content)
         assertEquals(listOf("geosite-cn"), rules[8].jsonObject["rule_set"]!!.jsonArray.map { it.jsonPrimitive.content })
         assertEquals("reject", rules[10].jsonObject["action"]!!.jsonPrimitive.content)
-        assertTrue(rules[11].jsonObject["ip_is_private"]!!.jsonPrimitive.boolean)
+        // 1.0.16 #8：bypassLan 统一为显式 ip_cidr（RFC1918 + 链路本地；三核同一 [LanBypassRules]），
+        // 不再用 sing-box 内置 ip_is_private（其集合还含 0/8、127/8、CGNAT、198.18/15 FakeIP 等）。
+        assertNull(rules[11].jsonObject["ip_is_private"])
+        assertEquals(
+            listOf("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"),
+            rules[11].jsonObject["ip_cidr"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
         assertEquals("direct", rules[11].jsonObject["outbound"]!!.jsonPrimitive.content)
         assertEquals("geosite-cn", rules[12].jsonObject["rule_set"]!!.jsonArray[0].jsonPrimitive.content)
         assertEquals("geoip-cn", rules[13].jsonObject["rule_set"]!!.jsonArray[0].jsonPrimitive.content)
@@ -618,7 +624,10 @@ class ConfigGeneratorTest {
         assertEquals("direct", globalRules[3].jsonObject["outbound"]!!.jsonPrimitive.content)
         assertTrue(
             "全局模式不生成 bypassLan（三核统一，全部流量走当前节点）",
-            globalRules.none { it.jsonObject["ip_is_private"]?.jsonPrimitive?.boolean == true },
+            globalRules.none { r ->
+                r.jsonObject["ip_cidr"]?.jsonArray?.any { it.jsonPrimitive.content == "10.0.0.0/8" } == true &&
+                    r.jsonObject["outbound"]?.jsonPrimitive?.content == "direct"
+            },
         )
         assertNull(route["rule_set"])
         assertEquals("p_wgglobal", route["final"]!!.jsonPrimitive.content)
@@ -684,8 +693,8 @@ class ConfigGeneratorTest {
                 rules = listOf(rule("r1", RuleType.DOMAIN, "example.com", OutboundRefs.profile("missing-id"))),
             ),
         )
-        assertTrue(codes(errs).contains("MISSING_OUTBOUND"))
-        val msg = errs.first { it.code == "MISSING_OUTBOUND" }
+        assertTrue(codes(errs).contains("ERROR_MISSING_OUTBOUND"))
+        val msg = errs.first { it.code == "ERROR_MISSING_OUTBOUND" }
         assertEquals("rules[0].outbound", msg.path)
         assertTrue(msg.message.contains("不存在"))
     }
@@ -695,7 +704,7 @@ class ConfigGeneratorTest {
         val off = ss(id = "ss-off")
         val on = ss(id = "ss-on", groupId = null)
         val errs = failure(req(profiles = listOf(on, off.copy(enabled = false)), selected = "ss-on", rules = listOf(rule("r1", RuleType.DOMAIN, "example.com", OutboundRefs.profile("ss-off")))))
-        assertTrue(codes(errs).contains("MISSING_OUTBOUND"))
+        assertTrue(codes(errs).contains("ERROR_MISSING_OUTBOUND"))
         assertTrue(errs.any { it.message.contains("禁用") })
     }
 
@@ -709,7 +718,7 @@ class ConfigGeneratorTest {
                 rules = listOf(rule("r1", RuleType.DOMAIN, "example.com", OutboundRefs.group("grp-f"))),
             ),
         )
-        assertTrue(codes(errs).contains("GROUP_NOT_OUTBOUND"))
+        assertTrue(codes(errs).contains("ERROR_GROUP_NOT_OUTBOUND"))
     }
 
     @Test
@@ -792,26 +801,26 @@ class ConfigGeneratorTest {
     @Test
     fun invalidRuleValues() {
         val cidr = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.IP_CIDR, "999.1.2.0/24"))))
-        assertTrue(codes(cidr).contains("INVALID_RULE"))
+        assertTrue(codes(cidr).contains("ERROR_INVALID_RULE"))
         val port = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.PORT, "1-70000"))))
-        assertTrue(codes(port).contains("INVALID_RULE"))
+        assertTrue(codes(port).contains("ERROR_INVALID_RULE"))
         val uid = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.UID, "not-a-number"))))
-        assertTrue(codes(uid).contains("INVALID_RULE"))
+        assertTrue(codes(uid).contains("ERROR_INVALID_RULE"))
         val proto = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.PROTOCOL, "made-up"))))
-        assertTrue(codes(proto).contains("INVALID_RULE"))
+        assertTrue(codes(proto).contains("ERROR_INVALID_RULE"))
         val regex = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.DOMAIN_REGEX, "(unclosed"))))
-        assertTrue(codes(regex).contains("INVALID_RULE"))
+        assertTrue(codes(regex).contains("ERROR_INVALID_RULE"))
         val empty = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.DOMAIN, "  "))))
-        assertTrue(codes(empty).contains("INVALID_RULE"))
+        assertTrue(codes(empty).contains("ERROR_INVALID_RULE"))
         val badGeosite = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.GEOSITE, "../evil"))))
-        assertTrue(codes(badGeosite).contains("INVALID_RULE"))
+        assertTrue(codes(badGeosite).contains("ERROR_INVALID_RULE"))
     }
 
     @Test
     fun missingRuleSetIsErrorNotSilentSkip() {
         // 审计要求：规则集未缓存必须报错（不能静默跳过导致分流悄悄失效）。
         val errs = failure(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.GEOSITE, "gfw", OutboundRefs.DIRECT)), availableRuleSets = emptySet()))
-        assertTrue(codes(errs).contains("RULESET_MISSING"))
+        assertTrue(codes(errs).contains("ERROR_RULESET_MISSING"))
         assertTrue(errs.any { it.path == "rules[0].value" })
         // 当规则集存在时正常生成
         val ok = success(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.GEOSITE, "gfw", OutboundRefs.DIRECT)), availableRuleSets = setOf("geosite-gfw")))
@@ -840,7 +849,7 @@ class ConfigGeneratorTest {
         val unused = success(req(profiles = listOf(ss(groupId = null)), groups = listOf(empty)))
         assertTrue(unused.warnings.any { it.code == "EMPTY_GROUP_SKIPPED" })
         val referenced = failure(req(profiles = listOf(ss(groupId = null)), groups = listOf(empty), rules = listOf(rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.group("g-empty")))))
-        assertTrue(codes(referenced).contains("MISSING_OUTBOUND") || codes(referenced).contains("EMPTY_GROUP"))
+        assertTrue(codes(referenced).contains("ERROR_MISSING_OUTBOUND") || codes(referenced).contains("EMPTY_GROUP"))
     }
 
     @Test
@@ -979,7 +988,7 @@ class ConfigGeneratorTest {
     @Test
     fun validateReturnsErrors() {
         val errors = ConfigGenerator.validate(req(profiles = listOf(ss(groupId = null)), rules = listOf(rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.profile("nope")))))
-        assertTrue(errors.any { it.code == "MISSING_OUTBOUND" })
+        assertTrue(errors.any { it.code == "ERROR_MISSING_OUTBOUND" })
         assertTrue(ConfigGenerator.validate(req(profiles = listOf(ss(groupId = null)))).isEmpty())
     }
 
@@ -1066,7 +1075,10 @@ class ConfigGeneratorTest {
         val fakeIndex = rules.indexOfFirst { r ->
             r["ip_cidr"]?.jsonArray?.map { it.jsonPrimitive.content }?.containsAll(listOf("198.18.0.0/15", "fc00::/18")) == true
         }
-        val privateIndex = rules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.boolean == true }
+        val privateIndex = rules.indexOfFirst { r ->
+            r["ip_cidr"]?.jsonArray?.any { it.jsonPrimitive.content == "10.0.0.0/8" } == true &&
+                r["outbound"]?.jsonPrimitive?.content == "direct"
+        }
         assertTrue("FakeIP 段 REJECT 规则必须在 bypassLan 之前", fakeIndex >= 0 && privateIndex > fakeIndex)
         assertEquals("reject", rules[fakeIndex]["action"]!!.jsonPrimitive.content)
         assertNull("FakeIP 段兜底规则不能带 outbound", rules[fakeIndex]["outbound"])
@@ -1077,7 +1089,10 @@ class ConfigGeneratorTest {
         assertEquals("全局模式也要 FakeIP 段 REJECT", 2, gFake)
         assertTrue(
             "全局模式统一不生成 bypassLan 直连规则",
-            globalRules.none { it["ip_is_private"]?.jsonPrimitive?.boolean == true },
+            globalRules.none { r ->
+                r["ip_cidr"]?.jsonArray?.any { it.jsonPrimitive.content == "10.0.0.0/8" } == true &&
+                    r["outbound"]?.jsonPrimitive?.content == "direct"
+            },
         )
         assertEquals("reject", globalRules[gFake]["action"]!!.jsonPrimitive.content)
 
@@ -1149,10 +1164,16 @@ class ConfigGeneratorTest {
         val global = success(req(profiles = listOf(ss(groupId = null)), settings = baseSettings(RouteMode.GLOBAL)))
         val grules = parse(global)["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
         // 三核统一：全局模式不生成 bypassLan（此前 sing-box 生成、Mihomo 不生成，语义不一致）。
-        assertTrue(grules.none { it["ip_is_private"]?.jsonPrimitive?.boolean == true })
+        assertTrue(grules.none { r ->
+            r["ip_cidr"]?.jsonArray?.any { it.jsonPrimitive.content == "10.0.0.0/8" } == true &&
+                r["outbound"]?.jsonPrimitive?.content == "direct"
+        })
         val ruleMode = success(req(profiles = listOf(ss(groupId = null)), settings = baseSettings(RouteMode.RULE)))
         val rrules = parse(ruleMode)["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
-        assertTrue(rrules.any { it["ip_is_private"]?.jsonPrimitive?.boolean == true && it["outbound"]?.jsonPrimitive?.content == "direct" })
+        assertTrue(rrules.any { r ->
+            r["ip_cidr"]?.jsonArray?.any { it.jsonPrimitive.content == "10.0.0.0/8" } == true &&
+                r["outbound"]?.jsonPrimitive?.content == "direct"
+        })
 
         val direct = success(req(profiles = listOf(ss(groupId = null)), settings = baseSettings(RouteMode.DIRECT)))
         assertTrue(parse(direct)["outbounds"]!!.jsonArray.none { it.jsonObject["tag"]?.jsonPrimitive?.content == "yuy_auto" })

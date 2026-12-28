@@ -59,7 +59,7 @@ internal class EngineValidator(
     }
 
     private fun addError(code: String, path: String, message: String, hint: String = "") {
-        add(ConfigMessage(if (code.startsWith(EngineCapabilities.ERROR_CODE_PREFIX)) code else "ERROR_$code", path, message, hint))
+        add(ConfigMessage(EngineCapabilities.errorCode(code), path, message, hint))
     }
 
     private fun addWarning(code: String, path: String, message: String, hint: String = "") {
@@ -298,7 +298,7 @@ internal class EngineValidator(
         val path = "profiles[$index]"
 
         fun error(code: String, field: String, message: String, hint: String = "") {
-            out += ConfigMessage("ERROR_$code", "$path.$field", message, hint)
+            out += ConfigMessage(EngineCapabilities.errorCode(code), "$path.$field", message, hint)
         }
 
         fun warning(code: String, field: String, message: String, hint: String = "") {

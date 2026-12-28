@@ -51,4 +51,10 @@ class BackgroundUpdateReloadPolicyTest {
                 .contains("written to disk only"),
         )
     }
+
+    @Test
+    fun userStopMarkerSkipsBackgroundReloadToPreventResurrection() {
+        assertTrue(BackgroundUpdateReloadPolicy.shouldSkipForUserStop(userStopMarker = true))
+        assertFalse(BackgroundUpdateReloadPolicy.shouldSkipForUserStop(userStopMarker = false))
+    }
 }

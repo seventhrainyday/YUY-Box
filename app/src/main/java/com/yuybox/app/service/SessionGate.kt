@@ -8,9 +8,10 @@ import java.util.concurrent.atomic.AtomicLong
  * - 停止（ACTION_STOP / stopEverything / onRevoke）必须先 [next] 递增，使此前已进入队列的
  *   start/reload 在下一阶段或提交前校验失败被丢弃；
  * - start/reload 入口捕获 token，在各阶段与提交前用 [SessionGatePolicy.decideCommit] 校验；
- * - 默认从 0 开始，JVM 单测直接可用。
+ * - 1.0.16 追加审计：新进程不能恒从 0 开始（守卫 stopAfterNewTunEstablished 会一直判 generation
+ *   无效）。默认起始值改为有效值 1，并支持从持久化值恢复；同进程 [next] 递增语义不变。
  */
-class SessionGeneration(initial: Long = 0L) {
+class SessionGeneration(initial: Long = 1L) {
     private val value = AtomicLong(initial)
 
     fun current(): Long = value.get()
@@ -18,6 +19,18 @@ class SessionGeneration(initial: Long = 0L) {
     fun next(): Long = value.incrementAndGet()
 
     fun isCurrent(token: Long): Boolean = token == value.get()
+
+    companion object {
+        /** 新进程没有持久化记录时的有效起始代次（必须 > 0）。 */
+        const val INITIAL_GENERATION = 1L
+
+        /** 持久化值 <= 0/缺失时回退到有效起始值；有值则从该值继续，保持跨进程单调递增。 */
+        fun initialFromPersisted(persisted: Long?): Long =
+            if (persisted != null && persisted > 0L) persisted else INITIAL_GENERATION
+
+        fun fromPersisted(persisted: Long?): SessionGeneration =
+            SessionGeneration(initialFromPersisted(persisted))
+    }
 }
 
 /** 22/27：start/reload 请求进入会话队列后的明确结果，禁止静默 return。 */
@@ -31,6 +44,30 @@ sealed interface SessionRequestResult {
 
 /** 22/27：提交前 generation 校验失败（会话已被停止/新代次取代），必须丢弃本次提交且不复活会话。 */
 class SessionSupersededException(message: String) : Exception(message)
+
+/**
+ * 22/27：SessionSupersededException 的统一收尾判定。
+ *
+ * 关键不变量（1.0.16 审计 #4）：提交前被停止/新代次取代时，引擎可能已经启动/重载完成
+ * （startEngine 成功但尚未提交 STARTED）——此时绝不能只把 UI 状态改成 STOPPED 让引擎继续在跑
+ * （引擎在跑而 UI 显示已停止 = 假状态）。必须先真的把引擎停掉（或回滚），再写终态。
+ */
+object SessionSupersededPolicy {
+    /** 引擎仍在运行时必须先停引擎/回滚；引擎本来就没起来时才允许只写终态。 */
+    fun requiresEngineStop(engineRunning: Boolean): Boolean = engineRunning
+
+    /**
+     * 收尾终态：
+     * - 引擎没能停下（stop 抛错）→ FAILED（明示异常，绝不当成已停止）；
+     * - 当前是 FAILED（守卫 VPN 接管 / 现有 TUN 阻断）→ 保持 FAILED，不得被覆盖成 STOPPED；
+     * - 其余（STOPPING/STARTING/STARTED/STOPPED/undefined）→ STOPPED（停止已被请求）。
+     */
+    fun terminalStatus(current: ConnectionStatus, engineStillRunning: Boolean): ConnectionStatus = when {
+        engineStillRunning -> ConnectionStatus.FAILED
+        current == ConnectionStatus.FAILED -> ConnectionStatus.FAILED
+        else -> ConnectionStatus.STOPPED
+    }
+}
 
 object SessionGatePolicy {
     enum class CommitDecision { COMMIT, DISCARD_STOPPING, DISCARD_SUPERSEDED }

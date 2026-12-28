@@ -476,7 +476,10 @@ object YuyNotifications {
         val retryIntent = PendingIntent.getForegroundService(
             context,
             3,
-            Intent(context, YuyVpnService::class.java).setAction(YuyVpnService.ACTION_START),
+            Intent(context, YuyVpnService::class.java)
+                .setAction(YuyVpnService.ACTION_START)
+                // 1.0.16 追加审计：这是用户主动点「重试连接」，允许清除 user-stop 后新开会话。
+                .putExtra(com.yuybox.app.system.ProcessRestart.EXTRA_USER_INITIATED, true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         // 锁屏 publicVersion 永不出现节点名/错误细节（VISIBILITY_PRIVATE 之外再兜底一层）。

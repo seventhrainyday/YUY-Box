@@ -194,7 +194,12 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             server.startOrReloadService(session.config, OverrideOptions())
             EngineTrace.step("singbox", "native startOrReloadService ok")
             // 27：统一本地 mixed 入站监听后验；失败抛错由 catch 回滚，不报已连接。
-            com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
+            // 1.0.16 #7：lanShare + /proc 不可读回退 loopback connect 时写 trace + WARN「通配监听未校验」。
+            com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
+                "singbox",
+                session.settings,
+                session.config,
+            ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
             ensureClientConnected()
         } catch (t: Throwable) {
             EngineTrace.error("singbox", "native startOrReloadService failed", "reason=${t.message ?: t.javaClass.name}")
@@ -244,7 +249,11 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
                 this.currentSettings = session.settings
                 try {
                     server.startOrReloadService(session.config, OverrideOptions())
-                    com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
+                    com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
+                        "singbox",
+                        session.settings,
+                        session.config,
+                    ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
                 } catch (t: Throwable) {
                     EngineTrace.error("singbox", "native full restart failed", "reason=${t.message ?: t.javaClass.name}")
                     this.session = previous
@@ -276,7 +285,11 @@ class SingBoxEngine : Engine, PlatformInterface, CommandServerHandler {
             // 内核 reload/重启后连接与出站累计从 0 重新开始；清掉旧会话累计避免重复计入。
             clearTrafficBaselines()
             // 27：reload 后同样做本地 mixed 入站监听后验，失败抛错由服务层回滚旧配置。
-            com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(session.settings, session.config)
+            com.yuybox.app.engine.LocalMixedPostcheck.verifyOrThrow(
+                "singbox",
+                session.settings,
+                session.config,
+            ) { message -> emitPinnedLog(EngineLogLevel.WARN, message) }
         } catch (t: Throwable) {
             EngineTrace.error("singbox", "native reload failed", "reason=${t.message ?: t.javaClass.name}")
             // 失败时本引擎状态回到旧会话；由服务决定是否调用 reload(old) 恢复旧配置。

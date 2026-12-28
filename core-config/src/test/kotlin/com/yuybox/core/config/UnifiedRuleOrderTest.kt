@@ -144,7 +144,11 @@ class UnifiedRuleOrderTest {
         val user = rules.indexOfFirst {
             it["domain_suffix"]?.jsonArray?.any { s -> s.jsonPrimitive.content == "example.com" } == true
         }
-        val lan = rules.indexOfFirst { it["ip_is_private"]?.jsonPrimitive?.content == "true" }
+        // 1.0.16 #8：sing-box bypassLan 改为显式 ip_cidr（RFC1918+链路本地，三核同一 [LanBypassRules]）。
+        val lan = rules.indexOfFirst {
+            it["ip_cidr"]?.jsonArray?.any { cidr -> cidr.jsonPrimitive.content == "10.0.0.0/8" } == true &&
+                it["outbound"]?.jsonPrimitive?.content == "direct"
+        }
         val cn = rules.indexOfFirst { it["rule_set"]?.jsonArray?.any { s -> s.jsonPrimitive.content == "geosite-cn" } == true }
         assertTrue("sing-box 保持 用户规则 → bypassLan → bypassCn", user >= 0 && lan > user && cn > lan)
     }
@@ -179,7 +183,10 @@ class UnifiedRuleOrderTest {
                     KernelEngine.SING_BOX -> {
                         val rules = singboxRules(content)
                         assertTrue("$mode sing-box 不生成 bypassLan（三核统一）",
-                            rules.none { it["ip_is_private"]?.jsonPrimitive?.content == "true" })
+                            rules.none {
+                                it["ip_cidr"]?.jsonArray?.any { cidr -> cidr.jsonPrimitive.content == "10.0.0.0/8" } == true &&
+                                    it["outbound"]?.jsonPrimitive?.content == "direct"
+                            })
                         assertTrue("$mode sing-box 不生成用户规则",
                             rules.none {
                                 it["domain_suffix"]?.jsonArray?.any { s -> s.jsonPrimitive.content == "example.com" } == true

@@ -41,9 +41,10 @@ object MihomoConfigGenerator : EngineConfigGenerator {
     private val VMESS_CIPHERS = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb")
     // 1.0.16：bypassLan 收窄为 RFC1918 + 链路本地（169.254/16），不再把 0/8、127/8、CGNAT、
     // 文档/组播等整段直连；FakeIP 段 198.18.0.0/15 单独由安全 REJECT 规则处理（绝不 DIRECT）。
-    private val BYPASS_LAN_IPV4 = listOf("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")
+    // 1.0.16 #8：私网段定义与 sing-box / Xray 共用 [LanBypassRules] 同一常量（RFC1918 + 链路本地）。
+    private val BYPASS_LAN_IPV4: List<String> get() = LanBypassRules.IPV4
     // IPv6 对应 ULA + 链路本地；不直连 ::1/ff00::/8 等其余段。
-    private val BYPASS_LAN_IPV6 = listOf("fc00::/7", "fe80::/10")
+    private val BYPASS_LAN_IPV6: List<String> get() = LanBypassRules.IPV6
     private val RESERVED_PROXY_NAMES = setOf(
         "DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "COMPATIBLE",
     )
@@ -760,7 +761,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             return when {
                 r == OutboundRefs.DIRECT -> "DIRECT"
                 r == OutboundRefs.BLOCK -> "REJECT"
-                r == OutboundRefs.DNS -> { err("UNSUPPORTED_RULE", "$path.outbound", "Mihomo 规则不能直接指向 DNS 出站", "改用 DNS 设置或其他出站"); null }
+                r == OutboundRefs.DNS -> { err(EngineCapabilities.CODE_UNSUPPORTED_RULE, "$path.outbound", "Mihomo 规则不能直接指向 DNS 出站", "改用 DNS 设置或其他出站"); null }
                 r == OutboundRefs.PROXY -> {
                     if (finalTag.isBlank()) {
                         err("NO_ACTIVE_PROFILE", "$path.outbound", "规则默认出站 proxy 没有可用的选中节点", "先选择可用节点或切到直连")
@@ -770,7 +771,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 OutboundRefs.isProfile(r) -> {
                     val id = OutboundRefs.profileId(r)
                     proxyTags[id] ?: run {
-                        err("MISSING_OUTBOUND", "$path.outbound", "规则引用的节点不存在、已禁用或不可用于 Mihomo", "重新选择规则出站")
+                        err("ERROR_MISSING_OUTBOUND", "$path.outbound", "规则引用的节点不存在、已禁用或不可用于 Mihomo", "重新选择规则出站")
                         null
                     }
                 }
@@ -778,16 +779,16 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     val id = OutboundRefs.groupId(r)
                     val g = groupById[id]
                     if (g == null) {
-                        err("MISSING_OUTBOUND", "$path.outbound", "规则引用的分组不存在", "重新选择规则出站"); null
+                        err("ERROR_MISSING_OUTBOUND", "$path.outbound", "规则引用的分组不存在", "重新选择规则出站"); null
                     } else if (g.type == GroupType.FOLDER) {
-                        err("GROUP_NOT_OUTBOUND", "$path.outbound", "分组「${g.name}」是普通文件夹，不能作为规则出站", "改为选择组/自动测速组或具体节点"); null
+                        err("ERROR_GROUP_NOT_OUTBOUND", "$path.outbound", "分组「${g.name}」是普通文件夹，不能作为规则出站", "改为选择组/自动测速组或具体节点"); null
                     } else {
                         groupTags[id] ?: run {
-                            err("MISSING_OUTBOUND", "$path.outbound", "规则引用的分组「${g.name}」没有可用 Mihomo 出站", "修正分组或选择其他出站"); null
+                            err("ERROR_MISSING_OUTBOUND", "$path.outbound", "规则引用的分组「${g.name}」没有可用 Mihomo 出站", "修正分组或选择其他出站"); null
                         }
                     }
                 }
-                else -> { err("MISSING_OUTBOUND", "$path.outbound", "不支持的规则出站「$ref」", "重新选择规则出站"); null }
+                else -> { err("ERROR_MISSING_OUTBOUND", "$path.outbound", "不支持的规则出站「$ref」", "重新选择规则出站"); null }
             }
         }
         // FakeIP 段快速拒绝（规则/全局/直连三种模式、FakeIP 开/关都生效，永远排在第一条）。
@@ -845,7 +846,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             for ((index, rule) in enabledRules) {
                 val path = "rules[$index]"
                 val values = RuleValues.split(rule.type, rule.value)
-                if (values.isEmpty()) { err("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值"); continue }
+                if (values.isEmpty()) { err("ERROR_INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值"); continue }
                 val target = resolveTarget(rule.outbound, path) ?: continue
                 // (规则体, 目标后的选项后缀)；Mihomo 的目标在选项中前：IP-CIDR,<cidr>,<target>,no-resolve。
                 val bodies = ArrayList<Pair<String, String>>()
@@ -870,7 +871,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     }
                     if (rule.type == RuleType.IP_CIDR) {
                         if (!MihomoFormats.isValidCidrOrIp(value)) {
-                            err("INVALID_RULE", "$path.value", "IP CIDR 格式非法", "示例：192.168.1.0/24、2001:db8::/32 或单个 IP")
+                            err("ERROR_INVALID_RULE", "$path.value", "IP CIDR 格式非法", "示例：192.168.1.0/24、2001:db8::/32 或单个 IP")
                             continue
                         }
                         val cidr = MihomoFormats.normalizeCidr(value)
@@ -885,13 +886,13 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                             "tun-in", "tun" -> "tun"
                             "mixed-in", "mixed" -> "mixed"
                             else -> {
-                                err("INVALID_RULE", "$path.value", "Mihomo IN-TYPE 不支持的入站值「$value」", "可用值：tun-in、mixed-in（映射为 tun / mixed）")
+                                err("ERROR_INVALID_RULE", "$path.value", "Mihomo IN-TYPE 不支持的入站值「$value」", "可用值：tun-in、mixed-in（映射为 tun / mixed）")
                                 null
                             }
                         }
                         RuleType.DOMAIN, RuleType.DOMAIN_SUFFIX, RuleType.DOMAIN_KEYWORD -> {
                             val d = normalizeDomain(value)
-                            if (d == null) err("INVALID_RULE", "$path.value", "域名值格式非法（不能为空、不能含空白/斜杠）", "示例：example.com")
+                            if (d == null) err("ERROR_INVALID_RULE", "$path.value", "域名值格式非法（不能为空、不能含空白/斜杠）", "示例：example.com")
                             d
                         }
                         RuleType.GEOSITE, RuleType.GEOIP -> {
@@ -899,7 +900,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                             // 规则集名规范化：trim + 小写（Mihomo geosite.dat 的 name 均为小写，CN/CN 大小写混写会匹配不到）。
                             val def = RuleSets.definition(kind, value.trim().lowercase())
                             if (def == null) {
-                                err("INVALID_RULE", "$path.value", "规则集名称非法（只允许字母、数字与 !@._-）", "示例：cn、geolocation-!cn、gfw")
+                                err("ERROR_INVALID_RULE", "$path.value", "规则集名称非法（只允许字母、数字与 !@._-）", "示例：cn、geolocation-!cn、gfw")
                                 null
                             } else def.name
                         }
@@ -916,7 +917,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                         // 矩阵与校验器口径：Mihomo v1.19.0 没有嗅探协议规则（NETWORK 只支持 tcp/udp），
                         // 不再把 PROTOCOL 误映射成 NETWORK。
                         RuleType.PROTOCOL -> {
-                            err("UNSUPPORTED_RULE", "$path.type", "Mihomo v1.19.0 无嗅探协议规则（NETWORK 只支持 tcp/udp），不能生成 PROTOCOL 规则", "改用其他规则类型，或切换内核")
+                            err(EngineCapabilities.CODE_UNSUPPORTED_RULE, "$path.type", "Mihomo v1.19.0 无嗅探协议规则（NETWORK 只支持 tcp/udp），不能生成 PROTOCOL 规则", "改用其他规则类型，或切换内核")
                             null
                         }
                         RuleType.GEOSITE -> "GEOSITE"

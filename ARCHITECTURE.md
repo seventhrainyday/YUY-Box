@@ -205,7 +205,8 @@ independent_cache/cache 通过 disable_cache 控制
 
 动作统一为 `{"action":"route","outbound":"<tag>","invert":...}`
 （`block` → `{"action":"reject"}`；`dns` 出站 → `{"action":"route","outbound":"dns-out"}` 内置 DNS 出站）。
-内置规则：`bypassLan` 生成 `ip_is_private: true -> direct`（位于用户规则之后）；
+内置规则：`bypassLan` 生成 `ip_cidr` 私网段（RFC1918 + 链路本地，`LanBypassRules` 三核同一常量）
+→ `direct`（位于用户规则之后；不再用内置 `ip_is_private`）；
 `bypassCn` 生成 geosite-cn → direct、geoip-cn → direct，需要一个**已缓存**的
 `geosite-geolocation-!cn`? 不——直接查 `geosite-cn` 与 `geoip-cn`，未缓存则跳过并警告。
 `route.find_process = true`（VPN 或存在 PACKAGE/UID 规则时），`auto_detect_interface: true`。

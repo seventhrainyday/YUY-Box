@@ -199,6 +199,14 @@ private fun RuleDegradeDialog(
                     ),
                     style = MaterialTheme.typography.bodySmall,
                 )
+                Text(
+                    tr(
+                        "共 ${prompt.items.size} 条规则；默认阻断（点取消、返回键或点外面都不会应用新配置）。",
+                        "${prompt.items.size} rule(s); blocked by default (Cancel, Back or tapping outside applies nothing).",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Spacer(Modifier.height(6.dp))
                 prompt.items.forEach { item ->
                     Text(

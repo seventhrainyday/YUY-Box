@@ -213,7 +213,7 @@
 
 | # | 功能 | 状态 | 说明 |
 |---|---|---|---|
-| E1 | 全局/规则/直连三种模式 | 完成（代码+单测；三内核真机未实测） | **三内核生成器均实现** GLOBAL/RULE/DIRECT 语义与生成期校验；全局不吞规则（有提示、ip_is_private 仍直连）；sing-box 旧真机证据仅有 v1.0.1，Mihomo/Xray 数据面未实测 |
+| E1 | 全局/规则/直连三种模式 | 完成（代码+单测；三内核真机未实测） | **三内核生成器均实现** GLOBAL/RULE/DIRECT 语义与生成期校验；全局不吞规则（有提示）；GLOBAL 仍保留 FakeIP 段 REJECT/block、局域网域名常驻 DIRECT、DNS 劫持等安全/局域网规则，不生成用户规则与 bypassLan/bypassCn（见 E0）；sing-box 旧真机证据仅有 v1.0.1，Mihomo/Xray 数据面未实测 |
 | E2 | 域名/后缀/关键词/正则/IP CIDR/端口/协议/入站 | 部分（按内核） | sing-box 全部支持；Mihomo 无 PROTOCOL 规则、INBOUND 用 IN-TYPE/IN-NAME 近似；Xray PROTOCOL 仅 http/tls/quic/bittorrent、INBOUND=inboundTag、无 invert；不支持项由矩阵 error 明确拒绝；单测覆盖；真机未实测 |
 | E3 | geosite/geoip 规则集 | 完成（代码+golden+官方解析；真机未实测） | **sing-box：本地 `.srs`**，缺失时生成期报错；**Mihomo：生成 `GEOSITE/GEOIP`，使用随 APK 打包的离线 geosite.dat/geoip.dat（geodata-mode:true），不读 `.srs`**；**Xray：生成 `geosite:`/`geoip:`，使用随包离线 geodata，不读 `.srs`**；三核「绕过大陆」均映射为 geosite-cn/geoip-cn 直连，DNS 直线策略一致；见 README 三核语义表；真机未实测 |
 | E4 | 按应用（包名/UID）规则 | 部分（按内核） | sing-box PACKAGE/UID 均支持（旧真机日志确认 `found package name`）；**Mihomo：UID 支持、PACKAGE 用 PROCESS-NAME 近似（矩阵 PARTIAL）**；**Xray：PACKAGE/UID 均不支持（分应用只能走 VpnService 层）**，生成期 error；三内核真机数据面未实测 |
@@ -223,21 +223,22 @@
 
 ### E0. 模式语义矩阵与规则顺序语义（1.0.16 文档化）
 
-> 完整表与说明见 README「模式语义矩阵与规则顺序语义」；以 `fix/1.0.16` 当前生成器为准（只描述生成的配置语义，不代表真机通过）。1.0.16 起三核规则顺序统一，旧行 E1 中“GLOBAL 下 ip_is_private 仍直连”的表述以本表为准：bypassLan/bypassCn 仅在 RULE 模式生成。
+> 完整表与说明见 README「模式语义矩阵与规则顺序语义」；以 `fix/1.0.16` 当前生成器为准（只描述生成的配置语义，不代表真机通过）。1.0.16 起三核规则顺序统一；1.0.16 #8 起 bypassLan 私网段三核共用 `LanBypassRules`（RFC1918 + 链路本地，sing-box 改为显式 `ip_cidr`，不再用内置 `ip_is_private`），bypassLan/bypassCn 仅在 RULE 模式生成。
 
 | 行为 | RULE | GLOBAL | DIRECT |
 |---|---|---|---|
 | 用户路由规则 | 三核生成（按 `sortOrder`） | 三核不生成（warning `RULES_IGNORED_ROUTE_MODE`） | 不生成 |
-| bypassLan | 三核生成（sing-box `ip_is_private`；Mihomo/Xray 私有 IP CIDR） | 不生成 | 不生成 |
+| bypassLan | 三核生成（同一 `LanBypassRules`：RFC1918 `10/8`、`172.16/12`、`192.168/16` + 链路本地 `169.254/16`；IPv6 `fc00::/7`、`fe80::/10`；sing-box 用显式 `ip_cidr`） | 不生成 | 不生成 |
 | bypassCn | 三核生成（Mihomo 离线 geodata；sing-box `rule_set`；Xray geosite/geoip；DNS 侧国内域名→直连 DNS） | 不生成 | 不生成 |
 | DNS | 远程+直连按设置，用户 DNS 规则生效，FakeIP 可选 | 同 RULE | 仅直连 DNS（sing-box 不生成用户 DNS 规则；FakeIP 服务/映射保留） |
 | final | 选中节点/组 | sing-box/Xray：选中节点/组；Mihomo：`mode: rule` + 显式 GLOBAL 组 + `MATCH,GLOBAL` | `direct` |
 
-规则顺序（三核统一，1.0.16）：**FakeIP 段 REJECT / DNS 劫持 → 用户规则（sortOrder）→ bypassLan → bypassCn → final**
+规则顺序（三核统一，1.0.16）：**FakeIP 段 REJECT / DNS 劫持 → 局域网域名常驻 DIRECT → 用户规则（sortOrder）→ bypassLan → bypassCn → final**
 
-- sing-box：`sniff` → `protocol=dns` hijack-dns → FakeIP 段 reject → 用户规则 → bypassLan → bypassCn → `final`
-- Mihomo：FakeIP 段 REJECT → 用户规则 → bypassLan → bypassCn → `MATCH`（DNS 劫持由 `tun.dns-hijack: any:53` + DNS 配置承担）
-- Xray：`inboundTag dns-remote/dns-direct` 路由 → `port 53 → dns` → FakeIP 段 block → 用户规则 → bypassLan → bypassCn → `final`（`network tcp,udp`）
+- sing-box：`sniff` → `protocol=dns` + `ip_is_private=false` hijack-dns → FakeIP 段 reject → 局域网域名常驻 `direct` → 用户规则 → bypassLan（`ip_cidr` 私网段）→ bypassCn → `final`
+- Mihomo：FakeIP 段 REJECT → `DOMAIN-SUFFIX,<lan 后缀>,DIRECT` → 用户规则 → bypassLan → bypassCn → `MATCH`（DNS 劫持由 `tun.dns-hijack: any:53` + DNS 配置承担）
+- Xray：`inboundTag dns-remote/dns-direct` 路由 → `ip 私网段 + port 53 → direct` → `port 53 → dns` → FakeIP 段 block → 局域网域名常驻 `direct` → 用户规则 → bypassLan → bypassCn → `final`（`network tcp,udp`）
+- 局域网域名常驻 DIRECT（`lan`/`local`/`home.arpa`/`internal`/`localhost`）排在用户规则之前，用户规则不能覆盖；bypassLan 排在用户规则之后。详见 README「模式语义矩阵与规则顺序语义」。
 - 限制：Mihomo 内核原生 `mode: global/direct` 会忽略 `rules`（本应用三模式统一 `mode: rule`，直连/全局用 `MATCH,DIRECT`/`MATCH,GLOBAL` 表达）；Mihomo `store-selected: false` 导致 reload/重启后组内手选回到配置首项；真机数据面未验收。
 
 ## F. 按应用代理（两套，界面区分）

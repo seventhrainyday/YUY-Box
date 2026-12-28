@@ -51,12 +51,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
         Protocols.VLESS, Protocols.VMESS, Protocols.TROJAN, Protocols.SHADOWSOCKS,
         Protocols.SOCKS, Protocols.HTTP, Protocols.WIREGUARD, Protocols.HYSTERIA2,
     )
-    private val PRIVATE_IPV4 = listOf(
-        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-        "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
-        "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3",
-    )
-    private val PRIVATE_IPV6 = listOf("::/127", "fc00::/7", "fe80::/10", "ff00::/8")
     private val VMESS_CIPHERS = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb")
     private val SS_METHODS = setOf(
         "none", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
@@ -1073,11 +1067,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
             putJsonArray("inboundTag") { add(JsonPrimitive("dns-direct")) }
         }, outboundTag = "direct", balancerTag = null)
         // hijack-dns 收窄范围：发往局域网路由器/私有 IP 的 53 查询不劫持，直接直连（在 port 53 劫持之前）。
-        // 注意排除 FakeIP 段（198.18.0.0/15、fc00::/7 含 fc00::/18）：它们由更下面的 FakeIP block 规则兜底，
-        // 不能提前被本规则放行直连。
-        val privateDnsBypassIps = PRIVATE_IPV4.filterNot { it == "198.18.0.0/15" } + (
-            if (settings.ipv6Mode != Ipv6Mode.DISABLED) PRIVATE_IPV6.filterNot { it == "fc00::/7" } else emptyList()
-            )
+        // 1.0.16 #8：私网段与 bypassLan 共用 [LanBypassRules]（RFC1918 + 链路本地），本身已不含
+        // FakeIP 段（198.18.0.0/15、fc00::/7 含 fc00::/18），不会提前把假 IP 放行直连。
+        val privateDnsBypassIps = LanBypassRules.ranges(settings.ipv6Mode != Ipv6Mode.DISABLED)
         routeRules += ruleObj({
             putJsonArray("ip") { privateDnsBypassIps.forEach { add(JsonPrimitive(it)) } }
             put("port", "53")
@@ -1133,7 +1125,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 r == OutboundRefs.BLOCK -> "block" to false
                 r == OutboundRefs.DNS -> {
                     // 口径统一：Xray 没有 hijack-dns 规则动作（矩阵 rule.outbound_dns = UNSUPPORTED）
-                    err("UNSUPPORTED_RULE", "$path.outbound", "Xray 不支持规则出站 dns（hijack-dns）", "把该规则改为直连/代理，或改用 DNS 模块配置")
+                    err(EngineCapabilities.CODE_UNSUPPORTED_RULE, "$path.outbound", "Xray 不支持规则出站 dns（hijack-dns）", "把该规则改为直连/代理，或改用 DNS 模块配置")
                     null
                 }
                 r == OutboundRefs.PROXY -> {
@@ -1146,7 +1138,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     val id = OutboundRefs.profileId(r)
                     val tag = profileTags[id]
                     if (tag == null) {
-                        err("MISSING_OUTBOUND", "$path.outbound", "规则引用的节点不存在、已禁用或不可用于 Xray", "重新选择规则出站")
+                        err("ERROR_MISSING_OUTBOUND", "$path.outbound", "规则引用的节点不存在、已禁用或不可用于 Xray", "重新选择规则出站")
                         null
                     } else tag to false
                 }
@@ -1154,16 +1146,16 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     val id = OutboundRefs.groupId(r)
                     val group = groupById[id]
                     if (group == null) {
-                        err("MISSING_OUTBOUND", "$path.outbound", "规则引用的分组不存在", "重新选择规则出站")
+                        err("ERROR_MISSING_OUTBOUND", "$path.outbound", "规则引用的分组不存在", "重新选择规则出站")
                         null
                     } else if (group.type == GroupType.FOLDER) {
-                        err("GROUP_NOT_OUTBOUND", "$path.outbound", "分组「${group.name}」是普通文件夹，不能作为规则出站", "改为选择组/自动测速组或具体节点")
+                        err("ERROR_GROUP_NOT_OUTBOUND", "$path.outbound", "分组「${group.name}」是普通文件夹，不能作为规则出站", "改为选择组/自动测速组或具体节点")
                         null
                     } else if (group.type == GroupType.SELECTOR &&
                         EngineCapabilities.ruleSelectorGroupRef(engine).status == CapabilityStatus.UNSUPPORTED
                     ) {
                         err(
-                            "UNSUPPORTED_GROUP", "$path.outbound",
+                            EngineCapabilities.CODE_UNSUPPORTED_GROUP, "$path.outbound",
                             "规则不能引用选择器分组「${group.name}」：${EngineCapabilities.ruleSelectorGroupRef(engine).detail}",
                             "把规则固定到具体节点，或切换内核",
                         )
@@ -1171,13 +1163,13 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     } else {
                         val tag = groupTags[id]
                         if (tag == null) {
-                            err("MISSING_OUTBOUND", "$path.outbound", "规则引用的分组「${group.name}」没有可用 Xray 出站", "修正分组或选择其他出站")
+                            err("ERROR_MISSING_OUTBOUND", "$path.outbound", "规则引用的分组「${group.name}」没有可用 Xray 出站", "修正分组或选择其他出站")
                             null
                         } else tag to (group.type == GroupType.URL_TEST)
                     }
                 }
                 else -> {
-                    err("MISSING_OUTBOUND", "$path.outbound", "不支持的规则出站「$ref」", "重新选择规则出站")
+                    err("ERROR_MISSING_OUTBOUND", "$path.outbound", "不支持的规则出站「$ref」", "重新选择规则出站")
                     null
                 }
             }
@@ -1203,11 +1195,11 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 val path = "rules[$index]"
                 val values = RuleValues.split(rule.type, rule.value)
                 if (values.isEmpty()) {
-                    err("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
+                    err("ERROR_INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
                     continue
                 }
                 if (rule.invert) {
-                    err("UNSUPPORTED_RULE", "$path.invert", "Xray 路由规则不支持 invert", "改写为等价规则或删除取反")
+                    err(EngineCapabilities.CODE_UNSUPPORTED_RULE, "$path.invert", "Xray 路由规则不支持 invert", "改写为等价规则或删除取反")
                     continue
                 }
                 val ref = resolveRuleRef(rule.outbound, path) ?: continue
@@ -1239,7 +1231,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                         val bad = values.filter { it !in XRAY_INBOUND_TAGS }
                         if (bad.isNotEmpty()) {
                             err(
-                                "INVALID_RULE", "$path.value",
+                                "ERROR_INVALID_RULE", "$path.value",
                                 "Xray 入站规则值不受支持：${bad.joinToString()}",
                                 "可用值：${XRAY_INBOUND_TAGS.joinToString()}",
                             )
@@ -1260,7 +1252,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                             null
                         } else {
                             err(
-                                "UNSUPPORTED_RULE", "$path.type",
+                                EngineCapabilities.CODE_UNSUPPORTED_RULE, "$path.type",
                                 "Xray 无法按应用指定出站：${rule.type} 规则只能把出站设为 direct（翻译为 VpnService disallowed 名单），不能指向代理/分组/节点",
                                 "改用 sing-box / Mihomo，或把该规则出站改为 direct",
                             )
@@ -1273,7 +1265,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
         if (isRule && settings.bypassLan) {
-            val cidrs = PRIVATE_IPV4 + if (settings.ipv6Mode != Ipv6Mode.DISABLED) PRIVATE_IPV6 else emptyList()
+            val cidrs = LanBypassRules.ranges(settings.ipv6Mode != Ipv6Mode.DISABLED)
             routeRules += ruleObj({
                 putJsonArray("ip") { cidrs.forEach { add(JsonPrimitive(it)) } }
             }, outboundTag = "direct", balancerTag = null)

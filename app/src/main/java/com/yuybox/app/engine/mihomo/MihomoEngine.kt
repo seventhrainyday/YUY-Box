@@ -777,6 +777,12 @@ class MihomoEngine internal constructor(
                 "local mixed listener unverified fallback (lanShare wildcard not confirmed)",
                 "port=$port requireWildcard=$requireWildcard path=${result.path} detail=${result.detail}",
             )
+            // 1.0.16 #7：三核统一明确提示「通配监听未校验」（不只写 trace，还要有可见 WARN）。
+            emitPinned(
+                EngineLogLevel.WARN,
+                "本地混合入站监听后验：/proc 不可读，仅回退 127.0.0.1:$port 连接成功，" +
+                    "通配监听未校验（lanShare 要求的 0.0.0.0/:: 未确认，局域网设备可能连不上）",
+            )
         } else {
             EngineTrace.step(
                 "mihomo",

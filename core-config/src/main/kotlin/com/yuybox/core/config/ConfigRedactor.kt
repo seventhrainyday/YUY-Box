@@ -10,7 +10,7 @@ import kotlinx.serialization.json.JsonPrimitive
 /**
  * 脱敏工具：
  * - [redactJson] 用于「配置预览」，保留结构但把凭据替换为 ***；
- * - [redactText] 用于日志/导出文本，覆盖 UUID、分享链接、订阅链接、令牌与长 base64 串。
+ * - [redactText] 用于日志/导出文本，覆盖 UUID、分享链接、订阅链接、Bearer/Basic 凭据、令牌与长 base64 串。
  *
  * 宁可多打码，不可漏凭据。日志出口（含 PersistentLog 落盘/导出）统一调用 [LogRedactor.redact]，
  * 它直接委托 [ConfigRedactor.redactText]——**只有这一份文本脱敏实现**，不要在别处再写一套正则。
@@ -88,6 +88,11 @@ object ConfigRedactor {
         """(?i)\b(?:private[_ -]?key|public[_ -]?key|peer[_ -]?public[_ -]?key|pre[_ -]?shared[_ -]?key|reality[_ -]?(?:private|public)[_ -]?key|short[_ -]?id)\b\s*[:=]\s*([A-Za-z0-9+/=_-]{15,})""",
     )
     private val BEARER_REGEX = Regex("""(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+""")
+    // 1.0.16 #7：Basic 凭据（Base64 的 user:pass）。必须与 BEARER 一样先于键值/冒号规则处理，
+    // 否则 `authorization=Basic <base64>` 会被 KV 规则先吃成 `authorization=*** <base64>` 而漏出真凭据。
+    // 只匹配「基本像 base64 令牌」的串（8 位以上且含数字 / + / =，或大小写混合），
+    // 避免把 "Basic authentication needed" 这类普通英文误伤成 `Basic ***`。
+    private val BASIC_REGEX = Regex("""(?i:\bbasic)\s+([A-Za-z0-9._~+/=-]{8,})""")
     private val LONG_BLOB_REGEX = Regex("""[A-Za-z0-9+/=_-]{64,}""")
 
     // ANSI 控制序列：CSI（SGR 颜色 / 256 色 / 嵌套）、OSC（窗口标题 / 超链接）、
@@ -124,6 +129,13 @@ object ConfigRedactor {
         // 在多行/非冒号形式下也同理。现在先整段把 `Bearer <token>` 换成 `Bearer ***`，后续键值规则
         // 再把 `authorization=...` / `Authorization: ...` 的值打到 `***`，不会残留 token。
         out = BEARER_REGEX.replace(out, "Bearer ***")
+        // 1.0.16 #7：Basic 凭据同样整段替换为 `Basic ***`（裸形式和 `authorization=Basic ...` 都覆盖）。
+        out = BASIC_REGEX.replace(out) { m ->
+            val token = m.groupValues[1]
+            val looksLikeBase64 = token.any { it.isDigit() || it == '+' || it == '/' || it == '=' } ||
+                (token.any { it.isUpperCase() } && token.any { it.isLowerCase() })
+            if (looksLikeBase64) "Basic ***" else m.value
+        }
         out = JSON_KV_REGEX.replace(out) { match ->
             val prefix = match.groupValues[1]
             val quoted = match.value.contains("\"")

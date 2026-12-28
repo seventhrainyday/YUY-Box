@@ -89,6 +89,21 @@ class EngineRestartActivity : Activity() {
             finish()
             return
         }
+        if (RestoreHandoffPolicy.shouldAbortTrampoline(
+                userStopMarker = ProcessRestart.hasUserStopMarker(this),
+                generationCurrent = true,
+            )
+        ) {
+            // 1.0.16 追加审计：用户已停止代理时跳板不得写 ready marker / 发 ACTION_START / 拉 UI 复活连接。
+            requestValid = false
+            ProcessRestart.writeRestoreStatus(this, RestoreHandoffPolicy.failedStatus("user-stop"))
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] restart trampoline aborted by user-stop marker ($via); exiting without restore",
+            )
+            finish()
+            return
+        }
         requestValid = true
         requestToken = incoming
         extraRestore = intent?.getBooleanExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, false) == true
@@ -163,10 +178,16 @@ class EngineRestartActivity : Activity() {
     private fun waitOldProcessThenLaunch(attempt: Int) {
         handler.postDelayed({
             if (oldProcessPhaseDone) return@postDelayed
-            if (!isCurrentGeneration()) {
+            val userStopped = ProcessRestart.hasUserStopMarker(this)
+            val generationCurrent = isCurrentGeneration()
+            if (RestoreHandoffPolicy.shouldAbortTrampoline(userStopped, generationCurrent)) {
+                ProcessRestart.writeRestoreStatus(
+                    this,
+                    RestoreHandoffPolicy.failedStatus(if (userStopped) "user-stop" else "stale-generation"),
+                )
                 PersistentLog.append(
                     "WARN",
-                    "[ENGINE] restart trampoline superseded by a newer engine switch; exiting without launching",
+                    "[ENGINE] restart trampoline aborted by user-stop or newer generation; exiting without launching",
                 )
                 finish()
                 return@postDelayed

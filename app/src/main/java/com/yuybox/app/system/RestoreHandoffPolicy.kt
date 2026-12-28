@@ -76,6 +76,16 @@ object RestoreHandoffPolicy {
         return incomingToken == recordedToken
     }
 
+    /**
+     * 1.0.16 追加审计：跳板在写 ready marker / 发 ACTION_START / 拉 UI 前的最终门控。
+     * 用户主动停止（user-stop marker）或 generation 已失效时必须放弃自动恢复，断开后不得复活连接。
+     */
+    fun shouldAbortTrampoline(userStopMarker: Boolean, generationCurrent: Boolean): Boolean =
+        userStopMarker || !generationCurrent
+
+    /** 服务侧排队 START/RELOAD、后台订阅 reload 的防复活门控：user-stop marker 存在即拒绝启动。 */
+    fun shouldRejectForUserStop(userStopMarker: Boolean): Boolean = userStopMarker
+
     fun encodeRestoreRequest(enabled: Boolean, targetEngine: String?, generation: String? = null): String =
         (if (enabled) "1" else "0") + "\n" + targetEngine.orEmpty().trim() + "\n" + generation.orEmpty().trim() + "\n"
 

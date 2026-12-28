@@ -4,6 +4,7 @@ import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ServiceState
+import com.yuybox.app.system.ProcessRestart
 
 /**
  * 1.0.16 F 线 31：后台数据更新（订阅 / 规则集 / geodata）成功后，按 [BackgroundUpdateReloadPolicy] 决定是否热重载。
@@ -20,6 +21,17 @@ object BackgroundUpdateReload {
      * 构建失败时保持旧连接（返回 false）并写 WARN 日志。
      */
     suspend fun afterDataUpdate(app: YuyBoxApp, source: String, dataChanged: Boolean): Boolean {
+        // 1.0.16 追加审计：用户已主动停止（user-stop marker）时后台订阅/规则集/geodata reload
+        // 不得复活连接（即使 UI 状态仍停在 STARTED/STARTING 的竞态）。
+        if (BackgroundUpdateReloadPolicy.shouldSkipForUserStop(ProcessRestart.hasUserStopMarker(app))) {
+            PersistentLog.append(
+                "INFO",
+                "[BG] $source: user-stop marker present, reload skipped (no resurrection after disconnect)",
+            )
+            return false
+        }
+        // 记录 build 前的 session generation：build 期间用户停止/停止递增了 generation 则放弃本次 reload。
+        val generationBefore = ProcessRestart.readSessionGeneration(app)
         val connected = BackgroundUpdateReloadPolicy.isConnected(ServiceState.status.value)
         val decision = BackgroundUpdateReloadPolicy.decide(dataChanged, connected)
         PersistentLog.append("INFO", BackgroundUpdateReloadPolicy.logMessage(source, decision))
@@ -34,7 +46,17 @@ object BackgroundUpdateReload {
                 false
             }
             is ConnectionManager.BuildOutcome.Success -> {
-                ConnectionManager.startService(app, outcome, reload = true)
+                val userStopped = ProcessRestart.hasUserStopMarker(app)
+                val generationAfter = ProcessRestart.readSessionGeneration(app)
+                if (userStopped || generationAfter != generationBefore) {
+                    PersistentLog.append(
+                        "INFO",
+                        "[BG] $source: abort reload after build (userStop=$userStopped " +
+                            "generation=$generationBefore->$generationAfter); no resurrection",
+                    )
+                    return false
+                }
+                ConnectionManager.startService(app, outcome, reload = true, userInitiated = false)
                 true
             }
         }

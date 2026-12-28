@@ -139,6 +139,26 @@ class PersistentLogCoreTest {
     }
 
     @Test
+    fun exportTextRedactsCredentialsAsSecondPassEvenForLegacyFiles() {
+        // 1.0.16 #7：导出（exportText / 导出文件）做二次脱敏——即使旧日志文件是升级前未脱敏落盘的，
+        // 导出文本也不能把 Bearer / Basic / 键值凭据带出去。
+        val dir = tempDir()
+        val core = PersistentLogCore(dir, maxFiles = 3, maxBytes = 1_000_000, redact = { it })
+        core.start(1, "1.0.16", "test", 1_700_000_000_000)
+        File(dir, "yuybox-20251231-1700000000000-7.log").writeText(
+            "Authorization: Bearer legacy-token-abc123\n" +
+                "Authorization: Basic dXNlcjpwYXNz\n" +
+                "password=legacy-password-value\n" +
+                "ordinary line stays\n",
+        )
+        val exported = core.exportText()
+        assertFalse("导出的 Bearer token 不得泄漏", exported.contains("legacy-token-abc123"))
+        assertFalse("导出的 Basic 凭据不得泄漏", exported.contains("dXNlcjpwYXNz"))
+        assertFalse("导出的键值密码不得泄漏", exported.contains("legacy-password-value"))
+        assertTrue("普通日志内容必须保留", exported.contains("ordinary line stays"))
+    }
+
+    @Test
     fun buffersLinesInMemoryUntilFlushOrBatchThreshold() {
         val dir = tempDir()
         val core = PersistentLogCore(dir, maxFiles = 3, maxBytes = 1_000_000, redact = { it })

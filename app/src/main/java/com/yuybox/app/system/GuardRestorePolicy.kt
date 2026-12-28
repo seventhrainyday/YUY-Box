@@ -20,6 +20,27 @@ object GuardRestorePolicy {
         SKIP_TARGET_MISMATCH,
     }
 
+    /** 看门狗 gate 不通过时的有限重排动作：重排有上限，耗尽后保持阻断但不再无限唤醒。 */
+    enum class WatchdogGateAction { RETRY_LATER, GIVE_UP_KEEP_BLOCKING }
+
+    const val WATCHDOG_GATE_MAX_RESCHEDULES = 5
+
+    fun blockedReasonForGate(gate: WatchdogGate): String =
+        "watchdog-gate:" + gate.name.lowercase()
+
+    /**
+     * gate 不通过时的重排策略：
+     * - 用户主动停止：立即停止自动重排（绝不复活连接），保持阻断并通知用户；
+     * - 其它不匹配（禁用/代次/目标）：最多重排 [WATCHDOG_GATE_MAX_RESCHEDULES] 次，之后放弃自动重排，
+     *   保持阻断并持续通知，避免无限黑洞/无限唤醒。
+     */
+    fun watchdogGateAction(gate: WatchdogGate, gateFailures: Int): WatchdogGateAction = when {
+        gate == WatchdogGate.ALLOW_RETRY -> WatchdogGateAction.RETRY_LATER
+        gate == WatchdogGate.SKIP_USER_STOP -> WatchdogGateAction.GIVE_UP_KEEP_BLOCKING
+        gateFailures >= WATCHDOG_GATE_MAX_RESCHEDULES -> WatchdogGateAction.GIVE_UP_KEEP_BLOCKING
+        else -> WatchdogGateAction.RETRY_LATER
+    }
+
     fun watchdogGate(
         restoreRequestText: String?,
         trampolineGeneration: String?,
@@ -51,14 +72,18 @@ object GuardRestorePolicy {
     }
 
     /** abort 后只阻断不自动恢复：restore-request 必须写回 enabled=false（旧请求立即失效）。 */
-    fun abortWritesRestoreRequest(targetEngine: String?): String =
-        RestoreHandoffPolicy.encodeRestoreRequest(enabled = false, targetEngine = targetEngine)
+    fun abortWritesRestoreRequest(targetEngine: String?, generation: String? = null): String =
+        RestoreHandoffPolicy.encodeRestoreRequest(enabled = false, targetEngine = targetEngine, generation = generation)
 
     /** 26：abort 使旧 generation 失效（停止/失败后旧请求不得再自动恢复）。 */
     fun abortedGeneration(current: String?): String = "${current.orEmpty()}-aborted-${System.nanoTime()}"
 
     enum class GuardStopReason {
         NEW_TUN_ESTABLISHED,
+        /** 仅代理模式没有系统 TUN：会话已健康启动后必须停掉残留守卫，否则会形成永久黑洞。 */
+        PROXY_SESSION_STARTED,
+        /** 代理模式切核前：没有系统 TUN 会替换守卫，必须先释放守卫，否则新代理内核无法联网（黑洞残留）。 */
+        PROXY_MODE_SWITCH,
         USER_STOP,
         CLEANUP,
     }
@@ -70,8 +95,40 @@ object GuardRestorePolicy {
             GuardStopReason.USER_STOP -> GuardStopDecision.ALLOW
             GuardStopReason.NEW_TUN_ESTABLISHED ->
                 if (generationValid && newTunEstablished) GuardStopDecision.ALLOW else GuardStopDecision.DENY
+            GuardStopReason.PROXY_SESSION_STARTED ->
+                if (generationValid) GuardStopDecision.ALLOW else GuardStopDecision.DENY
+            GuardStopReason.PROXY_MODE_SWITCH -> GuardStopDecision.ALLOW
             GuardStopReason.CLEANUP -> GuardStopDecision.DENY
         }
+
+    /**
+     * 1.0.16 追加审计：会话成功建立后停守卫的判定。
+     * - VPN 模式：必须 generation 有效且本服务新 TUN 已确认建立；
+     * - 代理模式：没有系统 TUN，只要 generation 有效即可停止残留守卫（不得留黑洞）。
+     */
+    fun decideStopAfterSessionEstablished(
+        vpnMode: Boolean,
+        generationValid: Boolean,
+        newTunEstablished: Boolean,
+    ): GuardStopDecision =
+        if (vpnMode) {
+            decideStop(GuardStopReason.NEW_TUN_ESTABLISHED, generationValid, newTunEstablished)
+        } else {
+            decideStop(GuardStopReason.PROXY_SESSION_STARTED, generationValid, newTunEstablished = false)
+        }
+
+    /**
+     * 守护停用时的 generation 有效性判定：0/负数无效；有持久化代次时必须不早于持久化值
+     * （停止已递增后的旧 token 拒绝，防止用过期代次停掉守卫）。
+     */
+    fun sessionGenerationValidForGuardStop(generation: Long, persistedGeneration: Long?): Boolean =
+        generation > 0L && (persistedGeneration == null || persistedGeneration <= 0L || generation >= persistedGeneration)
+
+    fun guardStopDeniedReason(
+        reason: GuardStopReason,
+        generationValid: Boolean,
+        newTunEstablished: Boolean,
+    ): String = "guard-stop-denied:${reason.name.lowercase()}:generationValid=$generationValid,newTunEstablished=$newTunEstablished"
 
     /** 守卫 marker 写失败的明确 blocked 状态（给重试/停止入口，不静默当作正常）. */
     data class BlockedState(

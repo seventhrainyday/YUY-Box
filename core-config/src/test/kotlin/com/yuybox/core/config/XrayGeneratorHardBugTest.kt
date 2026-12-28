@@ -85,7 +85,7 @@ class XrayGeneratorHardBugTest {
             selected = vless.id,
         )
         val errors = failure(bad).errors
-        assertTrue("未知 INBOUND 值必须报错：$errors", errors.any { it.code == "INVALID_RULE" && it.path == "rules[0].value" })
+        assertTrue("未知 INBOUND 值必须报错：$errors", errors.any { it.code == "ERROR_INVALID_RULE" && it.path == "rules[0].value" })
 
         val ok = EngineFixtures.request(
             profiles = listOf(vless),

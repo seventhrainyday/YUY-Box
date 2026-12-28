@@ -51,6 +51,16 @@ class RestoreHandoffPolicyTest {
     }
 
     @Test
+    fun userStopOrStaleGenerationAbortsTrampolineAndBlocksResurrection() {
+        assertTrue(RestoreHandoffPolicy.shouldAbortTrampoline(userStopMarker = true, generationCurrent = true))
+        assertTrue(RestoreHandoffPolicy.shouldAbortTrampoline(userStopMarker = true, generationCurrent = false))
+        assertTrue(RestoreHandoffPolicy.shouldAbortTrampoline(userStopMarker = false, generationCurrent = false))
+        assertFalse(RestoreHandoffPolicy.shouldAbortTrampoline(userStopMarker = false, generationCurrent = true))
+        assertTrue(RestoreHandoffPolicy.shouldRejectForUserStop(true))
+        assertFalse(RestoreHandoffPolicy.shouldRejectForUserStop(false))
+    }
+
+    @Test
     fun terminalAndFailedStatusRecognition() {
         assertTrue(RestoreHandoffPolicy.isTerminalStatus(RestoreHandoffPolicy.STATUS_STARTED))
         assertTrue(RestoreHandoffPolicy.isTerminalStatus(RestoreHandoffPolicy.failedStatus("no-tun")))

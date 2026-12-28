@@ -290,8 +290,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // 状态收集 lambda（status STOPPED），若此处尚未初始化，`lastReloadHash = null` 会通过 setter
     // 访问未初始化的 reloadHashes 导致启动 NPE（v1.0.2 闪退根因）。
     private val reloadHashes = ReloadHashTracker()
-    /** 用户选择「跳过不支持的规则（本次）」的规则 id；规则被编辑/增删/启停后清空重算。 */
-    private var skippedRuleIds: Set<String> = emptySet()
+    /**
+     * 用户选择「跳过不支持的规则（本次）」的规则 id；进程内会话态（见 ConnectionManager.sessionSkippedRuleIds），
+     * 服务侧自动重载沿用同一集合；断开/重连/切核/规则被编辑增删启停后清空重算（RuleSkipState）。
+     */
+    private var skippedRuleIds: Set<String>
+        get() = ConnectionManager.sessionSkippedRuleIds
+        set(value) {
+            ConnectionManager.setSessionSkippedRuleIds(value)
+        }
 
     private val _vpnConsent = Channel<Intent>(Channel.BUFFERED)
     val vpnConsentRequests: Flow<Intent> = _vpnConsent.receiveAsFlow()
@@ -331,9 +338,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (com.yuybox.app.service.GuardVpnService.isBlocking(app) &&
                 ServiceState.status.value == ConnectionStatus.STOPPED
             ) {
+                val blockedReason = com.yuybox.app.service.GuardVpnService.blockedReason(app)
+                val reasonSuffix = blockedReason?.takeIf { it.isNotBlank() }?.let { "（原因：$it）" }.orEmpty()
                 ServiceState.status.value = ConnectionStatus.FAILED
-                ServiceState.error.value = "上次内核切换未完成，网络已被守卫 VPN 阻断以防直连；请重试连接或点击断开以恢复直连。"
-                PersistentLog.append("WARN", "[ENGINE] delayed startup check: guard VPN still blocking with no active service; UI set FAILED/blocked")
+                ServiceState.error.value =
+                    "上次内核切换未完成，网络已被守卫 VPN 阻断以防直连$reasonSuffix；请重试连接或点击断开以恢复直连。"
+                PersistentLog.append(
+                    "WARN",
+                    "[ENGINE] delayed startup check: guard VPN still blocking with no active service; " +
+                        "UI set FAILED/blocked blockedReason=${blockedReason ?: "none"}",
+                )
             }
         }
         viewModelScope.launch {
@@ -385,6 +399,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     userWantsConnected = false
                     lastReloadHash = null
                     reloadHashes.clearCandidate()
+                    // 服务侧断开/失败（含通知栏/系统停止）同样结束「本次连接」：清空仅本次跳过。
+                    clearRuleSkips(RuleSkipState.Reason.DISCONNECT)
                     // 失败/阻断/停止都必须退出 busy，绝不能永久转圈；错误通过 serviceError/actionError 显示。
                     _ui.update { it.copy(busy = false, pendingRestartNotice = null) }
                 }
@@ -574,13 +590,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connect() {
         if (ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING) return
+        // 用户重新发起连接：上一次「仅本次跳过」不再适用，必须清空（不能沿用内存里的跳过集合静默跳过）。
+        clearRuleSkips(RuleSkipState.Reason.RECONNECT)
+        connectInternal()
+    }
+
+    /** 真正发起连接；「三选一 · 仅本次跳过」重试走这里（保留本次 skippedRuleIds）。 */
+    private fun connectInternal() {
         maybeRequestNotificationPermission()
         connectionJob?.cancel()
         userWantsConnected = true
+        // 1.0.16 追加审计：用户显式点击连接，允许清除上次 user-stop 标记后新开会话。
+        runCatching { com.yuybox.app.system.ProcessRestart.clearUserStopMarker(app) }
         connectionJob = viewModelScope.launch {
             connectionMutex.withLock {
                 _ui.update { it.copy(busy = true, actionError = null, configErrors = emptyList()) }
-                val outcome = ConnectionManager.build(app, skippedRuleIds = skippedRuleIds)
+                val outcome = ConnectionManager.build(app)
                 if (!userWantsConnected) {
                     _ui.update { it.copy(busy = false) }
                     return@withLock
@@ -713,6 +738,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         userWantsConnected = false
         connectionJob?.cancel()
         pendingOutcome = null
+        // 断开即结束「本次连接」：「仅本次跳过」必须清除，下次连接重新提示。
+        clearRuleSkips(RuleSkipState.Reason.DISCONNECT)
         ConnectionManager.stopService(app)
         _ui.update { it.copy(busy = false, pendingRestartNotice = null) }
     }
@@ -742,7 +769,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             connectionMutex.withLock {
                 val current = ServiceState.status.value
                 if (current != ConnectionStatus.STARTED && current != ConnectionStatus.STARTING) return@withLock
-                when (val outcome = ConnectionManager.build(app, skippedRuleIds = skippedRuleIds)) {
+                if (com.yuybox.app.system.ProcessRestart.hasUserStopMarker(app)) {
+                    // 1.0.16 追加审计：断开后排队/延迟的 UI reload 不得复活连接。
+                    com.yuybox.app.logging.PersistentLog.append(
+                        "INFO",
+                        "[ENGINE] reload skipped: user-stop marker present (no resurrection after disconnect)",
+                    )
+                    return@withLock
+                }
+                when (val outcome = ConnectionManager.build(app)) {
                     is ConnectionManager.BuildOutcome.Failure -> {
                         lastReloadHash = null
                         reloadHashes.clearCandidate()
@@ -852,6 +887,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val settings = settingsRepository.current()
             settingsRepository.update { it.copy(selectedProfileId = id) }
+            // 换选中目标可能通过节点 engineOverride 切内核：清空「仅本次跳过」，新目标重新走完整校验/提示。
+            clearRuleSkips(RuleSkipState.Reason.SELECTION_CHANGED)
             if (chainGroup != null) {
                 note("已设为当前链路：${chainGroup.name}")
                 reloadIfConnected()
@@ -935,6 +972,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (ownerGroupId != null && repository.snapshotGroups().none { it.id == ownerGroupId }) {
                 fail("所属分组不存在，请重新选择分组或设为未分组")
                 return@launch
+            }
+            if (existing != null && existing.engineOverride != profile.engineOverride) {
+                // 节点内核覆盖改变 = 切核：清空「仅本次跳过」，重新校验并提示。
+                clearRuleSkips(RuleSkipState.Reason.ENGINE_SWITCH)
             }
             if (existing == null) {
                 val id = UUID.randomUUID().toString()
@@ -1179,12 +1220,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ======================= 路由规则 =======================
     /** 把 build 失败归类为「不支持规则」降级候选；含其它阻断错误时返回 null（不提供降级）。 */
     private suspend fun ruleDegradeItems(errors: List<ConfigMessage>): List<RuleDegradePolicy.Item>? =
-        RuleDegradePolicy.candidates(errors, repository.snapshotRules())
+        // 传入与 build 相同口径的 skippedRuleIds：按规则 id 过滤后再按 rules[N] 下标映射（跳过按 id 不按下标）。
+        RuleDegradePolicy.candidates(errors, repository.snapshotRules(), skippedRuleIds)
+
+    /** 清空「仅本次跳过」的规则 id（并收起可能残留的降级弹窗）；每次清除都记日志便于核对。 */
+    private fun clearRuleSkips(reason: RuleSkipState.Reason) {
+        val hadSkips = skippedRuleIds.isNotEmpty()
+        val hadPrompt = _ui.value.ruleDegradePrompt != null
+        if (!hadSkips && !hadPrompt) return
+        if (hadSkips) {
+            com.yuybox.app.logging.PersistentLog.append(
+                "INFO",
+                "[RULE] clear skip-once rule ids (${reason.name.lowercase()}): count=${skippedRuleIds.size} ids=${skippedRuleIds.joinToString()}",
+            )
+        }
+        skippedRuleIds = RuleSkipState.after(reason, skippedRuleIds)
+        _ui.update { it.copy(ruleDegradePrompt = null) }
+    }
 
     /** 三选一 · 跳过不支持的规则（仅本次，不落库）：把规则 id 排除出本次 build 后重试。 */
     fun skipUnsupportedRulesOnce() {
         val prompt = _ui.value.ruleDegradePrompt ?: return
-        skippedRuleIds = skippedRuleIds + prompt.items.map { it.ruleId }
+        skippedRuleIds = RuleSkipState.add(skippedRuleIds, prompt.items.map { it.ruleId })
         _ui.update {
             it.copy(
                 ruleDegradePrompt = null,
@@ -1201,7 +1258,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val ids = prompt.items.map { it.ruleId }.toSet()
             val rules = repository.snapshotRules().filter { it.id in ids }
             rules.forEach { repository.saveRule(it.copy(enabled = false)) }
-            skippedRuleIds = skippedRuleIds - ids
+            skippedRuleIds = RuleSkipState.remove(skippedRuleIds, ids)
             _ui.update { it.copy(ruleDegradePrompt = null) }
             note("已自动禁用 ${rules.size} 条当前内核不支持的规则")
             retryAfterRuleDegrade(prompt.retryConnect)
@@ -1216,7 +1273,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun retryAfterRuleDegrade(fromConnect: Boolean) {
-        if (fromConnect) connect() else reloadIfConnected()
+        // 重试保留本次 skippedRuleIds；不能走 public connect()（那会按「重连」清空跳过集）。
+        if (fromConnect) connectInternal() else reloadIfConnected()
     }
 
     /**
@@ -1248,7 +1306,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveRule(rule: RouteRule) {
         viewModelScope.launch {
-            skippedRuleIds = emptySet()
+            clearRuleSkips(RuleSkipState.Reason.RULE_CHANGED)
             // 保存前引用校验：节点/分组出站必须存在；未知出站拒绝保存（避免生成期悬空）。
             val ref = rule.outbound.trim()
             when {
@@ -1292,7 +1350,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteRule(id: String) {
         viewModelScope.launch {
-            skippedRuleIds = emptySet()
+            clearRuleSkips(RuleSkipState.Reason.RULE_CHANGED)
             repository.deleteRules(setOf(id))
             reloadIfConnected()
         }
@@ -1300,7 +1358,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setRuleEnabled(rule: RouteRule, enabled: Boolean) {
         viewModelScope.launch {
-            skippedRuleIds = emptySet()
+            clearRuleSkips(RuleSkipState.Reason.RULE_CHANGED)
             repository.saveRule(rule.copy(enabled = enabled))
             reloadIfConnected()
         }
@@ -1308,7 +1366,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun moveRule(id: String, up: Boolean) {
         viewModelScope.launch {
-            skippedRuleIds = emptySet()
+            clearRuleSkips(RuleSkipState.Reason.RULE_CHANGED)
             val ordered = repository.snapshotRules().sortedWith(compareBy({ it.sortOrder }, { it.id })).toMutableList()
             val index = ordered.indexOfFirst { it.id == id }
             if (index < 0) return@launch
@@ -1324,6 +1382,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** 拖拽排序：order 为完整规则 id 顺序（payload 与索引列一起写回）。 */
     fun reorderRules(orderedIds: List<String>) {
         viewModelScope.launch {
+            clearRuleSkips(RuleSkipState.Reason.RULE_CHANGED)
             repository.reorderRules(orderedIds)
             reloadIfConnected()
         }
@@ -1376,6 +1435,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 24：transform 在 DataStore edit 内对最新值执行并返回 (before, after)；
             // 禁止先 current() 再整对象写回（并发连改/通知切模式/健康检查会互相覆盖回滚）。
             val (before, after) = settingsRepository.update { transform(it) }
+            if (before.defaultEngine != after.defaultEngine || before.selectedProfileId != after.selectedProfileId) {
+                // 切内核 / 换选中目标：之前按旧内核计算的「仅本次跳过」必须清空（下次连接重新提示）。
+                clearRuleSkips(RuleSkipState.Reason.ENGINE_SWITCH)
+            }
             if (before.subscriptionAutoUpdate != after.subscriptionAutoUpdate ||
                 before.subscriptionIntervalHours != after.subscriptionIntervalHours
             ) {
