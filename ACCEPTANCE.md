@@ -14,14 +14,14 @@
 >
 > **状态取值**：`未实测`（默认） / `通过` / `部分` / `失败` / `环境限制`
 >
-> **当前结论（2026-12-28，1.0.15）**：1.0.15 新增节点健康检查/故障转移、IPv6 AUTO 跟随、应用内检查更新、geodata 12h 更新/APK 去 geodata、节点拖拽排序、订阅失败通知/经代理更新、路由规则应用选择器；干净 clone 单测 772、lint 通过、签名构建/验签通过。**1.0.15 全部真机项与覆盖安装 1.0.14→1.0.15 仍保持 `待用户真机验收`**（3.17）。
+> **当前结论（2026-12-28，1.0.15）**：1.0.15 新增节点健康检查/故障转移、IPv6 AUTO 跟随、应用内检查更新、geodata 12h 更新/APK 去 geodata、节点拖拽排序、订阅失败通知/经代理更新、路由规则应用选择器，以及第三轮 pre-tag 修复（订阅脱敏顺序、geodata marker 分类/自愈、Mihomo LocalListenProbe、failover 冷却/通知重试、TCP 测速 fd 泄漏、归因 span/代次、脱敏脚本+CI）；最终干净 clone（commit `4467f73`）单测 830（0 failures / 0 errors / 1 skipped）、`BUILD SUCCESSFUL in 41m 42s`（105 tasks，含 lint）、签名构建/验签通过、官方解析 13 PASS/1 FAIL、Go 测试 ok 0.235s、evidence 脱敏 OK。**状态：待合并 main / 待打 tag v1.0.15（尚未合并、未打 tag、未发 Release）**；**1.0.15 全部真机项与覆盖安装 1.0.14→1.0.15 仍保持 `待用户真机验收`**（3.17）。
 
 ## 1. 基线、构建与运行入口
 
 | 项目 | 值 / 命令 |
 |---|---|
 | 钉版内核 | sing-box `1.14.11`、Mihomo `v1.19.0`、Xray `v26.9.30` |
-| 当前工作树 | 分支 `fix/1.0.15`；干净 clone 验证代码 commit `4d78b867c22e131920d36aee2e5365d9fc6bf0ad`（其后仅文档提交，HEAD 以 `git log` 为准）；构建/测试只在开发主机 `yuybox-dev` 容器执行，手机 proot 不构建；**干净 clone 已运行全量 Gradle 单测/构建（见 1.1）** |
+| 当前工作树 | 分支 `fix/1.0.15`；最终干净 clone 验证代码 commit `4467f734bbc0788ef284d1197efc563586a489dc`（HEAD=4467f73；其后仅文档提交，HEAD 以 `git log` 为准）；构建/测试只在开发主机 `yuybox-dev` 容器执行，手机 proot 不构建；**干净 clone 已运行全量 Gradle 单测/构建（见 1.1）**；**待合并 main / 待打 tag v1.0.15** |
 | 单元测试（全量） | `./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest` |
 | Debug 构建 | `./gradlew :app:assembleDebug` |
 | 三内核 golden 测试 | `./gradlew :core-config:test --tests '*EngineGoldenTest*' --tests '*EngineSelectionTest*'` |
@@ -40,13 +40,13 @@
 | 验证项 | 结果 | 边界 |
 |---|---|---|
 | A/B/C/D/E/F/H 合并 | 历史（1.0.7 前）已合入 main；Mihomo/Xray 生成器、三内核引擎、矩阵校验、打包/CI 已合并；1.0.8 修复在本分支 | 不代表真机数据面 |
-| 单元测试 + Debug 构建 | **1.0.15 干净 clone（commit `4d78b86`，含 `:app:lintDebug`）全量单测 772 项通过**（core-link 104 / core-config 177 含 1 个门控 skip / core-backup 50 / app 441；0 failures/errors）；日志 `evidence/2026-12-27/clean-clone-test-build-1015.log`；Go 测试 `mihomo-go-test-1015.log` | 仅证明代码/单测/lint/编译；不代表真机 |
+| 单元测试 + Debug 构建 | **1.0.15 最终干净 clone（commit `4467f73`，含 `:app:lintDebug`）全量单测 830 项**（core-link 104 / core-config 177 含 1 个门控 skip / core-backup 50 / app 499；0 failures / 0 errors / 1 skipped）；`BUILD SUCCESSFUL in 41m 42s`（105 tasks）；日志 `evidence/2026-12-27/clean-clone-test-build-1015.log`（最终 HEAD 日志）、`clean-clone-post-1015.txt`；Go 测试 `mihomo-go-test-1015.log`（ok 0.235s）；evidence 脱敏 OK；旧的 `4d78b86/772/5de1ece3…` 证据已改名 `superseded-4d78b86-*` 并作废（仅留档不引用） | 仅证明代码/单测/lint/编译；不代表真机 |
 | 1.0.8 历史干净 clone | 1.0.8 commit d97c43a：全量单测 526 项（104/173 含 1 skip/50/199）；日志 `clean-clone-test-build-108.log` | 历史证据；1.0.9 为 540、1.0.10 为 545 |
 | 三内核 golden | **1.0.9 已在干净 clone（commit aca2d9f）重跑并通过**（1.0.8 commit d97c43a 亦已重跑）：已生成 `golden/singbox/chain-two-hop.json`、`golden/mihomo/chain-two-hop.yaml`、`golden/mihomo/clash-import-ruleset.yaml`、`golden/xray/chain-two-hop.json`、`golden/xray/xhttp-vless-encryption.json`、`golden/xray/fakeip-dns.json`、`golden/{singbox,mihomo,xray}/bypass-cn.*`、`golden/mihomo/global-mode.yaml`；`EngineGoldenTest` 与 `ConfigGeneratorTest.golden*` 在干净 clone 通过；1.0.9 官方解析见下 | 配置结构/golden 证据，不是连通性；1.0.8/1.0.9 均已重新 golden/官方解析（13 PASS/1 FAIL，唯一 FAIL 为旧 multi-protocol 缺 cronet） |
 | 三 ABI 内核 AAR | **历史构建（1.0.6/1.0.7）**：`libbox.aar` 85,780,246 bytes；`libmihomo.aar` 41,172,108 bytes（SHA256 `6cd6b8c727110c80e1ec238763506564875205fd0fc61f30f6a8b5bfaf8cb915`；三 ABI `.so` 40,000,360 / 37,486,852 / 42,734,952 bytes，1.0.6 TUN fd dup 修复后重建）；`libxray.aar` 37,992,987 bytes（SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三 ABI `.so` 35,873,200 / 34,720,576 / 38,287,376 bytes） | 历史构建证据；不证明运行可用；**1.0.8 沿用既有三内核 AAR（未重新构建）** |
 | Debug 分包 APK | **历史构建（1.0.6/1.0.7）**：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so` | 历史构建/打包证据；未安装真机；**1.0.8 未单独构建 Debug APK，1.0.8 签名 Release 见本表下一行** |
-| 签名 Release 分包 APK | **当前 1.0.15 / versionCode 10015（干净 clone commit `4d78b86` 重建）**：arm64 56,912,597 bytes（`5de1ece30c4f825a0c9b5214eb103b75afde9392b0e0884fa40b3d64576a98bc`）、armv7 57,738,867（`96a4df556ddb502bd3339b67646e57d663214eaec72dc8bfb01463d65401a108`）、x86_64 60,890,638（`ea6e6733ff2c058f83e02923cc03210dfda3565f451f6e36fac399237c831007`）；不含 geodata（首启下载）；apksigner v2 通过；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.15-arm64-v8a-release.apk` | **<45MB 未达（56.9MB，三内核 .so 158MB）；未真机安装，覆盖安装 1.0.14→1.0.15 未验证** |
-| 官方二进制配置解析（开发容器，非真机） | **1.0.15 已在干净 clone 重跑**：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；`sing-box check` 对 `chain-two-hop.json`、`bypass-cn.json`、`vless-reality-rule.json` 等通过；`xray run -test` 对 `chain-two-hop.json`、`xhttp-vless-encryption.json`、`fakeip-dns.json`、`bypass-cn.json` 均 `Configuration OK`；Mihomo 4 个 golden 均 `test is successful`；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境问题）。报告 `evidence/2026-12-27/kernel-config-validate-1.0.15.txt`，原始日志 `clean-clone-test-build-1015.log`；1.0.8~1.0.14 报告保留 | 配置能被官方二进制解析；**不是连通性/真机通过**；1.0.8~1.0.15 均已重跑 |
+| 签名 Release 分包 APK | **当前 1.0.15 / versionCode 10015（最终干净 clone commit `4467f73` 重建）**：arm64 56,937,929 bytes（`7fa246fdb499f666c0b25e94cd1245c6b77a79844d6863d6dbefacc0bda2f7ed`）、armv7 57,764,203（`5323c0b699c870857fdb95b28021eacb36a6732ae0459913bf30b722ccbb86ee`）、x86_64 60,915,970（`f6a2c8c75b84a4b85961fa1b13b02c931cb2dd751b19634e05b31d8d9cca55dc`）；不含 geodata（首启下载）；apksigner v2 通过（证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`）；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.15-arm64-v8a-release.apk`；体积清单 `evidence/2026-12-27/apk-size-manifest-1015.txt` | **<45MB 未达（56.9MB，三内核 .so 158MB）；未真机安装，覆盖安装 1.0.14→1.0.15 未验证；待合并 main / 待打 tag v1.0.15** |
+| 官方二进制配置解析（开发容器，非真机） | **1.0.15 已在最终干净 clone（commit `4467f73`）重跑**：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；`sing-box check` 对 `chain-two-hop.json`、`bypass-cn.json`、`vless-reality-rule.json` 等通过；`xray run -test` 对 `chain-two-hop.json`、`xhttp-vless-encryption.json`、`fakeip-dns.json`、`bypass-cn.json` 均 `Configuration OK`；Mihomo 4 个 golden 均 `test is successful`；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境问题）。报告 `evidence/2026-12-27/kernel-config-validate-1.0.15.txt`，原始日志 `clean-clone-test-build-1015.log`；1.0.8~1.0.14 报告保留 | 配置能被官方二进制解析；**不是连通性/真机通过**；1.0.8~1.0.15 均已重跑 |
 | 真机数据面 | **未执行** | 阻塞原因见第 5 节；下表所有真机条目保持 `未实测` |
 
 ## 2. 证据要求（所有条目通用）
@@ -422,15 +422,20 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 
 ### 3.17 1.0.15 用户真机验收清单（全部 `待用户真机验收`，不得写成通过）
 
+> **本节不是通过记录**。1.0.15 当前状态：**待合并 main / 待打 tag v1.0.15**（尚未合并、未打 tag、未发 Release）；干净 clone 最终验证（commit `4467f73`）单测 830、构建成功、签名/验签通过，但**没有任何 1.0.15 真机通过证据**。`mcp__phone__android_shell` disabled，无法自动覆盖安装。
+
 | item-id | 项目 | 步骤/期望（日志关键字） | 状态 |
 |---|---|---|---|
-| HL-1015 | 节点健康检查/故障转移 | 连接单节点（SELECTOR/未分组）→关闭节点端口→等 3 次探活（间隔设 15s）→自动切最低延迟节点+通知；日志 `[health]`/`node health` 含失败计数/新节点；`URL_TEST`/`CHAIN` 不接管 | 待用户真机验收 |
+| HL-1015 | 节点健康检查/故障转移 | 连接单节点（SELECTOR/未分组）→关闭节点端口→等 3 次探活（间隔设 15s）→自动切最低延迟节点+通知；日志 `[health]`/`node health` 含失败计数/新节点；`URL_TEST`/`CHAIN` 不接管；切换失败进入冷却并弹出冷却期通知（限频 60s，不刷屏） | 待用户真机验收 |
+| HL-1015-COOL | 故障转移冷却/回滚通知/通知重试 | 连续制造切换失败：进入冷却、冷却期通知只出现一次（60s 限频）；SELECTOR 落盘/回滚失败按真实状态通知（`rollbackUnavailable`/`previousTag`，不假报切成功）；健康通知 `postHealthAlert` 失败重试 1 次并 WARN；通知不误报新节点 | 待用户真机验收 |
+| LS-1015 | lanShare reload 不误回滚（Mihomo LocalListenProbe） | 运行中同端口切 lanShare false↔true：`/proc/net/tcp(6)` 通配 LISTEN + 属主 uid/inode 命中自身监听，不误判占用、不误回滚；`/proc` 不可读时回退 loopback connect 兜底仍不误回滚；UDP listener 仅 trace 不参与判定 | 待用户真机验收 |
+| LG-1015 | 订阅脱敏顺序 | 订阅含 `Authorization: Bearer/Basic`、裸 Bearer/Basic、非 http scheme（`vless://uuid@host?...`）与 http(s) 链接：日志/导出/通知只留 `scheme://host` 或整段 `***`，无 uuid/凭据残留 | 待用户真机验收 |
 | IP6-1015 | IPv6 AUTO 跟随 | AUTO 模式切 Wi-Fi/移动网络 IPv6 能力变化→自动重建 TUN；日志 `IPV6_AUTO_FOLLOW`/reload 结果；失败旧会话保留并报错；非 AUTO 不重建 | 待用户真机验收 |
 | UP-1015 | App 检查更新 | 低版本包提示发现 1.0.15 并显示更新日志/下载按钮；当前版不提示；断开网络手动检查显示失败原因、自动检查静默 | 待用户真机验收 |
-| GD-1015 | geodata 更新/首启下载 | 全新安装无 geodata 首启 Mihomo/Xray 自动下载或离线明确提示 fail-closed；设置显示日期/手动更新；模拟失败旧数据保留；12h Worker；APK 实测 56.9MB | 待用户真机验收 |
+| GD-1015 | geodata 更新/首启下载 | 全新安装无 geodata 首启 Mihomo/Xray 自动下载或离线明确提示 fail-closed；设置显示日期/手动更新；模拟失败旧数据保留；12h Worker；APK 实测 56.9MB；未知 marker 可分类/自愈，已知 marker 损坏仍 fail-closed | 待用户真机验收 |
 | SR-1015 | 节点拖拽/应用选择器 | 手动排序长按拖拽松手落盘重启保持；规则选 PACKAGE/UID 从应用列表勾选保存；连接后该应用命中日志 `found package name`/`match`；VPN 分应用搜索多选/清除 | 待用户真机验收 |
 | SB-1015 | 订阅失败通知/经代理 | 断网更新失败通知+点击进订阅页+旧节点保留；设置经代理更新需连接+本地入站，关闭时明确失败不回退直连；日志标注 direct/proxy | 待用户真机验收 |
-| UP2-1015 | 1.0.14→1.0.15 覆盖安装 | 同签名覆盖安装 v1.0.15，数据/节点/设置/累计流量保留、可连接；已有 geodata 仍可用 | 待用户真机验收 |
+| UP2-1015 | 1.0.14→1.0.15 覆盖安装 | 同签名覆盖安装 v1.0.15，数据/节点/设置/累计流量保留、可连接；已有 geodata 仍可用（1.0.15 待合并 main / 待打 tag，合并打 tag 后才可下载 Release 包） | 待用户真机验收 |
 
 ## 4. 补充验证（不能替代真机实测）
 
@@ -494,7 +499,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 - APK 清单：`scripts/acceptance/apk-inventory.sh <apk>`（缺失 aapt2/apksigner/unzip 时对应字段输出 SKIP）；
 - 日志计数辅助：`scripts/acceptance/log-evidence-summary.sh <log.txt>`（仅人工核对辅助，不判定通过）；
 - 配置外部解析：`scripts/validate-kernel-configs.sh`（退出码 0=全部 PASS；1=FAIL；2=无可校验项/存在 SKIP；用法见脚本头部）；
-  当前结果（开发容器）见第 4 节，**报告文件待归档**；
+  当前结果（开发容器）见第 4 节；1.0.15 报告已归档 `evidence/2026-12-27/kernel-config-validate-1.0.15.txt`（13 PASS / 1 FAIL），1.0.8~1.0.14 报告保留；
 - 已有构建证据位置：1.1 表与主线构建日志；APK 事实清单可用 `apk-inventory.sh` 复核体积/ABI/SHA-256/签名。
 
 ## 7. 更新记录

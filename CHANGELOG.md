@@ -3,13 +3,17 @@
 ## 1.0.15 (2026-12-28)
 
 - **节点健康检查/自动故障转移**：单节点默认 60s URL 探活（息屏×3），连续失败 3 次自动切同组/订阅延迟最低节点并通知；URL_TEST/CHAIN 不接管；可关/调间隔。
+  - 第三轮：冷却期通知（限频 60s）、切换失败进冷却、SELECTOR 落盘/回滚失败按真实状态通知（`rollbackUnavailable`/`previousTag`）、健康通知 `postHealthAlert` 失败重试 1 次并 WARN。
 - **IPv6 AUTO 跟随**：网络 IPv6 能力变化去抖后自动 rebuild/reload TUN，失败保留旧会话并报错；非 AUTO 不重建。
 - **检查更新**：GitHub Releases 严格 semver 仅提示新版本（禁降级），显示更新日志；ABI 资产走系统浏览器；自动静默/手动报错。
-- **geodata 更新/体积/启动**：12h 更新通道（SHA256/结构校验/原子替换/失败保旧/日期显示/手动更新）；APK 移除 27MB geodata（arm64 56.9MB，<45MB 未达因三内核 .so 158MB，`useLegacyPackaging=false` 实测 161MB 故保持压缩）；baseline profile+profileinstaller；启动阶段计时日志。
+- **geodata 更新/体积/启动**：12h 更新通道（SHA256/结构校验/原子替换/失败保旧/日期显示/手动更新）；APK 移除 27MB geodata（arm64 56.9MB，<45MB 未达因三内核 .so 158MB，`useLegacyPackaging=false` 实测 161MB 故保持压缩）；baseline profile+profileinstaller（`baseline-prof.txt` 为手工最小占位，**不是**正式 Baseline Profile）；启动阶段计时日志。
+  - 第三轮：`GeoDataProvisioner` 未知 marker 分类/自愈（`markerKind`/`recoveryFor`/`ensureWith`；已知 marker 损坏仍 fail-closed，无内置资产时在线自愈；新增测试）。
 - **节点拖拽排序**：仅手动排序可长按拖拽，过滤子集移动合并回全量，持久化 sortOrder。
 - **订阅失败通知/经代理更新**：失败通知+旧数据保留；每订阅/全局经代理（需连接+本地入站，失败不回退）；路径标注。
+  - 第三轮：`SubscriptionUpdatePolicy.redactSecrets` 顺序修正（Authorization Bearer/Basic 整段、裸 Bearer/Basic、非 http scheme `vless://uuid@` 脱 userinfo/query、http 只留 `scheme://host`）+ 新测试。
 - **应用选择器**：PACKAGE/UID 规则点选应用（图标/名称/包名/搜索/多选/手动兜底），规则列表显示应用名；VPN 分应用可搜索多选。
-- **验证**：1.0.15/10015；干净 clone 单测 772、lintDebug 通过、签名三 ABI、apksigner v2、官方解析 13/1、Go 测试通过；真机与 1.0.14→1.0.15 覆盖安装待验收。
+- **第三轮 pre-tag 修复（其他）**：Mihomo `LocalListenProbe` `/proc/net/tcp(6)` 通配 LISTEN + 属主 uid/inode 校验，`/proc` 不可读回退 loopback connect（不误回滚），UDP 仅 trace；TCP 测速 fd 泄漏修复、protect 失败/超时/不可达区分；归因自检 span 允许采样间隔（`silenceSince`）、代次 token 取数前捕获/emit 前复检；脱敏脚本扩全仓 + auth/bearer 凭据模式 + CI；CI `build` `needs: redaction`，`fix/*` push 跑单测+lint（发布/签名步骤仅 main/tag/PR/dispatch），redaction job 全分支；旧 evidence 作废标注（`superseded-4d78b86-*` 仅留档不引用）；README geodata/Baseline Profile 表述纠正。
+- **验证**：1.0.15/10015；**待合并 main / 待打 tag v1.0.15**（未合并、未打 tag、未发 Release）；干净 clone 最终验证（commit `4467f73`）单测 830 项（104/177 含 1 skip/50/499；0 failures / 0 errors / 1 skipped）、`BUILD SUCCESSFUL in 41m 42s`（105 tasks，含 `:app:lintDebug`）、签名三 ABI、apksigner v2、官方解析 13 PASS/1 FAIL、Go 测试通过（ok 0.235s）、evidence 脱敏 OK；日志 `evidence/2026-12-27/clean-clone-test-build-1015.log`（HEAD）、`clean-clone-post-1015.txt`、`kernel-config-validate-1.0.15.txt`、`mihomo-go-test-1015.log`、`apk-size-manifest-1015.txt`；旧的 `4d78b86 / 772 / 5de1ece3…` 证据已改名 `superseded-4d78b86-*` 并作废（仅留档不引用）；真机与 1.0.14→1.0.15 覆盖安装待验收。
 
 ## 1.0.14 (2026-12-28)
 

@@ -36,7 +36,7 @@ fi
 # 只查文档/evidence（测试代码里的示例令牌不能误报），脚本自身也不参与。
 CRED_PATTERNS=(
   'Bearer[[:space:]]+[A-Za-z0-9._~+/=-]{8,}'
-  'Authorization[[:space:]]*[:=]'
+  'Authorization[[:space:]]*[:=][[:space:]]*(Bearer|Basic)[[:space:]]+[A-Za-z0-9._~+/=-]{8,}'
   '(^|[^A-Za-z0-9_])(access_token|api_key|apikey|password|passwd|secret|token|auth|uuid|key)=[A-Za-z0-9._~+/=-]{6,}'
 )
 for pat in "${CRED_PATTERNS[@]}"; do

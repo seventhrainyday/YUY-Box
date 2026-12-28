@@ -68,19 +68,20 @@
 > 历史已验证的是代码 + 单元测试 + golden/配置解析（容器内 `:core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest :app:assembleDebug` 通过）；
 > 不把单测/golden/配置解析当作真机通过。
 
-> **1.0.15 状态（2026-12-28）**：分支 `fix/1.0.15`，干净 clone 验证代码 commit `4d78b867c22e131920d36aee2e5365d9fc6bf0ad`（`--no-build-cache --rerun-tasks`，含 `:app:lintDebug`）：全量单测 **772 项通过**（core-link 104 / core-config 177 含 1 个门控 skip / core-backup 50 / app 441；0 failures/errors），签名 Release 1.0.15 / versionCode 10015 构建与 `apksigner verify` v2 通过，官方解析 13 PASS/1 FAIL（旧 multi-protocol 缺 cronet）。APK 移除 27MB geodata，arm64 56,912,597 bytes（-7.3MB）；`useLegacyPackaging=false` 实测 161MB 故保持压缩打包。**<45MB 目标未达（56.9MB），需重建/裁剪内核 AAR**。原始日志 `evidence/2026-12-27/clean-clone-test-build-1015.log`、`clean-clone-post-1015.txt`、`kernel-config-validate-1.0.15.txt`、`mihomo-go-test-1015.log`。
-> **1.0.15 没有真机通过证据**：节点健康检查/故障转移、IPv6 AUTO 跟随、检查更新、geodata 更新/首启下载、节点拖拽、订阅经代理/失败通知、应用选择器、覆盖安装 1.0.14→1.0.15 均待用户真机验收（`ACCEPTANCE.md` 3.17）。
+> **1.0.15 状态（2026-12-28，最终验证）**：分支 `fix/1.0.15`，**待合并 main / 待打 tag v1.0.15**（尚未合并 main、未打 tag、未发 Release）。干净 clone 验证代码 commit `4467f734bbc0788ef284d1197efc563586a489dc`（HEAD=4467f73；`--no-build-cache --rerun-tasks`，含 `:app:lintDebug`）：全量单测 **830 项**（core-link 104 / core-config 177 含 1 个门控 skip / core-backup 50 / app 499；0 failures / 0 errors / 1 skipped），`BUILD SUCCESSFUL in 41m 42s`（105 tasks）；签名 Release 1.0.15 / versionCode 10015 构建与 `apksigner verify` v2 通过（证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`），官方解析 13 PASS/1 FAIL（旧 multi-protocol 缺 cronet），evidence 脱敏检查 OK。APK 移除 27MB geodata：arm64-v8a 56,937,929 bytes（SHA256 `7fa246fdb499f666c0b25e94cd1245c6b77a79844d6863d6dbefacc0bda2f7ed`，已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.15-arm64-v8a-release.apk`）、armeabi-v7a 57,764,203 bytes（`5323c0b699c870857fdb95b28021eacb36a6732ae0459913bf30b722ccbb86ee`）、x86_64 60,915,970 bytes（`f6a2c8c75b84a4b85961fa1b13b02c931cb2dd751b19634e05b31d8d9cca55dc`）；`useLegacyPackaging=false` 实测 161MB 故保持压缩打包。**<45MB 目标未达（56.9MB），需重建/裁剪内核 AAR**。最终证据 `evidence/2026-12-27/clean-clone-test-build-1015.log`（最终 HEAD 日志）、`clean-clone-post-1015.txt`、`kernel-config-validate-1.0.15.txt`、`mihomo-go-test-1015.log`（Go 测试 ok 0.235s）、`apk-size-manifest-1015.txt`；旧的 `4d78b86 / 772 单测 / 5de1ece3…` 证据已改名 `superseded-4d78b86-*` 并作废（仅留档不引用）。
+> **1.0.15 没有真机通过证据**：节点健康检查/故障转移、IPv6 AUTO 跟随、检查更新、geodata 更新/首启下载、节点拖拽、订阅经代理/失败通知、应用选择器、覆盖安装 1.0.14→1.0.15 均待用户真机验收（`ACCEPTANCE.md` 3.17）；第三轮真机关注点：lanShare reload 不误回滚、故障转移冷却期通知弹出、failover 通知失败重试、`/proc` 不可读时 loopback 兜底不误回滚。
 
 ## 1.0.15 变更摘要（代码+单测；真机待用户验收，不是通过记录）
 
-- **节点健康检查+自动故障转移**：`NodeHealthPolicy`/`NodeHealthTracker`；单节点模式默认每 60s URL 探活（息屏×3），连续失败 3 次自动切同 SELECTOR/FOLDER/订阅内延迟最低可用节点（SELECTOR 走 `selectOutbound`，其余经 `ConnectionManager.build`+reload）；通知明确旧节点/失败次数/新节点；无候选或切换失败保持旧连接并通知；`URL_TEST`/`CHAIN` 组不接管；设置可关/调间隔（15–600s）。
+- **节点健康检查+自动故障转移**：`NodeHealthPolicy`/`NodeHealthTracker`；单节点模式默认每 60s URL 探活（息屏×3），连续失败 3 次自动切同 SELECTOR/FOLDER/订阅内延迟最低可用节点（SELECTOR 走 `selectOutbound`，其余经 `ConnectionManager.build`+reload）；通知明确旧节点/失败次数/新节点；无候选或切换失败保持旧连接并通知；`URL_TEST`/`CHAIN` 组不接管；设置可关/调间隔（15–600s）。第三轮补：冷却期通知（限频 60s）、切换失败进冷却、SELECTOR 落盘/回滚失败按真实状态通知（`rollbackUnavailable`/`previousTag`）、健康通知 `postHealthAlert` 失败重试 1 次并 WARN。
 - **IPv6 AUTO 自动跟随**：`Ipv6AutoFollowPolicy` 检测非 VPN 底层网络全局 IPv6 能力变化（去抖 1.5s）自动 `ConnectionManager.build`+校验+`requestReload(IPV6_AUTO_FOLLOW)` 重建 TUN；失败保留旧会话并明确报错；仅 AUTO 生效，DISABLED/ENABLED 不重建；回调风暴合并一次。
 - **App 内检查更新**：`UpdateChecker` 读 GitHub Releases（过滤 draft/prerelease，严格 semver 仅提示新版本，禁降级/预发布误判），显示更新日志；ABI 匹配 APK 走系统浏览器/下载器，另有释放页按钮；自动检查失败静默、手动检查给结果；`UpdateCheckPolicy`。
-- **geodata 更新与体积/启动**：`GeoDataProvisioner` 改 12h 更新通道（`GeoDataUpdater`：SHA256 边车、结构校验、staging 校验、4 目标原子替换、失败回滚保留旧版、数据日期）；设置显示日期/手动更新；APK 用 `ignoreAssetsPatterns` 排除 geodata（arm64 64.18→56.91MB）；首启无 geodata 自动下载，失败 fail-closed 明确提示；`useLegacyPackaging` 实测 false=161MB / true=56.9MB，保留压缩打包（`-Pyuybox.legacyJniPackaging=false` 可切）；加 `baseline-prof.txt`+`profileinstaller 1.4.1`（当前仅为手工最小占位 profile，**不是**真机 macrobenchmark 采集的正式 Baseline Profile，属未完成项）；启动阶段计时 `StartupTimeline`/`StartupTrace` 日志。**<45MB 未达，需重建裁剪三个内核 AAR（libbox 82MB+libmihomo 40MB+libxray 36MB 未压缩）**。
+- **geodata 更新与体积/启动**：`GeoDataProvisioner` 改 12h 更新通道（`GeoDataUpdater`：SHA256 边车、结构校验、staging 校验、4 目标原子替换、失败回滚保留旧版、数据日期）；设置显示日期/手动更新；APK 用 `ignoreAssetsPatterns` 排除 geodata（arm64 64.18→56.94MB）；首启无 geodata 自动下载，失败 fail-closed 明确提示；`useLegacyPackaging` 实测 false=161MB / true=56.9MB，保留压缩打包（`-Pyuybox.legacyJniPackaging=false` 可切）；加 `baseline-prof.txt`+`profileinstaller 1.4.1`（当前仅为手工最小占位 profile，**不是**真机 macrobenchmark 采集的正式 Baseline Profile，属未完成项）；启动阶段计时 `StartupTimeline`/`StartupTrace` 日志。第三轮补：`GeoDataProvisioner` 未知 marker 分类/自愈（`markerKind`/`recoveryFor`/`ensureWith`；已知 marker 损坏仍 fail-closed，无内置资产时在线自愈；新增测试）。**<45MB 未达，需重建裁剪三个内核 AAR（libbox 82MB+libmihomo 40MB+libxray 36MB 未压缩）**。
 - **节点拖拽排序**：`ProfileOrder`+`Reorderable` 复用链式拖拽：仅 MANUAL 排序显示手柄，搜索/分组过滤下按可见子集移动并合并回全量顺序（不误写其他组），松手 `reorderProfiles` 持久化 sortOrder；非手动排序提示先切回手动。
-- **订阅失败通知/经代理更新**：`SubscriptionUpdatePolicy`/`SubscriptionUpdateNotificationPolicy`/`SubscriptionNotifier`：更新失败通知（原因+旧数据保留+跳订阅页）；每订阅/全局「经代理更新」（需已连接+本地混合入站，失败明确报错不回退直连）；日志/UI 标注 direct/proxy 路径与上次结果；定时 Worker 同步尊重。
+- **订阅失败通知/经代理更新**：`SubscriptionUpdatePolicy`/`SubscriptionUpdateNotificationPolicy`/`SubscriptionNotifier`：更新失败通知（原因+旧数据保留+跳订阅页）；每订阅/全局「经代理更新」（需已连接+本地混合入站，失败明确报错不回退直连）；日志/UI 标注 direct/proxy 路径与上次结果；定时 Worker 同步尊重。第三轮补：`SubscriptionUpdatePolicy.redactSecrets` 顺序修正（Authorization Bearer/Basic 整段、裸 Bearer/Basic、非 http scheme `vless://uuid@` 脱 userinfo/query、http 只留 `scheme://host`）+ 新测试。
 - **路由规则应用选择器**：`AppPicker`（图标/应用名/包名/UID/搜索/多选/失败重试）+ `AppRuleLogic`（选择结果格式化、手动 token 保留、规则列表应用名+图标回退）；PACKAGE/UID 规则可点选应用自动填入；VPN 分应用页可搜索多选/清除；读取在 IO 线程。
-- **验证/版本**：1.0.15 / 10015；干净 clone 单测 772 项、lintDebug 通过、签名三 ABI、apksigner v2、官方解析 13 PASS/1 FAIL、Go 测试通过；真机与 1.0.14→1.0.15 覆盖安装待验收。
+- **验证/版本**：1.0.15 / 10015；**待合并 main / 待打 tag v1.0.15**（未合并、未打 tag、未发 Release）；干净 clone 最终验证（commit `4467f73`）全量单测 830 项（core-link 104 / core-config 177 含 1 个门控 skip / core-backup 50 / app 499；0 failures / 0 errors / 1 skipped）、`BUILD SUCCESSFUL in 41m 42s`（105 tasks，含 `:app:lintDebug`）、签名三 ABI、apksigner v2、官方解析 13 PASS/1 FAIL、Go 测试通过（ok 0.235s）、evidence 脱敏 OK；真机与 1.0.14→1.0.15 覆盖安装待验收。
+- **第三轮 pre-tag 修复**：① `SubscriptionUpdatePolicy.redactSecrets` 顺序修正（见上）+ 新测试；② `GeoDataProvisioner` 未知 marker 分类/自愈（见上）+ 新测试；③ Mihomo `LocalListenProbe`：`/proc/net/tcp(6)` 通配 LISTEN + 属主 uid/inode 校验，`/proc` 不可读回退 loopback connect（不误回滚），UDP 仅 trace；④ CI：`build` `needs: redaction`，`fix/*` push 跑单测+lint（发布/签名步骤仅 main/tag/PR/dispatch），redaction job 全分支；⑤ failover：冷却期通知（限频 60s）、切换失败进冷却、SELECTOR 落盘/回滚失败按真实状态通知（`rollbackUnavailable`/`previousTag`）、健康通知 `postHealthAlert` 失败重试 1 次并 WARN；⑥ TCP 测速 fd 泄漏修复、protect 失败/超时/不可达区分；⑦ 归因自检 span 允许采样间隔（`silenceSince`）、代次 token 取数前捕获/emit 前复检；⑧ 脱敏脚本扩全仓 + auth/bearer 凭据模式 + CI；⑨ 旧 evidence 作废标注（`superseded-4d78b86-*` 仅留档不引用）；⑩ README geodata/Baseline Profile 表述纠正（`baseline-prof` 为手工最小占位，非正式 profile）。
 
 ## 1.0.14 变更摘要（代码+单测；真机待用户验收，不是通过记录）
 
@@ -273,7 +274,8 @@ XRAY_BIN=/tmp/xray-v26.9.30/xray \
 
 工作流：[`.github/workflows/android.yml`](.github/workflows/android.yml)
 
-- 触发：push 到 `main` / PR / 手动 `workflow_dispatch`；推送 `v*` 标签时自动创建 GitHub Release 并附上 APK。
+- 触发：push 到 `main` / `fix/*` / PR / 手动 `workflow_dispatch`；推送 `v*` 标签时自动创建 GitHub Release 并附上 APK。
+- 1.0.15 起 CI 结构：`redaction` job（脱敏扫描，全分支运行）→ `build`（`needs: redaction`）；`fix/*` push 跑单元测试 + lint，发布/签名步骤仅在 main / tag / PR / dispatch 触发。
 - 每次流程：安装 Android SDK/NDK 28 + Go 1.26 + gomobile → `scripts/assert-kernel-versions.sh` 断言三内核脚本/版本一致 → **分别缓存并构建**三内核 AAR：`libbox.aar`（sing-box 1.14.11，`scripts/build-libbox.sh`）、`libmihomo.aar`（Mihomo v1.19.0，`scripts/build-mihomo.sh`，cache key 含脚本与 `mihomo-jni/**` hash）、`libxray.aar`（Xray v26.9.30，`scripts/build-xray.sh`，cache key 含脚本与 `xray-jni/**` hash）；任一构建失败 job 直接失败，不 continue-on-error → `scripts/assert-kernel-aars.sh` 断言三个 AAR 都含 arm64-v8a/armeabi-v7a/x86_64 的 `.so` → 跑全部单元测试 → lint → 构建 APK（按 ABI 分包）→ 断言 tag 版本与 BuildConfig 三内核版本 → `scripts/verify-apk-abis.sh` 验签、断言每 ABI APK 只含对应 ABI 的三内核 so 并输出 `apk-sizes.txt` → 上传 Artifacts。
 - 已配置仓库 Secrets（`YUYBOX_KEYSTORE_BASE64`、`YUYBOX_KEYSTORE_PASSWORD`、`YUYBOX_KEY_ALIAS`、`YUYBOX_KEY_PASSWORD`）时产出**签名 Release APK**；未配置时只产出 debug APK。
 - 注意：libbox 编译约 8–10 分钟；三个内核均固定使用 NDK `28.0.13004108`（`libcronet.a` 需要 NDK 28）。Mihomo/Xray 自建 JNI AAR 编译时间以 CI 为准。
@@ -372,30 +374,30 @@ Repository（StateFlow，后台线程）
 ./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 ```
 
-| 模块 | 数量（1.0.15 干净 clone，commit 4d78b86） | 覆盖 |
+| 模块 | 数量（1.0.15 干净 clone，commit 4467f73） | 覆盖 |
 |---|---:|---|
 | core-link | 104 | 逐协议链接解析/生成、Clash YAML/sing-box JSON/SIP008/base64 订阅、subscription-userinfo、链式订阅回填/重映射等 |
 | core-config | 177（含 1 个门控 skip） | sing-box/Mihomo/Xray 三内核配置生成与矩阵校验（`EngineCapabilitiesTest`）、`EngineGoldenTest`/`EngineSelectionTest`、旧 sing-box golden、错误码/GLOBAL/DIRECT/DNS/FakeIP/按应用/ECH/脱敏/性能等 |
 | core-backup | 50 | AES-GCM 信封加密/篡改/错口令、备份编解码、恢复差异、WebDAV（本地 HTTP 测试服务器） |
-| app | 441 | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
-| **合计** | **772** | 干净 clone（commit 4d78b86）`--no-build-cache --rerun-tasks`：core-link 104 / core-config 177（含 1 个门控 skip）/ core-backup 50 / app 441；0 failures/errors；原始日志 `evidence/2026-12-27/clean-clone-test-build-1015.log` |
+| app | 499 | 更新检查、清单安全、订阅 ID/恢复策略、日志 id/pinned、三内核 Engine 抽象/工厂/遥测/切换/回滚、链式 UI 逻辑、内核版本契约等 |
+| **合计** | **830** | 干净 clone（commit 4467f73，HEAD）`--no-build-cache --rerun-tasks`：core-link 104 / core-config 177（含 1 个门控 skip）/ core-backup 50 / app 499；0 failures / 0 errors / 1 skipped；`BUILD SUCCESSFUL in 41m 42s`（105 tasks，含 `:app:lintDebug`）；原始日志 `evidence/2026-12-27/clean-clone-test-build-1015.log`、`clean-clone-post-1015.txt` |
 
-> 记录来源：`evidence/2026-12-27/build-and-validation.md`；**具体数字以干净 clone 日志/CI 为准**；1.0.15 当前 772，不得沿用旧版本计数（1.0.14 680、1.0.13 643、1.0.12 611 等）。
+> 记录来源：`evidence/2026-12-27/build-and-validation.md`；**具体数字以干净 clone 日志/CI 为准**；1.0.15 当前 830，不得沿用旧版本计数（含本轮作废的 772，以及 1.0.14 680、1.0.13 643、1.0.12 611 等）。
 > 注意：这些是单测/编译证据，不是真机数据面验收；真机证据见 `ACCEPTANCE.md`（当前全部未实测）。
 
 ### 三内核 golden、配置解析与构建证据
 
 - **已生成并提交的三内核 golden**：`core-config/src/test/resources/golden/{singbox/chain-two-hop.json, mihomo/chain-two-hop.yaml, mihomo/clash-import-ruleset.yaml, xray/chain-two-hop.json, xray/xhttp-vless-encryption.json}`；旧 sing-box golden 仍由 `ConfigGeneratorTest` 覆盖，`EngineGoldenTest.goldenSingboxReusesLegacyGolden` 验证 `EngineConfigs` 新旧入口输出逐字节一致。`EngineGoldenTest` 在容器内通过（C/D/A 生成器合并后已无待生成项）。
-- **生成器**：`MihomoConfigGenerator`（YAML，链式 `dialer-proxy`、规则映射、DNS/FakeIP/TUN 占位）与 `XrayConfigGenerator`（JSON，XHTTP/VLESS Encryption/REALITY、`sockopt.dialerProxy`、原生 TUN `tun-in`）已合并；`EngineCapabilities` 矩阵校验（1.0.15 实测 772 项单测）已合并。
+- **生成器**：`MihomoConfigGenerator`（YAML，链式 `dialer-proxy`、规则映射、DNS/FakeIP/TUN 占位）与 `XrayConfigGenerator`（JSON，XHTTP/VLESS Encryption/REALITY、`sockopt.dialerProxy`、原生 TUN `tun-in`）已合并；`EngineCapabilities` 矩阵校验（1.0.15 实测 830 项单测）已合并。
 - **官方二进制配置解析校验（`scripts/validate-kernel-configs.sh`）**：脚本已提供（`sing-box check -c` / `mihomo -t -f` / `xray run -test -c`，缺失二进制明确 SKIP 且退出码非 0）。
-  **干净 clone 已执行**（非真机，commit 4d78b86）：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境问题）；报告 `evidence/2026-12-27/kernel-config-validate-1.0.15.txt`、原始日志 `evidence/2026-12-27/clean-clone-test-build-1015.log`。**这只能证明配置可被官方二进制解析，不是连通性/真机通过**。
+  **干净 clone 已执行**（非真机，最终 commit 4467f73）：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境问题）；报告 `evidence/2026-12-27/kernel-config-validate-1.0.15.txt`、原始日志 `evidence/2026-12-27/clean-clone-test-build-1015.log`（最终 HEAD 日志）。**这只能证明配置可被官方二进制解析，不是连通性/真机通过**。
 - **AAR 构建（yuybox-dev 容器，三 ABI 全部成功）**：
   - `libbox.aar` 85,780,246 bytes（arm64-v8a / armeabi-v7a / x86_64，原有）；
   - `libmihomo.aar` 41,172,660 bytes，SHA256 `f214f2ed3a16501a5b88e7bfcd9604fd7ce17f29a9645838ea2f8f404e8a07a1`；三个 ABI 的 `libmihomo.so` 分别为 39,999,688 / 37,486,068 / 42,734,152 bytes；
   - `libxray.aar` 37,992,987 bytes，SHA256 `257ec2c9c38d06abf3fc05f1a17474bd2bff9328f0a08785a2101d024b01f20e`；三个 ABI 的 `libxray.so` 分别为 35,873,200 / 34,720,576 / 38,287,376 bytes。
 - **APK 构建（yuybox-dev 容器，非真机）**：
   - Debug 分包：arm64-v8a 75,642,908 bytes、armeabi-v7a 76,731,702 bytes、x86_64 80,458,117 bytes；每个 APK 仅含对应 ABI 的 libbox/libmihomo/libxray `.so`；
-              - **当前 1.0.15 签名 Release（干净 clone commit 4d78b86 重新构建）**：arm64-v8a 56,912,597 bytes（SHA256 `5de1ece30c4f825a0c9b5214eb103b75afde9392b0e0884fa40b3d64576a98bc`）、armeabi-v7a 57,738,867 bytes（SHA256 `96a4df556ddb502bd3339b67646e57d663214eaec72dc8bfb01463d65401a108`）、x86_64 60,890,638 bytes（SHA256 `ea6e6733ff2c058f83e02923cc03210dfda3565f451f6e36fac399237c831007`）；APK 不含 27MB geodata（首启按需下载/更新）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.15-arm64-v8a-release.apk`。**1.0.15 APK 尚未在真机安装，覆盖安装未验证。**
+              - **当前 1.0.15 签名 Release（干净 clone 最终 commit 4467f73 重新构建）**：arm64-v8a 56,937,929 bytes（SHA256 `7fa246fdb499f666c0b25e94cd1245c6b77a79844d6863d6dbefacc0bda2f7ed`）、armeabi-v7a 57,764,203 bytes（SHA256 `5323c0b699c870857fdb95b28021eacb36a6732ae0459913bf30b722ccbb86ee`）、x86_64 60,915,970 bytes（SHA256 `f6a2c8c75b84a4b85961fa1b13b02c931cb2dd751b19634e05b31d8d9cca55dc`）；APK 不含 27MB geodata（首启按需下载/更新）；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；arm64 已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.15-arm64-v8a-release.apk`；体积清单 `evidence/2026-12-27/apk-size-manifest-1015.txt`。**1.0.15 尚未合并 main / 未打 tag v1.0.15 / 未发 Release；APK 尚未在真机安装，覆盖安装未验证。**
   - **历史 1.0.7 / versionCode 10007** 签名 Release 分包（含随包 geodata）：arm64-v8a 63,348,611 bytes、armeabi-v7a 64,175,281 bytes、x86_64 67,330,704 bytes；`apksigner verify` v2 通过，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；每个 APK 仅含对应 ABI 三内核 `.so`（并含 assets/geodata/geosite.dat + geoip.dat）；历史 arm64 包位于 `/sdcard/Download/DSH-Go/YUY-Box-1.0.7-arm64-v8a-release.apk`。
   - **以上只是构建/打包/签名证据；1.0.15 新 APK 尚未在真机安装/运行；1.0.6~1.0.15 仅同签名、versionCode 递增，覆盖安装未真机验证。**
 - **单元测试/配置解析/构建 ≠ 真机验收**：以上仅证明实现、配置可生成/解析、包可构建，不证明三内核在真机上可连通。
@@ -444,7 +446,9 @@ Repository（StateFlow，后台线程）
 
 - 体积：geodata 移出 APK 后 arm64 56.9MB（原 64.18MB）；**未达 <45MB**，因为三内核未压缩 .so 合计 158MB（libbox 82MB + libmihomo 40MB + libxray 36MB），压缩后也 53MB；要 <45MB 必须重建/裁剪内核 AAR（strip/去符号/拆内核包），本版未做。`useLegacyPackaging=false` 实测 161MB，故默认改回 true（压缩 .so、安装时解压）。
 - 首启/离线：新安装 APK 不含 geodata，Mihomo/Xray 首启无数据时会按需下载；离线/下载失败 fail-closed 并提示去设置更新（sing-box 不受影响）；已有 1.0.14 及以前解压数据继续可用。需真机验收首启联网下载/离线提示。
-- 节点健康检查：默认开启 60s（息屏×3），连续 3 次失败切同组/订阅最低延迟节点，通知说明原因；Xray 只能应用层测当前链路，候选无持久化延迟时可能无候选保持旧连接并通知。
+- geodata marker（第三轮）：未知 marker 分类/自愈（`markerKind`/`recoveryFor`/`ensureWith`），已知 marker 损坏仍 fail-closed；无内置资产时在线自愈。需真机验收。
+- 节点健康检查：默认开启 60s（息屏×3），连续 3 次失败切同组/订阅最低延迟节点，通知说明原因；切换失败进入冷却、冷却期通知限频 60s；SELECTOR 落盘/回滚失败按真实状态通知（`rollbackUnavailable`/`previousTag`）；健康通知 `postHealthAlert` 失败重试 1 次并 WARN；Xray 只能应用层测当前链路，候选无持久化延迟时可能无候选保持旧连接并通知。
+- lanShare/端口探测（第三轮）：Mihomo `LocalListenProbe` 用 `/proc/net/tcp(6)` 通配 LISTEN + 属主 uid/inode 校验；`/proc` 不可读时回退 loopback connect（不误回滚），UDP 仅 trace。
 - IPv6 AUTO 跟随仅 AUTO 模式、1.5s 去抖、构建失败旧会话保留；12h geodata 更新与 .srs 节奏一致。
 - 检查更新仅提示严格更新的正式版；下载走系统浏览器/下载器，不内置安装。
 - 1.0.14→1.0.15 覆盖安装未验证；`mcp__phone__android_shell` disabled。

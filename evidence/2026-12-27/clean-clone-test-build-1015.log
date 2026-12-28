@@ -37,8 +37,6 @@ For more information, see http://developer.android.com/build/r/new-dsl.
 
 To determine what is calling unitTestVariants, use -Pandroid.debug.obsoleteApi=true on the command line to display more information.
 Add android.sync.suppressAgpWarnings=DEPRECATED_DSL to the gradle.properties file to suppress this warning.
-w: file:///workspace/clean1015/app/build.gradle.kts:41:1: 'fun Project.android(configure: Action<BaseAppModuleExtension>): Unit' is deprecated. Replaced by com.android.build.api.dsl.ApplicationExtension.
-This class is not used for the public extensions in AGP when android.newDsl=true, which is the default in AGP 9.0, and will be removed in AGP 10.0.
 w: ⚠️ Deprecated 'org.jetbrains.kotlin.android' plugin usage
 The 'org.jetbrains.kotlin.android' plugin in project ':app' is no longer required for Kotlin support since AGP 9.0.
 Solution: Remove both `android.builtInKotlin=true` and `android.newDsl=false` from `gradle.properties`, then migrate to built-in Kotlin.
@@ -110,12 +108,12 @@ w: file:///workspace/clean1015/core-config/src/test/kotlin/com/yuybox/core/confi
 > Task :app:compileDebugKotlin
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/ConnectionManager.kt:79:12 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:396:94 Unnecessary safe call on a non-null receiver of type 'Intent'.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2032:76 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2141:47 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2349:46 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2242:76 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2351:47 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2559:46 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/system/EngineRestartActivity.kt:213:94 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/system/EngineRestartActivity.kt:215:93 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/system/GeoDataUpdater.kt:119:41 Condition is always 'true'.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/system/GeoDataUpdater.kt:150:41 Condition is always 'true'.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/YuyBoxAppUi.kt:264:40 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/YuyBoxAppUi.kt:389:52 'fun centerAlignedTopAppBarColors(containerColor: Color = ..., scrolledContainerColor: Color = ..., navigationIconContentColor: Color = ..., titleContentColor: Color = ..., actionIconContentColor: Color = ...): TopAppBarColors' is deprecated. Use topAppBarColors instead.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/components/Components.kt:164:27 'fun interface VisualTransformation : Any' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to OutputTransformation.
@@ -128,10 +126,10 @@ w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/Profi
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:733:55 Unnecessary safe call on a non-null receiver of type 'DelayInfo'.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:988:65 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:1271:22 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:292:113 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:554:183 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:556:196 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:560:188 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:295:113 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:587:183 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:589:196 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:593:188 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
 
 > Task :app:javaPreCompileDebug
 > Task :app:compileDebugJavaWithJavac
@@ -150,9 +148,9 @@ w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/Setti
 > Task :app:kspDebugUnitTestKotlin
 
 > Task :app:compileDebugUnitTestKotlin
-w: file:///workspace/clean1015/app/src/test/java/com/yuybox/app/engine/mihomo/MihomoEngineTest.kt:185:18 Unnecessary non-null assertion (!!) on a non-null receiver of type 'EngineEvent'.
+w: file:///workspace/clean1015/app/src/test/java/com/yuybox/app/engine/mihomo/MihomoEngineTest.kt:191:18 Unnecessary non-null assertion (!!) on a non-null receiver of type 'EngineEvent'.
 w: file:///workspace/clean1015/app/src/test/java/com/yuybox/app/service/TrafficSplitTrackerTest.kt:745:45 Unnecessary non-null assertion (!!) on a non-null receiver of type 'String'.
-w: file:///workspace/clean1015/app/src/test/java/com/yuybox/app/system/GeoDataProvisionerTest.kt:145:17 Expression is unused.
+w: file:///workspace/clean1015/app/src/test/java/com/yuybox/app/system/GeoDataProvisionerTest.kt:234:17 Expression is unused.
 
 > Task :app:preDebugUnitTestBuild UP-TO-DATE
 > Task :app:javaPreCompileDebugUnitTest
@@ -192,22 +190,15 @@ Unable to strip the following libraries, packaging them as they are: libandroidx
 > Task :app:parseReleaseLocalResources
 > Task :app:generateReleaseRFile
 > Task :app:kspReleaseKotlin
-The Daemon will expire after the build after running out of JVM Metaspace.
-The project memory settings are likely not configured or are configured to an insufficient value.
-The daemon will restart for the next build, which may increase subsequent build times.
-These settings can be adjusted by setting 'org.gradle.jvmargs' in 'gradle.properties'.
-The currently configured max heap space is '800 MiB' and the configured max metaspace is '512 MiB'.
-For more information on how to set these values, please refer to https://docs.gradle.org/9.7.0/userguide/build_environment.html#sec:configuring_jvm_memory in the Gradle documentation.
-To disable this warning, set 'org.gradle.daemon.performance.disable-logging=true'.
 > Task :app:compileReleaseKotlin
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/ConnectionManager.kt:79:12 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:396:94 Unnecessary safe call on a non-null receiver of type 'Intent'.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2032:76 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2141:47 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2349:46 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2242:76 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2351:47 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:2559:46 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/system/EngineRestartActivity.kt:213:94 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/system/EngineRestartActivity.kt:215:93 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/system/GeoDataUpdater.kt:119:41 Condition is always 'true'.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/system/GeoDataUpdater.kt:150:41 Condition is always 'true'.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/YuyBoxAppUi.kt:264:40 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/YuyBoxAppUi.kt:389:52 'fun centerAlignedTopAppBarColors(containerColor: Color = ..., scrolledContainerColor: Color = ..., navigationIconContentColor: Color = ..., titleContentColor: Color = ..., actionIconContentColor: Color = ...): TopAppBarColors' is deprecated. Use topAppBarColors instead.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/components/Components.kt:164:27 'fun interface VisualTransformation : Any' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to OutputTransformation.
@@ -220,10 +211,10 @@ w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/Profi
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:733:55 Unnecessary safe call on a non-null receiver of type 'DelayInfo'.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:988:65 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
 w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:1271:22 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:292:113 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:554:183 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:556:196 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
-w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:560:188 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:295:113 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:587:183 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:589:196 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:593:188 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
 
 > Task :app:javaPreCompileRelease
 > Task :app:compileReleaseJavaWithJavac
@@ -268,6 +259,6 @@ w: file:///workspace/clean1015/app/src/main/java/com/yuybox/app/ui/screens/Setti
 
 [Incubating] Problems report is available at: file:///workspace/clean1015/build/reports/problems/problems-report.html
 
-BUILD SUCCESSFUL in 14m 5s
+BUILD SUCCESSFUL in 41m 42s
 105 actionable tasks: 105 executed
 Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.7.0/userguide/configuration_cache_enabling.html

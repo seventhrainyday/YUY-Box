@@ -1,0 +1,59 @@
+CLEAN_HEAD=4d78b867c22e131920d36aee2e5365d9fc6bf0ad
+CLEAN_STATUS_BEFORE=0
+CLEAN_STATUS_SETUP=0
+> Task :app:mergeReleaseJavaResource
+> Task :app:mergeReleaseStartupProfile
+> Task :app:minifyReleaseWithR8
+> Task :app:produceReleaseComposeMapping
+> Task :app:reportReleaseComposeMappingErrors
+> Task :app:mergeReleaseComposeMapping
+> Task :app:compileReleaseArtProfile
+> Task :app:generateReleaseAssets UP-TO-DATE
+> Task :app:mergeReleaseAssets
+> Task :app:compressReleaseAssets
+> Task :app:generateReleaseLintVitalReportModel
+> Task :app:lintVitalAnalyzeRelease
+> Task :app:lintVitalReportRelease
+> Task :app:lintVitalRelease
+> Task :app:convertShrunkResourcesToBinaryRelease
+> Task :app:optimizeReleaseResources
+> Task :app:collectReleaseDependencies
+> Task :app:sdkReleaseDependencyData
+> Task :app:validateSigningRelease
+> Task :app:writeReleaseAppMetadata
+> Task :app:writeReleaseSigningConfigVersions
+> Task :app:packageRelease
+> Task :app:createReleaseApkListingFileRedirect
+> Task :app:assembleRelease
+
+[Incubating] Problems report is available at: file:///workspace/clean1015/build/reports/problems/problems-report.html
+
+BUILD SUCCESSFUL in 14m 5s
+105 actionable tasks: 105 executed
+Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.7.0/userguide/configuration_cache_enabling.html
+GRADLE_EXIT=0
+core-link: tests=104 failures=0 errors=0 skipped=0
+core-config: tests=177 failures=0 errors=0 skipped=1
+core-backup: tests=50 failures=0 errors=0 skipped=0
+app: tests=441 failures=0 errors=0 skipped=0
+-rw-r--r-- 1 root root 56912597 Dec 28 10:52 app/build/outputs/apk/release/app-arm64-v8a-release.apk
+-rw-r--r-- 1 root root 57738867 Dec 28 10:52 app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+-rw-r--r-- 1 root root 60890638 Dec 28 10:52 app/build/outputs/apk/release/app-x86_64-release.apk
+5de1ece30c4f825a0c9b5214eb103b75afde9392b0e0884fa40b3d64576a98bc  app/build/outputs/apk/release/app-arm64-v8a-release.apk
+96a4df556ddb502bd3339b67646e57d663214eaec72dc8bfb01463d65401a108  app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+ea6e6733ff2c058f83e02923cc03210dfda3565f451f6e36fac399237c831007  app/build/outputs/apk/release/app-x86_64-release.apk
+  public static final int VERSION_CODE = 10015;
+  public static final String VERSION_NAME = "1.0.15";
+Verifies
+Verified using v2 scheme (APK Signature Scheme v2): true
+V2 Signer: certificate SHA-256 digest: 64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0
+V2 Signer: public key SHA-256 digest: 38ff9b05ce46de5411094aa38e2ad615caf63ba7ada57529325f0426153ffe0c
+ 82003064  1981-01-01 01:01   lib/arm64-v8a/libbox.so
+ 40014472  1981-01-01 01:01   lib/arm64-v8a/libmihomo.so
+ 35873200  1981-01-01 01:01   lib/arm64-v8a/libxray.so
+PASS xray file=/workspace/clean1015/core-config/src/test/resources/golden/xray/fakeip-dns.json sha256=98812bd0f9ebb95668ff7d86cbb1efa7ace072e10d85b9d2c85ad8ca36e2892d
+PASS xray file=/workspace/clean1015/core-config/src/test/resources/golden/xray/xhttp-vless-encryption.json sha256=939987685cf713fe01fc35b09017958d90387fea0faf381cc08bd5183008685c
+
+SUMMARY pass=13 fail=1 skip=0 version_mismatch=0 require_all=0 require_pinned=0
+report: /tmp/golden-validate-1015.txt
+CLEAN_STATUS_AFTER=0

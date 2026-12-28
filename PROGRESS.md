@@ -384,9 +384,10 @@
 
 ## 2026-12-28 1.0.15：节点健康/故障转移、IPv6 AUTO、检查更新、geodata/体积、拖拽、订阅代理、应用选择器（真机待验收）
 
-> 分支 `fix/1.0.15`；干净 clone 验证代码 commit `4d78b867c22e131920d36aee2e5365d9fc6bf0ad`；已合并 main / tag v1.0.15。
+> 分支 `fix/1.0.15`；最终干净 clone 验证代码 commit `4467f734bbc0788ef284d1197efc563586a489dc`（HEAD=4467f73）；**状态：待合并 main / 待打 tag v1.0.15**（尚未合并 main、未打 tag、未发 Release）。
 
-- 单测 772（104/177含1skip/50/441）、lintDebug 通过、签名 Release arm64 56,912,597（`5de1ece3…98bc`）/armv7 57,738,867（`96a4df55…a108`）/x86_64 60,890,638（`ea6e6733…1007`）；apksigner v2；官方解析 13/1；Go 测试 `mihomo-go-test-1015.log` 通过。
+- 单测 830（core-link 104 / core-config 177 含 1 skip / core-backup 50 / app 499；0 failures / 0 errors / 1 skipped）、`BUILD SUCCESSFUL in 41m 42s`（105 tasks，含 `:app:lintDebug`）、签名 Release arm64 56,937,929（`7fa246fd…f7ed`，已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.15-arm64-v8a-release.apk`）/armv7 57,764,203（`5323c0b6…86ee`）/x86_64 60,915,970（`f6a2c8c7…55dc`）；apksigner v2 通过（证书 64181674…）；官方解析 13 PASS/1 FAIL；Go 测试 `mihomo-go-test-1015.log` 通过（ok 0.235s）；evidence 脱敏 OK。证据：`clean-clone-test-build-1015.log`（最终 HEAD 日志）、`clean-clone-post-1015.txt`、`kernel-config-validate-1.0.15.txt`、`mihomo-go-test-1015.log`、`apk-size-manifest-1015.txt`。旧的 `4d78b86 / 772 单测 / 5de1ece3…` 证据已改名 `superseded-4d78b86-*` 并作废（仅留档不引用）。
 - 体积：geodata 移出 APK（-7.3MB）；`useLegacyPackaging=false` 实测 161MB 故保留压缩（56.9MB）；**<45MB 未达**（三内核 .so 158MB），需重建裁剪 AAR。
 - 功能：NodeHealthPolicy 故障转移、Ipv6AutoFollowPolicy、UpdateChecker 严格 semver、GeoDataUpdater/首启下载、ProfileOrder 拖拽、SubscriptionUpdatePolicy 经代理+失败通知、AppPicker/AppRuleLogic。
-- 真机待验收：ACCEPTANCE 3.17 全部。`mcp__phone__android_shell` disabled。
+- 第三轮 pre-tag 修复：① SubscriptionUpdatePolicy.redactSecrets 顺序修正（Authorization Bearer/Basic 整段、裸 Bearer/Basic、非 http scheme vless://uuid@ 脱 userinfo/query、http 只留 scheme://host）+ 新测试；② GeoDataProvisioner 未知 marker 分类/自愈（markerKind/recoveryFor/ensureWith，已知 marker 损坏仍 fail-closed，无内置资产在线自愈）+ 新测试；③ Mihomo LocalListenProbe `/proc/net/tcp(6)` 通配 LISTEN+属主 uid/inode 校验，`/proc` 不可读回退 loopback connect 不误回滚，UDP 仅 trace；④ CI `build` `needs: redaction`，`fix/*` push 跑单测+lint（发布/签名仅 main/tag/PR/dispatch），redaction job 全分支；⑤ failover 冷却期通知（限频 60s）、切换失败进冷却、SELECTOR 落盘/回滚失败按真实状态通知（rollbackUnavailable/previousTag）、健康通知 postHealthAlert 失败重试 1 次并 WARN；⑥ TCP 测速 fd 泄漏修复、protect 失败/超时/不可达区分；⑦ 归因自检 span 允许采样间隔（silenceSince）、代次 token 取数前捕获/emit 前复检；⑧ 脱敏脚本扩全仓+auth/bearer 凭据模式+CI；⑨ 旧 evidence 作废标注；⑩ README geodata/Baseline Profile 表述纠正（baseline-prof 为手工最小占位，非正式 profile）。
+- 真机待验收：ACCEPTANCE 3.17 全部（含第三轮关注点：lanShare reload 不误回滚、冷却期通知弹出、failover 通知重试、/proc 不可读时 loopback 兜底不误回滚）；`mcp__phone__android_shell` disabled，覆盖安装 1.0.14→1.0.15 未验证；**1.0.15 没有真机通过证据**。

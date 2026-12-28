@@ -1,9 +1,10 @@
 # 功能矩阵（FEATURE_MATRIX）
 
-> 状态以 2026-12 全仓审计修复后的 `fix/1.0.15` 为准（干净 clone 验证代码 commit `4d78b86`；其后仅文档提交，HEAD 以 `git log` 为准）；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
+> 状态以 2026-12 全仓审计修复后的 `fix/1.0.15` 为准（最终干净 clone 验证代码 commit `4467f73`；其后仅文档提交，HEAD 以 `git log` 为准）；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
 > 状态含义：**完成** = 代码 + 单测；**部分** = 有实现但有已知限制/缺实测；**未做/未验证** = 尚未实现或未做真机验证。
 > 参考对象仅限 NekoBox 公开界面结构与 sing-box 官方文档；不复制其代码/素材/商标。
 > **1.0.14 真机状态**：1.0.14 完成归因滑动窗口/代次、lanShare 同端口 reload、通知浅深字色、TCP protect、省电退避/日志批写；1.0.14 已合并 main/tag v1.0.14 由 GitHub Actions 发 Release（签名证书核对 64181674…）；真机项与覆盖安装 1.0.13→1.0.14 待用户验收（ACCEPTANCE 3.16），不得写成“已通过真机”。
+> **1.0.15 真机状态**：1.0.15 完成节点健康检查/故障转移（含冷却期通知/回滚真实状态通知）、IPv6 AUTO 跟随、应用内检查更新、geodata 12h 更新/APK 去 geodata、节点拖拽排序、订阅失败通知/经代理更新、路由规则应用选择器，以及第三轮 pre-tag 修复（订阅脱敏顺序、geodata marker 分类/自愈、Mihomo LocalListenProbe、failover 冷却/通知重试、TCP 测速 fd 泄漏、归因 span/代次、脱敏脚本+CI）；**待合并 main / 待打 tag v1.0.15（尚未合并、未打 tag、未发 Release）**；真机项与覆盖安装 1.0.14→1.0.15 待用户验收（ACCEPTANCE 3.17），不得写成“已通过真机”。
 
 > **三内核阶段的严格区分**：本文的「完成」只表示代码 + 单测/配置解析（含 golden）已完成，**不代表真机通过**；
 > 三内核（sing-box / Mihomo / Xray）与链式增强的真机数据面验收见 `ACCEPTANCE.md`，当前该文件全部数据面条目仍为「未实测」。
@@ -18,7 +19,7 @@
 > **以下「支持」均指代码/生成器/单测/配置 golden 层面；三内核真机数据面全部未实测，不得当作通过。**
 > 生成前校验：Mihomo/Xray 生成器先调用 `EngineCapabilities.validate(request, engine)`；带 `ERROR_` 前缀的消息阻断生成并返回 Failure，
 > 未引用节点产生 `PROFILE_SKIPPED` warning；被选中/链跳/规则引用的不支持项必须是 error。sing-box 生成器仍沿用既有 `validateProfile`/字段校验
-> （保持旧行为零回归；矩阵代码已提供单测，数量以 1.0.15 实测 772 项为准）。以上均不代表真机通过。
+> （保持旧行为零回归；矩阵代码已提供单测，数量以 1.0.15 实测 830 项为准）。以上均不代表真机通过。
 
 ### 1. 协议（出站）
 
@@ -388,7 +389,7 @@
 | S1 | Engine 抽象 + 三内核注册/工厂 | 完成（代码+单测；真机未实测） | `Engine`/`EngineSession`/`EngineHost`/`EngineEvent`/`EngineFactory`/`EngineRegistry`；`SingBoxFactory`/`MihomoFactory`/`XrayFactory` 注册；单内核初始化失败隔离；`EngineRegistryTest`、`EngineTrafficAndLogTest` 通过 |
 | S2 | 默认内核 + 节点级 `engineOverride` | 完成（代码+单测；真机未实测） | `AppSettings.defaultEngine`、`ProxyProfile.engineOverride`；`EngineSelection`/`EngineConfigs` 路由；`EngineSelectionTest`；UI 设置页/节点编辑入口 |
 | S3 | 三内核配置生成器（统一入口） | 完成（代码+单测/配置解析；真机未实测） | `EngineConfigs.generate(request, engine)` → `SingBoxConfigGenerator`(JSON)/`MihomoConfigGenerator`(YAML)/`XrayConfigGenerator`(JSON)；`EngineConfigResult.Success/Failure`、`format`、`profileTags/groupTags/finalTag/chainHopTags` 统一；Mihomo/Xray 生成器先跑 `EngineCapabilities.validate`，sing-box 保留既有 `validateProfile` 字段校验 |
-| S4 | 功能矩阵与生成前校验（E 线） | 完成（代码+矩阵单测；真机未实测） | `EngineCapabilities`/`EngineCapabilityMatrix`/`EngineValidator`；`EngineCapabilitiesTest`（数量以 1.0.15 实测 772 项为准）；error/warning 约定；文档 `core-config/src/test/resources/engine-capability-matrix.md`；Mihomo/Xray 生成器已接入；sing-box 保留既有校验；`core-config:test` 历史通过 |
+| S4 | 功能矩阵与生成前校验（E 线） | 完成（代码+矩阵单测；真机未实测） | `EngineCapabilities`/`EngineCapabilityMatrix`/`EngineValidator`；`EngineCapabilitiesTest`（数量以 1.0.15 实测 830 项为准）；error/warning 约定；文档 `core-config/src/test/resources/engine-capability-matrix.md`；Mihomo/Xray 生成器已接入；sing-box 保留既有校验；`core-config:test` 历史通过 |
 | S5 | 链式构建器与订阅重映射（A 线） | 完成（代码+单测；真机未实测） | `ChainBuilderScreen`、`ChainDraft`、主页链路全貌、整链/逐跳测速；订阅刷新在落库事务内重映射 CHAIN members/规则/选中项；`ChainConfigGeneratorTest`、`ChainSubscriptionRefreshTest`、`ChainUiLogicTest` |
 | S6 | Mihomo YAML 生成器（C 线） | 完成（代码+单测/golden；真机未实测） | `MihomoConfigGenerator`：协议映射/链式 `dialer-proxy`/select+url-test/规则映射/DNS/FakeIP/TUN 占位；拒绝 AnyTLS/Naive/XHTTP 等；golden `mihomo/chain-two-hop.yaml`、`mihomo/clash-import-ruleset.yaml` 已生成并通过 `EngineGoldenTest` |
 | S7 | Xray JSON 生成器（D 线） | 完成（代码+单测/golden；真机未实测） | `XrayConfigGenerator`：VLESS（flow/encryption/xhttp/ws/grpc/httpupgrade/kcp/reality+tls）、VMess/Trojan/SS/SOCKS/HTTP/WireGuard/Hysteria2；链式 `streamSettings.sockopt.dialerProxy`；规则/DNS/FakeDNS/TUN `tun-in`+mixed+stats；不支持字段显式报错；golden `xray/chain-two-hop.json`、`xray/xhttp-vless-encryption.json` |
@@ -439,8 +440,9 @@
 | S52 | 1.0.14 lanShare 重叠/reload 预检 | 完成（代码+单测；真机待验收） | ListenersOverlap 同端口回环/通配重叠跳过探测，不同端口真实 bind；失败旧配置继续 |
 | S53 | 1.0.14 通知字色/TCP protect/省电 | 完成（代码+单测；真机待验收） | values 浅色深字/#B3000000、values-night 白字/#B3FFFFFF；TcpTester protectSocket（VPN 活跃 fail-closed、未连接直连、批量逐连接）；AdaptivePollPolicy/NotificationRefreshPolicy/PersistentLog 批写；无 WakeLock |
 | S54 | 1.0.14 干净验证与发版 | 完成（commit 300fc45） | 单测 680（104/177含1skip/50/349）；Go 测试通过；签名三ABI/apksigner/官方解析13/1；日志 1014；已合并 main/tag v1.0.14 触发 GitHub Release |
-| S55 | 1.0.15 节点健康/故障转移 | 完成（代码+单测；真机待验收） | NodeHealthPolicy/Tracker、探活 60s（息屏×3）、3 次失败切最低延迟并通知；URL_TEST/CHAIN 跳过；设置开关/间隔 |
+| S55 | 1.0.15 节点健康/故障转移 | 完成（代码+单测；真机待验收） | NodeHealthPolicy/Tracker、探活 60s（息屏×3）、3 次失败切最低延迟并通知；URL_TEST/CHAIN 跳过；设置开关/间隔；第三轮：冷却期通知限频 60s、切换失败进冷却、SELECTOR 落盘/回滚失败按真实状态通知（rollbackUnavailable/previousTag）、健康通知 postHealthAlert 失败重试 1 次并 WARN |
 | S56 | 1.0.15 IPv6 AUTO/检查更新 | 完成（代码+单测；真机待验收） | Ipv6AutoFollowPolicy 去抖/reload/失败保旧；UpdateChecker 严格 semver/更新日志/ABI 资产/静默自动 |
-| S57 | 1.0.15 geodata/体积/启动 | 完成（代码+单测；<45MB 未达） | GeoDataUpdater 12h/校验/原子/回滚/日期；geodata 移出 APK（56.9MB）；首启下载/离线 fail-closed；useLegacyPackaging 保留压缩（false=161MB）；baseline profile；启动计时日志 |
-| S58 | 1.0.15 拖拽/订阅代理/应用选择器 | 完成（代码+单测；真机待验收） | ProfileOrder/Reorderable 拖拽落盘；SubscriptionUpdatePolicy 经代理+失败通知；AppPicker/AppRuleLogic 包名/UID 选择与显示 |
-| S59 | 1.0.15 最终干净验证 | 完成（commit 4d78b86） | 单测 772、lintDebug、签名三ABI、apksigner、官方解析13/1、Go测试；日志 1015；真机/覆盖安装待验收 |
+| S57 | 1.0.15 geodata/体积/启动 | 完成（代码+单测；<45MB 未达） | GeoDataUpdater 12h/校验/原子/回滚/日期；geodata 移出 APK（56.9MB）；首启下载/离线 fail-closed；useLegacyPackaging 保留压缩（false=161MB）；baseline profile（手工最小占位，非正式 profile）；启动计时日志；第三轮：GeoDataProvisioner 未知 marker 分类/自愈（markerKind/recoveryFor/ensureWith），已知 marker 损坏仍 fail-closed |
+| S58 | 1.0.15 拖拽/订阅代理/应用选择器 | 完成（代码+单测；真机待验收） | ProfileOrder/Reorderable 拖拽落盘；SubscriptionUpdatePolicy 经代理+失败通知（第三轮 redactSecrets 顺序修正）；AppPicker/AppRuleLogic 包名/UID 选择与显示 |
+| S59 | 1.0.15 最终干净验证 | 完成（commit 4467f73，HEAD） | 单测 830（104/177含1skip/50/499；0 failures/0 errors/1 skipped）、`BUILD SUCCESSFUL in 41m 42s`（105 tasks，含 lintDebug）、签名三ABI（arm64 56,937,929 `7fa246fd…f7ed` / armv7 57,764,203 `5323c0b6…86ee` / x86_64 60,915,970 `f6a2c8c7…55dc`）、apksigner v2、官方解析13/1、Go测试 ok 0.235s、evidence 脱敏 OK；日志 `clean-clone-test-build-1015.log`（HEAD）、`clean-clone-post-1015.txt`、`kernel-config-validate-1.0.15.txt`、`mihomo-go-test-1015.log`、`apk-size-manifest-1015.txt`；旧 `4d78b86/772/5de1ece3…` 证据已改名 `superseded-4d78b86-*` 仅留档不引用；**待合并 main / 待打 tag v1.0.15**；真机/覆盖安装待验收 |
+| S60 | 1.0.15 第三轮 pre-tag 修复 | 完成（代码+单测；真机待验收） | (a) SubscriptionUpdatePolicy.redactSecrets 顺序修正 + 测试；(b) GeoDataProvisioner 未知 marker 分类/自愈 + 测试；(c) Mihomo LocalListenProbe `/proc/net/tcp(6)` 通配 LISTEN+属主 uid/inode，`/proc` 不可读回退 loopback connect 不误回滚，UDP 仅 trace；(d) CI build `needs: redaction`、fix/* push 跑单测+lint、发布/签名仅 main/tag/PR/dispatch、redaction 全分支；(e) failover 冷却期通知/切换失败进冷却/SELECTOR 回滚真实状态通知/postHealthAlert 重试 1 次 WARN；(f) TCP 测速 fd 泄漏修复、protect 失败/超时/不可达区分；(g) 归因 span 允许采样间隔（silenceSince）、代次 token 取数前捕获/emit 前复检；(h) 脱敏脚本扩全仓+auth/bearer+CI；(i) 旧 evidence 作废标注；(j) README geodata/Baseline Profile 表述纠正 |
