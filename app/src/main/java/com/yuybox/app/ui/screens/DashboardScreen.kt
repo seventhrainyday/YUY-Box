@@ -421,6 +421,7 @@ private fun ChainCard(ui: UiState, selected: ProxyProfile?, selectedChain: Proxy
 
 @Composable
 private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyProfile?, selectedChain: ProxyGroup?) {
+    val currentEngine by com.yuybox.app.service.ServiceState.engine.collectAsStateWithLifecycle()
     YuyCard(Modifier.fillMaxWidth()) {
         if (selectedChain != null && selected == null) {
             val hops = ChainView.hops(selectedChain, ui.profiles, ui.groups, ui.chainHopTags)
@@ -506,7 +507,7 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
                 )
             }
         }
-        if (com.yuybox.app.service.ServiceState.engine.value == KernelEngine.XRAY) {
+        if (currentEngine == KernelEngine.XRAY) {
             Spacer(Modifier.height(4.dp))
             Text(
                 tr(
