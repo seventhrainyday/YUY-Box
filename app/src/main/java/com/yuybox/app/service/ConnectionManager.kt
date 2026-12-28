@@ -149,13 +149,13 @@ object ConnectionManager {
                     ConfigMessage(
                         "IPV6_AUTO_ENABLED", "settings.ipv6Mode",
                         "当前网络检测到全局 IPv6，IPv6 自动模式已启用（TUN 分配 IPv6、AAAA 正常解析）",
-                        "切换网络后请重新连接/重载以重新评估",
+                        "切换网络后自动检测 IPv6 能力变化并重载会话以重新评估",
                     )
                 } else {
                     ConfigMessage(
                         "IPV6_AUTO_DISABLED", "settings.ipv6Mode",
                         "当前网络未检测到全局 IPv6，IPv6 自动模式已关闭 IPv6（TUN 不分配 IPv6、AAAA 返回空 NOERROR）",
-                        "切换网络后请重新连接/重载以重新评估",
+                        "切换网络后自动检测 IPv6 能力变化并重载会话以重新评估",
                     )
                 },
             )

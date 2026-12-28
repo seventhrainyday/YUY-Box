@@ -32,10 +32,15 @@ import com.yuybox.app.service.ServiceState
 import com.yuybox.app.service.TrafficStats
 import com.yuybox.app.sub.SubscriptionUpdateResult
 import com.yuybox.app.sub.SubscriptionScheduler
+import com.yuybox.app.system.GeoDataProvisioner
+import com.yuybox.app.system.GeoDataState
+import com.yuybox.app.system.GeoDataStatus
 import com.yuybox.app.test.ExitIpChecker
 import com.yuybox.app.test.TcpTester
 import com.yuybox.app.util.ConfigHash
 import com.yuybox.app.util.UpdateChecker
+import com.yuybox.app.util.UpdateCheckPolicy
+import com.yuybox.app.util.UpdateCheckTrigger
 import com.yuybox.core.backup.BackupCodec
 import com.yuybox.core.backup.BackupException
 import com.yuybox.core.backup.BackupPayload
@@ -151,11 +156,18 @@ data class UpdateState(
     val newer: Boolean? = null,
     val latestVersion: String = "",
     val url: String = "",
+    val assetUrl: String = "",
+    val assetName: String = "",
     val notes: String = "",
     val error: String? = null,
 )
 
-data class InstalledApp(val label: String, val packageName: String)
+data class InstalledApp(
+    val label: String,
+    val packageName: String,
+    /** Android 应用 uid；用于 UID 规则与“应用 UID”显示。 */
+    val uid: Int = 0,
+)
 
 data class BackupExport(
     val text: String,
@@ -216,6 +228,9 @@ data class UiState(
     val restorePreview: RestorePreviewState? = null,
     val backupBusy: Boolean = false,
     val ruleSetsBusy: Boolean = false,
+    /** GeoIP/GeoSite 数据状态（设置页显示数据日期；不触发网络）。 */
+    val geodataStatus: GeoDataStatus = GeoDataStatus(GeoDataState.MISSING, detail = "尚未读取"),
+    val geodataBusy: Boolean = false,
     val updateState: UpdateState = UpdateState(),
     val about: AboutInfo? = null,
     /** 等待用户确认的深链接动作（toggle/on/off/import/subscription/profile）。 */
@@ -250,6 +265,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var userWantsConnected = false
     private var unlockedInSession = false
     private var testJob: Job? = null
+    private var updateCheckJob: Job? = null
     private val processedDelays = LinkedHashSet<String>()
     private var lastScheduledAuto: Boolean? = null
     private var lastScheduledInterval: Int? = null
@@ -280,6 +296,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     updateRepo = BuildConfig.UPDATE_REPO,
                     fallbackCipher = app.cipher.usingFallbackKey,
                 ),
+                geodataStatus = GeoDataProvisioner.status(app),
             )
         }
         // 守卫阻断提示必须延迟到服务自动恢复有机会接管之后：跳板会先启动 YuyVpnService ACTION_START，
@@ -304,6 +321,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         collectServiceState()
         collectSettings()
         collectDelayResults()
+        // 启动后自动检查一次正式版更新；失败只写日志，手动「检查更新」才展示错误。
+        viewModelScope.launch {
+            delay(AUTO_UPDATE_CHECK_DELAY_MS)
+            checkForUpdates(manual = false)
+        }
     }
 
     private fun collectData() {
@@ -431,7 +453,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ======================= 导航/提示 =======================
     fun selectScreen(screen: AppScreen) {
-        _ui.update { it.copy(selectedScreen = screen) }
+        _ui.update {
+            it.copy(
+                selectedScreen = screen,
+                // 进入设置页时刷新 geodata 日期/可用状态（只读文件，不联网、不做全量哈希）。
+                geodataStatus = if (screen == AppScreen.SETTINGS) GeoDataProvisioner.status(app) else it.geodataStatus,
+            )
+        }
     }
 
     fun dismissActionError() {
@@ -842,7 +870,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 拖拽排序：必须传完整的节点 id 顺序（过滤/搜索状态下不要直接调用，避免顺序被截断）。 */
+    /**
+     * 拖拽排序：传完整的节点 id 顺序。过滤/搜索状态下由 UI 用 ProfileOrder.moveVisible
+     * 把可见拖拽合并回全量顺序；仓库也会用 mergeSubset 保护未列出的节点。
+     */
     fun reorderProfiles(orderedIds: List<String>) {
         viewModelScope.launch {
             repository.reorderProfiles(orderedIds)
@@ -1384,6 +1415,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cachedRuleSetTags(): Set<String> = app.ruleSetUpdater.cachedTags()
 
+    // ======================= GeoIP/GeoSite 数据 =======================
+    /** 设置页手动更新：下载→SHA256/结构校验→原子替换；失败保留旧数据并显示错误。 */
+    fun updateGeoData() {
+        if (_ui.value.geodataBusy) return
+        viewModelScope.launch {
+            _ui.update { it.copy(geodataBusy = true) }
+            try {
+                val result = withContext(Dispatchers.IO) { app.geoDataUpdater.update() }
+                val status = GeoDataProvisioner.status(app)
+                _ui.update { it.copy(geodataStatus = status, geodataBusy = false) }
+                if (result.success) {
+                    val date = result.dataDate ?: status.dataDate ?: "-"
+                    note(
+                        if (result.changed) "GeoIP/GeoSite 更新完成：数据日期 $date"
+                        else "GeoIP/GeoSite 已是最新：数据日期 $date",
+                    )
+                } else {
+                    fail("GeoIP/GeoSite 更新失败（继续使用旧数据）：${result.message}")
+                }
+            } catch (t: Throwable) {
+                _ui.update { it.copy(geodataBusy = false) }
+                fail("GeoIP/GeoSite 更新失败：${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+    }
+
     // ======================= 测速 =======================
     fun testTcp(profileId: String) {
         val profile = _ui.value.profiles.firstOrNull { it.id == profileId } ?: return
@@ -1917,24 +1974,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ======================= 更新检查 =======================
-    fun checkForUpdates() {
-        _ui.update { it.copy(updateState = UpdateState(checking = true)) }
-        viewModelScope.launch {
-            val result = runCatching { UpdateChecker.check(BuildConfig.UPDATE_REPO, BuildConfig.VERSION_NAME) }
+    /**
+     * [manual] 来自「检查更新」按钮：成功（有更新/已是最新）或失败都要给出结果。
+     * 自动检查只在发现严格更新的正式版时展示；失败/无更新静默，仅恢复原状态并写日志。
+     */
+    fun checkForUpdates(manual: Boolean = true) {
+        if (updateCheckJob?.isActive == true) return
+        val trigger = if (manual) UpdateCheckTrigger.MANUAL else UpdateCheckTrigger.AUTOMATIC
+        val previous = _ui.value.updateState
+        _ui.update { state ->
+            state.copy(
+                updateState = if (manual) {
+                    UpdateState(checking = true)
+                } else {
+                    previous.copy(checking = true)
+                },
+            )
+        }
+        updateCheckJob = viewModelScope.launch {
+            val result = try {
+                Result.success(
+                    UpdateChecker.check(
+                        repo = BuildConfig.UPDATE_REPO,
+                        currentVersion = BuildConfig.VERSION_NAME,
+                        preferredAbi = Build.SUPPORTED_ABIS.firstOrNull(),
+                    ),
+                )
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                Result.failure<com.yuybox.app.util.UpdateInfo>(t)
+            }
             _ui.update { state ->
                 result.fold(
                     onSuccess = { info ->
-                        state.copy(
-                            updateState = UpdateState(
-                                newer = info.newer,
-                                latestVersion = info.latestVersion,
-                                url = info.releaseUrl,
-                                notes = info.notes,
-                            ),
+                        val next = UpdateState(
+                            newer = info.newer,
+                            latestVersion = info.latestVersion,
+                            url = info.releaseUrl,
+                            assetUrl = info.assetUrl,
+                            assetName = info.assetName,
+                            notes = info.notes,
                         )
+                        if (UpdateCheckPolicy.shouldShowResult(trigger, info.newer)) {
+                            state.copy(updateState = next)
+                        } else {
+                            PersistentLog.append(
+                                "INFO",
+                                "[UPDATE] automatic check: already on latest stable v${info.latestVersion} (current $BuildConfig.VERSION_NAME)",
+                            )
+                            state.copy(updateState = previous.copy(checking = false))
+                        }
                     },
                     onFailure = { t ->
-                        state.copy(updateState = UpdateState(error = t.message ?: "检查更新失败"))
+                        val message = t.message ?: "检查更新失败"
+                        if (UpdateCheckPolicy.shouldShowFailure(trigger)) {
+                            PersistentLog.append("WARN", "[UPDATE] manual check failed: $message")
+                            state.copy(updateState = UpdateState(error = message))
+                        } else {
+                            PersistentLog.append("WARN", "[UPDATE] automatic check failed: $message")
+                            state.copy(updateState = previous.copy(checking = false))
+                        }
                     },
                 )
             }
@@ -1942,7 +2041,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ======================= 已安装应用（按应用代理/路由选择） =======================
-    suspend fun installedApps(): List<InstalledApp> = withContext(Dispatchers.IO) {
+    /**
+     * 读取已安装应用（含 uid）。读取失败/权限异常返回 null，由 UI 提示重试并保留手动输入兜底；
+     * 真正的 PackageManager 扫描在 IO 线程完成，不阻塞主线程。
+     */
+    suspend fun installedAppsOrNull(): List<InstalledApp>? = withContext(Dispatchers.IO) {
         runCatching {
             val pm = app.packageManager
             pm.getInstalledApplications(0)
@@ -1950,13 +2053,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     InstalledApp(
                         label = runCatching { pm.getApplicationLabel(info).toString() }.getOrDefault(info.packageName),
                         packageName = info.packageName,
+                        uid = info.uid,
                     )
                 }
                 .filter { it.packageName != app.packageName }
                 .distinctBy { it.packageName }
                 .sortedBy { it.label.lowercase() }
-        }.getOrDefault(emptyList())
+        }.getOrNull()
     }
+
+    /** 兼容旧调用：失败时按空列表处理。 */
+    suspend fun installedApps(): List<InstalledApp> = installedAppsOrNull().orEmpty()
 
     // ======================= 深链接 / 启动意图 =======================
     /**
@@ -2073,5 +2180,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val MAX_IMPORT_BYTES = 5 * 1024 * 1024
         private const val RELOAD_DEBOUNCE_MS = 300L
+        private const val AUTO_UPDATE_CHECK_DELAY_MS = 2500L
     }
 }

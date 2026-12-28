@@ -115,6 +115,10 @@ interface LatencyDao {
     @Query("SELECT * FROM latency WHERE profileId = :profileId")
     suspend fun get(profileId: String): LatencyEntity?
 
+    /** 一次性读取全部延迟记录（健康检查故障转移候选排序用，避免调用方为每个节点单独查询）。 */
+    @Query("SELECT * FROM latency")
+    suspend fun getAll(): List<LatencyEntity>
+
     @Upsert
     suspend fun upsert(entity: LatencyEntity)
 

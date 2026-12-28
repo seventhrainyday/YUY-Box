@@ -1,8 +1,11 @@
 package com.yuybox.app.util
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
 
 /**
  * 更新检查的版本比较必须严格单调：只有远端版本 > 当前版本才提示，
@@ -15,6 +18,8 @@ class UpdateCheckerTest {
         assertTrue(UpdateChecker.isStrictlyNewer("1.1.0", "1.0.9"))
         assertTrue(UpdateChecker.isStrictlyNewer("2.0.0", "1.99.99"))
         assertTrue(UpdateChecker.isStrictlyNewer("v1.2.10", "1.2.9"))
+        assertTrue(UpdateChecker.isStrictlyNewer("v1.0.16", "1.0.15"))
+        assertTrue(UpdateChecker.isStrictlyNewer("V1.0.16", "1.0.15"))
     }
 
     @Test
@@ -24,21 +29,182 @@ class UpdateCheckerTest {
         assertFalse(UpdateChecker.isStrictlyNewer("0.9.9", "1.0.0"))
         assertFalse(UpdateChecker.isStrictlyNewer("1.0.0", "1.0.1"))
         assertFalse(UpdateChecker.isStrictlyNewer("v0.1.0", "1.0.0"))
+        // 当前版本 1.0.15：同版与低版本都不提示，禁止降级。
+        assertFalse(UpdateChecker.isStrictlyNewer("v1.0.15", "1.0.15"))
+        assertFalse(UpdateChecker.isStrictlyNewer("v1.0.14", "1.0.15"))
     }
 
     @Test
     fun prereleaseOrGarbageTagsDoNotTriggerUpgrade() {
         assertFalse(UpdateChecker.isStrictlyNewer("1.0.1-beta.1", "1.0.0"))
+        assertFalse(UpdateChecker.isStrictlyNewer("v1.0.16-rc.1", "1.0.15"))
+        assertFalse(UpdateChecker.isStrictlyNewer("v1.0.16-beta", "1.0.15"))
         assertFalse(UpdateChecker.isStrictlyNewer("nightly", "1.0.0"))
         assertFalse(UpdateChecker.isStrictlyNewer("", "1.0.0"))
         assertFalse(UpdateChecker.isStrictlyNewer("v", "1.0.0"))
         assertFalse(UpdateChecker.isStrictlyNewer("1.2.3.4", "1.0.0"))
+        // 非严格 semver（缺段、前导零、带非版本前缀）一律忽略，不崩溃。
+        assertFalse(UpdateChecker.isStrictlyNewer("1.2", "1.0.0"))
+        assertFalse(UpdateChecker.isStrictlyNewer("01.0.16", "1.0.15"))
+        assertFalse(UpdateChecker.isStrictlyNewer("release-1.0.16", "1.0.15"))
+        assertFalse(UpdateChecker.isStrictlyNewer("v1.0.16-", "1.0.15"))
+        assertFalse(UpdateChecker.isStrictlyNewer("v1.0.16-rc..1", "1.0.15"))
+    }
+
+    @Test
+    fun cleanStableVersionBeatsSameCorePrerelease() {
+        // 当前是预发布（-rc）时，同核心版本的正式版按 semver 更高，应提示。
+        assertTrue(UpdateChecker.isStrictlyNewer("1.0.15", "1.0.15-rc.1"))
+        assertFalse(UpdateChecker.isStrictlyNewer("1.0.15-rc.2", "1.0.15-rc.1"))
+    }
+
+    @Test
+    fun buildMetadataDoesNotAffectPrecedence() {
+        assertFalse(UpdateChecker.isStrictlyNewer("1.0.15+build.7", "1.0.15"))
+        assertTrue(UpdateChecker.isStrictlyNewer("1.0.16+build.7", "1.0.15"))
     }
 
     @Test
     fun currentVersionWithDebugSuffixIsParsedAsBaseVersion() {
-        // debug 构建的 versionName 形如 1.0.0-debug：只比较数字部分，不因后缀触发更新
-        assertFalse(UpdateChecker.isStrictlyNewer("1.0.0", "1.0.0-debug"))
-        assertTrue(UpdateChecker.isStrictlyNewer("1.0.2", "1.0.1-debug"))
+        // debug 构建的 versionName 形如 1.0.15-debug：只比较数字部分，不因构建后缀触发更新
+        assertFalse(UpdateChecker.isStrictlyNewer("1.0.15", "1.0.15-debug"))
+        assertTrue(UpdateChecker.isStrictlyNewer("1.0.16", "1.0.15-debug"))
     }
+
+    @Test
+    fun parsesLatestStableReleaseAndAssets() {
+        val body = """
+            [
+              ${release("v1.0.16", notes = "修复若干问题\n更新日志第二行", assets = "[${apk("YUY-Box-1.0.16-arm64-v8a-release.apk")},${apk("YUY-Box-1.0.16-armeabi-v7a-release.apk")}]")},
+              ${release("v1.0.17-beta.1")},
+              ${release("v1.0.18", draft = true)},
+              ${release("v1.0.15")},
+              ${release("not-a-version")}
+            ]
+        """.trimIndent()
+
+        val info = UpdateChecker.parseReleases(body, "1.0.15", "arm64-v8a")
+
+        assertEquals("1.0.15", info.currentVersion)
+        assertEquals("1.0.16", info.latestVersion)
+        assertTrue(info.newer)
+        assertEquals("修复若干问题\n更新日志第二行", info.notes)
+        assertEquals("https://github.com/o/r/releases/tag/v1.0.16", info.releaseUrl)
+        assertEquals("YUY-Box-1.0.16-arm64-v8a-release.apk", info.assetName)
+        assertEquals(
+            "https://github.com/o/r/releases/download/v1/YUY-Box-1.0.16-arm64-v8a-release.apk",
+            info.assetUrl,
+        )
+    }
+
+    @Test
+    fun picksHighestStableSemverEvenWhenReleaseListIsUnsorted() {
+        val body = "[${release("v1.0.16")},${release("v1.0.18")},${release("v1.0.17")}]"
+        val info = UpdateChecker.parseReleases(body, "1.0.15")
+        assertEquals("1.0.18", info.latestVersion)
+        assertTrue(info.newer)
+    }
+
+    @Test
+    fun sameVersionIsNotAnUpdate() {
+        val info = UpdateChecker.parseReleases("[${release("v1.0.15")}]", "1.0.15")
+        assertEquals("1.0.15", info.latestVersion)
+        assertFalse(info.newer)
+    }
+
+    @Test
+    fun olderReleaseIsNeverOfferedAsUpdate() {
+        val info = UpdateChecker.parseReleases("[${release("v1.0.14")}]", "1.0.15")
+        assertEquals("1.0.14", info.latestVersion)
+        assertFalse(info.newer)
+    }
+
+    @Test
+    fun releasesWithoutStableVersionFailCleanly() {
+        val body = "[${release("v1.0.16-rc.1")},${release("nightly")},${release("v1.0.18", draft = true)},${release("v1.0.19", prerelease = true)}]"
+        val error = assertThrows(UpdateCheckException::class.java) {
+            UpdateChecker.parseReleases(body, "1.0.15")
+        }
+        assertTrue(error.message.orEmpty().contains("还没有正式发布版本"))
+    }
+
+    @Test
+    fun malformedApiBodyFailsCleanly() {
+        val error = assertThrows(UpdateCheckException::class.java) {
+            UpdateChecker.parseReleases("<html>bad gateway</html>", "1.0.15")
+        }
+        assertTrue(error.message.orEmpty().contains("无法解析"))
+    }
+
+    @Test
+    fun nonSuccessHttpStatusIsReported() {
+        val serverError = assertThrows(UpdateCheckException::class.java) {
+            UpdateChecker.handleResponse(503, "{}", "o/r", "1.0.15")
+        }
+        assertTrue(serverError.message.orEmpty().contains("HTTP 503"))
+
+        val notFound = assertThrows(UpdateCheckException::class.java) {
+            UpdateChecker.handleResponse(404, "{}", "o/r", "1.0.15")
+        }
+        assertTrue(notFound.message.orEmpty().contains("未找到"))
+
+        val limited = assertThrows(UpdateCheckException::class.java) {
+            UpdateChecker.handleResponse(403, "{}", "o/r", "1.0.15")
+        }
+        assertTrue(limited.message.orEmpty().contains("请求受限"))
+    }
+
+    @Test
+    fun timeoutHasReadableMessage() {
+        val message = UpdateChecker.describeNetworkFailure(SocketTimeoutException("timeout"))
+        assertTrue(message.contains("超时"))
+    }
+
+    @Test
+    fun invalidRepositoryIsRejected() {
+        val error = assertThrows(UpdateCheckException::class.java) {
+            UpdateChecker.normalizedRepo("not-a-repo")
+        }
+        assertTrue(error.message.orEmpty().contains("owner/repo"))
+        assertEquals("seventhrainyday/YUY-Box", UpdateChecker.normalizedRepo(" /seventhrainyday/YUY-Box/ "))
+    }
+
+    @Test
+    fun assetFallsBackToUniversalThenReleasePage() {
+        val universalBody = "[${release("v1.0.16", assets = "[${apk("YUY-Box-1.0.16-universal-release.apk")}]")}]"
+        val universal = UpdateChecker.parseReleases(universalBody, "1.0.15", "arm64-v8a")
+        assertEquals("YUY-Box-1.0.16-universal-release.apk", universal.assetName)
+
+        val mismatchedBody = "[${release("v1.0.16", assets = "[${apk("YUY-Box-1.0.16-arm64-v8a-release.apk")}]")}]"
+        val mismatched = UpdateChecker.parseReleases(mismatchedBody, "1.0.15", "armeabi-v7a")
+        assertEquals("", mismatched.assetUrl)
+        assertEquals("", mismatched.assetName)
+        // 没有匹配资产时仍保留 release 页面，UI 可以回退到手动下载。
+        assertEquals("https://github.com/o/r/releases/tag/v1.0.16", mismatched.releaseUrl)
+    }
+
+    @Test
+    fun nonHttpsUrlsFromApiAreIgnored() {
+        val assets = """[{"name":"evil.apk","browser_download_url":"javascript:alert(1)"}]"""
+        val body = "[${release("v1.0.16", assets = assets)}]"
+        val info = UpdateChecker.parseReleases(body, "1.0.15", "arm64-v8a")
+        assertEquals("", info.assetUrl)
+    }
+
+    private fun release(
+        tag: String,
+        draft: Boolean = false,
+        prerelease: Boolean = false,
+        notes: String = "",
+        assets: String = "[]",
+    ): String {
+        val escapedNotes = notes
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+        return """{"tag_name":"$tag","draft":$draft,"prerelease":$prerelease,"body":"$escapedNotes","html_url":"https://github.com/o/r/releases/tag/$tag","assets":$assets}"""
+    }
+
+    private fun apk(name: String): String =
+        """{"name":"$name","browser_download_url":"https://github.com/o/r/releases/download/v1/$name"}"""
 }

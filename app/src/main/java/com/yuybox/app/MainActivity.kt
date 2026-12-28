@@ -13,6 +13,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.system.ProcessRestart
 import com.yuybox.app.system.RestoreHandoffPolicy
+import com.yuybox.app.system.StartupTrace
 import com.yuybox.app.ui.YuyBoxAppUi
 import com.yuybox.app.ui.state.MainViewModel
 import kotlinx.coroutines.launch
@@ -22,6 +23,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        StartupTrace.markActivity("activity_create")
         enableEdgeToEdge()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -35,6 +37,8 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent { YuyBoxAppUi(viewModel) }
+        StartupTrace.markActivity("activity_content")
+        StartupTrace.logActivity(BuildConfig.DEBUG)
         // 切内核重启进程后，如果跳板未独立恢复连接（或恢复失败），在用户已授权 VPN 且设置加载后
         // 由 UI 触发一次自动恢复。不能以 savedInstanceState==null 为前提：进程重建/任务恢复时
         // 系统会带 saved state，否则 auto-connect 标记永远不会被消费（1.0.8 真机两次切内核无网根因）。

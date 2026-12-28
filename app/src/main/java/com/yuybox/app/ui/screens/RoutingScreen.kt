@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -19,15 +18,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,6 +37,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.yuybox.app.ui.components.AppIcon
+import com.yuybox.app.ui.components.AppPickerDialog
 import com.yuybox.app.ui.components.BannerTone
 import com.yuybox.app.ui.components.DropdownField
 import com.yuybox.app.ui.components.InfoBanner
@@ -48,6 +46,7 @@ import com.yuybox.app.ui.components.LabeledField
 import com.yuybox.app.ui.components.SectionTitle
 import com.yuybox.app.ui.components.SwitchRow
 import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.ui.state.AppRuleLogic
 import com.yuybox.app.ui.state.InstalledApp
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
@@ -121,6 +120,16 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
     var addRuleOpen by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<RouteRule?>(null) }
     var appPickerOpen by remember { mutableStateOf(false) }
+    // 已安装应用列表：规则列表显示、规则选择器、VPN 分应用选择器共用一次读取结果。
+    var installedApps by remember { mutableStateOf<List<InstalledApp>?>(null) }
+    var appsLoadFailed by remember { mutableStateOf(false) }
+    var appsLoadAttempt by remember { mutableStateOf(0) }
+    LaunchedEffect(appsLoadAttempt) {
+        appsLoadFailed = false
+        val loaded = viewModel.installedAppsOrNull()
+        installedApps = loaded
+        appsLoadFailed = loaded == null
+    }
     val sortedRules = remember(ui.rules) { ui.rules.sortedWith(compareBy({ it.sortOrder }, { it.id })) }
     LazyColumn(
         modifier = modifier,
@@ -213,6 +222,7 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
             RuleCard(
                 rule = rule,
                 ui = ui,
+                apps = installedApps.orEmpty(),
                 onEdit = { editingRule = rule },
                 onDelete = { viewModel.deleteRule(rule.id) },
                 onToggle = { enabled -> viewModel.setRuleEnabled(rule, enabled) },
@@ -272,6 +282,9 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(8.dp))
+                    val vpnAppDisplays = remember(ui.settings.perAppVpnPackages, installedApps) {
+                        AppRuleLogic.packageDisplays(ui.settings.perAppVpnPackages, installedApps.orEmpty())
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             tr("已选择 ${ui.settings.perAppVpnPackages.size} 个应用", "${ui.settings.perAppVpnPackages.size} apps selected"),
@@ -281,11 +294,22 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                         OutlinedButton(onClick = { appPickerOpen = true }) {
                             Text(tr("选择应用", "Choose apps"))
                         }
+                        if (ui.settings.perAppVpnPackages.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    // 只清空分应用包名列表；enabled / mode 保持不变。
+                                    viewModel.updateSettings { it.copy(perAppVpnPackages = emptyList()) }
+                                },
+                            ) {
+                                Text(tr("清除", "Clear"))
+                            }
+                        }
                     }
-                    if (ui.settings.perAppVpnPackages.isNotEmpty()) {
+                    if (vpnAppDisplays.isNotEmpty()) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            ui.settings.perAppVpnPackages.take(4).joinToString(", ") + if (ui.settings.perAppVpnPackages.size > 4) " …" else "",
+                            vpnAppDisplays.take(4).joinToString(", ") { it.primary } + if (vpnAppDisplays.size > 4) " …" else "",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -319,6 +343,9 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         RuleEditorDialog(
             initial = editingRule,
             ui = ui,
+            apps = installedApps,
+            appsLoadFailed = appsLoadFailed,
+            onRetryApps = { appsLoadAttempt += 1 },
             onDismiss = {
                 addRuleOpen = false
                 editingRule = null
@@ -332,13 +359,21 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
     }
     if (appPickerOpen) {
         AppPickerDialog(
-            initial = ui.settings.perAppVpnPackages,
-            viewModel = viewModel,
+            title = tr("选择应用（VPN 分应用）", "Choose apps (per-app VPN)"),
+            apps = installedApps,
+            initialSelectedPackages = ui.settings.perAppVpnPackages.toSet(),
+            uidMode = false,
+            loadFailed = appsLoadFailed,
+            onRetry = { appsLoadAttempt += 1 },
             onDismiss = { appPickerOpen = false },
             onApply = { packages ->
                 appPickerOpen = false
-                viewModel.updateSettings { it.copy(perAppVpnPackages = packages) }
+                viewModel.updateSettings { it.copy(perAppVpnPackages = packages.sorted()) }
             },
+            footerNote = tr(
+                "YUY-Box 自身不在列表中：sing-box 下留在 VPN 内；Mihomo/Xray 下自身流量直连，出口检测测到的是直连出口。",
+                "YUY-Box itself is not listed: it stays inside the VPN under sing-box; under Mihomo/Xray its own traffic is direct and the exit check shows the direct exit.",
+            ),
         )
     }
 }
@@ -347,6 +382,7 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
 private fun RuleCard(
     rule: RouteRule,
     ui: UiState,
+    apps: List<InstalledApp>,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onToggle: (Boolean) -> Unit,
@@ -367,12 +403,56 @@ private fun RuleCard(
                         Text(tr("已禁用", "Disabled"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
                     }
                 }
-                Text(
-                    rule.value.ifBlank { tr("（空值）", "(empty)") },
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                val appRule = rule.type == RuleType.PACKAGE || rule.type == RuleType.UID
+                val appDisplays: List<AppRuleLogic.AppDisplay> = remember(rule.value, rule.type, apps) {
+                    if (appRule) AppRuleLogic.ruleDisplays(rule.value, rule.type, apps) else emptyList()
+                }
+                if (appRule && appDisplays.isNotEmpty()) {
+                    appDisplays.take(5).forEach { display ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            display.app?.let { app ->
+                                AppIcon(
+                                    packageName = app.packageName,
+                                    label = display.primary,
+                                    modifier = Modifier.padding(end = 6.dp),
+                                    size = 22.dp,
+                                )
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    display.primary,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val secondary = display.secondary
+                                if (secondary != null && secondary != display.primary) {
+                                    Text(
+                                        if (rule.type == RuleType.UID) "$secondary · UID ${display.token}" else secondary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (appDisplays.size > 5) {
+                        Text(
+                            "… +${appDisplays.size - 5}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    Text(
+                        rule.value.ifBlank { tr("（空值）", "(empty)") },
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
                     "→ " + outboundLabel(rule.outbound, ui),
                     style = MaterialTheme.typography.bodySmall,
@@ -394,13 +474,22 @@ private fun RuleCard(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RuleEditorDialog(initial: RouteRule?, ui: UiState, onDismiss: () -> Unit, onSave: (RouteRule) -> Unit) {
+private fun RuleEditorDialog(
+    initial: RouteRule?,
+    ui: UiState,
+    apps: List<InstalledApp>?,
+    appsLoadFailed: Boolean,
+    onRetryApps: () -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (RouteRule) -> Unit,
+) {
     var type by remember { mutableStateOf(initial?.type ?: RuleType.DOMAIN_SUFFIX) }
     var value by remember { mutableStateOf(initial?.value ?: "") }
     var outbound by remember { mutableStateOf(initial?.outbound ?: OutboundRefs.PROXY) }
     var invert by remember { mutableStateOf(initial?.invert ?: false) }
     var enabled by remember { mutableStateOf(initial?.enabled ?: true) }
     var error by remember { mutableStateOf<String?>(null) }
+    var appPickerOpen by remember { mutableStateOf(false) }
     val proxyLabel = tr("当前节点（proxy）", "Active profile (proxy)")
     val directLabel = tr("直连（direct）", "Direct")
     val blockLabel = tr("阻断（block）", "Block")
@@ -443,6 +532,40 @@ private fun RuleEditorDialog(initial: RouteRule?, ui: UiState, onDismiss: () -> 
                     hint = ruleValueHint(type),
                     singleLine = false,
                 )
+                if (type == RuleType.PACKAGE || type == RuleType.UID) {
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = { appPickerOpen = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(YuyIcons.List, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr("从应用列表选择", "Choose from installed apps"))
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    when {
+                        appsLoadFailed -> InfoBanner(
+                            tr(
+                                "已安装应用读取失败，仍可直接在上方手动输入包名/UID。",
+                                "Could not load installed apps; you can still type packages/UIDs above.",
+                            ),
+                            tone = BannerTone.WARN,
+                        )
+                        apps == null -> Text(
+                            tr("正在读取已安装应用…仍可手动输入。", "Loading installed apps… manual input still works."),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        else -> Text(
+                            tr(
+                                "勾选后自动填入；只替换已安装应用对应的值，手动输入的其他内容会保留。",
+                                "Selections are filled in automatically; only installed-app values are replaced, manual entries are kept.",
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 DropdownField(
                     label = tr("命中后发往", "Then send to"),
@@ -485,74 +608,27 @@ private fun RuleEditorDialog(initial: RouteRule?, ui: UiState, onDismiss: () -> 
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
     )
-}
-
-@Composable
-private fun AppPickerDialog(
-    initial: List<String>,
-    viewModel: MainViewModel,
-    onDismiss: () -> Unit,
-    onApply: (List<String>) -> Unit,
-) {
-    var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
-    var selected by remember { mutableStateOf(initial.toSet()) }
-    var query by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) { apps = viewModel.installedApps() }
-    val filtered = remember(apps, query) {
-        val q = query.trim().lowercase()
-        apps.orEmpty().filter { q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
+    if (appPickerOpen) {
+        AppPickerDialog(
+            title = if (type == RuleType.UID) {
+                tr("选择应用（写入 UID）", "Choose apps (write UID)")
+            } else {
+                tr("选择应用（写入包名）", "Choose apps (write package name)")
+            },
+            apps = apps,
+            initialSelectedPackages = AppRuleLogic.selectedPackages(value, type, apps.orEmpty()),
+            uidMode = type == RuleType.UID,
+            loadFailed = appsLoadFailed,
+            onRetry = onRetryApps,
+            onDismiss = { appPickerOpen = false },
+            onApply = { packages ->
+                value = AppRuleLogic.mergeSelection(value, type, packages, apps.orEmpty())
+                appPickerOpen = false
+            },
+            footerNote = tr(
+                "只替换已安装应用对应的值，手动输入的其他内容会保留。",
+                "Only installed-app values are replaced; other manual entries are kept.",
+            ),
+        )
     }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(tr("选择应用", "Choose apps")) },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text(tr("搜索应用名或包名", "Search app or package")) },
-                    leadingIcon = { Icon(YuyIcons.Search, contentDescription = null) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                )
-                Spacer(Modifier.height(8.dp))
-                val list = apps
-                if (list == null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp))
-                        Text(tr("正在读取已安装应用…", "Loading installed apps…"))
-                    }
-                } else if (filtered.isEmpty()) {
-                    Text(tr("没有匹配的应用", "No matching apps"), style = MaterialTheme.typography.bodySmall)
-                } else {
-                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                        items(filtered, key = { it.packageName }) { appItem ->
-                            val checked = appItem.packageName in selected
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(
-                                    checked = checked,
-                                    onCheckedChange = { value ->
-                                        selected = if (value) selected + appItem.packageName else selected - appItem.packageName
-                                    },
-                                )
-                                Column(Modifier.weight(1f)) {
-                                    Text(appItem.label, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(appItem.packageName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                Text(tr("YUY-Box 自身不在列表中：sing-box 下留在 VPN 内；Mihomo/Xray 下自身流量直连，出口检测测到的是直连出口。", "YUY-Box itself is not listed: it stays inside the VPN under sing-box; under Mihomo/Xray its own traffic is direct and the exit check shows the direct exit."), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        },
-        confirmButton = { TextButton(onClick = { onApply(selected.toList().sorted()) }) { Text(tr("确定（${selected.size}）", "Apply (${selected.size})")) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
-    )
 }

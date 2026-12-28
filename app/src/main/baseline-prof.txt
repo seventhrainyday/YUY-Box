@@ -1,0 +1,12 @@
+# YUY-Box 1.0.15 baseline profile（手工维护的最小启动关键路径集合）。
+# 说明：这是首版手工 profile，仅覆盖 Application/Activity/MainViewModel 入口与 Compose UI 主路径；
+# 正式版应由 androidx.baselineprofile 在真机/模拟器上采集后替换（需接入 macrobenchmark 模块）。
+# 格式：L<class>; 为整类热点，HSPL<method> 为启动期热点方法。
+Lcom/yuybox/app/YuyBoxApp;
+Lcom/yuybox/app/MainActivity;
+Lcom/yuybox/app/ui/state/MainViewModel;
+Lcom/yuybox/app/ui/YuyBoxAppUiKt;
+Lcom/yuybox/app/ui/theme/ThemeKt;
+Lcom/yuybox/app/service/YuyVpnService;
+HSPLcom/yuybox/app/YuyBoxApp;->onCreate()V
+HSPLcom/yuybox/app/MainActivity;->onCreate(Landroid/os/Bundle;)V

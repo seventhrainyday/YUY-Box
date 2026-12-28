@@ -40,7 +40,9 @@ class GeoDataProvisionerTest {
     }
 
     @Test
-    fun bundledGeodataAssetsMatchSha256Constants() {
+    fun referenceGeodataAssetsMatchSha256Constants() {
+        // 1.0.15 起这两个 .dat 不进入 APK（build.gradle.kts sourceSets 排除），
+        // 仅作为 scripts/fetch-geodata.sh、validate-kernel-configs.sh 与旧版升级数据校验的参考资产。
         val dir = listOf(
             File("src/main/assets/geodata"),
             File("app/src/main/assets/geodata"),
@@ -271,6 +273,69 @@ class GeoDataProvisionerTest {
         foreignTemps.forEach { assertTrue("不应清理 ${it.name}", it.exists()) }
     }
 
+    @Test
+    fun statusReportsMissingWithoutCreatingFilesOrMarker() {
+        val filesDir = tempDir("geodata-status-missing-test")
+
+        val status = GeoDataProvisioner.status(filesDir, verifySha = false)
+
+        assertEquals(GeoDataState.MISSING, status.state)
+        assertTrue(status.detail.orEmpty().contains("尚未下载"))
+        assertFalse(File(filesDir, ".geodata-version").exists())
+        assertTrue(tmpFiles(filesDir).isEmpty())
+    }
+
+    @Test
+    fun metaBackedUpdateVerifiesFourTargetsAndReportsDataDate() {
+        val filesDir = tempDir("geodata-meta-verify-test")
+        installMetaBackedData(filesDir, "2026-12-28")
+
+        var opened = 0
+        GeoDataProvisioner.ensureLocked(
+            filesDir = filesDir,
+            openAsset = {
+                opened += 1
+                throw AssertionError("meta 命中时不应重新读取资产")
+            },
+            geositeSha256 = "0".repeat(64),
+            geoipSha256 = "0".repeat(64),
+        )
+
+        assertEquals(0, opened)
+        val status = GeoDataProvisioner.status(filesDir, verifySha = true)
+        assertEquals(GeoDataState.READY, status.state)
+        assertEquals("2026-12-28", status.dataDate)
+        assertEquals("在线更新", status.source)
+        assertTrue(status.version.orEmpty().startsWith("v2fly-20261228-"))
+    }
+
+    @Test
+    fun metaBackedTamperedTargetFailsClosedAndKeepsMarker() {
+        val filesDir = tempDir("geodata-meta-tampered-test")
+        installMetaBackedData(filesDir, "2026-12-28")
+        File(filesDir, "geoip.dat").writeBytes(ByteArray(geoipBytes.size) { 'X'.code.toByte() })
+        val markerBefore = File(filesDir, ".geodata-version").readText()
+
+        var opened = 0
+        val error = assertThrows(IllegalStateException::class.java) {
+            GeoDataProvisioner.ensureLocked(
+                filesDir = filesDir,
+                openAsset = {
+                    opened += 1
+                    throw AssertionError("数据被篡改时应拒绝启动，而不是静默重下/复制")
+                },
+                geositeSha256 = sha256(geositeBytes),
+                geoipSha256 = sha256(geoipBytes),
+            )
+        }
+
+        assertEquals(0, opened)
+        assertTrue(error.message.orEmpty().contains("SHA256 校验失败"))
+        assertTrue(error.message.orEmpty().contains("geoip.dat"))
+        assertEquals(markerBefore, File(filesDir, ".geodata-version").readText())
+        assertEquals(GeoDataState.INVALID, GeoDataProvisioner.status(filesDir, verifySha = true).state)
+    }
+
     private fun tempDir(prefix: String): File =
         Files.createTempDirectory(prefix).toFile()
 
@@ -313,6 +378,26 @@ class GeoDataProvisionerTest {
 
     private fun assertBytes(expected: ByteArray, actual: File) {
         assertTrue("${actual.name} 内容不一致", expected.contentEquals(actual.readBytes()))
+    }
+
+    private fun installMetaBackedData(filesDir: File, date: String) {
+        val mihomoDir = File(filesDir, "mihomo").apply { mkdirs() }
+        File(filesDir, "geosite.dat").writeBytes(geositeBytes)
+        File(filesDir, "geoip.dat").writeBytes(geoipBytes)
+        File(mihomoDir, "geosite.dat").writeBytes(geositeBytes)
+        File(mihomoDir, "geoip.dat").writeBytes(geoipBytes)
+        val version = "v2fly-${date.replace("-", "")}-${sha256(geositeBytes).take(8)}${sha256(geoipBytes).take(8)}"
+        GeoDataProvisioner.writeMetaAtomically(
+            filesDir,
+            GeoDataMeta(
+                version = version,
+                dataDate = date,
+                updatedAtMs = 1_766_937_600_000L,
+                geositeSha256 = sha256(geositeBytes),
+                geoipSha256 = sha256(geoipBytes),
+            ),
+        )
+        GeoDataProvisioner.writeMarkerAtomically(File(filesDir, ".geodata-version"), version)
     }
 
     private fun tmpFiles(dir: File): List<File> =

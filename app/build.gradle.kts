@@ -9,7 +9,7 @@ plugins {
 }
 
 val releaseKeystore = System.getenv("YUYBOX_KEYSTORE")?.let { File(it) }?.takeIf { it.isFile }
-// 版本号由 tag 注入（CI 设置 YUYBOX_VERSION_NAME，去掉前缀 v）；本地默认 1.0.14。
+// 版本号由 tag 注入（CI 设置 YUYBOX_VERSION_NAME，去掉前缀 v）；本地默认 1.0.15。
 val injectedVersionName = System.getenv("YUYBOX_VERSION_NAME")?.trim()?.removePrefix("v")?.takeIf { it.isNotBlank() }
 // versionCode 由版本号派生：major*10000 + minor*100 + patch（1.0.2 -> 10002），保证 tag 发版单调递增。
 fun deriveVersionCode(name: String): Int {
@@ -18,13 +18,20 @@ fun deriveVersionCode(name: String): Int {
     if (parts.isEmpty()) return 1
     return parts.getOrElse(0) { 0 } * 10_000 + parts.getOrElse(1) { 0 } * 100 + parts.getOrElse(2) { 0 }
 }
-val effectiveVersionName = injectedVersionName ?: "1.0.14"
+val effectiveVersionName = injectedVersionName ?: "1.0.15"
 // tag 发布构建必须使用正式签名；未配置签名时直接失败，而不是产出 debug 签名的 release 包。
 // 仅在真正执行 Release 打包任务时检查：同一 tag 构建里的单测/lint 步骤此时还未解密签名，
 // 不能因为它们配置工程就抛错。
 val releaseTaskRequested = gradle.startParameter.taskNames.any {
     it.contains("Release", ignoreCase = true) || it.contains("release", ignoreCase = false)
 }
+// 1.0.15：默认不压缩 .so（extractNativeLibs=false，直接从 APK 按页加载，减少安装解压耗时）。
+// 三个内核 .so 体积大，不压缩会让 APK 明显变大；如需压缩可临时 -Pyuybox.legacyJniPackaging=true
+// 以换取更小分发包（代价是安装时解压、启动加载更慢）。默认值按 1.0.15 启动优化要求为 false。
+val legacyJniPackaging = providers.gradleProperty("yuybox.legacyJniPackaging")
+    .orNull
+    ?.toBooleanStrictOrNull()
+    ?: false
 if (System.getenv("YUYBOX_REQUIRE_RELEASE_SIGNING") == "true" && releaseKeystore == null && releaseTaskRequested) {
     throw GradleException("Release build requires signing: set YUYBOX_KEYSTORE and YUYBOX_KEYSTORE_PASSWORD / YUYBOX_KEY_ALIAS / YUYBOX_KEY_PASSWORD")
 }
@@ -93,11 +100,21 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        // 1.0.15：27MB 的 geosite.dat/geoip.dat 不再随 APK 打包，改为按需首启下载 +
+        // WorkManager 12h 更新（GeoDataUpdater，SHA256 校验、原子替换、失败保留旧版）。
+        // ignoreAssetsPatterns 按目录/文件名匹配（aapt2 规则），"geodata" 会跳过整个目录。
+        // 仓库内 src/main/assets/geodata 仍保留给 scripts/fetch-geodata.sh、
+        // scripts/validate-kernel-configs.sh 与 JVM 单测使用，只是不进入 APK。
+        ignoreAssetsPatterns.add("geodata")
+        ignoreAssetsPatterns.add("geodata/*")
+    }
+
     packaging {
         jniLibs {
             // 三个内核 AAR 的 jni/<abi>/*.so 合并后由 ABI splits 按 ABI 过滤进对应分包；
             // 这里不排除任何内核 .so（libbox / libmihomo / libxray 以及它们依赖的 .so 都要保留）。
-            useLegacyPackaging = true
+            useLegacyPackaging = legacyJniPackaging
         }
         resources {
             excludes += setOf(
@@ -172,6 +189,8 @@ dependencies {
     ksp("androidx.room:room-compiler:2.8.5")
     implementation("androidx.datastore:datastore-preferences:1.3.0")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
+    // Baseline Profile 安装器（配合 app/src/main/baseline-prof.txt 与库自带 profile，启动期安装）。
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")

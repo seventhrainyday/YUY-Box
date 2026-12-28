@@ -43,6 +43,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.engine.EngineRegistry
+import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.ui.components.BannerTone
 import com.yuybox.app.ui.components.CodeText
 import com.yuybox.app.ui.components.DropdownField
@@ -87,6 +88,8 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     var timeoutText by remember(ui.settings.testTimeoutMs) { mutableStateOf(ui.settings.testTimeoutMs.toString()) }
     var concurrencyText by remember(ui.settings.testConcurrency) { mutableStateOf(ui.settings.testConcurrency.toString()) }
     var intervalText by remember(ui.settings.subscriptionIntervalHours) { mutableStateOf(ui.settings.subscriptionIntervalHours.toString()) }
+    var healthIntervalText by remember(ui.settings.nodeHealthCheckIntervalSeconds) { mutableStateOf(ui.settings.nodeHealthCheckIntervalSeconds.toString()) }
+    var healthError by remember { mutableStateOf<String?>(null) }
     var tunError by remember { mutableStateOf<String?>(null) }
     var netError by remember { mutableStateOf<String?>(null) }
     var speedError by remember { mutableStateOf<String?>(null) }
@@ -98,6 +101,7 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     val speedTimeoutErrorMsg = tr("超时必须在 500 到 30000 毫秒之间", "Timeout must be 500..30000 ms")
     val speedConcurrencyErrorMsg = tr("并发数必须在 1 到 32 之间", "Concurrency must be 1..32")
     val intervalErrorMsg = tr("订阅更新间隔必须在 1 到 168 小时之间", "Interval must be 1..168 hours")
+    val healthIntervalErrorMsg = tr("健康检查间隔必须在 15 到 600 秒之间", "Health check interval must be 15..600 seconds")
 
     LazyColumn(
         modifier = modifier,
@@ -353,11 +357,51 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 }) { Text(tr("应用订阅间隔", "Apply interval")) }
                 subError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 Spacer(Modifier.height(6.dp))
+                SwitchRow(
+                    title = tr("订阅更新经代理 (proxy)", "Update subscriptions via proxy (proxy)"),
+                    subtitle = tr(
+                        "默认直连；开启后经当前代理的本地 SOCKS/HTTP 入站下载，需要已连接且本地入站开启。单个订阅可在编辑里覆盖。",
+                        "Direct by default; when on, downloads go through the active proxy's local SOCKS/HTTP inbound (requires a connection and local inbound). Each subscription can override this.",
+                    ),
+                    checked = ui.settings.subscriptionUpdateViaProxy,
+                    onCheckedChange = { checked ->
+                        viewModel.updateSettings { s -> s.copy(subscriptionUpdateViaProxy = checked) }
+                    },
+                )
+                Spacer(Modifier.height(6.dp))
                 Text(
                     tr("TCP 测速直接用当前网络连接节点；URL 测速通过运行中的内核出站完成，需要先连接，且不会打断已有连接。", "TCP tests connect to the node directly; URL tests run through the active core and require a connection."),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Spacer(Modifier.height(10.dp))
+                SwitchRow(
+                    title = tr("节点健康检查（自动故障转移）", "Node health check (auto failover)"),
+                    subtitle = tr(
+                        "单节点模式下周期 URL 探活；连续 3 次失败自动切换到同订阅/分组内延迟最低且已启用的可用节点，并通知原因与新节点。自动测速组/链式组不接管；息屏时探活间隔拉长。",
+                        "Periodic URL probes in single-node mode; after 3 consecutive failures, switches to the lowest-latency enabled usable node in the same group/subscription and notifies the reason and new node. URL-test/chain groups are not taken over; probe interval is longer with the screen off.",
+                    ),
+                    checked = ui.settings.nodeHealthCheckEnabled,
+                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(nodeHealthCheckEnabled = checked) } },
+                )
+                Spacer(Modifier.height(4.dp))
+                LabeledField(
+                    healthIntervalText,
+                    { healthIntervalText = it.filter { ch -> ch.isDigit() }.take(3) },
+                    tr("健康检查间隔（秒，15–600）", "Health check interval (s, 15–600)"),
+                    keyboardType = KeyboardType.Number,
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(onClick = {
+                    val seconds = healthIntervalText.toIntOrNull()
+                    if (seconds == null || seconds !in 15..600) {
+                        healthError = healthIntervalErrorMsg
+                    } else {
+                        healthError = null
+                        viewModel.updateSettings { s -> s.copy(nodeHealthCheckIntervalSeconds = seconds) }
+                    }
+                }) { Text(tr("应用健康检查间隔", "Apply health check interval")) }
+                healthError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(onClick = { viewModel.resetAllTraffic() }, modifier = Modifier.fillMaxWidth()) {
                     Text(tr("重置全部节点流量统计", "Reset all node traffic stats"))
@@ -416,6 +460,56 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     tr(
                         "节点/链路实际使用的内核由全局默认内核与节点级覆盖共同决定（节点覆盖优先）；上面三行是本 APK 内置的固定内核版本。",
                         "A node/chain uses the core chosen by the global default plus the per-node override (override wins); the three versions above are the fixed cores bundled in this APK.",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        item(key = "geodata") {
+            SettingsCard(tr("GeoIP/GeoSite 数据", "GeoIP / GeoSite data")) {
+                val geodata = ui.geodataStatus
+                InfoRow(
+                    tr("数据日期", "Data date"),
+                    geodata.dataDate ?: tr("未下载", "Not downloaded"),
+                )
+                InfoRow(
+                    tr("数据来源", "Source"),
+                    geodata.source ?: tr("未知", "Unknown"),
+                )
+                if (geodata.state != GeoDataState.READY) {
+                    Spacer(Modifier.height(6.dp))
+                    InfoBanner(
+                        geodata.detail ?: tr(
+                            "geodata 尚未就绪：Mihomo/Xray 首次使用前需要联网下载。",
+                            "Geodata not ready: a network download is required before first use of Mihomo/Xray.",
+                        ),
+                        tone = BannerTone.WARN,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { viewModel.updateGeoData() },
+                    enabled = !ui.geodataBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (ui.geodataBusy) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        if (ui.geodataBusy) tr("正在更新…", "Updating…")
+                        else tr("立即更新 GeoIP/GeoSite", "Update GeoIP/GeoSite now"),
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr(
+                        "Mihomo/Xray 使用 geosite.dat/geoip.dat（sing-box 使用 .srs）。联网时每 12 小时自动检查；" +
+                            "下载先校验 SHA256 与数据格式再原子替换，失败保留旧数据；APK 不再内置 27MB 数据。",
+                        "Mihomo/Xray use geosite.dat/geoip.dat (sing-box uses .srs). Checked every 12 hours when online; " +
+                            "downloads are SHA256/format verified before atomic replacement, failures keep the old data. " +
+                            "The 27MB data is no longer bundled in the APK.",
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -589,17 +683,50 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                         )
                         if (update.notes.isNotBlank()) {
                             Spacer(Modifier.height(6.dp))
-                            Text(update.notes.take(1200), style = MaterialTheme.typography.bodySmall, maxLines = 12, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                tr("更新日志：", "Release notes:"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                update.notes.take(4000),
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 20,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         Spacer(Modifier.height(6.dp))
+                        if (update.assetUrl.isNotBlank()) {
+                            Button(onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.assetUrl)))
+                                }
+                            }) {
+                                Text(tr("下载 APK（系统浏览器/下载器）", "Download APK (browser/download manager)"))
+                            }
+                            if (update.assetName.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    tr("安装包：${update.assetName}", "Package: ${update.assetName}"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                        }
                         OutlinedButton(onClick = {
                             if (update.url.isNotBlank()) {
-                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url))) }
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url)))
+                                }
                             }
                         }) { Text(tr("打开发布页（手动下载安装）", "Open release page (manual download)")) }
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            tr("本项目不提供应用内静默安装；请从发布页下载签名 APK 手工安装。", "No in-app silent install; download the signed APK from the release page."),
+                            tr(
+                                "下载由系统浏览器/下载器完成，本项目不提供应用内静默安装；请下载签名 APK 后手工安装。",
+                                "Downloads are handled by the system browser/download manager; no in-app silent install. Install the signed APK manually.",
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

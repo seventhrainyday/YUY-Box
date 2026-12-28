@@ -32,6 +32,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -63,12 +65,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
@@ -83,8 +87,11 @@ import com.yuybox.app.ui.components.LabeledField
 import com.yuybox.app.service.YuyNotifications
 import com.yuybox.app.ui.components.LatencyBadge
 import com.yuybox.app.ui.components.PillText
+import com.yuybox.app.ui.components.rememberReorderState
+import com.yuybox.app.ui.components.reorderHandle
 import com.yuybox.app.ui.components.SwitchRow
 import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.data.ProfileOrder
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.ui.state.ImportReport
@@ -127,6 +134,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     var deleteConfirm by remember { mutableStateOf<Set<String>?>(null) }
     var manageMenu by remember { mutableStateOf(false) }
     var addSubOpen by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.takeIf { it.isNotBlank() }?.let { viewModel.importText(it) }
@@ -193,6 +201,22 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 )
             }
         }
+    }
+
+    // 拖拽排序：只允许手动顺序模式；把手动顺序里的可见拖拽合并回全量顺序，
+    // 过滤/搜索时未显示的节点保持在原槽位，不会改写跨组/跨订阅顺序。
+    val reorderState = rememberReorderState { from, to ->
+        if (sortMode == ProfileSort.MANUAL) {
+            val allIds = ui.profiles.map { it.id }
+            val visibleIds = filtered.map { it.id }
+            if (from in visibleIds.indices && to in visibleIds.indices) {
+                val next = ProfileOrder.moveVisible(allIds, visibleIds, from, to)
+                if (next != allIds) viewModel.reorderProfiles(next)
+            }
+        }
+    }
+    LaunchedEffect(filtered.map { it.id }) {
+        reorderState.cancel()
     }
 
     fun toggleSelection(id: String) {
@@ -298,6 +322,24 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     }
                 }
             }
+            if (filtered.isNotEmpty()) {
+                Text(
+                    text = when {
+                        sortMode != ProfileSort.MANUAL ->
+                            tr("切换到「手动顺序」后可用左侧手柄拖拽排序", "Switch to Manual sort to drag with the handle")
+                        query.isNotBlank() || filterGroup != null ->
+                            tr(
+                                "长按左侧手柄拖动排序；只调整当前显示的节点，其他节点保持原位",
+                                "Long-press the handle to reorder; only shown profiles move, others keep their place",
+                            )
+                        else ->
+                            tr("长按节点左侧手柄拖动排序", "Long-press the handle on the left to drag and reorder")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 4.dp),
+                )
+            }
             if (selectionMode) {
                 YuyCard(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -357,46 +399,81 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 )
             } else {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(filtered, key = { it.id }) { profile ->
-                        ProfileCard(
-                            profile = profile,
-                            ui = ui,
-                            isActive = ui.settings.selectedProfileId == profile.id,
-                            inSelection = profile.id in selection,
-                            selectionMode = selectionMode,
-                            onClick = {
-                                if (selectionMode) toggleSelection(profile.id) else viewModel.selectProfile(profile.id)
-                            },
-                            onLongClick = {
-                                selectionMode = true
-                                toggleSelection(profile.id)
-                            },
-                            onEdit = {
-                                editingProfile = profile
-                                editorOpen = true
-                            },
-                            onClone = { viewModel.cloneProfile(profile.id) },
-                            onQr = { qrProfile = profile },
-                            onCopyLink = {
-                                val link = viewModel.linkFor(profile)
-                                if (link == null) {
-                                    Toast.makeText(context, linkUnavailableMsg, Toast.LENGTH_SHORT).show()
-                                } else {
-                                    context.getSystemService(ClipboardManager::class.java)
-                                        ?.setPrimaryClip(android.content.ClipData.newPlainText("profile", link))
-                                    Toast.makeText(context, linkCopiedMsg, Toast.LENGTH_SHORT).show()
+                    itemsIndexed(filtered, key = { _, profile -> profile.id }) { index, profile ->
+                        val manualSort = sortMode == ProfileSort.MANUAL
+                        val dragEnabled = manualSort && !selectionMode
+                        val isDragging = reorderState.isDraggingIndex(index)
+                        val isTarget = reorderState.isTargetIndex(index)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .graphicsLayer { translationY = if (isDragging) reorderState.offsetY else 0f }
+                                .zIndex(if (isDragging) 1f else 0f),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (manualSort) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .reorderHandle(reorderState, index, listState, enabled = dragEnabled),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        YuyIcons.SwapVert,
+                                        contentDescription = tr("长按拖动排序", "Long-press to reorder"),
+                                        tint = if (dragEnabled) {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        } else {
+                                            MaterialTheme.colorScheme.outlineVariant
+                                        },
+                                    )
                                 }
-                            },
-                            onDelete = { deleteConfirm = setOf(profile.id) },
-                            onToggleEnabled = { viewModel.setProfileEnabled(profile.id, !profile.enabled) },
-                            onTcpTest = { viewModel.testTcp(profile.id) },
-                            onUrlTest = { viewModel.testUrl(profile.id) },
-                            onResetTraffic = { viewModel.resetProfileTraffic(profile.id) },
-                        )
+                                Spacer(Modifier.width(2.dp))
+                            }
+                            Box(Modifier.weight(1f)) {
+                                ProfileCard(
+                                    profile = profile,
+                                    ui = ui,
+                                    isActive = ui.settings.selectedProfileId == profile.id,
+                                    inSelection = profile.id in selection,
+                                    selectionMode = selectionMode,
+                                    dragHighlighted = isTarget || isDragging,
+                                    onClick = {
+                                        if (selectionMode) toggleSelection(profile.id) else viewModel.selectProfile(profile.id)
+                                    },
+                                    onLongClick = {
+                                        selectionMode = true
+                                        toggleSelection(profile.id)
+                                    },
+                                    onEdit = {
+                                        editingProfile = profile
+                                        editorOpen = true
+                                    },
+                                    onClone = { viewModel.cloneProfile(profile.id) },
+                                    onQr = { qrProfile = profile },
+                                    onCopyLink = {
+                                        val link = viewModel.linkFor(profile)
+                                        if (link == null) {
+                                            Toast.makeText(context, linkUnavailableMsg, Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            context.getSystemService(ClipboardManager::class.java)
+                                                ?.setPrimaryClip(android.content.ClipData.newPlainText("profile", link))
+                                            Toast.makeText(context, linkCopiedMsg, Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onDelete = { deleteConfirm = setOf(profile.id) },
+                                    onToggleEnabled = { viewModel.setProfileEnabled(profile.id, !profile.enabled) },
+                                    onTcpTest = { viewModel.testTcp(profile.id) },
+                                    onUrlTest = { viewModel.testUrl(profile.id) },
+                                    onResetTraffic = { viewModel.resetProfileTraffic(profile.id) },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -561,6 +638,7 @@ private fun ProfileCard(
     isActive: Boolean,
     inSelection: Boolean,
     selectionMode: Boolean,
+    dragHighlighted: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onEdit: () -> Unit,
@@ -583,7 +661,7 @@ private fun ProfileCard(
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-        selected = isActive || inSelection,
+        selected = isActive || inSelection || dragHighlighted,
         contentPadding = PaddingValues(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {

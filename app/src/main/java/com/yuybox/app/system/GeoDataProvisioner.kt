@@ -12,42 +12,110 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
+/** geodata 是否可用（供设置页显示；不触发网络，默认也不做全量哈希）。 */
+enum class GeoDataState { MISSING, READY, INVALID }
+
+data class GeoDataStatus(
+    val state: GeoDataState,
+    val version: String? = null,
+    val dataDate: String? = null,
+    val updatedAtMs: Long? = null,
+    val source: String? = null,
+    val detail: String? = null,
+)
+
+internal data class GeoDataMeta(
+    val version: String,
+    val dataDate: String,
+    val updatedAtMs: Long,
+    val geositeSha256: String,
+    val geoipSha256: String,
+)
+
 /**
- * 离线 geodata 供应器（Mihomo/Xray 共用一套 Xray v26.9.30 官方 geosite.dat/geoip.dat）：
- * - 资产随 APK 打包（app/src/main/assets/geodata），首次使用或版本标记变化时解压到 files/ 与 files/mihomo/；
- * - 运行时完全离线，不触发 Mihomo/Xray 的 geodata 在线下载；
- * - Xray 读取 files/geosite.dat + files/geoip.dat（xray.location.asset=filesDir）；
- * - Mihomo 读取 files/mihomo/geosite.dat + geoip.dat（大小写不敏感匹配，config 使用 geodata-mode:true）。
+ * geodata 供应器（Mihomo/Xray 共用的 geosite.dat/geoip.dat）：
+ *
+ * 1.0.15 起 APK 不再打包 27MB 的 .dat（app/build.gradle.kts 的
+ * `androidResources.ignoreAssetsPatterns.add("geodata")`）：
+ * - 已安装的数据用 `.geodata-version`（版本）+ `.geodata-meta`（SHA256/数据日期）描述；
+ *   每次启动都对 4 个目标文件做真实 SHA256 校验，缺失/损坏 fail-closed，不静默回退。
+ * - 有标记但校验失败：拒绝启动（不自动覆盖，保留取证现场），用户可在设置页手动更新。
+ * - 无标记且无内置资产（正常新安装）：按需首次下载，下载先校验 SHA256 + 结构后原子替换；
+ *   离线/下载失败时抛出带明确指引的异常，Mihomo/Xray 不启动，绝不静默直连。
+ * - 旧版本（1.0.7–1.0.14）已解压的 `.geodata-version == VERSION` 数据继续可用，
+ *   升级后无需联网（保留 [VERSION]/[GEOSITE_SHA256]/[GEOIP_SHA256] 的兼容校验）。
+ *
+ * 仓库内 `app/src/main/assets/geodata/*.dat` 仍保留给 scripts/fetch-geodata.sh、
+ * scripts/validate-kernel-configs.sh 与 JVM 单测使用，只是不进入 APK。
  */
 object GeoDataProvisioner {
     const val VERSION = "xray-v26.9.30-geodata-20261227"
-    private const val GEOSITE_FILE = "geosite.dat"
-    private const val GEOIP_FILE = "geoip.dat"
+
+    /** 仓库参考资产（VERSION 对应）的数据日期，用于旧版本已解压数据的日期显示。 */
+    const val DATA_DATE = "2026-12-27"
+
+    internal const val GEOSITE_FILE = "geosite.dat"
+    internal const val GEOIP_FILE = "geoip.dat"
     private const val GEOSITE_ASSET = "geodata/geosite.dat"
     private const val GEOIP_ASSET = "geodata/geoip.dat"
-    private const val MARKER_FILE = ".geodata-version"
-    private const val MIHOMO_DIR = "mihomo"
+    internal const val MARKER_FILE = ".geodata-version"
+    internal const val META_FILE = ".geodata-meta"
+    internal const val MIHOMO_DIR = "mihomo"
     const val GEOSITE_SHA256 = "51211fde21696bbde05d1102f47f586261e98987a3cae23f7dd1cd742c62c2d2"
     const val GEOIP_SHA256 = "3cf2236c19063c1c80803368cca5ff589c5033129fdf9ba154230c689b81fc2a"
+
+    const val MISSING_HINT =
+        "尚未下载 GeoIP/GeoSite 数据。请联网后在「设置 → GeoIP/GeoSite 数据」点击更新；" +
+            "Mihomo/Xray 的绕过大陆依赖 geosite.dat/geoip.dat，未就绪时会拒绝启动（不会回退直连）。"
 
     private val lock = Any()
 
     fun ensure(context: Context) {
         synchronized(lock) {
+            val filesDir = context.filesDir
             val assets = context.assets
-            ensureLocked(
-                filesDir = context.filesDir,
-                openAsset = { path -> assets.open(path) },
-                onProvisioned = { message -> PersistentLog.append("INFO", message) },
-                onFailed = { message -> PersistentLog.append("ERROR", message) },
-            )
+            val openAsset = { path: String -> assets.open(path) }
+            val onProvisioned: (String) -> Unit = { PersistentLog.append("INFO", it) }
+            val onFailed: (String) -> Unit = { PersistentLog.append("ERROR", it) }
+
+            val marker = File(filesDir, MARKER_FILE)
+            val markerText = runCatching { if (marker.isFile) marker.readText().trim() else "" }
+                .getOrNull().orEmpty()
+            if (markerText.isNotEmpty()) {
+                // 已有版本标记：严格校验（含 meta 版本），损坏直接 fail-closed，不静默覆盖。
+                ensureLocked(filesDir, openAsset, onProvisioned = onProvisioned, onFailed = onFailed)
+                return
+            }
+
+            // 无标记：先尝试内置资产（开发/旧构建仍可能包含），不可用时按需首次下载。
+            val assetError = try {
+                // 1.0.15 起 APK 默认不含 .dat，这里的“资产缺失”是正常情况，先不记 ERROR；
+                // 只有在线更新也失败时才由下方统一记录并提示。
+                ensureLocked(filesDir, openAsset, onProvisioned = onProvisioned, onFailed = {})
+                return
+            } catch (t: Throwable) {
+                t
+            }
+
+            val summary = GeoDataUpdater(
+                filesDir = filesDir,
+                log = { level, message -> PersistentLog.append(level, message) },
+            ).updateBlocking()
+            if (!summary.success) {
+                val message = "$MISSING_HINT（下载失败：${summary.message}）"
+                PersistentLog.append("ERROR", "[geodata] $message")
+                throw IllegalStateException(message, assetError)
+            }
+            // 下载成功后再按 meta 严格校验一次；失败即抛出（fail-closed）。
+            ensureLocked(filesDir, openAsset, onProvisioned = onProvisioned, onFailed = onFailed)
         }
     }
 
     /**
      * 可单测的供应入口（不依赖 Android Context/AssetManager）：
-     * - marker 命中当前 VERSION 时，每次启动都对 4 个目标文件做真实 SHA256 校验，缺失/损坏直接抛错；
-     * - marker 缺失/版本变化或首次安装时，从资产复制到临时文件并校验 SHA256，通过后才原子替换目标；
+     * - 已有 marker：若 `.geodata-meta` 与 marker 版本一致，按 meta 的 SHA256 校验；
+     *   若 marker == [VERSION]，按传入的（默认常量）SHA256 校验；失败抛错且不覆盖。
+     * - marker 缺失/版本不识别：从内置资产复制到临时文件并校验 SHA256，通过后才原子替换目标。
      * - 任一步失败都抛 IllegalStateException，调用方必须拒绝启动 Mihomo/Xray（fail-closed）。
      */
     internal fun ensureLocked(
@@ -65,7 +133,8 @@ object GeoDataProvisioner {
                 onFailed("[geodata] failed to provision bundled geodata: ${t.javaClass.name}: ${t.message}")
             }
             throw IllegalStateException(
-                "离线 geodata 资产缺失或无法解压（Mihomo/Xray 绕过大陆需要 geosite.dat/geoip.dat）：${t.message}",
+                "离线 geodata 资产缺失或无法解压（Mihomo/Xray 需要 geosite.dat/geoip.dat；" +
+                    "也可在 设置 → GeoIP/GeoSite 数据 在线更新）：${t.message}",
                 t,
             )
         }
@@ -80,17 +149,20 @@ object GeoDataProvisioner {
     ) {
         val mihomoDir = File(filesDir, MIHOMO_DIR)
         val marker = File(filesDir, MARKER_FILE)
-        val xrayGeoSite = File(filesDir, GEOSITE_FILE)
-        val xrayGeoIp = File(filesDir, GEOIP_FILE)
+        val markerText = runCatching { marker.readText().trim() }.getOrNull().orEmpty()
 
-        if (runCatching { marker.readText().trim() }.getOrNull() == VERSION) {
-            // marker 只代表“上次完整供应过”。每次启动仍须逐字节 SHA256 校验，绝不能只看 length>0；
-            // 缺失、截断、被替换都 fail-closed，不静默回退到复制或直接启动。
-            verifyOrThrow(xrayGeoSite, geositeSha256, GEOSITE_FILE)
-            verifyOrThrow(xrayGeoIp, geoipSha256, GEOIP_FILE)
-            verifyOrThrow(File(mihomoDir, GEOSITE_FILE), geositeSha256, "$MIHOMO_DIR/$GEOSITE_FILE")
-            verifyOrThrow(File(mihomoDir, GEOIP_FILE), geoipSha256, "$MIHOMO_DIR/$GEOIP_FILE")
-            return
+        if (markerText.isNotEmpty()) {
+            val meta = readMeta(filesDir)
+            if (meta != null && meta.version == markerText) {
+                // 在线更新写入的数据：按 meta 记录的 SHA256 严格校验 4 个目标。
+                verifyAll(filesDir, meta.geositeSha256, meta.geoipSha256)
+                return
+            }
+            if (markerText == VERSION) {
+                // 1.0.7–1.0.14 解压的内置数据：继续按固定常量校验，升级后离线可用。
+                verifyAll(filesDir, geositeSha256, geoipSha256)
+                return
+            }
         }
 
         // 崩溃可能留下上次的临时文件；只清理本供应器自己的 .tmp 名称，不碰目标文件和其他文件。
@@ -100,16 +172,16 @@ object GeoDataProvisioner {
             throw IOException("无法创建目录：$mihomoDir")
         }
         // 资产先写临时文件并验 SHA256，校验通过后才原子替换目标；损坏资产不会覆盖现有目标。
-        installAsset(openAsset, GEOSITE_ASSET, xrayGeoSite, geositeSha256, "assets/$GEOSITE_ASSET")
-        installAsset(openAsset, GEOIP_ASSET, xrayGeoIp, geoipSha256, "assets/$GEOIP_ASSET")
-        installVerifiedCopy(
-            xrayGeoSite,
+        installAsset(openAsset, GEOSITE_ASSET, File(filesDir, GEOSITE_FILE), geositeSha256, "assets/$GEOSITE_ASSET")
+        installAsset(openAsset, GEOIP_ASSET, File(filesDir, GEOIP_FILE), geoipSha256, "assets/$GEOIP_ASSET")
+        installFromFile(
+            File(filesDir, GEOSITE_FILE),
             File(mihomoDir, GEOSITE_FILE),
             geositeSha256,
             "$MIHOMO_DIR/$GEOSITE_FILE",
         )
-        installVerifiedCopy(
-            xrayGeoIp,
+        installFromFile(
+            File(filesDir, GEOIP_FILE),
             File(mihomoDir, GEOIP_FILE),
             geoipSha256,
             "$MIHOMO_DIR/$GEOIP_FILE",
@@ -118,9 +190,104 @@ object GeoDataProvisioner {
         writeMarkerAtomically(marker, VERSION)
         runCatching {
             onProvisioned(
-                "[geodata] provisioned offline geodata: geosite=${xrayGeoSite.length()} geoip=${xrayGeoIp.length()} version=$VERSION",
+                "[geodata] provisioned offline geodata: geosite=${File(filesDir, GEOSITE_FILE).length()} " +
+                    "geoip=${File(filesDir, GEOIP_FILE).length()} version=$VERSION",
             )
         }
+    }
+
+    /** 设置页/状态展示（不联网、不做全量哈希）。 */
+    fun status(context: Context): GeoDataStatus = status(context.filesDir, verifySha = false)
+
+    internal fun status(filesDir: File, verifySha: Boolean = false): GeoDataStatus {
+        val marker = File(filesDir, MARKER_FILE)
+        val markerText = runCatching { if (marker.isFile) marker.readText().trim() else "" }
+            .getOrNull().orEmpty()
+        val meta = readMeta(filesDir)
+        val targets = listOf(
+            File(filesDir, GEOSITE_FILE),
+            File(filesDir, GEOIP_FILE),
+            File(File(filesDir, MIHOMO_DIR), GEOSITE_FILE),
+            File(File(filesDir, MIHOMO_DIR), GEOIP_FILE),
+        )
+        val anyTarget = targets.any { it.isFile && it.length() > 0L }
+
+        if (markerText.isEmpty()) {
+            return if (!anyTarget) {
+                GeoDataStatus(GeoDataState.MISSING, detail = "尚未下载（首次启用 Mihomo/Xray 前需联网更新）")
+            } else {
+                GeoDataStatus(GeoDataState.MISSING, detail = "geodata 版本标记缺失，需要重新更新")
+            }
+        }
+
+        val version: String
+        val dataDate: String?
+        val updatedAt: Long?
+        val geositeSha256: String
+        val geoipSha256: String
+        val source: String
+        if (meta != null && meta.version == markerText) {
+            version = meta.version
+            dataDate = meta.dataDate
+            updatedAt = meta.updatedAtMs
+            geositeSha256 = meta.geositeSha256
+            geoipSha256 = meta.geoipSha256
+            source = "在线更新"
+        } else if (markerText == VERSION) {
+            version = VERSION
+            dataDate = DATA_DATE
+            updatedAt = null
+            geositeSha256 = GEOSITE_SHA256
+            geoipSha256 = GEOIP_SHA256
+            source = "APK 内置（旧版升级数据）"
+        } else {
+            return GeoDataStatus(
+                GeoDataState.INVALID,
+                version = markerText,
+                detail = "无法识别的 geodata 版本标记，请重新更新数据",
+            )
+        }
+
+        val missing = targets.filter { !it.isFile || it.length() <= 0L }
+        if (missing.isNotEmpty()) {
+            return GeoDataStatus(
+                GeoDataState.INVALID,
+                version = version,
+                dataDate = dataDate,
+                updatedAtMs = updatedAt,
+                source = source,
+                detail = "geodata 文件缺失：${missing.joinToString("、") { it.name }}",
+            )
+        }
+        if (verifySha) {
+            try {
+                verifyAll(filesDir, geositeSha256, geoipSha256)
+            } catch (t: Throwable) {
+                return GeoDataStatus(
+                    GeoDataState.INVALID,
+                    version = version,
+                    dataDate = dataDate,
+                    updatedAtMs = updatedAt,
+                    source = source,
+                    detail = t.message ?: "geodata SHA256 校验失败",
+                )
+            }
+        }
+        return GeoDataStatus(
+            GeoDataState.READY,
+            version = version,
+            dataDate = dataDate,
+            updatedAtMs = updatedAt,
+            source = source,
+        )
+    }
+
+    internal fun verifyAll(filesDir: File, geositeSha256: String, geoipSha256: String) {
+        val mihomoDir = File(filesDir, MIHOMO_DIR)
+        verifyOrThrow(File(filesDir, GEOSITE_FILE), geositeSha256, GEOSITE_FILE)
+        verifyOrThrow(File(filesDir, GEOIP_FILE), geoipSha256, GEOIP_FILE)
+        verifyOrThrow(File(mihomoDir, GEOSITE_FILE), geositeSha256, "$MIHOMO_DIR/$GEOSITE_FILE")
+        verifyOrThrow(File(mihomoDir, GEOIP_FILE), geoipSha256, "$MIHOMO_DIR/$GEOIP_FILE")
     }
 
     internal fun sha256Hex(file: File): String {
@@ -136,6 +303,9 @@ object GeoDataProvisioner {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
+    internal fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
     internal fun verifyOrThrow(file: File, expectedSha256: String, label: String) {
         if (!file.isFile || file.length() <= 0L) {
             throw IllegalStateException("离线 geodata 缺失：$label（拒绝启动 Mihomo/Xray 绕过大陆）")
@@ -143,8 +313,74 @@ object GeoDataProvisioner {
         val actual = sha256Hex(file)
         if (!actual.equals(expectedSha256, ignoreCase = true)) {
             throw IllegalStateException(
-                "离线 geodata SHA256 校验失败：$label（期望 $expectedSha256，实际 $actual）；拒绝以损坏数据启动，请更新/重装 APK",
+                "离线 geodata SHA256 校验失败：$label（期望 $expectedSha256，实际 $actual）；" +
+                    "拒绝以损坏数据启动，请在设置页更新 geodata 或重装 APK",
             )
+        }
+    }
+
+    internal fun readMeta(filesDir: File): GeoDataMeta? {
+        val file = File(filesDir, META_FILE)
+        if (!file.isFile) return null
+        return runCatching {
+            val values = HashMap<String, String>()
+            file.readLines(Charsets.UTF_8).forEach { line ->
+                val idx = line.indexOf('=')
+                if (idx > 0) values[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+            }
+            val version = values["version"].orEmpty()
+            val date = values["dataDate"].orEmpty()
+            val updated = values["updatedAt"]?.toLongOrNull() ?: 0L
+            val gs = values["geositeSha256"].orEmpty().lowercase()
+            val gi = values["geoipSha256"].orEmpty().lowercase()
+            if (version.isEmpty() || date.isEmpty() || gs.length != 64 || gi.length != 64) {
+                null
+            } else {
+                GeoDataMeta(version, date, updated, gs, gi)
+            }
+        }.getOrNull()
+    }
+
+    internal fun writeMetaAtomically(filesDir: File, meta: GeoDataMeta) {
+        val target = File(filesDir, META_FILE)
+        if (!filesDir.isDirectory && !filesDir.mkdirs()) {
+            throw IOException("无法创建目录：$filesDir")
+        }
+        val tmp = File.createTempFile("$META_FILE.", ".tmp", filesDir)
+        try {
+            val text = buildString {
+                append("version=").append(meta.version).append('\n')
+                append("dataDate=").append(meta.dataDate).append('\n')
+                append("updatedAt=").append(meta.updatedAtMs).append('\n')
+                append("geositeSha256=").append(meta.geositeSha256).append('\n')
+                append("geoipSha256=").append(meta.geoipSha256).append('\n')
+            }
+            FileOutputStream(tmp).use { output ->
+                output.write(text.toByteArray(Charsets.UTF_8))
+                output.flush()
+                output.fd.sync()
+            }
+            moveReplace(tmp, target)
+        } finally {
+            runCatching { Files.deleteIfExists(tmp.toPath()) }
+        }
+    }
+
+    internal fun writeMarkerAtomically(marker: File, version: String) {
+        val parent = marker.parentFile ?: throw IOException("无法确定标记目录：$marker")
+        if (!parent.isDirectory && !parent.mkdirs()) {
+            throw IOException("无法创建目录：$parent")
+        }
+        val tmp = File.createTempFile("${marker.name}.", ".tmp", parent)
+        try {
+            FileOutputStream(tmp).use { output ->
+                output.write(version.toByteArray(Charsets.UTF_8))
+                output.flush()
+                output.fd.sync()
+            }
+            moveReplace(tmp, marker)
+        } finally {
+            runCatching { Files.deleteIfExists(tmp.toPath()) }
         }
     }
 
@@ -160,7 +396,7 @@ object GeoDataProvisioner {
         }
     }
 
-    private fun installVerifiedCopy(
+    internal fun installFromFile(
         source: File,
         target: File,
         expectedSha256: String,
@@ -197,25 +433,7 @@ object GeoDataProvisioner {
         }
     }
 
-    private fun writeMarkerAtomically(marker: File, version: String) {
-        val parent = marker.parentFile ?: throw IOException("无法确定标记目录：$marker")
-        if (!parent.isDirectory && !parent.mkdirs()) {
-            throw IOException("无法创建目录：$parent")
-        }
-        val tmp = File.createTempFile("${marker.name}.", ".tmp", parent)
-        try {
-            FileOutputStream(tmp).use { output ->
-                output.write(version.toByteArray(Charsets.UTF_8))
-                output.flush()
-                output.fd.sync()
-            }
-            moveReplace(tmp, marker)
-        } finally {
-            runCatching { Files.deleteIfExists(tmp.toPath()) }
-        }
-    }
-
-    private fun moveReplace(source: File, target: File) {
+    internal fun moveReplace(source: File, target: File) {
         try {
             Files.move(
                 source.toPath(),
@@ -236,7 +454,8 @@ object GeoDataProvisioner {
             if (!name.endsWith(".tmp")) continue
             val mine = name.startsWith("$GEOSITE_FILE.") ||
                 name.startsWith("$GEOIP_FILE.") ||
-                name.startsWith("$MARKER_FILE.")
+                name.startsWith("$MARKER_FILE.") ||
+                name.startsWith("$META_FILE.")
             if (mine) runCatching { file.delete() }
         }
     }

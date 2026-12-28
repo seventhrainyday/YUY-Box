@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -36,6 +38,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.yuybox.app.ui.components.BannerTone
+import com.yuybox.app.ui.components.DropdownField
 import com.yuybox.app.ui.components.EmptyState
 import com.yuybox.app.ui.components.InfoBanner
 import com.yuybox.app.ui.components.LabeledField
@@ -48,7 +51,8 @@ import com.yuybox.app.ui.theme.formatDateTime
 import com.yuybox.app.ui.theme.maskUrl
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.Subscription
-import java.util.Locale
+import com.yuybox.core.model.UpdatePath
+import com.yuybox.app.sub.SubscriptionUpdatePolicy
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -114,6 +118,7 @@ fun SubscriptionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifie
             SubscriptionCard(
                 subscription = sub,
                 nodeCount = subscriptionCounts[sub.id] ?: 0,
+                configuredPath = SubscriptionUpdatePolicy.pathFor(sub, ui.settings),
                 onUpdate = { viewModel.updateSubscription(sub.id) },
                 onEdit = { editing = sub },
                 onDelete = { deleteTarget = sub },
@@ -169,6 +174,7 @@ fun SubscriptionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifie
 private fun SubscriptionCard(
     subscription: Subscription,
     nodeCount: Int,
+    configuredPath: UpdatePath,
     onUpdate: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -227,6 +233,14 @@ private fun SubscriptionCard(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Text(
+            tr("更新方式：", "Update path: ") + updatePathLabel(configuredPath) +
+                (subscription.lastPath?.let {
+                    "  ·  " + tr("上次路径：", "Last path: ") + updatePathLabel(it)
+                } ?: ""),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         val lastError = subscription.lastError
         if (!lastError.isNullOrBlank()) {
             Spacer(Modifier.height(4.dp))
@@ -234,6 +248,17 @@ private fun SubscriptionCard(
                 lastError,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
+            )
+        } else if (subscription.lastAttemptAt > 0) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                if (subscription.lastUpdatedAt >= subscription.lastAttemptAt) {
+                    tr("上次更新：成功", "Last update: succeeded")
+                } else {
+                    tr("上次检查：无变化（304）", "Last check: not modified (304)")
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
             )
         }
         Spacer(Modifier.height(6.dp))
@@ -298,6 +323,15 @@ private fun SubEditDialog(subscription: Subscription, onDismiss: () -> Unit, onS
     var name by remember { mutableStateOf(subscription.name) }
     var url by remember { mutableStateOf(subscription.url) }
     var interval by remember { mutableStateOf(subscription.intervalHours.toString()) }
+    var routeMode by remember {
+        mutableStateOf(
+            when (subscription.updateViaProxy) {
+                true -> "proxy"
+                false -> "direct"
+                null -> "inherit"
+            },
+        )
+    }
     var error by remember { mutableStateOf<String?>(null) }
     val invalidUrlMsg = tr("订阅地址必须以 http:// 或 https:// 开头", "URL must start with http:// or https://")
     val invalidIntervalMsg = tr("更新间隔必须是不小于 1 的整数小时", "Interval must be ≥ 1 hour")
@@ -305,12 +339,32 @@ private fun SubEditDialog(subscription: Subscription, onDismiss: () -> Unit, onS
         onDismissRequest = onDismiss,
         title = { Text(tr("编辑订阅", "Edit subscription")) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 LabeledField(name, { name = it }, tr("名称", "Name"))
                 Spacer(Modifier.height(8.dp))
                 LabeledField(url, { url = it }, "URL", keyboardType = KeyboardType.Uri)
                 Spacer(Modifier.height(8.dp))
                 LabeledField(interval, { interval = it.filter { ch -> ch.isDigit() }.take(3) }, tr("更新间隔（小时，仅记录）", "Interval (hours)"), keyboardType = KeyboardType.Number)
+                Spacer(Modifier.height(8.dp))
+                DropdownField(
+                    label = tr("更新方式", "Update path"),
+                    value = routeMode,
+                    options = listOf(
+                        "inherit" to tr("跟随全局设置", "Follow global setting"),
+                        "direct" to tr("直连 (direct)", "Direct (direct)"),
+                        "proxy" to tr("经代理 (proxy)", "Via proxy (proxy)"),
+                    ),
+                    onSelect = { routeMode = it },
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr(
+                        "经代理使用当前代理的本地 SOCKS/HTTP 入站，需要已连接且本地入站开启；失败不会回退直连，旧节点保留。",
+                        "Via proxy uses the active proxy's local SOCKS/HTTP inbound; a connection and the local inbound are required. Failures never fall back to direct and keep old profiles.",
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 error?.let {
                     Spacer(Modifier.height(6.dp))
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -329,9 +383,27 @@ private fun SubEditDialog(subscription: Subscription, onDismiss: () -> Unit, onS
                     error = invalidIntervalMsg
                     return@TextButton
                 }
-                onSave(subscription.copy(name = name.trim().ifBlank { subscription.name }, url = trimmedUrl, intervalHours = hours))
+                val updateViaProxy = when (routeMode) {
+                    "proxy" -> true
+                    "direct" -> false
+                    else -> null
+                }
+                onSave(
+                    subscription.copy(
+                        name = name.trim().ifBlank { subscription.name },
+                        url = trimmedUrl,
+                        intervalHours = hours,
+                        updateViaProxy = updateViaProxy,
+                    ),
+                )
             }) { Text(tr("保存", "Save")) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
     )
+}
+
+@Composable
+private fun updatePathLabel(path: UpdatePath): String = when (path) {
+    UpdatePath.DIRECT -> tr("直连 (direct)", "Direct (direct)")
+    UpdatePath.PROXY -> tr("经代理 (proxy)", "Via proxy (proxy)")
 }

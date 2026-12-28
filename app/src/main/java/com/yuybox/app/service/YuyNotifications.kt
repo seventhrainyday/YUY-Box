@@ -41,6 +41,8 @@ object YuyNotifications {
     const val CHANNEL_STATUS = "yuy_status"
     const val CHANNEL_MISC = "yuy_misc"
     const val NOTIFICATION_ID = 11001
+    /** 1.0.15 #1 健康检查/自动故障转移的独立提示通知（与常驻状态通知分开，不静默）。 */
+    const val HEALTH_ALERT_NOTIFICATION_ID = NOTIFICATION_ID + 2
     const val PUBLIC_TITLE = "YUY-Box"
 
     fun createChannels(context: Context) {
@@ -265,6 +267,41 @@ object YuyNotifications {
                     groupName = group,
                 )
             }
+        }
+    }
+
+    /**
+     * 节点健康检查的一次性提示（CHANNEL_MISC，IMPORTANCE_DEFAULT，不静默）：
+     * 用于自动切换原因/新节点、无候选保持旧连接、切换失败等。标题与正文由策略层生成，
+     * 锁屏 publicVersion 仅显示隐藏文案（不泄露节点名）。
+     */
+    fun postHealthAlert(context: Context, title: String, text: String) {
+        val manager = runCatching { context.getSystemService(NotificationManager::class.java) }.getOrNull() ?: return
+        runCatching {
+            val isChinese = Locale.getDefault().language.startsWith("zh")
+            val contentIntent = PendingIntent.getActivity(
+                context,
+                0,
+                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val publicNotification = NotificationCompat.Builder(context, CHANNEL_MISC)
+                .setSmallIcon(R.drawable.ic_stat_yuy)
+                .setContentTitle(PUBLIC_TITLE)
+                .setContentText(publicStatusText(isChinese))
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .build()
+            val notification = NotificationCompat.Builder(context, CHANNEL_MISC)
+                .setSmallIcon(R.drawable.ic_stat_yuy)
+                .setContentTitle(title.take(80))
+                .setContentText(text.take(180))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(800)))
+                .setAutoCancel(true)
+                .setContentIntent(contentIntent)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotification)
+                .build()
+            manager.notify(HEALTH_ALERT_NOTIFICATION_ID, notification)
         }
     }
 
