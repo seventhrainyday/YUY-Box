@@ -42,8 +42,17 @@ object MihomoNative {
 - JNI 符号：`Java_com_yuybox_app_engine_mihomo_MihomoNative_start` / `_stop` / `_version`。
 - `start` 是同步调用，可能阻塞（规则/订阅 provider 初始化），必须在后台线程调用。
 - `version()` 返回构建时注入的 `v1.19.0`（`constant.Version`）。
-- 重复 `start()` 会先停止旧实例再加载新配置；`stop()` 关闭 controller API、TUN 和监听器，
-  并重置 mihomo 的 TUN 配置缓存，可用相同配置/fd 再次 `start()`。
+- 重复 `start()` 会先停止旧实例再加载新配置；`stop()` 关闭 controller API、
+  HTTP/SOCKS/mixed/redir/tproxy/ShadowSocks/Vmess/TUIC 监听、`listeners:` 入站、
+  `tunnels:`、DNS 监听和 TUN，并重置 mihomo 的 TUN 配置缓存，可用相同配置/fd 再次
+  `start()`。
+- 1.0.12：`stop()` 在关闭后对 controller 和所有已启动的代理端口做 `waitTCPClosed`
+  校验并写日志；2 秒内仍能接受 TCP 连接（端口仍被占用/关闭失败）时返回非空错误，
+  不静默吞掉失败。下次 `start()` 内的监听校验/应用侧启动前预检会再次拦截仍被占用的端口。
+- 1.0.12：`start()` 在 `hub.Parse` 之后校验配置里的 `port` / `socks-port` /
+  `mixed-port` 确实在监听；mihomo 的 `ReCreateHTTP/Socks/Mixed` 绑定失败只写内核日志
+  不返回错误，wrapper 通过 `waitTCPListening` 把端口占用（例如 2080 被旧进程占用）
+  转成 `start()` 的非空错误。
 
 ## 配置约定（务必与 YAML 生成器保持一致）
 

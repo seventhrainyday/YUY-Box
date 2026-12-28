@@ -41,11 +41,11 @@ class MainActivity : ComponentActivity() {
         if (ProcessRestart.consumeAutoConnect(applicationContext)) {
             val restoreStatus = ProcessRestart.readRestoreStatus(applicationContext)
             if (RestoreHandoffPolicy.shouldSkipUiAutoConnect(restoreStatus)) {
-                // 自动恢复已经明确失败：保持守卫阻断与失败通知，绝不由 UI 再自动重复 startEngine；
-                // 用户手动重试/停止仍可走正常连接流程。
+                // 服务已接管（starting/started）或自动恢复已经明确失败：绝不由 UI 再自动重复 startEngine。
+                // 失败时保持守卫阻断与失败通知；用户手动重试/停止仍可走正常连接流程。
                 PersistentLog.append(
-                    "WARN",
-                    "[ENGINE] auto-connect after restart skipped: auto-restore status=$restoreStatus (keeping guard VPN, no duplicate startEngine)",
+                    if (RestoreHandoffPolicy.isFailedStatus(restoreStatus)) "WARN" else "INFO",
+                    "[ENGINE] auto-connect after restart skipped: auto-restore status=$restoreStatus (service owns restore or failed; keeping guard VPN/notification, no duplicate startEngine)",
                 )
             } else {
                 viewModel.autoConnectAfterEngineRestart()

@@ -36,16 +36,18 @@ class RestoreHandoffPolicyTest {
 
     @Test
     fun trampolineLaunchesUiAsSoonAsServiceAcknowledgesStart() {
-        assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(null, 0, 50))
-        assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, 49, 50))
+        val maxAttempts = (RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS / 50L).toInt() - 1
+        assertEquals("500ms / 50ms 轮询 = 10 次回调（attempt 0..9）", 9, maxAttempts)
+        assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(null, 0, maxAttempts))
+        assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, maxAttempts - 1, maxAttempts))
         assertFalse(
             "服务确认收到 ACTION_START（starting）后立即拉起 UI，不再等终态",
-            RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_STARTING, 0, 50),
+            RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_STARTING, 0, maxAttempts),
         )
-        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_STARTED, 0, 50))
-        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.failedStatus("no-tun"), 0, 50))
-        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(null, 50, 50))
-        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, 50, 50))
+        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_STARTED, 0, maxAttempts))
+        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.failedStatus("no-tun"), 0, maxAttempts))
+        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(null, maxAttempts, maxAttempts))
+        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, maxAttempts, maxAttempts))
     }
 
     @Test
@@ -62,15 +64,50 @@ class RestoreHandoffPolicyTest {
     }
 
     @Test
-    fun uiAutoConnectSkippedOnlyAfterExplicitRestoreFailure() {
+    fun uiAutoConnectSkippedWhenServiceOwnsRestoreOrAfterExplicitFailure() {
         assertTrue(
             "自动恢复已失败时 UI 不能再自动重复 startEngine（保持守卫阻断与失败通知）",
             RestoreHandoffPolicy.shouldSkipUiAutoConnect(RestoreHandoffPolicy.failedStatus("target-mismatch")),
         )
-        assertFalse(RestoreHandoffPolicy.shouldSkipUiAutoConnect(RestoreHandoffPolicy.STATUS_STARTED))
-        assertFalse(RestoreHandoffPolicy.shouldSkipUiAutoConnect(RestoreHandoffPolicy.STATUS_STARTING))
+        assertTrue(
+            "服务已 started：UI 只同步真实状态，不重复 connect",
+            RestoreHandoffPolicy.shouldSkipUiAutoConnect(RestoreHandoffPolicy.STATUS_STARTED),
+        )
+        assertTrue(
+            "服务已 ack（starting）：UI 不能再并行 startEngine",
+            RestoreHandoffPolicy.shouldSkipUiAutoConnect(RestoreHandoffPolicy.STATUS_STARTING),
+        )
         assertFalse(RestoreHandoffPolicy.shouldSkipUiAutoConnect(RestoreHandoffPolicy.STATUS_REQUESTED))
         assertFalse("无 auto-restore 记录时仍允许 UI 兜底恢复", RestoreHandoffPolicy.shouldSkipUiAutoConnect(null))
+    }
+
+    @Test
+    fun ackTimeoutBudgetIs500ms() {
+        assertEquals(500L, RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS)
+    }
+
+    @Test
+    fun reusedTrampolineWithStaleGenerationIsRejected() {
+        assertTrue(
+            "同一轮重启的跳板令牌一致才允许继续",
+            RestoreHandoffPolicy.trampolineGenerationMatches("1000-42", "1000-42"),
+        )
+        assertFalse(
+            "系统复用的旧跳板实例读到新令牌必须退出，不得再发 ACTION_START/拉 UI",
+            RestoreHandoffPolicy.trampolineGenerationMatches("2000-42", "1000-42"),
+        )
+        assertTrue(
+            "旧版 Intent 无令牌或磁盘写失败时按兼容放行",
+            RestoreHandoffPolicy.trampolineGenerationMatches("1000-42", null),
+        )
+        assertTrue(
+            "磁盘无记录时按兼容放行",
+            RestoreHandoffPolicy.trampolineGenerationMatches(null, "1000-42"),
+        )
+        assertTrue(
+            "空令牌/空文件按兼容放行",
+            RestoreHandoffPolicy.trampolineGenerationMatches("", ""),
+        )
     }
 
     @Test

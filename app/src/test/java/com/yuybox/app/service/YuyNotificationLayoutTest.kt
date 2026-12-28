@@ -1,5 +1,7 @@
 package com.yuybox.app.service
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -21,9 +23,16 @@ class YuyNotificationLayoutTest {
 
     private val collapsed: String by lazy { projectFile("res/layout/notification_collapsed.xml") }
     private val expanded: String by lazy { projectFile("res/layout/notification_expanded.xml") }
+    private val lightColors: String by lazy { projectFile("res/values/colors.xml") }
+    private val nightColors: String by lazy { projectFile("res/values-night/colors.xml") }
     private val notificationsSource: String by lazy {
         projectFile("java/com/yuybox/app/service/YuyNotifications.kt")
     }
+
+    /** 取出包含指定 id 的单个控件 XML 片段，避免把相邻控件的属性误算进来。 */
+    private fun viewBlock(xml: String, tag: String, id: String): String =
+        Regex("""<$tag\b[^>]*?android:id="@\+id/$id"[^>]*?/>""").find(xml)?.value
+            ?: error("未找到 <$tag> @+id/$id")
 
     @Test
     fun collapsedLayoutHasTwoTextLines() {
@@ -54,6 +63,67 @@ class YuyNotificationLayoutTest {
             assertTrue("展开布局缺少 @+id/$id", expanded.contains("@+id/$id"))
         }
         assertTrue("展开布局必须包含 Chronometer", expanded.contains("<Chronometer"))
+    }
+
+    @Test
+    fun expandedTotalsUsesSystemPrimaryTextColorAnd13sp() {
+        val totals = viewBlock(expanded, "TextView", "notif_expanded_totals")
+        assertTrue(
+            "总量行必须使用系统 primary 文本色: $totals",
+            totals.contains("android:textColor=\"?android:attr/textColorPrimary\""),
+        )
+        assertTrue("总量行字号应为 13sp: $totals", totals.contains("android:textSize=\"13sp\""))
+    }
+
+    @Test
+    fun expandedSecondaryLinesUseThemed70PercentColorAnd13sp() {
+        assertTrue(
+            "展开布局不应再使用系统 secondary 文本色（对比度不足）",
+            !expanded.contains("?android:attr/textColorSecondary"),
+        )
+        listOf(
+            "TextView" to "notif_expanded_meta",
+            "Chronometer" to "notif_expanded_chronometer",
+            "TextView" to "notif_expanded_node",
+        ).forEach { (tag, id) ->
+            val block = viewBlock(expanded, tag, id)
+            assertTrue(
+                "$id 必须使用自定义 70% 次要色资源: $block",
+                block.contains("android:textColor=\"@color/yuy_notification_secondary\""),
+            )
+            assertTrue("$id 字号应为 13sp: $block", block.contains("android:textSize=\"13sp\""))
+        }
+    }
+
+    @Test
+    fun secondaryNotificationColorIs70PercentAndDefinedForLightAndNight() {
+        val pattern = Regex("""<color\s+name="yuy_notification_secondary">#([0-9A-Fa-f]{8})</color>""")
+        val light = pattern.find(lightColors)?.groupValues?.get(1)?.uppercase()
+        val night = pattern.find(nightColors)?.groupValues?.get(1)?.uppercase()
+        assertNotNull("res/values/colors.xml 缺少 yuy_notification_secondary", light)
+        assertNotNull("res/values-night/colors.xml 缺少 yuy_notification_secondary", night)
+        // alpha 0xB3 = 179/255 ≈ 70.2% 不透明；浅色用黑、深色用白，禁止写死单一颜色。
+        assertEquals("B3000000", light)
+        assertEquals("B3FFFFFF", night)
+        assertTrue("浅色与深色不能共用同一写死颜色", light != night)
+    }
+
+    @Test
+    fun remoteViewsExplicitlyApplySecondaryColorResource() {
+        assertTrue(
+            "YuyNotifications 应读取 R.color.yuy_notification_secondary",
+            notificationsSource.contains("R.color.yuy_notification_secondary"),
+        )
+        listOf(
+            "notif_expanded_meta",
+            "notif_expanded_chronometer",
+            "notif_expanded_node",
+        ).forEach { id ->
+            assertTrue(
+                "YuyNotifications 应为 $id 套用 70% 次要色",
+                notificationsSource.contains("views.setTextColor(R.id.$id, secondary)"),
+            )
+        }
     }
 
     @Test

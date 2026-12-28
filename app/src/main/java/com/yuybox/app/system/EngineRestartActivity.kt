@@ -5,43 +5,112 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import com.yuybox.app.MainActivity
 import com.yuybox.app.logging.PersistentLog
 
 /**
- * 独立 :restart 进程里的重启跳板（无 UI，excludeFromRecents + noHistory，与主 Activity 同默认
- * taskAffinity）。等旧主进程真正退出后拉起 MainActivity（NEW_TASK|CLEAR_TOP|SINGLE_TOP 复用原主任务），
- * 随后只 finish 自己（不 finishAndRemoveTask，避免把共享的主任务/最近任务卡片一起移除）。
+ * 独立 :restart 进程里的重启跳板（无 UI，与主 Activity 同默认 taskAffinity）。
+ *
+ * 1.0.12 起每次切核都由 ProcessRestart 以 NEW_TASK（不带 CLEAR_TOP|SINGLE_TOP）启动新实例；
+ * 万一系统仍复用实例走 onNewIntent，这里也会重置全部状态、重写 ready marker 并重跑流程。
+ * 流程：onResume（确认已回到前台）→ 等旧主进程退出 → 等 500ms 内服务 ack（服务收到
+ * ACTION_START 会立即拉 MainActivity）→ 超时或终态立刻拉 MainActivity 兜底 → finish 自己。
  */
 class EngineRestartActivity : Activity() {
-    private var launched = false
-    private var restoreRequested = false
-    private var targetEngine: String? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var sequenceStarted = false
+    private var oldProcessPhaseDone = false
+    private var uiLaunchRequested = false
+    private var resumed = false
+    private var requestToken = ""
+    private var requestReceivedAt = 0L
     private var extraRestore = false
     private var extraTarget: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ensureProcessLog()
+        handleRestartIntent(intent, "created")
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // 即使系统复用了实例（不同 ROM 对 NEW_TASK/affinity 的处理不一致），也必须丢弃
+        // 上一轮的等待回调/阶段标记，按本轮 Intent 重新走完整流程。
+        resetSequence()
+        PersistentLog.append(
+            "INFO",
+            "[ENGINE] restart trampoline reused via onNewIntent; state reset for new request",
+        )
+        handleRestartIntent(intent, "new-intent")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        // 必须等 Activity 真正回到前台(RESUMED)后再发 ACTION_START：
+        // Android 12+ 限制后台 startForegroundService，跳板未置前台就发会被拦/延迟。
+        if (!sequenceStarted) startRequestSequence("resumed")
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    private fun resetSequence() {
+        handler.removeCallbacksAndMessages(null)
+        sequenceStarted = false
+        oldProcessPhaseDone = false
+        uiLaunchRequested = false
+    }
+
+    private fun handleRestartIntent(intent: Intent?, via: String) {
+        val currentGeneration = ProcessRestart.readTrampolineGeneration(this)
+        val incoming = intent?.getStringExtra(ProcessRestart.EXTRA_RESTART_GENERATION).orEmpty()
+        if (!RestoreHandoffPolicy.trampolineGenerationMatches(currentGeneration, incoming)) {
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] restart trampoline stale request ($via): generation=${incoming.ifBlank { "legacy" }} current=${currentGeneration ?: "none"}; exiting without touching restore/handoff",
+            )
+            finish()
+            return
+        }
+        requestToken = incoming
         extraRestore = intent?.getBooleanExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, false) == true
         extraTarget = intent?.getStringExtra(ProcessRestart.EXTRA_TARGET_ENGINE)
         // 恢复请求以磁盘 restore-request 文件为准（可观察到旧进程 abort 写入的 enabled=false）；
         // 绝不在 :restart 进程读 SharedPreferences（多进程缓存会停在上一轮切内核的旧值）。
         val request = resolveRequest()
-        restoreRequested = request?.enabled == true
-        targetEngine = request?.targetEngine
         PersistentLog.append(
             "INFO",
-            "[ENGINE] restart trampoline created pid=${android.os.Process.myPid()} restore=$restoreRequested target=${targetEngine ?: "active"} extraRestore=$extraRestore",
+            "[ENGINE] restart trampoline $via pid=${android.os.Process.myPid()} restore=${request?.enabled == true} target=${request?.targetEngine ?: "active"} extraRestore=$extraRestore generation=${incoming.ifBlank { "legacy" }}",
         )
         // 通知旧主进程：跳板 Activity 已被系统创建；旧进程只有看到该 marker 才会退出。
+        // 复用实例走 onNewIntent 时也必须重写，因为旧进程在启动跳板前已删除 marker。
         runCatching {
             java.io.File(filesDir, ProcessRestart.TRAMPOLINE_READY_MARKER)
                 .writeText(System.currentTimeMillis().toString())
-            PersistentLog.append("INFO", "[ENGINE] restart trampoline ready marker written")
+            PersistentLog.append("INFO", "[ENGINE] restart trampoline ready marker written ($via)")
         }.onFailure {
             PersistentLog.append("ERROR", "[ENGINE] unable to write trampoline ready marker: ${it.javaClass.simpleName}: ${it.message}")
         }
+        if (resumed) startRequestSequence(via) else sequenceStarted = false
+    }
+
+    private fun startRequestSequence(trigger: String) {
+        resetSequence()
+        sequenceStarted = true
+        requestReceivedAt = System.currentTimeMillis()
+        PersistentLog.append(
+            "INFO",
+            "[ENGINE] restart trampoline foreground resumed ($trigger); waiting for old process exit generation=${requestToken.ifBlank { "legacy" }}",
+        )
         waitOldProcessThenLaunch(attempt = 0)
     }
 
@@ -52,20 +121,36 @@ class EngineRestartActivity : Activity() {
             extraTarget,
         )
 
+    private fun isCurrentGeneration(): Boolean =
+        RestoreHandoffPolicy.trampolineGenerationMatches(
+            ProcessRestart.readTrampolineGeneration(this),
+            requestToken,
+        )
+
     private fun waitOldProcessThenLaunch(attempt: Int) {
-        val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
+            if (oldProcessPhaseDone) return@postDelayed
+            if (!isCurrentGeneration()) {
+                PersistentLog.append(
+                    "WARN",
+                    "[ENGINE] restart trampoline superseded by a newer engine switch; exiting without launching",
+                )
+                finish()
+                return@postDelayed
+            }
             // 文件锁由内核在旧进程死亡时确定性释放，不依赖 PID 轮询（无 PID 复用/时序竞态）。
             val oldExited = RestartExitLock.isReleased(this)
             if (!oldExited && attempt < MAX_OLD_PROCESS_WAIT_ATTEMPTS) {
                 waitOldProcessThenLaunch(attempt + 1)
                 return@postDelayed
             }
-            if (launched) return@postDelayed
-            launched = true
+            oldProcessPhaseDone = true
             if (!oldExited) {
                 // 旧进程仍在：不得在旧进程里启动 MainActivity（会复用旧进程/旧内核）；跳板退出，保持 fail-closed。
-                PersistentLog.append("ERROR", "[ENGINE] old process exit lock still held after wait; trampoline exits without launching MainActivity")
+                PersistentLog.append(
+                    "ERROR",
+                    "[ENGINE] old process exit lock still held after wait (attempt=$attempt); trampoline exits without launching MainActivity",
+                )
                 finish()
                 return@postDelayed
             }
@@ -74,17 +159,33 @@ class EngineRestartActivity : Activity() {
             val shouldRestore = request?.enabled == true
             PersistentLog.append(
                 "INFO",
-                "[ENGINE] trampoline old process exited; restore=$shouldRestore target=${request?.targetEngine ?: "active"}",
+                "[ENGINE] trampoline old process exited; restore=$shouldRestore target=${request?.targetEngine ?: "active"} elapsedMs=${System.currentTimeMillis() - requestReceivedAt}",
             )
             if (shouldRestore) {
-                // 旧主进程已死亡。跳板现在是可见 Activity：先由这里启动前台服务恢复连接，
+                if (!resumed) {
+                    // 跳板不在前台时发 startForegroundService 会被 Android 12+ 拦截；
+                    // 不冒险在后台发，直接拉起 MainActivity 兜底（守卫继续 fail-closed）。
+                    PersistentLog.append(
+                        "WARN",
+                        "[ENGINE] trampoline not resumed; skipping background ACTION_START and launching MainActivity fallback",
+                    )
+                    launchMainActivity()
+                    return@postDelayed
+                }
+                // 旧主进程已死亡。跳板现在是前台可见 Activity：先由这里启动前台服务恢复连接，
                 // 不依赖 MainActivity 能否被后台拉起；服务会按 active 配置启动目标内核并在成功后替换守卫。
                 ProcessRestart.writeRestoreStatus(this, RestoreHandoffPolicy.STATUS_REQUESTED)
                 PersistentLog.append(
                     "INFO",
-                    "[ENGINE] trampoline starting YuyVpnService ACTION_START target=${request?.targetEngine ?: "active"}",
+                    "[ENGINE] trampoline starting YuyVpnService ACTION_START target=${request?.targetEngine ?: "active"} (activity resumed)",
                 )
-                ProcessRestart.startRestoreServiceFromTrampoline(this, request?.targetEngine)
+                val started = ProcessRestart.startRestoreServiceFromTrampoline(this, request?.targetEngine)
+                if (!started) {
+                    PersistentLog.append(
+                        "WARN",
+                        "[ENGINE] ACTION_START not delivered; launch MainActivity fallback without UI auto-connect (guard stays)",
+                    )
+                }
                 waitRestoreThenLaunch(attempt = 0)
             } else {
                 PersistentLog.append(
@@ -101,21 +202,25 @@ class EngineRestartActivity : Activity() {
     }
 
     private fun waitRestoreThenLaunch(attempt: Int) {
-        val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
+            if (uiLaunchRequested) return@postDelayed
             val status = ProcessRestart.readRestoreStatus(this)
             if (RestoreHandoffPolicy.shouldWaitForServiceAck(status, attempt, MAX_RESTORE_WAIT_ATTEMPTS)) {
                 waitRestoreThenLaunch(attempt + 1)
                 return@postDelayed
             }
-            val level = if (status == RestoreHandoffPolicy.STATUS_STARTED || status == RestoreHandoffPolicy.STATUS_STARTING) {
-                "INFO"
-            } else {
-                "WARN"
+            val failed = RestoreHandoffPolicy.isFailedStatus(status)
+            val acked = status != null && status != RestoreHandoffPolicy.STATUS_REQUESTED
+            val level = if (acked && !failed) "INFO" else "WARN"
+            val reason = when {
+                status == null -> "timeout-no-status"
+                status == RestoreHandoffPolicy.STATUS_REQUESTED -> "timeout-no-service-ack"
+                failed -> "service-failed"
+                else -> "service-ack"
             }
             PersistentLog.append(
                 level,
-                "[ENGINE] trampoline restore status=${status ?: "timeout"} attempt=$attempt; launching MainActivity (connection restore is independent of UI)",
+                "[ENGINE] trampoline restore status=${status ?: "none"} reason=$reason attempt=$attempt maxAttempts=$MAX_RESTORE_WAIT_ATTEMPTS elapsedMs=${System.currentTimeMillis() - requestReceivedAt}; launching MainActivity (connection restore is independent of UI)",
             )
             launchMainActivity()
         }, RESTORE_WAIT_INTERVAL_MS)
@@ -131,31 +236,34 @@ class EngineRestartActivity : Activity() {
     }
 
     private fun launchMainActivity() {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            // 跳板与主 Activity 同默认 taskAffinity；NEW_TASK 确保把原任务带到前台，
-            // CLEAR_TOP|SINGLE_TOP 复用现有 MainActivity（singleTask）并把跳板清出任务栈。
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+        if (uiLaunchRequested) return
+        uiLaunchRequested = true
+        if (!isCurrentGeneration()) {
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] restart trampoline superseded before UI launch; exiting without launching MainActivity",
             )
+            finish()
+            return
         }
-        runCatching { startActivity(intent) }.onFailure {
+        val launchedUi = ProcessRestart.launchMainActivity(this)
+        if (!launchedUi) {
             PersistentLog.append(
                 "ERROR",
-                "[ENGINE] unable to launch MainActivity from restart trampoline: ${it.javaClass.simpleName}: ${it.message}",
+                "[ENGINE] unable to launch MainActivity from restart trampoline; finish trampoline (service/guard state kept)",
             )
         }
-        // 弹窗失败不影响已由前台服务恢复的连接；只 finish 自己，绝不移除整个任务。
+        // 弹窗/UI 拉起失败不影响已由前台服务恢复的连接；只 finish 自己，绝不移除整个任务。
         finish()
     }
 
     companion object {
         private const val TAG = "EngineRestart"
-        private const val RESTORE_WAIT_INTERVAL_MS = 100L
-        // 只等服务确认收到 ACTION_START（starting/started/failed），确认后立即拉起 UI；
-        // 5 秒内服务仍无确认则由 UI 兜底自动连接（避免旧版 8 秒等待把恢复拖过守卫超时）。
-        private const val MAX_RESTORE_WAIT_ATTEMPTS = 50
+        // 50ms 轮询、总预算 500ms（10 次回调：attempt 0..9，第 10 次在 500ms 处兜底）：
+        // 服务一写出 starting/started/failed 就立刻拉起 UI，不再等旧版 5 秒。
+        private const val RESTORE_WAIT_INTERVAL_MS = 50L
+        private val MAX_RESTORE_WAIT_ATTEMPTS =
+            (RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS / RESTORE_WAIT_INTERVAL_MS).toInt() - 1
         private const val OLD_PROCESS_WAIT_INTERVAL_MS = 100L
         private const val MAX_OLD_PROCESS_WAIT_ATTEMPTS = 60
         @Volatile

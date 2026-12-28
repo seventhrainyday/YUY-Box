@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import androidx.core.content.ContextCompat
+import com.yuybox.app.MainActivity
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.service.GuardVpnService
 
@@ -20,11 +21,13 @@ object ProcessRestart {
     const val EXTRA_AUTO_CONNECT = "com.yuybox.app.extra.AUTO_CONNECT_AFTER_RESTART"
     const val EXTRA_RESTORE_AFTER_SWITCH = "com.yuybox.app.extra.RESTORE_AFTER_SWITCH"
     const val EXTRA_TARGET_ENGINE = "com.yuybox.app.extra.TARGET_ENGINE"
+    const val EXTRA_RESTART_GENERATION = "com.yuybox.app.extra.RESTART_GENERATION"
     const val PREFS = "process_restart"
     const val KEY_AUTO_CONNECT = "auto_connect_after_restart"
     const val KEY_TARGET_ENGINE = "target_engine"
     const val RESTORE_STATUS_FILE = "restore-status"
     const val RESTORE_REQUEST_FILE = "restore-request"
+    const val TRAMPOLINE_GENERATION_FILE = "restart-trampoline-generation"
     private const val RESTORE_WAIT_INTERVAL_MS = 100L
     private const val RESTORE_WAIT_ATTEMPTS = 80
     private const val GUARD_WAIT_INTERVAL_MS = 100L
@@ -105,6 +108,17 @@ object ProcessRestart {
     fun clearRestoreStatus(context: Context) {
         runCatching { java.io.File(context.filesDir, RESTORE_STATUS_FILE).delete() }
     }
+
+    /** 每次切核写一个新的跳板令牌；跳板实例据此判断自己是否已被更新的重启取代。 */
+    fun writeTrampolineGeneration(context: Context, generation: String) {
+        runCatching { java.io.File(context.filesDir, TRAMPOLINE_GENERATION_FILE).writeText(generation) }
+    }
+
+    fun readTrampolineGeneration(context: Context): String? =
+        runCatching { java.io.File(context.filesDir, TRAMPOLINE_GENERATION_FILE).readText() }.getOrNull()
+
+    fun isTrampolineGenerationCurrent(context: Context, generation: String?): Boolean =
+        RestoreHandoffPolicy.trampolineGenerationMatches(readTrampolineGeneration(context), generation)
 
     /**
      * 重启 App 进程以切换内核。调用前 active 配置（新内核）已落盘。
@@ -211,25 +225,27 @@ object ProcessRestart {
         val oldPid = Process.myPid()
         // 跳板必须写出 ready marker 才能确认 Activity 真正启动；未确认前绝不杀旧进程。
         runCatching { java.io.File(app.filesDir, TRAMPOLINE_READY_MARKER).delete() }
+        // 每轮切核唯一令牌：防止上一轮残留/被系统复用的跳板实例抢跑本轮恢复。
+        val generation = "${System.currentTimeMillis()}-${oldPid}"
+        writeTrampolineGeneration(app, generation)
         val restoreAfterSwitch = peekAutoConnect(app)
         val targetEngine = peekTargetEngine(app)
         PersistentLog.append(
             "INFO",
-            "[ENGINE] launching restart trampoline restore=$restoreAfterSwitch target=${targetEngine ?: "active"}",
+            "[ENGINE] launching restart trampoline restore=$restoreAfterSwitch target=${targetEngine ?: "active"} generation=$generation",
         )
         val launchRestart = runCatching {
             app.startActivity(
                 Intent(app, EngineRestartActivity::class.java)
-                    // 与主 Activity 默认 taskAffinity 相同：把跳板放进原主任务并置顶，保证后台拉起
-                    // 新进程的 MainActivity 能复用原任务并自动回到前台且不产生第二张最近任务卡片。
+                    // 与主 Activity 默认 taskAffinity 相同：NEW_TASK 把原主任务（或新建同 affinity 任务）
+                    // 带到前台，并在其中创建一个全新的跳板实例。
+                    // 绝不能加 CLEAR_TOP|SINGLE_TOP：会复用旧跳板实例只回调 onNewIntent，
+                    // 旧实例的 launched/等待状态不再重跑，ACTION_START 不发、restore 卡在 requested。
                     // 注意：不要加 FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS，它会把已有任务从最近任务里隐藏。
-                    .addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
-                    )
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     .putExtra(EXTRA_RESTORE_AFTER_SWITCH, restoreAfterSwitch)
                     .putExtra(EXTRA_TARGET_ENGINE, targetEngine.orEmpty())
+                    .putExtra(EXTRA_RESTART_GENERATION, generation)
             )
         }
         if (launchRestart.isFailure) {
@@ -316,5 +332,33 @@ object ProcessRestart {
             )
             return true
         }
+    }
+
+    /**
+     * 把 MainActivity 拉回前台（复用原任务）。跳板与服务共用：服务一收到 ACTION_START 就调用，
+     * 跳板在服务 ack/500ms 超时后调用；失败只记日志，不影响已由服务恢复的连接或守卫阻断。
+     */
+    fun launchMainActivity(context: Context): Boolean {
+        val app = context.applicationContext ?: context
+        val intent = Intent(app, MainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            )
+        }
+        return runCatching { app.startActivity(intent) }.fold(
+            onSuccess = {
+                PersistentLog.append("INFO", "[ENGINE] MainActivity launch requested (NEW_TASK|CLEAR_TOP|SINGLE_TOP)")
+                true
+            },
+            onFailure = {
+                PersistentLog.append(
+                    "ERROR",
+                    "[ENGINE] unable to launch MainActivity: ${it.javaClass.simpleName}: ${it.message}",
+                )
+                false
+            },
+        )
     }
 }

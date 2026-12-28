@@ -1,5 +1,6 @@
 package com.yuybox.app.service
 
+import com.yuybox.core.model.RouteMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -190,5 +191,171 @@ class TrafficSplitTrackerTest {
         assertFalse(split.proxyKnown)
         assertEquals(0L, split.directUploadTotal)
         assertEquals(0L, split.proxyUploadTotal)
+    }
+
+    @Test
+    fun modeHintsOnlyMarkEdgesThatTheSessionGuarantees() {
+        val global = TrafficSplitTracker.knownSourcesFor(RouteMode.GLOBAL, "p_node")
+        assertTrue(global.directKnown)
+        assertTrue(global.proxyKnown)
+
+        val rule = TrafficSplitTracker.knownSourcesFor(RouteMode.RULE, "p_node")
+        assertTrue(rule.directKnown)
+        assertTrue(rule.proxyKnown)
+
+        val direct = TrafficSplitTracker.knownSourcesFor(RouteMode.DIRECT, "direct")
+        assertTrue(direct.directKnown)
+        assertTrue("直连模式不把流量交给代理出站，代理边可按模式确定为零", direct.proxyKnown)
+
+        // finalTag 损坏/指向 direct 时不能确认代理边，必须保持未知（不冒充两行）。
+        val brokenBlank = TrafficSplitTracker.knownSourcesFor(RouteMode.RULE, "")
+        assertTrue(brokenBlank.directKnown)
+        assertFalse(brokenBlank.proxyKnown)
+        val brokenDirect = TrafficSplitTracker.knownSourcesFor(RouteMode.GLOBAL, "direct")
+        assertFalse(brokenDirect.proxyKnown)
+    }
+
+    @Test
+    fun globalModeBaselineShowsTwoEdgesWhenOnlyProxyHasTraffic() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.GLOBAL, "p_node")
+        tracker.onOutbound("p_node", 8000, 16000)
+
+        val split = tracker.snapshot(total(upTotal = 8000, downTotal = 16000), 1000)
+
+        assertTrue("全局模式启动后两侧数据源已知，折叠应为两行", split.available)
+        assertTrue(split.directKnown)
+        assertTrue(split.proxyKnown)
+        assertEquals(8000L, split.proxyUploadTotal)
+        assertEquals(16000L, split.proxyDownloadTotal)
+        assertEquals(0L, split.directUploadTotal)
+        assertEquals(0L, split.directDownloadTotal)
+        assertEquals(0L, split.proxyUpBps)
+        assertEquals(0L, split.proxyDownBps)
+        assertEquals(8000L, split.proxyUploadTotal + split.directUploadTotal)
+        assertEquals(16000L, split.proxyDownloadTotal + split.directDownloadTotal)
+    }
+
+    @Test
+    fun directModeBaselineKeepsOtherEdgeAtZeroWithOnlyDirectTraffic() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.DIRECT, "direct")
+        tracker.onOutbound("direct", 7000, 14000)
+        // 首次采样建立速率基线。
+        tracker.snapshot(total(upBps = 500, downBps = 1000, upTotal = 7000, downTotal = 14000), 1000)
+        tracker.onOutbound("direct", 7500, 15000)
+
+        val split = tracker.snapshot(
+            total(upBps = 500, downBps = 1000, upTotal = 7500, downTotal = 15000),
+            2000,
+        )
+
+        assertTrue(split.available)
+        assertEquals(7500L, split.directUploadTotal)
+        assertEquals(15000L, split.directDownloadTotal)
+        assertEquals(0L, split.proxyUploadTotal)
+        assertEquals(0L, split.proxyDownloadTotal)
+        assertEquals(500L, split.directUpBps)
+        assertEquals(1000L, split.directDownBps)
+        assertEquals(0L, split.proxyUpBps)
+        assertEquals(0L, split.proxyDownBps)
+    }
+
+    @Test
+    fun globalModeBaselineStillSubtractsDirectWhenDirectTrafficAppears() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.GLOBAL, "p_node")
+        tracker.onOutbound("direct", 1000, 2000)
+        tracker.onOutbound("p_node", 9000, 18000)
+        tracker.snapshot(total(upTotal = 10_000, downTotal = 20_000), 1000)
+        tracker.onOutbound("direct", 1500, 2500)
+
+        val split = tracker.snapshot(
+            total(upBps = 500, downBps = 500, upTotal = 10_500, downTotal = 20_500),
+            2000,
+        )
+
+        assertTrue(split.available)
+        assertEquals("零值基线不能把后续 direct 流量算给代理", 1500L, split.directUploadTotal)
+        assertEquals(2500L, split.directDownloadTotal)
+        assertEquals(9000L, split.proxyUploadTotal)
+        assertEquals(18000L, split.proxyDownloadTotal)
+        assertEquals(500L, split.directUpBps)
+        assertEquals(500L, split.directDownBps)
+        assertEquals(0L, split.proxyUpBps)
+        assertEquals(0L, split.proxyDownBps)
+    }
+
+    @Test
+    fun renewingSessionHintsOnSameEngineReloadDoesNotDoubleCount() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.RULE, "p_node")
+        tracker.onOutbound("direct", 100, 200)
+        tracker.onOutbound("p_node", 50, 50)
+        tracker.snapshot(total(upTotal = 500, downTotal = 1000), 1000)
+        // 同引擎 reload：sing-box/Mihomo 的 per-tag 累计值连续，服务只重新注入 known 基线。
+        tracker.markKnownSources(RouteMode.RULE, "p_node")
+        tracker.onOutbound("direct", 150, 260)
+
+        val split = tracker.snapshot(total(upTotal = 550, downTotal = 1060), 2000)
+
+        assertTrue(split.available)
+        assertEquals("只累计新代增量，不把旧累计重复计入", 150L, split.directUploadTotal)
+        assertEquals(260L, split.directDownloadTotal)
+        assertEquals(400L, split.proxyUploadTotal)
+        assertEquals(800L, split.proxyDownloadTotal)
+        assertTrue(split.proxyUploadTotal + split.directUploadTotal <= 550L)
+        assertTrue(split.proxyDownloadTotal + split.directDownloadTotal <= 1060L)
+        assertTrue(split.proxyUpBps >= 0L && split.proxyDownBps >= 0L)
+        assertTrue(split.directUpBps >= 0L && split.directDownBps >= 0L)
+    }
+
+    @Test
+    fun brokenFinalTagDoesNotPretendProxyEdgeIsKnown() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.RULE, "")
+        tracker.onOutbound("direct", 8000, 16000)
+
+        val split = tracker.snapshot(total(upTotal = 8000, downTotal = 16000), 1000)
+
+        assertFalse("无法确认代理边时不能冒充两行", split.available)
+        assertTrue(split.directKnown)
+        assertFalse(split.proxyKnown)
+        assertEquals(0L, split.proxyUploadTotal)
+        assertEquals(0L, split.directUploadTotal)
+    }
+
+    @Test
+    fun firstSampleDoesNotAttributeTotalSpeedToProxy() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.DIRECT, "direct")
+        tracker.onOutbound("direct", 5000, 10000)
+
+        val split = tracker.snapshot(
+            total(upBps = 1000, downBps = 2000, upTotal = 5000, downTotal = 10000),
+            1000,
+        )
+
+        assertTrue(split.available)
+        assertEquals("首次采样只建基线，不能把总速度当作代理速度", 0L, split.proxyUpBps)
+        assertEquals(0L, split.proxyDownBps)
+        assertEquals(0L, split.directUpBps)
+        assertEquals(0L, split.directDownBps)
+        assertEquals(0L, split.proxyUploadTotal)
+        assertEquals(5000L, split.directUploadTotal)
+    }
+
+    @Test
+    fun resetClearsInjectedSourceBaseline() {
+        val tracker = TrafficSplitTracker()
+        tracker.markKnownSources(RouteMode.GLOBAL, "p_node")
+        assertTrue(tracker.snapshot(total(), 1000).available)
+
+        tracker.reset()
+
+        val split = tracker.snapshot(total(), 2000)
+        assertFalse(split.available)
+        assertFalse(split.directKnown)
+        assertFalse(split.proxyKnown)
     }
 }

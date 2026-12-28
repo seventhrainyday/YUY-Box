@@ -2,4 +2,6 @@
 <resources>
     <color name="yuy_window_background">#FFF7F8FA</color>
     <color name="yuy_launcher_background">#FF1B5E4B</color>
+    <!-- 通知展开页次要文字（meta/Chronometer/节点行）：70% 不透明（alpha 0xB3），浅色底上足够对比度。 -->
+    <color name="yuy_notification_secondary">#B3000000</color>
 </resources>

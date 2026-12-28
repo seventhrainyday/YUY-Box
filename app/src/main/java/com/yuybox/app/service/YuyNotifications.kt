@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.yuybox.app.MainActivity
 import com.yuybox.app.R
 import com.yuybox.core.model.KernelEngine
@@ -21,6 +22,9 @@ import java.util.Locale
  * 常驻通知详细版（仿 NekoBox 信息密度）：
  * - 1.0.11：DecoratedCustomViewStyle + RemoteViews；
  *   折叠只显示两行（代理/直连速度，或拆分不可用时显式总速度），展开显示总量 / meta / 失败原因；
+ * - 1.0.12 #3：展开次要文字对比度；
+ *   总量行用系统 primary 文本色 13sp，meta / Chronometer / 节点行用 values 与 values-night 各自的
+ *   70% 不透明色（R.color.yuy_notification_secondary）13sp，浅色/深色都可读；
  * - 标题=当前节点名（无节点 YUY-Box）；时长用 Chronometer（setWhen/setUsesChronometer 保留，不每秒重发刷时长）；
  * - 按钮：断开 + 切换模式（GLOBAL→RULE→DIRECT 走服务 reload）/ 失败重试，使用同一组 PendingIntent；
  * - VISIBILITY_PRIVATE + 脱敏 publicVersion，锁屏不显示节点名/详情/速度；渠道保持 IMPORTANCE_LOW。
@@ -365,6 +369,7 @@ object YuyNotifications {
         retryIntent: PendingIntent,
     ): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.notification_expanded)
+        applySecondaryTextColor(views, context)
         views.setTextViewText(R.id.notif_expanded_title, content.title)
         val lines = columnLines(content)
         views.setTextViewText(R.id.notif_expanded_line1, lines.first())
@@ -433,6 +438,17 @@ object YuyNotifications {
         )
         views.setOnClickPendingIntent(R.id.notif_expanded_root, contentIntent)
         return views
+    }
+
+    /**
+     * 次要文字（meta / Chronometer / 节点行）显式套用 70% 不透明色资源，
+     * 颜色值按浅色/深色在 values、values-night 中分别定义；总量行保持布局里的系统 primary 文本色。
+     */
+    private fun applySecondaryTextColor(views: RemoteViews, context: Context) {
+        val secondary = ContextCompat.getColor(context, R.color.yuy_notification_secondary)
+        views.setTextColor(R.id.notif_expanded_meta, secondary)
+        views.setTextColor(R.id.notif_expanded_chronometer, secondary)
+        views.setTextColor(R.id.notif_expanded_node, secondary)
     }
 
     private fun setOptionalText(views: RemoteViews, viewId: Int, text: String?) {

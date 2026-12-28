@@ -39,9 +39,16 @@
 //
 // Lifecycle:
 //   start() stops any previous instance first, then parses and applies config.
-//   stop() closes the controller API, shuts down listeners/TUN and resets the
-//   TUN configuration cache so a later start() with the same config/fd still
-//   recreates the TUN listener. Calls are serialized with a mutex.
+//   stop() closes the controller API, every proxy listener (HTTP/SOCKS/mixed/
+//   redir/tproxy/ShadowSocks/Vmess/TUIC), new-style inbound listeners, tunnel
+//   listeners, the DNS server and TUN, then resets the TUN configuration cache
+//   so a later start() with the same config/fd still recreates the TUN listener.
+//   After closing, stop() waits until the controller and all proxy ports stop
+//   accepting TCP connections; if a port is still occupied it logs and returns
+//   an error (never silently reports success). Calls are serialized with a mutex.
+//   start() also verifies that every configured HTTP/SOCKS/mixed port is really
+//   listening after hub.Parse, so a failed bind (e.g. port already in use) is
+//   returned as an error instead of being only written to mihomo's log.
 //   start() is synchronous and may block while rule/proxy providers are
 //   initialized, so Kotlin must call it off the main thread.
 //
@@ -62,6 +69,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -75,6 +83,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	mihomoC "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
@@ -88,6 +97,10 @@ var (
 	running              bool
 	activeControllerAddr string
 )
+
+// listenerCloseTimeout bounds how long teardown waits for a listener port to
+// stop accepting TCP connections after it has been closed.
+const listenerCloseTimeout = 2 * time.Second
 
 // Keys stripped from the user YAML: the wrapper owns the controller API.
 var strippedYAMLKeys = map[string]struct{}{
@@ -108,12 +121,15 @@ func GoMihomoStart(configYaml *C.char, tunFd C.int, homeDir *C.char, controllerA
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
+				var teardownErr error
 				lifecycleMu.Lock()
 				if running || activeControllerAddr != "" {
-					teardownLocked()
+					teardownErr = teardownLocked()
+				} else {
+					running = false
 				}
 				lifecycleMu.Unlock()
-				err = fmt.Errorf("mihomo start panic: %v", r)
+				err = withTeardownError(fmt.Errorf("mihomo start panic: %v", r), teardownErr)
 			}
 		}()
 		err = goStart(
@@ -143,7 +159,9 @@ func GoMihomoStop() (ret *C.char) {
 	// Repeated Stop calls (Kotlin stop + close + service teardown) must be no-ops;
 	// calling executor.Shutdown / route.ReCreateServer twice on a torn-down hub is unsafe.
 	if running || activeControllerAddr != "" {
-		teardownLocked()
+		if err := teardownLocked(); err != nil {
+			return cError(err.Error())
+		}
 	}
 	return nil
 }
@@ -173,8 +191,10 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 
-	if running {
-		teardownLocked()
+	if running || activeControllerAddr != "" {
+		if err := teardownLocked(); err != nil {
+			return fmt.Errorf("mihomo previous instance teardown failed: %w", err)
+		}
 	}
 
 	absHome, err := filepath.Abs(homeDir)
@@ -227,14 +247,15 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	running = true
 	if err := hub.Parse(patched, options...); err != nil {
 		// teardownLocked may already close the dup via sing-tun's TUN listener; do not double-close.
-		teardownLocked()
-		return fmt.Errorf("mihomo config error: %w", err)
+		return withTeardownError(fmt.Errorf("mihomo config error: %w", err), teardownLocked())
 	}
 
 	if tunRequested {
 		if got := listener.GetTunConf(); !got.Enable {
-			teardownLocked()
-			return errors.New("mihomo TUN listener failed to start (check tun.file-descriptor / tun config)")
+			return withTeardownError(
+				errors.New("mihomo TUN listener failed to start (check tun.file-descriptor / tun config)"),
+				teardownLocked(),
+			)
 		}
 	} else {
 		// No TUN requested: nothing else owns the duplicated fd.
@@ -242,28 +263,216 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	}
 
 	if err := waitTCPListening(controllerAddr, 2*time.Second); err != nil {
-		teardownLocked()
-		return fmt.Errorf("mihomo external controller not listening at %s: %w", controllerAddr, err)
+		return withTeardownError(
+			fmt.Errorf("mihomo external controller not listening at %s: %w", controllerAddr, err),
+			teardownLocked(),
+		)
+	}
+	// mihomo's ReCreateHTTP/Socks/Mixed only log bind failures and keep going,
+	// so a busy mixed-port (e.g. 2080 still held by an old process) would make
+	// hub.Parse succeed without a local inbound. Verify the configured ports
+	// really listen and surface the failure to Kotlin instead of hiding it.
+	if err := verifyConfiguredProxyPorts(patched, listenerCloseTimeout); err != nil {
+		return withTeardownError(err, teardownLocked())
 	}
 	return nil
 }
 
-// teardownLocked must be called with lifecycleMu held.
-func teardownLocked() {
+// teardownLocked must be called with lifecycleMu held. It returns a non-nil
+// error when any listener cannot be verified as closed. The wrapper still
+// marks the instance as torn down (the hub is gone), but the error is returned
+// so Kotlin can surface it; a later start() re-validates the configured ports
+// and refuses to start silently if one is still occupied.
+func teardownLocked() error {
+	var problems []error
+	controller := activeControllerAddr
+	activeControllerAddr = ""
+
 	// Re-create the route server with an empty config: this closes the existing
 	// controller HTTP/TLS/unix/pipe servers. Wait until the port is released so
 	// a subsequent start() cannot race with the old server's close goroutine.
 	route.ReCreateServer(&route.Config{})
-	if activeControllerAddr != "" {
-		waitTCPClosed(activeControllerAddr, 2*time.Second)
-		activeControllerAddr = ""
+	if controller != "" {
+		if err := waitTCPClosed(controller, listenerCloseTimeout); err != nil {
+			problems = append(problems, fmt.Errorf("external controller %s: %w", controller, err))
+			log.Printf("mihomo-jni: teardown: external controller still listening: %v", err)
+		}
 	}
+
+	// Snapshot the classic proxy ports before closing the listeners: once
+	// closed, mihomo drops its pointers and GetPorts() can no longer report
+	// which ports this instance used.
+	activePorts := activeProxyPorts()
+	closeProxyListeners()
+	for _, port := range activePorts {
+		addr := localListenDialAddr(port)
+		if err := waitTCPClosed(addr, listenerCloseTimeout); err != nil {
+			problems = append(problems, fmt.Errorf("proxy listener %s: %w", addr, err))
+			log.Printf("mihomo-jni: teardown: proxy listener still accepting connections: %v", err)
+		}
+	}
+
 	executor.Shutdown()
 	// executor.Shutdown() closes the TUN listener but leaves listener.LastTunConf
 	// set; reset it so a restart with an identical tun config still creates a
 	// new TUN listener.
 	listener.ReCreateTun(LC.Tun{}, tunnel.Tunnel)
+
 	running = false
+	if len(problems) > 0 {
+		err := errors.Join(problems...)
+		log.Printf("mihomo-jni: teardown incomplete (%d listener(s) still active): %v", len(problems), err)
+		return fmt.Errorf("mihomo listeners not released: %w", err)
+	}
+	log.Printf(
+		"mihomo-jni: teardown complete: controller=%s proxyPorts=%v",
+		controller, activePorts,
+	)
+	return nil
+}
+
+// activeProxyPorts returns the TCP ports of the classic inbound listeners
+// currently owned by mihomo (HTTP, SOCKS, redir, TProxy, mixed). Ports that
+// are not listening are omitted.
+func activeProxyPorts() []int {
+	ports := listener.GetPorts()
+	if ports == nil {
+		return nil
+	}
+	candidates := []int{ports.Port, ports.SocksPort, ports.RedirPort, ports.TProxyPort, ports.MixedPort}
+	seen := make(map[int]struct{}, len(candidates))
+	result := make([]int, 0, len(candidates))
+	for _, port := range candidates {
+		if port <= 0 || port > 65535 {
+			continue
+		}
+		if _, ok := seen[port]; ok {
+			continue
+		}
+		seen[port] = struct{}{}
+		result = append(result, port)
+	}
+	return result
+}
+
+// closeProxyListeners closes every listener mihomo can create besides the
+// external controller. It mirrors executor.updateListeners(force=true) with all
+// ports zeroed, and also drops inbound/tunnel listeners, the DNS server and TUN.
+func closeProxyListeners() {
+	// Classic inbound listeners. ReCreateMixed(0) closes both the mixed TCP
+	// listener and its UDP socket; the zero value of every other config makes
+	// the ReCreate* helper close the existing listener and return.
+	listener.ReCreateHTTP(0, tunnel.Tunnel)
+	listener.ReCreateSocks(0, tunnel.Tunnel)
+	listener.ReCreateRedir(0, tunnel.Tunnel)
+	listener.ReCreateTProxy(0, tunnel.Tunnel)
+	listener.ReCreateMixed(0, tunnel.Tunnel)
+	listener.ReCreateShadowSocks("", tunnel.Tunnel)
+	listener.ReCreateVmess("", tunnel.Tunnel)
+	listener.ReCreateTuic(LC.TuicServer{}, tunnel.Tunnel)
+	// New-style `listeners:` inbounds and `tunnels:` entries (not generated by
+	// the app today, but user YAML might contain them).
+	listener.PatchInboundListeners(map[string]mihomoC.InboundListener{}, tunnel.Tunnel, true)
+	listener.PatchTunnel(nil, tunnel.Tunnel)
+	// DNS server started by dns.listen (`dns.ReCreateServer("", nil, nil)`
+	// shuts the existing server down).
+	dns.ReCreateServer("", nil, nil)
+}
+
+// localListenDialAddr returns the address a locally running mihomo listener
+// actually accepts connections on, using the same allow-lan / bind-address
+// rules as mihomo's listener.genAddr.
+func localListenDialAddr(port int) string {
+	host := "127.0.0.1"
+	if listener.AllowLan() {
+		switch bind := strings.TrimSpace(listener.BindAddress()); bind {
+		case "", "*", "0.0.0.0", "::":
+			// Wildcard binds are reachable through loopback.
+		default:
+			host = bind
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+type proxyPortSpec struct {
+	name string
+	port int
+}
+
+var proxyPortKeys = []struct {
+	key  string
+	name string
+}{
+	{"port", "HTTP"},
+	{"socks-port", "SOCKS"},
+	{"mixed-port", "mixed"},
+}
+
+// configuredProxyPorts extracts the classic inbound ports requested by a YAML
+// config after prepareConfig, so start() can verify they are really listening.
+func configuredProxyPorts(raw []byte) []proxyPortSpec {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil
+	}
+	root := doc.Content[0]
+	specs := make([]proxyPortSpec, 0, len(proxyPortKeys))
+	for _, item := range proxyPortKeys {
+		value := strings.TrimSpace(mappingScalar(root, item.key))
+		if value == "" {
+			continue
+		}
+		port, err := strconv.Atoi(value)
+		if err != nil || port <= 0 || port > 65535 {
+			continue
+		}
+		specs = append(specs, proxyPortSpec{name: item.name, port: port})
+	}
+	return specs
+}
+
+// verifyConfiguredProxyPorts checks that every HTTP/SOCKS/mixed port requested
+// by the config is really accepting TCP connections. mihomo only logs bind
+// failures for these listeners, so this is what turns a busy port into a start
+// error visible to Kotlin.
+func verifyConfiguredProxyPorts(raw []byte, timeout time.Duration) error {
+	for _, spec := range configuredProxyPorts(raw) {
+		addr := localListenDialAddr(spec.port)
+		if err := waitTCPListening(addr, timeout); err != nil {
+			return fmt.Errorf(
+				"mihomo %s listener not listening at %s (port may already be in use): %w",
+				spec.name, addr, err,
+			)
+		}
+	}
+	return nil
+}
+
+func mappingScalar(m *yaml.Node, key string) string {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Kind == yaml.ScalarNode && m.Content[i].Value == key {
+			v := m.Content[i+1]
+			if v.Kind == yaml.ScalarNode {
+				return v.Value
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func withTeardownError(primary, teardownErr error) error {
+	if teardownErr == nil {
+		return primary
+	}
+	if primary == nil {
+		return teardownErr
+	}
+	return fmt.Errorf("%w; additionally, mihomo teardown failed: %v", primary, teardownErr)
 }
 
 func prepareConfig(raw []byte, tunFD int) ([]byte, bool, error) {
@@ -382,16 +591,19 @@ func waitTCPListening(addr string, timeout time.Duration) error {
 	}
 }
 
-func waitTCPClosed(addr string, timeout time.Duration) {
+// waitTCPClosed waits until nothing accepts TCP connections at addr. It
+// returns an error (never just gives up silently) when the port is still
+// occupied after timeout.
+func waitTCPClosed(addr string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
 		if err != nil {
-			return
+			return nil
 		}
 		_ = conn.Close()
 		if time.Now().After(deadline) {
-			return
+			return fmt.Errorf("TCP %s still accepting connections after %s", addr, timeout)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}

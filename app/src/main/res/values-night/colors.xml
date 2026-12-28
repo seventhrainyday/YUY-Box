@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="yuy_window_background">#FF101312</color>
+    <!-- 通知展开页次要文字（meta/Chronometer/节点行）：70% 不透明（alpha 0xB3），深色底上用白色。 -->
+    <color name="yuy_notification_secondary">#B3FFFFFF</color>
 </resources>

@@ -34,6 +34,7 @@ import com.yuybox.app.engine.EngineTrafficTracker
 import com.yuybox.app.engine.HostInterface
 import com.yuybox.app.engine.HostInterfaceType
 import com.yuybox.app.engine.HostNetwork
+import com.yuybox.app.engine.LocalMixedPortPreflight
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.SocketOwner
 import com.yuybox.app.engine.TunRequest
@@ -244,6 +245,12 @@ class YuyVpnService : VpnService(), EngineHost {
                     )
                 }
                 startForegroundNow()
+                if (restore) {
+                    // 服务收到 ACTION_START 立即 ack：不等跳板轮询/超时，直接把 UI 拉回前台。
+                    // 此时跳板 Activity 正在前台任务中，符合后台启动 Activity 的限制。
+                    serviceLog(ServiceState.LEVEL_INFO, "auto-restore ack -> launching MainActivity immediately")
+                    com.yuybox.app.system.ProcessRestart.launchMainActivity(this)
+                }
                 ioScope.launch {
                     try {
                         launchSession(source = "ACTION_START")
@@ -619,6 +626,13 @@ class YuyVpnService : VpnService(), EngineHost {
         deferTunCloseForFailure = EngineSwitchGuardPolicy.deferTunCloseForEngineStart(vpnMode)
         EngineTrace.step(engineTrace, "startEngine begin", "engine=${meta.engine.wire} source=$source status=${ServiceState.status.value}")
         stopEngineInternal(closeTun = false)
+        // 1.0.12：旧引擎已停、新内核未起时预检本地混合入站端口。Mihomo 的 mixed 监听绑定失败
+        // 只写内核日志不返回错误，必须在启动前明确报错；端口是否真正释放由 mihomo-jni 停机校验兜底。
+        LocalMixedPortPreflight.failureMessage(settings)?.let { message ->
+            EngineTrace.error(engineTrace, "local mixed port preflight failed", "reason=$message")
+            serviceLog(ServiceState.LEVEL_WARN, "start blocked: $message")
+            throw IllegalStateException(message)
+        }
         if (meta.engine == com.yuybox.core.model.KernelEngine.MIHOMO || meta.engine == com.yuybox.core.model.KernelEngine.XRAY) {
             EngineTrace.step(engineTrace, "geodata ensure before", "engine=${meta.engine.wire}")
             try {
@@ -643,6 +657,10 @@ class YuyVpnService : VpnService(), EngineHost {
         currentSettings = settings
         bindNodeTraffic(meta, resetBaseline = true)
         trafficSplitTracker.resetBaseline()
+        // 新引擎/切内核：本代出站计数器从 0 开始。按当前路由模式/finalTag 标记可信的
+        // 零值数据源（direct 出站固定存在；非直连模式的代理边由 finalTag 确认），
+        // 只补 known 标记、不重置 per-tag 基线或会话累计；后续事件仍按正增量累加。
+        trafficSplitTracker.markKnownSources(settings.routeMode, meta.finalTag)
         ServiceState.engine.value = meta.engine
         ServiceState.engineVersion.value = engine.version
         EngineCommands.engine = engine
@@ -867,6 +885,8 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 同引擎 reload 时出站累计值可能连续（sing-box/Mihomo）或归零（Xray）：
                 // TrafficSplitTracker 会按 per-tag 计数回退识别新代次，这里不能强制 resetBaseline，
                 // 否则连续累计会被当成新代次重复计入。
+                // 只补 known 标记（同样不动 per-tag 基线），保证改模式后折叠仍有代理/直连两行。
+                trafficSplitTracker.markKnownSources(settings.routeMode, meta.finalTag)
                 SessionRollback.applyMetaToState(meta)
                 currentConfig = newConfig
                 currentMeta = meta

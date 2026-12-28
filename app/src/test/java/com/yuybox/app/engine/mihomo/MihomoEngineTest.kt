@@ -4,6 +4,7 @@ import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.DefaultInterfaceListener
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineHost
+import com.yuybox.app.engine.EngineLogLevel
 import com.yuybox.app.engine.EngineSession
 import com.yuybox.app.engine.HostInterface
 import com.yuybox.app.engine.HostNetwork
@@ -53,6 +54,9 @@ class MihomoEngineTest {
         var failNextStart = false
 
         @Volatile
+        var failStop: String? = null
+
+        @Volatile
         var api: FakeHttpServer? = null
 
         override fun start(
@@ -82,7 +86,7 @@ class MihomoEngineTest {
             stopCalls.incrementAndGet()
             runCatching { api?.close() }
             api = null
-            return null
+            return failStop
         }
 
         override fun version(): String = "v1.19.0"
@@ -456,6 +460,29 @@ class MihomoEngineTest {
             assertTrue(bridge.api!!.requests.any { it.method == "PUT" })
         } finally {
             engine.stop()
+            collector.cancel()
+        }
+    }
+
+    @Test
+    fun stopSurfacesResidualListenerPortErrorInsteadOfSwallowingIt() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(bridge = bridge, connectionsPollMs = 60_000, proxiesPollMs = 60_000)
+        val events = Channel<EngineEvent>(Channel.UNLIMITED)
+        val collector = launch(Dispatchers.Default) { engine.events.collect { events.trySend(it) } }
+        val workingDir = Files.createTempDirectory("mihomo-stop-error").toFile().absolutePath
+        try {
+            engine.start(sampleSession(workingDir), host)
+            bridge.failStop = "mihomo listeners not released: proxy listener 127.0.0.1:2080 still accepting connections"
+            engine.stop()
+            val errorLog = events.awaitEvent {
+                it is EngineEvent.Logs && it.entries.any { log ->
+                    log.level == EngineLogLevel.ERROR && log.message.contains("127.0.0.1:2080")
+                }
+            } as EngineEvent.Logs
+            assertTrue(errorLog.entries.any { it.message.contains("停止未完成") })
+        } finally {
             collector.cancel()
         }
     }

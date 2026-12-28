@@ -1,15 +1,30 @@
 package com.yuybox.app.service
 
+import com.yuybox.core.model.RouteMode
+
+/**
+ * 引擎会话启动/重载时，服务按路由模式确认的“已知零值”数据源基线。
+ * 只表示这些出站在本代引擎中确实存在（或按模式确定不会被路由到）且计数器从 0 开始，
+ * 不表示该边以后一直为 0；后续 OutboundTraffic 仍按正增量累加。
+ */
+data class TrafficSourceHints(
+    val directKnown: Boolean = false,
+    val proxyKnown: Boolean = false,
+)
+
 /**
  * 按出站类型（direct vs 其它=代理链路）汇总会话拆分流量。
  * 依赖三引擎将 OutboundTraffic 作为「本进程内该出站累计值」上报；只累加正增量，
  * 计数器归零/引擎重启时新增量从 0 重新累计，不把已累计总量清零、不重复计。
  *
  * 可用性按数据源分别判定：
- * - [TrafficSplit.directKnown]：本代引擎上报过 direct 出站事件；
- * - [TrafficSplit.proxyKnown]：本代引擎上报过非 direct 出站事件；
- * - [TrafficSplit.available]：总流量可用且 direct/proxy 数据源都出现过。
- * 只有代理数据、缺少 direct 数据时不可用，通知退回总速度，绝不把总流量全部算作代理。
+ * - [TrafficSplit.directKnown]：本代引擎上报过 direct 出站事件，或服务按路由模式确认了
+ *   direct 出站的零值基线；
+ * - [TrafficSplit.proxyKnown]：本代引擎上报过非 direct 出站事件，或服务按路由模式/
+ *   会话 finalTag 确认了代理出站的零值基线；
+ * - [TrafficSplit.available]：总流量可用且 direct/proxy 数据源都已知。
+ * 零值基线只在本代引擎启动/重载时按可信的模式依据注入，绝不在快照时凭“缺少 direct 事件”
+ * 把总量全部算作代理；有 direct 数据时仍从总量中扣除，proxy = total - direct 并钳制。
  */
 class TrafficSplitTracker {
     private val lastDirect = LinkedHashMap<String, Pair<Long, Long>>()
@@ -73,9 +88,28 @@ class TrafficSplitTracker {
         directDownload += dd
     }
 
+    /**
+     * 记录本代引擎会话的已知零值数据源（服务在引擎启动/重载时按 routeMode/finalTag 调用）。
+     *
+     * 只置 known 标记，不改 per-tag 基线与会话累计的直连总量：sing-box/Mihomo 同引擎 reload
+     * 后 per-tag 累计值连续，若用 0 值 OutboundTraffic 事件重置基线，下一次累计值事件会把
+     * 旧累计重复计入。切内核/冷启动时由 [resetBaseline] 先清标记，再由这里重新标记。
+     */
+    @Synchronized
+    fun markKnownSources(hints: TrafficSourceHints) {
+        if (hints.directKnown) seenDirect = true
+        if (hints.proxyKnown) seenProxy = true
+    }
+
+    @Synchronized
+    fun markKnownSources(routeMode: RouteMode, finalTag: String) {
+        markKnownSources(knownSourcesFor(routeMode, finalTag))
+    }
+
     @Synchronized
     fun snapshot(total: TrafficStats, nowMs: Long): TrafficSplit {
-        val dtMs = if (lastSampleAt > 0) (nowMs - lastSampleAt).coerceAtLeast(1L) else 0L
+        val hasRateBaseline = lastSampleAt > 0
+        val dtMs = if (hasRateBaseline) (nowMs - lastSampleAt).coerceAtLeast(1L) else 0L
         val directUpBps = if (dtMs > 0) {
             ((directUpload - lastSampleDirectUpload).coerceAtLeast(0L) * 1000L / dtMs)
         } else 0L
@@ -106,12 +140,17 @@ class TrafficSplitTracker {
         val directDownBpsClamped = directDownBps.coerceAtMost(totalDownBps)
         val directUpTotalClamped = directUpload.coerceAtMost(totalUp)
         val directDownTotalClamped = directDownload.coerceAtMost(totalDown)
+        // 首次采样只建立速率基线：没有上一采样就无法得到直连速率增量，
+        // 此时若把总速度直接当作代理速度，会在仅直连有流量时把总量错算给代理（恰好是审计禁止的归因）。
+        // 速率先报 0，下一次采样（有 dt 与直连增量）再输出真实拆分；总量不受影响。
+        val proxyUpBps = if (hasRateBaseline) totalUpBps - directUpBpsClamped else 0L
+        val proxyDownBps = if (hasRateBaseline) totalDownBps - directDownBpsClamped else 0L
         return TrafficSplit(
             available = true,
             directKnown = directKnown,
             proxyKnown = proxyKnown,
-            proxyUpBps = totalUpBps - directUpBpsClamped,
-            proxyDownBps = totalDownBps - directDownBpsClamped,
+            proxyUpBps = proxyUpBps,
+            proxyDownBps = proxyDownBps,
             directUpBps = directUpBpsClamped,
             directDownBps = directDownBpsClamped,
             proxyUploadTotal = totalUp - directUpTotalClamped,
@@ -123,5 +162,19 @@ class TrafficSplitTracker {
 
     companion object {
         fun isDirectTag(tag: String): Boolean = tag.trim().equals("direct", ignoreCase = true)
+
+        /**
+         * 按当前会话的路由模式与最终出站生成可信的数据源基线：
+         * - GLOBAL/RULE：三引擎生成器固定生成 direct 出站；非直连模式的最终出站由 finalTag 指定。
+         *   finalTag 为空/损坏或就是 direct 时无法确认代理出站，代理边保持未知（不冒充两行）。
+         * - DIRECT：路由终态是 direct，生成器不会把流量交给代理出站，代理边按模式确定为 0。
+         */
+        fun knownSourcesFor(routeMode: RouteMode, finalTag: String): TrafficSourceHints = when (routeMode) {
+            RouteMode.GLOBAL, RouteMode.RULE -> TrafficSourceHints(
+                directKnown = true,
+                proxyKnown = finalTag.isNotBlank() && !isDirectTag(finalTag),
+            )
+            RouteMode.DIRECT -> TrafficSourceHints(directKnown = true, proxyKnown = true)
+        }
     }
 }

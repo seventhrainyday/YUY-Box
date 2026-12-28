@@ -343,12 +343,15 @@ class MihomoEngine internal constructor(
         val error = bridge.start(newSession.config, fd, homeDir, controller.address, controller.secret)
         EngineTrace.step("mihomo", "native start after", "error=${error ?: "null"}")
         if (!error.isNullOrBlank()) {
-            runCatching { bridge.stop() }
+            val stopError = runCatching { bridge.stop() }.getOrElse { t ->
+                t.message ?: t.javaClass.name
+            }
             if (!reuse) {
                 if (tunRequest != null && fd > 0) runCatching { engineHost.closeTun() }
                 tunFd = 0
             }
-            throw IllegalStateException("Mihomo 启动失败：${error.trim()}")
+            val stopDetail = if (!stopError.isNullOrBlank()) "；停止清理未完成（端口可能仍被占用）：${stopError.trim()}" else ""
+            throw IllegalStateException("Mihomo 启动失败：${error.trim()}$stopDetail")
         }
         val api = apiFactory(controller.baseUrl, controller.secret)
         client = api
@@ -418,9 +421,14 @@ class MihomoEngine internal constructor(
         EngineTrace.step("mihomo", "native stop before")
         val stopError = runCatching { bridge.stop() }.getOrElse { t ->
             EngineTrace.error("mihomo", "native stop threw", "reason=${t.message ?: t.javaClass.name}")
-            null
+            t.message ?: t.javaClass.name
         }
         EngineTrace.step("mihomo", "native stop after", "error=${stopError ?: "null"}")
+        if (!stopError.isNullOrBlank()) {
+            // 1.0.12：停机后端口/controller 未全部释放必须显式报错，不能只留在 trace 里。
+            EngineTrace.error("mihomo", "native stop incomplete", "error=${stopError.trim()}")
+            emitPinned(EngineLogLevel.ERROR, "Mihomo 停止未完成，监听端口可能仍被占用：${stopError.trim()}")
+        }
         val engineHost = host
         if (closeTun && tunFd > 0) {
             EngineTrace.step("mihomo", "closeTun before", "tunFd=$tunFd")

@@ -6,8 +6,10 @@ package com.yuybox.app.system
  * - 目标内核必须与 active meta 一致，否则拒绝启动（fail-closed，不加载错误内核）；
  * - 跨进程恢复参数通过 files/restore-request 文件传递（每次从磁盘读取，不能用跨进程会缓存的
  *   SharedPreferences）；旧进程 abort 时把 enabled 写回 false，跳板必须据此取消自动恢复；
- * - 跳板只需等服务确认收到 ACTION_START（starting/started/failed 任一状态）即可拉起 UI，
- *   不再等 8 秒终态；服务超时未确认才由跳板超时兜底拉起 UI。
+ * - 服务收到 ACTION_START 后立即把 UI 拉回前台；跳板只需短等 ack（总计 500ms，
+ *   starting/started/failed 任一状态即停），超时未 ack 也由跳板拉起 UI 兜底。
+ * - 跳板每次切核必须是新 Activity 实例；同一次重启的跳板之间用 generation 令牌区分，
+ *   旧实例（系统复用/残留等待）读到新令牌后不得再发 ACTION_START 或拉起 UI。
  */
 object RestoreHandoffPolicy {
     /** 旧进程已请求恢复、跳板尚未确认服务收到请求。 */
@@ -15,6 +17,9 @@ object RestoreHandoffPolicy {
     const val STATUS_STARTING = "starting"
     const val STATUS_STARTED = "started"
     const val STATUS_FAILED = "failed"
+
+    /** 跳板等待服务 ack 的总预算；超过后立即拉起 MainActivity 兜底（1.0.12 从 5s 缩到 500ms）。 */
+    const val SERVICE_ACK_TIMEOUT_MS = 500L
 
     /** 跨进程恢复请求（由旧进程主进程写入，:restart 跳板每次从文件重新读取）。 */
     data class RestoreRequest(
@@ -47,8 +52,27 @@ object RestoreHandoffPolicy {
     fun shouldWaitForServiceAck(status: String?, attempt: Int, maxAttempts: Int): Boolean =
         (status == null || status == STATUS_REQUESTED) && attempt < maxAttempts
 
-    /** 自动恢复已经明确失败时必须保持守卫阻断，UI 不能再自动重复 startEngine。 */
-    fun shouldSkipUiAutoConnect(restoreStatus: String?): Boolean = isFailedStatus(restoreStatus)
+    /**
+     * 服务已经接管（starting/started）或自动恢复明确失败时，UI 都不能再自动 connect/startEngine：
+     * - starting/started：服务已在恢复，UI 只同步真实状态；
+     * - failed：保持守卫阻断与失败通知，不重复 startEngine；用户手动重试/停止仍可走正常流程。
+     * 只有 requested（服务尚未 ack）或没有恢复记录时，才允许 UI 兜底自动连接。
+     */
+    fun shouldSkipUiAutoConnect(restoreStatus: String?): Boolean =
+        isFailedStatus(restoreStatus) ||
+            restoreStatus == STATUS_STARTING ||
+            restoreStatus == STATUS_STARTED
+
+    /**
+     * 跳板 generation 校验：本轮 Intent 带令牌且磁盘记录了令牌时必须相等；任一侧为空
+     * （旧版 Intent / 磁盘写失败）按兼容放行，绝不因文件问题阻断切核。
+     */
+    fun trampolineGenerationMatches(recorded: String?, incoming: String?): Boolean {
+        val incomingToken = incoming?.trim().orEmpty()
+        val recordedToken = recorded?.trim().orEmpty()
+        if (incomingToken.isEmpty() || recordedToken.isEmpty()) return true
+        return incomingToken == recordedToken
+    }
 
     fun encodeRestoreRequest(enabled: Boolean, targetEngine: String?): String =
         (if (enabled) "1" else "0") + "\n" + targetEngine.orEmpty().trim() + "\n"
