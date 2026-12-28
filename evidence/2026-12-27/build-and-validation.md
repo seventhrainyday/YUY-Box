@@ -259,3 +259,21 @@
   - 核对：`apksigner verify` v2 `Verified`；证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；`aapt` versionCode=10015 / versionName=1.0.15；APK 不含 geodata；含 libbox / libmihomo / libxray。
 - **与本地验证构建的区别**：开发主机干净 clone 构建（arm64 56,937,929 bytes，SHA256 `7fa246fd…`，830 项测试验证证据）与 CI 发布的 Release 资产哈希/大小不同（构建环境差异）；两套均记录——**本地构建 = 验证证据，GitHub Release 资产 = 正式发版资产**。
 - **真机**：ACCEPTANCE 3.17 全部仍为 `待用户真机验收`；本发布记录不含真机通过结论。
+
+## 22. 2026-12-29 1.0.16：A–H 线修复（已验证，待合并 main / 待打 tag v1.0.16；真机待验收）
+
+> 证据目录：`evidence/2026-12-29/`（本节记录其说明；1.0.16 **未合并 main / 未打 tag / 未发 Release**，无 CI Release 资产）。
+
+- **干净 clone 验证 commit**：`fdb7ae91657887043b09766fd01e1e464b0efa2c`（HEAD=fdb7ae9；分支 `fix/1.0.16`；构建前后 `git status --porcelain`=0）；`--no-build-cache --rerun-tasks`，`--max-workers=1`；`BUILD SUCCESSFUL in 1h 1m 36s`（105 tasks）；`:app:lintDebug` 通过。
+- **全量单测 1012 项**：core-link 105 / core-config 292（含 1 个门控 skip）/ core-backup 50 / app 565；0 failures / 0 errors / 1 skipped。原始日志 `evidence/2026-12-29/clean-clone-test-build-1016.log`（最终 HEAD 日志），计数/APK/验签/解析原始输出 `clean-clone-post-1016.txt`。
+- **签名 Release 1.0.16 / versionCode 10016（本地干净 clone 构建 = 验证证据）**：
+  - arm64-v8a 57,042,137 bytes，SHA256 `3886c79c850dd00cfee1379279fb37a9c855deab9443295738d6bb1e95cef78a`（已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.16-arm64-v8a-release.apk`）
+  - armeabi-v7a 57,868,411 bytes，SHA256 `f98cfbdd2a3850a07f8553a3827a17784d7fa1d09515fb2e1a63e6fa6cc5b642`
+  - x86_64 61,020,178 bytes，SHA256 `ec76fa38c7ed12dc6232640cf0916964aba2ce6a548b08cf885748092415e79e`
+  - `apksigner verify` v2 `Verified`，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；`aapt` versionCode=10016 / versionName=1.0.16；APK 不含 geodata、含三内核 `.so`（libbox/libmihomo/libxray）。体积/内容事实 `evidence/2026-12-29/apk-size-manifest-1016.txt`。
+- **官方解析（干净 clone）**：`scripts/validate-kernel-configs.sh --golden` 13 PASS / 1 FAIL；唯一 FAIL 为旧 `sing-box/multi-protocol.json` 缺 cronet 动态库（环境）；报告 `evidence/2026-12-29/kernel-config-validate-1.0.16.txt`。golden 相对 1.0.15 重新生成 14 个文件。
+- **Go 测试**：`evidence/2026-12-29/mihomo-go-test-1016.log`（`ok yuybox/mihomo-jni 0.159s`）。
+- **evidence 脱敏检查**：OK（`clean-clone-post-1016.txt` 中 `evidence-redaction: OK`）。
+- **1.0.16 内容（A–H 线，明细见 `docs/1.0.16-audit-notes.md`）**：A 规则顺序与按应用（三核统一顺序、Mihomo find-process-mode + PACKAGE→UID、规则拖拽/删除确认、运行中改分应用重建 TUN、ProcFsSocketOwner 直读 uid、openTun/closeTun 同锁）；B 校验器与编辑器（三选一降级、兼容徽标/预检/GEODATA 一键下载、LDH/PORT/INBOUND/DNS 矩阵预检、payload 加密+迁移+RE2 子集）；C 三核生成器（Xray/Mihomo/sing-box 各项修复；**部分**：sing-box 只生成被引用出站未做、Mihomo mtu 报错非夹紧、IPV6_ONLY 为 ERROR）；D DNS/FakeIP/IPv6（**限制**：Mihomo dns-hijack 不能排除 LAN 路由器、Xray fakeDns 无持久化、FakeIP 段 REJECT 无条件启用、Xray direct 保留 FakeIP 映射）；E 状态机（SessionGate/generation、SettingsRollback、ProcessRestart 单飞、TunFingerprint 完备）；F 订阅/分组（selector 置首、detour 剪枝、urltest 上限、订阅刷新规则；**部分**：硬引用口径三核统一未做、WG→Xray dialerProxy 仅拦截提示）；G 健康/通知（reload 终态确认、top-N 重试、failedProfileIds TTL/冷却、通知权限运行时申请+替代横幅；**限制**：MihomoEngine.urlTest API 异常分支无新增单测）；H 脱敏 Bearer 顺序、lanShare `/proc` 兜底不假成功、通知关闭应用内横幅、模式语义矩阵/规则顺序语义文档。
+- **集成修复**：`EngineContracts` 缺 `OutboundRefs` import、`FakeIpRangeGuard` 静态初始化顺序 + IPv4-mapped signed 比较、`SubscriptionManager updateLocked` return、nullable `applicationInfo`、`ProcFsSocketOwner` KDoc 嵌套注释、`RoutingScreen` `Box` import 与非 composable `tr`、`ReloadHashTracker` candidate 清除语义；golden 重新生成 14 个文件。
+- **真机待验收**：ACCEPTANCE 3.18 全部 `待用户真机验收`（5 条 H 线骨架条目 + A–G 线 10 条重点步骤与日志关键字）；`mcp__phone__android_shell` disabled，1.0.15→1.0.16 覆盖安装未验证；**1.0.16 没有真机通过证据**。

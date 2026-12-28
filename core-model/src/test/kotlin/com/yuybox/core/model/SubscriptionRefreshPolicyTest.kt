@@ -151,6 +151,57 @@ class SubscriptionRefreshPolicyTest {
         assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(otherType)).isEmpty())
     }
 
+    @Test
+    fun upgradeFirstRefreshMatchesLegacyIdByConnectionFingerprintIgnoringName() {
+        // 旧版 id 哈希不含名称：升级首刷时旧 id 与新版 id 不同，用户改过名后名称匹配也会落空。
+        val old = profile("legacy-id", name = "我的改名", server = "jp.example.com", port = 443)
+        val upstreamRenamed = profile("new-id", name = "日本 01", server = "jp.example.com", port = 443)
+        assertEquals(
+            mapOf("legacy-id" to "new-id"),
+            SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(upstreamRenamed)),
+        )
+
+        // fields 不同不算同一连接，不迁移。
+        val differentFields = profile(
+            "new-fields",
+            name = "日本 01",
+            server = "jp.example.com",
+            port = 443,
+            fields = mapOf(FieldKeys.UUID to "99999999-8888-7777-6666-555555555555"),
+        )
+        assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(differentFields)).isEmpty())
+        // 端口/协议不同不迁移。
+        val differentPort = profile("new-port", name = "日本 01", server = "jp.example.com", port = 8443)
+        assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(differentPort)).isEmpty())
+        val differentType = profile("new-type", name = "日本 01", server = "jp.example.com", port = 443, type = Protocols.TROJAN)
+        assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(differentType)).isEmpty())
+        // 同一连接指纹有多个候选（不同名称）时无法唯一确定归属 → 不映射。
+        val twinA = profile("new-a", name = "日本 A", server = "jp.example.com", port = 443)
+        val twinB = profile("new-b", name = "日本 B", server = "jp.example.com", port = 443)
+        assertTrue(SubscriptionRemap.buildProfileIdMap(listOf(old), listOf(twinA, twinB)).isEmpty())
+        // 无匹配的旧节点不影响其他节点映射。
+        val gone = profile("gone", name = "已删除", server = "gone.example.com", port = 443)
+        assertEquals(
+            mapOf("legacy-id" to "new-id"),
+            SubscriptionRemap.buildProfileIdMap(listOf(old, gone), listOf(upstreamRenamed)),
+        )
+    }
+
+    @Test
+    fun groupDefaultMemberIdFollowsProfileIdRemap() {
+        val groups = listOf(
+            ProxyGroup(id = "sel", name = "选择", type = GroupType.SELECTOR, defaultMemberId = "old"),
+            ProxyGroup(id = "url", name = "测速", type = GroupType.URL_TEST, defaultMemberId = "keep-id"),
+            ProxyGroup(id = "chain", name = "链路", type = GroupType.CHAIN, members = listOf("old", "group:g1")),
+        )
+        val remapped = SubscriptionRemap.remapChainGroups(groups, mapOf("old" to "new"))
+        assertEquals("new", remapped[0].defaultMemberId)
+        assertEquals("keep-id", remapped[1].defaultMemberId)
+        assertEquals(listOf("new", "group:g1"), remapped[2].members)
+        // 空映射不改动任何字段。
+        assertEquals(groups, SubscriptionRemap.remapGroupDefaults(groups, emptyMap()))
+    }
+
     // ---------- 引用清理 ----------
 
     @Test

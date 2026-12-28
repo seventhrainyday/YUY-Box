@@ -6,6 +6,8 @@ import java.util.UUID
  * 订阅节点 id：由订阅 + 全部连接要素（协议、名称、服务器、端口、全部 fields 排序后、detour 目标）确定。
  * 任何字段变化都会得到新 id，避免不同节点因只比较 uuid/password 而撞 id 互相覆盖。
  * 名称纳入哈希：同一连接但不同名称的两条节点不再被静默合并成同一条（各自保留，UI 可见）。
+ * 旧版 id 不含名称：升级首刷的旧 id → 新 id 迁移由 [SubscriptionRemap.buildProfileIdMap]
+ * 按连接指纹（协议 + 服务器 + 端口 + fields，忽略名称）完成，保住本地定制。
  */
 object SubscriptionIds {
     /**

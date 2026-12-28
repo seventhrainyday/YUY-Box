@@ -1,0 +1,182 @@
+package com.yuybox.app.data
+
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.ProfileSource
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyGroup
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.SubscriptionIds
+import com.yuybox.core.model.SubscriptionReferenceCleanup
+import com.yuybox.core.model.SubscriptionRefreshPolicy
+import com.yuybox.core.model.SubscriptionRemap
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.UUID
+
+/**
+ * 1.0.16 审计第 6 项：节点 id 哈希纳入名称后，旧版（不含名称的 id）节点在新版首次订阅刷新
+ * 会得到新 id；必须按连接指纹（协议 + 服务器 + 端口 + fields，忽略名称）把旧 id → 新 id 迁移，
+ * 保住 enabled/groupId/tags/改名/engineOverride/detour 等本地定制，并同步组 defaultMemberId。
+ *
+ * 与 ChainSubscriptionRefreshTest 相同：JVM 单测没有 Room，这里走 Repository.replaceSubscriptionProfiles
+ * 内部使用的同一组纯函数（SubscriptionIds.remapForSubscription + SubscriptionRemap +
+ * SubscriptionRefreshPolicy.mergeLocalCustomization）。
+ */
+class SubscriptionUpgradeRefreshTest {
+    /** 1.0.15 及以前的 id 公式：字段顺序与新版一致，但不含 name。 */
+    private fun legacyProfileId(subscriptionId: String, profile: ProxyProfile): String {
+        val fields = profile.fields.entries
+            .sortedBy { it.key }
+            .joinToString("\u0002") { "${it.key}\u0003${it.value}" }
+        val detour = profile.detourProfileId?.trim().orEmpty()
+        val raw = "sub\u0001$subscriptionId\u0001${profile.type.lowercase()}" +
+            "\u0001${profile.server.lowercase()}\u0001${profile.port}\u0001$fields\u0001detour\u0003$detour"
+        return "s-" + UUID.nameUUIDFromBytes(raw.toByteArray(Charsets.UTF_8)).toString()
+    }
+
+    private fun node(
+        id: String,
+        name: String,
+        server: String,
+        port: Int,
+        fields: Map<String, String>,
+        type: String = Protocols.VLESS,
+    ) = ProxyProfile(id = id, type = type, name = name, server = server, port = port, fields = fields)
+
+    @Test
+    fun upgradeFirstRefreshKeepsLocalCustomizationAndMigratesDefaultMember() {
+        val subId = "sub-upgrade"
+        val frontFields = mapOf(FieldKeys.UUID to "11111111-2222-3333-4444-555555555555")
+        val backFields = mapOf(FieldKeys.PASSWORD to "front-pass")
+
+        // 升级前落库的旧节点：id 是旧版（不含名称）确定性 id；
+        // 用户本地改过名、禁用、分组、标签、内核覆盖、改了链式 detour。
+        val oldBackStub = node("tmp", "入口", "front.example.com", 1080, backFields, Protocols.SOCKS)
+        val oldBackId = legacyProfileId(subId, oldBackStub)
+        val oldBack = oldBackStub.copy(
+            id = oldBackId,
+            subscriptionId = subId,
+            source = ProfileSource.SUBSCRIPTION,
+            sortOrder = 1,
+        )
+        val oldFrontStub = node("tmp", "我的美国", "us.example.com", 443, frontFields)
+        val oldFront = oldFrontStub.copy(
+            id = legacyProfileId(subId, oldFrontStub.copy(detourProfileId = oldBackId)),
+            subscriptionId = subId,
+            source = ProfileSource.SUBSCRIPTION,
+            enabled = false,
+            groupId = "g-main",
+            tags = listOf("常用"),
+            engineOverride = KernelEngine.MIHOMO,
+            sortOrder = 0,
+            createdAt = 1000L,
+            detourProfileId = oldBackId,
+        )
+
+        // 新版首次刷新：上游名称与本地改名不同（用户改过名），连接内容未变；
+        // 另有一条新增节点（无旧节点匹配）。
+        val parsed = listOf(
+            node("random-front", "美国 01", "us.example.com", 443, frontFields),
+            node("random-back", "入口", "front.example.com", 1080, backFields, Protocols.SOCKS),
+            node(
+                "random-new",
+                "新增节点",
+                "new.example.com",
+                443,
+                mapOf(FieldKeys.UUID to "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            ),
+        )
+        val remapped = SubscriptionIds.remapForSubscription(subId, parsed)
+        val newFront = remapped.first { it.name == "美国 01" }
+        val newBack = remapped.first { it.name == "入口" }
+        val newAdded = remapped.first { it.name == "新增节点" }
+        assertNotEquals("名称纳入哈希后旧 id 必然变化", oldFront.id, newFront.id)
+        assertNotEquals(oldBack.id, newBack.id)
+
+        val oldProfiles = listOf(oldFront, oldBack)
+        val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, remapped)
+        assertEquals(newFront.id, idMap[oldFront.id])
+        assertEquals(newBack.id, idMap[oldBack.id])
+
+        // Repository 合并本地定制：按 idMap 找回旧节点。
+        val oldById = oldProfiles.associateBy { it.id }
+        val oldIdByNewId = HashMap<String, String>()
+        for ((oldId, newId) in idMap) oldIdByNewId.putIfAbsent(newId, oldId)
+        val newIds = remapped.mapTo(HashSet()) { it.id }
+        val merged = remapped.map { remote ->
+            val old = oldIdByNewId[remote.id]?.let { oldById[it] }
+            SubscriptionRefreshPolicy.mergeLocalCustomization(remote, old, idMap, newIds)
+        }
+        val mergedFront = merged.first { it.name == "我的美国" }
+        val mergedBack = merged.first { it.name == "入口" }
+        val mergedAdded = merged.first { it.name == "新增节点" }
+
+        // 本地定制全部保留。
+        assertEquals("我的美国", mergedFront.name)
+        assertFalse(mergedFront.enabled)
+        assertEquals("g-main", mergedFront.groupId)
+        assertEquals(listOf("常用"), mergedFront.tags)
+        assertEquals(KernelEngine.MIHOMO, mergedFront.engineOverride)
+        assertEquals(0, mergedFront.sortOrder)
+        assertEquals(1000L, mergedFront.createdAt)
+        assertEquals("detour 目标随 idMap 迁移", newBack.id, mergedFront.detourProfileId)
+        assertEquals(newBack.id, mergedBack.id)
+        // 无匹配的新节点不受影响，保持远端默认值。
+        assertEquals(newAdded.id, mergedAdded.id)
+        assertTrue(mergedAdded.enabled)
+        assertNull(mergedAdded.groupId)
+        assertTrue(mergedAdded.tags.isEmpty())
+
+        // 组 defaultMemberId 随 remap 更新，不留悬空旧 id。
+        val groups = listOf(
+            ProxyGroup(id = "g-main", name = "主力", type = GroupType.SELECTOR, defaultMemberId = oldFront.id),
+            ProxyGroup(id = "g-other", name = "其他", type = GroupType.URL_TEST, defaultMemberId = "manual-keep"),
+        )
+        val remappedGroups = SubscriptionRemap.remapChainGroups(groups, idMap)
+        assertEquals(newFront.id, remappedGroups[0].defaultMemberId)
+        assertNotEquals(oldFront.id, remappedGroups[0].defaultMemberId)
+        assertEquals("manual-keep", remappedGroups[1].defaultMemberId)
+    }
+
+    @Test
+    fun upgradeFirstRefreshLeavesUnmatchedLegacyNodeAlone() {
+        val subId = "sub-upgrade"
+        val old = node(
+            "legacy-gone",
+            "已下线",
+            "gone.example.com",
+            443,
+            mapOf(FieldKeys.UUID to "11111111-2222-3333-4444-555555555555"),
+        )
+        val parsed = listOf(
+            node(
+                "random-front",
+                "美国 01",
+                "us.example.com",
+                443,
+                mapOf(FieldKeys.UUID to "11111111-2222-3333-4444-555555555555"),
+            ),
+        )
+        val remapped = SubscriptionIds.remapForSubscription(subId, parsed)
+        val idMap = SubscriptionRemap.buildProfileIdMap(listOf(old), remapped)
+        assertTrue("连接指纹不匹配时不做任何映射", idMap.isEmpty())
+
+        // 组默认成员指向消失的旧 id：不被误映射到其他节点，交给清理函数清空。
+        val group = ProxyGroup(id = "g", name = "组", type = GroupType.SELECTOR, defaultMemberId = old.id)
+        assertEquals(group, SubscriptionRemap.remapGroupDefaults(listOf(group), idMap).single())
+        val cleaned = SubscriptionReferenceCleanup.clean(
+            removedProfileIds = setOf(old.id),
+            groups = listOf(group),
+            rules = emptyList(),
+            profiles = remapped,
+            selectedProfileId = old.id,
+        )
+        assertNull(cleaned.groups.single().defaultMemberId)
+    }
+}

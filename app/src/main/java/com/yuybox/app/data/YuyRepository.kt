@@ -626,6 +626,7 @@ class YuyRepository(
         db.withTransaction {
             profileDao.deleteBySubscription(subscriptionId)
             val allGroups = groupDao.getAll().map(::decodeGroup)
+            // CHAIN members + 分组 defaultMemberId 一起随 idMap 迁移，不留悬空旧 id。
             val remappedGroups = SubscriptionRemap.remapChainGroups(allGroups, idMap)
             val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
             val remappedRules = SubscriptionRemap.remapRules(allRules, idMap)
