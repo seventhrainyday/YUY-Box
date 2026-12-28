@@ -1,6 +1,7 @@
 package com.yuybox.core.model
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerialName
 
 /** 单个代理节点。敏感字段统一放在 [fields]，便于加密、脱敏与备份。 */
 @Serializable
@@ -111,15 +112,29 @@ data class Subscription(
     val enabled: Boolean = true,
     val autoUpdate: Boolean = true,
     val intervalHours: Int = 24,
+    /**
+     * 是否经当前代理的本地 SOCKS/HTTP 入站更新：true=经代理，false=直连，null=跟随
+     * [AppSettings.subscriptionUpdateViaProxy]。旧数据/旧备份缺少该字段时保持 null（跟随全局）。
+     */
+    val updateViaProxy: Boolean? = null,
     val lastUpdatedAt: Long = 0L,
     val lastAttemptAt: Long = 0L,
     val lastError: String? = null,
+    /** 最近一次更新实际使用的路径（direct/proxy），用于 UI 与日志核对。 */
+    val lastPath: UpdatePath? = null,
     val info: SubscriptionInfo? = null,
     val etag: String? = null,
     val lastModified: String? = null,
     val format: String? = null,
     val createdAt: Long = 0L,
 )
+
+/** 订阅更新流量路径：直连或经当前代理的本地入口。 */
+@Serializable
+enum class UpdatePath(val wire: String) {
+    @SerialName("direct") DIRECT("direct"),
+    @SerialName("proxy") PROXY("proxy"),
+}
 
 @Serializable
 enum class RuleType {
@@ -287,6 +302,12 @@ data class AppSettings(
     val allowBypass: Boolean = false,
     val autoConnectOnBoot: Boolean = false,
     val autoReconnect: Boolean = true,
+    // 节点健康检查（1.0.15 #1）：仅单节点模式（非 URL_TEST/CHAIN 组）生效；连续失败自动故障转移。
+    val nodeHealthCheckEnabled: Boolean = true,
+    /** URL 探活周期（秒）；息屏时由 NodeHealthPolicy 拉长，不在此处改写。 */
+    val nodeHealthCheckIntervalSeconds: Int = 60,
+    /** 自动故障转移后的冷却期（秒，默认 60，NodeHealthPolicy 夹紧到 10–600）；防 A/B 振荡与通知刷屏。 */
+    val nodeHealthCheckCooldownSeconds: Int = 60,
     // TUN / 入站
     val tunStack: TunStack = TunStack.MIXED,
     val tunMtu: Int = 9000,
@@ -307,9 +328,17 @@ data class AppSettings(
     val testUrl: String = "https://www.gstatic.com/generate_204",
     val testTimeoutMs: Int = 5000,
     val testConcurrency: Int = 8,
+    // GeoIP/GeoSite（Mihomo/Xray 的 geosite.dat/geoip.dat）
+    /**
+     * geodata 更新（主文件与 .sha256 边车）是否经当前代理的本地混合 HTTP 入站下载。
+     * 默认 false = 直连；开启后必须“已连接 + 本地入站已开启”，不可用时明确失败、绝不回退直连。
+     */
+    val geoDataUpdateViaProxy: Boolean = false,
     // 订阅
     val subscriptionAutoUpdate: Boolean = true,
     val subscriptionIntervalHours: Int = 24,
+    /** 订阅更新默认是否经当前代理本地入口（单个订阅可用 [Subscription.updateViaProxy] 覆盖）。 */
+    val subscriptionUpdateViaProxy: Boolean = false,
     // WebDAV
     val webDavUrl: String = "",
     val webDavUsername: String = "",

@@ -53,6 +53,10 @@ interface Engine {
      * 当前引擎代次 token。服务在每次 start/reload 前调用 [advanceGeneration] 递增；
      * 旧代次的事件（尤其累计量）会被服务、流量拆分与节点累计丢弃。
      * 默认 0：兼容尚未实现代次的引擎与旧测试 fake。
+     *
+     * 约定（1.0.15 #1-B）：引擎上报带代次的累计事件（OutboundTraffic）时必须
+     * 「取数前捕获 generation 快照、emit 前复检同代」，不一致就在引擎内整批丢弃，
+     * 不得在 emit 时现读 [generation] 给旧代次数据盖新戳。
      */
     val generation: Long get() = 0L
 

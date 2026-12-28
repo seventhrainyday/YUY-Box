@@ -45,13 +45,25 @@ class ExitIpChecker(
     }
 }
 
+/** TCP 测速结果：区分 VPN 保护失败与超时/不可达，避免 UI 把两者混成一句。 */
+sealed interface TcpProbeOutcome {
+    data class Ok(val ms: Int) : TcpProbeOutcome
+    data object ProtectFailed : TcpProbeOutcome
+    data object Timeout : TcpProbeOutcome
+    data object Unreachable : TcpProbeOutcome
+}
+
 object TcpTester {
     private val vpnGuard: TcpSocketGuard = VpnSocketGuard.live()
     private val realSockets = ProbeSocketFactory { RealProbeSocket() }
 
     /** 直接 TCP 建连耗时（毫秒）；失败返回 null。timeoutMs 建议 ≤ 15000。 */
     suspend fun test(server: String, port: Int, timeoutMs: Int): Int? =
-        test(server, port, timeoutMs, vpnGuard, realSockets)
+        (testDetailed(server, port, timeoutMs) as? TcpProbeOutcome.Ok)?.ms
+
+    /** 带失败原因的结果（ProtectFailed/Timeout/Unreachable），供 UI/日志区分。 */
+    suspend fun testDetailed(server: String, port: Int, timeoutMs: Int): TcpProbeOutcome =
+        testDetailed(server, port, timeoutMs, vpnGuard, realSockets)
 
     internal suspend fun test(
         server: String,
@@ -59,19 +71,29 @@ object TcpTester {
         timeoutMs: Int,
         guard: TcpSocketGuard,
         sockets: ProbeSocketFactory,
-    ): Int? = withContext(Dispatchers.IO) {
-        if (server.isBlank() || port !in 1..65535) return@withContext null
+    ): Int? = (testDetailed(server, port, timeoutMs, guard, sockets) as? TcpProbeOutcome.Ok)?.ms
+
+    internal suspend fun testDetailed(
+        server: String,
+        port: Int,
+        timeoutMs: Int,
+        guard: TcpSocketGuard,
+        sockets: ProbeSocketFactory,
+    ): TcpProbeOutcome = withContext(Dispatchers.IO) {
+        if (server.isBlank() || port !in 1..65535) return@withContext TcpProbeOutcome.Unreachable
         val host = server.trim().removePrefix("[").removeSuffix("]")
         val socket = sockets.create()
         try {
             socket.setNoDelay()
             // 已连接 VPN 时必须先 protect 成功；保护失败直接中止，绝不落回 TUN 代答。
-            if (!guard.beforeConnect { socket.fd() }) return@withContext null
+            if (!guard.beforeConnect { socket.fd() }) return@withContext TcpProbeOutcome.ProtectFailed
             val start = System.nanoTime()
             socket.connect(InetSocketAddress(host, port), timeoutMs.coerceIn(500, 30_000))
-            ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
+            TcpProbeOutcome.Ok(((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1))
+        } catch (t: java.net.SocketTimeoutException) {
+            TcpProbeOutcome.Timeout
         } catch (t: Throwable) {
-            null
+            TcpProbeOutcome.Unreachable
         } finally {
             runCatching { socket.close() }
         }

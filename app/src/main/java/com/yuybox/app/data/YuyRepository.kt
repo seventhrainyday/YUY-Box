@@ -12,6 +12,7 @@ import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.SubscriptionRemap
 import com.yuybox.app.service.NodeTrafficStore
+import com.yuybox.app.sub.SubscriptionUpdateStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
@@ -43,7 +44,7 @@ class YuyRepository(
     private val cipher: SecretCipher,
     private val settingsRepository: SettingsRepository,
     private val nodeTrafficStore: NodeTrafficStore? = null,
-) {
+) : SubscriptionUpdateStore {
     private val profileDao = db.profileDao()
     private val groupDao = db.groupDao()
     private val ruleDao = db.ruleDao()
@@ -69,6 +70,14 @@ class YuyRepository(
             )
         }
     }
+
+    private fun decodeProfileOrNull(entity: ProfileEntity): ProxyProfile? =
+        try {
+            AppJson.decodeFromString(ProxyProfile.serializer(), cipher.decrypt(entity.payload))
+        } catch (t: Throwable) {
+            Log.w(TAG, "profile ${entity.id} unreadable: ${t.javaClass.simpleName}")
+            null
+        }
 
     private fun decodeGroup(entity: GroupEntity): ProxyGroup {
         return try {
@@ -162,8 +171,12 @@ class YuyRepository(
     suspend fun snapshotProfiles(): List<ProxyProfile> = profileDao.getAll().map(::decodeProfile)
     suspend fun snapshotGroups(): List<ProxyGroup> = groupDao.getAll().map(::decodeGroup)
     suspend fun snapshotRules(): List<RouteRule> = ruleDao.getAll().mapNotNull(::decodeRule)
-    suspend fun snapshotSubscriptions(): List<Subscription> =
+    override suspend fun snapshotSubscriptions(): List<Subscription> =
         subscriptionDao.getAll().map(::decodeSubscription)
+
+    /** 一次性读取全部节点延迟（健康检查故障转移按延迟挑选候选；仅内存快照，不写库）。 */
+    suspend fun snapshotLatencies(): Map<String, LatencyRecord> =
+        latencyDao.getAll().associate { it.profileId to decodeLatency(it) }
 
     suspend fun snapshot(): RepoSnapshot = RepoSnapshot(
         profiles = snapshotProfiles(),
@@ -276,13 +289,33 @@ class YuyRepository(
         profileDao.upsertAll(affected.map { profileEntity(it.copy(detourProfileId = null)) })
     }
 
-    /** 持久化排序：按传入的 id 顺序重写 sortOrder。 */
+    /**
+     * 持久化排序：把传入的 id 顺序写回 sortOrder（payload 与索引列一起更新，重启后保持）。
+     * 传入全部节点时按传入顺序重编号；只传过滤后的部分节点时，仅重排这些 id 原本占用的槽位，
+     * 其他节点保持原位，避免搜索/分组过滤下误写跨组顺序。
+     */
     suspend fun reorderProfiles(orderedIds: List<String>) {
-        val entities = profileDao.getAll().associateBy { it.id }
-        orderedIds.forEachIndexed { index, id ->
-            val entity = entities[id] ?: return@forEachIndexed
-            val decoded = decodeProfile(entity).copy(sortOrder = index)
-            profileDao.upsert(profileEntity(decoded))
+        if (orderedIds.isEmpty()) return
+        val entities = profileDao.getAll()
+        if (entities.isEmpty()) return
+        val currentOrder = entities
+            .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
+            .map { it.id }
+        val effectiveOrder = ProfileOrder.mergeSubset(currentOrder, orderedIds)
+        val byId = entities.associateBy { it.id }
+        db.withTransaction {
+            effectiveOrder.forEachIndexed { index, id ->
+                val entity = byId[id] ?: return@forEachIndexed
+                val decodedOrNull = decodeProfileOrNull(entity)
+                if (decodedOrNull == null) {
+                    // 1.0.14 #8：解密失败节点只更新排序列，绝不能用占位符重写 payload（会覆盖原始密文）。
+                    if (entity.sortOrder != index) profileDao.upsert(entity.copy(sortOrder = index))
+                    return@forEachIndexed
+                }
+                if (decodedOrNull.sortOrder != index || entity.sortOrder != index) {
+                    profileDao.upsert(profileEntity(decodedOrNull.copy(sortOrder = index)))
+                }
+            }
         }
     }
 
@@ -379,7 +412,7 @@ class YuyRepository(
         subscriptionDao.upsert(subscriptionEntity(subscription))
     }
 
-    suspend fun updateSubscription(subscription: Subscription) {
+    override suspend fun updateSubscription(subscription: Subscription) {
         subscriptionDao.upsert(subscriptionEntity(subscription))
     }
 
@@ -387,10 +420,10 @@ class YuyRepository(
      * 用新解析出的节点列表替换某个订阅的节点（事务）：只删除该订阅名下节点，
      * 绝不触碰手动节点或其他订阅；失败时事务回滚，旧节点保留。
      */
-    suspend fun replaceSubscriptionProfiles(
+    override suspend fun replaceSubscriptionProfiles(
         subscriptionId: String,
         profiles: List<ProxyProfile>,
-        now: Long = System.currentTimeMillis(),
+        now: Long,
     ): List<ProxyProfile> {
         // 解析器生成的 detourProfileId 指向同批节点的随机 UUID；改确定性 id 时同步重映射，
         // 并让 ID 哈希纳入 detour 目标（审计残留修复第 2 项）。
@@ -398,6 +431,8 @@ class YuyRepository(
         val oldProfiles = snapshotProfiles().filter { it.subscriptionId == subscriptionId }
         val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, remapped)
         val oldIds = oldProfiles.map { it.id }.toSet()
+        val otherSortOrders = snapshotProfiles().filter { it.subscriptionId != subscriptionId }.map { it.sortOrder }
+        val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, remapped, otherSortOrders)
         db.withTransaction {
             profileDao.deleteBySubscription(subscriptionId)
             val entities = remapped.mapIndexed { index, profile ->
@@ -405,7 +440,7 @@ class YuyRepository(
                     profile.copy(
                         subscriptionId = subscriptionId,
                         source = ProfileSource.SUBSCRIPTION,
-                        sortOrder = index,
+                        sortOrder = orderMap[profile.id] ?: index,
                         createdAt = if (profile.createdAt == 0L) now else profile.createdAt,
                         updatedAt = now,
                     ),

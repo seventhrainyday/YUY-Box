@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'fix/**']
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -16,7 +16,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  redaction:
+    # 轻量脱敏硬检查：所有分支（含 fix/*）推送都跑，不依赖构建/签名。
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Evidence redaction check
+        run: bash scripts/check-evidence-redaction.sh
+
   build:
+    # 所有触发（含 fix/* push）都跑单测 + lint；APK 打包/断言/上传与 tag 发布由下方各步的 if 限定，
+    # 避免修复分支要等合 main 才暴露测试/lint 问题。build 依赖 redaction 先通过。
+    needs: redaction
     runs-on: ubuntu-latest
     timeout-minutes: 180
     outputs:
@@ -128,6 +141,8 @@ jobs:
 
       - name: Build APKs (signed release when signing secrets exist; tags require signing)
         id: build
+        # fix/* push 只跑到上面的单测+lint，不打包、不签名、不上传（也不触发 release job）。
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         env:
           YUYBOX_KEYSTORE_BASE64: ${{ secrets.YUYBOX_KEYSTORE_BASE64 }}
           YUYBOX_KEYSTORE_PASSWORD: ${{ secrets.YUYBOX_KEYSTORE_PASSWORD }}
@@ -171,6 +186,7 @@ jobs:
           fi
 
       - name: Assert generated BuildConfig kernel versions
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           mapfile -t CONFIGS < <(find app/build/generated/source/buildConfig -name BuildConfig.java | sort)
@@ -183,6 +199,7 @@ jobs:
           done
 
       - name: Verify ABI-split APKs (signatures, per-ABI kernel .so, sizes)
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           bash scripts/verify-apk-abis.sh app/build/outputs/apk
@@ -190,6 +207,7 @@ jobs:
           cat app/build/outputs/apk-sizes.txt
 
       - name: Upload APK artifacts
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: yuybox-apks-${{ github.sha }}-${{ steps.build.outputs.build_type }}

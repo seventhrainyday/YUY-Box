@@ -68,8 +68,8 @@ internal class VpnSocketGuard(
 }
 
 /**
- * 真实 socket 实现。fd 通过 public API [ParcelFileDescriptor.fromSocket] 取得
- * （它只是包装同一个 fd，不 dup）；包装对象必须保留到 socket 关闭，避免 finalizer 提前关闭 fd。
+ * 真实 socket 实现。fd 通过 public API [ParcelFileDescriptor.fromSocket] 取得；
+ * API 29+ 该调用会 dup 一个 fd，因此包装对象必须在 [close] 中显式关闭，避免每次测速泄漏 fd。
  * 取不到 fd 时返回 null，由 [VpnSocketGuard] 在 VPN 状态下明确失败。
  */
 internal class RealProbeSocket : ProbeSocket {
@@ -83,7 +83,12 @@ internal class RealProbeSocket : ProbeSocket {
     override fun fd(): Int? {
         fdWrapper?.let { return runCatching { it.fd }.getOrNull()?.takeIf { value -> value >= 0 } }
         val wrapper = runCatching { ParcelFileDescriptor.fromSocket(socket) }.getOrNull() ?: return null
-        val value = runCatching { wrapper.fd }.getOrNull()?.takeIf { it >= 0 } ?: return null
+        val value = runCatching { wrapper.fd }.getOrNull()?.takeIf { it >= 0 }
+        if (value == null) {
+            // 取不到有效 fd 时也要关闭刚创建的 dup 包装，否则泄漏（API 29+ fromSocket 会 dup）。
+            if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { wrapper.close() }
+            return null
+        }
         fdWrapper = wrapper
         return value
     }
@@ -93,8 +98,15 @@ internal class RealProbeSocket : ProbeSocket {
     }
 
     override fun close() {
-        runCatching { socket.close() }
-        // socket.close() 已关闭共享 fd；这里只释放包装引用，不再 close 同一 fd。
+        // API 29+：ParcelFileDescriptor.fromSocket 会 dup 出一个新 fd，包装必须显式关闭，
+        // 否则每次 VPN 态测速泄漏 1 个 fd。先关包装（dup），再关原 socket。
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            runCatching { fdWrapper?.close() }
+            runCatching { socket.close() }
+        } else {
+            // 旧版本包装与 socket 共享同一 fd：只关 socket，避免二次 close。
+            runCatching { socket.close() }
+        }
         fdWrapper = null
     }
 }

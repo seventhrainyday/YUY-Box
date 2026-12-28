@@ -1,6 +1,7 @@
 package com.yuybox.app.service
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -186,21 +187,30 @@ class YuyNotificationLayoutTest {
     }
 
     @Test
-    fun remoteViewsExplicitlyApplySecondaryColorResource() {
-        assertTrue(
-            "YuyNotifications 应读取 R.color.yuy_notification_secondary",
-            notificationsSource.contains("R.color.yuy_notification_secondary"),
+    fun notificationColorsAreResolvedByLayoutResourcesNotBakedOverrides() {
+        // 1.0.14 #5：颜色必须由布局 @color + values/values-night 解析，禁止 RemoteViews 烘焙 setTextColor 覆盖。
+        assertFalse(
+            "YuyNotifications 不应再烘焙覆盖次要文字色",
+            notificationsSource.contains("setTextColor(") || notificationsSource.contains("applySecondaryTextColor"),
         )
         listOf(
             "notif_expanded_meta",
             "notif_expanded_chronometer",
             "notif_expanded_node",
         ).forEach { id ->
-            assertTrue(
-                "YuyNotifications 应为 $id 套用次要文字色资源",
-                notificationsSource.contains("views.setTextColor(R.id.$id, secondary)"),
-            )
+            assertTrue("布局 $id 应引用 @color/yuy_notification_secondary", expanded.contains(id))
         }
+        assertTrue(expanded.contains("@color/yuy_notification_secondary"))
+        assertTrue(collapsed.contains("@color/yuy_notification_primary"))
+    }
+
+    @Test
+    fun productionPersistentLogInitRedacts() {
+        val source = java.io.File("src/main/java/com/yuybox/app/logging/PersistentLog.kt").readText()
+        val start = source.indexOf("fun init(context: Context)")
+        assertTrue("未找到 init(context)", start >= 0)
+        val body = source.substring(start, minOf(source.length, start + 900))
+        assertTrue("生产 init 必须传 redact = { LogRedactor.redact(it) }", body.contains("redact = { LogRedactor.redact(it) }"))
     }
 
     @Test

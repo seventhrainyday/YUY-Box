@@ -21,21 +21,27 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * MihomoEngine 集成测试（纯 JVM）：用假 JNI 桥 + 假 EngineHost + 假 Clash API（自写 ServerSocket HTTP，
  * 不依赖 com.sun.net.httpserver），验证 start 的 TUN/随机 controller+secret、遥测事件映射
  * （connections/traffic/groups/delays/logs）、selectOutbound/urlTest/clearLogs、
- * 遥测断线不重启内核、reload 成功与失败恢复、stop 清理。
+ * 遥测断线不重启内核、reload 成功与失败恢复、stop 清理；
+ * 以及 reload 后本地入站监听后验（/proc/net/tcp(6) 解析与判定、/proc 不可读时 loopback connect 兜底、
+ * 后验失败回滚旧会话，见 LocalListenProbe.kt）。
  */
 class MihomoEngineTest {
     private data class StartCall(
@@ -199,6 +205,55 @@ class MihomoEngineTest {
             finalTag = "p_exit",
             groupTags = mapOf("g" to "g_sel"),
         )
+
+    // ===================== 本地入站监听后验（1.0.15 #3 / #6）测试工具 =====================
+
+    /** /proc/net/tcp(6) 表头行：第一列是 "sl"，不是数据行。 */
+    private val procTcpHeader =
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+
+    /** 构造一行 /proc/net/{tcp,tcp6,udp,udp6} 数据（地址为原始十六进制，端口自动转 4 位 hex）。 */
+    private fun procLine(
+        sl: Int,
+        addressHex: String,
+        port: Int,
+        state: String = "0A",
+        uid: Int = 0,
+        inode: Int = 1,
+    ): String = String.format(
+        "  %d: %s:%04X 00000000:0000 %s 00000000:00000000 00:00000000 00000000 %d 0 %d",
+        sl,
+        addressHex,
+        port,
+        state,
+        uid,
+        inode,
+    )
+
+    /**
+     * 可注入的 [LocalListenVerifier]：/proc 表由 [proc] 提供（缺失路径按 null=读不到），
+     * 时钟每次调用推进 200ms（timeoutMs=0 时只轮询一次，不会真等）。
+     */
+    private fun verifierWith(
+        proc: Map<String, List<String>?>,
+        selfUid: Int? = null,
+        ownInodes: Set<String>? = null,
+        connect: (Int, Int) -> Boolean = { _, _ -> false },
+        clock: AtomicLong = AtomicLong(0L),
+        onSleep: () -> Unit = {},
+    ): LocalListenVerifier = LocalListenVerifier(
+        readProcFile = { path -> proc[path] },
+        selfUid = { selfUid },
+        ownSocketInodes = { ownInodes },
+        loopbackConnect = connect,
+        nowMs = { clock.addAndGet(200L) },
+        sleepMs = { onSleep() },
+        pollIntervalMs = 1L,
+    )
+
+    private val localMixedConfig = "mode: rule\nrules:\n  - MATCH,p_exit\nmixed-port: 2080\n"
+
+    private val lanShareConfig = localMixedConfig + "allow-lan: true\nbind-address: \"*\"\n"
 
     @Test
     fun startWiresTunRandomControllerAndTelemetry() = runBlocking {
@@ -569,6 +624,513 @@ class MihomoEngineTest {
         } finally {
             runCatching { engine.stop() }
             collector.cancel()
+        }
+    }
+
+    @Test
+    fun outboundTrafficFetchedBeforeGenerationAdvanceIsDiscarded() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(bridge = bridge, connectionsPollMs = 100, proxiesPollMs = 100)
+        val events = Channel<EngineEvent>(Channel.UNLIMITED)
+        val collector = launch(Dispatchers.Default) { engine.events.collect { events.trySend(it) } }
+        val workingDir = Files.createTempDirectory("mihomo-stale-generation").toFile().absolutePath
+        // 本批 /connections 数据只属于「代次推进前」的旧代次：chain 用可识别的 p_stale。
+        val staleBody = """
+            {"uploadTotal":100,"downloadTotal":200,"memory":300,"connections":[{
+              "id":"c_stale","metadata":{"network":"tcp","type":"TUN","sourceIP":"172.19.0.2","sourcePort":"2222",
+                "destinationIP":"2.2.2.2","destinationPort":"443","host":"stale.example.com","inboundName":"DEFAULT-TUN"},
+              "upload":99,"download":99,"start":"2026-12-27T04:00:00Z","chains":["p_stale"],"rule":"Match","rulePayload":""
+            }]}
+        """.trimIndent()
+        try {
+            engine.start(sampleSession(workingDir), host)
+            val first = events.awaitEvent {
+                it is EngineEvent.OutboundTraffic && it.tag == "p_exit"
+            } as EngineEvent.OutboundTraffic
+            assertEquals(0L, first.generation)
+
+            // 取数期间代次被推进（服务 reload/stop）：本批 /connections 属于旧代次，
+            // 必须在 emit 前复检丢弃，绝不能用 emit 时现读的新代次给旧数据盖戳。
+            val promoted = AtomicInteger(0)
+            bridge.api!!.responder = { request ->
+                if (request.method == "GET" && request.path.startsWith("/connections") &&
+                    promoted.compareAndSet(0, 1)
+                ) {
+                    engine.advanceGeneration()
+                    FakeHttpResponse(200, staleBody)
+                } else {
+                    clashRoute(request)
+                }
+            }
+            val deadline = System.currentTimeMillis() + 8_000L
+            while (System.currentTimeMillis() < deadline && promoted.get() == 0) delay(20)
+            assertEquals("假 /connections 必须被取到", 1, promoted.get())
+            val newGeneration = engine.generation
+
+            // 收集代次推进之后收到的所有 OutboundTraffic：旧代次那批（p_stale）不得出现，
+            // 新代次同一连接（p_exit）必须照常上报且代次戳正确。
+            val captured = ArrayList<EngineEvent.OutboundTraffic>()
+            var fresh: EngineEvent.OutboundTraffic? = null
+            val waitUntil = System.currentTimeMillis() + 8_000L
+            while (fresh == null && System.currentTimeMillis() < waitUntil) {
+                val event = withTimeoutOrNull(200L) { events.receive() } ?: continue
+                if (event is EngineEvent.OutboundTraffic) {
+                    captured += event
+                    if (event.tag == "p_exit" && event.generation == newGeneration) fresh = event
+                }
+            }
+            assertNotNull("新代次应恢复上报 OutboundTraffic", fresh)
+            assertEquals(newGeneration, fresh!!.generation)
+            assertTrue(
+                "旧代次取数的 OutboundTraffic 不得 emit：" +
+                    captured.map { "${it.tag}@${it.generation}" },
+                captured.none { it.tag == "p_stale" },
+            )
+        } finally {
+            runCatching { engine.stop() }
+            collector.cancel()
+        }
+    }
+
+    // ===================== /proc/net/tcp(6) 通配监听解析（纯函数） =====================
+
+    @Test
+    fun parseWildcardListenerDetectsListenOnWildcardOnly() {
+        // 每个样本单独构造，避免“样本里夹着通配 LISTEN 却断言不算”的混淆。
+        val wildcardListen2080 = listOf(
+            procTcpHeader,
+            procLine(0, "00000000", 2080, state = "0A", inode = 2), // 0.0.0.0:2080 LISTEN（通配）
+        )
+        val loopbackListen2080 = listOf(
+            procTcpHeader,
+            procLine(0, "0100007F", 2080, state = "0A", inode = 3), // 127.0.0.1:2080 LISTEN（仅回环）
+        )
+        val wildcardNonListen = listOf(
+            procTcpHeader,
+            procLine(0, "00000000", 2080, state = "01", inode = 4), // 0.0.0.0:2080 ESTABLISHED，非 LISTEN
+            procLine(1, "00000000", 2080, state = "07", inode = 5), // 0.0.0.0:2080 CLOSE，非 LISTEN
+        )
+        val wildcardOnlyOn2081 = listOf(
+            procTcpHeader,
+            procLine(0, "00000000", 2081, state = "0A", inode = 6), // 通配 LISTEN 但在 2081
+        )
+        assertTrue("0.0.0.0:2080 LISTEN 应识别为通配监听", LocalListenProbe.parseWildcardListener(wildcardListen2080, 2080))
+        assertTrue(
+            "MihomoEngine.parseWildcardListener 旧入口行为应一致",
+            MihomoEngine.parseWildcardListener(wildcardListen2080, 2080),
+        )
+        assertFalse("只有 127.0.0.1:2080 LISTEN 不算通配监听", LocalListenProbe.parseWildcardListener(loopbackListen2080, 2080))
+        assertFalse("2081 上没有监听，不能算 2080 的通配监听", LocalListenProbe.parseWildcardListener(wildcardListen2080, 2081))
+        assertFalse("2081 的通配监听不能算 2080", LocalListenProbe.parseWildcardListener(wildcardOnlyOn2081, 2080))
+        assertFalse("非 LISTEN 状态(01/07) 不算监听", LocalListenProbe.parseWildcardListener(wildcardNonListen, 2080))
+        assertFalse("表头行不算监听", LocalListenProbe.parseWildcardListener(listOf(procTcpHeader), 2080))
+        assertFalse("空表不算监听", LocalListenProbe.parseWildcardListener(emptyList(), 2080))
+    }
+
+    @Test
+    fun parseWildcardListenerAcceptsIpv6WildcardButNotIpv6Loopback() {
+        val ipv6Wildcard = listOf(procTcpHeader, procLine(0, "00000000000000000000000000000000", 2080, inode = 11))
+        val ipv6MappedWildcard = listOf(procTcpHeader, procLine(0, "00000000000000000000FFFF00000000", 2080, inode = 12))
+        val ipv6Loopback = listOf(procTcpHeader, procLine(0, "00000000000000000000000001000000", 2080, inode = 13))
+        val ipv6MappedLoopback = listOf(procTcpHeader, procLine(0, "00000000000000000000FFFF0100007F", 2080, inode = 14))
+        assertTrue(":: LISTEN 是通配", LocalListenProbe.parseWildcardListener(ipv6Wildcard, 2080))
+        assertTrue("::ffff:0.0.0.0 LISTEN（双栈绑 IPv4 通配）也是通配", LocalListenProbe.parseWildcardListener(ipv6MappedWildcard, 2080))
+        assertFalse("::1 仅回环", LocalListenProbe.parseWildcardListener(ipv6Loopback, 2080))
+        assertFalse("::ffff:127.0.0.1 仅回环", LocalListenProbe.parseWildcardListener(ipv6MappedLoopback, 2080))
+        assertFalse("端口不同不算", LocalListenProbe.parseWildcardListener(ipv6Wildcard, 2081))
+    }
+
+    @Test
+    fun parseProcNetSocketsReadsAddressPortUidAndInode() {
+        val lines = listOf(
+            procTcpHeader,
+            procLine(0, "00000000", 2080, state = "0A", uid = 10123, inode = 55555),
+            "  1: garbage line",
+            "",
+        )
+        val sockets = LocalListenProbe.parseSockets(lines)
+        assertEquals("表头/畸形行应跳过", 1, sockets.size)
+        assertEquals("00000000", sockets[0].addressHex)
+        assertEquals(2080, sockets[0].port)
+        assertEquals("0A", sockets[0].stateHex)
+        assertEquals(10123, sockets[0].uid)
+        assertEquals("55555", sockets[0].inode)
+        assertTrue(sockets[0].isWildcard)
+        assertTrue(sockets[0].isTcpListen)
+        assertFalse("0A 不是 UDP 绑定状态", sockets[0].isUdpBound)
+    }
+
+    @Test
+    fun parseWildcardUdpBoundDetectsWildcardMixedUdp() {
+        val wildcardUdp2080 = listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "07", inode = 21))
+        val loopbackUdp2080 = listOf(procTcpHeader, procLine(0, "0100007F", 2080, state = "07", inode = 22))
+        val tcpListen2080 = listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", inode = 23))
+        val wildcardUdp2081 = listOf(procTcpHeader, procLine(0, "00000000", 2081, state = "07", inode = 24))
+        assertTrue("0.0.0.0:2080 UDP 已绑定(07) 算通配 UDP", LocalListenProbe.parseWildcardUdpBound(wildcardUdp2080, 2080))
+        assertFalse("仅回环 UDP 不算通配 UDP", LocalListenProbe.parseWildcardUdpBound(loopbackUdp2080, 2080))
+        assertFalse("TCP LISTEN(0A) 不是 UDP 绑定", LocalListenProbe.parseWildcardUdpBound(tcpListen2080, 2080))
+        assertFalse("端口不同不算", LocalListenProbe.parseWildcardUdpBound(wildcardUdp2081, 2080))
+        // 表读不到 → 无法判定（null），不能据此告警/回滚。
+        assertNull(
+            "任一 UDP 表读不到就不能下结论",
+            LocalListenProbe.evaluateWildcardUdpBound(listOf(wildcardUdp2080, null), 2080),
+        )
+        assertEquals(
+            true,
+            LocalListenProbe.evaluateWildcardUdpBound(listOf(wildcardUdp2080, listOf(procTcpHeader)), 2080),
+        )
+        assertNull(
+            "一行都解析不出 → 无法判定",
+            LocalListenProbe.evaluateWildcardUdpBound(listOf(listOf("garbage"), listOf(procTcpHeader)), 2080),
+        )
+    }
+
+    // ===================== 监听后验判定（纯函数 evaluate） =====================
+
+    @Test
+    fun evaluateWildcardListenVerdicts() {
+        val selfUid = 10123
+        val wildcardOwned = listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", uid = selfUid, inode = 31))
+        val wildcardOtherUid = listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", uid = 10999, inode = 32))
+        val loopbackOwned = listOf(procTcpHeader, procLine(0, "0100007F", 2080, state = "0A", uid = selfUid, inode = 33))
+        val emptyTcp6 = listOf(procTcpHeader) // 可读但没有 IPv6 套接字
+
+        assertEquals(
+            "通配 LISTEN 且 uid 是本进程 → 属主已确认",
+            ListenVerdict.LISTEN_OWNED,
+            LocalListenProbe.evaluate(listOf(wildcardOwned, emptyTcp6), 2080, requireWildcard = true, selfUid = selfUid),
+        )
+        assertEquals(
+            "通配 LISTEN 但 uid 未知 → 仍按成功处理（不因缺属主信息回滚）",
+            ListenVerdict.LISTEN_CONFIRMED,
+            LocalListenProbe.evaluate(listOf(wildcardOwned, emptyTcp6), 2080, requireWildcard = true, selfUid = null),
+        )
+        assertEquals(
+            "uid 不同但 inode 命中本进程 fd → 属主是本进程",
+            ListenVerdict.LISTEN_OWNED,
+            LocalListenProbe.evaluate(
+                tables = listOf(wildcardOtherUid, emptyTcp6),
+                port = 2080,
+                requireWildcard = true,
+                selfUid = selfUid,
+                inodeOwnedBySelf = { it == "32" },
+            ),
+        )
+        assertEquals(
+            "通配 LISTEN 明确属于其它 uid → 端口被占用",
+            ListenVerdict.FOREIGN_LISTENER,
+            LocalListenProbe.evaluate(listOf(wildcardOtherUid, emptyTcp6), 2080, requireWildcard = true, selfUid = selfUid),
+        )
+        assertEquals(
+            "lanShare 要求通配，只看到 127.0.0.1 → 地址不匹配",
+            ListenVerdict.ADDRESS_MISMATCH,
+            LocalListenProbe.evaluate(listOf(loopbackOwned, emptyTcp6), 2080, requireWildcard = true, selfUid = selfUid),
+        )
+        assertEquals(
+            "非 lanShare 时回环 LISTEN 即可",
+            ListenVerdict.LISTEN_OWNED,
+            LocalListenProbe.evaluate(listOf(loopbackOwned, emptyTcp6), 2080, requireWildcard = false, selfUid = selfUid),
+        )
+        assertEquals(
+            "2081 端口没有监听",
+            ListenVerdict.NO_LISTENER,
+            LocalListenProbe.evaluate(listOf(loopbackOwned, emptyTcp6), 2081, requireWildcard = true, selfUid = selfUid),
+        )
+    }
+
+    @Test
+    fun evaluateWildcardListenReturnsProcUnavailableWhenTablesUnreadable() {
+        assertEquals(
+            "/proc 两张表都读不到 → 无法判定（不能判失败）",
+            ListenVerdict.PROC_UNAVAILABLE,
+            LocalListenProbe.evaluate(listOf(null, null), 2080, requireWildcard = true),
+        )
+        assertEquals(
+            "任一表读不到就不能下结论（双栈监听可能落在读不到的表里）",
+            ListenVerdict.PROC_UNAVAILABLE,
+            LocalListenProbe.evaluate(
+                listOf(
+                    listOf(procTcpHeader, procLine(0, "0100007F", 2080, state = "0A", inode = 41)),
+                    null,
+                ),
+                2080,
+                requireWildcard = true,
+            ),
+        )
+        assertEquals(
+            "读到了却一行都解析不出（格式差异/空表）→ 无法判定",
+            ListenVerdict.PROC_UNAVAILABLE,
+            LocalListenProbe.evaluate(listOf(listOf("garbage"), listOf(procTcpHeader)), 2080, requireWildcard = true),
+        )
+    }
+
+    // ===================== 监听后验执行器（/proc 优先 + connect 兜底） =====================
+
+    @Test
+    fun verifierAcceptsWildcardListenerOwnedBySelfFromProc() {
+        val verifier = verifierWith(
+            mapOf(
+                "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", uid = 10123, inode = 51)),
+                "/proc/net/tcp6" to listOf(procTcpHeader),
+            ),
+            selfUid = 10123,
+        )
+        val result = verifier.verify(2080, requireWildcard = true, timeoutMs = 0)
+        assertTrue("通配 LISTEN 且 uid 是本进程应通过：$result", result.ok)
+        assertEquals(ListenVerifyPath.PROC_OWNED, result.path)
+    }
+
+    @Test
+    fun verifierAcceptsInodeOwnedBySelfFromProcSelfFd() {
+        val verifier = verifierWith(
+            mapOf(
+                "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", uid = 0, inode = 52)),
+                "/proc/net/tcp6" to listOf(procTcpHeader),
+            ),
+            selfUid = null,
+            ownInodes = setOf("52"),
+        )
+        val result = verifier.verify(2080, requireWildcard = true, timeoutMs = 0)
+        assertTrue("inode 命中 /proc/self/fd 的 socket:[52] 即属主已确认：$result", result.ok)
+        assertEquals(ListenVerifyPath.PROC_OWNED, result.path)
+    }
+
+    @Test
+    fun verifierFallsBackToLoopbackConnectWhenProcUnreadable() {
+        // Android 10+ 应用读不到 /proc/net/tcp(6)：不能因为读不到 /proc 就回滚旧会话。
+        val connectCalls = AtomicInteger(0)
+        val verifier = verifierWith(
+            mapOf("/proc/net/tcp" to null, "/proc/net/tcp6" to null),
+            connect = { _, _ ->
+                connectCalls.incrementAndGet()
+                true
+            },
+        )
+        val result = verifier.verify(2080, requireWildcard = true, timeoutMs = 0)
+        assertTrue("读不到 /proc 时应回退 loopback connect 兜底并通过：$result", result.ok)
+        assertEquals(ListenVerifyPath.FALLBACK_LOOPBACK_CONNECT, result.path)
+        assertTrue("兜底探测应被调用", connectCalls.get() >= 1)
+    }
+
+    @Test
+    fun verifierFailsWhenProcUnreadableAndFallbackConnectFails() {
+        val connectCalls = AtomicInteger(0)
+        val verifier = verifierWith(
+            mapOf("/proc/net/tcp" to null, "/proc/net/tcp6" to null),
+            connect = { _, _ ->
+                connectCalls.incrementAndGet()
+                false
+            },
+        )
+        val result = verifier.verify(2080, requireWildcard = true, timeoutMs = 0)
+        assertFalse("既读不到 /proc 又连不上 → 才判失败回滚", result.ok)
+        assertEquals(ListenVerifyPath.FAILED, result.path)
+        assertEquals("超时 0 只应尝试一次", 1, connectCalls.get())
+        assertTrue("失败原因应写明 /proc 不可用与兜底失败：${result.detail}", result.detail.contains("PROC_UNAVAILABLE"))
+        assertTrue(result.detail.contains("loopback connect failed"))
+    }
+
+    @Test
+    fun verifierDoesNotUseConnectWhenProcShowsOnlyLoopback() {
+        // /proc 可读且只看到 127.0.0.1:2080：lanShare 的通配绑定失败，必须回滚；
+        // 兜底 connect 即使能连通也不能掩盖（否则“通配失败但回环被监听”被误判成功）。
+        val connectCalls = AtomicInteger(0)
+        val verifier = verifierWith(
+            mapOf(
+                "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "0100007F", 2080, state = "0A", uid = 10123, inode = 53)),
+                "/proc/net/tcp6" to listOf(procTcpHeader),
+            ),
+            selfUid = 10123,
+            connect = { _, _ ->
+                connectCalls.incrementAndGet()
+                true
+            },
+        )
+        val result = verifier.verify(2080, requireWildcard = true, timeoutMs = 0)
+        assertFalse("lanShare 要求通配却只看到回环 → 判失败", result.ok)
+        assertEquals(ListenVerifyPath.FAILED, result.path)
+        assertEquals("读得到 /proc 时不应回退 connect", 0, connectCalls.get())
+        assertTrue("失败原因应记录 ADDRESS_MISMATCH：${result.detail}", result.detail.contains("ADDRESS_MISMATCH"))
+    }
+
+    @Test
+    fun verifierRejectsWildcardListenerOwnedByAnotherUid() {
+        val verifier = verifierWith(
+            mapOf(
+                "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", uid = 10999, inode = 54)),
+                "/proc/net/tcp6" to listOf(procTcpHeader),
+            ),
+            selfUid = 10123,
+        )
+        val result = verifier.verify(2080, requireWildcard = true, timeoutMs = 0)
+        assertFalse("通配监听属于其它 uid → 端口被占用，判失败", result.ok)
+        assertEquals(ListenVerifyPath.FAILED, result.path)
+        assertTrue("失败原因应记录 FOREIGN_LISTENER：${result.detail}", result.detail.contains("FOREIGN_LISTENER"))
+    }
+
+    @Test
+    fun verifierPollsUntilWildcardListenerAppears() {
+        // 首次轮询内核还没绑定完成，下一次才出现通配 LISTEN → 应在超时前通过。
+        var ready = false
+        val clock = AtomicLong(0L)
+        val polling = LocalListenVerifier(
+            readProcFile = { path ->
+                when {
+                    path != "/proc/net/tcp" -> listOf(procTcpHeader)
+                    ready -> listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", uid = 10123, inode = 55))
+                    else -> listOf(procTcpHeader)
+                }
+            },
+            selfUid = { 10123 },
+            ownSocketInodes = { null },
+            loopbackConnect = { _, _ -> false },
+            nowMs = { clock.addAndGet(200L) },
+            sleepMs = { ready = true },
+            pollIntervalMs = 1L,
+        )
+        val result = polling.verify(2080, requireWildcard = true, timeoutMs = 5_000)
+        assertTrue("轮询应在监听出现后通过：$result", result.ok)
+        assertEquals(ListenVerifyPath.PROC_OWNED, result.path)
+    }
+
+    @Test
+    fun verifierAcceptsLoopbackListenerWhenNotLanShare() {
+        val verifier = verifierWith(
+            mapOf(
+                "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "0100007F", 2080, state = "0A", uid = 10123, inode = 56)),
+                "/proc/net/tcp6" to listOf(procTcpHeader),
+            ),
+            selfUid = 10123,
+        )
+        val result = verifier.verify(2080, requireWildcard = false, timeoutMs = 0)
+        assertTrue("非 lanShare 时 127.0.0.1 LISTEN 即可通过：$result", result.ok)
+        assertEquals(ListenVerifyPath.PROC_OWNED, result.path)
+    }
+
+    @Test
+    fun verifierObservesWildcardUdpWithoutLettingItDecideOutcome() {
+        // UDP 只做参考记录：没有通配 UDP 绑定不改变（不阻断）reload 后验结论。
+        val verifier = verifierWith(
+            mapOf(
+                "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", uid = 10123, inode = 57)),
+                "/proc/net/tcp6" to listOf(procTcpHeader),
+                "/proc/net/udp" to listOf(procTcpHeader, procLine(0, "0100007F", 2080, state = "07", inode = 58)),
+                "/proc/net/udp6" to listOf(procTcpHeader),
+            ),
+            selfUid = 10123,
+        )
+        val result = verifier.verify(2080, requireWildcard = true, timeoutMs = 0)
+        assertTrue("UDP 未确认不影响 TCP 结论：$result", result.ok)
+        assertEquals(false, verifier.observeWildcardUdpBound(2080))
+        assertNull("UDP 表读不到时返回 null（无法判定）", verifierWith(emptyMap()).observeWildcardUdpBound(2080))
+        assertEquals(
+            true,
+            verifierWith(
+                mapOf(
+                    "/proc/net/udp" to listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "07", inode = 59)),
+                    "/proc/net/udp6" to listOf(procTcpHeader),
+                ),
+            ).observeWildcardUdpBound(2080),
+        )
+    }
+
+    // ===================== reload 端到端：本地入站后验通过 / 回滚 =====================
+
+    @Test
+    fun reloadVerifiesLocalMixedListenerAfterLanShareChange() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = MihomoEngine(
+            bridge = bridge,
+            connectionsPollMs = 60_000,
+            proxiesPollMs = 60_000,
+            random = SecureRandom(),
+            listenVerifier = verifierWith(
+                mapOf(
+                    "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "0A", uid = 10123, inode = 61)),
+                    "/proc/net/tcp6" to listOf(procTcpHeader),
+                    "/proc/net/udp" to listOf(procTcpHeader, procLine(0, "00000000", 2080, state = "07", inode = 62)),
+                    "/proc/net/udp6" to listOf(procTcpHeader),
+                ),
+                selfUid = 10123,
+            ),
+        )
+        val workingDir = Files.createTempDirectory("mihomo-lan-listener-ok").toFile().absolutePath
+        val old = sampleSession(workingDir, localMixedConfig)
+        try {
+            engine.start(old, host)
+            val lanSession = old.copy(
+                config = lanShareConfig,
+                settings = old.settings.copy(lanShareEnabled = true, lanUsername = "u", lanPassword = "p"),
+            )
+            engine.reload(lanSession)
+            assertEquals("通配 LISTEN 已确认时应正常完成 reload", 2, bridge.startCalls.size)
+            assertEquals(lanSession.config, bridge.startCalls[1].configYaml)
+            bridge.api!!.requests.clear()
+            engine.selectOutbound("g_sel", "p_exit")
+            assertTrue("后验通过后会话应可用", bridge.api!!.requests.any { it.method == "PUT" })
+        } finally {
+            runCatching { engine.stop() }
+        }
+    }
+
+    @Test
+    fun reloadRollsBackWhenLocalMixedListenerMissing() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val connectCalls = AtomicInteger(0)
+        val engine = MihomoEngine(
+            bridge = bridge,
+            connectionsPollMs = 60_000,
+            proxiesPollMs = 60_000,
+            random = SecureRandom(),
+            // /proc 可读但只有 127.0.0.1:2080：lanShare 的通配绑定失败 → 必须回滚旧会话。
+            listenVerifier = verifierWith(
+                mapOf(
+                    "/proc/net/tcp" to listOf(procTcpHeader, procLine(0, "0100007F", 2080, state = "0A", uid = 10123, inode = 63)),
+                    "/proc/net/tcp6" to listOf(procTcpHeader),
+                    "/proc/net/udp" to listOf(procTcpHeader),
+                    "/proc/net/udp6" to listOf(procTcpHeader),
+                ),
+                selfUid = 10123,
+                connect = { _, _ ->
+                    connectCalls.incrementAndGet()
+                    true
+                },
+            ),
+        )
+        val workingDir = Files.createTempDirectory("mihomo-lan-listener-missing").toFile().absolutePath
+        val old = sampleSession(workingDir, localMixedConfig)
+        try {
+            engine.start(old, host)
+            val lanSession = old.copy(
+                config = lanShareConfig,
+                settings = old.settings.copy(lanShareEnabled = true),
+            )
+            val error = runCatching { engine.reload(lanSession) }.exceptionOrNull()
+            val reloadException = error as? com.yuybox.app.engine.EngineReloadException
+            assertNotNull("本地入站监听后验失败必须回滚并上抛：$error", reloadException)
+            assertTrue(reloadException!!.oldConfigRestored)
+            assertTrue(
+                "错误信息应说明本地入站未在监听：${reloadException.message}",
+                reloadException.message.orEmpty().contains("未在监听"),
+            )
+            assertTrue(
+                "错误信息应保留判定细节（ADDRESS_MISMATCH）：${reloadException.message}",
+                reloadException.message.orEmpty().contains("ADDRESS_MISMATCH"),
+            )
+            assertEquals("读得到 /proc 时不得用 connect 兜底掩盖失败", 0, connectCalls.get())
+            // 1 初始启动 + 1 失败的新配置启动 + 1 旧配置恢复启动
+            assertEquals(3, bridge.startCalls.size)
+            assertEquals(old.config, bridge.startCalls[2].configYaml)
+            assertEquals("恢复旧配置不能重建 TUN", 1, host.tunRequests.size)
+            assertEquals("恢复旧配置不能关闭 TUN", 0, host.closeTunCalls.get())
+            bridge.api!!.requests.clear()
+            engine.selectOutbound("g_sel", "p_exit")
+            assertTrue("回滚后旧会话应仍可处理命令", bridge.api!!.requests.any { it.method == "PUT" })
+        } finally {
+            runCatching { engine.stop() }
         }
     }
 }

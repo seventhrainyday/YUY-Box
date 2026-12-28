@@ -1,0 +1,26 @@
+# 1.0.15 arm64 APK 体积与内容清单（evidence，最终 HEAD 4467f73）
+
+apk=YUY-Box-1.0.15-arm64-v8a-release.apk
+size_bytes=56937929
+sha256=7fa246fdb499f666c0b25e94cd1245c6b77a79844d6863d6dbefacc0bda2f7ed
+
+## 顶层目录压缩/未压缩合计
+
+lib: files=5 uncompressed=157911064 compressed=53267440
+(root): files=5 uncompressed=5496156 compressed=2777794
+res: files=64 uncompressed=779297 compressed=762454
+okhttp3: files=2 uncompressed=41612 compressed=41558
+META-INF: files=79 uncompressed=83393 compressed=29928
+kotlin: files=8 uncompressed=54007 compressed=12425
+assets: files=2 uncompressed=10580 compressed=10580
+
+## 大文件（>1MB）
+
+lib/arm64-v8a/libbox.so: uncompressed=82003064 compressed=27868245
+lib/arm64-v8a/libmihomo.so: uncompressed=40014472 compressed=13244191
+lib/arm64-v8a/libxray.so: uncompressed=35873200 compressed=12146506
+classes.dex: uncompressed=5278704 compressed=2574284
+
+## 历史作废证据
+
+- superseded-4d78b86-*：对应 commit 4d78b86 / 772 单测 / 旧 APK 哈希（5de1ece3…），已被本轮 commit 4467f73 的 830 单测/新哈希取代，仅留档不引用。

@@ -255,7 +255,8 @@ object PersistentLog {
         runCatching { core?.flush() }
         flushScheduled.set(false)
         val dir = File(context.filesDir, "logs").apply { mkdirs() }
-        val c = PersistentLogCore(dir)
+        // 1.0.14 #4：生产路径必须脱敏（密码/token/私钥不落盘）；appendThrowable/未捕获异常也走同一 append→redact。
+        val c = PersistentLogCore(dir = dir, redact = { LogRedactor.redact(it) })
         c.start(
             pid = Process.myPid().toLong(),
             version = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",

@@ -10,11 +10,18 @@ import com.yuybox.app.engine.mihomo.MihomoFactory
 import com.yuybox.app.engine.singbox.SingBoxFactory
 import com.yuybox.app.engine.xray.XrayFactory
 import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.NodeTrafficStore
+import com.yuybox.app.service.ServiceState
+import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.YuyNotifications
 import com.yuybox.app.sub.RuleSetUpdater
 import com.yuybox.app.sub.SubscriptionManager
 import com.yuybox.app.sub.SubscriptionScheduler
+import com.yuybox.app.sub.SubscriptionNotifier
+import com.yuybox.app.sub.SubscriptionUpdateFailureNotifier
+import com.yuybox.app.system.GeoDataUpdater
+import com.yuybox.app.system.StartupTrace
 import com.yuybox.app.test.ExitIpChecker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +41,8 @@ class YuyBoxApp : Application() {
     lateinit var subscriptionManager: SubscriptionManager
         private set
     lateinit var ruleSetUpdater: RuleSetUpdater
+        private set
+    internal lateinit var geoDataUpdater: GeoDataUpdater
         private set
     lateinit var exitIpChecker: ExitIpChecker
         private set
@@ -63,28 +72,76 @@ class YuyBoxApp : Application() {
             PersistentLog.append("INFO", "[guard] YuyBoxApp(guard process) start")
             return
         }
+        StartupTrace.mark("app_create")
         instance = this
         // 日志优先初始化：实时落盘 + Java 崩溃堆栈；必须在其它启动逻辑之前。
         PersistentLog.init(this)
+        StartupTrace.mark("log_init")
         PersistentLog.installUncaughtExceptionHandler()
         PersistentLog.append("INFO", "[app] YuyBoxApp.onCreate start version=${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         cipher = SecretCipher(this)
         database = AppDatabase.build(this)
+        StartupTrace.mark("database")
         settingsRepository = SettingsRepository(this, cipher)
         repository = YuyRepository(database, cipher, settingsRepository)
         nodeTrafficStore = NodeTrafficStore(java.io.File(filesDir, "node-traffic.json"))
-        subscriptionManager = SubscriptionManager(repository, settingsRepository)
+        subscriptionManager = SubscriptionManager(
+            repository = repository,
+            settingsProvider = { settingsRepository.current() },
+            proxyConnected = { ServiceState.status.value == ConnectionStatus.STARTED },
+            failureNotifier = SubscriptionUpdateFailureNotifier { id, name, reason, path, _ ->
+                SubscriptionNotifier.notifyFailure(this, id, name, reason, path)
+            },
+            logger = { level, message ->
+                val numericLevel = when (level) {
+                    "ERROR" -> ServiceState.LEVEL_ERROR
+                    "WARN" -> ServiceState.LEVEL_WARN
+                    "DEBUG" -> ServiceState.LEVEL_DEBUG
+                    else -> ServiceState.LEVEL_INFO
+                }
+                ServiceState.appendLogs(
+                    listOf(
+                        LogLine(
+                            time = System.currentTimeMillis(),
+                            level = numericLevel,
+                            levelName = level,
+                            message = message,
+                        ),
+                    ),
+                    force = level == "ERROR" || level == "WARN",
+                )
+            },
+        )
         ruleSetUpdater = RuleSetUpdater(filesDir)
+        geoDataUpdater = GeoDataUpdater(
+            filesDir = filesDir,
+            log = { level, message -> PersistentLog.append(level, message) },
+            // 默认直连；设置里开启「geodata 更新经代理」后经当前代理本地 mixed 入站，
+            // 未连接/本地入站未开启时明确失败（GeoDataUpdater 不回退直连）。
+            proxyRoute = {
+                // 注意：GeoDataUpdater 在后台（WorkManager/IO）调用该 lambda；current() 是 suspend，
+                // 这里用 runBlocking 读取最新设置快照，不在主线程调用。
+                val settings = kotlinx.coroutines.runBlocking { settingsRepository.current() }
+                com.yuybox.app.system.GeoDataUpdatePolicy.route(
+                    settings,
+                    ServiceState.status.value == ConnectionStatus.STARTED,
+                )
+            },
+        )
         exitIpChecker = ExitIpChecker()
+        StartupTrace.mark("storage")
         YuyNotifications.createChannels(this)
         // 只注册工厂，不在 App 启动时加载任何内核原生库：libbox(gomobile)、libxray/libmihomo(c-shared)
         // 各带独立 Go runtime，启动时同时加载会触发原生崩溃（1.0.4 安装后闪退即此原因）。
         // 引擎在连接/预览/选择内核时由 EngineRegistry.ensureInitialized 按需初始化，失败只记录 initError。
         EngineRegistry.register(XrayFactory)
         EngineRegistry.register(MihomoFactory)
+        StartupTrace.mark("engines")
         PersistentLog.append("INFO", "[app] engine factories registered (lazy init); scheduling subscription worker")
         SubscriptionScheduler.ensureScheduled(this, 24)
+        StartupTrace.mark("scheduler")
         PersistentLog.append("INFO", "[app] YuyBoxApp.onCreate complete")
+        StartupTrace.logApplication()
     }
 
     companion object {

@@ -795,4 +795,130 @@ class TrafficSplitTrackerTest {
         assertEquals("旧代次被丢弃，只累计新代次相对旧基线的增量", 150L, second.directUploadTotal)
         assertEquals(260L, second.directDownloadTotal)
     }
+
+    @Test
+    fun ruleModeSelfCheckDegradesWithJitteredSamplingCadence() {
+        // 1.0.14 遗留 #1-A：采样周期略大于名义 1s（抖动 1.1s / 1.9s）或息屏 10s 刷新时，
+        // 淘汰 30s 前样本后「保留样本跨度」恒小于 30s（亮屏约 29s、息屏约 20s），
+        // 旧实现要求 span >= 30s，自检永不降级。修复后必须可达降级。
+        for (periodMs in listOf(1_100L, 1_900L, 10_000L)) {
+            val tracker = TrafficSplitTracker()
+            tracker.markKnownSources(RouteMode.RULE, "p_node")
+            tracker.onOutbound("p_node", 9000, 18000)
+
+            val start = 1000L
+            var up = 9000L
+            var down = 18000L
+            var step = 0
+            var degradedAtMs = -1L
+            val initial = tracker.snapshot(total(upTotal = up, downTotal = down), start)
+            assertTrue("刚启动不应降级 (period=$periodMs)", initial.available)
+            assertFalse(initial.directSilenceDegraded)
+
+            while (step < 80 && degradedAtMs < 0L) {
+                step++
+                val t = start + step * periodMs
+                // 每秒 24KB 增长：30s 窗口内总增量远超 100KiB 阈值。
+                val grow = 24_000L * periodMs / 1000L
+                up += grow
+                down += grow
+                val split = tracker.snapshot(total(upTotal = up, downTotal = down), t)
+                if (split.directSilenceDegraded) {
+                    degradedAtMs = t
+                    assertFalse("降级后只显示总速度 (period=$periodMs)", split.available)
+                    assertFalse("降级后 direct 不再标记为可信", split.directKnown)
+                    assertEquals(0L, split.selfCheckWindowDirectBytes)
+                    assertTrue(
+                        "窗口总增量应超过阈值 (period=$periodMs)",
+                        split.selfCheckWindowTotalBytes > TrafficSplitTracker.RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES,
+                    )
+                    assertTrue(
+                        "窗口采样数应达到下限 (period=$periodMs)",
+                        split.selfCheckWindowSamples >= TrafficSplitTracker.RULE_DIRECT_SILENCE_MIN_SAMPLES,
+                    )
+                    assertNotNull("降级时应输出一次自检告警 (period=$periodMs)", split.selfCheckWarning)
+                } else {
+                    assertTrue("未满足静默时长前不得降级 (period=$periodMs, step=$step)", split.available)
+                    assertTrue(
+                        "静默观察不足 30s 不得降级 (period=$periodMs, elapsed=${t - start})",
+                        t - start < TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS + periodMs,
+                    )
+                }
+            }
+            assertTrue("抖动/息屏采样周期 ${periodMs}ms 必须可达降级", degradedAtMs >= 0L)
+            assertTrue(
+                "降级不应晚于静默满 30s 后两个采样间隔 (period=$periodMs, degradedAt=$degradedAtMs)",
+                degradedAtMs - start <= TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS + 2 * periodMs,
+            )
+        }
+    }
+
+    @Test
+    fun jitteredSamplingKeepsTwoRowsWhileDirectReportsThenDegradesInNewWindow() {
+        // 抖动/息屏采样周期下：窗口内 direct 有增量时不得降级（并立即恢复两行）；
+        // direct 停后旧样本滑出、静默重新满 30s 的窗口仍必须降级。
+        for (periodMs in listOf(1_900L, 10_000L)) {
+            val tracker = TrafficSplitTracker()
+            tracker.markKnownSources(RouteMode.RULE, "p_node")
+            tracker.onOutbound("p_node", 9000, 18000)
+
+            val start = 1000L
+            val grow = 24_000L * periodMs / 1000L
+            var up = 9000L
+            var down = 18000L
+            var step = 0
+            var t = start
+            var split = tracker.snapshot(total(upTotal = up, downTotal = down), t)
+            while (!split.directSilenceDegraded && step < 60) {
+                step++
+                t += periodMs
+                up += grow
+                down += grow
+                split = tracker.snapshot(total(upTotal = up, downTotal = down), t)
+            }
+            assertTrue("抖动采样下应先能降级 (period=$periodMs)", split.directSilenceDegraded)
+
+            // direct 在窗口内有增量：立即恢复两行，静默计时清零。
+            tracker.onOutbound("direct", 4096, 4096)
+            step++
+            t += periodMs
+            up += grow + 4096
+            down += grow + 4096
+            val recovered = tracker.snapshot(total(upTotal = up, downTotal = down), t)
+            assertTrue("direct 有增量窗口内不得降级 (period=$periodMs)", recovered.available)
+            assertFalse(recovered.directSilenceDegraded)
+            assertTrue(recovered.directKnown)
+            assertEquals(4096L, recovered.directUploadTotal)
+            assertEquals(4096L, recovered.directDownloadTotal)
+            assertNull(recovered.selfCheckWarning)
+
+            // direct 停后：其样本仍在窗口内期间保持两行；旧样本滑出后新的静默满 30s 再次降级。
+            val directSampleAt = t
+            var reDegraded = false
+            var reDegradedAt = -1L
+            while (step < 120 && !reDegraded) {
+                step++
+                t += periodMs
+                up += grow
+                down += grow
+                val next = tracker.snapshot(total(upTotal = up, downTotal = down), t)
+                if (next.directSilenceDegraded) {
+                    reDegraded = true
+                    reDegradedAt = t
+                    assertFalse("再次降级后只显示总速度 (period=$periodMs)", next.available)
+                    assertNotNull("再次降级时输出 WARN (period=$periodMs)", next.selfCheckWarning)
+                } else {
+                    assertTrue(
+                        "direct 停后不应晚于 30s+3 个采样间隔才降级 (period=$periodMs, sinceDirect=${t - directSampleAt})",
+                        t - directSampleAt <= TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS + 3 * periodMs,
+                    )
+                }
+            }
+            assertTrue("direct 停后新的 30s 静默期仍应降级 (period=$periodMs)", reDegraded)
+            assertTrue(
+                "direct 停后要重新静默满 30s 才降级 (period=$periodMs, sinceDirect=${reDegradedAt - directSampleAt})",
+                reDegradedAt - directSampleAt >= TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS,
+            )
+        }
+    }
 }

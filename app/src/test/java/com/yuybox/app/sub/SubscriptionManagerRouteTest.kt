@@ -1,0 +1,305 @@
+package com.yuybox.app.sub
+
+import com.yuybox.app.engine.mihomo.FakeHttpResponse
+import com.yuybox.app.engine.mihomo.FakeHttpServer
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.ProfileSource
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.UpdatePath
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.Base64
+
+/**
+ * SubscriptionManager 的 JVM 行为测试（无 Room/Android）：
+ * - 默认直连 / 经本地代理入口真实走 HTTP 代理；
+ * - 代理不可用/未连接/本地入口未开启时明确失败，不回退直连；
+ * - 任何失败都保留旧节点/旧订阅，只写 lastError/lastPath 并触发失败通知；
+ * - 日志与 lastPath 明确标注 direct/proxy。
+ */
+class SubscriptionManagerRouteTest {
+    private val ssLink = "ss://" + Base64.getUrlEncoder().withoutPadding()
+        .encodeToString("aes-256-gcm:test-password".toByteArray(Charsets.UTF_8)) +
+        "@198.51.100.10:8388#ok1"
+
+    private val oldProfile = ProxyProfile(
+        id = "old-node",
+        type = "shadowsocks",
+        name = "Old",
+        server = "old.example.com",
+        port = 8388,
+        subscriptionId = "s1",
+        source = ProfileSource.SUBSCRIPTION,
+    )
+
+    private val baseSubscription = Subscription(
+        id = "s1",
+        name = "Main",
+        url = "https://example.com/sub",
+    )
+
+    private class FakeStore(
+        initialSubscriptions: List<Subscription>,
+        initialProfiles: List<ProxyProfile>,
+    ) : SubscriptionUpdateStore {
+        val subscriptions = initialSubscriptions.toMutableList()
+        val profiles = initialProfiles.toMutableList()
+        var replaceCalls = 0
+
+        override suspend fun snapshotSubscriptions(): List<Subscription> = subscriptions.toList()
+
+        override suspend fun updateSubscription(subscription: Subscription) {
+            val index = subscriptions.indexOfFirst { it.id == subscription.id }
+            if (index >= 0) subscriptions[index] = subscription else subscriptions += subscription
+        }
+
+        override suspend fun replaceSubscriptionProfiles(
+            subscriptionId: String,
+            profiles: List<ProxyProfile>,
+            now: Long,
+        ): List<ProxyProfile> {
+            replaceCalls++
+            this.profiles.removeAll { it.subscriptionId == subscriptionId }
+            val stored = profiles.map {
+                it.copy(subscriptionId = subscriptionId, source = ProfileSource.SUBSCRIPTION)
+            }
+            this.profiles += stored
+            return stored
+        }
+    }
+
+    private data class Notified(
+        val id: String,
+        val name: String,
+        val reason: String,
+        val path: UpdatePath,
+    )
+
+    private class Harness(
+        val store: FakeStore,
+        val logs: MutableList<String>,
+        val notified: MutableList<Notified>,
+        val manager: SubscriptionManager,
+    )
+
+    private fun harness(
+        settings: AppSettings,
+        connected: Boolean = true,
+        subscription: Subscription = baseSubscription,
+        initialProfiles: List<ProxyProfile> = listOf(oldProfile),
+        http: okhttp3.OkHttpClient = SubscriptionHttpClients.direct(),
+    ): Harness {
+        val store = FakeStore(listOf(subscription), initialProfiles)
+        val logs = mutableListOf<String>()
+        val notified = mutableListOf<Notified>()
+        val manager = SubscriptionManager(
+            repository = store,
+            settingsProvider = { settings },
+            http = http,
+            proxyConnected = { connected },
+            failureNotifier = SubscriptionUpdateFailureNotifier { id, name, reason, path, _ ->
+                notified += Notified(id, name, reason, path)
+            },
+            logger = { _, message -> logs += message },
+        )
+        return Harness(store, logs, notified, manager)
+    }
+
+    @Test
+    fun directUpdateSucceedsLogsDirectPathAndReplacesProfiles() = runBlocking {
+        FakeHttpServer().use { server ->
+            server.responder = { FakeHttpResponse(200, ssLink) }
+            val h = harness(
+                settings = AppSettings(),
+                subscription = baseSubscription.copy(url = server.baseUrl + "/sub"),
+            )
+            val result = h.manager.update("s1")
+            assertTrue(result is SubscriptionUpdateResult.Updated)
+            assertEquals(1, h.store.replaceCalls)
+            assertEquals(UpdatePath.DIRECT, h.store.subscriptions.single().lastPath)
+            assertTrue(h.logs.single().contains("route=direct"))
+            assertTrue(h.notified.isEmpty())
+        }
+    }
+
+    @Test
+    fun proxyUpdateUsesLocalProxyAndNeverDirect() = runBlocking {
+        FakeHttpServer().use { proxy ->
+            proxy.responder = { FakeHttpResponse(200, ssLink) }
+            val settings = AppSettings(localMixedEnabled = true, localSocksPort = proxy.port)
+            val h = harness(
+                settings = settings,
+                subscription = baseSubscription.copy(
+                    url = "http://sub.example.invalid/list",
+                    updateViaProxy = true,
+                ),
+            )
+            val result = h.manager.update("s1")
+            assertTrue(result is SubscriptionUpdateResult.Updated)
+            assertEquals(1, h.store.replaceCalls)
+            assertEquals(UpdatePath.PROXY, h.store.subscriptions.single().lastPath)
+            assertEquals(1, proxy.requests.size)
+            assertTrue(
+                "经代理请求应以绝对 URL 发给本地代理入口",
+                proxy.requests[0].path.startsWith("http://sub.example.invalid/"),
+            )
+            assertTrue(
+                h.logs.any {
+                    it.contains("route=proxy") &&
+                        it.contains("endpoint=127.0.0.1:${proxy.port}")
+                },
+            )
+            assertTrue(h.notified.isEmpty())
+        }
+    }
+
+    @Test
+    fun proxyUnavailableWhenLocalInboundOffKeepsOldProfilesAndNotifies() = runBlocking {
+        val h = harness(
+            settings = AppSettings(localMixedEnabled = false),
+            subscription = baseSubscription.copy(updateViaProxy = true),
+        )
+        val result = h.manager.update("s1")
+        assertTrue(result is SubscriptionUpdateResult.Failed)
+        val message = (result as SubscriptionUpdateResult.Failed).message
+        assertTrue(message.contains("本地 SOCKS/HTTP 入站未开启"))
+        assertTrue(message.contains("旧节点已保留"))
+        assertEquals(0, h.store.replaceCalls)
+        assertEquals(listOf(oldProfile), h.store.profiles)
+        val stored = h.store.subscriptions.single()
+        assertEquals(message, stored.lastError)
+        assertEquals(UpdatePath.PROXY, stored.lastPath)
+        assertEquals(1, h.notified.size)
+        assertEquals(UpdatePath.PROXY, h.notified.single().path)
+        assertTrue(h.logs.single().contains("route=proxy"))
+    }
+
+    @Test
+    fun proxyUnavailableWhenNotConnectedKeepsOldProfilesAndNotifies() = runBlocking {
+        val h = harness(
+            settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080),
+            connected = false,
+            subscription = baseSubscription.copy(updateViaProxy = true),
+        )
+        val result = h.manager.update("s1")
+        assertTrue(result is SubscriptionUpdateResult.Failed)
+        val message = (result as SubscriptionUpdateResult.Failed).message
+        assertTrue(message.contains("未连接"))
+        assertTrue(message.contains("127.0.0.1:2080"))
+        assertEquals(0, h.store.replaceCalls)
+        assertEquals(listOf(oldProfile), h.store.profiles)
+        assertEquals(UpdatePath.PROXY, h.store.subscriptions.single().lastPath)
+        assertEquals(UpdatePath.PROXY, h.notified.single().path)
+    }
+
+    @Test
+    fun proxyConnectionFailureIsExplicitAndNeverFallsBackToDirect() = runBlocking {
+        val closedPort = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val h = harness(
+            settings = AppSettings(localMixedEnabled = true, localSocksPort = closedPort),
+            connected = true,
+            subscription = baseSubscription.copy(
+                url = "http://sub.example.invalid/list",
+                updateViaProxy = true,
+            ),
+        )
+        val result = h.manager.update("s1")
+        assertTrue(result is SubscriptionUpdateResult.Failed)
+        val message = (result as SubscriptionUpdateResult.Failed).message
+        assertTrue(message.contains("经代理 (proxy)"))
+        assertTrue(message.contains("127.0.0.1:$closedPort"))
+        assertTrue(message.contains("旧节点已保留"))
+        assertEquals(0, h.store.replaceCalls)
+        assertEquals(listOf(oldProfile), h.store.profiles)
+        assertEquals(UpdatePath.PROXY, h.store.subscriptions.single().lastPath)
+        assertTrue(h.logs.single().contains("route=proxy"))
+    }
+
+    @Test
+    fun httpFailureKeepsOldProfilesAndNotifiesWithPath() = runBlocking {
+        FakeHttpServer().use { server ->
+            server.responder = { FakeHttpResponse(500, "{}") }
+            val h = harness(
+                settings = AppSettings(),
+                subscription = baseSubscription.copy(url = server.baseUrl + "/sub"),
+            )
+            val result = h.manager.update("s1")
+            assertTrue(result is SubscriptionUpdateResult.Failed)
+            val message = (result as SubscriptionUpdateResult.Failed).message
+            assertTrue(message.contains("HTTP 500"))
+            assertTrue(message.contains("旧节点已保留"))
+            assertEquals(0, h.store.replaceCalls)
+            assertEquals(listOf(oldProfile), h.store.profiles)
+            val stored = h.store.subscriptions.single()
+            assertEquals(message, stored.lastError)
+            assertEquals(UpdatePath.DIRECT, stored.lastPath)
+            assertEquals(1, h.notified.size)
+            assertEquals(UpdatePath.DIRECT, h.notified.single().path)
+            assertTrue(h.logs.single().contains("route=direct"))
+        }
+    }
+
+    @Test
+    fun notificationsDisabledSkipsNotifierButStillRecordsFailure() = runBlocking {
+        FakeHttpServer().use { server ->
+            server.responder = { FakeHttpResponse(404, "{}") }
+            val h = harness(
+                settings = AppSettings(notificationEnabled = false),
+                subscription = baseSubscription.copy(url = server.baseUrl + "/sub"),
+            )
+            val result = h.manager.update("s1")
+            assertTrue(result is SubscriptionUpdateResult.Failed)
+            assertTrue(h.notified.isEmpty())
+            assertEquals(0, h.store.replaceCalls)
+            assertTrue(h.store.subscriptions.single().lastError!!.contains("HTTP 404"))
+        }
+    }
+
+    @Test
+    fun updateAllResolvesPerSubscriptionProxyOptionAndKeepsFailures() = runBlocking {
+        FakeHttpServer().use { directServer ->
+            directServer.responder = { FakeHttpResponse(200, ssLink) }
+            val directSub = Subscription(
+                id = "direct",
+                name = "Direct",
+                url = directServer.baseUrl + "/direct",
+            )
+            val proxySub = Subscription(
+                id = "proxy",
+                name = "Proxy",
+                url = "https://sub.example.invalid/proxy",
+                updateViaProxy = true,
+            )
+            val oldDirect = oldProfile.copy(id = "old-direct", subscriptionId = "direct")
+            val oldProxy = oldProfile.copy(id = "old-proxy", subscriptionId = "proxy")
+            val store = FakeStore(listOf(directSub, proxySub), listOf(oldDirect, oldProxy))
+            val notified = mutableListOf<Notified>()
+            val manager = SubscriptionManager(
+                repository = store,
+                settingsProvider = { AppSettings(localMixedEnabled = false) },
+                http = SubscriptionHttpClients.direct(),
+                proxyConnected = { true },
+                failureNotifier = SubscriptionUpdateFailureNotifier { id, name, reason, path, _ ->
+                    notified += Notified(id, name, reason, path)
+                },
+            )
+            val (ok, failed) = manager.updateAll(autoOnly = false)
+            assertEquals(1, ok)
+            assertEquals(1, failed)
+            assertTrue(store.profiles.any { it.id == "old-proxy" })
+            assertTrue(store.profiles.none { it.subscriptionId == "direct" && it.id == "old-direct" })
+            assertTrue(store.profiles.any { it.subscriptionId == "direct" })
+            assertEquals(UpdatePath.DIRECT, store.subscriptions.first { it.id == "direct" }.lastPath)
+            assertEquals(UpdatePath.PROXY, store.subscriptions.first { it.id == "proxy" }.lastPath)
+            assertTrue(store.subscriptions.first { it.id == "proxy" }.lastError!!.contains("本地 SOCKS/HTTP 入站未开启"))
+            assertEquals(1, notified.size)
+            assertEquals("proxy", notified.single().id)
+            assertEquals(UpdatePath.PROXY, notified.single().path)
+        }
+    }
+}

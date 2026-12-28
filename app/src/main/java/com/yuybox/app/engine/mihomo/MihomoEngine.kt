@@ -59,6 +59,8 @@ class MihomoEngine internal constructor(
     private val random: SecureRandom = SecureRandom(),
     private val connectionsPollMs: Long = 1000L,
     private val proxiesPollMs: Long = 2000L,
+    /** reload 后本地入站监听后验（/proc 优先，读不到时回退 loopback connect）。测试可注入。 */
+    private val listenVerifier: LocalListenVerifier = LocalListenVerifier(),
 ) : Engine {
     override val id: KernelEngine = KernelEngine.MIHOMO
 
@@ -246,6 +248,11 @@ class MihomoEngine internal constructor(
                 this@MihomoEngine.settings = session.settings
                 this@MihomoEngine.groupTags = session.groupTags.values.toSet()
                 startKernel(session, reuseTunFd = reusedFd)
+                // 1.0.14 #3 / 1.0.15 #3、#6：reload 后真实绑定后验。同端口切换 lanShare 时预检会跳过探测，
+                // 若新监听（0.0.0.0/回环）实际绑定失败，mihomo 只写自身日志；这里以 /proc 的 LISTEN
+                // 记录（含属主）确认配置要求的本地混合入站确实已在监听，/proc 读不到时回退真实 TCP 连接，
+                // 确认失败才抛出走回滚（旧会话恢复）——绝不因读不到 /proc 误回滚。
+                verifyReloadLocalMixedListening(session)
             } catch (t: Throwable) {
                 val newFailure = t.message ?: t.javaClass.simpleName
                 val fdStillOpen = tunFd
@@ -556,11 +563,20 @@ class MihomoEngine internal constructor(
     private suspend fun connectionsLoop(api: ClashApiClient) {
         while (currentCoroutineContext().isActive && !stopping) {
             var nextDelayMs = connectionsPollPolicy.currentIntervalMs
+            // 1.0.15 #1-B：取数前捕获代次快照。本批 /connections 累计值只属于该代次；
+            // 采样期间代次被推进（reload/stop/切内核）时，整批丢弃——
+            // 绝不在 emit 时现读 generation 给旧代次数据盖新戳。
+            val generationSnapshot = engineGeneration
             try {
                 val previousUploadTotal = lastUploadTotal
                 val previousDownloadTotal = lastDownloadTotal
                 val previousConnectionCount = lastConnectionCount
                 val snapshot = api.connections()
+                if (generationSnapshot != engineGeneration) {
+                    // 旧代次批次：不更新任何累计/总流量、不 emit；下轮按新代次重新取数。
+                    awaitNextConnectionsPoll(nextDelayMs)
+                    continue
+                }
                 lastUploadTotal = snapshot.uploadTotal
                 lastDownloadTotal = snapshot.downloadTotal
                 lastMemory = snapshot.memory
@@ -598,13 +614,18 @@ class MihomoEngine internal constructor(
                 }
                 // 已消失的连接：保留累计值（最终字节可能在下一次 poll 前丢失，属 /connections 快照语义）。
                 connectionTotals.keys.retainAll(activeIds)
+                // emit 前复检同代：处理期间代次被推进则整批丢弃，不 emit 任何 OutboundTraffic。
+                if (generationSnapshot != engineGeneration) {
+                    awaitNextConnectionsPoll(nextDelayMs)
+                    continue
+                }
                 for ((tag, total) in outboundCumulative) {
                     emit(
                         EngineEvent.OutboundTraffic(
                             tag = tag,
                             uplinkTotal = total.first,
                             downloadTotal = total.second,
-                            generation = generation,
+                            generation = generationSnapshot,
                         ),
                     )
                 }
@@ -629,12 +650,17 @@ class MihomoEngine internal constructor(
                 proxiesPollPolicy.onActivity()
             }
             if (stopping) return
-            logConnectionsBackoff(nextDelayMs)
-            // 流量流报告有流量时立即唤醒；否则按退避后的间隔等待（不持 WakeLock）。
-            if (withTimeoutOrNull(nextDelayMs) { connectionsPollWakeup.receive() } != null) {
-                connectionsPollPolicy.onActivity()
-                proxiesPollPolicy.onActivity()
-            }
+            awaitNextConnectionsPoll(nextDelayMs)
+        }
+    }
+
+    /** 连接轮询等待：流量流报告有流量时立即唤醒；否则按退避后的间隔等待（不持 WakeLock）。 */
+    private suspend fun awaitNextConnectionsPoll(nextDelayMs: Long) {
+        if (stopping) return
+        logConnectionsBackoff(nextDelayMs)
+        if (withTimeoutOrNull(nextDelayMs) { connectionsPollWakeup.receive() } != null) {
+            connectionsPollPolicy.onActivity()
+            proxiesPollPolicy.onActivity()
         }
     }
 
@@ -696,8 +722,64 @@ class MihomoEngine internal constructor(
         )
     }
 
+    /**
+     * reload 后校验配置要求的本地入站端口确实在监听（配置里有 mixed-port/socks-port/port 时）。
+     *
+     * 同端口切换 lanShare 时预检会跳过探测；若新监听实际绑定失败，mihomo 只写自身日志仍返回成功，
+     * 这里做真实后验，失败抛错走 reload 回滚恢复旧会话。测试/无本地入站的配置直接跳过。
+     *
+     * 判定见 [LocalListenVerifier]：/proc/net/tcp(6) 可读时按 LISTEN + 地址范围（lanShare 要求通配）
+     * + 属主判定；读不到（Android 权限/格式差异）时回退 loopback TCP connect，不因读不到 /proc
+     * 误判绑定失败。UDP（mixed 同端口也监听）只做 trace 参考记录，不参与回滚判定。
+     */
+    private fun verifyReloadLocalMixedListening(session: EngineSession) {
+        if (!session.settings.localMixedEnabled) return
+        val port = configuredLocalPort(session.config) ?: return
+        // lanShare 开启时内核监听通配地址（Mihomo bind-address="*" / 0.0.0.0），否则仅 127.0.0.1。
+        val requireWildcard = session.settings.lanShareEnabled
+        val result = listenVerifier.verify(port, requireWildcard, LOCAL_LISTEN_VERIFY_TIMEOUT_MS)
+        if (!result.ok) {
+            throw IllegalStateException(
+                "Mihomo reload 后本地入站${if (requireWildcard) "通配地址" else " 127.0.0.1"}:$port 未在监听" +
+                    "（绑定失败，端口可能被占用）：${result.detail}",
+            )
+        }
+        EngineTrace.step(
+            "mihomo",
+            "local mixed listener verified",
+            "port=$port requireWildcard=$requireWildcard path=${result.path} detail=${result.detail}",
+        )
+        // UDP 只做参考记录：/proc/net/udp(6) 可能不可读、UDP 无 connect 兜底，失败不触发回滚。
+        val wildcardUdp = runCatching { listenVerifier.observeWildcardUdpBound(port) }.getOrNull()
+        if (wildcardUdp != null) {
+            EngineTrace.step("mihomo", "local mixed udp listener observed", "port=$port wildcardUdp=$wildcardUdp")
+        }
+    }
+
+    /** 从生成的 YAML 读取 mixed/socks/http 本地监听端口；未配置返回 null。 */
+    private fun configuredLocalPort(config: String): Int? {
+        val patterns = listOf(
+            Regex("""(?m)^\s*mixed-port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
+            Regex("""(?m)^\s*socks-port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
+            Regex("""(?m)^\s*port\s*:\s*["']?(\d+)["']?\s*(?:#.*)?$"""),
+        )
+        for (p in patterns) {
+            val v = p.find(config)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (v != null && v in 1..65535) return v
+        }
+        return null
+    }
+
     companion object {
         private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
+        private const val LOCAL_LISTEN_VERIFY_TIMEOUT_MS = 1_500L
+
+        /**
+         * 解析 /proc/net/tcp(6) 行：是否存在监听状态(0A)且本地地址为通配(00000000 / ::)、指定端口的套接字。
+         * 纯函数，实现见 [LocalListenProbe.parseWildcardListener]，保留此入口兼容旧调用/测试。
+         */
+        internal fun parseWildcardListener(lines: List<String>, port: Int): Boolean =
+            LocalListenProbe.parseWildcardListener(lines, port)
         private const val API_READY_TIMEOUT_MS = 8000L
         private const val RECONNECT_DELAY_MS = 1000L
         private const val TELEMETRY_WARN_INTERVAL_MS = 30_000L

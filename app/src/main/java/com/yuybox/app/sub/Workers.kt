@@ -10,6 +10,9 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.system.GeoDataProvisioner
+import com.yuybox.app.system.GeoDataState
 import java.util.concurrent.TimeUnit
 
 /** 订阅自动更新（WorkManager，最少 15 分钟；间隔来自设置）。失败只写 lastError，旧节点保留。 */
@@ -22,9 +25,20 @@ class SubscriptionUpdateWorker(
         return runCatching {
             val (ok, failed) = app.subscriptionManager.updateAll(autoOnly = true)
             Log.i(TAG, "subscription worker done: ok=$ok failed=$failed")
+            PersistentLog.append("INFO", "[SUB] scheduled worker done: ok=$ok failed=$failed")
             Result.success()
         }.getOrElse {
+            val reason = "定时订阅更新异常：${it.message ?: it.javaClass.simpleName}（旧节点已保留）"
             Log.e(TAG, "subscription worker error", it)
+            PersistentLog.append("ERROR", "[SUB] scheduled worker error: $reason")
+            runCatching {
+                val settings = app.settingsRepository.current()
+                if (SubscriptionUpdateNotificationPolicy.shouldNotify(settings)) {
+                    SubscriptionNotifier.notifyWorkerError(applicationContext, reason)
+                }
+            }.onFailure { notifyError ->
+                Log.w(TAG, "subscription worker error notification failed: ${notifyError.javaClass.simpleName}")
+            }
             Result.retry()
         }
     }
@@ -58,6 +72,39 @@ class RuleSetUpdateWorker(
     }
 }
 
+/**
+ * GeoIP/GeoSite（Mihomo/Xray 的 geosite.dat/geoip.dat）后台更新：
+ * 与 sing-box .srs 规则集同为 12h 周期；先比对 SHA256 边车，未变化不下载主文件。
+ * 失败保留旧数据（GeoDataUpdater 内回滚并记录日志），不持 WakeLock。
+ */
+class GeoDataUpdateWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val app = applicationContext as YuyBoxApp
+        return runCatching {
+            val summary = app.geoDataUpdater.update()
+            if (summary.success) {
+                Log.i(TAG, "geodata worker: changed=${summary.changed} date=${summary.dataDate ?: "-"}")
+            } else {
+                Log.w(TAG, "geodata worker failed (old data kept): ${summary.message}")
+            }
+            val usable = !summary.success &&
+                GeoDataProvisioner.status(app.filesDir, verifySha = true).state == GeoDataState.READY
+            if (summary.success || usable) Result.success() else Result.retry()
+        }.getOrElse {
+            Log.e(TAG, "geodata worker error", it)
+            Result.retry()
+        }
+    }
+
+    companion object {
+        private const val TAG = "GeoDataWorker"
+        const val UNIQUE_NAME = "yuybox_geodata_update"
+    }
+}
+
 object SubscriptionScheduler {
     fun ensureScheduled(context: Context, intervalHours: Int) {
         val interval = intervalHours.coerceAtLeast(1).toLong()
@@ -82,6 +129,17 @@ object SubscriptionScheduler {
                 RuleSetUpdateWorker.UNIQUE_NAME,
                 ExistingPeriodicWorkPolicy.UPDATE,
                 ruleSetRequest,
+            )
+        }
+        // geodata 与 .srs 规则集保持同一 12h 刷新节奏；只约束联网，不申请 WakeLock。
+        val geoDataRequest = PeriodicWorkRequestBuilder<GeoDataUpdateWorker>(12, TimeUnit.HOURS)
+            .setConstraints(constraints)
+            .build()
+        runCatching {
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                GeoDataUpdateWorker.UNIQUE_NAME,
+                ExistingPeriodicWorkPolicy.UPDATE,
+                geoDataRequest,
             )
         }
     }
