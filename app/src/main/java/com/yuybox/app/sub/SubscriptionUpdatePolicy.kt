@@ -83,7 +83,7 @@ object SubscriptionUpdatePolicy {
         detail: String,
     ): String = when (path) {
         UpdatePath.DIRECT -> "直连 (direct) 请求失败：${redactSecrets(detail)}（$OLD_PROFILES_KEPT_ZH）"
-        UpdatePath.PROXY -> "经代理 (proxy，仍受本地代理规则/路由影响) 请求失败（${endpoint?.address ?: "本地入口未就绪"}）：${redactSecrets(detail)}（$OLD_PROFILES_KEPT_ZH）"
+        UpdatePath.PROXY -> "经代理 (proxy) 请求失败（仍受本地代理规则/路由影响；${endpoint?.address ?: "本地入口未就绪"}）：${redactSecrets(detail)}（$OLD_PROFILES_KEPT_ZH）"
     }
 
     /**

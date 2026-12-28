@@ -23,7 +23,7 @@ sealed interface GeoDataProxyRoute {
 }
 
 object GeoDataUpdatePolicy {
-    const val NO_PROXY_FALLBACK_NOTE = "已开启 geodata 经代理更新，本地入口不可用时不会回退直连"
+    const val NO_PROXY_FALLBACK_NOTE = "已开启 geodata 经代理更新，本地入口不可用时不回退直连"
 
     fun route(settings: AppSettings, connected: Boolean): GeoDataProxyRoute {
         if (!settings.geoDataUpdateViaProxy) return GeoDataProxyRoute.Direct
