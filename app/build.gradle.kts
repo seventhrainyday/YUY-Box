@@ -25,13 +25,15 @@ val effectiveVersionName = injectedVersionName ?: "1.0.15"
 val releaseTaskRequested = gradle.startParameter.taskNames.any {
     it.contains("Release", ignoreCase = true) || it.contains("release", ignoreCase = false)
 }
-// 1.0.15：默认不压缩 .so（extractNativeLibs=false，直接从 APK 按页加载，减少安装解压耗时）。
-// 三个内核 .so 体积大，不压缩会让 APK 明显变大；如需压缩可临时 -Pyuybox.legacyJniPackaging=true
-// 以换取更小分发包（代价是安装时解压、启动加载更慢）。默认值按 1.0.15 启动优化要求为 false。
+// 1.0.15 体积实测（arm64 干净构建）：useLegacyPackaging=false（.so 不压缩、extractNativeLibs=false）
+// 会因三内核 .so 未压缩（libbox 82MB + libmihomo 40MB + libxray 36MB）使 APK 达 161MB；
+// true（压缩 .so，安装时解压）配合 geodata 资源移出 APK 后 APK 约 57MB（仍高于 <45MB 目标）。
+// 为避免 2.8 倍体积回退，默认保持压缩打包；可用 -Pyuybox.legacyJniPackaging=false 体验不压缩。
+// 要真正达到 <45MB 需重建/裁剪三个内核 AAR（见 README 限制），本版未做，如实记录。
 val legacyJniPackaging = providers.gradleProperty("yuybox.legacyJniPackaging")
     .orNull
     ?.toBooleanStrictOrNull()
-    ?: false
+    ?: true
 if (System.getenv("YUYBOX_REQUIRE_RELEASE_SIGNING") == "true" && releaseKeystore == null && releaseTaskRequested) {
     throw GradleException("Release build requires signing: set YUYBOX_KEYSTORE and YUYBOX_KEYSTORE_PASSWORD / YUYBOX_KEY_ALIAS / YUYBOX_KEY_PASSWORD")
 }
