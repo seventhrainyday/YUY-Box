@@ -1,4 +1,4 @@
-CLEAN_HEAD=0522f6f21419c1ea51a7431e567f173e52aefe3d
+CLEAN_HEAD=7a73a8cdbcb915df45b8f1644a065323fbd37239
 CLEAN_STATUS_BEFORE=0
 CLEAN_STATUS_SETUP=0
 > Task :app:mergeReleaseComposeMapping
@@ -23,20 +23,20 @@ CLEAN_STATUS_SETUP=0
 
 [Incubating] Problems report is available at: file:///workspace/clean1016/build/reports/problems/problems-report.html
 
-BUILD SUCCESSFUL in 1h 4m 14s
+BUILD SUCCESSFUL in 15m 32s
 105 actionable tasks: 105 executed
 Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.7.0/userguide/configuration_cache_enabling.html
 GRADLE_EXIT=0
 core-link: tests=105 failures=0 errors=0 skipped=0
 core-config: tests=319 failures=0 errors=0 skipped=1
 core-backup: tests=50 failures=0 errors=0 skipped=0
-app: tests=668 failures=0 errors=0 skipped=0
--rw-r--r-- 1 root root 57094353 Dec 28 22:24 app/build/outputs/apk/release/app-arm64-v8a-release.apk
--rw-r--r-- 1 root root 57920627 Dec 28 22:22 app/build/outputs/apk/release/app-armeabi-v7a-release.apk
--rw-r--r-- 1 root root 61072394 Dec 28 22:22 app/build/outputs/apk/release/app-x86_64-release.apk
-5e8df724ac43d47989082393825ed61ad15d7aa68d10ba87d1b0e7750beecb0e  app/build/outputs/apk/release/app-arm64-v8a-release.apk
-56b2ffd57b94392a4a3a6e040a821440f41c7f60662fef5ae2ef21ebc9d1c3d9  app/build/outputs/apk/release/app-armeabi-v7a-release.apk
-35bed08d9c24a6310980be3cc0289d752274ac13850c3d5b93290aa45cdabd0d  app/build/outputs/apk/release/app-x86_64-release.apk
+app: tests=800 failures=0 errors=0 skipped=0
+-rw-r--r-- 1 root root 57161365 Dec 29 02:56 app/build/outputs/apk/release/app-arm64-v8a-release.apk
+-rw-r--r-- 1 root root 57987635 Dec 29 02:55 app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+-rw-r--r-- 1 root root 61139406 Dec 29 02:56 app/build/outputs/apk/release/app-x86_64-release.apk
+c2eb6f02a94ec1e06a3f65574d2b86c5369f2a0ce0861d7c1f30134b4bbfada1  app/build/outputs/apk/release/app-arm64-v8a-release.apk
+cb74f7d7e6574f486f51b93a7937542d11146900afeba0665fbf1615a317465a  app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+ec136744ec11f037f87f5dc8528053521b66f361f6dcebab7bf3214b40d57196  app/build/outputs/apk/release/app-x86_64-release.apk
   public static final int VERSION_CODE = 10016;
   public static final String VERSION_NAME = "1.0.16";
 Verifies
@@ -48,6 +48,7 @@ PASS xray file=/workspace/clean1016/core-config/src/test/resources/golden/xray/x
 
 SUMMARY pass=13 fail=1 skip=0 version_mismatch=0 require_all=0 require_pinned=0
 report: /tmp/golden-validate-1016.txt
-evidence-redaction: OK
-CLEAN_STATUS_AFTER=0
-DONE_MARKER
+evidence-redaction: credential pattern '(^|[^A-Za-z0-9_])(access_token|api_key|apikey|password|passwd|secret|token|auth|uuid|key)=[A-Za-z0-9._~+/=-]{6,}' matched in evidence/docs:
+evidence/2026-12-27/build-and-validation.md:283:- **M/N/O/P/Q 五轮追加审计（`docs/1.0.16-audit-notes.md` §10–§14）**：M（第三轮）停止/启动串行化（guard stop 轮询后复查 sessionStillCurrent/user-stop、旧 stopEverything 带 generation 不杀新会话、已 STOPPED 点停止仍确认守卫、守卫确认按进程/TUN 真退出）、fallback 判定 remap id、通知入口、手动更新通知；内核错误全脱敏（logcat/UI/通知）、lanShare 未校验 UI 横幅、sing-box 恢复旧内核后验、远端 detour 不覆盖本地。N（第四轮）USER_STOPPED/SUPERSEDED 停引擎关 TUN、STOPPED 未确认引擎仍派发 ACTION_STOP、双停止不吞守卫确认、stop→start/onDestroy 竞态（SessionControlQueue FIFO）、detour 来源区分（UPSTREAM/LOCAL/CLEARED）、改名撞名叠加指纹、脱敏盲区（password: /key=/access_token=/api_key=/headers/转义）、Mihomo 恢复旧配置后验、lanShare banner 旧引擎校验。O（第五轮）stop flow 回 sessionMutex 串行、reload/切模式/IPv6/fatal 入队、onDestroy drain 保留 STOP、StopRequested 验代次、凭据轮换（password/uuid/username/pluginOpts）仍迁移定制、LEGACY detour 解冻、logcat 异常脱敏、headers/冒号分支。P（第六轮）同端点仅凭据节点改名互换防串配、publicKey/hostKey 服务端身份变化提示、Authorization 整段（Digest/自定义）、多词口令、authToken/clientSecret/passphrase/转义嵌套 JSON 脱敏、LEGACY「采用上游」即时生效/上游清除提示、下拉重选同目标不改 LOCAL、StopRequested 盖戳代次与锁内复检、onDestroy drained STOP 守卫确认、排队 STOP 上限。Q（第七轮）停止超时清 stopInProgress 可重试、队列 STOP 过期出队、START 等锁有界、destroy 守卫轮询确认、普通销毁 engine.stop 抛错写 FAILED、采用上游后手动清除 CLEARED 不复活、未刷新节点采用上游需先刷新、歧义丢定制 warning、改名+换 publicKey 提示、pluginOpts 连接参数变化、多词口令核对。
+FEATURE_MATRIX.md:480:| S71 | 1.0.16 N 轮追加审计（第四轮，N1–N3） | 已修（代码+单测；明细见 audit-notes §11） | USER_STOPPED/SUPERSEDED 停引擎关 TUN、STOPPED 未确认引擎仍派发 ACTION_STOP、双停止不吞守卫确认、stop→start/onDestroy 竞态（SessionControlQueue FIFO）、detour 来源区分（UPSTREAM/LOCAL/CLEARED）、改名撞名叠加指纹、脱敏盲区（password: /key=/access_token=/api_key=/headers/转义）、Mihomo 恢复旧配置后验、lanShare banner 旧引擎校验 |
+ERROR: 仓库文本疑似包含开发主机地址/端口或凭据，请先脱敏。

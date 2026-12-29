@@ -198,22 +198,12 @@ class SessionStopFlow(
                 EngineStopBoundPolicy.cleanupTimeoutMessage("stopFlow"),
             )
         }
-        // 1.0.16 第十三轮追加审计：内层终态写入同样受预算约束——cleanup 超时/异常后预算已耗尽时，
-        // commitStopped/commitEngineStopFailed/stopForeground 一律不得执行（不写假状态、不掩盖未确认）。
-        if (budgetExhausted()) {
-            logBudgetExhausted("commit")
-        } else {
-            if (engineStopOk) {
-                effects.commitStopped()
-            } else {
-                // 引擎 stop 异常/未能确认：绝不能写成 STOPPED（引擎在跑而 UI 显示已停止 = 假状态）。
-                effects.commitEngineStopFailed()
-            }
-            effects.stopForeground()
-        }
         // 26 + 第四轮：只有用户停止才允许停守卫；并发停止任一携带用户意图都算（marker 仍在也算）。
+        // 1.0.16 修正轮：先停守卫并确认消失，确认完成后才允许写 STOPPED——旧顺序在引擎停成功
+        // 后就先写 STOPPED、再停守卫，守卫仍阻断时会一度出现假 STOPPED。
         val effectiveUserStop = StopIntentPolicy.effectiveUserStop(userStop, effects.hasUserStopMarker())
         var guardConfirmed = true
+        var guardFailureEvidence: GuardStopEvidence? = null
         if (effectiveUserStop) {
             val guardStopBudgetMs = minOf(
                 EngineStopBoundPolicy.STOPFLOW_GUARD_STOP_TIMEOUT_MS,
@@ -231,15 +221,31 @@ class SessionStopFlow(
                 val stillPresent = GuardRestorePolicy.userStopUiOutcome(evidence.blocking, evidence.alive) ==
                     GuardRestorePolicy.UserStopUiOutcome.GUARD_STILL_PRESENT
                 guardConfirmed = evidence.stopConfirmed && !stillPresent
-                if (!evidence.stopConfirmed || stillPresent) {
-                    // 1.0.16 第十三轮：守卫停止确认也可能耗尽预算——耗尽后不得再写 FAILED/error。
-                    if (budgetExhausted()) {
-                        logBudgetExhausted("commitGuardStillBlocking")
-                    } else {
-                        effects.commitGuardStillBlocking(evidence)
-                    }
-                }
+                if (!guardConfirmed) guardFailureEvidence = evidence
             }
+        }
+        // 1.0.16 第十三轮追加审计：内层终态写入同样受预算约束——cleanup 超时/异常后预算已耗尽时，
+        // commitStopped/commitEngineStopFailed/commitGuardStillBlocking/stopForeground 一律不得执行
+        // （不写假状态、不掩盖未确认）。
+        if (budgetExhausted()) {
+            logBudgetExhausted("commit")
+        } else {
+            when {
+                // 引擎 stop 异常/未能确认：绝不能写成 STOPPED（引擎在跑而 UI 显示已停止 = 假状态）。
+                !engineStopOk -> effects.commitEngineStopFailed()
+                // 1.0.16 修正轮：引擎停成功但守卫仍阻断/未确认消失：写 FAILED，绝不假 STOPPED。
+                !guardConfirmed -> {
+                    val evidence = guardFailureEvidence ?: GuardStopEvidence(
+                        stopConfirmed = false,
+                        blocking = true,
+                        alive = true,
+                    )
+                    effects.commitGuardStillBlocking(evidence)
+                }
+                // 引擎确认停止 + 守卫确认消失（或无需停守卫）后才写 STOPPED。
+                else -> effects.commitStopped()
+            }
+            effects.stopForeground()
         }
         // 1.0.16 第九轮追加审计：引擎停失败/守卫确认失败必须保留可重试收尾入口（不静默丢弃失败）。
         val retryRequired = StopFlowRetryPolicy.retryRequired(engineStopOk, guardConfirmed)

@@ -417,6 +417,10 @@ internal class DelayedStopCleanupDriver(
  * 1) 启动前在锁内复检 (generation, acceptSeq)，已被取代 → 不启动；
  * 2) 启动后在锁内再次复检，发现已被取代 → 立即调用 [rollbackGuard] 停守卫回滚；
  * 3) 只有启动确认且复检仍当前才返回 [Outcome.CONFIRMED]。
+ * 4) 启动后复检只认 acceptSeq 前进（新会话被接受）；onRevoke 在守卫接管期间的自推进代次
+ *    不是新会话取代，绝不据此回滚守卫（见 [GuardTakeoverPolicy.isSupersededByNewSession]）。
+ * 5) 每次接管带独立 ownership token；回滚只停本次接管的守卫，失败不吞（记录 ERROR、有界重试、
+ *    保留撤销标记并返回 [Outcome.ROLLBACK_FAILED]）。
  *
  * 启动/回滚本身可能阻塞（等待守卫 TUN 建立/停止确认），因此不在锁内执行；锁只保护两次
  * 会话归属复检与共享状态（generation/acceptSeq）的原子读取。
@@ -425,6 +429,7 @@ internal class GuardTakeoverGate(
     private val lock: Any,
     private val currentGeneration: () -> Long,
     private val currentAcceptSeq: () -> Long,
+    private val newOwnershipToken: () -> String = { java.util.UUID.randomUUID().toString() },
 ) {
     enum class Outcome {
         /** 启动前复检发现会话已被取代：未启动守卫。 */
@@ -435,13 +440,18 @@ internal class GuardTakeoverGate(
         NOT_CONFIRMED,
         /** 启动后复检发现会话已被取代：已停守卫回滚（或按策略保留守卫防直连）。 */
         ROLLED_BACK,
+        /**
+         * 启动后复检发现新会话已被接受，但回滚停守卫失败：不得吞掉，调用方必须保留 FAILED/
+         * 撤销标记并重试收尾。撤销标记保证迟到的同 token 启动会被拒绝。
+         */
+        ROLLBACK_FAILED,
     }
 
     fun takeover(
         expectedGeneration: Long,
         expectedAcceptSeq: Long,
-        startGuard: () -> Boolean,
-        rollbackGuard: () -> Boolean,
+        startGuard: (String) -> Boolean,
+        rollbackGuard: (String) -> Boolean,
         log: (Int, String) -> Unit = { _, _ -> },
     ): Outcome {
         val allowed = synchronized(lock) {
@@ -461,26 +471,75 @@ internal class GuardTakeoverGate(
             )
             return Outcome.SKIPPED_STALE
         }
-        val confirmed = runCatching { startGuard() }.getOrDefault(false)
-        // 启动后在锁内复检：期间新会话被接受/新停止推进代次 → 立即停守卫回滚，绝不黑洞新会话。
-        val stillCurrent = synchronized(lock) {
-            GuardTakeoverPolicy.isSessionCurrent(
-                expectedGeneration = expectedGeneration,
-                currentGeneration = currentGeneration(),
+        val ownershipToken = newOwnershipToken()
+        val confirmed = try {
+            startGuard(ownershipToken)
+        } catch (t: Throwable) {
+            log(
+                ServiceState.LEVEL_ERROR,
+                "guard takeover start failed (ownershipToken=$ownershipToken): " +
+                    "${t.javaClass.simpleName}: ${t.message}",
+            )
+            false
+        }
+        // 启动后在锁内复检：只有同代次新会话被接受（acceptSeq 前进）才算被取代。
+        // 守卫接管期间 onRevoke 的代次推进是本次接管的自推进，不能据此误回滚守卫。
+        val supersededByNewSession = synchronized(lock) {
+            GuardTakeoverPolicy.isSupersededByNewSession(
                 expectedAcceptSeq = expectedAcceptSeq,
                 currentAcceptSeq = currentAcceptSeq(),
             )
         }
-        if (!stillCurrent) {
-            val rolledBack = runCatching { rollbackGuard() }.getOrDefault(false)
+        if (supersededByNewSession) {
+            var rolledBack = false
+            var attempt = 0
+            while (!rolledBack && attempt < ROLLBACK_MAX_ATTEMPTS) {
+                attempt++
+                try {
+                    rolledBack = rollbackGuard(ownershipToken)
+                } catch (t: Throwable) {
+                    log(
+                        ServiceState.LEVEL_ERROR,
+                        "guard takeover rollback threw (attempt=$attempt/$ROLLBACK_MAX_ATTEMPTS, " +
+                            "ownershipToken=$ownershipToken, expectedAcceptSeq=$expectedAcceptSeq " +
+                            "currentAcceptSeq=${currentAcceptSeq()}): ${t.javaClass.simpleName}: ${t.message}",
+                    )
+                }
+                if (!rolledBack) {
+                    log(
+                        ServiceState.LEVEL_ERROR,
+                        "guard takeover rollback not confirmed (attempt=$attempt/$ROLLBACK_MAX_ATTEMPTS, " +
+                            "ownershipToken=$ownershipToken, expectedGeneration=$expectedGeneration " +
+                            "currentGeneration=${currentGeneration()}, expectedAcceptSeq=$expectedAcceptSeq " +
+                            "currentAcceptSeq=${currentAcceptSeq()}); revocation marker retained, retry required",
+                    )
+                }
+            }
+            if (!rolledBack) {
+                log(
+                    ServiceState.LEVEL_ERROR,
+                    "guard takeover superseded after start but rollback FAILED " +
+                        "(confirmed=$confirmed, ownershipToken=$ownershipToken, " +
+                        "expectedGeneration=$expectedGeneration currentGeneration=${currentGeneration()}, " +
+                        "expectedAcceptSeq=$expectedAcceptSeq currentAcceptSeq=${currentAcceptSeq()}); " +
+                        "guard may still be blocking, revocation marker retained",
+                )
+                return Outcome.ROLLBACK_FAILED
+            }
             log(
                 ServiceState.LEVEL_WARN,
-                "guard takeover superseded after start: rolledBack=$rolledBack confirmed=$confirmed " +
+                "guard takeover superseded after start: rolledBack=true confirmed=$confirmed " +
+                    "ownershipToken=$ownershipToken " +
                     "(expectedGeneration=$expectedGeneration currentGeneration=${currentGeneration()}, " +
                     "expectedAcceptSeq=$expectedAcceptSeq currentAcceptSeq=${currentAcceptSeq()})",
             )
             return Outcome.ROLLED_BACK
         }
         return if (confirmed) Outcome.CONFIRMED else Outcome.NOT_CONFIRMED
+    }
+
+    companion object {
+        /** 回滚失败时的有界重试次数（生产回滚内部已带停止确认等待，这里只做有限重试）。 */
+        const val ROLLBACK_MAX_ATTEMPTS = 2
     }
 }

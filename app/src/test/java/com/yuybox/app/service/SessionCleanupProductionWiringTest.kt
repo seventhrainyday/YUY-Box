@@ -133,6 +133,17 @@ class SessionCleanupProductionWiringTest {
         /** 1.0.16 收尾轮：生产 [GuardTakeoverGate] 的启动/回滚计数与并发注入点。 */
         var guardTakeoverStarts = 0
         var guardTakeoverRollbacks = 0
+        /** 1.0.16 修正轮：守卫所有权/迟到建立/onRevoke 自推进模拟。 */
+        var guardOwnerToken: String? = null
+        val guardRevokedTokens = mutableSetOf<String>()
+        val guardStartTokens = mutableListOf<String>()
+        val guardRollbackTokens = mutableListOf<String>()
+        var guardRollbackSucceeds = true
+        var guardDeferEstablish = false
+        var pendingLateGuardToken: String? = null
+        var guardLateStartBlocked = 0
+        var guardTakeoverInProgressFlag = false
+        var onRevokeDuringTakeoverCalls = 0
         var beforeGuardTakeoverCheckHook: (() -> Unit)? = null
         var duringGuardTakeoverStartHook: (() -> Unit)? = null
         var beforeExhaustedWriteHook: (() -> Unit)? = null
@@ -209,39 +220,96 @@ class SessionCleanupProductionWiringTest {
                 override fun notifyStatus() = Unit
                 override fun attemptGuardTakeover(timeoutGeneration: Long, acceptSeqAtSchedule: Long): Boolean {
                     beforeGuardTakeoverCheckHook?.invoke()
-                    return guardTakeoverGate.takeover(
-                        expectedGeneration = timeoutGeneration,
-                        expectedAcceptSeq = acceptSeqAtSchedule,
-                        startGuard = {
-                            guardTakeoverStarts++
-                            duringGuardTakeoverStartHook?.invoke()
-                            when {
-                                guardBlocking -> true
-                                !guardTakeoverSucceeds -> false
-                                else -> {
-                                    guardBlocking = true
-                                    guardAlive = true
+                    guardTakeoverInProgressFlag = true
+                    try {
+                        return guardTakeoverGate.takeover(
+                            expectedGeneration = timeoutGeneration,
+                            expectedAcceptSeq = acceptSeqAtSchedule,
+                            startGuard = { ownershipToken ->
+                                guardTakeoverStarts++
+                                guardStartTokens += ownershipToken
+                                when {
+                                    // 守卫此前已存在：不把所有权改记到本次接管。
+                                    guardBlocking -> {
+                                        duringGuardTakeoverStartHook?.invoke()
+                                        true
+                                    }
+                                    !guardTakeoverSucceeds -> {
+                                        duringGuardTakeoverStartHook?.invoke()
+                                        false
+                                    }
+                                    guardDeferEstablish -> {
+                                        // 本次启动尚未建立 TUN；回滚判定后才迟到处理该启动。
+                                        // 生产在 onStartCommand 已记录 owner marker（先于 establish）。
+                                        pendingLateGuardToken = ownershipToken
+                                        guardOwnerToken = ownershipToken
+                                        duringGuardTakeoverStartHook?.invoke()
+                                        false
+                                    }
+                                    else -> {
+                                        guardBlocking = true
+                                        guardAlive = true
+                                        guardOwnerToken = ownershipToken
+                                        duringGuardTakeoverStartHook?.invoke()
+                                        true
+                                    }
+                                }
+                            },
+                            rollbackGuard = { ownershipToken ->
+                                guardTakeoverRollbacks++
+                                guardRollbackTokens += ownershipToken
+                                guardRevokedTokens += ownershipToken
+                                if (!guardRollbackSucceeds) {
+                                    false
+                                } else if (GuardTakeoverOwnershipPolicy.ownsGuard(
+                                    ownershipToken,
+                                    guardOwnerToken,
+                                )) {
+                                    guardBlocking = false
+                                    guardAlive = false
+                                    guardOwnerToken = null
+                                    true
+                                } else {
+                                    // 不是本次接管的守卫：不停止，撤销标记已保留。
                                     true
                                 }
-                            }
-                        },
-                        rollbackGuard = {
-                            guardTakeoverRollbacks++
-                            if (guardBlocking || guardAlive) {
-                                guardBlocking = false
-                                guardAlive = false
-                                true
-                            } else {
-                                false
-                            }
-                        },
-                        log = { _, message -> logs += message },
-                    ) == GuardTakeoverGate.Outcome.CONFIRMED
+                            },
+                            log = { _, message -> logs += message },
+                        ) == GuardTakeoverGate.Outcome.CONFIRMED
+                    } finally {
+                        guardTakeoverInProgressFlag = false
+                    }
                 }
             },
             listener = cleanupListener,
             beforeExhaustedWrite = { beforeExhaustedWriteHook?.invoke() },
         )
+
+        /**
+         * 1.0.16 修正轮：模拟生产 onRevoke 在守卫接管/守卫存活期间的回调：
+         * 不推进 generation、不写 user-stop marker，只保留 FAILED/阻断。
+         */
+        fun onRevokeDuringGuardTakeoverForTest() {
+            onRevokeDuringTakeoverCalls++
+            if (!guardTakeoverInProgressFlag && !guardBlocking && !guardAlive) {
+                synchronized(controlStateLock) { generation.next() }
+            }
+        }
+
+        /** 1.0.16 修正轮：回滚判定之后才到来的守卫建立（迟到启动）。 */
+        fun lateEstablishGuardForTest() {
+            val token = pendingLateGuardToken ?: return
+            pendingLateGuardToken = null
+            if (!GuardTakeoverOwnershipPolicy.startAllowed(token, guardRevokedTokens)) {
+                // 生产 GuardVpnService.onStartCommand/establishGuard 会拒绝并 shutdown：
+                // 守卫不得建立 TUN。
+                guardLateStartBlocked++
+                return
+            }
+            guardBlocking = true
+            guardAlive = true
+            guardOwnerToken = token
+        }
 
         fun seedRunning(guardBlocking: Boolean = false, guardAlive: Boolean = false) {
             currentEngine = FakeEngine()
@@ -1270,6 +1338,45 @@ class SessionCleanupProductionWiringTest {
     }
 
     /**
+     * 1.0.16 修正轮：预算耗尽不得吞掉排队 START——finalizer 重派门禁只按会话归属判定，
+     * 预算耗尽时仍允许重派；同代次新会话已接受/新代次（stale）才不得重派。
+     */
+    @Test
+    fun finalizeDestroyGuardBudgetExhaustedStillRedispatchesStartButStaleDoesNot() {
+        var generation = 5L
+        var acceptSeq = 2L
+        var now = 0L
+        val guard = FinalizeDestroyGuard(
+            finalizeGeneration = 5L,
+            finalizeAcceptSeq = 2L,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+            nowMs = { now },
+            budgetMs = 100L,
+        )
+        // 预算耗尽：重派 START 不被预算门禁丢弃（会话仍归属当前 finalizer）。
+        now = 100L
+        assertEquals(FinalizeDestroyPolicy.Decision.BUDGET_EXHAUSTED, guard.decideStep())
+        assertTrue(
+            "预算耗尽不得吞掉排队 START",
+            FinalizeDestroyPolicy.shouldRedispatchStart(5L, generation, 2L, acceptSeq),
+        )
+        // 同代次新会话已接受：finalizer 过期，不得重派。
+        acceptSeq = 3L
+        assertFalse(
+            "新会话已接受：过期 finalizer 不得重派 START",
+            FinalizeDestroyPolicy.shouldRedispatchStart(5L, generation, 2L, acceptSeq),
+        )
+        // 新代次：同样不得重派。
+        generation = 6L
+        acceptSeq = 2L
+        assertFalse(
+            "新代次：过期 finalizer 不得重派 START",
+            FinalizeDestroyPolicy.shouldRedispatchStart(5L, generation, 2L, acceptSeq),
+        )
+    }
+
+    /**
      * 1.0.16 第十三轮追加审计：生产 [SessionStopFlow] 的 cleanup 在预算内未完成时，
      * 内层 commitEngineStopFailed/stopForeground/stopSelf 都不得执行（预算耗尽即停止副作用），
      * 也不得关闭 TUN（由 cleanup 自身的预算门禁保证）。
@@ -1308,5 +1415,303 @@ class SessionCleanupProductionWiringTest {
         assertEquals("预算耗尽后内层不得 closeTun", 0, s.tunCloseCalls)
         assertEquals("预算耗尽后不得 stopSelf", emptyList<Int?>(), s.stopSelfCalls)
         assertTrue(s.logs.any { it.contains("预算耗尽") })
+    }
+
+    /**
+     * 1.0.16 修正轮：SessionStopFlow 先停守卫并确认消失，确认后才写 STOPPED；守卫未确认消失写 FAILED。
+     */
+    @Test
+    fun stopFlowGuardUnconfirmedWritesFailedNotStopped() = runTest {
+        val s = ProductionWiredSession(backgroundScope, { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = true, guardAlive = true)
+        s.guardStopSucceeds = false
+        val stopGeneration = s.generation.next()
+        val outcome = s.stopFlow.runDetailed(
+            stopGeneration = stopGeneration,
+            userStop = true,
+            stopSelf = true,
+            stopStartId = 1,
+            budgetMs = Long.MAX_VALUE,
+        )
+        assertTrue("引擎已确认停止", outcome.engineStopOk)
+        assertFalse("守卫未确认消失", outcome.guardConfirmed)
+        assertTrue(outcome.retryRequired)
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertNotNull("守卫错误必须回写", s.error)
+    }
+
+    // ============== 1.0.16 修正轮：onRevoke 自推进 / 所有权回滚 / 迟到建立 ==============
+
+    /**
+     * 守卫接管期间系统替换旧 TUN 触发 onRevoke：生产 onRevoke 不推进代次，
+     * 接管门启动后复检不得把 onRevoke 当成新会话取代而回滚守卫。
+     */
+    @Test
+    fun guardTakeoverDuringOnRevokeDoesNotRollbackGuard() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = false, guardAlive = false)
+        s.engineStopConfirmed = true
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+        s.duringGuardTakeoverStartHook = {
+            // 守卫启动/接管期间 onRevoke 到达：系统用守卫 VPN 替换旧 TUN 的自推进。
+            s.onRevokeDuringGuardTakeoverForTest()
+        }
+        val generationBefore = s.generation.current()
+
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
+        settleWithoutAdvancingTime()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(1, s.onRevokeDuringTakeoverCalls)
+        assertEquals("onRevoke 自推进不得触发回滚", 0, s.guardTakeoverRollbacks)
+        assertEquals("守卫必须保留阻断，不得黑洞后又被误停", true, s.guardBlocking)
+        assertTrue(s.guardAlive)
+        assertEquals("守卫所有权仍属本次接管", s.guardStartTokens.single(), s.guardOwnerToken)
+        assertEquals("onRevoke 接管期间不得推进代次", generationBefore, s.generation.current())
+        assertFalse(s.logs.any { it.contains("superseded after start") })
+        assertTrue(s.logs.any { it.contains("guard VPN takeover confirmed") })
+        gate.complete(Unit)
+        settleScheduler()
+    }
+
+    /**
+     * 新会话在守卫启动期间被接受 + 守卫启动迟到建立：
+     * 回滚先撤销 ownership token，迟到建立必须被拒绝/停掉（不得黑洞新会话）。
+     */
+    @Test
+    fun guardTakeoverRollbackBlocksLateGuardEstablishAfterNewSessionAccepted() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = false, guardAlive = false)
+        s.engineStopConfirmed = true
+        s.guardDeferEstablish = true
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+        s.duringGuardTakeoverStartHook = {
+            // 启动守卫期间同代次新会话被接受（generation 不变，acceptSeq 前进）。
+            s.acceptNewSessionForTest()
+            s.status = ConnectionStatus.STARTED
+            s.error = null
+        }
+
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
+        settleWithoutAdvancingTime()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(1, s.guardTakeoverStarts)
+        assertEquals("启动后发现新会话被接受必须回滚", 1, s.guardTakeoverRollbacks)
+        val takeoverToken = s.guardStartTokens.single()
+        assertEquals("回滚必须携带本次接管的 ownership token", takeoverToken, s.guardRollbackTokens.single())
+        assertTrue("回滚 token 必须进入撤销表", takeoverToken in s.guardRevokedTokens)
+        assertFalse("迟到建立前守卫尚未阻断", s.guardBlocking)
+
+        // 回滚判定之后，本次启动的守卫才真正处理到 establish：必须被撤销标记拒绝。
+        s.lateEstablishGuardForTest()
+        assertEquals("迟到建立必须被堵死", 1, s.guardLateStartBlocked)
+        assertFalse("迟到守卫不得建立 TUN", s.guardBlocking)
+        assertFalse(s.guardAlive)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertNull(s.error)
+        assertTrue(s.logs.any { it.contains("guard takeover superseded after start") })
+        gate.complete(Unit)
+        settleScheduler()
+    }
+
+    /**
+     * 新会话被接受后回滚停守卫失败：不得吞掉，必须记录 ERROR（同一 token 有界重试），
+     * guardTakeoverConfirmed=false，保持 FAILED + 收尾入口，撤销标记保留。
+     */
+    @Test
+    fun guardTakeoverRollbackFailureIsNotSwallowedAndKeepsRevocationMarker() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = false, guardAlive = false)
+        s.engineStopConfirmed = true
+        s.guardRollbackSucceeds = false
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+        s.duringGuardTakeoverStartHook = {
+            // 守卫已建立期间新会话被接受。
+            s.acceptNewSessionForTest()
+            s.status = ConnectionStatus.STARTED
+            s.error = null
+        }
+
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
+        settleWithoutAdvancingTime()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        val takeoverToken = s.guardStartTokens.single()
+        assertEquals(
+            "回滚失败必须有界重试（同一 ownership token）",
+            GuardTakeoverGate.ROLLBACK_MAX_ATTEMPTS,
+            s.guardTakeoverRollbacks,
+        )
+        assertTrue(s.guardRollbackTokens.all { it == takeoverToken })
+        assertTrue("回滚失败后撤销标记保留", takeoverToken in s.guardRevokedTokens)
+        assertTrue("回滚失败不得静默：日志必须含 ERROR 语义", s.logs.any { it.contains("rollback FAILED") })
+        assertTrue(s.logs.any { it.contains("rollback not confirmed") })
+        assertEquals("守卫接管不能报告 confirmed", 0, s.delayedCleanupGuardTakeoverConfirmed)
+        assertTrue("守卫仍可能阻断，不得谎报已停止", s.guardBlocking)
+        assertEquals("新会话已接受：旧清理不得把新会话状态覆盖成 FAILED", ConnectionStatus.STARTED, s.status)
+        assertNull(s.error)
+        gate.complete(Unit)
+        settleScheduler()
+    }
+
+    /**
+     * 回滚失败且守卫建立迟到：撤销标记必须已经写入，迟到的 establish 必须被拒绝并停掉，
+     * 不得因为回滚停守卫失败而放过迟到的黑洞 TUN。
+     */
+    @Test
+    fun guardTakeoverRollbackFailureStillBlocksLateGuardEstablish() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = false, guardAlive = false)
+        s.engineStopConfirmed = true
+        s.guardDeferEstablish = true
+        s.guardRollbackSucceeds = false
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+        s.duringGuardTakeoverStartHook = {
+            // 守卫启动尚未建立 TUN 期间新会话被接受。
+            s.acceptNewSessionForTest()
+            s.status = ConnectionStatus.STARTED
+            s.error = null
+        }
+
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
+        settleWithoutAdvancingTime()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        val takeoverToken = s.guardStartTokens.single()
+        assertEquals(
+            "回滚失败必须重试",
+            GuardTakeoverGate.ROLLBACK_MAX_ATTEMPTS,
+            s.guardTakeoverRollbacks,
+        )
+        assertTrue("重试始终使用本次接管的 token", s.guardRollbackTokens.all { it == takeoverToken })
+        assertTrue("回滚失败也必须保留撤销标记", takeoverToken in s.guardRevokedTokens)
+        assertTrue("回滚失败不得静默", s.logs.any { it.contains("rollback FAILED") })
+
+        // 回滚判定之后守卫才真正 establish：撤销标记必须拒绝它，迟到黑洞不得建立。
+        s.lateEstablishGuardForTest()
+        assertEquals("迟到建立必须被堵死", 1, s.guardLateStartBlocked)
+        assertFalse("迟到守卫不得建立 TUN", s.guardBlocking)
+        assertFalse(s.guardAlive)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertNull(s.error)
+        gate.complete(Unit)
+        settleScheduler()
     }
 }

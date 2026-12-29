@@ -1456,7 +1456,14 @@ class SessionConcurrencyIntegrationTest {
             }
             for (start in pendingStarts) {
                 onBeforeStep("redispatchStart")
-                if (!guard.allowsStep()) {
+                // 1.0.16 修正轮：预算耗尽不得吞掉排队 START——重派只按会话归属判定，不按预算门禁丢弃。
+                if (!FinalizeDestroyPolicy.shouldRedispatchStart(
+                        finalizeGeneration = finalizeGeneration,
+                        currentGeneration = generation.current(),
+                        finalizeAcceptSeq = finalizeAcceptSeq,
+                        currentAcceptSeq = acceptSeq,
+                    )
+                ) {
                     skipStep("redispatchStart")
                     continue
                 }
@@ -4201,7 +4208,8 @@ class SessionConcurrencyIntegrationTest {
     /**
      * 1.0.16 第十一轮追加审计：FINALIZE_BUDGET_MS 是累计硬上限。
      * 1.0.16 第十二轮：硬预算必须真截断全部步骤——预算耗尽后不得 closeTun、状态写入、
-     * 重派 START、清 marker（不只是跳过等待步骤）。
+     * 清 marker（不只是跳过等待步骤）。
+     * 1.0.16 修正轮：预算耗尽不得吞掉排队 START——START 仍必须重派（只受会话归属约束）。
      */
     @Test
     fun finalizerBudgetHardCapSkipsWaitingStepsAfterExhaustion() = runTest {
@@ -4241,7 +4249,7 @@ class SessionConcurrencyIntegrationTest {
         assertEquals("预算耗尽不得 closeTun", 0, r.tunClosed)
         assertEquals("预算耗尽不得写状态（硬上限截断全部步骤）", 0, r.stateWrites)
         assertEquals("预算耗尽不得再做守卫确认等待", 0, r.guardConfirmCalls)
-        assertEquals("预算耗尽不得重派 pending START", 0, r.startsRedispatched)
+        assertEquals("预算耗尽不得吞掉排队 START（仍必须重派）", 1, r.startsRedispatched)
         assertFalse("预算耗尽不得清 user-stop marker", r.markerCleared)
         assertEquals("预算耗尽后状态保持原样，不得被 finalizer 改写", ConnectionStatus.STARTED, s.status)
         assertTrue("预算耗尽不得关闭 TUN", s.tunOpen)
@@ -4298,8 +4306,9 @@ class SessionConcurrencyIntegrationTest {
     }
 
     /**
-     * 1.0.16 第十二轮追加审计 (c)：硬预算耗尽后不得 closeTun/写状态/重派 START；
+     * 1.0.16 第十二轮追加审计 (c)：硬预算耗尽后不得 closeTun/写状态；
      * 且步骤的 isCurrent 校验与动作必须同一步完成（新会话接受后不得再 closeTun/写状态/重派）。
+     * 1.0.16 修正轮：预算耗尽不得吞掉排队 START（仍重派），只有 stale（新会话已接受/新代次）才不得重派。
      */
     @Test
     fun finalizerCloseTunStateWriteAndRedispatchAreGatedByBudgetAndCurrentSession() = runTest {
@@ -4330,7 +4339,7 @@ class SessionConcurrencyIntegrationTest {
         assertTrue("预算耗尽不得关闭 TUN", budgetExhausted.tunOpen)
         assertEquals("预算耗尽不得写状态", 0, r1.stateWrites)
         assertEquals(ConnectionStatus.STARTED, budgetExhausted.status)
-        assertEquals("预算耗尽不得重派 START", 0, r1.startsRedispatched)
+        assertEquals("预算耗尽不得吞掉排队 START（仍必须重派）", 1, r1.startsRedispatched)
         assertFalse("预算耗尽不得清 marker", r1.markerCleared)
         assertTrue(budgetExhausted.logs.any { it.contains("预算耗尽") })
 
@@ -4443,6 +4452,7 @@ class SessionConcurrencyIntegrationTest {
     /**
      * 1.0.16 第十三轮追加审计：守卫停止确认在预算内返回但自身耗尽了剩余预算时，
      * commitGuardStillBlocking 不得执行（不写 FAILED/error），也不得再调度自动重试。
+     * 1.0.16 修正轮：守卫未确认消失时绝不写 STOPPED（即使引擎已确认停止）。
      */
     @Test
     fun stopFlowBudgetExhaustedInsideGuardStopSkipsFailureStateWriteAndRetry() = runTest {
@@ -4471,12 +4481,40 @@ class SessionConcurrencyIntegrationTest {
         assertNotNull(outcome)
         assertFalse("守卫未确认 → retryRequired", outcome!!.guardConfirmed)
         assertTrue(outcome!!.retryRequired)
-        // cleanup 在预算内完成 → commitStopped 已写 STOPPED；守卫确认耗尽预算 → 不得再写 FAILED。
-        assertEquals(ConnectionStatus.STOPPED, s.status)
+        // 1.0.16 修正轮：守卫确认耗尽预算未确认消失 → 绝不假 STOPPED（保持 STOPPING，不写 STOPPED）；
+        // 预算耗尽后也不得再写守卫错误 / FAILED 状态。
+        assertEquals(ConnectionStatus.STOPPING, s.status)
         assertNull("预算耗尽后不得回写守卫错误", s.error)
         assertFalse("不得写 FAILED", s.statusHistory.contains(ConnectionStatus.FAILED))
+        assertFalse("守卫未确认消失时不得写 STOPPED", s.statusHistory.contains(ConnectionStatus.STOPPED))
         assertEquals("预算耗尽后不得调度自动重试", 0, s.stopRetryScheduled)
         assertEquals("预算耗尽后不得 stopSelf", emptyList<Int?>(), s.stopSelfCalls)
+    }
+
+    /**
+     * 1.0.16 修正轮：SessionStopFlow 必须先停守卫并确认消失，确认后才写 STOPPED。
+     * 引擎停成功但守卫仍阻断/未确认 → 写 FAILED（不出现假 STOPPED）。
+     */
+    @Test
+    fun stopFlowGuardUnconfirmedWritesFailedNotStopped() = runTest {
+        val s = FakeSession(cleanupScope = backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = true, guardAlive = true)
+        s.guardStopSucceeds = false
+        s.statusHistory.clear()
+        val stopGeneration = s.generation.next()
+        val outcome = s.stopFlow.runDetailed(
+            stopGeneration = stopGeneration,
+            userStop = true,
+            stopSelf = true,
+            stopStartId = 1,
+            budgetMs = Long.MAX_VALUE,
+        )
+        assertTrue("引擎已确认停止", outcome.engineStopOk)
+        assertFalse("守卫未确认 → guardConfirmed=false", outcome.guardConfirmed)
+        assertTrue(outcome.retryRequired)
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertFalse("守卫未确认消失时不得写假 STOPPED", s.statusHistory.contains(ConnectionStatus.STOPPED))
+        assertNotNull("守卫错误必须回写", s.error)
     }
 
     /**

@@ -2147,8 +2147,8 @@ class SessionGateTest {
             gate.takeover(
                 expectedGeneration = 5L,
                 expectedAcceptSeq = 2L,
-                startGuard = { starts++; true },
-                rollbackGuard = { rollbacks++; true },
+                startGuard = { _ -> starts++; true },
+                rollbackGuard = { _ -> rollbacks++; true },
             ),
         )
 
@@ -2159,8 +2159,8 @@ class SessionGateTest {
             gate.takeover(
                 expectedGeneration = 5L,
                 expectedAcceptSeq = 3L,
-                startGuard = { starts++; true },
-                rollbackGuard = { rollbacks++; true },
+                startGuard = { _ -> starts++; true },
+                rollbackGuard = { _ -> rollbacks++; true },
             ),
         )
 
@@ -2185,12 +2185,12 @@ class SessionGateTest {
         val outcome = gate.takeover(
             expectedGeneration = 5L,
             expectedAcceptSeq = 2L,
-            startGuard = {
+            startGuard = { _ ->
                 guardStarted = true
                 synchronized(lock) { acceptSeq = 3L } // 启动阻塞期间新会话被接受
                 true
             },
-            rollbackGuard = {
+            rollbackGuard = { _ ->
                 rollbacks++
                 guardStarted = false
                 true
@@ -2219,11 +2219,11 @@ class SessionGateTest {
         val outcome = gate.takeover(
             expectedGeneration = 5L,
             expectedAcceptSeq = 2L,
-            startGuard = {
+            startGuard = { _ ->
                 guardStarted = true
                 true
             },
-            rollbackGuard = {
+            rollbackGuard = { _ ->
                 rollbacks++
                 false
             },
@@ -2277,6 +2277,138 @@ class SessionGateTest {
                 userStopMarker = false,
             ),
         )
+    }
+
+    @Test
+    fun guardTakeoverGateIgnoresOnRevokeGenerationAdvanceDuringStart() {
+        // 1.0.16 修正轮：守卫接管期间系统替换旧 TUN 触发 onRevoke，onRevoke 可能自推进 generation；
+        // 这不是新会话取代，启动后复检不得据此回滚守卫。
+        val lock = Any()
+        var generation = 5L
+        var acceptSeq = 2L
+        var rollbacks = 0
+        val gate = GuardTakeoverGate(
+            lock = lock,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+            newOwnershipToken = { "tok-onrevoke" },
+        )
+
+        val outcome = gate.takeover(
+            expectedGeneration = 5L,
+            expectedAcceptSeq = 2L,
+            startGuard = { _ ->
+                // 模拟 onRevoke 在守卫启动期间推进代次（acceptSeq 不变 = 没有新会话被接受）。
+                synchronized(lock) { generation = 6L }
+                true
+            },
+            rollbackGuard = { _ ->
+                rollbacks++
+                true
+            },
+        )
+
+        assertEquals(GuardTakeoverGate.Outcome.CONFIRMED, outcome)
+        assertEquals("onRevoke 自推进不得触发守卫回滚", 0, rollbacks)
+        assertEquals(6L, generation)
+    }
+
+    @Test
+    fun guardTakeoverGateReportsRollbackFailureAndRetainsRevocationMarker() {
+        // 1.0.16 修正轮：新会话被接受期间守卫已建立，但回滚停守卫失败 → 不得吞掉；
+        // 必须记录 ERROR、有界重试（每次用同一 ownership token），并返回 ROLLBACK_FAILED，
+        // 撤销表保留该 token 以拒绝迟到建立。
+        val lock = Any()
+        var generation = 5L
+        var acceptSeq = 2L
+        val rollbackTokens = mutableListOf<String>()
+        val logs = mutableListOf<String>()
+        val revoked = mutableSetOf<String>()
+        val gate = GuardTakeoverGate(
+            lock = lock,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+            newOwnershipToken = { "tok-rollback-fail" },
+        )
+
+        val outcome = gate.takeover(
+            expectedGeneration = 5L,
+            expectedAcceptSeq = 2L,
+            startGuard = { token ->
+                synchronized(lock) { acceptSeq = 3L } // 启动期间新会话被接受
+                revoked += token
+                true
+            },
+            rollbackGuard = { token ->
+                rollbackTokens += token
+                false // 停守卫失败/未确认
+            },
+            log = { _, message -> logs += message },
+        )
+
+        assertEquals(GuardTakeoverGate.Outcome.ROLLBACK_FAILED, outcome)
+        assertEquals("同一 ownership token 有界重试", GuardTakeoverGate.ROLLBACK_MAX_ATTEMPTS, rollbackTokens.size)
+        assertTrue("重试必须始终使用本次接管的 token", rollbackTokens.all { it == "tok-rollback-fail" })
+        assertTrue(logs.any { it.contains("rollback not confirmed") })
+        assertTrue(logs.any { it.contains("rollback FAILED") })
+        assertEquals("撤销标记必须保留，迟到建立被拒绝", false, GuardTakeoverOwnershipPolicy.startAllowed("tok-rollback-fail", revoked))
+        assertTrue(GuardTakeoverOwnershipPolicy.startAllowed("tok-next-round", revoked))
+    }
+
+    @Test
+    fun guardTakeoverRollbackOwnershipTokenNeverKillsPreexistingOrOtherRoundGuard() {
+        // 1.0.16 修正轮：回滚只停本次接管拥有的守卫；此前已存在的守卫/别的轮次守卫不能被误杀。
+        val lock = Any()
+        var generation = 5L
+        var acceptSeq = 2L
+        var guardOwner = "tok-preexisting"
+        var guardBlocking = true
+        val gate = GuardTakeoverGate(
+            lock = lock,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+            newOwnershipToken = { "tok-this-round" },
+        )
+
+        val outcome = gate.takeover(
+            expectedGeneration = 5L,
+            expectedAcceptSeq = 2L,
+            startGuard = { _ ->
+                // 守卫此前已存在：startAndWait 直接返回已阻断，不把所有权改记到本次接管。
+                synchronized(lock) { acceptSeq = 3L }
+                true
+            },
+            rollbackGuard = { token ->
+                // 生产 GuardVpnService.rollbackOwnedGuard 的等价所有权判定。
+                if (GuardTakeoverOwnershipPolicy.ownsGuard(token, guardOwner)) {
+                    guardBlocking = false
+                    guardOwner = ""
+                }
+                true
+            },
+        )
+
+        assertEquals(GuardTakeoverGate.Outcome.ROLLED_BACK, outcome)
+        assertTrue("此前已存在的守卫不得被本次回滚误杀", guardBlocking)
+        assertEquals("tok-preexisting", guardOwner)
+        assertFalse(GuardTakeoverOwnershipPolicy.ownsGuard("tok-this-round", guardOwner))
+        assertFalse(GuardTakeoverOwnershipPolicy.ownsGuard("tok-this-round", "tok-other-round"))
+    }
+
+    @Test
+    fun guardTakeoverOwnershipPolicyRequiresExactTokenAndRefusesRevokedLateStart() {
+        assertTrue(GuardTakeoverOwnershipPolicy.ownsGuard("tok-a", "tok-a"))
+        assertFalse(GuardTakeoverOwnershipPolicy.ownsGuard("tok-a", "tok-b"))
+        assertFalse(GuardTakeoverOwnershipPolicy.ownsGuard("tok-a", null))
+        assertFalse(GuardTakeoverOwnershipPolicy.ownsGuard(null, "tok-a"))
+        assertTrue(GuardTakeoverOwnershipPolicy.startAllowed(null, listOf("tok-a")))
+        assertFalse(GuardTakeoverOwnershipPolicy.startAllowed("tok-a", listOf("tok-a")))
+        assertTrue(GuardTakeoverOwnershipPolicy.startAllowed("tok-b", listOf("tok-a")))
+        // 1.0.16 修正轮：带 token 的取消不得作用于 owner 未知/属于别的轮次的未建立启动。
+        assertTrue(GuardTakeoverOwnershipPolicy.shouldCancelIdleStart(null, "tok-a"))
+        assertTrue(GuardTakeoverOwnershipPolicy.shouldCancelIdleStart("tok-a", "tok-a"))
+        assertFalse(GuardTakeoverOwnershipPolicy.shouldCancelIdleStart("tok-a", "tok-b"))
+        assertFalse(GuardTakeoverOwnershipPolicy.shouldCancelIdleStart("tok-a", null))
     }
 
     /**
@@ -2357,6 +2489,87 @@ class SessionGateTest {
                 currentGeneration = 5L,
                 finalizeAcceptSeq = 2L,
                 currentAcceptSeq = 3L,
+                remainingBudgetMs = 100L,
+            ),
+        )
+    }
+
+    /**
+     * 1.0.16 修正轮：预算耗尽后迟到的 engine.stop 完成不得写 engineStopConfirmed
+     * （既不写 true 也不写 false 覆盖）；会话代次/acceptSeq 已取代时同样不得写。
+     */
+    @Test
+    fun lateEngineStopCompletionIsSuppressedAfterBudgetExhaustedOrSessionChanged() {
+        val engine = "engine-a"
+        // 预算仍有效 + 当前无引擎 + 同代次同 acceptSeq → 允许写确认。
+        assertTrue(
+            EngineStopBoundPolicy.shouldApplyLateStopConfirmed(
+                stoppedEngine = engine,
+                currentEngine = null,
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 5L,
+                stopAcceptSeq = 2L,
+                currentAcceptSeq = 2L,
+                remainingBudgetMs = 1L,
+            ),
+        )
+        // 预算耗尽 → 不得写（不写 true，也不写 false 覆盖）。
+        assertFalse(
+            EngineStopBoundPolicy.shouldApplyLateStopConfirmed(
+                stoppedEngine = engine,
+                currentEngine = null,
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 5L,
+                stopAcceptSeq = 2L,
+                currentAcceptSeq = 2L,
+                remainingBudgetMs = 0L,
+            ),
+        )
+        // 会话代次已前进（新停止/新会话）→ 不得写。
+        assertFalse(
+            EngineStopBoundPolicy.shouldApplyLateStopConfirmed(
+                stoppedEngine = engine,
+                currentEngine = null,
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 6L,
+                stopAcceptSeq = 2L,
+                currentAcceptSeq = 2L,
+                remainingBudgetMs = 100L,
+            ),
+        )
+        // 同代次新会话已接受（acceptSeq 前进）→ 不得写。
+        assertFalse(
+            EngineStopBoundPolicy.shouldApplyLateStopConfirmed(
+                stoppedEngine = engine,
+                currentEngine = null,
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 5L,
+                stopAcceptSeq = 2L,
+                currentAcceptSeq = 3L,
+                remainingBudgetMs = 100L,
+            ),
+        )
+        // 已有新引擎实例 → 不得写。
+        assertFalse(
+            EngineStopBoundPolicy.shouldApplyLateStopConfirmed(
+                stoppedEngine = engine,
+                currentEngine = "engine-b",
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 5L,
+                stopAcceptSeq = 2L,
+                currentAcceptSeq = 2L,
+                remainingBudgetMs = 100L,
+            ),
+        )
+        // acceptSeq 未捕获（<0）时只比代次 + 预算。
+        assertTrue(
+            EngineStopBoundPolicy.shouldApplyLateStopConfirmed(
+                stoppedEngine = engine,
+                currentEngine = null,
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 5L,
+                stopAcceptSeq = -1L,
+                currentAcceptSeq = 9L,
                 remainingBudgetMs = 100L,
             ),
         )

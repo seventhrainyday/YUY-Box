@@ -53,6 +53,12 @@ class GuardVpnService : VpnService() {
     /** 26：marker 写失败时的明确 blocked 状态（给重试/停止入口）。 */
     @Volatile
     private var blockedStateReason: String? = null
+    /** 1.0.16 第十四轮：restore-status 终局后的阻断提示已写 blockedReason/已发通知，不重复刷屏。 */
+    @Volatile
+    private var terminalBlockedAnnounced = false
+    /** 1.0.16 修正轮：本次守卫启动的 ownership token（回滚只允许停止自己的守卫）。 */
+    @Volatile
+    private var ownerToken: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -75,7 +81,17 @@ class GuardVpnService : VpnService() {
             }
             ACTION_STOP_IF_IDLE -> {
                 // 只取消「尚未建立 TUN」的启动；已接管时必须忽略，避免超时/取消竞态把 VPN 关掉。
-                if (pfd == null) shutdown()
+                val requestedOwner = intent?.getStringExtra(EXTRA_OWNER_TOKEN)
+                if (pfd == null) {
+                    // 1.0.16 修正轮：带 token 的取消只作用于同 token 的启动；
+                    // 不能取消此前已存在/别的轮次尚未建立的守卫启动。
+                    // owner 未知时保守不取消：那可能是别的轮次尚未记录 token 的启动。
+                    val sameOwner = GuardTakeoverOwnershipPolicy.shouldCancelIdleStart(
+                        requestedOwnerToken = requestedOwner,
+                        currentOwnerToken = ownerToken,
+                    )
+                    if (sameOwner) shutdown()
+                }
                 return START_NOT_STICKY
             }
             else -> {
@@ -86,6 +102,26 @@ class GuardVpnService : VpnService() {
                     )
                     shutdown()
                     return START_NOT_STICKY
+                }
+                val requestedOwner = intent?.getStringExtra(EXTRA_OWNER_TOKEN)
+                // 1.0.16 修正轮：已被回滚撤销的 token 迟到的 ACTION_START 必须拒绝，
+                // 即使回滚判定的那一刻守卫尚未建立 TUN，也不能事后迟到建立黑洞新会话。
+                if (!GuardTakeoverOwnershipPolicy.startAllowed(
+                        requestedOwner,
+                        readRevokedOwners(this),
+                    )
+                ) {
+                    PersistentLog.append(
+                        "WARN",
+                        "[guard] late guard start refused: ownership token revoked (action=${intent?.action})",
+                    )
+                    shutdown()
+                    return START_NOT_STICKY
+                }
+                // 已存在的守卫保持原所有权（不把此前存在的守卫改记到本次接管名下）。
+                if (pfd == null && requestedOwner != null) {
+                    ownerToken = requestedOwner
+                    writeOwnerMarker(requestedOwner)
                 }
                 startGuardForeground()
                 establishGuard()
@@ -99,6 +135,7 @@ class GuardVpnService : VpnService() {
                 handler.removeCallbacksAndMessages(null)
                 watchdogAttempts = 0
                 watchdogGateFailures = 0
+                terminalBlockedAnnounced = false
                 scheduleWatchdog(TIMEOUT_NOTIFY_MS)
             }
         }
@@ -154,13 +191,33 @@ class GuardVpnService : VpnService() {
             return
         }
         if (gate == GuardRestorePolicy.WatchdogGate.SKIP_TERMINAL) {
-            PersistentLog.append(
-                "INFO",
-                "[guard] watchdog gate=skip_terminal restoreStatus=$restoreStatus; " +
-                    "restore already terminal, not resending ACTION_START (TUN kept blocking)",
-            )
+            val reason = GuardRestorePolicy.blockedReasonForGate(gate)
+            val announce = GuardRestorePolicy.shouldAnnounceTerminalBlocked(terminalBlockedAnnounced)
+            if (announce || blockedStateReason != reason) {
+                terminalBlockedAnnounced = true
+                // 1.0.16 第十四轮：终局后守卫仍然阻断网络，不能成为无声黑洞——
+                // 写 BLOCKED_MARKER（UI 显示 blockedReason）并发用户可见通知（只公告一次，不重复刷屏）。
+                writeBlockedReason(reason)
+                notifyBlockedWatchdog(delivered = false, exhausted = true)
+                if (announce) {
+                    PersistentLog.append(
+                        "WARN",
+                        "[guard] watchdog gate=skip_terminal restoreStatus=$restoreStatus reason=$reason; " +
+                            "restore already terminal, not resending ACTION_START; " +
+                            "wrote blockedReason and notified user (TUN kept blocking)",
+                    )
+                }
+            } else {
+                PersistentLog.append(
+                    "INFO",
+                    "[guard] watchdog gate=skip_terminal restoreStatus=$restoreStatus; " +
+                        "terminal notice already announced, not resending ACTION_START (TUN kept blocking)",
+                )
+            }
             return
         }
+        // 非终局 gate：新一轮/新的重试机会，允许后续再次进入终局时公告。
+        terminalBlockedAnnounced = false
         if (gate != GuardRestorePolicy.WatchdogGate.ALLOW_RETRY) {
             watchdogGateFailures += 1
             val action = GuardRestorePolicy.watchdogGateAction(gate, watchdogGateFailures)
@@ -252,8 +309,10 @@ class GuardVpnService : VpnService() {
             PersistentLog.append(
                 "WARN",
                 "[guard] watchdog restore rejected: restore-request/token/target mismatch " +
-                    "(enabled=${request?.enabled}, requestGeneration=${request?.generation ?: "none"}, " +
-                    "currentGeneration=${currentGeneration ?: "none"}, target=${request?.targetEngine ?: "active"})",
+                    "(enabled=${request?.enabled}, " +
+                    "requestGeneration=${com.yuybox.app.system.RestoreHandoffPolicy.tokenFingerprintForLog(request?.generation)}, " +
+                    "currentGeneration=${com.yuybox.app.system.RestoreHandoffPolicy.tokenFingerprintForLog(currentGeneration)}, " +
+                    "target=${request?.targetEngine ?: "active"})",
             )
             return false
         }
@@ -362,6 +421,16 @@ class GuardVpnService : VpnService() {
             )
             return
         }
+        // 1.0.16 修正轮：回滚可能发生在 start 命令处理之后、establish 之前；
+        // 已被撤销的 ownership token 绝不允许再建立黑洞 TUN。
+        if (!GuardTakeoverOwnershipPolicy.startAllowed(ownerToken, readRevokedOwners(this))) {
+            PersistentLog.append(
+                "WARN",
+                "[guard] establishGuard refused: ownership token revoked; no guard TUN established",
+            )
+            shutdown()
+            return
+        }
         if (pfd != null) {
             // 已在阻断：重写 ready marker（startAndWait/重试可能刚删除过 marker）。
             writeReadyMarker()
@@ -393,6 +462,16 @@ class GuardVpnService : VpnService() {
             }
             fd = established
             pfd = established
+            // 1.0.16 修正轮：establish 期间可能刚被回滚撤销（token 已进撤销表）：
+            // 立即关掉守卫 TUN，堵死「回滚判定后才迟到建立」。
+            if (!GuardTakeoverOwnershipPolicy.startAllowed(ownerToken, readRevokedOwners(this))) {
+                PersistentLog.append(
+                    "WARN",
+                    "[guard] ownership token revoked while establishing; closing guard TUN immediately",
+                )
+                shutdown()
+                return
+            }
             // 1.0.16 第二轮追加审计：建立期间用户刚好停止代理时，立刻关掉守卫 TUN/标记，绝不留黑洞。
             if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
                 PersistentLog.append(
@@ -496,6 +575,7 @@ class GuardVpnService : VpnService() {
     override fun onRevoke() {
         runCatching { File(filesDir, READY_MARKER).delete() }
         runCatching { File(filesDir, BLOCKING_MARKER).delete() }
+        clearOwnerMarker()
         shutdown()
         super.onRevoke()
     }
@@ -505,6 +585,7 @@ class GuardVpnService : VpnService() {
         runCatching { pfd?.close() }
         pfd = null
         releaseAliveLock()
+        clearOwnerMarker()
         runCatching { File(filesDir, READY_MARKER).delete() }
         runCatching { File(filesDir, BLOCKING_MARKER).delete() }
         runCatching { File(filesDir, BLOCKED_MARKER).delete() }
@@ -517,12 +598,37 @@ class GuardVpnService : VpnService() {
         runCatching { pfd?.close() }
         pfd = null
         releaseAliveLock()
+        clearOwnerMarker()
         runCatching { File(filesDir, READY_MARKER).delete() }
         runCatching { File(filesDir, BLOCKING_MARKER).delete() }
         runCatching { File(filesDir, BLOCKED_MARKER).delete() }
         stopForegroundCompat()
         stopSelf()
     }
+
+    /** 只清理自己的 owner marker；marker 已归别的 token 时绝不覆盖/删除（别的轮次仍在用）。 */
+    private fun clearOwnerMarker() {
+        val owned = ownerToken
+        ownerToken = null
+        runCatching {
+            val file = File(filesDir, OWNER_MARKER)
+            val current = if (file.isFile) file.readText().trim() else null
+            // 无 marker 或 marker 与自己的 token 一致才删除；token 未知（旧路径）清理为保持原行为。
+            if (owned == null || current == null || current == owned) file.delete()
+        }
+    }
+
+    private fun writeOwnerMarker(token: String): Boolean = runCatching {
+        val target = File(filesDir, OWNER_MARKER)
+        val tmp = File(filesDir, OWNER_MARKER + ".tmp")
+        tmp.writeText(token)
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+        target.isFile
+    }.getOrDefault(false)
 
     private fun stopForegroundCompat() {
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
@@ -532,12 +638,17 @@ class GuardVpnService : VpnService() {
         const val ACTION_START = "com.yuybox.app.action.GUARD_START"
         const val ACTION_STOP = "com.yuybox.app.action.GUARD_STOP"
         const val ACTION_STOP_IF_IDLE = "com.yuybox.app.action.GUARD_STOP_IF_IDLE"
+        /** 1.0.16 修正轮：每次守卫接管的 ownership token（只允许回滚自己的守卫）。 */
+        const val EXTRA_OWNER_TOKEN = "com.yuybox.app.extra.GUARD_OWNER_TOKEN"
         const val READY_MARKER = "guard-ready"
         /** 26：TUN 已建立即写（不依赖 ready marker），isBlocking 与实际 TUN 状态一致。 */
         const val BLOCKING_MARKER = "guard-blocking"
         /** 26：marker 写失败的明确 blocked 状态文件（内容为原因）。 */
         const val BLOCKED_MARKER = "guard-blocked"
         private const val ALIVE_LOCK = "guard-alive.lock"
+        private const val OWNER_MARKER = "guard-owner"
+        private const val REVOKED_OWNERS = "guard-owner-revoked"
+        private const val REVOKED_OWNERS_MAX = 64
         private const val CHANNEL_ID = "yuy_guard"
         private const val NOTIFICATION_ID = 0x4755
         private const val TIMEOUT_NOTIFY_MS = EngineSwitchGuardPolicy.GUARD_TIMEOUT_NOTIFY_MS
@@ -649,6 +760,96 @@ class GuardVpnService : VpnService() {
             } catch (_: Throwable) {
                 null
             }
+        }
+
+        /** 1.0.16 修正轮：已被回滚撤销的 ownership token 表（持久化，迟到建立据此拒绝）。 */
+        private fun readRevokedOwners(context: Context): List<String> = runCatching {
+            val file = File(context.filesDir, REVOKED_OWNERS)
+            if (!file.isFile) emptyList() else file.readLines().map { it.trim() }.filter { it.isNotEmpty() }
+        }.getOrDefault(emptyList())
+
+        /** 1.0.16 修正轮：记录回滚撤销的 token；写失败返回 false（调用方必须报告回滚失败）。 */
+        private fun markOwnerRevoked(context: Context, token: String): Boolean = runCatching {
+            val file = File(context.filesDir, REVOKED_OWNERS)
+            val existing = readRevokedOwners(context).filter { it != token }
+            val updated = (existing + token).takeLast(REVOKED_OWNERS_MAX)
+            val tmp = File(context.filesDir, REVOKED_OWNERS + ".tmp")
+            tmp.writeText(updated.joinToString("\n"))
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+            file.isFile
+        }.getOrDefault(false)
+
+        private fun readOwnerToken(context: Context): String? = runCatching {
+            val file = File(context.filesDir, OWNER_MARKER)
+            if (file.isFile) file.readText().trim().takeIf { it.isNotEmpty() } else null
+        }.getOrNull()
+
+        private fun clearOwnerMarkerIfOwned(context: Context, token: String) {
+            runCatching {
+                val file = File(context.filesDir, OWNER_MARKER)
+                if (file.isFile && file.readText().trim() == token) file.delete()
+            }
+        }
+
+        /**
+         * 1.0.16 修正轮：按 ownership token 回滚本次接管启动的守卫。
+         *
+         * - 先把 token 写入持久化撤销表：回滚判定后才到达的同一 token ACTION_START（迟到建立）
+         *   会在 onStartCommand/establishGuard 被拒绝并立即 shutdown，绝不留黑洞；
+         * - 只有当前 owner marker == token 时才调用 stopInternal 停止守卫；此前已存在的守卫/
+         *   别的轮次的守卫（owner 不同或没有 token）绝不被误杀；
+         * - 撤销表写失败或停止未确认都返回 false（不吞），由调用方记 ERROR 并重试/保留 FAILED；
+         * - 撤销表永久保留该 token，已停止的守卫不会被旧的迟到 ACTION_START 复活。
+         */
+        fun rollbackOwnedGuard(
+            context: Context,
+            ownershipToken: String,
+            confirmTimeoutMs: Long = STOP_CONFIRM_TIMEOUT_MS,
+        ): Boolean {
+            val app = context.applicationContext ?: context
+            val revocationRecorded = markOwnerRevoked(app, ownershipToken)
+            if (!revocationRecorded) {
+                PersistentLog.append(
+                    "ERROR",
+                    "[guard] rollback cannot persist owner revocation (token=$ownershipToken); " +
+                        "late start cannot be blocked; still attempting to stop the owned guard, " +
+                        "reporting failure so caller retries",
+                )
+            }
+            val currentOwner = readOwnerToken(app)
+            if (!GuardTakeoverOwnershipPolicy.ownsGuard(ownershipToken, currentOwner)) {
+                // 不是本次接管的守卫：绝不停止它；仅取消同 token 尚未建立 TUN 的启动。
+                cancelStartIfNotBlocking(app, ownerToken = ownershipToken)
+                PersistentLog.append(
+                    "INFO",
+                        "[guard] rollback skipped stopping guard: not owned by this takeover " +
+                        "(token=$ownershipToken currentOwner=${currentOwner ?: "none"}); " +
+                        "revocation marker retained to block late start",
+                )
+                return revocationRecorded
+            }
+            val result = stopInternal(
+                app,
+                "takeover-rollback(token=$ownershipToken)",
+                confirmTimeoutMs = confirmTimeoutMs.coerceAtLeast(0L),
+            )
+            if (result.confirmed) {
+                clearOwnerMarkerIfOwned(app, ownershipToken)
+                // 未成功写入撤销表时仍要返回 false：守卫已停，但迟到 ACTION_START 尚不能保证被拒绝。
+                return revocationRecorded
+            }
+            PersistentLog.append(
+                "ERROR",
+                "[guard] rollback stop not confirmed (token=$ownershipToken): " +
+                    "stopServiceReturned=${result.stopServiceReturned} blocking=${result.guardBlocking} " +
+                    "alive=${result.guardProcessAlive} markersDeleted=${result.markersDeleted}; " +
+                    "revocation marker retained, caller must retry",
+            )
+            return false
         }
 
         /** 26：marker 写失败后的明确 blocked 状态（给 UI/通知重试/停止入口用）。 */
@@ -957,12 +1158,14 @@ class GuardVpnService : VpnService() {
          * 取消尚未接管 TUN 的守卫启动。真正是否停止由 :guard 进程主线程串行判断：
          * 已建立 TUN（pfd != null）会忽略请求并继续阻断，避免检查/停止之间的竞态。
          */
-        fun cancelStartIfNotBlocking(context: Context) {
+        fun cancelStartIfNotBlocking(context: Context, ownerToken: String? = null) {
             val app = context.applicationContext ?: context
             if (isBlocking(app)) return
             runCatching {
                 app.startService(
-                    Intent(app, GuardVpnService::class.java).setAction(ACTION_STOP_IF_IDLE),
+                    Intent(app, GuardVpnService::class.java)
+                        .setAction(ACTION_STOP_IF_IDLE)
+                        .apply { if (ownerToken != null) putExtra(EXTRA_OWNER_TOKEN, ownerToken) },
                 )
             }.onFailure {
                 PersistentLog.append("WARN", "[guard] cancel start request failed: ${it.javaClass.simpleName}")
@@ -974,7 +1177,11 @@ class GuardVpnService : VpnService() {
          * 失败/超时不会触碰旧 VPN；调用方必须根据 false 保持旧连接或保留既有 TUN 阻断，不得直接放行。
          * 主线程调用时绝不 sleep（防 ANR）：只触发启动并立即按当前状态返回，后续守卫接管也仍是 fail-closed。
          */
-        fun startAndWait(context: Context, timeoutMs: Long = 3000L): Boolean {
+        fun startAndWait(
+            context: Context,
+            timeoutMs: Long = 3000L,
+            ownerToken: String? = null,
+        ): Boolean {
             val app = context.applicationContext ?: context
             // 1.0.16 第二轮追加审计：用户已停止代理后，任何失败接管路径都不得再建守卫黑洞。
             if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(app))) {
@@ -984,12 +1191,22 @@ class GuardVpnService : VpnService() {
                 )
                 return false
             }
+            // 1.0.16 修正轮：已被回滚撤销的 token 不得再建守卫（迟到启动堵死）。
+            if (!GuardTakeoverOwnershipPolicy.startAllowed(ownerToken, readRevokedOwners(app))) {
+                PersistentLog.append(
+                    "WARN",
+                    "[guard] startAndWait refused: ownership token revoked (no guard blackhole after rollback)",
+                )
+                return false
+            }
             // 1.0.16 第九轮：只有实测确认阻断才算接管成功（发起启动不算）。
             if (isBlockingConfirmed(app)) return true
             val started = runCatching {
                 ContextCompat.startForegroundService(
                     app,
-                    Intent(app, GuardVpnService::class.java).setAction(ACTION_START),
+                    Intent(app, GuardVpnService::class.java)
+                        .setAction(ACTION_START)
+                        .apply { if (ownerToken != null) putExtra(EXTRA_OWNER_TOKEN, ownerToken) },
                 )
             }.isSuccess
             if (!started) return isBlockingConfirmed(app)
@@ -1018,9 +1235,9 @@ class GuardVpnService : VpnService() {
         fun startAndWaitBounded(
             context: Context,
             timeoutMs: Long = GuardTakeoverPolicy.CONFIRM_TIMEOUT_MS,
+            ownerToken: String? = null,
         ): Boolean {
             val app = context.applicationContext ?: context
-            if (isBlockingConfirmed(app)) return true
             if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(app))) {
                 PersistentLog.append(
                     "WARN",
@@ -1028,9 +1245,18 @@ class GuardVpnService : VpnService() {
                 )
                 return false
             }
+            if (!GuardTakeoverOwnershipPolicy.startAllowed(ownerToken, readRevokedOwners(app))) {
+                PersistentLog.append(
+                    "WARN",
+                    "[guard] startAndWaitBounded refused: ownership token revoked (no guard blackhole after rollback)",
+                )
+                return false
+            }
+            // 已阻断时不得早于撤销检查返回 true，否则已撤销/被拒绝的 token 仍会被门判为接管确认。
+            if (isBlockingConfirmed(app)) return true
             val result = AtomicReference(false)
             val worker = Thread({
-                result.set(startAndWait(app, timeoutMs))
+                result.set(startAndWait(app, timeoutMs, ownerToken))
             }, "yuybox-guard-start-wait")
             worker.isDaemon = true
             worker.start()

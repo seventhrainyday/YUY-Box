@@ -1,5 +1,6 @@
 package com.yuybox.app.system
 
+import com.yuybox.core.config.ConfigRedactor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -574,5 +575,97 @@ class RestoreHandoffPolicyTest {
         assertFalse(RestoreHandoffPolicy.abortOwnsGeneration(current, newer))
         assertTrue("尚未创建 token 的轮次在磁盘为空时拥有", RestoreHandoffPolicy.abortOwnsGeneration(null, null))
         assertFalse(RestoreHandoffPolicy.abortOwnsGeneration(null, current))
+    }
+
+    // ===== 1.0.16 第十四轮：started 终局不可覆盖 / token 脱敏 / 跳板 TTL 对齐 =====
+
+    @Test
+    fun startedTerminalCannotBeOverwrittenByLateTokensOrSameRoundFailure() {
+        val now = 1_000_000L
+        val round = RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "a1b2c3d4")
+        val other = RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "f9e8d7c6")
+        assertTrue(RestoreHandoffPolicy.isStartedTerminal(RestoreHandoffPolicy.STATUS_STARTED))
+        assertFalse(RestoreHandoffPolicy.isStartedTerminal(RestoreHandoffPolicy.failedStatus("x")))
+        assertFalse(
+            "started 是真正终局：同轮 token 的迟到 failed 不得覆盖",
+            RestoreHandoffPolicy.canUpdateRestoreStatus(
+                currentStatus = RestoreHandoffPolicy.STATUS_STARTED,
+                writerGeneration = round,
+                currentGeneration = round,
+            ),
+        )
+        assertFalse(
+            "started 终局：不同/过期 token 不得覆盖",
+            RestoreHandoffPolicy.canUpdateRestoreStatus(
+                currentStatus = RestoreHandoffPolicy.STATUS_STARTED,
+                writerGeneration = other,
+                currentGeneration = round,
+            ),
+        )
+        assertFalse(
+            "started 终局：只允许 not-acked 超时的写法也不得覆盖",
+            RestoreHandoffPolicy.canWriteFailedTerminal(
+                currentStatus = RestoreHandoffPolicy.STATUS_STARTED,
+                writerGeneration = round,
+                currentGeneration = round,
+                onlyIfNotAcked = true,
+            ),
+        )
+        assertNull(
+            "started 终局：超时兜底判定不产出新终局",
+            RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(RestoreHandoffPolicy.STATUS_STARTED, "timeout"),
+        )
+        assertTrue(
+            "非终局的 starting 同轮可继续更新（服务写 started）",
+            RestoreHandoffPolicy.canUpdateRestoreStatus(
+                currentStatus = RestoreHandoffPolicy.STATUS_STARTING,
+                writerGeneration = round,
+                currentGeneration = round,
+            ),
+        )
+        assertFalse(
+            "非本轮 token 不得写 starting/started",
+            RestoreHandoffPolicy.canUpdateRestoreStatus(
+                currentStatus = RestoreHandoffPolicy.STATUS_REQUESTED,
+                writerGeneration = other,
+                currentGeneration = round,
+            ),
+        )
+    }
+
+    @Test
+    fun restoreTokenFingerprintNeverLeaksPlainToken() {
+        val token = RestoreHandoffPolicy.newRestoreTokenWithNonce(1_000_000L, "a1b2c3d4")
+        val fp = RestoreHandoffPolicy.tokenFingerprintForLog(token)
+        assertTrue(fp.startsWith("tok#"))
+        assertFalse("指纹不得包含明文 token", fp.contains(token))
+        assertFalse("指纹不得包含 nonce 明文", fp.contains("a1b2c3d4"))
+        assertEquals("none", RestoreHandoffPolicy.tokenFingerprintForLog(null))
+        assertEquals("none", RestoreHandoffPolicy.tokenFingerprintForLog("  "))
+        assertEquals(
+            "同一令牌被持久日志脱敏后不得再出现",
+            ConfigRedactor.redactText("restartToken=$token status=starting").contains(token),
+            false,
+        )
+    }
+
+    @Test
+    fun trampolineStartTtlIsNotShorterThanReadyBudget() {
+        assertEquals(
+            "跳板启动段 TTL 必须等于旧进程 ready 等待预算（不收窄正常恢复窗口）",
+            RestoreHandoffPolicy.TRAMPOLINE_READY_BUDGET_MS,
+            RestoreHandoffPolicy.TRAMPOLINE_START_TTL_MS,
+        )
+        assertEquals(
+            80,
+            RestoreHandoffPolicy.TRAMPOLINE_READY_WAIT_ATTEMPTS,
+        )
+        assertEquals(
+            4050L,
+            RestoreHandoffPolicy.TRAMPOLINE_READY_BUDGET_MS,
+        )
+        assertTrue(
+            RestoreHandoffPolicy.TRAMPOLINE_START_TTL_MS >= RestoreHandoffPolicy.TRAMPOLINE_READY_BUDGET_MS,
+        )
     }
 }

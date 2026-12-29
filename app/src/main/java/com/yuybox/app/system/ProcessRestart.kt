@@ -9,6 +9,10 @@ import androidx.core.content.ContextCompat
 import com.yuybox.app.MainActivity
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.service.GuardVpnService
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
 
 /**
  * 内核切换时的进程重启跳板：
@@ -32,22 +36,31 @@ object ProcessRestart {
     const val TRAMPOLINE_GENERATION_FILE = "restart-trampoline-generation"
     const val SESSION_GENERATION_FILE = "session-generation"
     const val USER_STOP_MARKER_FILE = "guard-user-stop"
+    /** 1.0.16 第十四轮：restore-status 读-判-写的跨进程锁文件。 */
+    private const val RESTORE_STATUS_LOCK_FILE = "restore-status.lock"
+    /** 同进程内先串行，避免 FileChannel 锁的 OverlappingFileLockException。 */
+    private val restoreStatusLock = Any()
     private const val RESTORE_WAIT_INTERVAL_MS = 100L
     private const val RESTORE_WAIT_ATTEMPTS = 80
     private const val GUARD_WAIT_INTERVAL_MS = 100L
     private const val GUARD_WAIT_ATTEMPTS = 24
     const val TRAMPOLINE_READY_MARKER = "restart-trampoline-ready"
-    private const val TRAMPOLINE_WAIT_INTERVAL_MS = 50L
+    private const val TRAMPOLINE_WAIT_INTERVAL_MS = RestoreHandoffPolicy.TRAMPOLINE_READY_WAIT_INTERVAL_MS
     // :restart 进程可能是冷启动；等待跳板写出 ready marker 的时间放宽到 4 秒，
     // 避免旧进程过早 abort 导致守卫已建立但新进程永不启动。
-    private const val TRAMPOLINE_WAIT_ATTEMPTS = 80
+    private const val TRAMPOLINE_WAIT_ATTEMPTS = RestoreHandoffPolicy.TRAMPOLINE_READY_WAIT_ATTEMPTS
     /** 26：进程重启单飞（同一时刻只允许一轮切核重启在尝试）。 */
     private val restartInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** 1.0.16 第十一轮追加审计：恢复 START 提前返回时用于判断是否正在进程重启交接中。 */
     fun isRestartInFlight(): Boolean = restartInFlight.get()
 
-    fun markAutoConnect(context: Context, enabled: Boolean, targetEngine: String? = null) {
+    fun markAutoConnect(
+        context: Context,
+        enabled: Boolean,
+        targetEngine: String? = null,
+        generation: String? = null,
+    ) {
         val normalizedTarget = targetEngine?.trim().orEmpty()
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
@@ -56,16 +69,20 @@ object ProcessRestart {
             .commit()
         // :restart 跳板与本主进程的 SharedPreferences 缓存互相不可见，恢复参数必须走磁盘文件；
         // prefs 仅保留给新主进程的 MainActivity consumeAutoConnect 兜底使用。
-        writeRestoreRequest(context, enabled, normalizedTarget)
-        writeRestoreStatus(
-            context,
-            if (enabled) {
-                RestoreHandoffPolicy.STATUS_REQUESTED
-            } else {
-                // 1.0.16 第十二轮：未请求恢复/abort 是明确终局 failed，不能写成 started 假成功。
-                RestoreHandoffPolicy.failedStatus("restore-disabled")
-            },
-        )
+        writeRestoreRequest(context, enabled, normalizedTarget, generation)
+        if (enabled) {
+            // 1.0.16 第十四轮：与 beginRestoreRound 同代次，再次进入同轮时只刷新未终局状态，
+            // 不能把本轮已写出的 started/failed 终局重置回 requested。
+            writeRestoreStatus(context, RestoreHandoffPolicy.STATUS_REQUESTED, generation)
+        } else {
+            // 1.0.16 第十四轮：未请求恢复/abort 是明确终局 failed（不能写成 started 假成功）；
+            // 走原子读-判-写，已有终局（含 started）不覆盖。
+            writeFailedTerminalIfNotTerminal(
+                context,
+                RestoreHandoffPolicy.failedStatus("restore-disabled"),
+                generation,
+            )
+        }
     }
 
     fun consumeAutoConnect(context: Context): Boolean {
@@ -103,10 +120,6 @@ object ProcessRestart {
     fun readRestoreRequestText(context: Context): String? =
         runCatching { java.io.File(context.filesDir, RESTORE_REQUEST_FILE).readText() }.getOrNull()
 
-    fun writeRestoreStatus(context: Context, status: String) {
-        writeTextAtomically(context, RESTORE_STATUS_FILE, status)
-    }
-
     fun readRestoreStatus(context: Context): String? =
         runCatching { java.io.File(context.filesDir, RESTORE_STATUS_FILE).readText().trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
 
@@ -114,9 +127,131 @@ object ProcessRestart {
         runCatching { java.io.File(context.filesDir, RESTORE_STATUS_FILE).delete() }
     }
 
+    /** 1.0.16 第十四轮：restore-status 写入结果（终局/旧轮次写入一律被拒绝，不覆盖真终局）。 */
+    enum class RestoreStatusWriteOutcome {
+        WRITTEN,
+        SKIPPED_TERMINAL,
+        SKIPPED_STALE_GENERATION,
+        SKIPPED_NOT_PENDING_ACK,
+        FAILED,
+    }
+
+    /** 同一把锁内完成 restore-status 的读-判-写；跨进程用文件锁，同进程用对象锁串行。 */
+    private inline fun <T> withRestoreStatusLock(app: Context, block: () -> T): T {
+        synchronized(restoreStatusLock) {
+            var channel: FileChannel? = null
+            var lock: FileLock? = null
+            try {
+                val dir = app.filesDir
+                if (!dir.exists()) dir.mkdirs()
+                channel = RandomAccessFile(File(dir, RESTORE_STATUS_LOCK_FILE), "rw").channel
+                lock = channel.lock()
+                return block()
+            } finally {
+                runCatching { lock?.release() }
+                runCatching { channel?.close() }
+            }
+        }
+    }
+
+    /**
+     * 1.0.16 第十四轮：新一轮开始（已生成新 token）。把 generation 与 status=requested 一起写入：
+     * 上一轮的终局属于旧轮次，可以被新轮次明确重置；此后只有新 token 且未终局的更新才被接受。
+     */
+    fun beginRestoreRound(context: Context, generation: String) {
+        val app = context.applicationContext ?: context
+        runCatching {
+            withRestoreStatusLock(app) {
+                writeTrampolineGenerationLocked(app, generation)
+                // 新一轮开始：上一轮终局属于旧代次，明确重置为 requested。
+                writeTextAtomically(app, RESTORE_STATUS_FILE, RestoreHandoffPolicy.STATUS_REQUESTED)
+            }
+        }
+    }
+
+    /**
+     * 1.0.16 第十四轮：受 token 约束的 restore-status 更新。
+     * 终局不可覆盖；只有本轮 token（与磁盘 generation 相等）且当前未终局才写入。
+     */
+    fun writeRestoreStatus(
+        context: Context,
+        status: String,
+        generation: String?,
+    ): RestoreStatusWriteOutcome {
+        val app = context.applicationContext ?: context
+        return runCatching {
+            withRestoreStatusLock(app) {
+                val currentStatus = readRestoreStatus(app)
+                val currentGeneration = readTrampolineGeneration(app)
+                val skip = when {
+                    RestoreHandoffPolicy.isTerminalStatus(currentStatus) ->
+                        RestoreStatusWriteOutcome.SKIPPED_TERMINAL
+                    !RestoreHandoffPolicy.canUpdateRestoreStatus(
+                        currentStatus = currentStatus,
+                        writerGeneration = generation,
+                        currentGeneration = currentGeneration,
+                    ) -> RestoreStatusWriteOutcome.SKIPPED_STALE_GENERATION
+                    else -> null
+                }
+                if (skip != null) skip
+                else {
+                    writeTextAtomically(app, RESTORE_STATUS_FILE, status)
+                    RestoreStatusWriteOutcome.WRITTEN
+                }
+            }
+        }.getOrDefault(RestoreStatusWriteOutcome.FAILED)
+    }
+
+    /**
+     * 1.0.16 第十四轮：写 failed 终局的原子操作（读-判-写同一锁，不共用 .tmp）。
+     * 已有终局不覆盖；旧轮次/不同/过期 token 不覆盖；onlyIfNotAcked 时 starting 也不覆盖。
+     */
+    fun writeFailedTerminalIfNotTerminal(
+        context: Context,
+        terminalStatus: String,
+        generation: String?,
+        onlyIfNotAcked: Boolean = false,
+    ): RestoreStatusWriteOutcome {
+        val app = context.applicationContext ?: context
+        return runCatching {
+            withRestoreStatusLock(app) {
+                val currentStatus = readRestoreStatus(app)
+                val currentGeneration = readTrampolineGeneration(app)
+                when {
+                    !RestoreHandoffPolicy.canWriteFailedTerminal(
+                        currentStatus = currentStatus,
+                        writerGeneration = generation,
+                        currentGeneration = currentGeneration,
+                        onlyIfNotAcked = onlyIfNotAcked,
+                    ) -> when {
+                        RestoreHandoffPolicy.isTerminalStatus(currentStatus) ->
+                            RestoreStatusWriteOutcome.SKIPPED_TERMINAL
+                        !RestoreHandoffPolicy.generationOwnedBy(currentGeneration, generation) ->
+                            RestoreStatusWriteOutcome.SKIPPED_STALE_GENERATION
+                        onlyIfNotAcked && currentStatus != null &&
+                            currentStatus != RestoreHandoffPolicy.STATUS_REQUESTED ->
+                            RestoreStatusWriteOutcome.SKIPPED_NOT_PENDING_ACK
+                        else -> RestoreStatusWriteOutcome.SKIPPED_STALE_GENERATION
+                    }
+                    else -> {
+                        writeTextAtomically(app, RESTORE_STATUS_FILE, terminalStatus)
+                        RestoreStatusWriteOutcome.WRITTEN
+                    }
+                }
+            }
+        }.getOrDefault(RestoreStatusWriteOutcome.FAILED)
+    }
+
     /** 每次切核写一个新的跳板令牌；跳板实例据此判断自己是否已被更新的重启取代。 */
     fun writeTrampolineGeneration(context: Context, generation: String) {
-        writeTextAtomically(context, TRAMPOLINE_GENERATION_FILE, generation)
+        // 1.0.16 第十四轮：generation 与 restore-status 的读-判-写共用同一把锁，
+        // 避免 generation 切换与状态判定交错（判定看到的不是当前轮次）。
+        val app = context.applicationContext ?: context
+        runCatching { withRestoreStatusLock(app) { writeTrampolineGenerationLocked(app, generation) } }
+    }
+
+    private fun writeTrampolineGenerationLocked(app: Context, generation: String) {
+        writeTextAtomically(app, TRAMPOLINE_GENERATION_FILE, generation)
     }
 
     fun readTrampolineGeneration(context: Context): String? =
@@ -189,7 +324,12 @@ object ProcessRestart {
         writeUserStopMarker(app)
         // 1.0.16 第十三轮：先写 failed 终局，再清 restore-request enabled / 失效 generation，
         // 顺序颠倒会让终局被后续清理覆盖或丢失。
-        writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"))
+        // 1.0.16 第十四轮：终局受 token 约束，started 真终局绝不被用户停止覆盖；只更新仍属当前轮的未终局状态。
+        writeRestoreStatus(
+            app,
+            RestoreHandoffPolicy.failedStatus("user-stop"),
+            readTrampolineGeneration(app),
+        )
         val target = peekTargetEngine(app)
         val aborted = GuardRestorePolicy.abortedGeneration(readTrampolineGeneration(app))
         writeTrampolineGeneration(app, aborted)
@@ -244,12 +384,10 @@ object ProcessRestart {
             runCatching { onFailure?.invoke("切内核重启已在进行中，已忽略重复请求") }
             return
         }
-        // 1.0.16 第十三轮：记录本轮入口时的 generation 归属；abort 只能写/清仍属于本轮的标志，
-        // 防止旧轮次 abort 覆盖新轮次的终局或恢复请求。
-        val roundGeneration = readTrampolineGeneration(app)
-        // 新一轮重启开始即置为 requested（非终局）：本轮 abort 才能写自己的 failed，
-        // 不会被上一轮遗留的 started 终局挡住；真正终局由跳板/服务/abort 写入。
-        writeRestoreStatus(app, RestoreHandoffPolicy.STATUS_REQUESTED)
+        // 1.0.16 第十四轮：新一轮重启入口就生成唯一 token，并在同一把锁内把 generation + status=requested
+        // 一起写入。上一轮终局属于旧代次，可被新轮次明确重置；此后所有更新都必须带同一轮 token 且未终局。
+        val roundGeneration = RestoreHandoffPolicy.newRestoreToken()
+        beginRestoreRound(app, roundGeneration)
         PersistentLog.append(
             "INFO",
             "[ENGINE] process restart requested for engine switch (wasConnected=$wasConnected, vpnMode=$vpnMode); old process will exit",
@@ -265,14 +403,14 @@ object ProcessRestart {
             runCatching { GuardVpnService.stopForProxyModeSwitch(app) }
         }
         if (!wasConnected || !vpnMode) {
-            markAutoConnect(app, wasConnected, targetEngine)
+            markAutoConnect(app, wasConnected, targetEngine, roundGeneration)
             launchTrampolineAndKill(app, guardActive = false, onFailure = onFailure, roundGeneration = roundGeneration)
             return
         }
         // 守卫已经接管（含上一次失败留下的阻断）：不要再重启服务/删除 marker，直接走文件锁握手。
         if (GuardVpnService.isBlocking(app)) {
             PersistentLog.append("INFO", "[ENGINE] guard VPN already blocking; proceeding with process restart")
-            markAutoConnect(app, true, targetEngine)
+            markAutoConnect(app, true, targetEngine, roundGeneration)
             launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
             return
         }
@@ -306,7 +444,7 @@ object ProcessRestart {
         attempt: Int,
         targetEngine: String?,
         onFailure: ((String) -> Unit)?,
-        roundGeneration: String?,
+        roundGeneration: String,
     ) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
@@ -324,7 +462,7 @@ object ProcessRestart {
             // 残留 marker 会把「没有 VPN」误判为「守卫已阻断」，随后杀旧进程就会造成直连。
             if (GuardVpnService.isBlocking(app)) {
                 PersistentLog.append("INFO", "[ENGINE] guard VPN ready; proceeding with process restart")
-                markAutoConnect(app, true, targetEngine)
+                markAutoConnect(app, true, targetEngine, roundGeneration)
                 launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
             } else if (attempt < GUARD_WAIT_ATTEMPTS) {
                 waitGuardReady(app, attempt + 1, targetEngine, onFailure, roundGeneration)
@@ -332,7 +470,7 @@ object ProcessRestart {
                 // 超时最后一刻再确认一次：守卫可能恰好在超时瞬间接管，此时必须继续重启而不是取消。
                 if (GuardVpnService.isBlocking(app)) {
                     PersistentLog.append("INFO", "[ENGINE] guard VPN became ready at timeout; proceeding with process restart")
-                    markAutoConnect(app, true, targetEngine)
+                    markAutoConnect(app, true, targetEngine, roundGeneration)
                     launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
                 } else {
                     abortRestart(
@@ -370,15 +508,19 @@ object ProcessRestart {
         if (!ownsRound) {
             PersistentLog.append(
                 "WARN",
-                "[ENGINE] abort cleanup skipped: round generation=${roundGeneration ?: "none"} is no longer current " +
-                    "(${currentGeneration ?: "none"}); newer round owns restore terminal/request",
+                "[ENGINE] abort cleanup skipped: round generation=" +
+                    "${RestoreHandoffPolicy.tokenFingerprintForLog(roundGeneration)} is no longer current " +
+                    "(${RestoreHandoffPolicy.tokenFingerprintForLog(currentGeneration)}); " +
+                    "newer round owns restore terminal/request",
             )
         }
         if (RestoreHandoffPolicy.AbortCleanupStep.WRITE_TERMINAL in steps) {
             // 1.0.16 第十二/十三轮：abort 必须留下明确 failed 终局，且只在尚无终局时写，绝不覆盖真终局。
+            // 1.0.16 第十四轮：经 token 约束的原子写，旧轮次/终局一律不覆盖。
             writeRestoreStatus(
                 app,
                 RestoreHandoffPolicy.failedStatus(if (hasUserStopMarker(app)) "user-stop" else "restart-aborted"),
+                roundGeneration,
             )
         }
         if (RestoreHandoffPolicy.AbortCleanupStep.CLEAR_RESTORE_REQUEST in steps ||
@@ -429,7 +571,7 @@ object ProcessRestart {
         app: Context,
         guardActive: Boolean,
         onFailure: ((String) -> Unit)?,
-        roundGeneration: String?,
+        roundGeneration: String,
     ) {
         // 用文件锁做旧进程退出握手，跳板只有在锁释放（旧进程真正死亡）后才启动新进程。
         if (!RestartExitLock.hold(app)) {
@@ -457,17 +599,17 @@ object ProcessRestart {
             RestartExitLock.release()
             return
         }
-        // 每轮切核唯一令牌：防止上一轮残留/被系统复用的跳板实例抢跑本轮恢复。
+        // 每轮切核唯一令牌（已在 restartForEngineSwitch 入口生成并写入 generation/status）；
         // 1.0.16 第十三轮：令牌带随机部分与 TTL，过期令牌不被跳板/看门狗/服务接受。
-        val generation = RestoreHandoffPolicy.newRestoreToken()
-        writeTrampolineGeneration(app, generation)
+        val generation = roundGeneration
         val restoreAfterSwitch = peekAutoConnect(app)
         val targetEngine = peekTargetEngine(app)
         // 26：把本轮 generation 写进 restore-request，守卫看门狗重试前校验 generation/target。
         writeRestoreRequest(app, restoreAfterSwitch, targetEngine, generation)
         PersistentLog.append(
             "INFO",
-            "[ENGINE] launching restart trampoline restore=$restoreAfterSwitch target=${targetEngine ?: "active"} generation=$generation",
+            "[ENGINE] launching restart trampoline restore=$restoreAfterSwitch target=${targetEngine ?: "active"} " +
+                "generation=${RestoreHandoffPolicy.tokenFingerprintForLog(generation)}",
         )
         val launchRestart = runCatching {
             app.startActivity(
@@ -517,7 +659,7 @@ object ProcessRestart {
         oldPid: Int,
         guardActive: Boolean,
         onFailure: ((String) -> Unit)?,
-        roundGeneration: String?,
+        roundGeneration: String,
     ) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
@@ -577,7 +719,7 @@ object ProcessRestart {
                 "WARN",
                 "[ENGINE] auto-restore blocked by user-stop marker; abort restore (no resurrection)",
             )
-            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"))
+            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"), generation)
             return false
         }
         // 26：跳板恢复启动前做最后一次 generation 校验，旧请求/被更新重启取代/令牌过期时必须放弃。
@@ -588,12 +730,18 @@ object ProcessRestart {
         if (generationFailure != null) {
             PersistentLog.append(
                 "WARN",
-                "[ENGINE] auto-restore generation check failed: incoming=${generation.orEmpty().ifBlank { "legacy" }} current=${readTrampolineGeneration(app) ?: "none"}; abort restore",
+                "[ENGINE] auto-restore generation check failed: " +
+                    "incoming=${RestoreHandoffPolicy.tokenFingerprintForLog(generation)} " +
+                    "current=${RestoreHandoffPolicy.tokenFingerprintForLog(readTrampolineGeneration(app))}; abort restore",
             )
             // 1.0.16 第十三轮：过期/无效令牌写明确 failed 终局，不覆盖已有终局。
+            // 1.0.16 第十四轮：原子读-判-写，旧轮次/终局一律不覆盖。
             if (RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), generation)) {
-                RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(readRestoreStatus(app), generationFailure)
-                    ?.let { writeRestoreStatus(app, it) }
+                writeFailedTerminalIfNotTerminal(
+                    app,
+                    RestoreHandoffPolicy.failedStatus(generationFailure),
+                    generation,
+                )
             }
             return false
         }
@@ -611,7 +759,7 @@ object ProcessRestart {
                 "ERROR",
                 "[ENGINE] auto-restore startForegroundService failed: ${started.exceptionOrNull()?.javaClass?.simpleName}: ${started.exceptionOrNull()?.message}",
             )
-            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("service-start-failed"))
+            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("service-start-failed"), generation)
             return false
         } else {
             PersistentLog.append(

@@ -21,6 +21,18 @@ object RestoreHandoffPolicy {
     /** 跳板等待服务 ack 的总预算；超过后立即拉起 MainActivity 兜底（1.0.12 从 5s 缩到 500ms）。 */
     const val SERVICE_ACK_TIMEOUT_MS = 500L
 
+    /**
+     * 1.0.16 第十四轮：跳板启动段 TTL 与旧进程等待 ready marker 的预算对齐。
+     * 旧进程每 50ms 轮询一次、最多 80 次（含最后一次超时复查，共 81 次回调 ≈ 4050ms）；
+     * 跳板 TTL 必须不短于该预算，否则冷启动稍慢的正常恢复会被跳板先写 failed 终局判超时。
+     */
+    const val TRAMPOLINE_READY_WAIT_INTERVAL_MS = 50L
+    const val TRAMPOLINE_READY_WAIT_ATTEMPTS = 80
+    const val TRAMPOLINE_READY_BUDGET_MS =
+        (TRAMPOLINE_READY_WAIT_ATTEMPTS + 1) * TRAMPOLINE_READY_WAIT_INTERVAL_MS
+    /** 跳板启动段（onCreate/onNewIntent → onResume）TTL，与 ready 等待预算一致，不收窄正常恢复窗口。 */
+    const val TRAMPOLINE_START_TTL_MS = TRAMPOLINE_READY_BUDGET_MS
+
     /** 跨进程恢复请求（由旧进程主进程写入，:restart 跳板每次从文件重新读取）。 */
     data class RestoreRequest(
         val enabled: Boolean,
@@ -36,6 +48,10 @@ object RestoreHandoffPolicy {
 
     fun isTerminalStatus(status: String?): Boolean =
         status == STATUS_STARTED || isFailedStatus(status)
+
+    /** 1.0.16 第十四轮：started 是真正终局（已恢复成功），任何迟到写入都不得覆盖成 failed/starting。 */
+    fun isStartedTerminal(status: String?): Boolean =
+        status == STATUS_STARTED
 
     fun isFailedStatus(status: String?): Boolean = status?.startsWith(STATUS_FAILED) == true
 
@@ -100,6 +116,20 @@ object RestoreHandoffPolicy {
 
     fun randomTokenNonce(): String =
         java.util.UUID.randomUUID().toString().replace("-", "")
+
+    /**
+     * 1.0.16 第十四轮：日志/通知/导出里展示令牌时只允许指纹，绝不输出明文 restore token。
+     * 令牌认证仍需要明文持久化到文件（restore-request / trampoline generation），但不进日志。
+     */
+    fun tokenFingerprintForLog(token: String?): String {
+        val raw = token?.trim().orEmpty()
+        if (raw.isEmpty()) return "none"
+        return runCatching {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(raw.toByteArray(Charsets.UTF_8))
+            "tok#" + digest.take(4).joinToString("") { "%02x".format(it) }
+        }.getOrDefault("tok#redacted")
+    }
 
     fun parseRestoreToken(token: String?): RestoreToken? {
         val raw = token?.trim().orEmpty()
@@ -187,6 +217,38 @@ object RestoreHandoffPolicy {
      */
     fun timeoutTerminalIfNotTerminal(status: String?, reason: String): String? =
         if (isTerminalStatus(status)) null else failedStatus(reason)
+
+    /**
+     * 1.0.16 第十四轮：restore-status 更新判定（调用方在锁内读-判-写）。
+     * - 终局（started/failed）不可覆盖：迟到令牌（不同/过期 token、旧轮次）或同轮迟到的
+     *   failed/starting 都不得把 started 改写；
+     * - 未终局时只有本轮 token 与磁盘当前 generation 完全一致（同一轮）才允许更新。
+     */
+    fun canUpdateRestoreStatus(
+        currentStatus: String?,
+        writerGeneration: String?,
+        currentGeneration: String?,
+    ): Boolean {
+        if (isStartedTerminal(currentStatus)) return false
+        if (isTerminalStatus(currentStatus)) return false
+        return generationOwnedBy(currentGeneration, writerGeneration)
+    }
+
+    /**
+     * 1.0.16 第十四轮：写 failed 终局的判定（与 [canUpdateRestoreStatus] 同一规则）。
+     * onlyIfNotAcked=true 时仅允许覆盖 null/requested（服务尚未 ack）；starting 已被服务接管，
+     * 等待 ack 超时不得把它写成 failed。
+     */
+    fun canWriteFailedTerminal(
+        currentStatus: String?,
+        writerGeneration: String?,
+        currentGeneration: String?,
+        onlyIfNotAcked: Boolean = false,
+    ): Boolean {
+        if (!canUpdateRestoreStatus(currentStatus, writerGeneration, currentGeneration)) return false
+        if (onlyIfNotAcked && currentStatus != null && currentStatus != STATUS_REQUESTED) return false
+        return true
+    }
 
     enum class AbortCleanupStep {
         WRITE_TERMINAL,

@@ -1,0 +1,53 @@
+CLEAN_HEAD=0522f6f21419c1ea51a7431e567f173e52aefe3d
+CLEAN_STATUS_BEFORE=0
+CLEAN_STATUS_SETUP=0
+> Task :app:mergeReleaseComposeMapping
+> Task :app:compileReleaseArtProfile
+> Task :app:generateReleaseAssets UP-TO-DATE
+> Task :app:mergeReleaseAssets
+> Task :app:compressReleaseAssets
+> Task :app:generateReleaseLintVitalReportModel
+> Task :app:lintVitalAnalyzeRelease
+> Task :app:lintVitalReportRelease
+> Task :app:lintVitalRelease
+> Task :app:convertShrunkResourcesToBinaryRelease
+> Task :app:optimizeReleaseResources
+> Task :app:collectReleaseDependencies
+> Task :app:sdkReleaseDependencyData
+> Task :app:validateSigningRelease
+> Task :app:writeReleaseAppMetadata
+> Task :app:writeReleaseSigningConfigVersions
+> Task :app:packageRelease
+> Task :app:createReleaseApkListingFileRedirect
+> Task :app:assembleRelease
+
+[Incubating] Problems report is available at: file:///workspace/clean1016/build/reports/problems/problems-report.html
+
+BUILD SUCCESSFUL in 1h 4m 14s
+105 actionable tasks: 105 executed
+Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.7.0/userguide/configuration_cache_enabling.html
+GRADLE_EXIT=0
+core-link: tests=105 failures=0 errors=0 skipped=0
+core-config: tests=319 failures=0 errors=0 skipped=1
+core-backup: tests=50 failures=0 errors=0 skipped=0
+app: tests=668 failures=0 errors=0 skipped=0
+-rw-r--r-- 1 root root 57094353 Dec 28 22:24 app/build/outputs/apk/release/app-arm64-v8a-release.apk
+-rw-r--r-- 1 root root 57920627 Dec 28 22:22 app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+-rw-r--r-- 1 root root 61072394 Dec 28 22:22 app/build/outputs/apk/release/app-x86_64-release.apk
+5e8df724ac43d47989082393825ed61ad15d7aa68d10ba87d1b0e7750beecb0e  app/build/outputs/apk/release/app-arm64-v8a-release.apk
+56b2ffd57b94392a4a3a6e040a821440f41c7f60662fef5ae2ef21ebc9d1c3d9  app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+35bed08d9c24a6310980be3cc0289d752274ac13850c3d5b93290aa45cdabd0d  app/build/outputs/apk/release/app-x86_64-release.apk
+  public static final int VERSION_CODE = 10016;
+  public static final String VERSION_NAME = "1.0.16";
+Verifies
+Verified using v2 scheme (APK Signature Scheme v2): true
+V2 Signer: certificate SHA-256 digest: 64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0
+V2 Signer: public key SHA-256 digest: 38ff9b05ce46de5411094aa38e2ad615caf63ba7ada57529325f0426153ffe0c
+PASS xray file=/workspace/clean1016/core-config/src/test/resources/golden/xray/fakeip-dns.json sha256=f64253b68cae728d9aa35a1ee0e39cb579e290601e2baa8ebedcd04c7cb41e72
+PASS xray file=/workspace/clean1016/core-config/src/test/resources/golden/xray/xhttp-vless-encryption.json sha256=a9ecc569a4f21b529c604ffb4dc68423c9521f99de05661fb22bd292f8a691de
+
+SUMMARY pass=13 fail=1 skip=0 version_mismatch=0 require_all=0 require_pinned=0
+report: /tmp/golden-validate-1016.txt
+evidence-redaction: OK
+CLEAN_STATUS_AFTER=0
+DONE_MARKER

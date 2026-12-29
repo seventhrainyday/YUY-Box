@@ -33,6 +33,13 @@ object GuardRestorePolicy {
         "watchdog-gate:" + gate.name.lowercase()
 
     /**
+     * 1.0.16 第十四轮：看门狗 SKIP_TERMINAL 的公告去重。
+     * 首次（false）必须写 blockedReason + 发用户可见通知；之后（true）不重复写/不重复通知，
+     * 避免终局后守卫仍阻断却成为无声黑洞，也避免看门狗重复刷屏。
+     */
+    fun shouldAnnounceTerminalBlocked(alreadyAnnounced: Boolean): Boolean = !alreadyAnnounced
+
+    /**
      * gate 不通过时的重排策略：
      * - 用户主动停止：立即停止自动重排（绝不复活连接），保持阻断并通知用户；
      * - 其它不匹配（禁用/代次/目标）：最多重排 [WATCHDOG_GATE_MAX_RESCHEDULES] 次，之后放弃自动重排，

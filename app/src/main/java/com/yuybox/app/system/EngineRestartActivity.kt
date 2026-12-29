@@ -88,11 +88,13 @@ class EngineRestartActivity : Activity() {
                 val request = resolveRequest()
                 if (request?.enabled == true) {
                     val status = ProcessRestart.readRestoreStatus(this)
-                    if (!RestoreHandoffPolicy.isTerminalStatus(status)) {
-                        ProcessRestart.writeRestoreStatus(
-                            this,
-                            RestoreHandoffPolicy.failedStatus("trampoline-destroyed"),
-                        )
+                    // 1.0.16 第十四轮：原子读-判-写（同一锁内校验终局/轮次 token），不再读后再写。
+                    val outcome = ProcessRestart.writeFailedTerminalIfNotTerminal(
+                        this,
+                        RestoreHandoffPolicy.failedStatus("trampoline-destroyed"),
+                        token,
+                    )
+                    if (outcome == ProcessRestart.RestoreStatusWriteOutcome.WRITTEN) {
                         PersistentLog.append(
                             "WARN",
                             "[ENGINE] restart trampoline destroyed before restore terminal " +
@@ -132,18 +134,26 @@ class EngineRestartActivity : Activity() {
         val token = requestToken.ifBlank {
             intent?.getStringExtra(ProcessRestart.EXTRA_RESTART_GENERATION).orEmpty()
         }
-        if (!RestoreHandoffPolicy.generationOwnedBy(ProcessRestart.readTrampolineGeneration(this), token)) {
-            return
-        }
         val status = ProcessRestart.readRestoreStatus(this)
-        // 等待 ack 超时兜底：若服务已在复查瞬间写出 starting/started/failed，绝不覆盖其终局/ack。
-        if (onlyIfNotAcked && status != null && status != RestoreHandoffPolicy.STATUS_REQUESTED) return
-        val terminal = RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(status, reason) ?: return
-        ProcessRestart.writeRestoreStatus(this, terminal)
-        PersistentLog.append(
-            "WARN",
-            "[ENGINE] restart trampoline wrote failed terminal ($reason) status=${status ?: "none"}",
+        // 1.0.16 第十四轮：读-判-写同一把锁内完成（token 归属 + 终局不可覆盖 + onlyIfNotAcked）。
+        val outcome = ProcessRestart.writeFailedTerminalIfNotTerminal(
+            this,
+            RestoreHandoffPolicy.failedStatus(reason),
+            token,
+            onlyIfNotAcked = onlyIfNotAcked,
         )
+        if (outcome == ProcessRestart.RestoreStatusWriteOutcome.WRITTEN) {
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] restart trampoline wrote failed terminal ($reason) status=${status ?: "none"}",
+            )
+        } else {
+            PersistentLog.append(
+                "INFO",
+                "[ENGINE] restart trampoline skipped failed terminal ($reason) outcome=$outcome " +
+                    "status=${status ?: "none"} token=${RestoreHandoffPolicy.tokenFingerprintForLog(token)}",
+            )
+        }
     }
 
     private fun handleRestartIntent(intent: Intent?, via: String) {
@@ -166,7 +176,9 @@ class EngineRestartActivity : Activity() {
             PersistentLog.append(
                 "WARN",
                 "[ENGINE] restart trampoline rejected request ($via): reason=$generationFailure " +
-                    "generation=${incoming.ifBlank { "legacy" }} current=${currentGeneration ?: "none"}; exiting without restore/handoff",
+                    "generation=${RestoreHandoffPolicy.tokenFingerprintForLog(incoming)} " +
+                    "current=${RestoreHandoffPolicy.tokenFingerprintForLog(currentGeneration)}; " +
+                    "exiting without restore/handoff",
             )
             finish()
             return
@@ -178,7 +190,7 @@ class EngineRestartActivity : Activity() {
         ) {
             // 1.0.16 追加审计：用户已停止代理时跳板不得写 ready marker / 发 ACTION_START / 拉 UI 复活连接。
             requestValid = false
-            ProcessRestart.writeRestoreStatus(this, RestoreHandoffPolicy.failedStatus("user-stop"))
+            ProcessRestart.writeRestoreStatus(this, RestoreHandoffPolicy.failedStatus("user-stop"), requestToken)
             PersistentLog.append(
                 "WARN",
                 "[ENGINE] restart trampoline aborted by user-stop marker ($via); exiting without restore",
@@ -197,7 +209,9 @@ class EngineRestartActivity : Activity() {
         val request = resolveRequest()
         PersistentLog.append(
             "INFO",
-            "[ENGINE] restart trampoline $via pid=${android.os.Process.myPid()} restore=${request?.enabled == true} target=${request?.targetEngine ?: "active"} extraRestore=$extraRestore generation=${incoming.ifBlank { "legacy" }}",
+            "[ENGINE] restart trampoline $via pid=${android.os.Process.myPid()} " +
+                "restore=${request?.enabled == true} target=${request?.targetEngine ?: "active"} " +
+                "extraRestore=$extraRestore generation=${RestoreHandoffPolicy.tokenFingerprintForLog(incoming)}",
         )
         if (resumed) {
             // 复用实例走 onNewIntent 时也必须重写 marker，因为旧进程在启动跳板前已删除 marker。
@@ -241,7 +255,8 @@ class EngineRestartActivity : Activity() {
         requestReceivedAt = System.currentTimeMillis()
         PersistentLog.append(
             "INFO",
-            "[ENGINE] restart trampoline foreground resumed ($trigger); waiting for old process exit generation=${requestToken.ifBlank { "legacy" }}",
+            "[ENGINE] restart trampoline foreground resumed ($trigger); waiting for old process exit " +
+                "generation=${RestoreHandoffPolicy.tokenFingerprintForLog(requestToken)}",
         )
         waitOldProcessThenLaunch(attempt = 0)
     }
@@ -324,7 +339,24 @@ class EngineRestartActivity : Activity() {
                 }
                 // 旧主进程已死亡。跳板现在是前台可见 Activity：先由这里启动前台服务恢复连接，
                 // 不依赖 MainActivity 能否被后台拉起；服务会按 active 配置启动目标内核并在成功后替换守卫。
-                ProcessRestart.writeRestoreStatus(this, RestoreHandoffPolicy.STATUS_REQUESTED)
+                // 1.0.16 第十四轮：同轮 token 且未终局才允许把状态置回 requested（终局不可被迟到跳板覆盖）。
+                val prepare = ProcessRestart.writeRestoreStatus(
+                    this,
+                    RestoreHandoffPolicy.STATUS_REQUESTED,
+                    requestToken,
+                )
+                if (prepare == ProcessRestart.RestoreStatusWriteOutcome.SKIPPED_TERMINAL ||
+                    prepare == ProcessRestart.RestoreStatusWriteOutcome.SKIPPED_STALE_GENERATION ||
+                    prepare == ProcessRestart.RestoreStatusWriteOutcome.FAILED
+                ) {
+                    PersistentLog.append(
+                        "WARN",
+                        "[ENGINE] trampoline restore skipped before ACTION_START: status write=$prepare " +
+                            "(terminal already written / newer round owns restore / status file write failed)",
+                    )
+                    launchMainActivity()
+                    return@postDelayed
+                }
                 PersistentLog.append(
                     "INFO",
                     "[ENGINE] trampoline starting YuyVpnService ACTION_START target=${request?.targetEngine ?: "active"} (activity resumed)",
@@ -428,9 +460,9 @@ class EngineRestartActivity : Activity() {
         // 50ms 轮询、总预算 500ms（10 次回调：attempt 0..9，第 10 次在 500ms 处兜底）：
         // 服务一写出 starting/started/failed 就立刻拉起 UI，不再等旧版 5 秒。
         private const val RESTORE_WAIT_INTERVAL_MS = 50L
-        // 1.0.16 第十三轮：跳板启动段（onCreate/onNewIntent → onResume）TTL。
-        // 必须短于旧进程等待 ready marker 的 4 秒预算，超时由跳板自己写 failed 终局。
-        private const val TRAMPOLINE_START_TTL_MS = 3_000L
+        // 1.0.16 第十四轮：跳板启动段 TTL 与旧进程等待 ready marker 的预算一致（4.05s），
+        // 绝不比 ready 预算短，避免冷启动稍慢的正常恢复被跳板提前判超时。
+        private const val TRAMPOLINE_START_TTL_MS = RestoreHandoffPolicy.TRAMPOLINE_START_TTL_MS
         private val MAX_RESTORE_WAIT_ATTEMPTS =
             (RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS / RESTORE_WAIT_INTERVAL_MS).toInt() - 1
         private const val OLD_PROCESS_WAIT_INTERVAL_MS = 100L

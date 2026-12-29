@@ -29,6 +29,8 @@ object ConfigRedactor {
         "peerpublickey", "authstr", "pluginopts", "accesstoken", "refreshtoken", "sessionid",
         // 1.0.16 第六轮追加审计：authToken / clientSecret / passphrase 等键（含 camelCase）。
         "authtoken", "clientsecret", "passphrase", "pass_phrase", "clientpassphrase",
+        // 1.0.16 第十四轮：切内核恢复令牌（restartToken / restoreToken）不得进预览/导出。
+        "restarttoken", "restoretoken",
     )
     private val SENSITIVE_HEADER_KEYS = setOf(
         "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "authentication",
@@ -48,7 +50,9 @@ object ConfigRedactor {
      */
     private fun isSensitiveKey(lower: String): Boolean =
         lower in SENSITIVE_KEYS ||
-            SENSITIVE_KEYS.any { key -> lower.endsWith("_$key") || lower.endsWith("-$key") }
+            SENSITIVE_KEYS.any { key -> lower.endsWith("_$key") || lower.endsWith("-$key") } ||
+            // 1.0.16 第十四轮：camelCase 前缀（restartToken / restoreToken / pendingRestartToken 等）也要认。
+            lower.endsWith("token")
 
     fun redactJson(json: String): String {
         val root = try {
@@ -135,6 +139,7 @@ object ConfigRedactor {
             "pre[-_]?shared[-_]?key|peer[-_]?public[-_]?key|public[-_]?key|" +
             "access[-_]?token|refresh[-_]?token|auth[-_]?str|authorization|proxy-authorization|" +
             "auth[-_]?token|client[-_]?secret|client[-_]?passphrase|pass[-_]?phrase|" +
+            "restart[-_]?token|restore[-_]?token|pending[-_]?restart[-_]?token|" +
             "set-cookie|cookie|plugin[-_]?opts|session[-_]?id|session|api[-_]?key|apikey|" +
             "uuid|token|secret|auth|key)"
     /** 单个敏感键名（用于判断值之后是否又开始了一个新的键值参数）。 */
@@ -150,6 +155,11 @@ object ConfigRedactor {
     )
     private val COOKIE_HEADER_REGEX = Regex(
         """(?i)\b(cookie|set-cookie)[ \t]*([:=])[ \t]*("[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)""",
+    )
+    // 1.0.16 第十四轮：切内核恢复令牌（v2:<issuedAt>:<expiresAt>:<nonce>）出现在任何位置/键名下
+    // （如日志里的 `incoming=...` / `recorded=...`）都必须打码，绝不依赖键名识别。
+    private val RESTORE_TOKEN_VALUE_REGEX = Regex(
+        """v2:\d{1,19}:\d{1,19}:[0-9a-fA-F]{8,64}""",
     )
 
     private fun maskHeaderValue(raw: String): String =
@@ -305,6 +315,7 @@ object ConfigRedactor {
         out = redactParamKv(out)
         out = BARE_KEY_REGEX.replace(out) { m -> m.value.replace(m.groupValues[1], "***") }
         out = LONG_BLOB_REGEX.replace(out, "[REDACTED-BLOB]")
+        out = RESTORE_TOKEN_VALUE_REGEX.replace(out, "[REDACTED-TOKEN]")
         return out
     }
 
@@ -316,7 +327,13 @@ object ConfigRedactor {
     private fun redactParamKv(text: String): String {
         val sb = StringBuilder()
         var cursor = 0
+        var guard = 0
         while (true) {
+            guard += 1
+            if (guard > 10_000) {
+                sb.append(text, cursor, text.length)
+                break
+            }
             val match = PARAM_KV_REGEX.find(text, cursor) ?: break
             val key = match.groupValues[1]
             val isEquals = match.groupValues[2].isNotEmpty()
@@ -327,6 +344,7 @@ object ConfigRedactor {
                 (value.startsWith("'") && value.endsWith("'"))
             var end = valueGroup.range.last + 1
             if (!quoted) end = extendMultiWordValue(text, end)
+            if (end <= match.range.first) end = valueGroup.range.last + 1
             val quote = if (quoted) value.substring(0, 1) else ""
             sb.append(text, cursor, match.range.first)
             sb.append(key).append(sep).append(quote).append("***").append(quote)

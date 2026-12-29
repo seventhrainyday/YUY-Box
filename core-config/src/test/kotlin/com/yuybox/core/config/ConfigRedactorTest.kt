@@ -693,4 +693,57 @@ class ConfigRedactorTest {
         assertFalse("多词口令后的普通文本与口令一起被打码（不漏凭据）: $plainOut", plainOut.contains("phrase"))
         assertTrue("敏感键名仍保留可读: $plainOut", plainOut.contains("password: ***"))
     }
+
+    // ===== 1.0.16 第十四轮：restore token 不得进持久日志/导出 =====
+
+    @Test
+    fun redactTextMasksRestartAndRestoreTokenValuesInEveryShape() {
+        val uuid = "0123456789abcdef0123456789abcdef"
+        val token1 = "v2:1000000:1060000:$uuid"
+        val token2 = "v2:2000000:2060000:fedcba9876543210"
+        val token3 = "v2:3000000:3060000:0a1b2c3d4e5f6071"
+        val token4 = "v2:4000000:4060000:9988776655443322"
+        val text = listOf(
+            "INFO auto-restore ACTION_START received target=xray generation=1764 restartToken=$token1",
+            "WARN restart-token: $token2",
+            "INFO restoreToken=\"$token3\" status=starting",
+            "INFO pendingRestartToken=$token4 tail=visible",
+            "INFO incoming=$token1 recorded=none request=none",
+        ).joinToString("\n")
+        val out = ConfigRedactor.redactText(text)
+        listOf(token1, token2, token3, token4, uuid).forEach {
+            assertFalse("restore token 明文不得漏出（$it）: $out", out.contains(it))
+        }
+        assertTrue("应保留键名并打码值: $out", out.contains("restartToken=***"))
+        assertTrue("冒号形态也要打码: $out", out.contains("restart-token: ***"))
+        assertTrue("引号形态保留引号只打码值: $out", out.contains("restoreToken=\"***\""))
+        assertTrue("行尾普通字段保留: $out", out.contains("tail=visible"))
+        assertTrue("generation 数字本身不是令牌，可保留: $out", out.contains("generation=1764"))
+        assertTrue("任意键名下的令牌值也被识别并打码: $out", out.contains("[REDACTED-TOKEN]"))
+        // 原始日志「incoming=<token> recorded=<token> request=<token>」形态：未知键名后跟明文令牌也要打码。
+        val rawLog = "auto-restore ACTION_START rejected: reason=stale-generation " +
+            "(incoming=$token1, recorded=$token2, request=$token1)"
+        val rawOut = ConfigRedactor.redactText(rawLog)
+        listOf(token1, token2).forEach {
+            assertFalse("原始日志形态不得漏出令牌（$it）: $rawOut", rawOut.contains(it))
+        }
+        // 日志出口二次脱敏幂等且仍不含明文。
+        val again = LogRedactor.redact(out)
+        listOf(token1, token2, token3, token4, uuid).forEach {
+            assertFalse("二次脱敏不得漏出（$it）: $again", again.contains(it))
+        }
+    }
+
+    @Test
+    fun redactJsonMasksRestartTokenKeys() {
+        val json = """{"restartToken":"v2:1000000:1060000:aabbccdd11223344","restoreToken":"v2:2000000:2060000:5566778899aabbcc","pendingRestartToken":"v2:3000000:3060000:0011223344556677"}"""
+        val out = ConfigRedactor.redactJson(json)
+        listOf("aabbccdd11223344", "5566778899aabbcc", "0011223344556677").forEach {
+            assertFalse("JSON 里的 restore/restart token 不得漏出（$it）: $out", out.contains(it))
+        }
+        val parsed = AppJson.parseToJsonElement(out).jsonObject
+        assertEquals("***", parsed["restartToken"]!!.jsonPrimitive.content)
+        assertEquals("***", parsed["restoreToken"]!!.jsonPrimitive.content)
+        assertEquals("***", parsed["pendingRestartToken"]!!.jsonPrimitive.content)
+    }
 }

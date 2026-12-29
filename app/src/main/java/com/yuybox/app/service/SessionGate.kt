@@ -503,6 +503,18 @@ object GuardTakeoverPolicy {
     ): Boolean = expectedGeneration == currentGeneration &&
         (expectedAcceptSeq < 0L || expectedAcceptSeq == currentAcceptSeq)
 
+    /**
+     * 1.0.16 修正轮：守卫启动后的「是否被新会话取代」复检。
+     *
+     * 守卫接管期间系统会用守卫 VPN 替换旧 TUN，旧服务的 onRevoke 随之触发；这是本次接管的
+     * 正常伴随事件（自推进），不是新停止/新会话。代次前进不得被当成取代，
+     * 只有同代次 acceptSeq 前进（新会话真正被接受）才需要回滚守卫。
+     */
+    fun isSupersededByNewSession(
+        expectedAcceptSeq: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = expectedAcceptSeq >= 0L && expectedAcceptSeq != currentAcceptSeq
+
     /** 1.0.16 收尾轮：守卫接管启动后复检发现被取代时的回滚动作。 */
     enum class TakeoverRollbackAction {
         /** 用户停止/新停止（代次前进或 user-stop marker）：直接停守卫，不重写 user-stop marker。 */
@@ -533,6 +545,29 @@ object GuardTakeoverPolicy {
             "守卫 VPN 接管未确认（timeout=${timeoutMs}ms, known=${probe.known}, blocking=${probe.blocking}, " +
                 "alive=${probe.alive}）：只发起启动不算接管，必须等待 TUN 实测建立；已按 fail-closed 保留 TUN 阻断"
         }
+}
+
+/**
+ * 1.0.16 修正轮：守卫接管回滚的所有权判定。
+ *
+ * 每次接管生成独立的 ownership token；回滚只允许停止「本次接管启动且当前仍归该 token 所有」的守卫，
+ * 绝不能误杀此前已存在的守卫或别的轮次刚启动的守卫。被回滚的 token 会持久化到撤销表，
+ * 迟到的 ACTION_START（启动发生在回滚判定之后）必须被拒绝，防止黑洞新会话。
+ */
+object GuardTakeoverOwnershipPolicy {
+    fun ownsGuard(ownershipToken: String?, currentOwnerToken: String?): Boolean =
+        ownershipToken != null && currentOwnerToken != null && ownershipToken == currentOwnerToken
+
+    fun startAllowed(ownershipToken: String?, revokedTokens: Collection<String>): Boolean =
+        ownershipToken == null || ownershipToken !in revokedTokens
+
+    /**
+     * 1.0.16 修正轮：带 token 的「取消尚未建立的启动」是否允许执行。
+     * 无 token 的旧取消保持原行为；带 token 时只有 owner 明确等于该 token 才可取消：
+     * owner 未知（null）可能是别的轮次尚未记录 token 的启动，必须保守不取消。
+     */
+    fun shouldCancelIdleStart(requestedOwnerToken: String?, currentOwnerToken: String?): Boolean =
+        requestedOwnerToken == null || requestedOwnerToken == currentOwnerToken
 }
 
 /**
@@ -692,6 +727,31 @@ object EngineStopBoundPolicy {
     ): Boolean = stoppedEngine != null &&
         currentEngine == null &&
         stopSessionGeneration == currentSessionGeneration
+
+    /**
+     * 1.0.16 修正轮：迟到 engine.stop 完成的 engineStopConfirmed 写入门禁。
+     *
+     * 有界等待超时后工作线程才真正结束，此时若本次停止预算已耗尽（deadline 已过）或
+     * 会话代次/acceptSeq 已被新停止/新会话取代，不得再写 engineStopConfirmed——
+     * 既不写 true（假确认），也不写 false 覆盖已有结论。只有「当前无引擎 + 所属会话
+     * 仍未变 + 预算仍有效」才允许把迟到结果写成 true。
+     */
+    fun shouldApplyLateStopConfirmed(
+        stoppedEngine: Any?,
+        currentEngine: Any?,
+        stopSessionGeneration: Long,
+        currentSessionGeneration: Long,
+        stopAcceptSeq: Long,
+        currentAcceptSeq: Long,
+        remainingBudgetMs: Long,
+    ): Boolean = shouldApplyStopResult(
+        stoppedEngine = stoppedEngine,
+        currentEngine = currentEngine,
+        stopSessionGeneration = stopSessionGeneration,
+        currentSessionGeneration = currentSessionGeneration,
+    ) &&
+        (stopAcceptSeq < 0L || stopAcceptSeq == currentAcceptSeq) &&
+        InnerSideEffectBudgetPolicy.allows(remainingBudgetMs)
 
     /** 旧 stop 迟到完成时是否已有新引擎实例（旧 stop 不得影响它）。 */
     fun isLateCompletionForNewEngine(stoppedEngine: Any?, currentEngine: Any?): Boolean =
@@ -929,6 +989,25 @@ object FinalizeDestroyPolicy {
      * 过期 finalizer 不得清掉用户停止标记（否则新会话/跳板会被误判成可自动恢复）。
      */
     fun shouldClearUserStopMarker(
+        finalizeGeneration: Long,
+        currentGeneration: Long,
+        finalizeAcceptSeq: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = isCurrent(
+        finalizeGeneration,
+        currentGeneration,
+        finalizeAcceptSeq,
+        currentAcceptSeq,
+    )
+
+    /**
+     * 1.0.16 修正轮：onDestroy 排空出的排队 START 是否允许重派。
+     *
+     * 只按 finalizer 所属会话是否仍当前判定——预算耗尽（BUDGET_EXHAUSTED）不得
+     * 吞掉已排队的 START：队列命令属于用户的新连接请求，重派后由新服务实例按正常
+     * 门禁处理。只有新代次/同代次新会话已接受（STALE_IGNORE）才允许丢弃。
+     */
+    fun shouldRedispatchStart(
         finalizeGeneration: Long,
         currentGeneration: Long,
         finalizeAcceptSeq: Long,
