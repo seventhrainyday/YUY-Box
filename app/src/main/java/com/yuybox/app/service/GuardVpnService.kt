@@ -94,7 +94,8 @@ class GuardVpnService : VpnService() {
             ACTION_STOP_OWNED -> {
                 // Check the owner in the same main-looper turn that closes the descriptor.
                 val requestedOwner = intent.getStringExtra(EXTRA_OWNER_TOKEN)
-                if (ProcessRestart.hasUserStopMarker(this) &&
+                val revoked = readRevokedOwners(this)
+                if (GuardTakeoverOwnershipPolicy.startAllowed(requestedOwner, revoked).not() &&
                     GuardTakeoverOwnershipPolicy.ownsGuard(requestedOwner, ownerToken)
                 ) shutdown()
                 return START_NOT_STICKY
@@ -817,7 +818,7 @@ class GuardVpnService : VpnService() {
                 )
                 return revocationRecorded && probe(app).let { it.known && !it.blocking && !it.alive }
             }
-            if (!revocationRecorded || !ProcessRestart.hasUserStopMarker(app)) return false
+            if (!revocationRecorded) return false
             val dispatched = runCatching {
                 app.startService(Intent(app, GuardVpnService::class.java).setAction(ACTION_STOP_OWNED)
                     .putExtra(EXTRA_OWNER_TOKEN, ownershipToken)) != null
