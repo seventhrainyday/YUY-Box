@@ -390,6 +390,9 @@ private class Generator(private val request: ConfigRequest) {
                 "需要国内域名走直连 DNS 时切换到「规则」模式",
             )
         }
+        if (settings.routeMode == RouteMode.GLOBAL && settings.dns.direct.detour == DnsDetour.DIRECT) {
+            addWarning("DNS_GLOBAL_PRIVATE_DIRECT", "settings.dns.direct.detour", "GLOBAL 模式中配置为 DIRECT detour 的直连 DNS 仍会直连，不保证 DNS 查询经代理", "若需 DNS 查询经代理，将直连 DNS detour 改为 PROXY")
+        }
         if (settings.routeMode == RouteMode.DIRECT) {
             if (settings.dns.rules.any { it.enabled }) {
                 addWarning("DNS_IGNORED_DIRECT", "settings.dns.rules", "直连模式忽略自定义 DNS 规则（统一走直连 DNS）", "需要自定义 DNS 规则时切换到「规则」模式")
@@ -2131,6 +2134,15 @@ private class Generator(private val request: ConfigRequest) {
         val dns = settings.dns
         val dnsRules = ArrayList<JsonObject>()
         val servers = ArrayList<JsonObject>()
+        if (dns.remote.detour == DnsDetour.DIRECT && dns.finalTarget == DnsTarget.REMOTE && !isDirectMode) {
+            addWarning("DNS_REMOTE_DETOUR_DIRECT", "settings.dns.remote.detour", "DNS final/规则可选择远程服务器，但该服务器配置为 DIRECT detour，查询不会经代理", "如需经代理查询，请选择 PROXY，并确认对应出站可用")
+        }
+        if (dns.fakeIp) {
+            addWarning("DNS_HTTPS_SVCB_SUPPRESSED", "settings.dns.fakeIp", "FakeIP 模式下 HTTPS/SVCB 查询类型会被空 NOERROR 应答抑制，相关服务绑定提示不可用")
+        }
+        if (dns.fakeIp && settings.routeMode == RouteMode.RULE) {
+            addWarning("DNS_DOT_853_UNMITIGATED", "settings.dns.fakeIp", "FakeIP/DNS 劫持只覆盖 53 端口；DoT 853 可能绕过 DNS 规则", "在路由规则中显式拒绝 853，或在客户端关闭 DoT")
+        }
 
         // 解析环与 bootstrap：sing-box 的 route.default_domain_resolver 必须是 IP 字面量的直连服务器；
         // 仅当显式选择 resolveProxyDomainsVia=REMOTE 时才用 dns-remote，并要求 remote host 与节点服务器都是 IP。

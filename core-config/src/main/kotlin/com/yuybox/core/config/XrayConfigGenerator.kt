@@ -66,10 +66,19 @@ object XrayConfigGenerator : EngineConfigGenerator {
     private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 
     private fun safe(id: String): String = id.filter { it.isLetterOrDigit() || it == '_' }
-    private fun pTag(id: String): String = "p_" + safe(id)
     private fun gTag(id: String): String = "g_" + safe(id)
     private fun splitValues(raw: String): List<String> =
         raw.split(',', '\n', '\r').map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun realityEnabled(profile: ProxyProfile): Boolean =
+        profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).trim().equals("reality", true)
+
+    private fun wireGuardAllowedRaw(profile: ProxyProfile): String =
+        profile.field("allowedIPs").ifBlank { profile.field("allowedIps") }
+
+    private fun tlsExplicitlyOff(profile: ProxyProfile): Boolean =
+        profile.field(FieldKeys.TLS).trim().lowercase() in setOf("false", "0", "no", "off") ||
+            profile.field(FieldKeys.SECURITY).trim().equals("none", true)
 
     private fun isIpLiteral(raw: String): Boolean =
         raw.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$""")) || raw.contains(':')
@@ -254,6 +263,13 @@ object XrayConfigGenerator : EngineConfigGenerator {
         }
         selectedGroup?.let { addGroupMembersToHardRefs(it) }
 
+        // Xray 独有的字段限制也必须沿 detour 链按硬引用处理。
+        val pendingDetourRefs = ArrayDeque(hardProfileIds)
+        while (pendingDetourRefs.isNotEmpty()) {
+            val target = profileById[pendingDetourRefs.removeFirst()]?.detourProfileId?.trim().orEmpty()
+            if (target.isNotEmpty() && hardProfileIds.add(target)) pendingDetourRefs.addLast(target)
+        }
+
         for (hard in hardProfileIds) {
             val p = profileById[hard] ?: continue
             if (effectiveEngine(p) != KernelEngine.XRAY) {
@@ -271,9 +287,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
         fun addFieldProblem(profile: ProxyProfile, code: String, field: String, message: String, hint: String = "") {
             val index = profileIndex[profile.id] ?: return
             val path = "profiles[$index].fields.$field"
+            invalidIds += profile.id
             if (profile.id in hardProfileIds) err(code, path, message, hint)
             else {
-                invalidIds += profile.id
                 warn("PROFILE_SKIPPED", "profiles[$index]", "节点「${profile.name}」已跳过：$message", hint)
             }
         }
@@ -302,6 +318,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 }
                 Protocols.HYSTERIA2 -> {
                     need(FieldKeys.PASSWORD, "密码")
+                    if (tlsExplicitlyOff(profile)) {
+                        addFieldProblem(profile, "INVALID_FIELD", FieldKeys.TLS, "Xray Hysteria2 使用 QUIC，不能关闭 TLS", "启用 TLS 或移除显式关闭选项")
+                    }
                     if (profile.field(FieldKeys.OBFS).isNotBlank()) {
                         addFieldProblem(profile, "UNSUPPORTED_FEATURE", FieldKeys.OBFS, "Xray Hysteria2 不支持 obfs/salamander")
                     }
@@ -321,8 +340,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
             val type3 = type in setOf(Protocols.VLESS, Protocols.VMESS, Protocols.TROJAN)
             val securityLower = profile.field(FieldKeys.SECURITY).trim().lowercase()
-            val realityOn = profile.fieldBool(FieldKeys.REALITY) || securityLower == "reality" ||
-                profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
+            val realityOn = realityEnabled(profile)
             val fp = profile.field(FieldKeys.FINGERPRINT).trim().lowercase()
             if (fp.isNotEmpty() && fp !in UTLS_FINGERPRINTS) {
                 addFieldProblem(
@@ -375,15 +393,30 @@ object XrayConfigGenerator : EngineConfigGenerator {
                         profile, "INVALID_FIELD", FieldKeys.REALITY, "Hysteria2 强制使用 TLS，不能同时启用 Reality",
                         "关闭 reality 或改用 VLESS/Trojan",
                     )
+                } else if (!type3) {
+                    addFieldProblem(profile, "INVALID_FIELD", FieldKeys.REALITY, "该 Xray 出站协议不能启用 Reality", "关闭 Reality 或使用 VLESS / VMess / Trojan")
                 }
             }
             if (type == Protocols.WIREGUARD) {
-                val reserved = splitValues(profile.field(FieldKeys.RESERVED))
-                if (reserved.isNotEmpty() && (reserved.size != 3 || reserved.any { (it.toIntOrNull() ?: -1) !in 0..255 })) {
+                val rawReserved = profile.field(FieldKeys.RESERVED)
+                val reserved = rawReserved.trim().replace("\r\n", "\n").split(',', '\n', '\r').map { it.trim() }
+                if (rawReserved.isNotBlank() && (reserved.size != 3 || reserved.any { (it.toIntOrNull() ?: -1) !in 0..255 })) {
                     addFieldProblem(
                         profile, "INVALID_FIELD", FieldKeys.RESERVED, "reserved 必须是 3 个 0 到 255 的整数",
                         "用逗号分隔，例如 1,2,3",
                     )
+                }
+                val allowedRaw = wireGuardAllowedRaw(profile)
+                val allowed = splitValues(allowedRaw)
+                if (allowedRaw.isNotBlank() && (allowed.isEmpty() || allowed.any { !MihomoFormats.isValidCidrOrIp(it) })) {
+                    addFieldProblem(profile, "INVALID_FIELD", "allowedIPs", "allowedIPs 必须是有效 IP 或 CIDR", "例如 10.0.0.0/24, fd00::/8")
+                } else if (allowed.isNotEmpty() && settings.ipv6Mode == Ipv6Mode.DISABLED && allowed.all { ':' in it }) {
+                    addFieldProblem(profile, "INVALID_FIELD", "allowedIPs", "关闭 IPv6 后没有可用的 allowedIPs", "添加 IPv4 CIDR 或开启 IPv6")
+                }
+            }
+            for (field in listOf(FieldKeys.EXTRA_HEADERS, FieldKeys.PACKET_ENCODING)) {
+                if (profile.field(field).isNotBlank()) {
+                    warn(EngineCapabilities.CODE_PARTIAL_FEATURE, "profiles[$index].fields.$field", "Xray 不映射节点字段 $field，本次生成已忽略")
                 }
             }
             if (type3) {
@@ -534,9 +567,32 @@ object XrayConfigGenerator : EngineConfigGenerator {
 
         val validProfileIds = profiles.withIndex().filter { (index, p) ->
             usable(p, index) && p.id !in invalidIds
-        }.map { it.value.id }.toSet()
-
-        fun profileTagOrNull(id: String): String? = if (id in validProfileIds) pTag(id) else null
+        }.mapTo(LinkedHashSet()) { it.value.id }
+        fun rejectDetour(profile: ProxyProfile, code: String, message: String) {
+            val path = "profiles[${profileIndex[profile.id]}]"
+            validProfileIds.remove(profile.id)
+            if (profile.id in hardProfileIds) err(code, "$path.detourProfileId", message, "修正或移除链式代理设置")
+            else warn("PROFILE_SKIPPED", path, "节点「${profile.name}」已跳过：$message")
+        }
+        for (id in validProfileIds.toList()) {
+            val profile = profileById.getValue(id)
+            if (profile.type.equals(Protocols.WIREGUARD, true) && !profile.detourProfileId.isNullOrBlank()) {
+                rejectDetour(profile, "UNSUPPORTED_FEATURE", "Xray WireGuard 不支持链式代理 detour，不能绕过前跳直连")
+            }
+        }
+        // Xray 特有的出站拒绝传递到每个依赖者，不能留下悬空的 dialerProxy。
+        var removed: Boolean
+        do {
+            removed = false
+            for (id in validProfileIds.toList()) {
+                val profile = profileById.getValue(id)
+                val target = profile.detourProfileId?.trim().orEmpty()
+                if (target.isNotEmpty() && target !in validProfileIds) {
+                    rejectDetour(profile, "MISSING_DETOUR", "链式代理目标不可用于 Xray（包含传递失效）")
+                    removed = true
+                }
+            }
+        } while (removed)
 
         // 组（SELECTOR / URL_TEST）→ 当前选中成员 / balancer
         fun groupMembers(group: ProxyGroup): List<ProxyProfile> =
@@ -558,6 +614,12 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
         selectedGroup?.let { referencedGroupIds += it.id }
+        val probedGroupIds = groups.filter { it.type == GroupType.URL_TEST && it.id in referencedGroupIds && !isDirect }
+            .mapTo(HashSet()) { it.id }
+        // Xray v26.9.30 的 HandlerSelector.Select 使用纯字符串前缀，不识别正则锚点。
+        // 把 $ 写进实际 tag；ID 清洗禁止 $，所以任何其他出站都不会以这个 tag 为前缀。
+        fun pTag(id: String): String = "p_" + safe(id) + if (profileById[id]?.groupId?.let { it in probedGroupIds } == true) "$" else ""
+        fun profileTagOrNull(id: String): String? = if (id in validProfileIds) pTag(id) else null
         // 1.0.16 追加审计：仅被「当前内核不支持规则引用的 SELECTOR 组」的规则引用（且未被选为最终出站）的组，
         // 其组级错误（空组/参数）只是规则级 UNSUPPORTED_GROUP 的连带结果，不能再当阻断错误（会挡住降级弹窗）。
         fun ruleOnlyUnsupportedSelectorGroup(group: ProxyGroup): Boolean =
@@ -565,7 +627,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 group.id in ruleReferencedGroupIds &&
                 group.id != selectedGroup?.id &&
                 EngineCapabilities.ruleSelectorGroupRef(engine).status == CapabilityStatus.UNSUPPORTED
-        for (group in groups) {
+        // Xray 只有一个 observatory；优先采用实际选中的测速组参数。
+        for (group in groups.sortedBy { it.id != selectedGroup?.id }) {
             if (group.type == GroupType.FOLDER || group.type == GroupType.CHAIN) continue
             val members = groupMembers(group)
             val tags = members.mapNotNull { profileTagOrNull(it.id) }.distinct()
@@ -592,17 +655,12 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 }
                 continue
             }
-            if (group.type == GroupType.URL_TEST && isDirect) {
-                // 直连模式不生成 balancer/observatory 探活：固定首成员（或默认成员），不发任何探测请求。
-                val directDefault = GroupDefaults.resolveDefaultMemberId(
-                    group = group,
-                    memberIds = members.map { it.id },
-                    selectedMemberId = selectedProfile?.takeIf { it.groupId == group.id }?.id,
-                )
-                val chosen = members.firstOrNull { it.id == directDefault } ?: members.first()
-                groupTags[group.id] = chosen.let { profileTagOrNull(it.id) } ?: tags.first()
-            } else if (group.type == GroupType.URL_TEST) {
+            if (!referenced || isDirect) continue
+            if (group.type == GroupType.URL_TEST) {
                 val tag = gTag(group.id)
+                if (tag in groupTags.values) {
+                    err("DUPLICATE_TAG", "groups[${groupIndex[group.id]}]", "测速组规范化后 tag 冲突：$tag", "修改分组 ID")
+                }
                 groupTags[group.id] = tag
                 val testUrl = GroupParamRules.effectiveUrl(group, settings.testUrl)
                 val interval = group.testIntervalSeconds.coerceIn(
@@ -611,9 +669,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 )
                 balancers += buildJsonObject {
                     put("tag", tag)
-                    // Xray balancer selector 默认前缀匹配：追加 $ 终止符改为精确匹配，
-                    // 防止 p_abc 把同前缀的组外节点（如 p_abc2）选进来导致流量串到组外。
-                    putJsonArray("selector") { tags.forEach { add(JsonPrimitive(it + "$")) } }
+                    putJsonArray("selector") { tags.forEach { add(JsonPrimitive(it)) } }
                     putJsonObject("strategy") { put("type", "leastPing") }
                     tags.firstOrNull()?.let { put("fallbackTag", it) }
                 }
@@ -626,7 +682,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     "ENGINE_PARTIAL_FEATURE",
                     "groups[${groupIndex[group.id]}]",
                     "Xray 以 balancer+observatory 近似自动测速组（url=$testUrl, interval=${interval}s, fallbackTag=${tags.first()}）；" +
-                        "observatory 为全局单例（取首个自动测速组参数），tolerance=${group.toleranceMs}ms 不生效，无常驻手动切换",
+                        "observatory 为全局单例（优先使用选中的测速组参数），tolerance=${group.toleranceMs}ms 不生效，无常驻手动切换",
                 )
             } else {
                 // SELECTOR：Xray 无运行时可切换 selector，按默认成员生成固定出站
@@ -676,11 +732,10 @@ object XrayConfigGenerator : EngineConfigGenerator {
             fun sniValue(): String = f(FieldKeys.SNI).trim().ifBlank { f(FieldKeys.HOST).trim() }
                 .ifBlank { if (isIpLiteral(server)) "" else server }
             val network = normalizeNetwork(f(FieldKeys.NETWORK))
-            val securityRaw = f(FieldKeys.SECURITY).lowercase()
-            val reality = fb(FieldKeys.REALITY) || securityRaw == "reality" || f(FieldKeys.PUBLIC_KEY).isNotBlank()
+            val securityRaw = f(FieldKeys.SECURITY).trim().lowercase()
+            val reality = realityEnabled(profile)
             val tlsDefault = type == Protocols.TROJAN || type == Protocols.HYSTERIA2
-            val tlsFlag = f(FieldKeys.TLS).trim().lowercase()
-            val tlsEnabled = if (tlsFlag == "false") false else (tlsFlag == "true" || securityRaw == "tls" || tlsDefault) && !reality
+            val tlsEnabled = !tlsExplicitlyOff(profile) && (fb(FieldKeys.TLS) || securityRaw == "tls" || tlsDefault) && !reality
             val tlsLike = reality || tlsEnabled
             val settingsObj: JsonObject = when (type) {
                 Protocols.VLESS -> buildJsonObject {
@@ -777,8 +832,10 @@ object XrayConfigGenerator : EngineConfigGenerator {
                                 put("publicKey", f(FieldKeys.PEER_PUBLIC_KEY))
                                 put("endpoint", "${bracketHost(server)}:$port")
                                 putJsonArray("allowedIPs") {
-                                    add(JsonPrimitive("0.0.0.0/0"))
-                                    if (settings.ipv6Mode != Ipv6Mode.DISABLED) add(JsonPrimitive("::/0"))
+                                    val configured = splitValues(wireGuardAllowedRaw(profile))
+                                    val allowed = configured.ifEmpty { listOf("0.0.0.0/0", "::/0") }
+                                    allowed.filter { settings.ipv6Mode != Ipv6Mode.DISABLED || ':' !in it }
+                                        .map(MihomoFormats::normalizeCidr).distinct().forEach { add(JsonPrimitive(it)) }
                                 }
                                 f(FieldKeys.PRE_SHARED_KEY).takeIf { it.isNotBlank() }?.let { put("preSharedKey", it) }
                                 f(FieldKeys.PERSISTENT_KEEPALIVE).toIntOrNull()?.takeIf { it > 0 }?.let { put("keepAlive", it) }
@@ -927,7 +984,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
 
-        // 只写被引用节点的出站：被选中/规则/分组成员/链跳/detour 目标；引用集合为空时保持旧行为。
+        // 只写被引用节点的出站：被选中/规则/分组成员/链跳/detour 目标；直连不写代理出站。
         val referencedOutboundIds = LinkedHashSet<String>()
         referencedOutboundIds += hardProfileIds
         chainHops.values.forEach { hops -> hops.forEach { referencedOutboundIds += it.id } }
@@ -939,12 +996,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 if (referencedOutboundIds.add(next)) refChanged = true
             }
         }
-        val filterReferencedOutbounds = referencedOutboundIds.isNotEmpty()
-
-        val profileOutbounds = HashMap<String, JsonObject>()
+        val profileOutbounds = LinkedHashMap<String, JsonObject>()
         for ((index, profile) in profiles.withIndex()) {
-            if (profile.id !in validProfileIds) continue
-            if (filterReferencedOutbounds && profile.id !in referencedOutboundIds) continue
+            if (profile.id !in validProfileIds || profile.id !in referencedOutboundIds) continue
             if (profile.id in detourCycleIds) {
                 val cyclePath = "profiles[$index].detourProfileId"
                 if (profile.id in hardProfileIds) {
@@ -995,6 +1049,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         outbounds += profileOutbounds.values
 
         // 链式出站
+        val activeHopTags = HashSet<String>()
         for ((chainId, hops) in chainHops) {
             val tags = ChainTags.hopTags(chainId, hops.size)
             for ((i, hop) in hops.withIndex()) {
@@ -1013,7 +1068,12 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     continue
                 }
                 val outbound = buildProfileOutbound(hop, tags[i], dialer)
-                if (outbound != null) outbounds += outbound
+                if (outbound != null) {
+                    if (!activeHopTags.add(tags[i])) {
+                        err("DUPLICATE_TAG", "groups[${groupIndex[chainId]}].members[$i]", "链跳规范化后 tag 冲突：${tags[i]}", "修改分组 ID")
+                    }
+                    outbounds += outbound
+                }
             }
             chainHopTags[chainId] = tags
             groupTags[chainId] = tags.last()
@@ -1224,6 +1284,14 @@ object XrayConfigGenerator : EngineConfigGenerator {
         if (isRule) {
             val enabledRules = rules.withIndex().filter { it.value.enabled }
                 .sortedWith(compareBy({ it.value.sortOrder }, { it.index }))
+            val hasTunInbound = settings.serviceMode == ServiceMode.VPN
+            val hasMixedInbound = settings.localMixedEnabled
+            fun domainMatch(value: String, prefix: String): String {
+                val name = value.lowercase()
+                if (!name.startsWith("*.")) return "$prefix:$name"
+                val suffix = name.removePrefix("*.").replace(".", "\\.")
+                return "regexp:^.+\\.$suffix$"
+            }
             for ((index, rule) in enabledRules) {
                 val path = "rules[$index]"
                 val values = RuleValues.split(rule.type, rule.value)
@@ -1240,10 +1308,10 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 val balancerTag = if (ref.second) outboundTag else null
                 val condition: (kotlinx.serialization.json.JsonObjectBuilder.() -> Unit)? = when (rule.type) {
                     RuleType.DOMAIN -> {
-                        { putJsonArray("domain") { values.forEach { add(JsonPrimitive("full:$it")) } } }
+                        { putJsonArray("domain") { values.forEach { add(JsonPrimitive(domainMatch(it, "full"))) } } }
                     }
                     RuleType.DOMAIN_SUFFIX -> {
-                        { putJsonArray("domain") { values.forEach { add(JsonPrimitive("domain:$it")) } } }
+                        { putJsonArray("domain") { values.forEach { add(JsonPrimitive(domainMatch(it, "domain"))) } } }
                     }
                     RuleType.DOMAIN_KEYWORD -> {
                         { putJsonArray("domain") { values.forEach { add(JsonPrimitive(it)) } } }
@@ -1255,9 +1323,12 @@ object XrayConfigGenerator : EngineConfigGenerator {
                         { putJsonArray("ip") { values.forEach { add(JsonPrimitive(it)) } } }
                     }
                     RuleType.PORT -> {
-                        { put("port", values.joinToString(",")) }
+                        { put("port", values.joinToString(",") { it.replace(':', '-').filterNot(Char::isWhitespace) }) }
                     }
                     RuleType.PROTOCOL -> {
+                        if ((!settings.sniffEnabled && !fakeIpActive) || (!hasTunInbound && !hasMixedInbound)) {
+                            warn("XRAY_RULE_NEVER_MATCH", "$path.value", "没有启用嗅探的 Xray 入站，PROTOCOL 规则无法命中")
+                        }
                         { putJsonArray("protocol") { values.forEach { add(JsonPrimitive(it.lowercase())) } } }
                     }
                     RuleType.INBOUND -> {
@@ -1270,6 +1341,17 @@ object XrayConfigGenerator : EngineConfigGenerator {
                             )
                             null
                         } else {
+                            val absent = values.filter { tag ->
+                                when (tag) {
+                                    "tun-in" -> !hasTunInbound
+                                    "mixed-in" -> !hasMixedInbound
+                                    "dns" -> true // DNS 出站不是入站。
+                                    else -> false
+                                }
+                            }
+                            if (absent.isNotEmpty()) {
+                                warn("XRAY_RULE_NEVER_MATCH", "$path.value", "未生成 Xray 入站 ${absent.joinToString()}，这些 INBOUND 值无法命中")
+                            }
                             { putJsonArray("inboundTag") { values.forEach { add(JsonPrimitive(it)) } } }
                         }
                     }
@@ -1321,6 +1403,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
         val directDomainRules = ArrayList<String>()
         run {
             val dns = settings.dns
+            // LAN 名称须命中直连 DNS 列表，不仅是路由层 direct；否则 FakeDNS/remote fallback 仍可能接管。
+            directDomainRules += DnsServerRules.LAN_DOMAIN_SUFFIXES.map { "domain:$it" }
             // Xray 无法把「解析代理服务器域名」单独指定走远程 DNS：所有出站域名解析共用 dns 模块。
             // 明确报错而不是静默按直连/远程混合行为生成。
             if (!isDirect && dns.resolveProxyDomainsVia == DnsTarget.REMOTE) {
@@ -1329,6 +1413,21 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     "Xray-core v26.9.30 的 DNS 模块不区分「解析代理服务器域名」所用服务器（所有出站域名共用同一 DNS 模块），无法实现 resolveProxyDomainsVia=REMOTE",
                     "把 resolveProxyDomainsVia 改回直连 DNS，或切换 sing-box/Mihomo 内核",
                 )
+                if (dns.remote.host.isNotBlank() && !DnsServerRules.isIpLiteral(dns.remote.host)) {
+                    err("DNS_BOOTSTRAP_INVALID", "settings.dns.remote.host", "REMOTE 解析模式下 Xray remote DNS host 必须为 IP 字面量，避免 DNS 解析环", "将 remote DNS host 改为 IP，或将代理域名解析改为 DIRECT")
+                }
+                for ((index, profile) in profiles.withIndex()) {
+                    if (profile.enabled && profile.server.isNotBlank() && !DnsServerRules.isIpLiteral(profile.server)) {
+                        err("DNS_BOOTSTRAP_INVALID", "profiles[$index].server", "REMOTE 解析模式下域名节点需要先解析才能连接，可能形成 DNS bootstrap 环", "将节点 server 改为 IP，或将代理域名解析改为 DIRECT")
+                    }
+                }
+            }
+            if (dns.remote.detour == DnsDetour.PROXY) {
+                warn("DNS_REMOTE_DETOUR_UNSUPPORTED", "settings.dns.remote.detour", "Xray DNS 服务器配置不支持按 DNS detour 经代理发送，remote DNS 查询可能直连", "改用支持 DNS detour 的内核或选择 DIRECT")
+            }
+            if (dns.fakeIp) {
+                warn("DNS_HTTPS_SVCB_SUPPRESSED", "settings.dns.fakeIp", "FakeIP 模式下 HTTPS/SVCB 查询类型可能被抑制或无法按配置兑现；Xray fakeDns 不保证该行为")
+                if (settings.routeMode == RouteMode.RULE) warn("DNS_DOT_853_UNMITIGATED", "settings.dns.fakeIp", "DNS 劫持只覆盖 53 端口；DoT 853 可能绕过 DNS 规则", "在路由规则中显式拒绝 853，或在客户端关闭 DoT")
             }
             fun serverAddress(server: DnsServerConfig): String? = when (server.protocol) {
                 DnsProtocol.UDP -> DnsServerRules.bracketIfIpv6(DnsServerRules.normalizeHost(server.host))
@@ -1472,8 +1571,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     addDnsServer(settings.dns.direct, "dns-direct", directDomainRules.takeIf { it.isNotEmpty() }, true)
                     addDnsServer(settings.dns.remote, "dns-remote", remoteDomainRules.takeIf { it.isNotEmpty() }, false, skipFallback = true)
                 } else {
+                    // final=REMOTE 时直连 DNS 仅服务显式 direct domains，不得作为未命中查询的 fallback。
                     addDnsServer(settings.dns.remote, "dns-remote", remoteDomainRules.takeIf { it.isNotEmpty() }, remoteFinal)
-                    addDnsServer(settings.dns.direct, "dns-direct", directDomainRules.takeIf { it.isNotEmpty() }, directFinal)
+                    addDnsServer(settings.dns.direct, "dns-direct", directDomainRules.takeIf { it.isNotEmpty() }, directFinal, skipFallback = remoteFinal)
                 }
             } else {
                 if (settings.dns.direct.host.isBlank()) {

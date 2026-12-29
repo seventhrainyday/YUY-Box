@@ -17,6 +17,8 @@ import com.yuybox.app.data.DeepLinkPolicy
 import com.yuybox.app.data.LatencyRecord
 import com.yuybox.app.data.ReloadHashTracker
 import com.yuybox.app.data.RepoSnapshot
+import com.yuybox.app.data.SettingsIssue
+import com.yuybox.app.data.SettingsUnavailableException
 import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.security.PinHasher
@@ -77,7 +79,6 @@ import com.yuybox.core.model.KERNEL_VERSION
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.MIHOMO_VERSION
 import com.yuybox.core.model.OutboundRefs
-import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.ProfileImportDedupe
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
@@ -207,6 +208,8 @@ data class AboutInfo(
 
 data class UiState(
     val settingsLoaded: Boolean = false,
+    val settingsIssues: Set<SettingsIssue> = emptySet(),
+    val settingsUnreadable: Boolean = false,
     val settings: AppSettings = AppSettings(),
     val profiles: List<ProxyProfile> = emptyList(),
     val groups: List<ProxyGroup> = emptyList(),
@@ -483,13 +486,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun collectSettings() {
         viewModelScope.launch {
-            settingsRepository.settings.collect { s ->
+            settingsRepository.readState.collect { read ->
+                val s = read.settings
+                if (s == null) {
+                    _ui.update { it.copy(settingsIssues = read.issues, settingsUnreadable = true) }
+                    return@collect
+                }
                 val first = !_ui.value.settingsLoaded
                 val enabled = s.appLockEnabled
                 _ui.update { state ->
                     state.copy(
                         settingsLoaded = true,
                         settings = s,
+                        settingsIssues = read.issues,
+                        settingsUnreadable = false,
                         locked = when {
                             first -> enabled
                             !enabled -> false
@@ -503,6 +513,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    fun retrySettingsRead() = settingsRepository.retryRead()
 
     private fun scheduleWorkersIfNeeded(s: AppSettings) {
         val interval = s.subscriptionIntervalHours.coerceAtLeast(1)
@@ -854,20 +866,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             runCatching { outcome.settings.copy(ipv6Mode = com.yuybox.core.model.Ipv6Mode.valueOf(mode)) }.getOrNull()
                         } ?: outcome.settings
                         // Xray 翻译出的 VpnService disallowed 包名同样影响 TUN 参数，必须纳入指纹（否则规则变化被幂等跳过）。
-                        val xrayPkgs = outcome.xrayDisallowedPackages.filter { it.isNotBlank() }
-                        val hashSettings = if (xrayPkgs.isEmpty()) {
-                            effectiveSettingsForHash
-                        } else if (effectiveSettingsForHash.perAppVpnEnabled &&
-                            effectiveSettingsForHash.perAppVpnMode == PerAppVpnMode.ALLOWLIST
-                        ) {
-                            effectiveSettingsForHash
-                        } else {
-                            effectiveSettingsForHash.copy(
-                                perAppVpnEnabled = true,
-                                perAppVpnMode = PerAppVpnMode.DENYLIST,
-                                perAppVpnPackages = (effectiveSettingsForHash.perAppVpnPackages + xrayPkgs).distinct(),
-                            )
-                        }
+                        val hashSettings = com.yuybox.app.service.VpnTunPolicy.mergeXrayDirect(
+                            effectiveSettingsForHash, outcome.engine, outcome.xrayDisallowedPackages,
+                        )
                         val tunFingerprint = com.yuybox.app.engine.TunFingerprint.of(outcome.engine, hashSettings)
                         val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson, tunFingerprint)
                         if (hash == lastReloadHash) {
@@ -1504,7 +1505,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             // 24：transform 在 DataStore edit 内对最新值执行并返回 (before, after)；
             // 禁止先 current() 再整对象写回（并发连改/通知切模式/健康检查会互相覆盖回滚）。
-            val (before, after) = settingsRepository.update { transform(it) }
+            val (before, after) = try {
+                settingsRepository.update(transform)
+            } catch (e: SettingsUnavailableException) {
+                fail(e.message.orEmpty())
+                return@launch
+            }
             if (before.defaultEngine != after.defaultEngine || before.selectedProfileId != after.selectedProfileId) {
                 // 切内核 / 换选中目标：之前按旧内核计算的「仅本次跳过」必须清空（下次连接重新提示）。
                 clearRuleSkips(RuleSkipState.Reason.ENGINE_SWITCH)
@@ -1913,11 +1919,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val needed = ConnectionManager.neededRuleSetTags(settings, rules)
                 val failedMissing = withContext(Dispatchers.IO) { app.ruleSetUpdater.ensureAvailable(needed) }
                 val totalFailed = summary.failed + failedMissing.distinct().size
+                val installedMissing = (needed.size - failedMissing.size).coerceAtLeast(0)
+                val changed = summary.updated > 0 || failedMissing.any { it !in summary.messages }
                 note(
-                    "规则集更新完成：成功 ${summary.updated + (needed.size - failedMissing.size - summary.updated).coerceAtLeast(0)}，" +
+                    "规则集更新完成：成功 ${summary.updated + installedMissing}，" +
                         "失败 $totalFailed（失败的规则集继续使用旧缓存；尚无缓存的会跳过对应规则）",
                 )
-                reloadIfConnected()
+                if (changed) reloadIfConnected()
             } catch (t: Throwable) {
                 fail("规则集更新失败：${t.message ?: t.javaClass.simpleName}")
             } finally {
@@ -2419,7 +2427,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ======================= WebDAV =======================
     private suspend fun webDavClient(): WebDavClient {
-        val s = settingsRepository.current()
+        val read = settingsRepository.currentState()
+        val s = read.settings ?: throw SettingsUnavailableException(read.issues.first())
+        if (SettingsIssue.WEB_DAV_PASSWORD in read.issues) throw SettingsUnavailableException(SettingsIssue.WEB_DAV_PASSWORD)
         if (s.webDavUrl.isBlank()) throw WebDavException("INVALID_BASE_URL", "尚未配置 WebDAV 地址")
         return WebDavClient(WebDavConfig(s.webDavUrl, s.webDavUsername, s.webDavPassword, s.webDavPath))
     }
@@ -2452,12 +2462,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _ui.update { it.copy(backupBusy = true) }
             try {
-                val settings = settingsRepository.current()
-                if (settings.webDavUrl.isBlank()) throw WebDavException("INVALID_BASE_URL", "尚未配置 WebDAV 地址")
+                val client = webDavClient()
                 val payload = currentPayload()
                 val text = withContext(Dispatchers.Default) { BackupCodec.encode(payload, pw.toCharArray()) }
                 val result = withContext(Dispatchers.IO) {
-                    WebDavClient(WebDavConfig(settings.webDavUrl, settings.webDavUsername, settings.webDavPassword, settings.webDavPath)).upload(text)
+                    client.upload(text)
                 }
                 _ui.update { it.copy(backupBusy = false) }
                 note("已上传到 WebDAV（HTTP ${result.httpCode}，已加密）")

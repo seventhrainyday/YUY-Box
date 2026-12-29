@@ -154,6 +154,32 @@ class DnsFakeIpIpv6ConsistencyTest {
             errors.any { it.code == "UNSUPPORTED_DNS" && it.path == "settings.dns.resolveProxyDomainsVia" } ||
                 errors.any { it.code.endsWith("UNSUPPORTED_DNS") && it.path == "settings.dns.resolveProxyDomainsVia" },
         )
+        val domainNodeErrors = failure(request(remoteMode, server = "node.example.com"), KernelEngine.XRAY)
+        assertTrue("REMOTE 下域名节点必须报告 bootstrap 环：$domainNodeErrors", domainNodeErrors.any { it.code == "DNS_BOOTSTRAP_INVALID" && it.path.endsWith(".server") })
+    }
+
+    @Test
+    fun xrayRemoteFinalDoesNotAllowDirectFallbackAndLanNamesUseDirectDns() {
+        val base = EngineFixtures.baseSettings()
+        val remoteFinal = base.copy(dns = base.dns.copy(finalTarget = DnsTarget.REMOTE))
+        val servers = json(success(request(remoteFinal), KernelEngine.XRAY).content)["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
+        val direct = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-direct" }
+        assertEquals("REMOTE final 时直连服务器不得作为 fallback", "true", direct["skipFallback"]!!.jsonPrimitive.content)
+        val lanDns = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-direct" }
+        val domains = lanDns["domains"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue("LAN suffix 应由直连 DNS 处理：$domains", listOf("domain:lan", "domain:local", "domain:home.arpa", "domain:internal", "domain:localhost").all { it in domains })
+    }
+
+    @Test
+    fun mihomoRemoteResolverRejectsMissingRemoteAndGlobalWarningsRemainVisible() {
+        val base = EngineFixtures.baseSettings()
+        val missing = base.copy(dns = base.dns.copy(remote = base.dns.remote.copy(host = ""), resolveProxyDomainsVia = DnsTarget.REMOTE))
+        assertTrue(failure(request(missing), KernelEngine.MIHOMO).any { it.code == "DNS_PROXY_RESOLVE_MISSING" })
+        val global = base.copy(routeMode = RouteMode.GLOBAL, dns = base.dns.copy(direct = base.dns.direct.copy(detour = DnsDetour.DIRECT), fakeIp = true))
+        val warnings = success(request(global), KernelEngine.SING_BOX).warnings.map { it.code }
+        assertTrue("GLOBAL 私有 DNS 提示缺失：$warnings", "DNS_GLOBAL_PRIVATE_DIRECT" in warnings)
+        assertTrue("HTTPS/SVCB suppression 提示缺失：$warnings", "DNS_HTTPS_SVCB_SUPPRESSED" in warnings)
+        assertTrue("DoT 853 提示缺失：$warnings", "DNS_DOT_853_UNMITIGATED" in warnings)
     }
 
     // ------------------------------------------------------------------ 18 final 与服务器选择

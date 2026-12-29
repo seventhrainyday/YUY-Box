@@ -1,5 +1,6 @@
 package com.yuybox.app.ui
 
+import android.app.Activity
 import com.yuybox.app.ui.icons.YuyIcons
 
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -58,6 +59,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,11 +71,14 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yuybox.app.data.DeepLinkAction
 import com.yuybox.app.BuildConfig
@@ -94,7 +99,11 @@ import com.yuybox.app.ui.screens.SubscriptionsScreen
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.AppearanceBackdrop
+import com.yuybox.app.ui.theme.AppearanceState
+import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.YuyBoxTheme
+import com.yuybox.app.ui.theme.connectionDotColor
 import com.yuybox.app.ui.theme.formatBytes
 import com.yuybox.app.ui.theme.formatSpeed
 import com.yuybox.app.ui.theme.tr
@@ -136,6 +145,8 @@ private fun screenTitle(screen: AppScreen): String = when (screen) {
 @Composable
 fun YuyBoxAppUi(viewModel: MainViewModel) {
     val ui by viewModel.ui.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val appearance = remember(context) { AppearanceState(context) }
     val vpnLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         viewModel.onVpnPermissionResult(result.resultCode == android.app.Activity.RESULT_OK)
     }
@@ -151,11 +162,12 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
             notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    YuyBoxTheme(ui.settings) {
+    YuyBoxTheme(ui.settings, appearance.palette, appearance.opacity) {
+        MatchSystemBarIcons()
         when {
             !ui.settingsLoaded -> LoadingSplash()
             ui.locked -> LockScreen(ui, viewModel)
-            else -> MainScaffold(ui, viewModel)
+            else -> MainScaffold(ui, viewModel, appearance)
         }
         ui.pendingDeepLink?.let { action ->
             DeepLinkConfirmDialog(
@@ -173,6 +185,19 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
                 onDisable = { viewModel.disableUnsupportedRules() },
                 onCancel = { viewModel.cancelRuleDegrade() },
             )
+        }
+    }
+}
+
+@Composable
+private fun MatchSystemBarIcons() {
+    val activity = LocalContext.current as? Activity ?: return
+    val view = LocalView.current
+    val lightIconsBackground = !LocalGlass.current.dark
+    SideEffect {
+        WindowCompat.getInsetsController(activity.window, view).apply {
+            isAppearanceLightStatusBars = lightIconsBackground
+            isAppearanceLightNavigationBars = lightIconsBackground
         }
     }
 }
@@ -371,7 +396,7 @@ private fun LockScreen(ui: UiState, viewModel: MainViewModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
+private fun MainScaffold(ui: UiState, viewModel: MainViewModel, appearance: AppearanceState) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -387,14 +412,9 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
             viewModel.clearActionMessage()
         }
     }
-    val background = Brush.verticalGradient(
-        listOf(
-            MaterialTheme.colorScheme.background,
-            MaterialTheme.colorScheme.surfaceContainerLow,
-            MaterialTheme.colorScheme.background,
-        ),
-    )
-    Box(Modifier.fillMaxSize().background(background)) {
+    val scheme = MaterialTheme.colorScheme
+    val glass = LocalGlass.current
+    AppearanceBackdrop(appearance) { hasPhoto ->
         ModalNavigationDrawer(
             drawerState = drawerState,
             gesturesEnabled = drawerState.isOpen,
@@ -402,7 +422,7 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
                 ModalDrawerSheet(
                     modifier = Modifier.width(300.dp),
                     drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
-                    drawerContainerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+                    drawerContainerColor = glass.chrome(scheme, minimum = 0.96f),
                 ) {
                     Column(Modifier.padding(horizontal = 12.dp)) {
                         Spacer(Modifier.height(20.dp))
@@ -433,7 +453,9 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
                                 },
                                 icon = { Icon(entry.icon, contentDescription = null) },
                                 colors = NavigationDrawerItemDefaults.colors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                                    selectedContainerColor = scheme.primaryContainer,
+                                    selectedTextColor = scheme.onPrimaryContainer,
+                                    selectedIconColor = scheme.onPrimaryContainer,
                                 ),
                                 modifier = Modifier.padding(vertical = 1.dp),
                             )
@@ -481,8 +503,8 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
                             }
                         },
                         colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
-                            scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                            containerColor = glass.chrome(scheme),
+                            scrolledContainerColor = glass.chrome(scheme, minimum = 0.92f),
                         ),
                     )
                 },
@@ -500,7 +522,7 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel) {
                         AppScreen.CONNECTIONS -> ConnectionsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.LOGS -> LogsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.BACKUP -> BackupScreen(ui, viewModel, Modifier.fillMaxSize())
-                        AppScreen.SETTINGS -> SettingsScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.SETTINGS -> SettingsScreen(ui, viewModel, appearance, hasPhoto, scope, Modifier.fillMaxSize())
                         AppScreen.CONFIG_PREVIEW -> ConfigPreviewScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.ABOUT -> AboutScreen(ui, viewModel, Modifier.fillMaxSize())
                     }
@@ -516,6 +538,7 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
     val connected = status == ConnectionStatus.STARTED
     val starting = status == ConnectionStatus.STARTING || ui.busy
     val scheme = MaterialTheme.colorScheme
+    val glass = LocalGlass.current
     val traffic by viewModel.trafficFlow.collectAsStateWithLifecycle()
     val currentLabel = when (ui.connectedProfileName) {
         "direct" -> tr("直连模式", "Direct mode")
@@ -524,8 +547,8 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
     }.ifBlank { tr("当前节点", "Current profile") }
     val statusColor by animateColorAsState(
         targetValue = when (status) {
-            ConnectionStatus.STARTED -> Color(0xFF2E9E5B)
-            ConnectionStatus.STARTING -> Color(0xFFD99A00)
+            ConnectionStatus.STARTED -> connectionDotColor(glass.dark, starting = false)
+            ConnectionStatus.STARTING -> connectionDotColor(glass.dark, starting = true)
             ConnectionStatus.FAILED -> scheme.error
             else -> scheme.outline
         },
@@ -540,7 +563,8 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        color = scheme.surface,
+        color = glass.chrome(scheme, minimum = 0.88f),
+        contentColor = scheme.onSurface,
         // 底栏只保留顶边分隔线（不再四周描边/投影）。
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,

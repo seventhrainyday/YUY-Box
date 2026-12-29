@@ -3,20 +3,23 @@ package com.yuybox.app.data
 import android.content.Context
 import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.CorruptionException
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.yuybox.core.config.LogRedactor
-import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.AppSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
@@ -28,43 +31,34 @@ class SettingsRepository(
     private val cipher: SecretCipher,
 ) {
     private val key = stringPreferencesKey(KEY_SETTINGS)
+    private val codec = SettingsCodec(cipher::decrypt, cipher::encrypt)
+    private val readAttempt = MutableStateFlow(0L)
 
-    private fun decode(raw: String?): AppSettings {
-        if (raw.isNullOrBlank()) return AppSettings()
-        val parsed = try {
-            AppJson.decodeFromString(AppSettings.serializer(), raw)
-        } catch (t: Throwable) {
-            Log.w(TAG, LogRedactor.redact("settings JSON corrupted, using defaults: ${t.javaClass.simpleName}"))
-            return AppSettings()
+    private fun report(state: SettingsReadState): SettingsReadState {
+        if (state.issues.isNotEmpty()) {
+            Log.w(TAG, LogRedactor.redact("settings unreadable: ${state.issues.joinToString { it.name }}"))
         }
-        return try {
-            parsed.copy(
-                webDavPassword = cipher.decrypt(parsed.webDavPassword),
-                lanPassword = cipher.decrypt(parsed.lanPassword),
-            )
-        } catch (t: Throwable) {
-            Log.w(TAG, LogRedactor.redact("settings secrets undecryptable, using defaults"))
-            AppSettings()
-        }
+        return state
     }
 
-    private fun encode(settings: AppSettings): String {
-        val stored = settings.copy(
-            webDavPassword = cipher.encrypt(settings.webDavPassword),
-            lanPassword = cipher.encrypt(settings.lanPassword),
-        )
-        return AppJson.encodeToString(AppSettings.serializer(), stored)
-    }
-
-    val settings: Flow<AppSettings> = context.settingsDataStore.data
-        .catch { e ->
-            if (e is IOException) emit(emptyPreferences()) else throw e
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val readState: Flow<SettingsReadState> = readAttempt.flatMapLatest {
+        context.settingsDataStore.data.map { prefs -> codec.read(prefs[key]) }.catch { e ->
+            if (e is IOException || e is CorruptionException) emit(SettingsReadState(null, setOf(SettingsIssue.STORAGE)))
+            else throw e
         }
-        .map { prefs -> decode(prefs[key]) }
-        .distinctUntilChanged()
+    }.distinctUntilChanged().map(::report)
 
-    suspend fun current(): AppSettings =
-        withContext(Dispatchers.IO) { decode(context.settingsDataStore.data.first()[key]) }
+    val settings: Flow<AppSettings> = readState.mapNotNull { it.settings }.distinctUntilChanged()
+
+    fun retryRead() { readAttempt.update { it + 1 } }
+
+    suspend fun currentState(): SettingsReadState = withContext(Dispatchers.IO) { readState.first() }
+
+    suspend fun current(): AppSettings {
+        val state = currentState()
+        return state.settings ?: throw SettingsUnavailableException(state.issues.first())
+    }
 
     /**
      * 24：原子读改写；transform 在 DataStore.edit 内对「最新值」执行，禁止调用方先 current()
@@ -73,16 +67,21 @@ class SettingsRepository(
      */
     suspend fun update(transform: (AppSettings) -> AppSettings): Pair<AppSettings, AppSettings> =
         withContext(Dispatchers.IO) {
-            var before: AppSettings? = null
-            var after: AppSettings? = null
-            context.settingsDataStore.edit { prefs ->
-                val current = decode(prefs[key])
-                val next = transform(current)
-                before = current
-                after = next
-                prefs[key] = encode(next)
+            var edit: SettingsCodec.Edit? = null
+            try {
+                context.settingsDataStore.edit { prefs ->
+                    val result = codec.edit(prefs[key], transform)
+                    edit = result
+                    result.replacement?.let { prefs[key] = it }
+                }
+            } catch (e: SettingsUnavailableException) {
+                retryRead()
+                throw e
+            } catch (e: IOException) {
+                retryRead()
+                throw SettingsUnavailableException(SettingsIssue.STORAGE)
             }
-            (before ?: AppSettings()) to (after ?: AppSettings())
+            checkNotNull(edit).let { it.before to it.after }
         }
 
     companion object {

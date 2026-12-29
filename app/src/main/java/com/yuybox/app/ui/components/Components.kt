@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.latencyColor
 
 /**
@@ -74,11 +75,9 @@ fun YuyCard(
 ) {
     val scheme = MaterialTheme.colorScheme
     val shape = MaterialTheme.shapes.large
-    val container = if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh
-    val border = BorderStroke(
-        1.dp,
-        if (selected) scheme.primary.copy(alpha = 0.55f) else scheme.outlineVariant.copy(alpha = 0.35f),
-    )
+    val glass = LocalGlass.current
+    val container = glass.card(scheme, selected)
+    val border = BorderStroke(1.dp, glass.outline(scheme, selected))
     val contentColor = if (selected) scheme.onPrimaryContainer else scheme.onSurface
     if (onClick != null) {
         // 使用 Surface 自带的 onClick 重载：Material3 会把涟漪裁剪在 shape 内，避免溢出圆角。
@@ -190,9 +189,10 @@ fun DropdownField(
     enabled: Boolean = true,
     /** 这些 optionValue 对应的选项置灰不可选（例如当前内核不支持的规则类型/出站）。 */
     disabledValues: Set<String> = emptySet(),
+    displayValue: String? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val selectedLabel = options.firstOrNull { it.first == value }?.second ?: value
+    val selectedLabel = displayValue ?: options.firstOrNull { it.first == value }?.second ?: value
     Column(modifier) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(4.dp))
@@ -238,7 +238,8 @@ fun LatencyBadge(ms: Int?, modifier: Modifier = Modifier, text: String? = null) 
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(10.dp),
-        color = color.copy(alpha = 0.14f),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = color,
         border = BorderStroke(1.dp, color.copy(alpha = 0.4f)),
     ) {
         Text(
@@ -287,10 +288,10 @@ enum class BannerTone { INFO, WARN, ERROR, OK }
 fun InfoBanner(text: String, modifier: Modifier = Modifier, tone: BannerTone = BannerTone.INFO, icon: ImageVector? = null) {
     val scheme = MaterialTheme.colorScheme
     val (bg, fg, defaultIcon) = when (tone) {
-        BannerTone.INFO -> Triple(scheme.secondaryContainer.copy(alpha = 0.8f), scheme.onSecondaryContainer, YuyIcons.Info)
-        BannerTone.WARN -> Triple(scheme.tertiaryContainer.copy(alpha = 0.85f), scheme.onTertiaryContainer, YuyIcons.Warning)
-        BannerTone.ERROR -> Triple(scheme.errorContainer.copy(alpha = 0.85f), scheme.onErrorContainer, YuyIcons.Warning)
-        BannerTone.OK -> Triple(scheme.primaryContainer.copy(alpha = 0.8f), scheme.onPrimaryContainer, YuyIcons.Check)
+        BannerTone.INFO -> Triple(scheme.secondaryContainer, scheme.onSecondaryContainer, YuyIcons.Info)
+        BannerTone.WARN -> Triple(scheme.tertiaryContainer, scheme.onTertiaryContainer, YuyIcons.Warning)
+        BannerTone.ERROR -> Triple(scheme.errorContainer, scheme.onErrorContainer, YuyIcons.Warning)
+        BannerTone.OK -> Triple(scheme.primaryContainer, scheme.onPrimaryContainer, YuyIcons.Check)
     }
     Surface(modifier = modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = bg) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.Top) {

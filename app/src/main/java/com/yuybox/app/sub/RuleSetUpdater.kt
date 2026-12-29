@@ -10,11 +10,17 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 
-data class RuleSetRefreshSummary(val updated: Int, val failed: Int, val messages: List<String>)
+data class RuleSetRefreshSummary(val updated: Int, val failed: Int, val messages: List<String>) {
+    /** Number of actual cache replacements; unchanged bytes are successful but do not require reload. */
+    val changed: Boolean get() = updated > 0
+}
 
 /**
  * 规则集缓存管理器：下载到 files/rulesets/<tag>.srs，先写 .tmp 后原子替换；
@@ -28,7 +34,11 @@ class RuleSetUpdater(
         .callTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .build(),
+    /** Allows tests to exercise validation without depending on the upstream network. */
+    private val validateSrs: (ByteArray) -> Boolean = ::isValidSrs,
+    private val urlForDefinition: (RuleSetDefinition) -> String = { it.url },
 ) {
+    private data class DownloadResult(val success: Boolean, val changed: Boolean)
     val directory: File = File(filesDir, RULESET_DIR)
 
     fun directoryPath(): String {
@@ -39,7 +49,8 @@ class RuleSetUpdater(
     /** 已成功缓存（存在且非空）的规则集 tag 集合，传给 ConfigGenerator.availableRuleSets。 */
     fun cachedTags(): Set<String> {
         val files = directory.listFiles() ?: return emptySet()
-        return files.filter { it.isFile && it.name.endsWith(".srs") && it.length() > 0L }
+        return files.filter { it.isFile && it.name.endsWith(".srs") && it.length() > 0L &&
+            runCatching { validateSrs(Files.readAllBytes(it.toPath())) }.getOrDefault(false) }
             .map { it.name.removeSuffix(".srs") }
             .toSet()
     }
@@ -69,7 +80,7 @@ class RuleSetUpdater(
         val failed = ArrayList<String>()
         for (tag in missing) {
             val definition = tagToDefinition(tag) ?: continue
-            if (!download(definition)) failed += tag
+            if (!download(definition).success) failed += tag
         }
         failed
     }
@@ -85,49 +96,59 @@ class RuleSetUpdater(
         return RuleSets.definition(kind, tag.substring(idx + 1))
     }
 
-    private fun download(definition: RuleSetDefinition): Boolean {
+    private fun download(definition: RuleSetDefinition): DownloadResult {
         directory.mkdirs()
         val target = File(directory, definition.fileName)
-        val tmp = File(directory, definition.fileName + ".tmp")
-        return try {
+        return synchronized(fileLocks.computeIfAbsent(target.absolutePath) { Any() }) {
+          val tmp = File.createTempFile("${definition.fileName}.", ".tmp", directory)
+          try {
             val request = Request.Builder()
-                .url(definition.url)
+                .url(urlForDefinition(definition))
                 .header("User-Agent", "YUY-Box/1.0 (Android; sing-box 1.14.11)")
                 .build()
             http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     Log.w(TAG, LogRedactor.redact("ruleset ${definition.tag} HTTP ${response.code}"))
-                    tmp.delete()
-                    return false
+                    return DownloadResult(false, false)
                 }
                 val bytes = (response.body?.bytes() ?: ByteArray(0))
                 if (bytes.isEmpty()) {
-                    tmp.delete()
-                    return false
+                    return DownloadResult(false, false)
                 }
                 if (bytes.size > MAX_RULESET_BYTES) {
                     Log.w(TAG, LogRedactor.redact("ruleset ${definition.tag} too large: ${bytes.size}"))
-                    tmp.delete()
-                    return false
+                    return DownloadResult(false, false)
                 }
-                tmp.writeBytes(bytes)
-                try {
-                    Files.move(
-                        tmp.toPath(),
-                        target.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE,
-                    )
-                } catch (t: Throwable) {
-                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                if (!validateSrs(bytes)) {
+                    Log.w(TAG, LogRedactor.redact("ruleset ${definition.tag} invalid SRS format"))
+                    return DownloadResult(false, false)
                 }
+                val oldHash = if (target.isFile) runCatching { sha256(Files.readAllBytes(target.toPath())) }.getOrNull() else null
+                val newHash = sha256(bytes)
+                if (oldHash == newHash) return DownloadResult(true, false)
+                FileOutputStream(tmp).use { output ->
+                    output.write(bytes)
+                    output.flush()
+                    output.fd.sync()
+                }
+                if (!validateSrs(Files.readAllBytes(tmp.toPath()))) return DownloadResult(false, false)
+                // Same-directory ATOMIC_MOVE only. If the filesystem cannot guarantee atomicity,
+                // fail and retain the previous target rather than silently downgrading the write.
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
                 Log.i(TAG, LogRedactor.redact("ruleset ${definition.tag} updated (${bytes.size} bytes)"))
-                true
+                DownloadResult(true, true)
             }
-        } catch (t: Throwable) {
+          } catch (t: Throwable) {
             Log.w(TAG, LogRedactor.redact("ruleset ${definition.tag} download failed: ${t.javaClass.simpleName}"))
-            runCatching { tmp.delete() }
-            false
+            DownloadResult(false, false)
+          } finally {
+              runCatching { Files.deleteIfExists(tmp.toPath()) }
+          }
         }
     }
 
@@ -138,9 +159,9 @@ class RuleSetUpdater(
         var failed = 0
         val messages = ArrayList<String>()
         for (definition in definitions) {
-            if (download(definition)) {
-                updated++
-            } else {
+            val result = download(definition)
+            if (result.changed) updated++
+            if (!result.success) {
                 failed++
                 messages += "${definition.tag} 更新失败，继续使用旧缓存"
             }
@@ -152,5 +173,14 @@ class RuleSetUpdater(
         private const val TAG = "RuleSetUpdater"
         private const val RULESET_DIR = "rulesets"
         private const val MAX_RULESET_BYTES = 32L * 1024 * 1024
+        private val fileLocks = ConcurrentHashMap<String, Any>()
+
+        /** Binary sing-box rule-set container: SRS magic plus supported format version. */
+        internal fun isValidSrs(bytes: ByteArray): Boolean =
+            bytes.size >= 5 && bytes[0] == 'S'.code.toByte() && bytes[1] == 'R'.code.toByte() &&
+                bytes[2] == 'S'.code.toByte() && bytes[3].toInt() == 1
+
+        private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
+            .digest(bytes).joinToString("") { "%02x".format(it) }
     }
 }

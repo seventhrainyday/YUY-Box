@@ -15,7 +15,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -40,8 +39,8 @@ fun resolveLanguage(code: String): AppLanguage = when (code) {
 }
 
 // 浅色：偏冷的雾白底 + 深松石绿主色，弱化阴影，强调卡片层次
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF176B54),
+internal val LightColors = lightColorScheme(
+    primary = Color(0xFF105B47),
     onPrimary = Color(0xFFFFFFFF),
     primaryContainer = Color(0xFFA9F2D6),
     onPrimaryContainer = Color(0xFF002117),
@@ -53,7 +52,7 @@ private val LightColors = lightColorScheme(
     onTertiary = Color(0xFFFFFFFF),
     tertiaryContainer = Color(0xFFC2E8FB),
     onTertiaryContainer = Color(0xFF001F2B),
-    error = Color(0xFFBA1A1A),
+    error = Color(0xFF981414),
     onError = Color(0xFFFFFFFF),
     errorContainer = Color(0xFFFFDAD6),
     onErrorContainer = Color(0xFF410002),
@@ -63,7 +62,7 @@ private val LightColors = lightColorScheme(
     onSurface = Color(0xFF171D1A),
     surfaceVariant = Color(0xFFDBE5DF),
     onSurfaceVariant = Color(0xFF3F4944),
-    outline = Color(0xFF6F7A74),
+    outline = Color(0xFF4F5C55),
     outlineVariant = Color(0xFFBFC9C3),
     surfaceContainerLowest = Color(0xFFFFFFFF),
     surfaceContainerLow = Color(0xFFEFF3F0),
@@ -73,7 +72,7 @@ private val LightColors = lightColorScheme(
 )
 
 // 深色：不是简单反色——低饱和墨绿底、分层表面、提亮的薄荷绿主色与柔和的黄/红错误色
-private val DarkColors = darkColorScheme(
+internal val DarkColors = darkColorScheme(
     primary = Color(0xFF8CD5B9),
     onPrimary = Color(0xFF00382A),
     primaryContainer = Color(0xFF1B5243),
@@ -96,7 +95,7 @@ private val DarkColors = darkColorScheme(
     onSurface = Color(0xFFDDE5DF),
     surfaceVariant = Color(0xFF3F4944),
     onSurfaceVariant = Color(0xFFBFC9C3),
-    outline = Color(0xFF89938D),
+    outline = Color(0xFFA9B5AE),
     outlineVariant = Color(0xFF3F4944),
     surfaceContainerLowest = Color(0xFF08100D),
     surfaceContainerLow = Color(0xFF121B17),
@@ -124,22 +123,30 @@ private val YuyTypography = baseTypography.copy(
 )
 
 @Composable
-fun YuyBoxTheme(settings: AppSettings, content: @Composable () -> Unit) {
+internal fun YuyBoxTheme(
+    settings: AppSettings,
+    palette: AppearancePalette? = null,
+    opacity: Int = DEFAULT_GLASS_OPACITY,
+    content: @Composable () -> Unit,
+) {
     val dark = when (settings.themeMode) {
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
     val context = LocalContext.current
-    val colors = remember(dark, settings.dynamicColor, settings.themeMode) {
-        if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val colors = remember(dark, palette, settings.dynamicColor, context) {
+        if (palette != null) {
+            presetColorScheme(palette, dark)
+        } else if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
         } else {
-            if (dark) DarkColors else LightColors
+            presetColorScheme(AppearancePalette.JADE, dark)
         }
     }
     val language = remember(settings.language) { resolveLanguage(settings.language) }
-    CompositionLocalProvider(LocalAppLanguage provides language) {
+    val glass = remember(dark, opacity) { GlassTokens(opacity, dark) }
+    CompositionLocalProvider(LocalAppLanguage provides language, LocalGlass provides glass) {
         MaterialTheme(colorScheme = colors, shapes = YuyShapes, typography = YuyTypography, content = content)
     }
 }
@@ -147,14 +154,15 @@ fun YuyBoxTheme(settings: AppSettings, content: @Composable () -> Unit) {
 /** 延迟分级：绿 ≤150ms，黄 ≤400ms，红 >400ms，无结果/失败为灰。 */
 @Composable
 fun latencyColor(ms: Int?): Color {
-    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    // 浅色档位在卡片背景（#E3E9E5）上均达到 WCAG AA 4.5:1 以上对比度
-    // （审计第 16 项：原 #1F8A55/#B8860B/#7C8782 分别只有约 3.5/2.6/3.0）。
+    return latencyColor(ms, LocalGlass.current.dark)
+}
+
+internal fun latencyColor(ms: Int?, dark: Boolean): Color {
     return when {
-        ms == null || ms <= 0 -> if (dark) Color(0xFF9AA7A0) else Color(0xFF5B6762)
-        ms <= 150 -> if (dark) Color(0xFF7FDCA6) else Color(0xFF127043)
-        ms <= 400 -> if (dark) Color(0xFFFFD166) else Color(0xFF7A5A00)
-        else -> if (dark) Color(0xFFFF8F85) else Color(0xFFA61B1B)
+        ms == null || ms <= 0 -> if (dark) Color(0xFFB3BEB8) else Color(0xFF465650)
+        ms <= 150 -> if (dark) Color(0xFF90E7B4) else Color(0xFF0B5934)
+        ms <= 400 -> if (dark) Color(0xFFFFD878) else Color(0xFF634600)
+        else -> if (dark) Color(0xFFFFACA5) else Color(0xFF8A1111)
     }
 }
 

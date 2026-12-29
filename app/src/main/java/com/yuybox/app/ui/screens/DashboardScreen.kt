@@ -98,6 +98,11 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
                 InfoBanner(ui.pendingRestartNotice!!, tone = BannerTone.WARN)
             }
         }
+        if (ui.serviceWarnings.isNotEmpty()) {
+            item(key = "service-warnings") {
+                InfoBanner(ui.serviceWarnings.joinToString("\n"), tone = BannerTone.WARN)
+            }
+        }
         // 1.0.16 第三轮：lanShare 通配监听未校验（/proc 不可读回退回环连接）必须明示在主页横幅，不只写日志。
         ui.lanShareWildcardBanner?.takeIf { it.isNotBlank() }?.let { banner ->
             item(key = "lanshare-wildcard-banner") {

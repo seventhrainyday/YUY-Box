@@ -678,8 +678,7 @@ internal object EngineMatrix {
             refs += ProfileFeatureRef(key, field, subject, override)
         }
         val reality = profile.fieldBool(FieldKeys.REALITY) ||
-            profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true) ||
-            profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
+            profile.field(FieldKeys.SECURITY).trim().equals("reality", ignoreCase = true)
         if (reality) {
             add("feature.reality", "fields.${FieldKeys.REALITY}", "REALITY")
             if (profile.field("mldsa65Verify").isNotBlank()) {

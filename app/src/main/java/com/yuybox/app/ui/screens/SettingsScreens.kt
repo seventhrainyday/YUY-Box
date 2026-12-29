@@ -4,6 +4,8 @@ import com.yuybox.app.ui.icons.YuyIcons
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -26,6 +28,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -37,6 +40,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,6 +60,10 @@ import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.AppearancePalette
+import com.yuybox.app.ui.theme.AppearanceState
+import com.yuybox.app.ui.theme.MAX_GLASS_OPACITY
+import com.yuybox.app.ui.theme.MIN_GLASS_OPACITY
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
@@ -62,6 +71,9 @@ import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.ThemeMode
 import com.yuybox.core.model.TunStack
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
@@ -72,6 +84,87 @@ private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> U
     }
 }
 
+@Composable
+private fun AppearanceSettingsCard(
+    ui: UiState,
+    viewModel: MainViewModel,
+    appearance: AppearanceState,
+    hasPhoto: Boolean,
+    changingPhoto: Boolean,
+    photoError: Boolean,
+    onChoosePhoto: () -> Unit,
+    onClearPhoto: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    SettingsCard(tr("外观", "Appearance")) {
+        DropdownField(
+            label = tr("主题", "Theme"),
+            value = ui.settings.themeMode.name,
+            options = listOf(
+                ThemeMode.SYSTEM.name to tr("跟随系统", "Follow system"),
+                ThemeMode.LIGHT.name to tr("浅色", "Light"),
+                ThemeMode.DARK.name to tr("深色", "Dark"),
+            ),
+            onSelect = { viewModel.updateSettings { s -> s.copy(themeMode = ThemeMode.valueOf(it)) } },
+        )
+        Spacer(Modifier.height(6.dp))
+        SwitchRow(
+            title = tr("动态取色（Android 12+）", "Dynamic color (Android 12+)"),
+            subtitle = tr("使用系统壁纸配色；选择预设后自动关闭", "Use system wallpaper colors; choosing a preset turns this off"),
+            checked = ui.settings.dynamicColor && appearance.palette == null,
+            enabled = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S,
+            onCheckedChange = { checked ->
+                if (checked) appearance.followSystemPalette()
+                viewModel.updateSettings { s -> s.copy(dynamicColor = checked) }
+            },
+        )
+        val dynamic = appearance.palette == null && ui.settings.dynamicColor &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+        DropdownField(
+            label = tr("配色预设", "Color preset"),
+            value = if (dynamic) "dynamic" else (appearance.palette ?: AppearancePalette.JADE).wire,
+            options = AppearancePalette.entries.map { it.wire to tr(it.zh, it.en) },
+            displayValue = if (dynamic) tr("系统动态配色", "System dynamic colors") else null,
+            onSelect = { wire -> AppearancePalette.fromWire(wire)?.let { appearance.selectPalette(it) } },
+        )
+        Spacer(Modifier.height(10.dp))
+        val opacityLabel = tr("玻璃不透明度", "Glass opacity")
+        Text("$opacityLabel · ${appearance.opacity}%", style = MaterialTheme.typography.labelLarge, color = scheme.onSurface)
+        Slider(
+            value = appearance.opacity.toFloat(),
+            onValueChange = { appearance.previewOpacity(it.roundToInt()) },
+            onValueChangeFinished = appearance::commitOpacity,
+            valueRange = MIN_GLASS_OPACITY.toFloat()..MAX_GLASS_OPACITY.toFloat(),
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = opacityLabel },
+        )
+        Text(
+            tr("仅调整玻璃面板，文字和关键控件保持清晰。", "Changes panel fill only; text and important controls remain legible."),
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(tr("自定义背景", "Custom background"), style = MaterialTheme.typography.labelLarge)
+        Text(
+            tr("仅保存在此设备，不随备份或同步传输。", "Stored on this device only; not exported or synced."),
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = onChoosePhoto, enabled = !changingPhoto) {
+                Text(if (hasPhoto) tr("更换图片", "Replace image") else tr("选择图片", "Choose image"))
+            }
+            if (hasPhoto) TextButton(onClick = onClearPhoto, enabled = !changingPhoto) {
+                Text(tr("恢复默认", "Reset"))
+            }
+        }
+        if (changingPhoto) {
+            Text(tr("正在应用背景…", "Applying background…"), style = MaterialTheme.typography.bodySmall)
+        } else if (photoError) {
+            InfoBanner(tr("图片无法读取，已保留当前背景。", "Could not read that image. The current background was kept."), tone = BannerTone.ERROR)
+        }
+    }
+}
+
 private fun kernelDisplayName(engine: KernelEngine): String = when (engine) {
     KernelEngine.SING_BOX -> "sing-box"
     KernelEngine.MIHOMO -> "Mihomo"
@@ -79,7 +172,29 @@ private fun kernelDisplayName(engine: KernelEngine): String = when (engine) {
 }
 
 @Composable
-fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+internal fun SettingsScreen(
+    ui: UiState,
+    viewModel: MainViewModel,
+    appearance: AppearanceState,
+    hasPhoto: Boolean,
+    appearanceScope: CoroutineScope,
+    modifier: Modifier = Modifier,
+) {
+    var changingPhoto by remember { mutableStateOf(false) }
+    var photoError by remember { mutableStateOf(false) }
+    val wallpaperPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null && !changingPhoto) {
+            changingPhoto = true
+            photoError = false
+            appearanceScope.launch {
+                try {
+                    photoError = !appearance.importPhoto(uri)
+                } finally {
+                    changingPhoto = false
+                }
+            }
+        }
+    }
     var mtuText by remember(ui.settings.tunMtu) { mutableStateOf(ui.settings.tunMtu.toString()) }
     var portText by remember(ui.settings.localSocksPort) { mutableStateOf(ui.settings.localSocksPort.toString()) }
     var lanUser by remember(ui.settings.lanUsername) { mutableStateOf(ui.settings.lanUsername) }
@@ -112,25 +227,21 @@ fun SettingsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(key = "appearance") {
-            SettingsCard(tr("外观", "Appearance")) {
-                DropdownField(
-                    label = tr("主题", "Theme"),
-                    value = ui.settings.themeMode.name,
-                    options = listOf(
-                        ThemeMode.SYSTEM.name to tr("跟随系统", "Follow system"),
-                        ThemeMode.LIGHT.name to tr("浅色", "Light"),
-                        ThemeMode.DARK.name to tr("深色", "Dark"),
-                    ),
-                    onSelect = { viewModel.updateSettings { s -> s.copy(themeMode = ThemeMode.valueOf(it)) } },
-                )
-                Spacer(Modifier.height(6.dp))
-                SwitchRow(
-                    title = tr("动态取色（Android 12+）", "Dynamic color (Android 12+)"),
-                    subtitle = tr("使用系统壁纸配色；关闭后使用 YUY-Box 自有配色", "Use wallpaper colors; off uses YUY-Box colors"),
-                    checked = ui.settings.dynamicColor,
-                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(dynamicColor = checked) } },
-                )
-            }
+            AppearanceSettingsCard(
+                ui, viewModel, appearance, hasPhoto, changingPhoto, photoError,
+                onChoosePhoto = { wallpaperPicker.launch("image/*") },
+                onClearPhoto = {
+                    changingPhoto = true
+                    photoError = false
+                    appearanceScope.launch {
+                        try {
+                            appearance.clearPhoto()
+                        } finally {
+                            changingPhoto = false
+                        }
+                    }
+                },
+            )
         }
         item(key = "language") {
             SettingsCard(tr("语言", "Language")) {

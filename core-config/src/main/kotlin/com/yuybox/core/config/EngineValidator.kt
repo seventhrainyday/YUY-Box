@@ -367,8 +367,7 @@ internal class EngineValidator(
 
         // REALITY 及其组合
         val reality = profile.fieldBool(FieldKeys.REALITY) ||
-            profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true) ||
-            profile.field(FieldKeys.PUBLIC_KEY).isNotBlank()
+            profile.field(FieldKeys.SECURITY).trim().equals("reality", ignoreCase = true)
         val ech = profile.field(FieldKeys.ECH_CONFIG).trim()
         if (reality) {
             if (EngineMatrix.isV2RayTransportProtocol(type) && network.isNotEmpty()) {
@@ -774,7 +773,7 @@ internal class EngineValidator(
                     addWarning(
                         "XRAY_APP_RULE_TO_VPN",
                         "$path.type",
-                        "${rule.type} 规则出站为 direct：Xray 无法按应用路由，已自动翻译为 VpnService disallowed 名单（这些应用绕过 VPN 直连）",
+                        "${rule.type} 规则出站为 direct：Xray 无法按应用路由，已自动翻译为 VpnService disallowed 名单（这些应用绕过 VPN 直连）；发生在 Xray 路由之前，不保留规则顺序",
                         "需要进入隧道后按应用选代理请改用 sing-box / Mihomo；UID 规则需能解析到包名",
                     )
                 }

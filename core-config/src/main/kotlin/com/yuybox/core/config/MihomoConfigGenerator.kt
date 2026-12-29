@@ -1146,9 +1146,11 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             if (fakeIpActive) {
                 put("fake-ip-range", "198.18.0.0/15")
                 if (dnsIpv6) put("fake-ip-range6", "fc00::/18")
+                // LAN 域名不得取得 FakeIP；与三核其余实现一致，DNS 直接解析到真实地址。
+                put("fake-ip-filter", DnsServerRules.LAN_DOMAIN_SUFFIXES.map { "+.$it" })
                 if (isRule && settings.bypassCn) {
                     // 国内域名不分配 FakeIP，走直连 DNS 解析；与 GEOSITE,cn,DIRECT 语义一致。
-                    put("fake-ip-filter", listOf("geosite:cn"))
+                    put("fake-ip-filter", DnsServerRules.LAN_DOMAIN_SUFFIXES.map { "+.$it" } + "geosite:cn")
                 }
             }
             val finalServers = if (isDirect) directList else when (dns.finalTarget) {
@@ -1169,6 +1171,14 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 put("default-nameserver", directList)
             }
             if (policy.isNotEmpty()) put("nameserver-policy", policy)
+            // LAN suffix policy 必须独立指向直连 DNS，即使 final=REMOTE 或 FakeIP 打开也不交给 remote。
+            if (directList.isNotEmpty()) {
+                for (suffix in DnsServerRules.LAN_DOMAIN_SUFFIXES) {
+                    val key = "+.$suffix"
+                    if (!policy.containsKey(key)) policy[key] = directList
+                }
+                put("nameserver-policy", policy)
+            }
         }
 
         // 入站 / TUN
