@@ -15,6 +15,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import com.yuybox.app.system.ProcessRestart
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
