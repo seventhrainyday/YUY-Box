@@ -310,8 +310,13 @@ class SessionConcurrencyIntegrationTest {
                     }
                 }
                 is SessionControlCommand.Reload, is SessionControlCommand.CycleMode -> {
+                    val requestGeneration = when (command) {
+                        is SessionControlCommand.Reload -> command.requestGeneration
+                        is SessionControlCommand.CycleMode -> command.requestGeneration
+                        else -> 0L
+                    }
                     if (QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(
-                            requestGeneration = command.requestGeneration,
+                            requestGeneration = requestGeneration,
                             currentGeneration = generation.current(),
                             acceptSeqAtSubmit = -1L,
                             currentAcceptSeq = acceptSeq,
@@ -324,7 +329,7 @@ class SessionConcurrencyIntegrationTest {
                         logs += QueueRejectionSideEffectPolicy.preservedMessage(
                             command.source,
                             status,
-                            command.requestGeneration,
+                            requestGeneration,
                             generation.current(),
                         )
                     }
