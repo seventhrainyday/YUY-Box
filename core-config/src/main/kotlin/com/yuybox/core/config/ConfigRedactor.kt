@@ -13,7 +13,7 @@ import kotlinx.serialization.json.JsonPrimitive
  * 记录到 [patternErrors]，由 ConfigRedactor 走保守降级脱敏（整段打码，绝不泄漏明文）。
  */
 internal class ConfigRedactorPatterns(
-    compiler: (String) -> Regex = { Regex(it) },
+    private val compiler: (String) -> Regex = { Regex(it) },
 ) {
     private val errors = ArrayList<String>()
     val patternErrors: List<String> get() = errors.toList()
