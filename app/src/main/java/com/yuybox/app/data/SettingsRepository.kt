@@ -43,9 +43,21 @@ class SettingsRepository internal constructor(
         return state
     }
 
+    private fun storedSettings(prefs: Preferences): String? = try {
+        prefs[key]
+    } catch (e: ClassCastException) {
+        throw SettingsUnavailableException(SettingsIssue.MALFORMED_JSON)
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val readState: Flow<SettingsReadState> = readAttempt.flatMapLatest {
-        dataStore.data.map { prefs -> codec.read(prefs[key]) }.catch { e ->
+        dataStore.data.map { prefs ->
+            try {
+                codec.read(storedSettings(prefs))
+            } catch (e: SettingsUnavailableException) {
+                SettingsReadState(null, setOf(e.issue))
+            }
+        }.catch { e ->
             if (e is IOException || e is CorruptionException) emit(SettingsReadState(null, setOf(SettingsIssue.STORAGE)))
             else throw e
         }
@@ -72,7 +84,7 @@ class SettingsRepository internal constructor(
             var edit: SettingsCodec.Edit? = null
             try {
                 dataStore.edit { prefs ->
-                    val result = codec.edit(prefs[key], transform)
+                    val result = codec.edit(storedSettings(prefs), transform)
                     edit = result
                     result.replacement?.let { prefs[key] = it }
                 }

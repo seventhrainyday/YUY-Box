@@ -331,22 +331,12 @@ object SubscriptionRefreshPolicy {
             "可在编辑页选择「采用上游 / 标记为本地 / 清除」"
     }
 
-    /** fetch 前后用于并发版本校验的快照（URL/ETag/Last-Modified/更新时间）；任一变化说明期间被改动。 */
-    data class UpdateToken(
-        val url: String,
-        val etag: String?,
-        val lastModified: String?,
-        val lastUpdatedAt: Long,
-        val lastAttemptAt: Long,
-    ) {
+    /** 对比完整订阅快照，包含用户可编辑字段和创建时间；提交前必须在写事务内再次比较。 */
+    data class UpdateToken private constructor(private val snapshot: Subscription) {
+        fun matches(current: Subscription?): Boolean = current != null && of(current) == this
+
         companion object {
-            fun of(subscription: Subscription): UpdateToken = UpdateToken(
-                url = subscription.url.trim(),
-                etag = subscription.etag,
-                lastModified = subscription.lastModified,
-                lastUpdatedAt = subscription.lastUpdatedAt,
-                lastAttemptAt = subscription.lastAttemptAt,
-            )
+            fun of(subscription: Subscription) = UpdateToken(subscription.copy(url = subscription.url.trim()))
         }
     }
 
@@ -427,19 +417,9 @@ object SubscriptionReferenceCleanup {
             updated
         }
 
-        var newSelected = selectedProfileId
-        var selectedChanged = false
-        if (selectedProfileId != null && selectedProfileId in removedProfileIds) {
-            val fallback = cleanedProfiles.firstOrNull { it.enabled && it.id !in removedProfileIds }?.id
-                ?: cleanedProfiles.firstOrNull { it.id !in removedProfileIds }?.id
-            newSelected = fallback
-            selectedChanged = true
-            reports += if (fallback == null) {
-                "当前选中的节点已删除且没有其他可用节点，已清空选中项"
-            } else {
-                "当前选中的节点已删除，已切换到「${cleanedProfiles.first { it.id == fallback }.name}」"
-            }
-        }
+        val selectedChanged = selectedProfileId != null && selectedProfileId in removedProfileIds
+        val newSelected = if (selectedChanged) null else selectedProfileId
+        if (selectedChanged) reports += "当前选中的节点已删除，已清空选中项；请手动选择节点，不会自动切换出口"
 
         return Result(cleanedGroups, cleanedRules, cleanedProfiles, newSelected, selectedChanged, reports)
     }

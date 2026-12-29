@@ -24,7 +24,7 @@ class SubscriptionUpdateWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as YuyBoxApp
         return runCatching {
-            // 1.0.16 #5b：记录更新前的选中节点，更新后若它被订阅删除并自动切到 fallback，必须通知用户 + 写日志。
+            // 删除当前节点只清空选中项并通知，不把任意首项带入后台重载。
             val previousSelectedId = app.settingsRepository.current().selectedProfileId
             val previousSelectedName = previousSelectedId?.let { id ->
                 app.repository.snapshotProfiles().firstOrNull { it.id == id }?.name
@@ -43,7 +43,9 @@ class SubscriptionUpdateWorker(
                 idMap = app.repository.lastReplaceIdMap(),
             )
             // 只有节点数据实际变化（Updated，不是 304 未变化）才触发 reload；无连接只落盘。
-            BackgroundUpdateReload.afterDataUpdate(app, "subscription-worker", dataChanged = summary.updated > 0)
+            if (!app.settingsRepository.current().selectedProfileId.isNullOrBlank()) {
+                BackgroundUpdateReload.afterDataUpdate(app, "subscription-worker", dataChanged = summary.updated > 0)
+            }
             Result.success()
         }.getOrElse {
             val reason = "定时订阅更新异常：${it.message ?: it.javaClass.simpleName}（旧节点已保留）"

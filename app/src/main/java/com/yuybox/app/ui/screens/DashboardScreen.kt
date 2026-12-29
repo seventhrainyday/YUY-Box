@@ -3,6 +3,7 @@ package com.yuybox.app.ui.screens
 import com.yuybox.app.ui.icons.YuyIcons
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -12,36 +13,50 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.ui.components.EmptyState
 import com.yuybox.app.ui.components.InfoBanner
 import com.yuybox.app.ui.components.BannerTone
+import com.yuybox.app.ui.components.GlassCardTone
 import com.yuybox.app.ui.components.LatencyBadge
 import com.yuybox.app.ui.components.PillText
 import com.yuybox.app.ui.components.SectionTitle
 import com.yuybox.app.ui.components.Sparkline
 import com.yuybox.app.ui.components.SwitchRow
+import com.yuybox.app.ui.components.TrafficChart
+import com.yuybox.app.ui.components.TrafficPoint
 import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.app.ui.components.appendTrafficPoint
+import com.yuybox.app.ui.components.trafficPeak
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.ChainView
 import com.yuybox.app.ui.state.MainViewModel
@@ -59,6 +74,7 @@ import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 @Composable
 fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
@@ -121,7 +137,7 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
             }
         }
         item(key = "hero") { StatusHeroCard(ui, viewModel, selected, selectedChain, profilesById) }
-        item(key = "traffic") { TrafficCards(viewModel) }
+        item(key = "traffic") { TrafficCards(ui.serviceStatus, ui.startedAt, viewModel) }
         item(key = "quick") { QuickToggles(ui, viewModel) }
         item(key = "chain") { ChainCard(ui, selected, selectedChain, viewModel) }
         item(key = "latency") { LatencyCard(ui, viewModel, selected, selectedChain) }
@@ -147,17 +163,27 @@ private fun StatusHeroCard(
             delay(1000)
         }
     }
-    YuyCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+    val scheme = MaterialTheme.colorScheme
+    val (badge, badgeContent) = when (status) {
+        ConnectionStatus.STARTED -> scheme.primaryContainer to scheme.onPrimaryContainer
+        ConnectionStatus.STARTING, ConnectionStatus.STOPPING -> scheme.tertiaryContainer to scheme.onTertiaryContainer
+        ConnectionStatus.FAILED -> scheme.errorContainer to scheme.onErrorContainer
+        ConnectionStatus.STOPPED -> scheme.secondaryContainer to scheme.onSecondaryContainer
+    }
+    YuyCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp), tone = GlassCardTone.FEATURE) {
+        PillText(tr("连接状态", "Connection status"), container = badge, content = badgeContent)
+        Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
                     text = when {
                         connected -> tr("隧道已建立", "Tunnel active")
                         status == ConnectionStatus.STARTING -> tr("正在建立隧道", "Starting tunnel")
+                        status == ConnectionStatus.STOPPING -> tr("正在停止…", "Stopping…")
                         status == ConnectionStatus.FAILED -> tr("连接失败", "Connection failed")
                         else -> tr("未连接", "Not connected")
                     },
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.headlineSmall,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
@@ -267,13 +293,64 @@ private fun buildChainNames(selected: ProxyProfile, profilesById: Map<String, Pr
 }
 
 @Composable
-private fun TrafficCards(viewModel: MainViewModel) {
-    // 高频流量只在叶子组件收集，不触发整页重组。
+private fun TrafficCards(status: ConnectionStatus, startedAt: Long, viewModel: MainViewModel) {
+    // UI only: read the existing stream, no new engine polling or persisted history.
     val traffic by viewModel.trafficFlow.collectAsStateWithLifecycle()
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-        MetricCard(tr("上行", "Upload"), formatSpeed(traffic.uplinkBps), YuyIcons.ArrowUpward, Modifier.weight(1f))
-        MetricCard(tr("下行", "Download"), formatSpeed(traffic.downlinkBps), YuyIcons.ArrowDownward, Modifier.weight(1f))
-        MetricCard(tr("会话流量", "Session"), formatBytes(traffic.uploadTotal + traffic.downloadTotal), null, Modifier.weight(1f))
+    val latestTraffic by rememberUpdatedState(traffic)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var points by remember(status, startedAt) { mutableStateOf<List<TrafficPoint>>(emptyList()) }
+    LaunchedEffect(status, startedAt, lifecycle) {
+        if (status == ConnectionStatus.STARTED) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                // A foreground resume starts a new visible time window; never bridge a sampling gap.
+                points = emptyList()
+                while (isActive) {
+                    val current = latestTraffic
+                    points = if (current.available) appendTrafficPoint(points, current.uplinkBps, current.downlinkBps) else emptyList()
+                    delay(1_000)
+                }
+            }
+        }
+    }
+    val scheme = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            MetricCard(tr("上行", "Upload"), formatSpeed(traffic.uplinkBps), YuyIcons.ArrowUpward, Modifier.weight(1f))
+            MetricCard(tr("下行", "Download"), formatSpeed(traffic.downlinkBps), YuyIcons.ArrowDownward, Modifier.weight(1f))
+            MetricCard(tr("会话流量", "Session"), formatBytes(traffic.uploadTotal + traffic.downloadTotal), null, Modifier.weight(1f))
+        }
+        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp), tone = GlassCardTone.FEATURE) {
+            Text(tr("实时流量曲线", "Live traffic"), style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            if (points.isEmpty()) {
+                Text(
+                    if (status == ConnectionStatus.STARTED) tr("等待流量采样…", "Waiting for traffic samples…")
+                    else tr("连接后显示最近 30 个采样点。", "Shows up to 30 samples after connecting."),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+            } else {
+                TrafficChart(
+                    points = points,
+                    guide = scheme.outline.copy(alpha = 0.20f),
+                    upload = scheme.tertiary,
+                    download = scheme.primary,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    tr("虚线：上行 · 实线：下行", "Dashed: upload · Solid: download"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                )
+                val peak = formatSpeed(trafficPeak(points))
+                Text(
+                    tr("共用刻度：0–$peak", "Shared scale: 0–$peak"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -328,7 +405,7 @@ private fun QuickToggles(ui: UiState, viewModel: MainViewModel) {
 @Composable
 private fun ChainCard(ui: UiState, selected: ProxyProfile?, selectedChain: ProxyGroup?, viewModel: MainViewModel) {
     val profilesById = remember(ui.profiles) { ui.profiles.associateBy { it.id } }
-    YuyCard(Modifier.fillMaxWidth()) {
+    YuyCard(Modifier.fillMaxWidth(), tone = GlassCardTone.PROFILE) {
         Text(tr("当前出站链路", "Active outbound chain"), style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(8.dp))
         if (selectedChain != null) {
@@ -573,8 +650,15 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
 
 @Composable
 private fun ExitIpCard(ui: UiState, viewModel: MainViewModel) {
-    YuyCard(Modifier.fillMaxWidth()) {
+    val scheme = MaterialTheme.colorScheme
+    YuyCard(Modifier.fillMaxWidth(), tone = GlassCardTone.FEATURE) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            Surface(shape = CircleShape, color = scheme.secondaryContainer, contentColor = scheme.onSecondaryContainer) {
+                Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                    Icon(YuyIcons.Dns, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+            }
+            Spacer(Modifier.width(8.dp))
             Text(tr("出口 IP 与地区", "Exit IP & region"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
             Button(onClick = { viewModel.checkExitIp() }, enabled = !ui.exitIpChecking) {
                 if (ui.exitIpChecking) {
@@ -587,7 +671,7 @@ private fun ExitIpCard(ui: UiState, viewModel: MainViewModel) {
         Spacer(Modifier.height(8.dp))
         val info = ui.exitIp
         if (info != null) {
-            Text(info.ip, style = MaterialTheme.typography.titleMedium)
+            Text(info.ip, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             val region = listOf(info.country, info.region, info.city).filter { it.isNotBlank() }.joinToString(" · ")
             if (region.isNotBlank()) Text(region, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (info.isp.isNotBlank()) Text(info.isp, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

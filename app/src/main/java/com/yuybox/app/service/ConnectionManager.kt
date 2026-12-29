@@ -230,7 +230,7 @@ object ConnectionManager {
                 } else {
                     ConfigMessage(
                         "IPV6_AUTO_DISABLED", "settings.ipv6Mode",
-                        "当前网络未检测到全局 IPv6，IPv6 自动模式已关闭 IPv6（TUN 不分配 IPv6、AAAA 返回空 NOERROR）",
+                        "当前网络缺少可用的全局 IPv6 地址或默认路由，自动模式已关闭 IPv6（TUN 接管并阻断 IPv6）",
                         "切换网络后自动检测 IPv6 能力变化并重载会话以重新评估",
                     )
                 },
@@ -254,6 +254,18 @@ object ConnectionManager {
             ),
         )
         val groups = app.repository.snapshotGroups()
+        // 首项不是用户确认的出口。订阅清空选中项后，后台重载和健康候选预构建都必须等待用户确认。
+        if (settings.routeMode != com.yuybox.core.model.RouteMode.DIRECT) {
+            fun available(id: String?) = !id.isNullOrBlank() && (
+                profiles.any { it.id == id && it.enabled } ||
+                    groups.any { it.id == id && it.type == com.yuybox.core.model.GroupType.CHAIN }
+                )
+            if (!available(settings.selectedProfileId) || !available(selectionId)) {
+                return@withContext BuildOutcome.Failure(
+                    listOf(ConfigMessage("SELECTION_REQUIRED", "settings.selectedProfileId", "当前节点未选择或不可用，请手动选择节点后再连接")),
+                )
+            }
+        }
         val allRules = app.repository.snapshotRules()
         // 「仅本次跳过」按规则 id 排除（不按下标），并保持原顺序以对齐 EngineValidator 的 rules[N] 下标。
         val rules = RuleSkipState.effectiveRules(allRules, effectiveSkippedRuleIds)
@@ -404,7 +416,7 @@ object ConnectionManager {
         )
         // 先写 config 再写 meta（meta 是提交点）；服务在 reload/切内核失败时会把这两个文件回滚到旧会话。
         // 25：写入 configHash/generation，读取时校验防新旧混搭；两阶段：config → generation → meta（提交点）。
-        ActiveSessionStore(dir).writeCommitted(meta, outcome.configJson)
+        ActiveSessionStore(dir, app.cipher).writeCommitted(meta, outcome.configJson)
     }
 
     /**
@@ -431,7 +443,7 @@ object ConnectionManager {
         ServiceState.connectedProfileName.value = profileName
         ServiceState.connectedGroupName.value = groupName
         try {
-            ActiveSessionStore(activeDir(app)).rewriteMeta { meta ->
+            ActiveSessionStore(activeDir(app), app.cipher).rewriteMeta { meta ->
                 meta.copy(selectedMemberTag = profileTag)
             }
         } catch (t: Throwable) {

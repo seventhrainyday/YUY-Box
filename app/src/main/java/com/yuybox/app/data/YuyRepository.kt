@@ -22,6 +22,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 data class LatencyRecord(
@@ -64,6 +66,8 @@ class YuyRepository(
      * （多订阅警告互相覆盖），这里改为每订阅一份，并保留全局最近报告给删除/去重路径。
      */
     private val subscriptionReports = SubscriptionReferenceReportStore()
+    // Room 提交与其后的 DataStore 迁移/报告发布同序；不持锁下载订阅。
+    private val subscriptionCommitLock = Mutex()
 
     /**
      * 1.0.16 第三轮：最近订阅刷新产生/累积的「旧 id → remap 后新 id」映射（不落库）。
@@ -359,15 +363,14 @@ class YuyRepository(
     suspend fun deleteProfiles(ids: Set<String>) {
         if (ids.isEmpty()) return
         val idList = ids.toList()
-        // 删除节点同样清引用：规则改指当前节点、链跳/默认成员移除、detour 清除、选中项切换并报告。
-        val cleanup = SubscriptionReferenceCleanup.clean(
-            removedProfileIds = ids,
-            groups = groupDao.getAll().map(::decodeGroup),
-            rules = ruleDao.getAll().mapNotNull(::decodeRule),
-            profiles = snapshotProfiles().filter { it.id !in ids },
-            selectedProfileId = settingsRepository.current().selectedProfileId,
-        )
-        db.withTransaction {
+        val cleanup = db.withTransaction {
+            val cleanup = SubscriptionReferenceCleanup.clean(
+                removedProfileIds = ids,
+                groups = groupDao.getAll().map(::decodeGroup),
+                rules = ruleDao.getAll().mapNotNull(::decodeRule),
+                profiles = snapshotProfiles().filter { it.id !in ids },
+                selectedProfileId = settingsRepository.current().selectedProfileId,
+            )
             profileDao.deleteByIds(idList)
             latencyDao.deleteByIds(idList)
             val allGroups = groupDao.getAll().map(::decodeGroup)
@@ -379,10 +382,9 @@ class YuyRepository(
             val allProfiles = profileDao.getAll().map(::decodeProfile)
             val changedProfiles = cleanup.profiles.filter { p -> allProfiles.firstOrNull { it.id == p.id } != p }
             if (changedProfiles.isNotEmpty()) profileDao.upsertAll(changedProfiles.map(::profileEntity))
+            cleanup
         }
-        if (cleanup.selectedChanged) {
-            settingsRepository.update { it.copy(selectedProfileId = cleanup.selectedProfileId) }
-        }
+        clearSelectedIfDeleted(ids)
         referenceReports.set(cleanup.reports)
         pruneNodeTraffic()
     }
@@ -467,9 +469,7 @@ class YuyRepository(
                 val changedProfiles = cleanup.profiles.filter { p -> allProfiles.firstOrNull { it.id == p.id } != p }
                 if (changedProfiles.isNotEmpty()) profileDao.upsertAll(changedProfiles.map(::profileEntity))
             }
-            if (cleanup.selectedChanged) {
-                settingsRepository.update { it.copy(selectedProfileId = cleanup.selectedProfileId) }
-            }
+            clearSelectedIfDeleted(dupSet)
             referenceReports.set(cleanup.reports)
             pruneNodeTraffic()
         }
@@ -590,12 +590,48 @@ class YuyRepository(
 
     // ---------- 订阅 ----------
     suspend fun saveSubscription(subscription: Subscription) {
-        upsertSubscriptionClearingCache(subscription)
+        db.withTransaction { upsertSubscriptionClearingCache(subscription) }
     }
 
     override suspend fun updateSubscription(subscription: Subscription) {
-        upsertSubscriptionClearingCache(subscription)
+        db.withTransaction {
+            val current = snapshotSubscriptions().firstOrNull { it.id == subscription.id } ?: return@withTransaction
+            // UI 编辑只覆盖用户字段，不能用旧草稿抹掉刚刚提交的条件缓存和刷新报告。
+            val edited = current.copy(
+                name = subscription.name, url = subscription.url, enabled = subscription.enabled,
+                autoUpdate = subscription.autoUpdate, intervalHours = subscription.intervalHours,
+                updateViaProxy = subscription.updateViaProxy,
+            )
+            subscriptionDao.upsert(subscriptionEntity(SubscriptionRefreshPolicy.clearedConditionalCacheOnUrlChange(current.url, edited)))
+        }
     }
+
+    override suspend fun commitRefresh(
+        expected: Subscription,
+        profiles: List<ProxyProfile>?,
+        now: Long,
+        metadata: (List<String>) -> Subscription,
+    ): Boolean = subscriptionCommitLock.withLock {
+        val token = SubscriptionRefreshPolicy.UpdateToken.of(expected)
+        var replacement: Replacement? = null
+        val committed = db.withTransaction {
+            val current = snapshotSubscriptions().firstOrNull { it.id == expected.id }
+            if (!token.matches(current)) return@withTransaction false
+            replacement = profiles?.let { replaceInTransaction(expected.id, it, now) }
+            val updated = metadata(replacement?.report.orEmpty())
+            check(updated.id == expected.id)
+            subscriptionDao.upsert(subscriptionEntity(updated))
+            true
+        }
+        if (committed) replacement?.afterCommit?.invoke()
+        committed
+    }
+
+    private data class Replacement(
+        val profiles: List<ProxyProfile>,
+        val report: List<String>,
+        val afterCommit: suspend () -> Unit,
+    )
 
     /** 改 URL 必须清掉旧 ETag/Last-Modified：旧条件缓存对新地址无效，可能拿到 304 掩盖节点未更新。 */
     private suspend fun upsertSubscriptionClearingCache(subscription: Subscription) {
@@ -621,11 +657,24 @@ class YuyRepository(
         subscriptionId: String,
         profiles: List<ProxyProfile>,
         now: Long,
-    ): List<ProxyProfile> {
+    ): List<ProxyProfile> = subscriptionCommitLock.withLock {
+        val replacement = db.withTransaction {
+            check(snapshotSubscriptions().any { it.id == subscriptionId }) { "订阅已删除" }
+            replaceInTransaction(subscriptionId, profiles, now)
+        }
+        replacement.afterCommit()
+        replacement.profiles
+    }
+
+    private suspend fun replaceInTransaction(
+        subscriptionId: String,
+        profiles: List<ProxyProfile>,
+        now: Long,
+    ): Replacement {
         // 解析器生成的 detourProfileId 指向同批节点的随机 UUID；改确定性 id 时同步重映射，
         // 并让 ID 哈希纳入 detour 目标（审计残留修复第 2 项）。
         val remapped = com.yuybox.core.model.SubscriptionIds.remapForSubscription(subscriptionId, profiles)
-        val oldProfiles = snapshotProfiles().filter { it.subscriptionId == subscriptionId }
+        val (oldProfiles, otherProfilesSnapshot) = snapshotProfiles().partition { it.subscriptionId == subscriptionId }
         val idMap = SubscriptionRemap.buildProfileIdMap(oldProfiles, remapped)
         val oldIds = oldProfiles.map { it.id }.toSet()
         val oldById = oldProfiles.associateBy { it.id }
@@ -650,25 +699,20 @@ class YuyRepository(
         // 1.0.16 第八轮：以上 warning 的组装统一走纯函数 [SubscriptionRefreshReports.build]（便于行为测试），
         // 并在事务内与引用清理报告合并；结果按 subscriptionId 独立保存，多订阅互不覆盖。
         // 消失的旧节点：扫描规则/链/detour/选中引用并在事务内改指/移除/报告。
-        val otherProfilesSnapshot = snapshotProfiles().filter { it.subscriptionId != subscriptionId }
         val orderMap = SubscriptionSortOrder.assign(oldProfiles, idMap, merged, otherProfilesSnapshot.map { it.sortOrder })
         val oldLatencies = latencyDao.getAll().associateBy { it.profileId }
         val selectedBefore = settingsRepository.current().selectedProfileId
         val selectedIsChain = selectedBefore != null &&
             groupDao.getAll().map(::decodeGroup).any { it.id == selectedBefore && it.type == GroupType.CHAIN }
         val cleanupSelected = if (selectedIsChain) null else selectedBefore
-        var selectedAfter: String? = selectedBefore
-        var selectedChanged = false
-        var finalProfiles: List<ProxyProfile> = merged
-        var report: List<String> = emptyList()
-        db.withTransaction {
+        val (finalProfiles, report) = run {
             profileDao.deleteBySubscription(subscriptionId)
             val allGroups = groupDao.getAll().map(::decodeGroup)
             // CHAIN members + 分组 defaultMemberId 一起随 idMap 迁移，不留悬空旧 id。
             val remappedGroups = SubscriptionRemap.remapChainGroups(allGroups, idMap)
             val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
             val remappedRules = SubscriptionRemap.remapRules(allRules, idMap)
-            val otherProfiles = profileDao.getAll().filter { it.subscriptionId != subscriptionId }.map(::decodeProfile)
+            val otherProfiles = otherProfilesSnapshot
             val remappedOthers = SubscriptionRemap.remapProfileDetours(otherProfiles, idMap)
             val cleanup = SubscriptionReferenceCleanup.clean(
                 removedProfileIds = removedOldIds,
@@ -679,7 +723,6 @@ class YuyRepository(
             )
             val cleanupById = cleanup.profiles.associateBy { it.id }
             val finalMerged = merged.map { m -> cleanupById[m.id] ?: m }
-            finalProfiles = finalMerged
             val entities = finalMerged.mapIndexed { index, profile ->
                 profileEntity(
                     profile.copy(
@@ -709,46 +752,34 @@ class YuyRepository(
                 latencyDao.deleteByIds(listOf(oldId))
             }
             if (removedOldIds.isNotEmpty()) latencyDao.deleteByIds(removedOldIds.toList())
-            selectedAfter = cleanup.selectedProfileId
-            selectedChanged = cleanup.selectedChanged
-            report = SubscriptionRefreshWarningPipeline.generate(
+            finalMerged to SubscriptionRefreshWarningPipeline.generate(
                 oldProfiles = oldProfiles,
                 remapped = remapped,
                 idMap = idMap,
                 cleanupReports = cleanup.reports,
             )
         }
-        if (selectedChanged) {
-            settingsRepository.update { it.copy(selectedProfileId = selectedAfter) }
-        } else if (selectedBefore != null && !selectedIsChain) {
-            val mapped = idMap[selectedBefore]
-            if (mapped != null && mapped != selectedBefore) {
-                settingsRepository.update { it.copy(selectedProfileId = mapped) }
-            } else if (selectedBefore in removedOldIds) {
-                val fallback = finalProfiles.firstOrNull { it.enabled }?.id ?: finalProfiles.firstOrNull()?.id
-                settingsRepository.update { it.copy(selectedProfileId = fallback) }
+        return Replacement(finalProfiles, report) {
+            // DataStore 不是 Room 的一部分。提交后仅迁移同一节点或清空被删项，不覆盖并发改选。
+            if (cleanupSelected != null && cleanupSelected in oldIds && idMap[cleanupSelected] != cleanupSelected) {
+                settingsRepository.update { latest ->
+                    if (latest.selectedProfileId != cleanupSelected) latest
+                    else latest.copy(selectedProfileId = idMap[cleanupSelected])
+                }
+            }
+            SubscriptionRefreshWarningPipeline.publish(
+                subscriptionId = subscriptionId,
+                report = report,
+                store = subscriptionReports,
+                globalReports = referenceReports,
+            )
+            // 同一节点换 id 不误报删除；累计流量随之迁移。
+            if (idMap.isNotEmpty()) lastReplaceIdMapRef.set(lastReplaceIdMapRef.get() + idMap)
+            val removedIds = oldIds - finalProfiles.mapTo(HashSet()) { it.id }
+            if (idMap.isNotEmpty() || removedIds.isNotEmpty()) {
+                trafficStore()?.remapProfileIds(idMap, removedIds)
             }
         }
-        // 1.0.16 第八轮 + 第十轮：按订阅独立保存本次刷新 warning（多订阅互不覆盖），
-        // 同时更新全局最近报告供删除/去重等非订阅路径读取。生成与发布走共用流水线，
-        // 保证集成测试调用的是生产生成路径而不是手工构造 warning 字符串。
-        SubscriptionRefreshWarningPipeline.publish(
-            subscriptionId = subscriptionId,
-            report = report,
-            store = subscriptionReports,
-            globalReports = referenceReports,
-        )
-        // 1.0.16 第三轮：记录本次刷新的旧 id → 新 id 映射，供后台/手动更新后的选中节点 fallback 判定
-        // 区分「同一节点 id 变了（remap）」与「节点真正被删」；累积以免多订阅更新时后者覆盖前者。
-        if (idMap.isNotEmpty()) lastReplaceIdMapRef.set(lastReplaceIdMapRef.get() + idMap)
-        // 订阅刷新换确定性 id：累计流量随 idMap 迁移到新 id（旧键删除、目标键已有记录则合并），
-        // 刷新后消失的旧节点记录一并清理；手动节点/其他订阅记录不受影响。
-        val finalIds = finalProfiles.mapTo(HashSet()) { it.id }
-        val removedIds = oldIds - finalIds
-        if (idMap.isNotEmpty() || removedIds.isNotEmpty()) {
-            trafficStore()?.remapProfileIds(idMap, removedIds)
-        }
-        return finalProfiles
     }
 
     /**
@@ -759,19 +790,17 @@ class YuyRepository(
     fun deterministicSubscriptionProfileId(subscriptionId: String, profile: ProxyProfile): String =
         com.yuybox.core.model.SubscriptionIds.profileId(subscriptionId, profile)
 
-    suspend fun deleteSubscription(subscriptionId: String) {
-        val affectedIds = snapshotProfiles()
-            .filter { it.subscriptionId == subscriptionId }
-            .map { it.id }
-            .toSet()
-        val cleanup = SubscriptionReferenceCleanup.clean(
-            removedProfileIds = affectedIds,
-            groups = groupDao.getAll().map(::decodeGroup),
-            rules = ruleDao.getAll().mapNotNull(::decodeRule),
-            profiles = snapshotProfiles().filter { it.id !in affectedIds },
-            selectedProfileId = settingsRepository.current().selectedProfileId,
-        )
-        db.withTransaction {
+    suspend fun deleteSubscription(subscriptionId: String) = subscriptionCommitLock.withLock {
+        val (affectedIds, cleanup) = db.withTransaction {
+            val profiles = snapshotProfiles()
+            val affectedIds = profiles.filter { it.subscriptionId == subscriptionId }.map { it.id }.toSet()
+            val cleanup = SubscriptionReferenceCleanup.clean(
+                removedProfileIds = affectedIds,
+                groups = groupDao.getAll().map(::decodeGroup),
+                rules = ruleDao.getAll().mapNotNull(::decodeRule),
+                profiles = profiles.filter { it.id !in affectedIds },
+                selectedProfileId = settingsRepository.current().selectedProfileId,
+            )
             profileDao.deleteBySubscription(subscriptionId)
             subscriptionDao.deleteById(subscriptionId)
             val allGroups = groupDao.getAll().map(::decodeGroup)
@@ -783,11 +812,10 @@ class YuyRepository(
             val allProfiles = profileDao.getAll().map(::decodeProfile)
             val changedProfiles = cleanup.profiles.filter { p -> allProfiles.firstOrNull { it.id == p.id } != p }
             if (changedProfiles.isNotEmpty()) profileDao.upsertAll(changedProfiles.map(::profileEntity))
+            latencyDao.deleteOrphans()
+            affectedIds to cleanup
         }
-        latencyDao.deleteOrphans()
-        if (cleanup.selectedChanged) {
-            settingsRepository.update { it.copy(selectedProfileId = cleanup.selectedProfileId) }
-        }
+        clearSelectedIfDeleted(affectedIds)
         referenceReports.set(cleanup.reports)
         // 1.0.16 第八轮：删除订阅同时清掉其 warning 记录，避免同 id 重建后读到旧报告。
         subscriptionReports.removeSubscription(subscriptionId)

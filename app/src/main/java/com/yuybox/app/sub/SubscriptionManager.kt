@@ -33,6 +33,20 @@ sealed interface SubscriptionUpdateResult {
 interface SubscriptionUpdateStore {
     suspend fun snapshotSubscriptions(): List<Subscription>
     suspend fun updateSubscription(subscription: Subscription)
+
+    /** 生产实现必须把版本检查、节点替换、元数据写入放在同一个事务。默认用于串行内存测试。 */
+    suspend fun commitRefresh(
+        expected: Subscription,
+        profiles: List<ProxyProfile>?,
+        now: Long,
+        metadata: (List<String>) -> Subscription,
+    ): Boolean {
+        val current = snapshotSubscriptions().firstOrNull { it.id == expected.id }
+        if (!SubscriptionRefreshPolicy.UpdateToken.of(expected).matches(current)) return false
+        if (profiles != null) replaceSubscriptionProfiles(expected.id, profiles, now)
+        updateSubscription(metadata(if (profiles == null) emptyList() else lastReferenceReportFor(expected.id)))
+        return true
+    }
     suspend fun replaceSubscriptionProfiles(
         subscriptionId: String,
         profiles: List<ProxyProfile>,
@@ -248,14 +262,20 @@ class SubscriptionManager(
         val pathLog = SubscriptionUpdatePolicy.logPath(path, outcome.endpoint)
 
         // 版本校验：fetch 期间订阅被用户改 URL / 其他任务完成更新 → 放弃本次结果（不覆盖、不复活旧节点）。
-        val latest = repository.snapshotSubscriptions().firstOrNull { it.id == subscriptionId }
-        val concurrentChange = latest == null || latest.url.trim() != token.url ||
-            latest.etag != token.etag || latest.lastModified != token.lastModified ||
-            latest.lastUpdatedAt != token.lastUpdatedAt
-        if (concurrentChange) {
-            val msg = "订阅在更新期间被修改（地址/缓存或其他任务已更新），已放弃本次结果并保留当前节点"
+        fun discarded(): SubscriptionUpdateResult.Failed {
+            val msg = "订阅在更新期间被修改或删除，已放弃本次结果"
             logger("WARN", "[SUB] subscription ${sub.name} update discarded: concurrent change detected $pathLog")
             return SubscriptionUpdateResult.Failed(msg)
+        }
+        if (!token.matches(repository.snapshotSubscriptions().firstOrNull { it.id == subscriptionId })) return discarded()
+
+        suspend fun saveFailure(message: String): Boolean = try {
+            repository.commitRefresh(sub, null, now) { SubscriptionUpdatePolicy.failedSubscription(sub, message, path, now) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger("ERROR", "[SUB] subscription ${sub.name} failure metadata write failed: ${e.javaClass.simpleName}")
+            true // 仍需展示原始失败原因；仅版本冲突时丢弃过期通知。
         }
 
         // 304 不能掩盖本地节点缺失（例如节点被删/事务回滚后只剩 etag）：去掉条件头重新拉取一次。
@@ -275,19 +295,13 @@ class SubscriptionManager(
         val outcomeError = outcome.error?.let { SubscriptionUpdatePolicy.redactSecrets(it) }
         if (outcomeError != null) {
             // 失败只写订阅元数据（lastAttemptAt/lastError/lastPath），旧节点原样保留。
-            runCatching {
-                repository.updateSubscription(
-                    SubscriptionUpdatePolicy.failedSubscription(sub, outcomeError, path, now),
-                )
-            }.onFailure {
-                logger("ERROR", "[SUB] subscription ${sub.name} failure metadata write failed: ${it.javaClass.simpleName}")
-            }
+            if (!saveFailure(outcomeError)) return discarded()
             logger("WARN", "[SUB] subscription ${sub.name} update failed: $pathLog reason=$outcomeError")
             notifyFailure(settings, sub, outcomeError, path, now)
             return SubscriptionUpdateResult.Failed(outcomeError)
         }
         if (outcome.notModified) {
-            repository.updateSubscription(
+            val committed = repository.commitRefresh(sub, null, now) {
                 sub.copy(
                     lastAttemptAt = now,
                     lastError = null,
@@ -295,8 +309,9 @@ class SubscriptionManager(
                     info = outcome.info ?: sub.info,
                     etag = outcome.etag,
                     lastModified = outcome.lastModified,
-                ),
-            )
+                )
+            }
+            if (!committed) return discarded()
             logger("INFO", "[SUB] subscription ${sub.name} not modified (304): $pathLog")
             return SubscriptionUpdateResult.NotModified
         }
@@ -306,9 +321,7 @@ class SubscriptionManager(
         if (oldCount > 0 && SubscriptionRefreshPolicy.shouldRejectCountDrop(oldCount, outcome.profiles.size)) {
             val msg = SubscriptionRefreshPolicy.countDropMessage(oldCount, outcome.profiles.size)
             logger("WARN", "[SUB] subscription ${sub.name} update rejected: $msg $pathLog")
-            runCatching {
-                repository.updateSubscription(SubscriptionUpdatePolicy.failedSubscription(sub, msg, path, now))
-            }
+            if (!saveFailure(msg)) return discarded()
             notifyFailure(settings, sub, msg, path, now)
             return SubscriptionUpdateResult.Failed(msg)
         }
@@ -317,19 +330,14 @@ class SubscriptionManager(
             // replaceSubscriptionProfiles 内部已把 CHAIN 组 members、规则 profile:<old>、选中节点
             // 以及其他节点的 detour 引用重映射到新的确定性 id（selectedProfileId 为链组 id 时保持不变），
             // 并把 NodeTrafficStore 里旧 profileId 的累计流量迁移到新 id（旧键删除、目标键合并）。
-            repository.replaceSubscriptionProfiles(sub.id, outcome.profiles, now)
-            // 节点消失时事务内扫描规则/链/detour/选中引用并改指/移除；把清理报告写入 lastError 供 UI 展示。
-            // 1.0.16 第八轮：按 subscriptionId 读取，多个订阅的 warning 互不覆盖（不读全局单例）。
-            val cleanupReports = runCatching { repository.lastReferenceReportFor(sub.id) }.getOrDefault(emptyList())
-            // 1.0.16 第八轮：只把「刷新 warning」（引用清理/迁移/服务端身份/歧义丢定制）作为 UI 弹窗 warning；
-            // 解析错误已由 result.warnings 单独进 ImportReport.errors，避免在 detail 里重复。
-            val refreshWarning = cleanupReports.takeIf { it.isNotEmpty() }?.joinToString("；")
-            val warning = when {
-                refreshWarning != null -> refreshWarning
-                outcome.errors.isEmpty() -> null
-                else -> "有 ${outcome.errors.size} 条节点解析失败，已导入其余 ${outcome.profiles.size} 条（第 ${outcome.errors.first().line} 行：${outcome.errors.first().message}）"
-            }
-            repository.updateSubscription(
+            var refreshWarning: String? = null
+            var referenceFixes = 0
+            val committed = repository.commitRefresh(sub, outcome.profiles, now) { reports ->
+                referenceFixes = reports.size
+                refreshWarning = reports.takeIf { it.isNotEmpty() }?.joinToString("；")
+                val warning = refreshWarning ?: outcome.errors.firstOrNull()?.let { first ->
+                    "有 ${outcome.errors.size} 条节点解析失败，已导入其余 ${outcome.profiles.size} 条（第 ${first.line} 行：${first.message}）"
+                }
                 sub.copy(
                     lastUpdatedAt = now,
                     lastAttemptAt = now,
@@ -339,22 +347,21 @@ class SubscriptionManager(
                     etag = outcome.etag,
                     lastModified = outcome.lastModified,
                     format = outcome.format,
-                ),
-            )
+                )
+            }
+            if (!committed) return discarded()
             logger(
                 "INFO",
                 "[SUB] subscription ${sub.name} updated: ${outcome.profiles.size} nodes, ${outcome.errors.size} errors, format=${outcome.format}, $pathLog" +
-                    if (cleanupReports.isEmpty()) "" else ", referenceFixes=${cleanupReports.size}",
+                    if (referenceFixes == 0) "" else ", referenceFixes=$referenceFixes",
             )
             SubscriptionUpdateResult.Updated(outcome.profiles.size, outcome.errors, outcome.format, refreshWarning)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (t: Throwable) {
             val msg = "写入节点失败：${SubscriptionUpdatePolicy.redactSecrets(t.message ?: t.javaClass.simpleName)}（旧节点已保留）"
             logger("ERROR", "[SUB] subscription ${sub.name} update transaction failed: $pathLog error=${t.javaClass.simpleName}")
-            runCatching {
-                repository.updateSubscription(
-                    SubscriptionUpdatePolicy.failedSubscription(sub, msg, path, now),
-                )
-            }
+            if (!saveFailure(msg)) return discarded()
             notifyFailure(settings, sub, msg, path, now)
             SubscriptionUpdateResult.Failed(msg)
         }

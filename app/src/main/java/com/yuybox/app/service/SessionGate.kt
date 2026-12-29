@@ -935,6 +935,7 @@ object ServiceDestroyPolicy {
  */
 object FinalizeDestroyPolicy {
     enum class Decision { PROCEED, STALE_IGNORE, BUDGET_EXHAUSTED }
+    enum class RedispatchDecision { ALLOW, STALE_IGNORE }
 
     /**
      * finalizer 是否仍属于当前会话。
@@ -1018,6 +1019,16 @@ object FinalizeDestroyPolicy {
         finalizeAcceptSeq,
         currentAcceptSeq,
     )
+
+    /** Redispatch is guarded by ownership only; budget exhaustion must not swallow a queued START. */
+    fun redispatchDecision(
+        finalizeGeneration: Long,
+        currentGeneration: Long,
+        finalizeAcceptSeq: Long,
+        currentAcceptSeq: Long,
+    ): RedispatchDecision = if (
+        shouldRedispatchStart(finalizeGeneration, currentGeneration, finalizeAcceptSeq, currentAcceptSeq)
+    ) RedispatchDecision.ALLOW else RedispatchDecision.STALE_IGNORE
 
     /**
      * 1.0.16 第十二轮追加审计：onDestroy finalizer 排空 StopRequested（stopGeneration == null）时，

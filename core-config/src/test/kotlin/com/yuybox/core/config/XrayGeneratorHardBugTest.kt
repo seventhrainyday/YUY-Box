@@ -349,7 +349,9 @@ class XrayGeneratorHardBugTest {
             detour = "det-a",
         )
         val errors = failure(EngineFixtures.request(profiles = listOf(a, b), selected = a.id)).errors
-        assertTrue("detour 环必须报 DETOUR_CYCLE：$errors", errors.any { it.code == "DETOUR_CYCLE" })
+        assertTrue("detour 环必须报 DETOUR_CYCLE：$errors", errors.any {
+            it.code.removePrefix("ERROR_") == "DETOUR_CYCLE" && it.path == "profiles[0].detourProfileId"
+        })
     }
 
     @Test

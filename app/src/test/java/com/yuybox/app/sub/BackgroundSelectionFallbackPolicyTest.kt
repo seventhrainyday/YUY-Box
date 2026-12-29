@@ -36,7 +36,8 @@ class BackgroundSelectionFallbackPolicyTest {
         )
         assertNotNull("被删改选必须产生通知（不得静默）", notice)
         val noticeValue = notice!!
-        assertTrue(noticeValue.title.contains("已切换到"))
+        assertTrue(noticeValue.title.contains("已被订阅删除"))
+        assertTrue(!noticeValue.bigText.contains("自动切换到"))
         assertTrue(noticeValue.contentText.contains("旧节点"))
         assertTrue(noticeValue.contentText.contains("备用节点"))
         assertTrue("日志必须标明来源与改选前后", noticeValue.logMessage.contains("subscription-worker"))
@@ -58,6 +59,8 @@ class BackgroundSelectionFallbackPolicyTest {
         assertNotNull(notice)
         val cleared = notice!!
         assertTrue(cleared.title.contains("清空"))
+        assertTrue(cleared.contentText.contains("请手动选择"))
+        assertTrue(!cleared.bigText.contains("没有其他可用节点"))
         assertTrue(cleared.bigText.contains("旧节点"))
         assertTrue(cleared.logMessage.contains("null"))
     }

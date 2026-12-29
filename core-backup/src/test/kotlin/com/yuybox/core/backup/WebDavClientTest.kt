@@ -492,6 +492,44 @@ class WebDavClientTest {
         assertEquals(0, server.requestCount)
     }
 
+    @Test
+    fun anonymousHttpRejectedBeforeAnyNetworkOperation() {
+        val config = WebDavConfig("http://127.0.0.1:${server.port}/", "", "")
+        val client = WebDavClient(config, http)
+        val probe = client.testConnection()
+        assertFalse(probe.ok)
+        assertEquals(0, probe.httpCode)
+        assertTrue(probe.message.startsWith("INSECURE_HTTP:"))
+        assertEquals("INSECURE_HTTP", assertThrows(WebDavException::class.java) { client.download() }.code)
+        assertEquals("INSECURE_HTTP", assertThrows(WebDavException::class.java) { client.listBackups() }.code)
+        for (path in listOf("/backup.json", "/dir/backup.json")) {
+            val error = assertThrows(WebDavException::class.java) {
+                WebDavClient(config.copy(remotePath = path), http).upload("private backup")
+            }
+            assertEquals("INSECURE_HTTP", error.code)
+        }
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun refusesDowngradeEvenWithRedirectsEnabledOnInjectedClient() {
+        val target = "http://127.0.0.1:${server.port}/downgrade"
+        val client = client(remotePath = "/backup.json")
+        assertTrue(http.followRedirects && http.followSslRedirects)
+        server.enqueue(FakeResponse().setResponseCode(302).addHeader("Location", target))
+        val probe = client.testConnection()
+        assertFalse(probe.ok)
+        assertEquals(302, probe.httpCode)
+        server.enqueue(FakeResponse().setResponseCode(307).addHeader("Location", target))
+        val upload = assertThrows(WebDavException::class.java) { client.upload("private backup") }
+        assertEquals(307, upload.httpCode ?: -1)
+        server.enqueue(FakeResponse().setResponseCode(308).addHeader("Location", target))
+        val download = assertThrows(WebDavException::class.java) { client.download() }
+        assertEquals(308, download.httpCode ?: -1)
+        assertEquals(3, server.requestCount)
+        assertEquals(listOf("PROPFIND", "PUT", "GET"), List(3) { takeRequest().method })
+    }
+
     // ---- helpers ----
 
     private fun baseUrl(): String = server.url("/remote.php/dav/files/tester/").toString()

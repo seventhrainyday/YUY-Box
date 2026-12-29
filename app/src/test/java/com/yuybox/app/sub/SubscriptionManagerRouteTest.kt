@@ -50,6 +50,17 @@ class SubscriptionManagerRouteTest {
         val subscriptions = initialSubscriptions.toMutableList()
         val profiles = initialProfiles.toMutableList()
         var replaceCalls = 0
+        var beforeCommit: () -> Unit = {}
+
+        override suspend fun commitRefresh(
+            expected: Subscription,
+            profiles: List<ProxyProfile>?,
+            now: Long,
+            metadata: (List<String>) -> Subscription,
+        ): Boolean {
+            beforeCommit()
+            return super<SubscriptionUpdateStore>.commitRefresh(expected, profiles, now, metadata)
+        }
 
         override suspend fun snapshotSubscriptions(): List<Subscription> = subscriptions.toList()
 
@@ -108,6 +119,42 @@ class SubscriptionManagerRouteTest {
             logger = { _, message -> logs += message },
         )
         return Harness(store, logs, notified, manager)
+    }
+
+    @Test
+    fun editsAfterFetchAndBeforeCommitAreNotOverwritten() = runBlocking {
+        FakeHttpServer().use { server ->
+            server.responder = { FakeHttpResponse(200, ssLink) }
+            val old = baseSubscription.copy(url = server.baseUrl + "/sub")
+            for (edited in listOf(old.copy(name = "用户改名"), old.copy(enabled = false), old.copy(url = server.baseUrl + "/new"))) {
+                val h = harness(AppSettings(), subscription = old)
+                h.store.beforeCommit = { h.store.subscriptions[0] = edited }
+                val result = h.manager.update(old.id)
+                assertTrue(result is SubscriptionUpdateResult.Failed && result.message.contains("放弃"))
+                assertEquals(edited, h.store.subscriptions.single())
+                assertEquals(listOf(oldProfile), h.store.profiles)
+                assertEquals(0, h.store.replaceCalls)
+            }
+        }
+    }
+
+    @Test
+    fun deletionBeforeSuccessNotModifiedOrFailureCommitCannotResurrectSubscription() = runBlocking {
+        FakeHttpServer().use { server ->
+            for (status in listOf(200, 304, 500)) {
+                server.responder = { FakeHttpResponse(status, if (status == 200) ssLink else "") }
+                val h = harness(AppSettings(), subscription = baseSubscription.copy(url = server.baseUrl + "/sub"))
+                h.store.beforeCommit = {
+                    h.store.subscriptions.clear()
+                    h.store.profiles.clear()
+                }
+                val result = h.manager.update("s1")
+                assertTrue(result is SubscriptionUpdateResult.Failed && result.message.contains("删除"))
+                assertTrue(h.store.subscriptions.isEmpty() && h.store.profiles.isEmpty())
+                assertEquals(0, h.store.replaceCalls)
+                assertTrue(h.notified.isEmpty())
+            }
+        }
     }
 
     @Test

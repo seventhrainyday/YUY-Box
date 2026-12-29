@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 /**
  * WebDAV 服务器配置（不使用真实地址/凭据的示例见测试）。
  *
- * [baseUrl] 必须包含 `http://` 或 `https://`，其路径前缀会被保留（例如
+ * [baseUrl] 仅允许通过 `https://` 通信，其路径前缀会被保留（例如
  * `https://dav.example.com/remote.php/dav/files/tester/`）。[remotePath] 是相对于
  * baseUrl 的文件路径，默认 `/YUY-Box/backup.json`；每段会做百分号编码，`/` 保留。
  */
@@ -69,10 +69,11 @@ data class WebDavEntry(
 )
 
 /**
- * 轻量 WebDAV 客户端（OkHttp 5，JVM/Android 通用）。
+ * 轻量 WebDAV 客户端（OkHttp，JVM/Android 通用）。
  *
  * 行为：
- * - 仅当 [WebDavConfig.username] 非空时发送预置 Basic Authorization。
+ * - 明文 HTTP 在发请求前拒绝；仅当 [WebDavConfig.username] 非空时发送预置 Basic Authorization。
+ *   不跟随重定向，避免凭据、上传内容被降级或转发给其他主机。
  * - [testConnection]：对 baseUrl 目录做 `PROPFIND Depth: 0`。
  *   2xx（含 207）→ `ok=true`；401/403 → `ok=false` 且 message 以 `AUTH_FAILED:` 开头；
  *   404 → `ok=false` 且 message 以 `NOT_FOUND:` 开头（不创建目录）；其他 HTTP →
@@ -95,13 +96,17 @@ data class WebDavEntry(
  */
 class WebDavClient(
     private val config: WebDavConfig,
-    private val http: OkHttpClient = OkHttpClient.Builder()
+    http: OkHttpClient = OkHttpClient.Builder()
         .callTimeout(30, TimeUnit.SECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
         .build(),
 ) {
     private val baseUrl: HttpUrl = parseBaseUrl(config.baseUrl)
     private val remoteSegments: List<String> = parseRemotePath(config.remotePath)
+    private val http = http.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
 
     /**
      * 探测 WebDAV 目录。永不抛 [WebDavException]，失败通过 [WebDavResult.ok] 与
@@ -270,15 +275,15 @@ class WebDavClient(
             .build()
 
     private fun Request.Builder.withAuth(): Request.Builder {
+        // 所有操作均经过此处；匿名访问也可能携带敏感的备份正文或路径。
+        if (!baseUrl.isHttps) {
+            throw WebDavException(
+                if (config.username.isEmpty()) "INSECURE_HTTP" else "INSECURE_BASIC_AUTH",
+                "WebDAV requires an https:// URL, even without authentication.",
+            )
+        }
         // 只在有用户名时加 Basic Auth；密码/Authorization 值从不进入异常消息或日志。
         if (config.username.isNotEmpty()) {
-            // 拒绝在明文 http 上发送 Basic 凭据：凭据会以明文暴露给链路上的任何人。
-            if (baseUrl.scheme != "https") {
-                throw WebDavException(
-                    "INSECURE_BASIC_AUTH",
-                    "Refusing to send Basic credentials over plain HTTP; use an https:// WebDAV URL.",
-                )
-            }
             val pair = "${config.username}:${config.password}"
             val token = Base64.getEncoder().encodeToString(pair.toByteArray(Charsets.UTF_8))
             header("Authorization", "Basic $token")

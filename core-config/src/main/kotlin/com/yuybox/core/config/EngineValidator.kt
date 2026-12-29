@@ -370,6 +370,9 @@ internal class EngineValidator(
             profile.field(FieldKeys.SECURITY).trim().equals("reality", ignoreCase = true)
         val ech = profile.field(FieldKeys.ECH_CONFIG).trim()
         if (reality) {
+            if (engine == KernelEngine.XRAY && type in setOf(Protocols.SHADOWSOCKS, Protocols.WIREGUARD, Protocols.SOCKS, Protocols.HTTP)) {
+                error("INVALID_FIELD", "fields.${FieldKeys.REALITY}", "该 Xray 出站协议不能启用 Reality", "关闭 Reality 或使用 VLESS / VMess / Trojan")
+            }
             if (EngineMatrix.isV2RayTransportProtocol(type) && network.isNotEmpty()) {
                 if (engine == KernelEngine.XRAY && network !in setOf("tcp", "xhttp", "grpc")) {
                     error(

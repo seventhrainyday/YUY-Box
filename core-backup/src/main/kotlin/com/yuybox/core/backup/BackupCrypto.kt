@@ -36,7 +36,7 @@ class BackupException(
  * 信封格式（紧凑 JSON，字段顺序固定）：
  * ```
  * {"format":"yuybox-backup-envelope","version":1,"encrypted":true,
- *  "kdf":"PBKDF2WithHmacSHA256","iterations":120000,"salt":"<base64 16 bytes>",
+ *  "kdf":"PBKDF2WithHmacSHA256","iterations":600000,"salt":"<base64 16 bytes>",
  *  "cipher":"AES-256-GCM","iv":"<base64 12 bytes>","ciphertext":"<base64>"}
  * ```
  * - 口令经 PBKDF2WithHmacSHA256 派生为 256-bit AES 密钥。
@@ -57,7 +57,8 @@ object BackupCrypto {
     const val KDF_ALGORITHM = "PBKDF2WithHmacSHA256"
     const val CIPHER_NAME = "AES-256-GCM"
     const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"
-    const val DEFAULT_ITERATIONS = 120_000
+    // 仅提高新包写入成本；读取仍按旧信封中经过范围校验的次数派生。
+    const val DEFAULT_ITERATIONS = 600_000
     const val MIN_ITERATIONS = 10_000
     const val MAX_ITERATIONS = 2_000_000
     const val KEY_LENGTH_BITS = 256

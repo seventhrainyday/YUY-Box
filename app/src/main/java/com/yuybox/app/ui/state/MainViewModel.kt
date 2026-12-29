@@ -610,7 +610,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun maybeAutoConnectAfterRestart() {
-        if (!autoConnectAfterRestart || !_ui.value.settingsLoaded) return
+        if (!autoConnectAfterRestart || !_ui.value.settingsLoaded || _ui.value.settingsUnreadable) return
         autoConnectAfterRestart = false
         val status = ServiceState.status.value
         if (status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING) {
@@ -1772,7 +1772,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     notifyManualUpdateSelectionFallback("manual-update", previousSelectedId, previousSelectedName)
-                    reloadIfConnected()
+                    if (!settingsRepository.current().selectedProfileId.isNullOrBlank()) reloadIfConnected()
                 }
                 SubscriptionUpdateResult.NotModified -> note("订阅未变化（304），旧节点保留")
                 is SubscriptionUpdateResult.Failed -> fail(result.message)
@@ -1802,12 +1802,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 },
             )
             notifyManualUpdateSelectionFallback("manual-update-all", previousSelectedId, previousSelectedName)
-            reloadIfConnected()
+            if (!settingsRepository.current().selectedProfileId.isNullOrBlank()) reloadIfConnected()
         }
     }
 
     /**
-     * 1.0.16 第三轮：手动订阅更新（单个/全部）选中节点被删自动切 fallback 时，复用后台同一
+     * 手动订阅更新（单个/全部）选中节点被删除时，复用后台同一
      * [BackgroundSelectionFallbackPolicy] + [com.yuybox.app.sub.SubscriptionNotifier]：写 WARN 日志并弹通知
      * （通知开关关闭时只写日志），同时在界面给出提示，绝不静默改选。
      * 升级首刷同一节点 id 被 remap 时 `idMap` 使判定不误报。
@@ -1835,7 +1835,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             profiles = repository.snapshotProfiles(),
             idMap = idMap,
         )
-        note(notice?.contentText ?: "订阅更新删除了当前选中的节点，已自动切换（详见通知/日志）")
+        note(notice?.contentText ?: "订阅更新删除了原选中节点，请核对当前选择（详见通知/日志）")
     }
 
     fun setSubscriptionEnabled(id: String, enabled: Boolean) {
@@ -1843,26 +1843,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val sub = repository.snapshotSubscriptions().firstOrNull { it.id == id } ?: return@launch
             repository.updateSubscription(sub.copy(enabled = enabled))
             // 订阅启停传播：禁用时该订阅节点立即不可用（ConnectionManager 生成前过滤），
-            // 若当前选中的节点属于该订阅则明确断开或切换到其他可用节点，不静默继续用旧配置。
+            // 若当前选中的节点属于该订阅则清空并明确断开，不能切换到任意出口。
             val affected = repository.snapshotProfiles().filter { it.subscriptionId == id }.map { it.id }.toSet()
-            val selected = _ui.value.settings.selectedProfileId
+            val selected = settingsRepository.current().selectedProfileId
             val wasConnected = ServiceState.status.value == ConnectionStatus.STARTED ||
                 ServiceState.status.value == ConnectionStatus.STARTING
             if (!enabled && selected != null && selected in affected) {
-                val fallback = repository.snapshotProfiles()
-                    .firstOrNull { it.enabled && it.id !in affected && it.usable }?.id
-                if (fallback != null) {
-                    settingsRepository.update { it.copy(selectedProfileId = fallback) }
-                    note("已禁用订阅；当前节点属于该订阅，已切换到「${repository.snapshotProfiles().firstOrNull { p -> p.id == fallback }?.name ?: fallback}」")
-                    if (wasConnected) reloadIfConnected()
-                } else if (wasConnected) {
-                    settingsRepository.update { it.copy(selectedProfileId = null) }
+                settingsRepository.update { if (it.selectedProfileId == selected) it.copy(selectedProfileId = null) else it }
+                if (settingsRepository.current().selectedProfileId != null) return@launch
+                if (wasConnected) {
                     stopRequested = true
                     ConnectionManager.stopService(app)
-                    note("已禁用订阅；当前节点属于该订阅且没有其他可用节点，连接已断开")
-                } else {
-                    settingsRepository.update { it.copy(selectedProfileId = null) }
                 }
+                note("当前节点所属订阅已禁用，已清空选中项，请手动选择其他节点")
             } else {
                 reloadIfConnected()
             }
@@ -2680,10 +2673,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appLockEnabled = state.settings.appLockEnabled,
             unlockedInSession = unlockedInSession,
             confirmed = true,
-            settingsLoaded = state.settingsLoaded,
+            settingsLoaded = state.settingsLoaded && !state.settingsUnreadable,
         )
         if (!allowed) {
-            if (!state.settingsLoaded) {
+            if (state.settingsUnreadable) {
+                fail("本地设置不可读，未执行深链接操作")
+            } else if (!state.settingsLoaded) {
                 note("设置尚未加载完成，请稍后重试")
             } else if (state.settings.appLockEnabled && (state.locked || !unlockedInSession)) {
                 note("应用锁未解锁，已拒绝执行深链接操作")

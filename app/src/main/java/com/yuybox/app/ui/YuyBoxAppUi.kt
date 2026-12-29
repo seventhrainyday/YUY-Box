@@ -85,6 +85,7 @@ import com.yuybox.app.data.SettingsIssue
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.R
 import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.app.ui.components.GlassCapsule
 import com.yuybox.app.ui.screens.AboutScreen
 import com.yuybox.app.ui.screens.BackupScreen
 import com.yuybox.app.ui.screens.ChainBuilderScreen
@@ -206,11 +207,11 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
 private fun MatchSystemBarIcons() {
     val activity = LocalContext.current as? Activity ?: return
     val view = LocalView.current
-    val lightIconsBackground = !LocalGlass.current.dark
+    val useDarkIcons = !LocalGlass.current.dark
     SideEffect {
         WindowCompat.getInsetsController(activity.window, view).apply {
-            isAppearanceLightStatusBars = lightIconsBackground
-            isAppearanceLightNavigationBars = lightIconsBackground
+            isAppearanceLightStatusBars = useDarkIcons
+            isAppearanceLightNavigationBars = useDarkIcons
         }
     }
 }
@@ -551,23 +552,34 @@ private fun MainScaffold(
                 topBar = {
                     CenterAlignedTopAppBar(
                         title = {
-                            Text(screenTitle(ui.selectedScreen), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            GlassCapsule {
+                                Text(
+                                    screenTitle(ui.selectedScreen),
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         },
                         navigationIcon = {
-                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                Icon(YuyIcons.Menu, contentDescription = tr("打开菜单", "Open menu"))
+                            GlassCapsule {
+                                IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                    Icon(YuyIcons.Menu, contentDescription = tr("打开菜单", "Open menu"))
+                                }
                             }
                         },
                         actions = {
                             if (ui.settings.appLockEnabled) {
-                                IconButton(onClick = { viewModel.lockNow() }) {
-                                    Icon(YuyIcons.Lock, contentDescription = tr("锁定应用", "Lock app"))
+                                GlassCapsule {
+                                    IconButton(onClick = { viewModel.lockNow() }) {
+                                        Icon(YuyIcons.Lock, contentDescription = tr("锁定应用", "Lock app"))
+                                    }
                                 }
                             }
                         },
                         colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                            containerColor = glass.chrome(scheme),
-                            scrolledContainerColor = glass.chrome(scheme, minimum = 0.92f),
+                            containerColor = Color.Transparent,
+                            scrolledContainerColor = Color.Transparent,
                         ),
                     )
                 },
@@ -625,19 +637,10 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
         animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
         label = "pulse",
     )
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        color = glass.chrome(scheme, minimum = 0.88f),
-        contentColor = scheme.onSurface,
-        // 底栏只保留顶边分隔线（不再四周描边/投影）。
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-    ) {
-        Column(Modifier.navigationBarsPadding()) {
-            Box(Modifier.fillMaxWidth().height(1.dp).background(scheme.outlineVariant.copy(alpha = 0.3f)))
+    GlassCapsule(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp)) {
+        Box {
             if (starting) {
-                LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+                LinearProgressIndicator(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(horizontal = 36.dp).height(2.dp))
             }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),

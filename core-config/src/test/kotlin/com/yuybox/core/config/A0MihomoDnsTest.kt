@@ -121,7 +121,7 @@ class A0MihomoDnsTest {
                         assertTrue("$label 规则模式不得生成 MATCH,GLOBAL:\n$rules", !rules.contains("MATCH,GLOBAL"))
                     } else {
                         assertTrue("$label 非规则模式不得生成 bypassCn 路由:\n$rules", !rules.contains("GEOSITE,cn,DIRECT") && !rules.contains("GEOIP,cn,DIRECT"))
-                        assertTrue("$label 非规则模式不得生成 bypassCn DNS policy:\n$dns", !dns.contains("nameserver-policy:"))
+                        assertTrue("$label 非规则模式不得生成 bypassCn DNS policy:\n$dns", !dns.contains("\"geosite:cn\":"))
                     }
 
                     if (mode == RouteMode.DIRECT) {
@@ -193,8 +193,8 @@ class A0MihomoDnsTest {
                 )
                 assertTrue("$label 全局模式不得生成 bypassCn 路由:\n$rules", !rules.contains("GEOSITE,cn,DIRECT") && !rules.contains("GEOIP,cn,DIRECT"))
                 assertTrue("$label 全局模式不得生成 LAN IP/其它 DIRECT 规则:\n$rules", !rules.contains("IP-CIDR,192.168") && !rules.lines().any { it.trim().removePrefix("- ").contains(",DIRECT") && !it.contains("DOMAIN-SUFFIX,") })
-                assertTrue("$label 全局模式不得生成 bypassCn DNS policy:\n$dns", !dns.contains("nameserver-policy:"))
-                assertTrue("$label 全局模式不得生成 fake-ip-filter:\n$dns", !dns.contains("fake-ip-filter:"))
+                assertTrue("$label 全局模式不得生成 bypassCn DNS policy:\n$dns", !dns.contains("\"geosite:cn\":"))
+                assertTrue("$label 全局模式仍应仅含 LAN fake-ip-filter，不得含 geosite:cn:\n$dns", !dns.contains("geosite:cn"))
                 val globalIdx = yaml.indexOf("name: \"GLOBAL\"")
                 val selectedIdx = yaml.indexOf("- \"p_bypassnode\"", globalIdx)
                 assertTrue("$label GLOBAL 组首项应为选中节点:\n$yaml", globalIdx >= 0 && selectedIdx > globalIdx)
@@ -369,8 +369,8 @@ class A0MihomoDnsTest {
         val rules = block(yaml, "rules")
         val dns = block(yaml, "dns")
         assertTrue("bypassCn 关闭不得生成国内直连路由:\n$rules", !rules.contains("GEOSITE,cn,DIRECT") && !rules.contains("GEOIP,cn,DIRECT"))
-        assertTrue("bypassCn 关闭不得生成 nameserver-policy:\n$dns", !dns.contains("nameserver-policy:"))
-        assertTrue("bypassCn 关闭不得生成 fake-ip-filter:\n$dns", !dns.contains("fake-ip-filter:"))
+        assertTrue("bypassCn 关闭不得生成 geosite:cn nameserver-policy:\n$dns", !dns.contains("\"geosite:cn\":"))
+        assertTrue("bypassCn 关闭仍应排除 LAN 后缀，但不得含 geosite:cn:\n$dns", dns.contains("fake-ip-filter:") && !dns.contains("geosite:cn"))
         assertTrue("FakeIP 仍应启用:\n$dns", dns.contains("enhanced-mode: \"fake-ip\""))
         assertTrue("FakeIP 应持久化映射", yaml.contains("store-fake-ip: true"))
     }

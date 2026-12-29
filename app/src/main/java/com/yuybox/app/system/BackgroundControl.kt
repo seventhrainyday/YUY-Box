@@ -26,7 +26,12 @@ object BackgroundControl {
             ConnectionManager.stopService(app)
             return@withLock ToggleResult.STOPPED
         }
-        val settings = app.settingsRepository.current()
+        val settings = try {
+            app.settingsRepository.currentState().requireConnectionSettings()
+        } catch (e: com.yuybox.app.data.SettingsUnavailableException) {
+            ServiceState.error.value = LogRedactor.redact(e.message.orEmpty())
+            return@withLock ToggleResult.FAILED
+        }
         if (settings.selectedProfileId.isNullOrBlank()) return@withLock ToggleResult.NEEDS_UI
         if (settings.serviceMode == ServiceMode.VPN && VpnService.prepare(app) != null) {
             return@withLock ToggleResult.NEEDS_UI

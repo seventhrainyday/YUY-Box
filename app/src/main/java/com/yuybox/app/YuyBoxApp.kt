@@ -26,6 +26,7 @@ import com.yuybox.app.test.ExitIpChecker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class YuyBoxApp : Application() {
     lateinit var cipher: SecretCipher
@@ -92,6 +93,12 @@ class YuyBoxApp : Application() {
         }
         PersistentLog.append("INFO", "[app] YuyBoxApp.onCreate start version=${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         cipher = SecretCipher(this)
+        appScope.launch(Dispatchers.IO) {
+            runCatching {
+                com.yuybox.app.service.ActiveSessionStore(java.io.File(filesDir, "active"), cipher).migrateLegacyConfigs()
+            }.onFailure { PersistentLog.append("WARN", "[active] migration failed: ${it.javaClass.simpleName}") }
+            com.yuybox.app.logging.LogExports.cleanup(cacheDir)
+        }
         database = AppDatabase.build(this)
         StartupTrace.mark("database")
         settingsRepository = SettingsRepository(this, cipher)

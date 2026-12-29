@@ -1,8 +1,6 @@
 package com.yuybox.app.ui.theme
 
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
@@ -35,9 +33,12 @@ internal val LocalGlass = staticCompositionLocalOf { GlassTokens(DEFAULT_GLASS_O
 internal data class GlassTokens(val opacity: Int, val dark: Boolean) {
     val alpha = opacity.coerceIn(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY) / 100f
 
-    fun card(scheme: ColorScheme, selected: Boolean) =
-        (if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh)
-            .copy(alpha = if (selected) max(alpha, 0.84f) else alpha)
+    fun card(scheme: ColorScheme, selected: Boolean, tint: Color? = null): Color {
+        val base = if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh
+        // Keep both light and dark foreground roles stable when tinting the card.
+        val fill = if (selected || tint == null) base else tint.copy(alpha = 0.025f).compositeOver(base)
+        return fill.copy(alpha = if (selected) max(alpha, 0.84f) else alpha)
+    }
 
     fun chrome(scheme: ColorScheme, minimum: Float = 0.82f) = scheme.surface.copy(alpha = max(alpha, minimum))
 

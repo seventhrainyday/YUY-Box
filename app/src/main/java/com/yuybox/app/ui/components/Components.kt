@@ -54,6 +54,30 @@ import androidx.compose.ui.unit.sp
 import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.latencyColor
 
+/** Shape-only chrome: calling it never introduces another clickable or changes its child semantics. */
+@Composable
+internal fun GlassCapsule(
+    modifier: Modifier = Modifier,
+    minimumOpacity: Float = 0.88f,
+    content: @Composable () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val glass = LocalGlass.current
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = glass.chrome(scheme, minimumOpacity),
+        contentColor = scheme.onSurface,
+        border = BorderStroke(1.dp, glass.outline(scheme, selected = false)),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        content = content,
+    )
+}
+
+/** Accent is part of the single card surface, never a second background or extra control. */
+enum class GlassCardTone { STANDARD, FEATURE, PROFILE, RULE }
+
 /**
  * 全 App 统一的单层卡片：一个 Surface 同时承担背景、圆角与 1dp 描边，不绘制投影。
  *
@@ -71,12 +95,18 @@ fun YuyCard(
     onClick: (() -> Unit)? = null,
     selected: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(16.dp),
+    tone: GlassCardTone = GlassCardTone.STANDARD,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val shape = MaterialTheme.shapes.large
     val glass = LocalGlass.current
-    val container = glass.card(scheme, selected)
+    val tint = when (tone) {
+        GlassCardTone.STANDARD -> null
+        GlassCardTone.FEATURE, GlassCardTone.PROFILE -> scheme.primary
+        GlassCardTone.RULE -> scheme.secondary
+    }
+    val container = glass.card(scheme, selected, tint)
     val border = BorderStroke(1.dp, glass.outline(scheme, selected))
     val contentColor = if (selected) scheme.onPrimaryContainer else scheme.onSurface
     if (onClick != null) {

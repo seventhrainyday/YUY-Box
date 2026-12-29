@@ -143,7 +143,10 @@ internal class AppearanceState(context: Context) {
                     (size.height * scale).roundToInt().coerceAtLeast(1))
             }
         }
-        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val options = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
         resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
         if (options.outWidth <= 0 || options.outHeight <= 0) return null
         var sample = 1

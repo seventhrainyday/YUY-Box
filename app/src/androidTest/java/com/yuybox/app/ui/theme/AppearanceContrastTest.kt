@@ -2,10 +2,14 @@ package com.yuybox.app.ui.theme
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
 
+/** Exercise production Material3 and Compose graphics on Android, not mockable android.jar. */
+@RunWith(AndroidJUnit4::class)
 class AppearanceContrastTest {
     @Test
     fun `every preset keeps text and indicators legible at both opacity limits over photos`() {
@@ -19,12 +23,19 @@ class AppearanceContrastTest {
                         val glass = GlassTokens(opacity, dark)
                         val backdrop = glass.photoScrim(scheme).compositeOver(source)
                         val card = glass.card(scheme, selected = false).compositeOver(backdrop)
+                        val feature = glass.card(scheme, selected = false, tint = scheme.primary).compositeOver(backdrop)
+                        val rule = glass.card(scheme, selected = false, tint = scheme.secondary).compositeOver(backdrop)
                         val selected = glass.card(scheme, selected = true).compositeOver(backdrop)
                         val chrome = glass.chrome(scheme).compositeOver(backdrop)
                         val at = "$palette dark=$dark opacity=$opacity backdrop=$source"
                         aa("$at body", scheme.onSurface, card)
                         aa("$at secondary", scheme.onSurfaceVariant, card)
                         aa("$at settings section label", scheme.primary, card)
+                        aa("$at traffic download", scheme.primary, feature, minimum = 3f)
+                        aa("$at traffic upload", scheme.tertiary, feature, minimum = 3f)
+                        aa("$at feature secondary", scheme.onSurfaceVariant, feature)
+                        aa("$at rule primary", scheme.onSurface, rule)
+                        aa("$at rule secondary", scheme.onSurfaceVariant, rule)
                         aa("$at page", scheme.onBackground, backdrop)
                         aa("$at log timestamp", scheme.outline, backdrop)
                         aa("$at log warning", scheme.tertiary, backdrop)

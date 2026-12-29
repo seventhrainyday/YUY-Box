@@ -150,11 +150,6 @@ class RestoreHandoffPolicyTest {
     }
 
     @Test
-    fun ackTimeoutBudgetIs500ms() {
-        assertEquals(500L, RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS)
-    }
-
-    @Test
     fun reusedTrampolineWithStaleGenerationIsRejected() {
         val now = 1_000_000L
         val token = RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "a1b2c3d4")

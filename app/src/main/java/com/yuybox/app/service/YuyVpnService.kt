@@ -1690,7 +1690,7 @@ class YuyVpnService : VpnService(), EngineHost {
 
     // ===================== 会话编排 =====================
 
-    private fun activeStore(): ActiveSessionStore = ActiveSessionStore(File(filesDir, ACTIVE_DIR))
+    private fun activeStore(): ActiveSessionStore = ActiveSessionStore(File(filesDir, ACTIVE_DIR), (application as YuyBoxApp).cipher)
 
     /**
      * 会话入口（ACTION_START / SYSTEM_RESTART）。
@@ -4716,6 +4716,9 @@ class YuyVpnService : VpnService(), EngineHost {
         val code: HealthProbeErrorCode? = null,
     )
 
+    /** Distinguish a stale finalizer from a failed platform dispatch; callers must not treat both as abort. */
+    private enum class PendingStartRedispatchResult { Dispatched, Failed, Stale }
+
     /** 1.0.16 一次切换尝试的终态（成功/回滚/失败/放弃）。 */
     private data class HealthSwitchAttempt(
         val switched: Boolean,
@@ -6124,6 +6127,63 @@ class YuyVpnService : VpnService(), EngineHost {
             }
         }
 
+        var pendingStartsDispatched = false
+        fun dispatchPendingStarts() {
+            if (pendingStartsDispatched) return
+            pendingStartsDispatched = true
+            val dispatchableStarts = pendingStarts.filter { start ->
+                val allowed = RestoreSignalPolicy.shouldRedispatchAfterTerminal(
+                    startRestore = start.restore,
+                    terminalWritten = restoreTerminalWritten,
+                ) && SessionDestroyDrainPolicy.shouldRedispatchStartAfterDestroy(start, restoreTerminalWritten)
+                if (!allowed) serviceLog(
+                    ServiceState.LEVEL_WARN,
+                    "onDestroy dropped pending restore START (startId=${start.startId}): terminal already written",
+                )
+                allowed
+            }
+            for (start in dispatchableStarts) {
+                val result = synchronized(controlStateLock) {
+                    when (FinalizeDestroyPolicy.redispatchDecision(
+                        finalizeGeneration, sessionGeneration.current(), finalizeAcceptSeq, sessionAcceptSeq.get(),
+                    )) {
+                        FinalizeDestroyPolicy.RedispatchDecision.STALE_IGNORE ->
+                            PendingStartRedispatchResult.Stale
+                        FinalizeDestroyPolicy.RedispatchDecision.ALLOW -> runCatching {
+                            val intent = Intent(this, YuyVpnService::class.java)
+                                .setAction(ACTION_START)
+                                .putExtra(ProcessRestart.EXTRA_USER_INITIATED, start.userInitiated)
+                                .putExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, start.restore)
+                                .putExtra(ProcessRestart.EXTRA_TARGET_ENGINE, start.restoreTarget.orEmpty())
+                                .putExtra(ProcessRestart.EXTRA_RESTART_GENERATION, start.restartGeneration.orEmpty())
+                            androidx.core.content.ContextCompat.startForegroundService(this, intent)
+                        }.fold(
+                            onSuccess = { PendingStartRedispatchResult.Dispatched },
+                            onFailure = {
+                                serviceLog(
+                                    ServiceState.LEVEL_ERROR,
+                                    "re-dispatch pending START failed: ${it.javaClass.simpleName}: ${it.message}; " +
+                                        "pending request retained for retry path",
+                                )
+                                PendingStartRedispatchResult.Failed
+                            },
+                        )
+                    }
+                }
+                when (result) {
+                    PendingStartRedispatchResult.Stale -> serviceLog(
+                        ServiceState.LEVEL_WARN,
+                        FinalizeDestroyPolicy.staleSkipMessage(
+                            "redispatchStart", finalizeGeneration, sessionGeneration.current(),
+                            finalizeAcceptSeq, sessionAcceptSeq.get(),
+                        ),
+                    )
+                    PendingStartRedispatchResult.Failed,
+                    PendingStartRedispatchResult.Dispatched -> Unit
+                }
+            }
+        }
+
         /**
          * 1.0.16 第十二轮追加审计：过期或总预算耗尽则记日志并返回 true
          * （调用方必须放弃本步骤及后续步骤；预算耗尽后不得再 closeTun/写状态/重派 START）。
@@ -6132,6 +6192,8 @@ class YuyVpnService : VpnService(), EngineHost {
             val decision = guard.decideStep()
             if (decision == FinalizeDestroyPolicy.Decision.PROCEED) return false
             logStepSkip(stage, decision)
+            // queued START dispatch is ownership-gated, not budget-gated; do not swallow it on abort.
+            dispatchPendingStarts()
             return true
         }
 
@@ -6482,93 +6544,8 @@ class YuyVpnService : VpnService(), EngineHost {
                 }
             }
         }
-        // 1.0.16 第四/五轮追加审计：只重派「排在最后一个 STOP 之后」的 START（正常已被 stopSelf(startId)
-        // 语义挡住；系统杀服务等剩余窗口兜底），绝不静默吞掉，也不让 START 越过 STOP 复活连接。
-        // 1.0.16 第十一轮：过期 finalizer 不得重派 START（其 ACTION_START 入口会清 user-stop marker）。
-        // 1.0.16 第十二轮：pendingStarts 已在 onDestroy 入口的 restoreSignalLock 内与终局判定
-        // 一起原子过滤，这里不再二次判定/二次派发，避免与终局写入竞态重复派发 START。
-        val dispatchableStarts = pendingStarts
-        if (dispatchableStarts.isNotEmpty()) {
-            // 1.0.16 修正轮：预算耗尽不得吞掉排队 START——重派只按会话归属（finalizer 是否仍当前）
-            // 判定，不按预算门禁丢弃；队列里的 START 是用户的新连接请求，必须继续消费/重派。
-            if (!FinalizeDestroyPolicy.shouldRedispatchStart(
-                    finalizeGeneration = finalizeGeneration,
-                    currentGeneration = sessionGeneration.current(),
-                    finalizeAcceptSeq = finalizeAcceptSeq,
-                    currentAcceptSeq = sessionAcceptSeq.get(),
-                )
-            ) {
-                serviceLog(
-                    ServiceState.LEVEL_WARN,
-                    FinalizeDestroyPolicy.staleSkipMessage(
-                        "redispatchStart",
-                        finalizeGeneration,
-                        sessionGeneration.current(),
-                        finalizeAcceptSeq,
-                        sessionAcceptSeq.get(),
-                    ),
-                )
-                return
-            }
-            serviceLog(
-                ServiceState.LEVEL_WARN,
-                "onDestroy with ${dispatchableStarts.size} pending START command(s); re-dispatching so start is not swallowed",
-            )
-            for (start in dispatchableStarts) {
-                // 1.0.16 修正轮：重派前的归属复检与派发在同一把控制锁内原子完成（只防 stale，
-                // 不因预算耗尽丢弃 START）；预算耗尽时只记录 WARN，仍继续重派。
-                val dispatched = synchronized(controlStateLock) {
-                    if (!FinalizeDestroyPolicy.shouldRedispatchStart(
-                            finalizeGeneration = finalizeGeneration,
-                            currentGeneration = sessionGeneration.current(),
-                            finalizeAcceptSeq = finalizeAcceptSeq,
-                            currentAcceptSeq = sessionAcceptSeq.get(),
-                        )
-                    ) {
-                        false
-                    } else {
-                        runCatching {
-                            val intent = Intent(this, YuyVpnService::class.java)
-                                .setAction(ACTION_START)
-                                .putExtra(com.yuybox.app.system.ProcessRestart.EXTRA_USER_INITIATED, start.userInitiated)
-                                // 1.0.16 第十一轮：重派必须保留 restore extra，不能变成另一轮无目标/无令牌的 START。
-                                .putExtra(com.yuybox.app.system.ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, start.restore)
-                                .putExtra(com.yuybox.app.system.ProcessRestart.EXTRA_TARGET_ENGINE, start.restoreTarget.orEmpty())
-                                .putExtra(
-                                    com.yuybox.app.system.ProcessRestart.EXTRA_RESTART_GENERATION,
-                                    start.restartGeneration.orEmpty(),
-                                )
-                            androidx.core.content.ContextCompat.startForegroundService(this, intent)
-                        }.onFailure {
-                            serviceLog(
-                                ServiceState.LEVEL_ERROR,
-                                "re-dispatch pending START failed: ${it.javaClass.simpleName}: ${it.message}",
-                            )
-                        }.isSuccess
-                    }
-                }
-                if (!dispatched) {
-                    serviceLog(
-                        ServiceState.LEVEL_WARN,
-                        FinalizeDestroyPolicy.staleSkipMessage(
-                            "redispatchStart",
-                            finalizeGeneration,
-                            sessionGeneration.current(),
-                            finalizeAcceptSeq,
-                            sessionAcceptSeq.get(),
-                        ),
-                    )
-                    return
-                }
-                if (guard.remainingBudgetMs() <= 0L) {
-                    serviceLog(
-                        ServiceState.LEVEL_WARN,
-                        "pending START re-dispatched after budget exhaustion (never swallowed): " +
-                            "source=${start.source} startId=${start.startId}",
-                    )
-                }
-            }
-        }
+        // 只按会话归属判断重派；预算耗尽已在 stepAbort 路径主动调用同一 helper，不吞队列 START。
+        dispatchPendingStarts()
     }
 
     // ===================== EngineHost =====================
@@ -7035,7 +7012,7 @@ class YuyVpnService : VpnService(), EngineHost {
             return Ipv6AutoFollowPolicy.Decision.None
         }
         val app = application as YuyBoxApp
-        val settings = app.settingsRepository.current()
+        val settings = app.settingsRepository.currentState().settings ?: return Ipv6AutoFollowPolicy.Decision.None
         val meta = currentMeta
         // 以用户当前设置为准：只有当前设置为 AUTO 才跟随；DISABLED/ENABLED/PROXY_ONLY 一律不跟随。
         // 这样从 ENABLED/DISABLED 切到 AUTO（即使旧会话 hash 相同被跳过、meta 尚未刷新）也能接管跟随。
@@ -7077,7 +7054,10 @@ class YuyVpnService : VpnService(), EngineHost {
             return
         }
         val app = application as YuyBoxApp
-        val settings = app.settingsRepository.current()
+        val settings = app.settingsRepository.currentState().settings ?: run {
+            ipv6AutoFollowPolicy.reset()
+            return
+        }
         if (settings.ipv6Mode != Ipv6Mode.AUTO) {
             serviceLog(
                 ServiceState.LEVEL_INFO,

@@ -40,7 +40,7 @@
   "version": 1,
   "encrypted": true,
   "kdf": "PBKDF2WithHmacSHA256",
-  "iterations": 120000,
+  "iterations": 600000,
   "salt": "<base64, 16 bytes>",
   "cipher": "AES-256-GCM",
   "iv": "<base64, 12 bytes>",
@@ -49,7 +49,7 @@
 ```
 
 - PBKDF2WithHmacSHA256 → 256-bit AES key；盐每次随机 16 字节，IV 每次随机 12 字节。
-- AAD 固定为 `yuybox-backup-envelope:v1`。
+- AAD 固定为 `yuybox-backup-envelope:v1`。新备份使用 600 000 次迭代，旧版 120 000 次信封仍可读取。
 - 解密先校验 `format`/`version`/`encrypted`/`kdf`/`cipher`、`iterations`（10 000..2 000 000）、
   盐/IV/密文长度与 Base64，再派生密钥；避免恶意文件用超大迭代次数拖死客户端。
 - 口令错或盐/IV/密文被改 → `BAD_PASSWORD_OR_TAMPERED`；信封结构非法 → `INVALID_ENVELOPE`；
@@ -67,7 +67,7 @@
 
 ## WebDAV 行为（`WebDavClient`）
 
-- `baseUrl` 必须为合法 `http://` 或 `https://`；保留其路径前缀。`remotePath` 相对 baseUrl，
+- `baseUrl` 仅允许通过 `https://` 通信；匿名请求同样拒绝明文 HTTP，且不自动跟随重定向。保留路径前缀。`remotePath` 相对 baseUrl，
   每段使用 UTF-8 百分号编码（保留 `/`），拒绝空路径、目录路径（以 `/` 结尾）与 `.`/`..` 段。
   拼接时去除多余 `/`，清空 baseUrl 的 query/fragment。
 - 仅当 `username` 非空时发送 Basic Authorization。密码、Authorization 头、备份内容不写入

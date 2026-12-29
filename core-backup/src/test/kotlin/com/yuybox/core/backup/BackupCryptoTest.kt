@@ -13,6 +13,11 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 class BackupCryptoTest {
 
@@ -28,7 +33,7 @@ class BackupCryptoTest {
         assertEquals("1", obj.string("version"))
         assertEquals("true", obj.string("encrypted"))
         assertEquals("PBKDF2WithHmacSHA256", obj.string("kdf"))
-        assertEquals("120000", obj.string("iterations"))
+        assertEquals("600000", obj.string("iterations"))
         assertEquals("AES-256-GCM", obj.string("cipher"))
         assertEquals(16, Base64.getDecoder().decode(obj.string("salt")).size)
         assertEquals(12, Base64.getDecoder().decode(obj.string("iv")).size)
@@ -40,6 +45,29 @@ class BackupCryptoTest {
         assertFalse(envelope.contains("sub.example.com"))
 
         assertEquals(plaintext, BackupCrypto.decrypt(envelope, password))
+    }
+
+    @Test
+    fun decryptsLegacyV1EnvelopeWith120000Iterations() {
+        // 用固定的旧版参数生成真实密文，不依赖当前生产加密器的默认值。
+        val password = samplePassword()
+        val salt = ByteArray(16) { it.toByte() }
+        val iv = ByteArray(12) { (it + 16).toByte() }
+        val spec = PBEKeySpec(password, salt, 120_000, 256)
+        val key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec)
+        spec.clearPassword()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key.encoded, "AES"), GCMParameterSpec(128, iv))
+        cipher.updateAAD("yuybox-backup-envelope:v1".toByteArray())
+        val payload = """{"legacy":true}"""
+        val encoded = Base64.getEncoder()
+        val legacy = """{
+            "format":"yuybox-backup-envelope","version":1,"encrypted":true,
+            "kdf":"PBKDF2WithHmacSHA256","iterations":120000,"cipher":"AES-256-GCM",
+            "salt":"${encoded.encodeToString(salt)}","iv":"${encoded.encodeToString(iv)}",
+            "ciphertext":"${encoded.encodeToString(cipher.doFinal(payload.toByteArray()))}"
+        }"""
+        assertEquals(payload, BackupCrypto.decrypt(legacy, password))
     }
 
     @Test
@@ -203,7 +231,7 @@ class BackupCryptoTest {
         val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
 
         assertEquals(plaintext, restored)
-        // 不设硬阈值，仅打印耗时（PBKDF2 的 120000 次迭代为主要开销）。
+        // 不设硬阈值，仅打印耗时（PBKDF2 的 600000 次迭代为主要开销）。
         println("BackupCrypto 1 MB encrypt+decrypt: ${elapsedMs} ms")
     }
 

@@ -1,5 +1,6 @@
 package com.yuybox.app.service
 
+import com.yuybox.app.data.SecretCipher
 import com.yuybox.app.util.Hashes
 import com.yuybox.core.model.AppJson
 import java.io.File
@@ -15,7 +16,28 @@ sealed interface ActiveLoadResult {
  * [load] 对缺失/损坏的 meta.json、缺失/为空的配置返回带原因的 [ActiveLoadResult.Unavailable]；
  * [write] 先写配置再写 meta（meta 是提交点），同时用于正常持久化与失败回滚。
  */
-class ActiveSessionStore(private val dir: File) {
+class ActiveSessionStore internal constructor(
+    private val dir: File,
+    private val encrypt: (String) -> String,
+    private val decrypt: (String) -> String,
+) {
+    constructor(dir: File, cipher: SecretCipher) : this(dir, cipher::encrypt, cipher::decrypt)
+
+    // 前缀放在加密内容内部，避免 SecretCipher 将以 enc1: 开头的输入误判为已有密文。
+    private fun seal(config: String): String = encrypt(CONFIG_DOMAIN + config).also {
+        check(it.startsWith("enc1:")) { "Active configuration encryption failed" }
+    }
+
+    /** 升级时同时处理两种格式的旧文件及中断写入遗留的临时文件。 */
+    fun migrateLegacyConfigs() = synchronized(diskLock) {
+        for (name in listOf("config.json", "config.yaml")) {
+            val file = File(dir, name)
+            File(dir, "$name.tmp").delete()
+            if (!file.isFile) continue
+            val stored = file.readText()
+            if (!stored.startsWith("enc1:")) writeAtomic(file, seal(stored))
+        }
+    }
     fun metaFile(): File = File(dir, ConnectionManager.ACTIVE_META)
 
     /** 25：与 meta.json 分开保存的发布代次标记（两文件 + 标记三者一致才算同一代 active）。 */
@@ -23,7 +45,9 @@ class ActiveSessionStore(private val dir: File) {
 
     fun configFile(meta: ActiveMeta): File = File(dir, ActiveMeta.configFileName(meta.format))
 
-    fun load(): ActiveLoadResult {
+    fun load(): ActiveLoadResult = synchronized(diskLock) { loadLocked() }
+
+    private fun loadLocked(): ActiveLoadResult {
         val metaFile = metaFile()
         if (!metaFile.isFile) {
             return ActiveLoadResult.Unavailable(
@@ -52,9 +76,20 @@ class ActiveSessionStore(private val dir: File) {
                     "已拒绝启动，请重新选择节点并连接。",
             )
         }
-        val config = runCatching { configFile.readText() }.getOrElse { t ->
+        val config = runCatching {
+            val stored = configFile.readText()
+            if (stored.startsWith("enc1:")) {
+                val plain = decrypt(stored)
+                check(plain.startsWith(CONFIG_DOMAIN))
+                plain.removePrefix(CONFIG_DOMAIN)
+            } else {
+                // 可能先于启动迁移任务读取旧包；只在密文已原子替换后返回配置。
+                writeAtomic(configFile, seal(stored))
+                stored
+            }
+        }.getOrElse { t ->
             return ActiveLoadResult.Unavailable(
-                "无法读取当前内核配置 ${configFile.name}：${t.message ?: t.javaClass.simpleName}；已拒绝启动。",
+                "无法读取当前内核配置 ${configFile.name}：${t.javaClass.simpleName}；已拒绝启动。",
             )
         }
         if (config.isBlank()) {
@@ -81,8 +116,8 @@ class ActiveSessionStore(private val dir: File) {
     }
 
     /** 先写配置再写 meta（meta 是提交点）；同时用于正常持久化与失败回滚。 */
-    fun write(meta: ActiveMeta, config: String) {
-        writeAtomic(configFile(meta), config)
+    fun write(meta: ActiveMeta, config: String) = synchronized(diskLock) {
+        writeAtomic(configFile(meta), seal(config))
         if (meta.generation > 0L) writeAtomic(generationFile(), meta.generation.toString())
         writeAtomic(metaFile(), AppJson.encodeToString(ActiveMeta.serializer(), meta))
     }
@@ -101,9 +136,7 @@ class ActiveSessionStore(private val dir: File) {
             configHash = Hashes.sha256Hex(config),
             generation = effectiveGeneration,
         )
-        writeAtomic(configFile(committed), config)
-        writeAtomic(generationFile(), effectiveGeneration.toString())
-        writeAtomic(metaFile(), AppJson.encodeToString(ActiveMeta.serializer(), committed))
+        write(committed, config)
         return committed
     }
 
@@ -114,12 +147,12 @@ class ActiveSessionStore(private val dir: File) {
      * 只更新 meta（不改写配置/generation）：用于运行中 selectOutbound 成功后同步选中的成员 tag。
      * meta 缺失/损坏时返回 null（不静默创建半截 meta）；conflict 字段（configHash/generation）保持不变。
      */
-    fun rewriteMeta(transform: (ActiveMeta) -> ActiveMeta): ActiveMeta? {
-        val ready = load() as? ActiveLoadResult.Ready ?: return null
+    fun rewriteMeta(transform: (ActiveMeta) -> ActiveMeta): ActiveMeta? = synchronized(diskLock) {
+        val ready = loadLocked() as? ActiveLoadResult.Ready ?: return@synchronized null
         val updated = transform(ready.meta)
-        if (updated == ready.meta) return updated
+        if (updated == ready.meta) return@synchronized updated
         writeAtomic(metaFile(), AppJson.encodeToString(ActiveMeta.serializer(), updated))
-        return updated
+        updated
     }
 
     private fun writeAtomic(target: File, content: String) {
@@ -139,6 +172,8 @@ class ActiveSessionStore(private val dir: File) {
     }
 
     companion object {
+        private val diskLock = Any()
+        private const val CONFIG_DOMAIN = "yuybox-active:v1:"
         const val GENERATION_FILE = "active.generation"
         private val seq = java.util.concurrent.atomic.AtomicLong(0L)
     }

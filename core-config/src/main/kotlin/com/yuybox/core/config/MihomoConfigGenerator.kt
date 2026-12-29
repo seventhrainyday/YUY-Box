@@ -235,6 +235,20 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     if (v4.size > 1 || v6.size > 1) {
                         fieldProblem(p, "INVALID_FIELD", FieldKeys.LOCAL_ADDRESS, "Mihomo WireGuard 只支持一个 IPv4 和一个 IPv6 本地地址，当前配置会留下悬空引用")
                     }
+                    val allowedRaw = p.field("allowedIPs").ifBlank { p.field("allowedIps") }
+                    if (allowedRaw.isNotBlank()) {
+                        val allowed = split(allowedRaw)
+                        if (allowed.isEmpty() || allowed.any { !MihomoFormats.isValidCidrOrIp(it) }) {
+                            fieldProblem(p, "INVALID_FIELD", "allowedIPs", "WireGuard allowedIPs 必须全部是合法 IP/CIDR；不会自动替换为默认全隧道范围")
+                        }
+                    }
+                    val reservedRaw = p.field(FieldKeys.RESERVED)
+                    if (reservedRaw.isNotBlank()) {
+                        val reserved = split(reservedRaw).mapNotNull(String::toIntOrNull)
+                        if (reserved.size != 3 || reserved.any { it !in 0..255 }) {
+                            fieldProblem(p, "INVALID_FIELD", FieldKeys.RESERVED, "WireGuard reserved 必须恰好包含 3 个 0..255 整数")
+                        }
+                    }
                 }
                 Protocols.SOCKS -> {
                     val ver = p.field(FieldKeys.SOCKS_VERSION).trim()
@@ -251,7 +265,22 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.ECH_CONFIG, "Mihomo v1.19.0 不支持 ECH")
             }
             if (p.field(FieldKeys.REALITY).isNotBlank() || p.field("mldsa65Verify").isNotBlank()) {
+                val realityOn = p.fieldBool(FieldKeys.REALITY)
+                if (realityOn && type !in setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)) {
+                    fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.REALITY, "Mihomo Reality 仅支持 VMess/VLESS/Trojan")
+                }
                 if (p.field("mldsa65Verify").isNotBlank()) fieldProblem(p, "UNSUPPORTED_FEATURE", "mldsa65Verify", "Mihomo v1.19.0 REALITY 仅支持 X25519，不支持 ML-DSA/ML-KEM")
+            }
+            val muxRaw = p.field(FieldKeys.MUX).trim().lowercase()
+            if (muxRaw.isNotBlank() && muxRaw !in setOf("none", "off", "false", "0", "true", "on", "1", "smux", "h2mux", "yamux", "hysteria")) {
+                fieldProblem(p, "INVALID_FIELD", FieldKeys.MUX, "Mihomo smux 协议值不受支持")
+            }
+            if (muxRaw in setOf("true", "on", "1")) {
+                if (type == Protocols.TUIC) {
+                    fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.MUX, "Mihomo TUIC 不支持 smux，已拒绝 mux=true")
+                } else if (type !in setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)) {
+                    fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.MUX, "该 Mihomo 协议不支持 smux")
+                }
             }
             if (type == Protocols.VLESS && p.field(FieldKeys.ENCRYPTION).isNotBlank() && !p.field(FieldKeys.ENCRYPTION).equals("none", true)) {
                 fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.ENCRYPTION, "Mihomo v1.19.0 不支持 VLESS Encryption")
@@ -323,13 +352,13 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         fun tlsEnabled(p: ProxyProfile, type: String): Boolean {
             val security = p.field(FieldKeys.SECURITY).lowercase()
             val tlsFlag = p.field(FieldKeys.TLS).trim().lowercase()
-            val reality = p.fieldBool(FieldKeys.REALITY) || security == "reality" || p.field(FieldKeys.PUBLIC_KEY).isNotBlank()
+            val reality = p.fieldBool(FieldKeys.REALITY)
             val defaultTls = type == Protocols.TROJAN || type == Protocols.HYSTERIA2 || type == Protocols.TUIC || type == Protocols.HYSTERIA
             return reality || (tlsFlag != "false" && (tlsFlag == "true" || security == "tls" || defaultTls))
         }
 
         fun applyStream(m: MutableMap<String, Any?>, p: ProxyProfile, type: String) {
-            val reality = p.fieldBool(FieldKeys.REALITY) || p.field(FieldKeys.SECURITY).equals("reality", true) || p.field(FieldKeys.PUBLIC_KEY).isNotBlank()
+            val reality = p.fieldBool(FieldKeys.REALITY)
             val tls = tlsEnabled(p, type)
             if (tls && type in setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)) m["tls"] = true
             val sni = p.field(FieldKeys.SNI).ifBlank { if (isIp(p.server)) "" else p.server.trim() }
@@ -388,7 +417,8 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         }
 
         fun smuxMap(p: ProxyProfile): Map<String, Any?>? {
-            val raw = p.field(FieldKeys.MUX).trim().lowercase()
+            val rawField = p.field(FieldKeys.MUX).trim().lowercase()
+            val raw = if (rawField in setOf("true", "on", "1")) "smux" else rawField
             if (raw.isEmpty() || raw in setOf("none", "off", "false", "0")) return null
             val m = LinkedHashMap<String, Any?>()
             m["enabled"] = true
@@ -451,7 +481,6 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     }
                     m["udp"] = true
                     applyStream(m, p, type)
-                    smuxMap(p)?.let { m["smux"] = it }
                 }
                 Protocols.VLESS -> {
                     m["type"] = "vless"

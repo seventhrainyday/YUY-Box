@@ -394,8 +394,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
                         profile, "INVALID_FIELD", FieldKeys.REALITY, "Hysteria2 强制使用 TLS，不能同时启用 Reality",
                         "关闭 reality 或改用 VLESS/Trojan",
                     )
-                } else if (!type3) {
-                    addFieldProblem(profile, "INVALID_FIELD", FieldKeys.REALITY, "该 Xray 出站协议不能启用 Reality", "关闭 Reality 或使用 VLESS / VMess / Trojan")
                 }
             }
             if (type == Protocols.WIREGUARD) {
@@ -597,9 +595,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
 
         // 组（SELECTOR / URL_TEST）→ 当前选中成员 / balancer
         fun groupMembers(group: ProxyGroup): List<ProxyProfile> =
-            profiles.withIndex().filter { (index, p) ->
-                p.enabled && p.groupId == group.id && usable(p, index) && p.id !in invalidIds
-            }.map { it.value }
+            profiles.filter { p -> p.id in validProfileIds && p.groupId == group.id }
                 .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
 
         val referencedGroupIds = HashSet<String>()

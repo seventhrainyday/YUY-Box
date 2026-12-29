@@ -890,6 +890,12 @@ class SubscriptionRefreshPolicyTest {
         assertEquals(token, SubscriptionRefreshPolicy.UpdateToken.of(unchanged))
         val updated = unchanged.copy(lastUpdatedAt = 11, etag = "\"v2\"")
         assertNotEquals(token, SubscriptionRefreshPolicy.UpdateToken.of(updated))
+        assertFalse(token.matches(null))
+        for (edit in listOf(
+            unchanged.copy(name = "edited"), unchanged.copy(enabled = false), unchanged.copy(autoUpdate = false),
+            unchanged.copy(intervalHours = 12), unchanged.copy(updateViaProxy = true),
+            unchanged.copy(createdAt = 15L), unchanged.copy(lastAttemptAt = 12L), unchanged.copy(url = "https://b.example.com"),
+        )) assertFalse(token.matches(edit))
     }
 
     // ---------- SubscriptionIds / SubscriptionRemap 名称+连接核对 ----------
@@ -1273,7 +1279,8 @@ class SubscriptionRefreshPolicyTest {
         assertEquals(OutboundRefs.profile("keep"), result.rules[1].outbound)
         assertNull(result.profiles.first { it.id == "keep" }.detourProfileId)
         assertTrue(result.selectedChanged)
-        assertEquals("keep", result.selectedProfileId)
+        assertNull(result.selectedProfileId)
+        assertTrue(result.reports.any { it.contains("请手动选择") })
         assertEquals(5, result.reports.size)
     }
 
@@ -1305,7 +1312,9 @@ class SubscriptionRefreshPolicyTest {
         val (updated, reports) = SubscriptionReferenceCleanup.removeGroupRefs(groups, setOf("gone"))
         assertEquals(listOf("profile:a", "keep"), updated[0].members)
         assertEquals(1, reports.size)
-        assertEquals(1, updated.size)
+        // removeGroupRefs 只移除链跳，不得删掉无关的 SELECTOR 分组。
+        assertEquals(2, updated.size)
+        assertEquals(groups[1], updated[1])
     }
 
     // ---------- 分组默认成员 / 类型转换 ----------

@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
@@ -24,11 +26,17 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import com.yuybox.app.ui.components.BannerTone
+import com.yuybox.app.ui.components.GlassCapsule
+import com.yuybox.app.ui.components.GlassCardTone
 import com.yuybox.app.ui.components.InfoBanner
 import com.yuybox.app.ui.components.LatencyBadge
+import com.yuybox.app.ui.components.TrafficChart
+import com.yuybox.app.ui.components.TrafficPoint
 import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.ThemeMode
@@ -49,6 +57,7 @@ class AppearanceScreenshotTest {
         val mode = mutableStateOf(ThemeMode.LIGHT)
         val opacity = mutableStateOf(DEFAULT_GLASS_OPACITY)
         var clicks = 0
+        var navigationClicks = 0
         compose.setContent {
             YuyBoxTheme(AppSettings(themeMode = mode.value, dynamicColor = false), palette.value, opacity.value) {
                 val scheme = MaterialTheme.colorScheme
@@ -59,13 +68,23 @@ class AppearanceScreenshotTest {
                         Modifier.fillMaxWidth().background(glass.photoScrim(scheme)).padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("Appearance specimen", color = scheme.onBackground)
+                        GlassCapsule {
+                            IconButton(onClick = { navigationClicks++ }) { Text("Menu") }
+                        }
                         YuyCard(Modifier.fillMaxWidth(), onClick = { clicks++ }, contentPadding = PaddingValues(12.dp)) {
                             Text("Node A")
                             Text("Profile details", color = scheme.onSurfaceVariant)
                             LatencyBadge(125)
                         }
-                        YuyCard(Modifier.fillMaxWidth(), selected = true) { Text("Active node") }
+                        YuyCard(Modifier.fillMaxWidth(), selected = true, tone = GlassCardTone.PROFILE) { Text("Active node") }
+                        YuyCard(Modifier.fillMaxWidth(), tone = GlassCardTone.RULE) { Text("Route rule") }
+                        YuyCard(Modifier.fillMaxWidth(), tone = GlassCardTone.FEATURE) {
+                            TrafficChart(
+                                points = listOf(TrafficPoint(12, 20), TrafficPoint(6, 28), TrafficPoint(23, 10)),
+                                guide = scheme.outline.copy(alpha = 0.2f), upload = scheme.tertiary, download = scheme.primary,
+                                modifier = Modifier.fillMaxWidth().height(28.dp),
+                            )
+                        }
                         InfoBanner("Connection warning", tone = BannerTone.WARN)
                     }
                 }
@@ -90,6 +109,7 @@ class AppearanceScreenshotTest {
             capture("rose-dark-opacity-$endpoint")
         }
         compose.onNodeWithText("Node A").performClick()
-        compose.runOnIdle { assertEquals(1, clicks) }
+        compose.onNodeWithText("Menu").performClick()
+        compose.runOnIdle { assertEquals(1, clicks); assertEquals(1, navigationClicks) }
     }
 }

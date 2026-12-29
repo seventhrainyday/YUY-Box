@@ -46,8 +46,10 @@ import com.yuybox.app.ui.components.AppIcon
 import com.yuybox.app.ui.components.AppPickerDialog
 import com.yuybox.app.ui.components.BannerTone
 import com.yuybox.app.ui.components.DropdownField
+import com.yuybox.app.ui.components.GlassCardTone
 import com.yuybox.app.ui.components.InfoBanner
 import com.yuybox.app.ui.components.LabeledField
+import com.yuybox.app.ui.components.PillText
 import com.yuybox.app.ui.components.SectionTitle
 import com.yuybox.app.ui.components.SwitchRow
 import com.yuybox.app.ui.components.YuyCard
@@ -500,11 +502,20 @@ private fun RuleCard(
     onUp: () -> Unit,
     onDown: () -> Unit,
 ) {
-    YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp), selected = dragHighlighted) {
+    YuyCard(
+        Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(12.dp),
+        selected = dragHighlighted,
+        tone = GlassCardTone.RULE,
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(ruleTypeLabel(rule.type), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    PillText(
+                        ruleTypeLabel(rule.type),
+                        container = MaterialTheme.colorScheme.primaryContainer,
+                        content = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
                     if (rule.name.isNotBlank()) {
                         Spacer(Modifier.width(6.dp))
                         Text(rule.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)

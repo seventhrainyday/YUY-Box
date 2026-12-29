@@ -63,8 +63,7 @@ object BackgroundUpdateReload {
     }
 
     /**
-     * 1.0.16 #5b：后台（Worker）更新后如果「当前选中节点」已被删除并自动切到 fallback，
-     * 必须让用户看见：写 WARN 日志 + 发系统通知，绝不静默改选。
+     * 后台更新删除当前节点后写 WARN 日志并通知用户手动选择，不自动切换出口。
      *
      * 必须在 updateAllDetailed（会触发 replaceSubscriptionProfiles 的引用清理）之后、
      * [afterDataUpdate] 触发 reload 之前调用。[previousSelectedId] 是更新前的选中节点。

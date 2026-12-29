@@ -82,6 +82,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 import com.yuybox.app.ui.components.BannerTone
 import com.yuybox.app.ui.components.DropdownField
 import com.yuybox.app.ui.components.EmptyState
+import com.yuybox.app.ui.components.GlassCardTone
 import com.yuybox.app.ui.components.InfoBanner
 import com.yuybox.app.ui.components.LabeledField
 import com.yuybox.app.service.YuyNotifications
@@ -111,6 +112,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.UUID
+
+internal fun sensitiveProfileClip(link: String): android.content.ClipData =
+    android.content.ClipData.newPlainText("profile", link).apply {
+        description.extras = android.os.PersistableBundle().apply {
+            // ClipDescription.EXTRA_IS_SENSITIVE 的兼容键，Android 13 之前也可写入。
+            putBoolean("android.content.extra.IS_SENSITIVE", true)
+        }
+    }
 
 private enum class ProfileSort { MANUAL, NAME, LATENCY, PROTOCOL }
 
@@ -464,7 +473,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                                             Toast.makeText(context, linkUnavailableMsg, Toast.LENGTH_SHORT).show()
                                         } else {
                                             context.getSystemService(ClipboardManager::class.java)
-                                                ?.setPrimaryClip(android.content.ClipData.newPlainText("profile", link))
+                                                ?.setPrimaryClip(sensitiveProfileClip(link))
                                             Toast.makeText(context, linkCopiedMsg, Toast.LENGTH_SHORT).show()
                                         }
                                     },
@@ -665,6 +674,7 @@ private fun ProfileCard(
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         selected = isActive || inSelection || dragHighlighted,
         contentPadding = PaddingValues(12.dp),
+        tone = GlassCardTone.PROFILE,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (selectionMode) {
@@ -678,13 +688,13 @@ private fun ProfileCard(
                 androidx.compose.material3.Surface(
                     shape = CircleShape,
                     color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = if (isActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier.size(40.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
                             initial,
                             fontWeight = FontWeight.Bold,
-                            color = if (isActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
                         )
                     }
                 }
@@ -884,7 +894,7 @@ private fun QrDialog(profile: ProxyProfile, link: String?, onDismiss: () -> Unit
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
-                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(android.content.ClipData.newPlainText("profile", link))
+                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(sensitiveProfileClip(link))
                             Toast.makeText(context, copiedMsg, Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.weight(1f),

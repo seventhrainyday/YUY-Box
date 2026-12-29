@@ -56,12 +56,16 @@ import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.ServiceState
 import com.yuybox.core.model.LogLevel
 import kotlinx.coroutines.flow.distinctUntilChanged
-import java.io.File
+import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.logging.LogExports
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
-private fun writeShareFile(context: android.content.Context, name: String, text: String, mime: String, chooserTitle: String) {
+private fun writeShareFile(context: android.content.Context, text: String, mime: String, chooserTitle: String) {
+    val app = context.applicationContext as YuyBoxApp
+    val file = runCatching { LogExports.create(app.cacheDir) }.getOrNull() ?: return
     runCatching {
-        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val file = File(dir, name)
         file.writeText(text)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -70,7 +74,11 @@ private fun writeShareFile(context: android.content.Context, name: String, text:
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, chooserTitle))
-    }
+        app.appScope.launch(Dispatchers.IO) {
+            delay(LogExports.TTL_MS)
+            file.delete()
+        }
+    }.onFailure { file.delete() }
 }
 
 @Composable
@@ -141,7 +149,7 @@ fun LogsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modif
                     TextButton(onClick = {
                         showExportConfirm = false
                         val text = viewModel.buildLogExportText()
-                        writeShareFile(context, "yuybox-logs-${System.currentTimeMillis()}.txt", text, "text/plain", exportTitle)
+                        writeShareFile(context, text, "text/plain", exportTitle)
                     }) { Text(tr("继续导出", "Export")) }
                 },
                 dismissButton = {
