@@ -1,18 +1,19 @@
 package com.yuybox.app.sub
 
+import com.yuybox.app.data.SubscriptionReferenceReportStore
 import com.yuybox.app.engine.mihomo.FakeHttpResponse
 import com.yuybox.app.engine.mihomo.FakeHttpServer
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.SubscriptionWarningUi
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 1.0.16 第八轮：warning 真到 UI 的数据流行为测试（SubscriptionManager → 订阅自己的 lastError）。
@@ -30,11 +31,14 @@ class SubscriptionRefreshWarningFlowTest {
     ) : SubscriptionUpdateStore {
         val subscriptions = subscriptions.toMutableList()
         val profiles = ArrayList<ProxyProfile>()
-        private val reports = ConcurrentHashMap<String, List<String>>()
+        /** 生产按订阅报告存储：走真实 store 验证多订阅 warning 互不覆盖。 */
+        val reports = SubscriptionReferenceReportStore()
 
         fun setReport(subscriptionId: String, reports: List<String>) {
-            this.reports[subscriptionId] = reports
+            this.reports.setForSubscription(subscriptionId, reports)
         }
+
+        fun reportFor(subscriptionId: String): List<String> = reports.forSubscription(subscriptionId)
 
         override suspend fun snapshotSubscriptions(): List<Subscription> = subscriptions.toList()
 
@@ -54,10 +58,10 @@ class SubscriptionRefreshWarningFlowTest {
             return stored
         }
 
-        override suspend fun lastReferenceReport(): List<String> = reports.values.flatten()
+        override suspend fun lastReferenceReport(): List<String> = reports.forSubscription(null)
 
         override suspend fun lastReferenceReportFor(subscriptionId: String): List<String> =
-            reports[subscriptionId].orEmpty()
+            reports.forSubscription(subscriptionId)
     }
 
     private fun manager(store: FakeStore): SubscriptionManager = SubscriptionManager(
@@ -78,7 +82,10 @@ class SubscriptionRefreshWarningFlowTest {
             val result = manager(store).update("s-a")
             assertTrue("应返回 Updated: $result", result is SubscriptionUpdateResult.Updated)
             assertEquals("Updated.warning 必须带出报告供 UI 弹窗", warning, (result as SubscriptionUpdateResult.Updated).warning)
-            assertEquals("warning 必须写入该订阅自己的 lastError", warning, store.subscriptions.first { it.id == "s-a" }.lastError)
+            val stored = store.subscriptions.first { it.id == "s-a" }
+            assertEquals("warning 必须写入该订阅自己的 lastError", warning, stored.lastError)
+            assertEquals("UI 订阅卡片必须读到同一 warning", warning, SubscriptionWarningUi.warningOf(stored))
+            assertEquals("手动更新弹窗 detail 必须带出 warning", warning, SubscriptionWarningUi.importReportDetail(stored))
         }
     }
 
@@ -99,10 +106,16 @@ class SubscriptionRefreshWarningFlowTest {
             val resultB = mgr.update("s-b")
             assertEquals(warningB, (resultB as SubscriptionUpdateResult.Updated).warning)
             // 刷新 B 之后 A 的 warning 仍在（每订阅自己的 lastError，不互相覆盖）。
-            assertEquals("刷新 B 后 A 的 warning 必须仍在", warningA, store.subscriptions.first { it.id == "s-a" }.lastError)
-            assertEquals(warningB, store.subscriptions.first { it.id == "s-b" }.lastError)
+            val storedA = store.subscriptions.first { it.id == "s-a" }
+            val storedB = store.subscriptions.first { it.id == "s-b" }
+            assertEquals("刷新 B 后 A 的 warning 必须仍在", warningA, storedA.lastError)
+            assertEquals(warningB, storedB.lastError)
             assertEquals("按订阅读取报告互不影响", listOf(warningA), store.lastReferenceReportFor("s-a"))
             assertEquals(listOf(warningB), store.lastReferenceReportFor("s-b"))
+            assertEquals("生产 store 按订阅保存报告", listOf(warningA), store.reportFor("s-a"))
+            assertEquals(listOf(warningB), store.reportFor("s-b"))
+            assertEquals("UI 卡片按订阅读取互不覆盖", warningA, SubscriptionWarningUi.warningOf(storedA))
+            assertEquals(warningB, SubscriptionWarningUi.warningOf(storedB))
         }
     }
 
@@ -119,7 +132,9 @@ class SubscriptionRefreshWarningFlowTest {
             val result = manager(store).update("s-a")
             assertTrue(result is SubscriptionUpdateResult.Updated)
             assertNull("无 warning/解析错误时 lastError 必须清空", (result as SubscriptionUpdateResult.Updated).warning)
-            assertNull(store.subscriptions.first { it.id == "s-a" }.lastError)
+            val stored = store.subscriptions.first { it.id == "s-a" }
+            assertNull(stored.lastError)
+            assertNull("UI 不得残留旧 warning", SubscriptionWarningUi.warningOf(stored))
         }
     }
 }

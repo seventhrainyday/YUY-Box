@@ -1,6 +1,7 @@
 package com.yuybox.app.service
 
 import com.yuybox.app.system.GuardRestorePolicy
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 1.0.16 第四轮追加审计：守卫停止后的实测证据（供 SessionStopFlow 写终态与测试断言）。 */
 data class GuardStopEvidence(
@@ -74,7 +75,29 @@ class SessionStopFlow(
         effects.setStopInProgress(true)
         effects.setStopping(true)
         effects.beginStop()
-        val engineStopOk = effects.cleanupEngineAndSession()
+        // 1.0.16 第九轮追加审计：cleanupSession/engine.stop 必须有界——生产侧在工作线程内
+        // 有界 join（非协作 native stop 不会占满 sessionMutex），这里再加一层协程级兜底超时；
+        // 超时/异常一律按「引擎未确认停止」处理（commitEngineStopFailed，绝不写 STOPPED）。
+        val cleanupOutcome = try {
+            withTimeoutOrNull(EngineStopBoundPolicy.STOPFLOW_CLEANUP_TIMEOUT_MS) {
+                effects.cleanupEngineAndSession()
+            }
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            effects.log(
+                ServiceState.LEVEL_ERROR,
+                "stop cleanup failed: ${t.javaClass.simpleName}: ${t.message}",
+            )
+            false
+        }
+        val engineStopOk = cleanupOutcome ?: false
+        if (cleanupOutcome == null) {
+            effects.log(
+                ServiceState.LEVEL_ERROR,
+                EngineStopBoundPolicy.cleanupTimeoutMessage("stopFlow"),
+            )
+        }
         if (engineStopOk) {
             effects.commitStopped()
         } else {
@@ -84,13 +107,22 @@ class SessionStopFlow(
         effects.stopForeground()
         // 26 + 第四轮：只有用户停止才允许停守卫；并发停止任一携带用户意图都算（marker 仍在也算）。
         val effectiveUserStop = StopIntentPolicy.effectiveUserStop(userStop, effects.hasUserStopMarker())
+        var guardConfirmed = true
         if (effectiveUserStop) {
             val evidence = effects.stopGuard()
             val stillPresent = GuardRestorePolicy.userStopUiOutcome(evidence.blocking, evidence.alive) ==
                 GuardRestorePolicy.UserStopUiOutcome.GUARD_STILL_PRESENT
+            guardConfirmed = evidence.stopConfirmed && !stillPresent
             if (!evidence.stopConfirmed || stillPresent) {
                 effects.commitGuardStillBlocking(evidence)
             }
+        }
+        // 1.0.16 第九轮追加审计：引擎停失败/守卫确认失败必须保留可重试收尾入口（不静默丢弃失败）。
+        if (StopFlowRetryPolicy.retryRequired(engineStopOk, guardConfirmed)) {
+            effects.log(
+                ServiceState.LEVEL_WARN,
+                StopFlowRetryPolicy.retryMessage(engineStopOk, guardConfirmed),
+            )
         }
         // 只清自己代次的 stop 标记：期间若有更新停止/启动推进了 generation，保留 stopInProgress 给新请求。
         if (StopIntentPolicy.clearsStopInProgress(token, generation.current())) {

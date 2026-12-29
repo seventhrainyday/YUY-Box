@@ -1,6 +1,7 @@
 package com.yuybox.app.service
 
 import com.yuybox.core.model.ServiceMode
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
@@ -357,6 +358,20 @@ object GuardStopConfirmPolicy {
     /** 守卫确认消失的判定：既不阻断、进程也不再存活。 */
     fun confirmed(blocking: Boolean, alive: Boolean): Boolean = !blocking && !alive
 
+    /**
+     * 1.0.16 第九轮追加审计：守卫探测异常/读不到时不得默认「无残留」。
+     * [GuardProbe.known] == false 时即使 blocking/alive 为 false 也不算确认消失；
+     * 保守值（true=仍存在）由 [conservativePair] 提供。
+     */
+    fun confirmed(probe: GuardProbe): Boolean = probe.confirmedGone
+
+    /** 只有探测成功且实测阻断才可把守卫当作「已接管阻断」（用于判断旧 TUN 可安全关闭）。 */
+    fun blockingConfirmed(probe: GuardProbe): Boolean = probe.confirmedBlocking
+
+    /** 探测异常/读不到 → 保守视为仍存在/未确认（blocking=true, alive=true）。 */
+    fun conservativePair(probe: GuardProbe): Pair<Boolean, Boolean> =
+        if (probe.known) probe.blocking to probe.alive else true to true
+
     /** 有界轮询 [probe] 直到确认；超时返回 false（调用方写 FAILED）。 */
     fun awaitConfirmed(
         timeoutMs: Long = DESTROY_CONFIRM_TIMEOUT_MS,
@@ -372,6 +387,50 @@ object GuardStopConfirmPolicy {
             sleepMs(pollIntervalMs.coerceAtLeast(1L))
         }
     }
+}
+
+/**
+ * 1.0.16 第九轮追加审计：守卫探测三态结果。
+ * - [known] == false：探测异常/读不到（例如文件系统/锁探测抛错）；调用方必须保守处理，
+ *   既不能当作「已确认阻断」（不能据此关旧 TUN/宣告接管成功），也不能当作「已确认消失」
+ *   （不能据此写 STOPPED/STARTED），只能按残留未确认处理（写 FAILED 并保留收尾入口）。
+ * - [blocking]/[alive]：探测成功时为实测值；探测失败时由 [GuardVpnService.probe] 填保守值 true。
+ */
+data class GuardProbe(
+    val blocking: Boolean,
+    val alive: Boolean,
+    val known: Boolean,
+) {
+    /** 已确认守卫 TUN 在阻断（可用于判断旧 TUN 可安全关闭/接管成功）。 */
+    val confirmedBlocking: Boolean get() = known && blocking
+    /** 已确认守卫 TUN 与进程都消失（才允许报 STOPPED/STARTED）。 */
+    val confirmedGone: Boolean get() = known && !blocking && !alive
+    /** 保守：未知/阻断/存活都算可能仍有残留。 */
+    val residualMaybe: Boolean get() = !known || blocking || alive
+}
+
+/**
+ * 1.0.16 第九轮追加审计：守卫接管（GuardVpnService.startAndWait）的确认策略。
+ * 「已发起启动」不算接管成功；必须在有界时间内实测到守卫 TUN 真建立（probe.known && blocking）。
+ */
+object GuardTakeoverPolicy {
+    /** 守卫接管确认的有界等待上限（含工作线程轮询）。 */
+    const val CONFIRM_TIMEOUT_MS: Long = 2_000L
+    /** 主线程/调用方 join 工作线程的额外余量。 */
+    const val JOIN_GRACE_MS: Long = 200L
+    const val POLL_INTERVAL_MS: Long = 50L
+
+    fun takeoverConfirmed(probe: GuardProbe): Boolean = probe.confirmedBlocking
+
+    fun takeoverConfirmed(known: Boolean, blocking: Boolean): Boolean = known && blocking
+
+    fun message(confirmed: Boolean, probe: GuardProbe, timeoutMs: Long = CONFIRM_TIMEOUT_MS): String =
+        if (confirmed) {
+            "守卫 VPN 接管已确认：TUN 实测建立（blocking=true）"
+        } else {
+            "守卫 VPN 接管未确认（timeout=${timeoutMs}ms, known=${probe.known}, blocking=${probe.blocking}, " +
+                "alive=${probe.alive}）：只发起启动不算接管，必须等待 TUN 实测建立；已按 fail-closed 保留 TUN 阻断"
+        }
 }
 
 /**
@@ -392,6 +451,17 @@ object SessionDestroyEngineStopPolicy {
     enum class EngineStopOutcome { STOPPED, FAILED, TIMED_OUT }
 
     fun stopConfirmed(outcome: EngineStopOutcome): Boolean = outcome == EngineStopOutcome.STOPPED
+
+    /**
+     * 1.0.16 第九轮追加审计：多引擎（当前引擎 + 上次未确认停止的待停引擎）停止结果聚合。
+     * 任一超时/失败都不能算确认停止；超时优先于失败（超时最需要显式暴露）。
+     */
+    fun combineOutcomes(outcomes: List<EngineStopOutcome>): EngineStopOutcome = when {
+        outcomes.isEmpty() -> EngineStopOutcome.STOPPED
+        outcomes.any { it == EngineStopOutcome.TIMED_OUT } -> EngineStopOutcome.TIMED_OUT
+        outcomes.any { it == EngineStopOutcome.FAILED } -> EngineStopOutcome.FAILED
+        else -> EngineStopOutcome.STOPPED
+    }
 
     /**
      * 有界执行 engine.stop：正常完成 → STOPPED；超过 [timeoutMs] 未完成 → TIMED_OUT；抛错 → FAILED。
@@ -459,6 +529,94 @@ object SessionDestroyEngineStopPolicy {
             "网络仍处于阻断状态，已标记失败并保留收尾入口：请重新打开应用再断开/连接以重试清理"
 }
 
+/**
+ * 1.0.16 第九轮追加审计：cleanupSession / stopFlow 内的 engine.stop 有界化 + 迟到完成隔离。
+ *
+ * - 引擎 stop 可能卡在非协作 native 调用上：必须在独立工作线程执行并在有界时间内 join，
+ *   超时按未确认停止（false）处理，不能占满 sessionMutex 导致控制队列全部卡死；
+ * - 未确认停止的引擎引用必须保留（PendingEngineStopRegistry），下次断开/销毁继续有界重试；
+ * - 旧引擎 stop 迟到完成时若已有新引擎实例或会话代次已前进，其结果只可记日志，
+ *   绝不得写新会话状态/关闭新 TUN（EngineScopedHost 同时拦截旧引擎的 closeTun/openTun）。
+ */
+object EngineStopBoundPolicy {
+    /** cleanupSession 内单次 engine.stop 的工作线程超时（与销毁路径同一上限）。 */
+    const val CLEANUP_ENGINE_STOP_TIMEOUT_MS: Long = SessionDestroyEngineStopPolicy.ENGINE_STOP_TIMEOUT_MS
+    const val CLEANUP_JOIN_GRACE_MS: Long = SessionDestroyEngineStopPolicy.ENGINE_STOP_JOIN_GRACE_MS
+    /**
+     * stopFlow 对 cleanupEngineAndSession 的协程级兜底超时：必须大于工作线程 join 总时长
+     * （否则生产路径会在工作线程尚未返回时被提前取消，丢失待停引擎登记）。
+     */
+    const val STOPFLOW_CLEANUP_TIMEOUT_MS: Long = 2_000L
+
+    /** 有界执行一次引擎停止（协程超时）；超时/异常都返回 false（未确认停止）。 */
+    suspend fun stopWithin(
+        timeoutMs: Long = CLEANUP_ENGINE_STOP_TIMEOUT_MS,
+        onTimeout: () -> Unit = {},
+        onFailure: (Throwable) -> Unit = {},
+        stop: suspend () -> Unit,
+    ): Boolean {
+        return try {
+            val completed = withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+                stop()
+                true
+            } != null
+            if (!completed) onTimeout()
+            completed
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            onFailure(t)
+            false
+        }
+    }
+
+    /** 停止未确认（异常/超时）必须保留引擎引用与收尾入口，供下次断开重试。 */
+    fun shouldRetainEngineForRetry(confirmedStopped: Boolean): Boolean = !confirmedStopped
+
+    /**
+     * 迟到的 stop 完成是否可以写服务状态：已有新引擎实例或会话代次已前进时一律不可写。
+     * 只有「当前无引擎 + 会话代次未变」才允许把本次 stop 结果写进 ServiceState。
+     */
+    fun shouldApplyStopResult(
+        stoppedEngine: Any?,
+        currentEngine: Any?,
+        stopSessionGeneration: Long,
+        currentSessionGeneration: Long,
+    ): Boolean = stoppedEngine != null &&
+        currentEngine == null &&
+        stopSessionGeneration == currentSessionGeneration
+
+    /** 旧 stop 迟到完成时是否已有新引擎实例（旧 stop 不得影响它）。 */
+    fun isLateCompletionForNewEngine(stoppedEngine: Any?, currentEngine: Any?): Boolean =
+        stoppedEngine != null && currentEngine != null && currentEngine !== stoppedEngine
+
+    fun cleanupTimeoutMessage(source: String, timeoutMs: Long = STOPFLOW_CLEANUP_TIMEOUT_MS): String =
+        "停止流程内 engine.stop 超时（${timeoutMs}ms, source=$source）：未能确认引擎已停止；" +
+            "已保留 TUN 阻断并标记失败，保留收尾入口，请再次断开重试清理"
+
+    fun engineStopTimeoutMessage(label: String, timeoutMs: Long = CLEANUP_ENGINE_STOP_TIMEOUT_MS): String =
+        "engine.stop 在 ${timeoutMs}ms 内未返回（$label，超时）；按未确认停止处理，保留 TUN 与收尾入口供下次重试"
+}
+
+/**
+ * 1.0.16 第九轮追加审计：stopFlow 失败（引擎停失败/守卫确认失败）必须保留可重试收尾入口
+ * （ServiceState.engineStopConfirmed=false / 守卫仍存在 → ConnectionManager.stopService 再次派发 ACTION_STOP；
+ * 未确认停止的引擎登记在 PendingEngineStopRegistry，下次断开继续有界重试）。
+ */
+object StopFlowRetryPolicy {
+    fun retryRequired(engineStopOk: Boolean, guardConfirmed: Boolean): Boolean =
+        !engineStopOk || !guardConfirmed
+
+    fun retryMessage(engineStopOk: Boolean, guardConfirmed: Boolean): String = when {
+        !engineStopOk && !guardConfirmed ->
+            "停止未完成：引擎未确认停止且守卫未确认消失；已保留收尾入口，请再次断开重试清理"
+        !engineStopOk ->
+            "停止未完成：引擎未确认停止；已保留 TUN 阻断与收尾入口，请再次断开重试清理"
+        else ->
+            "停止未完成：守卫 VPN 未确认消失；已保留收尾入口，请再次断开重试清理"
+    }
+}
+
 // ===== 1.0.16 第八轮追加审计：停止超时/等锁/队列有界 =====
 
 /**
@@ -516,6 +674,54 @@ object StopTimeoutPolicy {
     fun staleMessage(source: String, timeoutGeneration: Long, currentGeneration: Long): String =
         "stale stop wait timeout ignored: source=$source timeoutGeneration=$timeoutGeneration " +
             "currentGeneration=$currentGeneration（新停止/新会话已接管 flags 与状态）"
+
+    /**
+     * 1.0.16 第九轮追加审计：StopRequested（stopGeneration == null）的超时/处理前置校验。
+     * stopGeneration == null 表示「执行时再推进 generation」；若超时收尾直接推进，旧超时会让
+     * 自己变成当前代次并清掉新停止的 stopInProgress/stopping。必须先在锁内复检提交时的
+     * expectedGeneration 与 acceptSeqAtSubmit，任一已前进即丢弃。
+     */
+    fun shouldApplyNullGenerationTimeout(
+        expectedGeneration: Long?,
+        currentGeneration: Long,
+        acceptSeqAtSubmit: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = when {
+        expectedGeneration != null && expectedGeneration != currentGeneration -> false
+        acceptSeqAtSubmit >= 0L && acceptSeqAtSubmit != currentAcceptSeq -> false
+        else -> true
+    }
+
+    /** 统一超时判定：非 null stopGeneration 按代次+acceptSeq；null 按 expectedGeneration+acceptSeq。 */
+    fun decideTimeout(
+        stopGeneration: Long?,
+        expectedGeneration: Long?,
+        currentGeneration: Long,
+        acceptSeqAtSubmit: Long,
+        currentAcceptSeq: Long,
+    ): Decision = if (stopGeneration == null) {
+        if (shouldApplyNullGenerationTimeout(
+                expectedGeneration,
+                currentGeneration,
+                acceptSeqAtSubmit,
+                currentAcceptSeq,
+            )
+        ) {
+            Decision.APPLY_TIMEOUT
+        } else {
+            Decision.STALE_IGNORE
+        }
+    } else {
+        decideWithAcceptSeq(stopGeneration, currentGeneration, acceptSeqAtSubmit, currentAcceptSeq)
+    }
+
+    /**
+     * 1.0.16 第九轮追加审计：在途/健康会话（STARTED/STARTING）的状态与 error 不得被队列拒绝/
+     * 超时收尾覆盖（否则会污染正在建立/已连接的新会话）。清 flags 仍按代次+acceptSeq 判定，
+     * 避免 in-flight START 被取代后停止标记永久卡死。
+     */
+    fun mustPreserveActiveSessionStatus(status: ConnectionStatus): Boolean =
+        status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING
 }
 
 /**
@@ -535,6 +741,23 @@ object StopTimeoutRecoveryPolicy {
     /** 超时代次仍为当前代次时才允许执行延迟清理（新会话/新停止已接管则不得触碰）。 */
     fun shouldRunCleanup(timeoutGeneration: Long, currentGeneration: Long): Boolean =
         StopTimeoutPolicy.decide(timeoutGeneration, currentGeneration) == StopTimeoutPolicy.Decision.APPLY_TIMEOUT
+
+    /**
+     * 1.0.16 第九轮追加审计：延迟清理除代次外还必须比对「调度时在锁内捕获的 acceptSeq」。
+     * 同一代次下新会话 START 被接受（acceptSeq 递增）后，旧停止的延迟清理绝不能再停新会话。
+     * [acceptSeqAtSchedule] < 0 表示未捕获（兼容旧路径），只按代次判定。
+     */
+    fun shouldRunCleanupWithAcceptSeq(
+        timeoutGeneration: Long,
+        currentGeneration: Long,
+        acceptSeqAtSchedule: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = shouldRunCleanup(timeoutGeneration, currentGeneration) &&
+        (acceptSeqAtSchedule < 0L || acceptSeqAtSchedule == currentAcceptSeq)
+
+    fun staleAcceptSeqMessage(source: String, acceptSeqAtSchedule: Long, currentAcceptSeq: Long): String =
+        "stop timeout delayed cleanup skipped: source=$source acceptSeqAtSchedule=$acceptSeqAtSchedule " +
+            "currentAcceptSeq=$currentAcceptSeq（调度后已有新会话被接受）"
 
     /** 还有引擎/TUN/守卫残留就必须清理；都没有残留则无需动作。 */
     fun hasResidual(
@@ -588,6 +811,138 @@ object StartLockWaitPolicy {
     fun preservedHealthySessionMessage(source: String, waitedMs: Long): String =
         "会话控制命令排队超时（waited=${waitedMs}ms, source=$source）但会话已是健康 STARTED：" +
             "已出队丢弃该命令，保留已连接状态"
+}
+
+/**
+ * 1.0.16 第九轮追加审计：控制队列满拒绝 / 排队超时收尾的副作用门禁。
+ *
+ * 拒绝/超时发生在看门狗线程或 submit 调用线程，与消费者上的新 START 并发：
+ * - 旧代次（或同代次但新会话已被接受，acceptSeq 已前进）的拒绝不得污染当前会话；
+ * - STARTED/STARTING 在途/健康会话的状态与 error 不得被拒绝/超时覆盖；
+ * - 只有仍为当前代次 + 同 acceptSeq + 非在途/健康会话时才允许写 FAILED/error。
+ */
+object QueueRejectionSideEffectPolicy {
+    fun isStillCurrent(
+        requestGeneration: Long?,
+        currentGeneration: Long,
+        acceptSeqAtSubmit: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = when {
+        requestGeneration != null && requestGeneration != currentGeneration -> false
+        acceptSeqAtSubmit >= 0L && acceptSeqAtSubmit != currentAcceptSeq -> false
+        else -> true
+    }
+
+    fun preservesSessionStatus(status: ConnectionStatus): Boolean =
+        StopTimeoutPolicy.mustPreserveActiveSessionStatus(status)
+
+    fun shouldWriteStatusAndError(
+        requestGeneration: Long?,
+        currentGeneration: Long,
+        acceptSeqAtSubmit: Long,
+        currentAcceptSeq: Long,
+        status: ConnectionStatus,
+    ): Boolean = isStillCurrent(
+        requestGeneration,
+        currentGeneration,
+        acceptSeqAtSubmit,
+        currentAcceptSeq,
+    ) && !preservesSessionStatus(status)
+
+    fun preservedMessage(
+        source: String,
+        status: ConnectionStatus,
+        requestGeneration: Long?,
+        currentGeneration: Long,
+    ): String = "会话控制命令被拒绝/超时（source=$source）但会话状态为 $status " +
+        "(requestGeneration=${requestGeneration ?: "-"} currentGeneration=$currentGeneration)：" +
+        "不写 FAILED/error、不覆盖在途/健康会话"
+}
+
+/**
+ * 1.0.16 第九轮追加审计：看门狗启动的原子单实例槽。
+ * 并发 submit 同时调用 ensureQueueDeadlineWatch 时只能启动一份看门狗；旧任务退出时只清自己的
+ * token 引用（不能把新任务的引用清掉），否则会并发启动双份看门狗重复出队/重复收尾。
+ */
+class SingleInstanceJobSlot {
+    private val lock = Any()
+    private val token = AtomicLong(0L)
+    private var job: Job? = null
+
+    fun isActive(): Boolean = synchronized(lock) { job?.isActive == true }
+
+    /**
+     * 原子单实例启动：已有 active 任务返回 false（不启动第二份）；否则在锁内递增 token、
+     * 调用 [start] 启动并记录引用。任务 finally 必须调用 [clear] 传入自己的 token。
+     */
+    fun launchIfIdle(start: (Long) -> Job): Boolean = synchronized(lock) {
+        if (job?.isActive == true) {
+            false
+        } else {
+            val t = token.incrementAndGet()
+            job = start(t)
+            true
+        }
+    }
+
+    fun clear(t: Long) {
+        synchronized(lock) {
+            if (token.get() == t) job = null
+        }
+    }
+}
+
+/**
+ * 1.0.16 第九轮追加审计：停止超时延迟清理的原子调度槽。
+ * - 同代次已有清理在跑 → 复用（返回 false，不启动第二份）；
+ * - 旧代次任务 → 取消并在同一把锁内替换为当前代次任务；
+ * - 新会话被接受时 [cancel] 原子取消并推进 token，旧任务的 finally 不会清掉新任务引用。
+ */
+class DelayedCleanupSlot {
+    private val lock = Any()
+    private val token = AtomicLong(0L)
+    private var job: Job? = null
+    private var generation: Long = -1L
+
+    fun isActive(): Boolean = synchronized(lock) { job?.isActive == true }
+
+    fun launchIfNeeded(generation: Long, start: (Long) -> Job): Boolean = synchronized(lock) {
+        if (job?.isActive == true) {
+            if (this.generation == generation) {
+                false
+            } else {
+                job?.cancel()
+                job = null
+                this.generation = generation
+                val t = token.incrementAndGet()
+                job = start(t)
+                true
+            }
+        } else {
+            this.generation = generation
+            val t = token.incrementAndGet()
+            job = start(t)
+            true
+        }
+    }
+
+    fun cancel() {
+        synchronized(lock) {
+            job?.cancel()
+            job = null
+            generation = -1L
+            token.incrementAndGet()
+        }
+    }
+
+    fun clear(t: Long) {
+        synchronized(lock) {
+            if (token.get() == t) {
+                job = null
+                generation = -1L
+            }
+        }
+    }
 }
 
 /**

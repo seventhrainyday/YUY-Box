@@ -26,6 +26,7 @@ import java.io.FileOutputStream
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 内核切换/重启期间的防泄漏守卫 VPN（独立 :guard 进程）：
@@ -494,72 +495,108 @@ class GuardVpnService : VpnService() {
         private const val STOP_CONFIRM_POLL_MS = 50L
 
         /**
+         * 1.0.16 第九轮追加审计：守卫探测三态入口。
+         * 探测异常/读不到时 known=false，且 blocking/alive 填保守值 true（仍存在/未确认）；
+         * 调用方不得把未知当作「已确认消失」（写 STOPPED）或「已确认阻断」（关旧 TUN/宣告接管成功）。
+         */
+        fun probe(context: Context): GuardProbe {
+            val app = context.applicationContext ?: context
+            val blocking = probeBlocking(app)
+            val alive = probeAlive(app)
+            return GuardProbe(
+                blocking = blocking ?: true,
+                alive = alive ?: true,
+                known = blocking != null && alive != null,
+            )
+        }
+
+        /**
          * 守卫是否真的在阻断：要求 ready marker 存在，并且 :guard 进程仍持有 guard-alive.lock。
          * 守卫进程死亡/被系统杀掉后内核释放文件锁，残留 marker 会被清理并返回 false，
          * 避免把 stale marker 当成有效阻断而放行切内核。
+         *
+         * 1.0.16 第九轮：探测异常/读不到时返回 true（保守视为仍存在/未确认），不得默认「无残留」。
+         * 需要「已确认阻断」语义（如据此关闭旧 TUN）的调用方必须用 [isBlockingConfirmed]。
          */
-        fun isBlocking(context: Context): Boolean {
+        fun isBlocking(context: Context): Boolean =
+            probeBlocking(context.applicationContext ?: context) ?: true
+
+        /** 只有探测成功且实测阻断才返回 true；探测异常/读不到返回 false（不能据此关 TUN）。 */
+        fun isBlockingConfirmed(context: Context): Boolean =
+            probeBlocking(context.applicationContext ?: context) == true
+
+        /** 探测阻断状态；返回 null 表示探测异常/读不到（未知）。 */
+        private fun probeBlocking(context: Context): Boolean? {
             val app = context.applicationContext ?: context
-            val ready = File(app.filesDir, READY_MARKER)
-            val blocking = File(app.filesDir, BLOCKING_MARKER)
-            if (!ready.isFile && !blocking.isFile) return false
-            val aliveFile = File(app.filesDir, ALIVE_LOCK)
-            var channel: FileChannel? = null
             return try {
-                val ch = FileOutputStream(aliveFile, true).channel
-                channel = ch
-                val lock = try {
-                    ch.tryLock()
-                } catch (_: OverlappingFileLockException) {
-                    // 同一进程（守卫自身）持锁：仍视为阻断中
-                    return true
-                }
-                if (lock == null) {
-                    // 其它进程（:guard）持有存活锁 -> 守卫 TUN 有效
-                    true
-                } else {
-                    // 无人持锁：marker 是守卫进程死亡后的残留，先删 marker 再释放探测锁。
-                    runCatching { ready.delete() }
-                    runCatching { blocking.delete() }
-                    runCatching { lock.release() }
-                    false
+                val dir = app.filesDir
+                // 目录不可读/不存在时不能按「没有 marker」当成无残留（返回未知，调用方保守处理）。
+                if (!dir.isDirectory) return null
+                val ready = File(dir, READY_MARKER)
+                val blocking = File(dir, BLOCKING_MARKER)
+                if (!ready.isFile && !blocking.isFile) return false
+                val aliveFile = File(dir, ALIVE_LOCK)
+                var channel: FileChannel? = null
+                try {
+                    val ch = FileOutputStream(aliveFile, true).channel
+                    channel = ch
+                    val lock = try {
+                        ch.tryLock()
+                    } catch (_: OverlappingFileLockException) {
+                        // 同一进程（守卫自身）持锁：仍视为阻断中
+                        return true
+                    }
+                    if (lock == null) {
+                        // 其它进程（:guard）持有存活锁 -> 守卫 TUN 有效
+                        true
+                    } else {
+                        // 无人持锁：marker 是守卫进程死亡后的残留，先删 marker 再释放探测锁。
+                        runCatching { ready.delete() }
+                        runCatching { blocking.delete() }
+                        runCatching { lock.release() }
+                        false
+                    }
+                } finally {
+                    runCatching { channel?.close() }
                 }
             } catch (_: Throwable) {
-                // 无法验证存活锁时不要把 marker 当成有效阻断：按「未确认阻断」处理，
-                // 调用方会保留旧连接/现有 TUN 或重试守卫，而不是据此杀掉旧进程。
-                false
-            } finally {
-                runCatching { channel?.close() }
+                null
             }
         }
 
         /**
          * :guard 进程是否存活（不论 ready marker 是否已写出）。守卫在 Builder.establish() 之前就持有
          * guard-alive.lock，因此旧 VPN 服务的 onRevoke 可用它识别「守卫正在接管 VPN」而不是权限撤销。
+         * 1.0.16 第九轮：探测异常/读不到时返回 true（保守视为仍存活）。
          */
-        fun isGuardProcessAlive(context: Context): Boolean {
+        fun isGuardProcessAlive(context: Context): Boolean =
+            probeAlive(context.applicationContext ?: context) ?: true
+
+        /** 探测 :guard 存活；返回 null 表示探测异常/读不到（未知）。 */
+        private fun probeAlive(context: Context): Boolean? {
             val app = context.applicationContext ?: context
-            val aliveFile = File(app.filesDir, ALIVE_LOCK)
-            var channel: FileChannel? = null
             return try {
-                val ch = FileOutputStream(aliveFile, true).channel
-                channel = ch
-                val lock = try {
-                    ch.tryLock()
-                } catch (_: OverlappingFileLockException) {
-                    return true
-                }
-                if (lock == null) {
-                    true
-                } else {
-                    runCatching { lock.release() }
-                    false
+                val aliveFile = File(app.filesDir, ALIVE_LOCK)
+                var channel: FileChannel? = null
+                try {
+                    val ch = FileOutputStream(aliveFile, true).channel
+                    channel = ch
+                    val lock = try {
+                        ch.tryLock()
+                    } catch (_: OverlappingFileLockException) {
+                        return true
+                    }
+                    if (lock == null) {
+                        true
+                    } else {
+                        runCatching { lock.release() }
+                        false
+                    }
+                } finally {
+                    runCatching { channel?.close() }
                 }
             } catch (_: Throwable) {
-                // 无法判定时保守认为守卫仍在（避免旧服务误把自己的 onRevoke 当成权限撤销并停掉守卫）。
-                true
-            } finally {
-                runCatching { channel?.close() }
+                null
             }
         }
 
@@ -691,9 +728,10 @@ class GuardVpnService : VpnService() {
             pollIntervalMs: Long = GuardStopConfirmPolicy.POLL_INTERVAL_MS,
         ): Pair<Boolean, Boolean> {
             val app = context.applicationContext ?: context
-            var blocking = runCatching { isBlocking(app) }.getOrDefault(true)
-            var alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
-            if (GuardStopConfirmPolicy.confirmed(blocking, alive)) return false to false
+            var current = probe(app)
+            var blocking = current.blocking
+            var alive = current.alive
+            if (GuardStopConfirmPolicy.confirmed(current)) return false to false
             runCatching { stop(app, recordUserStop = false) }
             GuardStopConfirmPolicy.awaitConfirmed(
                 timeoutMs = timeoutMs,
@@ -701,9 +739,10 @@ class GuardVpnService : VpnService() {
                 nowMs = { System.currentTimeMillis() },
                 sleepMs = { ms -> runCatching { Thread.sleep(ms) } },
                 probe = {
-                    blocking = runCatching { isBlocking(app) }.getOrDefault(true)
-                    alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
-                    GuardStopConfirmPolicy.confirmed(blocking, alive)
+                    current = probe(app)
+                    blocking = current.blocking
+                    alive = current.alive
+                    GuardStopConfirmPolicy.confirmed(current)
                 },
             )
             return blocking to alive
@@ -715,9 +754,8 @@ class GuardVpnService : VpnService() {
          */
         fun presenceForDestroy(context: Context): Pair<Boolean, Boolean> {
             val app = context.applicationContext ?: context
-            val blocking = runCatching { isBlocking(app) }.getOrDefault(true)
-            val alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
-            return blocking to alive
+            // 1.0.16 第九轮：探测异常/读不到 → probe 已填保守值 true/true（仍存在/未确认）。
+            return GuardStopConfirmPolicy.conservativePair(probe(app))
         }
 
         /**
@@ -812,8 +850,9 @@ class GuardVpnService : VpnService() {
         }.getOrDefault(true)
 
         private fun guardGoneOnce(app: Context): Boolean {
-            val blocking = runCatching { isBlocking(app) }.getOrDefault(true)
-            val alive = runCatching { isGuardProcessAlive(app) }.getOrDefault(true)
+            val current = probe(app)
+            val blocking = current.blocking
+            val alive = current.alive
             val markersDeleted = !guardMarkersPresent(app)
             return GuardRestorePolicy.guardStopConfirmation(markersDeleted, blocking, alive) ==
                 GuardRestorePolicy.GuardStopConfirmation.CONFIRMED
@@ -881,29 +920,61 @@ class GuardVpnService : VpnService() {
                 )
                 return false
             }
-            if (isBlocking(app)) return true
+            // 1.0.16 第九轮：只有实测确认阻断才算接管成功（发起启动不算）。
+            if (isBlockingConfirmed(app)) return true
             val started = runCatching {
                 ContextCompat.startForegroundService(
                     app,
                     Intent(app, GuardVpnService::class.java).setAction(ACTION_START),
                 )
             }.isSuccess
-            if (!started) return isBlocking(app)
+            if (!started) return isBlockingConfirmed(app)
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 PersistentLog.append("WARN", "[guard] startAndWait called on main thread; refusing to block (fail-closed)")
-                return isBlocking(app)
+                return isBlockingConfirmed(app)
             }
             val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
             while (System.currentTimeMillis() < deadline) {
-                if (isBlocking(app)) return true
+                if (isBlockingConfirmed(app)) return true
                 try {
                     Thread.sleep(50L)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
-                    return isBlocking(app)
+                    return isBlockingConfirmed(app)
                 }
             }
-            return isBlocking(app)
+            return isBlockingConfirmed(app)
+        }
+
+        /**
+         * 1.0.16 第九轮追加审计：有界等待守卫 TUN 真建立（可在主线程调用）。
+         * 等待在独立工作线程完成（startAndWait 轮询实测 isBlockingConfirmed），调用方只做有界 join；
+         * 返回 true 仅当实测确认守卫 TUN 已建立，绝不以「已发起启动」当作已接管。
+         */
+        fun startAndWaitBounded(
+            context: Context,
+            timeoutMs: Long = GuardTakeoverPolicy.CONFIRM_TIMEOUT_MS,
+        ): Boolean {
+            val app = context.applicationContext ?: context
+            if (isBlockingConfirmed(app)) return true
+            if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(app))) {
+                PersistentLog.append(
+                    "WARN",
+                    "[guard] startAndWaitBounded refused: user-stop marker present (no guard blackhole after user stop)",
+                )
+                return false
+            }
+            val result = AtomicReference(false)
+            val worker = Thread({
+                result.set(startAndWait(app, timeoutMs))
+            }, "yuybox-guard-start-wait")
+            worker.isDaemon = true
+            worker.start()
+            val joined = runCatching {
+                worker.join(timeoutMs.coerceAtLeast(0L) + GuardTakeoverPolicy.JOIN_GRACE_MS)
+            }.isSuccess
+            // join 超时/中断一律按未确认处理（fail-closed）。
+            return joined && result.get() && isBlockingConfirmed(app)
         }
     }
 }

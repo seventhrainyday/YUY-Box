@@ -1,7 +1,14 @@
 package com.yuybox.app.service
 
 import com.yuybox.app.engine.EngineEvent
+import com.yuybox.app.engine.DefaultInterfaceListener
+import com.yuybox.app.engine.EngineHost
+import com.yuybox.app.engine.HostInterface
+import com.yuybox.app.engine.HostNetwork
+import com.yuybox.app.engine.SocketOwner
+import com.yuybox.app.engine.TunRequest
 import com.yuybox.core.model.ServiceMode
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -804,5 +811,355 @@ class SessionGateTest {
         assertEquals("ACTION_STOP", expiredStops.single().source)
         assertEquals(1, queue2.pendingCount())
         assertTrue(queue2.pendingSnapshot().single() is SessionControlCommand.Start)
+    }
+
+    // ===== 1.0.16 第九轮追加审计：守卫探测保守 / 有界 engine.stop / 迟到隔离 / 重试入口 =====
+
+    @Test
+    fun guardProbeUnknownIsNeverTreatedAsGoneOrConfirmedBlocking() {
+        // 探测异常/读不到：既不能当「已确认消失」（写 STOPPED），也不能当「已确认阻断」（关旧 TUN/接管成功）。
+        val unknown = GuardProbe(blocking = false, alive = false, known = false)
+        assertFalse(unknown.confirmedGone)
+        assertFalse(unknown.confirmedBlocking)
+        assertTrue("未知必须保守视为可能仍有残留", unknown.residualMaybe)
+        assertFalse(GuardStopConfirmPolicy.confirmed(unknown))
+        assertFalse(GuardStopConfirmPolicy.blockingConfirmed(unknown))
+        assertEquals(true to true, GuardStopConfirmPolicy.conservativePair(unknown))
+        assertFalse(GuardTakeoverPolicy.takeoverConfirmed(unknown))
+        assertFalse(GuardTakeoverPolicy.takeoverConfirmed(known = false, blocking = true))
+        assertTrue(GuardTakeoverPolicy.takeoverConfirmed(known = true, blocking = true))
+        assertFalse(GuardTakeoverPolicy.takeoverConfirmed(known = true, blocking = false))
+        val takeoverMsg = GuardTakeoverPolicy.message(confirmed = false, probe = unknown, timeoutMs = 2_000L)
+        assertTrue(takeoverMsg.contains("未确认"))
+        assertTrue(takeoverMsg.contains("2000"))
+
+        // 探测成功且实测都消失才允许 confirmed / STOPPED。
+        val gone = GuardProbe(blocking = false, alive = false, known = true)
+        assertTrue(gone.confirmedGone)
+        assertTrue(GuardStopConfirmPolicy.confirmed(gone))
+        assertFalse(gone.residualMaybe)
+        assertEquals(
+            ConnectionStatus.STOPPED,
+            SessionDestroyEngineStopPolicy.terminalStatus(
+                ConnectionStatus.STARTED,
+                engineStopOk = true,
+                guardConfirmed = GuardStopConfirmPolicy.confirmed(gone),
+            ),
+        )
+        // 探测未知 → 必须 FAILED（不能写 STOPPED）。
+        assertEquals(
+            ConnectionStatus.FAILED,
+            SessionDestroyEngineStopPolicy.terminalStatus(
+                ConnectionStatus.STARTED,
+                engineStopOk = true,
+                guardConfirmed = GuardStopConfirmPolicy.confirmed(unknown),
+            ),
+        )
+        assertTrue(GuardTakeoverPolicy.CONFIRM_TIMEOUT_MS in 1..5_000L)
+        assertTrue(GuardTakeoverPolicy.JOIN_GRACE_MS in 0..1_000L)
+    }
+
+    @Test
+    fun engineStopBoundedTimeoutIsExplicitFailureAndKeepsRetryEntry() = runBlocking {
+        // engine.stop 挂起超过上限 → 有界返回 false（未确认停止），且显式回调 onTimeout。
+        var timedOut = false
+        val ok = EngineStopBoundPolicy.stopWithin(50L, onTimeout = { timedOut = true }) { delay(10_000L) }
+        assertFalse(ok)
+        assertTrue(timedOut)
+        // 抛错 → false + onFailure（同样按未确认停止）。
+        var failed = false
+        assertFalse(
+            EngineStopBoundPolicy.stopWithin(200L, onFailure = { failed = true }) {
+                throw IllegalStateException("boom")
+            },
+        )
+        assertTrue(failed)
+        assertTrue(EngineStopBoundPolicy.stopWithin(200L) { })
+
+        // 未确认停止必须保留引擎引用/收尾入口供下次断开重试。
+        assertTrue(EngineStopBoundPolicy.shouldRetainEngineForRetry(confirmedStopped = false))
+        assertFalse(EngineStopBoundPolicy.shouldRetainEngineForRetry(confirmedStopped = true))
+        val timeoutMsg = EngineStopBoundPolicy.cleanupTimeoutMessage("ACTION_STOP")
+        assertTrue(timeoutMsg.contains("超时"))
+        assertTrue(timeoutMsg.contains("重试"))
+        assertTrue(EngineStopBoundPolicy.cleanupTimeoutMessage("ACTION_STOP", 1_234L).contains("1234"))
+        assertTrue(EngineStopBoundPolicy.STOPFLOW_CLEANUP_TIMEOUT_MS > EngineStopBoundPolicy.CLEANUP_ENGINE_STOP_TIMEOUT_MS)
+        assertTrue(EngineStopBoundPolicy.CLEANUP_ENGINE_STOP_TIMEOUT_MS in 1..5_000L)
+        val engineTimeoutMsg = EngineStopBoundPolicy.engineStopTimeoutMessage("engine=singbox")
+        assertTrue(engineTimeoutMsg.contains("超时"))
+        assertTrue(engineTimeoutMsg.contains("engine=singbox"))
+    }
+
+    @Test
+    fun lateEngineStopCompletionCannotWriteNewSessionStateOrCloseNewTun() {
+        val oldEngine = Any()
+        val newEngine = Any()
+        // 旧 stop 迟到完成时已有新引擎实例：结果不得写新会话状态。
+        assertFalse(
+            EngineStopBoundPolicy.shouldApplyStopResult(
+                stoppedEngine = oldEngine,
+                currentEngine = newEngine,
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 5L,
+            ),
+        )
+        assertTrue(EngineStopBoundPolicy.isLateCompletionForNewEngine(oldEngine, newEngine))
+        assertFalse(EngineStopBoundPolicy.isLateCompletionForNewEngine(oldEngine, null))
+        // 会话代次已前进：同样不得写状态。
+        assertFalse(
+            EngineStopBoundPolicy.shouldApplyStopResult(
+                stoppedEngine = oldEngine,
+                currentEngine = null,
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 6L,
+            ),
+        )
+        assertTrue(
+            EngineStopBoundPolicy.shouldApplyStopResult(
+                stoppedEngine = oldEngine,
+                currentEngine = null,
+                stopSessionGeneration = 6L,
+                currentSessionGeneration = 6L,
+            ),
+        )
+
+        // 多引擎停止结果聚合：任一超时/失败都不能算确认停止；超时优先暴露。
+        assertEquals(
+            SessionDestroyEngineStopPolicy.EngineStopOutcome.STOPPED,
+            SessionDestroyEngineStopPolicy.combineOutcomes(emptyList()),
+        )
+        assertEquals(
+            SessionDestroyEngineStopPolicy.EngineStopOutcome.STOPPED,
+            SessionDestroyEngineStopPolicy.combineOutcomes(
+                listOf(
+                    SessionDestroyEngineStopPolicy.EngineStopOutcome.STOPPED,
+                    SessionDestroyEngineStopPolicy.EngineStopOutcome.STOPPED,
+                ),
+            ),
+        )
+        assertEquals(
+            SessionDestroyEngineStopPolicy.EngineStopOutcome.FAILED,
+            SessionDestroyEngineStopPolicy.combineOutcomes(
+                listOf(
+                    SessionDestroyEngineStopPolicy.EngineStopOutcome.STOPPED,
+                    SessionDestroyEngineStopPolicy.EngineStopOutcome.FAILED,
+                ),
+            ),
+        )
+        assertEquals(
+            SessionDestroyEngineStopPolicy.EngineStopOutcome.TIMED_OUT,
+            SessionDestroyEngineStopPolicy.combineOutcomes(
+                listOf(
+                    SessionDestroyEngineStopPolicy.EngineStopOutcome.STOPPED,
+                    SessionDestroyEngineStopPolicy.EngineStopOutcome.TIMED_OUT,
+                    SessionDestroyEngineStopPolicy.EngineStopOutcome.FAILED,
+                ),
+            ),
+        )
+
+        // stopFlow 失败（引擎停失败/守卫确认失败）必须保留可重试入口。
+        assertTrue(StopFlowRetryPolicy.retryRequired(engineStopOk = false, guardConfirmed = true))
+        assertTrue(StopFlowRetryPolicy.retryRequired(engineStopOk = true, guardConfirmed = false))
+        assertFalse(StopFlowRetryPolicy.retryRequired(engineStopOk = true, guardConfirmed = true))
+        assertTrue(StopFlowRetryPolicy.retryMessage(false, true).contains("重试"))
+        assertTrue(StopFlowRetryPolicy.retryMessage(true, false).contains("守卫"))
+        assertTrue(StopFlowRetryPolicy.retryMessage(false, false).contains("引擎"))
+    }
+
+    @Test
+    fun scopedHostBlocksLateOldEngineFromClosingNewTun() {
+        var closed = 0
+        var opened = 0
+        var registered = 0
+        val delegate = object : EngineHost {
+            override fun openTun(request: TunRequest): Int {
+                opened++
+                return 7
+            }
+
+            override fun closeTun() {
+                closed++
+            }
+
+            override fun protectSocket(fd: Int): Boolean = true
+
+            override fun findConnectionOwner(
+                ipProtocol: Int,
+                sourceAddress: String,
+                sourcePort: Int,
+                destinationAddress: String,
+                destinationPort: Int,
+            ): SocketOwner? = null
+
+            override fun interfaces(): List<HostInterface> = emptyList()
+
+            override fun startDefaultInterfaceMonitor(listener: DefaultInterfaceListener) = Unit
+
+            override fun closeDefaultInterfaceMonitor(listener: DefaultInterfaceListener) = Unit
+
+            override fun registerTunInterface(name: String) {
+                registered++
+            }
+
+            override fun underlyingNetwork(): HostNetwork? = null
+        }
+        var current = true
+        val host = EngineScopedHost(delegate) { current }
+        host.closeTun()
+        assertEquals(1, closed)
+        assertEquals(7, host.openTun(TunRequest()))
+        host.registerTunInterface("tun0")
+        assertEquals(1, registered)
+
+        // 旧引擎（已不是当前引擎）：迟到的 stop 不得关闭新 TUN / 注册旧接口名 / 重建 TUN。
+        current = false
+        host.closeTun()
+        assertEquals(1, closed)
+        host.registerTunInterface("old-tun")
+        assertEquals(1, registered)
+        var refused = false
+        try {
+            host.openTun(TunRequest())
+        } catch (_: IllegalStateException) {
+            refused = true
+        }
+        assertTrue("旧引擎不得再建立/替换当前 TUN", refused)
+        assertEquals(1, opened)
+    }
+
+    // ===== 1.0.16 第九轮追加审计：StopRequested 代次复检 / 延迟清理 acceptSeq / 队列拒绝健康复检 / 看门狗原子 =====
+
+    @Test
+    fun stopRequestedNullGenerationTimeoutRechecksExpectedGenerationAndAcceptSeq() {
+        // StopRequested（stopGeneration==null）：expectedGeneration + acceptSeq 仍当前才允许超时收尾。
+        assertEquals(
+            StopTimeoutPolicy.Decision.APPLY_TIMEOUT,
+            StopTimeoutPolicy.decideTimeout(
+                stopGeneration = null,
+                expectedGeneration = 7L,
+                currentGeneration = 7L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 2L,
+            ),
+        )
+        assertEquals(
+            "旧 StopRequested 超时不得在代次已前进后推进成当前代次",
+            StopTimeoutPolicy.Decision.STALE_IGNORE,
+            StopTimeoutPolicy.decideTimeout(null, 7L, 8L, 2L, 2L),
+        )
+        assertEquals(
+            "同代次新会话已被接受（acceptSeq 前进）→ 旧超时作废",
+            StopTimeoutPolicy.Decision.STALE_IGNORE,
+            StopTimeoutPolicy.decideTimeout(null, 7L, 7L, 2L, 3L),
+        )
+        // 非 null stopGeneration 沿用代次 + acceptSeq 判定。
+        assertEquals(
+            StopTimeoutPolicy.Decision.APPLY_TIMEOUT,
+            StopTimeoutPolicy.decideTimeout(7L, null, 7L, 2L, 2L),
+        )
+        assertEquals(
+            StopTimeoutPolicy.Decision.STALE_IGNORE,
+            StopTimeoutPolicy.decideTimeout(7L, null, 7L, 2L, 3L),
+        )
+        assertFalse(StopTimeoutPolicy.shouldApplyNullGenerationTimeout(7L, 8L, -1L, 5L))
+        assertTrue(StopTimeoutPolicy.shouldApplyNullGenerationTimeout(null, 8L, -1L, 5L))
+    }
+
+    @Test
+    fun stopTimeoutHealthCheckPreservesStartedAndStartingStatus() {
+        assertTrue(StopTimeoutPolicy.mustPreserveActiveSessionStatus(ConnectionStatus.STARTED))
+        assertTrue(StopTimeoutPolicy.mustPreserveActiveSessionStatus(ConnectionStatus.STARTING))
+        for (status in listOf(
+            ConnectionStatus.STOPPED,
+            ConnectionStatus.STOPPING,
+            ConnectionStatus.FAILED,
+        )) {
+            assertFalse(StopTimeoutPolicy.mustPreserveActiveSessionStatus(status))
+        }
+    }
+
+    @Test
+    fun delayedCleanupRequiresCapturedAcceptSeqToStillMatch() {
+        assertTrue(StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(7L, 7L, 2L, 2L))
+        assertFalse(
+            "同代次新会话被接受（acceptSeq 前进）→ 延迟清理必须跳过",
+            StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(7L, 7L, 2L, 3L),
+        )
+        assertFalse(StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(7L, 8L, 2L, 2L))
+        // 未捕获（-1）兼容旧路径，只按代次判定。
+        assertTrue(StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(7L, 7L, -1L, 5L))
+        val msg = StopTimeoutRecoveryPolicy.staleAcceptSeqMessage("ACTION_STOP", 2L, 3L)
+        assertTrue(msg.contains("skipped"))
+        assertTrue(msg.contains("2"))
+        assertTrue(msg.contains("3"))
+    }
+
+    @Test
+    fun queueRejectionSideEffectsRequireCurrentGenerationAndHealthyCheck() {
+        assertTrue(
+            QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(7L, 7L, 2L, 2L, ConnectionStatus.STOPPED),
+        )
+        assertFalse(
+            "旧代次拒绝不得污染当前会话",
+            QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(7L, 8L, 2L, 2L, ConnectionStatus.STOPPED),
+        )
+        assertFalse(
+            "同代次新会话已接受 → 拒绝不得污染 error",
+            QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(7L, 7L, 2L, 3L, ConnectionStatus.STOPPED),
+        )
+        assertFalse(
+            "健康 STARTED 不得被拒绝覆盖",
+            QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(7L, 7L, -1L, 5L, ConnectionStatus.STARTED),
+        )
+        assertFalse(
+            "在途 STARTING 不得被拒绝覆盖",
+            QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(7L, 7L, -1L, 5L, ConnectionStatus.STARTING),
+        )
+        assertTrue(QueueRejectionSideEffectPolicy.preservesSessionStatus(ConnectionStatus.STARTED))
+        assertTrue(QueueRejectionSideEffectPolicy.preservesSessionStatus(ConnectionStatus.STARTING))
+        val msg = QueueRejectionSideEffectPolicy.preservedMessage("ACTION_RELOAD", ConnectionStatus.STARTING, 7L, 7L)
+        assertTrue(msg.contains("ACTION_RELOAD"))
+        assertTrue(msg.contains("STARTING"))
+        assertTrue(msg.contains("FAILED"))
+    }
+
+    @Test
+    fun watchdogJobSlotStartsSingleInstanceAtomically() {
+        val slot = SingleInstanceJobSlot()
+        var starts = 0
+        val first = Job()
+        assertTrue(slot.launchIfIdle { starts++; first })
+        assertFalse("已有活动看门狗时不得启动第二份", slot.launchIfIdle { starts++; Job() })
+        assertEquals(1, starts)
+        first.cancel()
+        val second = Job()
+        assertTrue(slot.launchIfIdle { starts++; second })
+        assertEquals(2, starts)
+        slot.clear(1L) // 旧 token 不得清掉新看门狗引用
+        assertFalse("旧 token 清理不得清掉新看门狗", slot.launchIfIdle { starts++; Job() })
+        assertEquals(2, starts)
+        slot.clear(2L)
+        assertTrue(slot.launchIfIdle { starts++; Job() })
+        assertEquals(3, starts)
+    }
+
+    @Test
+    fun delayedCleanupSlotIsSingleInstancePerGenerationAndCancelIsAtomic() {
+        val slot = DelayedCleanupSlot()
+        var starts = 0
+        val first = Job()
+        assertTrue(slot.launchIfNeeded(7L) { starts++; first })
+        assertFalse("同代次已有清理在跑 → 复用，不启动第二份", slot.launchIfNeeded(7L) { starts++; Job() })
+        assertEquals(1, starts)
+        val second = Job()
+        assertTrue("旧代次任务必须被取消并替换为当前代次", slot.launchIfNeeded(8L) { starts++; second })
+        assertEquals(2, starts)
+        assertTrue("旧代次任务应被取消", first.isCancelled)
+        slot.clear(1L) // 旧 token 不得清掉新任务
+        assertFalse(slot.launchIfNeeded(8L) { starts++; Job() })
+        slot.cancel()
+        assertTrue("cancel 后旧任务被取消", second.isCancelled)
+        assertTrue("cancel 后可重新调度", slot.launchIfNeeded(9L) { starts++; Job() })
+        assertEquals(3, starts)
     }
 }
