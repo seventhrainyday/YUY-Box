@@ -597,7 +597,7 @@ class ConfigGeneratorTest {
         assertNull(fake["inet6_range"])
         assertEquals("dns-fakeip", dnsRules.last().jsonObject["server"]!!.jsonPrimitive.content)
         val tun = root["inbounds"]!!.jsonArray.first { it.jsonObject["type"]!!.jsonPrimitive.content == "tun" }.jsonObject
-        assertEquals(listOf("172.19.0.1/30"), tun["address"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126"), tun["address"]!!.jsonArray.map { it.jsonPrimitive.content })
         val yuyAuto = byTag.getValue("yuy_auto")
         assertEquals("urltest", yuyAuto["type"]!!.jsonPrimitive.content)
         // yuy_auto 只含可测节点（endpoint 如 WireGuard 不能 URL 测速，不再进入自动测速组）。
