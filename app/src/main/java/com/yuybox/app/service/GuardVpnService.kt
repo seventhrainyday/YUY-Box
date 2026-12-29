@@ -20,6 +20,7 @@ import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.system.EngineSwitchGuardPolicy
 import com.yuybox.app.system.GuardRestorePolicy
 import com.yuybox.app.system.ProcessRestart
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppJson
 import java.io.File
 import java.io.FileOutputStream
@@ -368,7 +369,8 @@ class GuardVpnService : VpnService() {
                 .setAction(YuyVpnService.ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val blockedReasonText = blockedStateReason?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+        val blockedReasonText = blockedStateReason?.let(LogRedactor::redact)
+            ?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
         val text = when {
             exhausted -> "自动恢复未成功$blockedReasonText，网络仍阻断以防直连；请打开 YUY-Box 重试或停止"
             delivered ->

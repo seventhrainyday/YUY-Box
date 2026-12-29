@@ -1304,6 +1304,12 @@ private class Generator(private val request: ConfigRequest) {
             } else {
                 finalGroupId = group.id
                 finalTag = groupTag(group.id)
+                addWarning(
+                    "SELECTED_MEMBER_USES_GROUP",
+                    profilePath(selectedIndex) + ".groupId",
+                    "当前默认出站由所属分组「${safeName(group.name)}」决定，不保证固定走选中的成员节点",
+                    "如果必须固定走此节点，请将其移到普通文件夹或取消分组",
+                )
             }
         } else {
             finalTag = generatedProfiles.getValue(sel.id).tag

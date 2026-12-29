@@ -509,6 +509,7 @@ class ConfigGeneratorTest {
     fun multiProtocolStructure() {
         val result = success(scenarioMultiProtocol())
         assertEquals("g_grpauto", result.finalTag)
+        assertTrue("选择具体成员但实际使用组出站必须提示", result.warnings.any { it.code == "SELECTED_MEMBER_USES_GROUP" })
         val root = parse(result)
         val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
         val endpoints = root["endpoints"]!!.jsonArray.map { it.jsonObject }
