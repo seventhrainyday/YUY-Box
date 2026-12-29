@@ -1,6 +1,6 @@
 # 功能矩阵（FEATURE_MATRIX）
 
-> 状态以 2026-12 全仓审计修复后的 `fix/1.0.16` 为准（验证完成：HEAD `2f29fb4`，1292 单测，已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674））；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
+> 状态以 2026-12 全仓审计修复后的 `fix/1.0.16` 与 2026-12-30 热修 `fix/1.0.17` 为准（验证完成：HEAD `2f29fb4`，1292 单测，已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674））；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
 > 状态含义：**完成** = 代码 + 单测；**部分** = 有实现但有已知限制/缺实测；**未做/未验证** = 尚未实现或未做真机验证。
 > 参考对象仅限 NekoBox 公开界面结构与 sing-box 官方文档；不复制其代码/素材/商标。
 > **1.0.14 真机状态**：1.0.14 完成归因滑动窗口/代次、lanShare 同端口 reload、通知浅深字色、TCP protect、省电退避/日志批写；1.0.14 已合并 main/tag v1.0.14 由 GitHub Actions 发 Release（签名证书核对 64181674…）；真机项与覆盖安装 1.0.13→1.0.14 待用户验收（ACCEPTANCE 3.16），不得写成“已通过真机”。
@@ -489,3 +489,5 @@
 | S80 | 1.0.16 V 轮追加审计（第十二轮） | 已完成代码+单测（最终 HEAD `2f29fb4` 验证）；真机待验收 | 明细见 `docs/1.0.16-audit-notes.md` §V：destroy finalizer 排空 StopRequested 不自我推进代次、进程级共享 generation/acceptSeq（`SessionGeneration` companion shared）、hard budget 真截断 closeTun/状态写/START 重派 + 检查动作同锁原子；restore 执行期 TTL 终局、restart-in-flight 不假成功、终局判定与重派原子、`restartToken` 随机+时效校验、状态文件唯一 tmp 原子写、跳板被杀/代理模式失败兜底终局；延迟清理耗尽锁内 acceptSeq 复检 + 再重试一轮 + 守卫接管、`preservedActive` 死分支删除 |
 | S81 | 1.0.16 W 轮收尾（收尾轮） | 已完成代码+单测（最终 HEAD `2f29fb4` 验证）；真机待验收 | 明细见 `docs/1.0.16-audit-notes.md` §W：守卫接管检查-启动原子化（`GuardTakeoverGate`：启动前锁内复检、启动后锁内复检被取代则回滚停守卫）；hard budget 门控内层（`SessionStopFlow` 预算耗尽不写状态/不关 TUN/不写 postError/异常不写 FAILED、`cleanupSession`/`stopEngineInternal` 预算贯穿、迟到 closeTun 拒绝）；restore TTL 真终局（看门狗查 restore-status 终局不重发、跳板启动段/ack TTL、`abortRestart` 先写终局再清标志、token 随机+TTL、过期 token 拒绝） |
 | S82 | 1.0.16 Y 轮修正轮 | 已完成代码+单测（最终 HEAD `2f29fb4` 验证；待合并 main / 待打 tag v1.0.16）；真机待验收 | 明细见 `docs/1.0.16-audit-notes.md` §Y：onRevoke 自推进豁免与 acceptSeq 判据、回滚所有权令牌、迟到建立堵死/回滚失败不吞、预算耗尽迟到 engineStopConfirmed 不写、commitStopped 守卫确认后写 STOPPED、预算耗尽不吞排队 START、restore started 终局不可覆盖/原子写、TTL 对齐、token 脱敏、watchdog SKIP_TERMINAL blockedReason+通知、ProcessRestart import 修复、证据最终 HEAD |
+| S80 | 1.0.17 真机启动崩溃热修 | 完成（代码+单测+模拟器 instrumented；真机待验收） | AUTH_INLINE_REGEX ICU 兼容改写（`[{][^{}\r\n]*[}]`）；全仓 97 条生产正则 ICU 审计（仅 1 条失败并改写，见 `docs/1.0.17-regex-icu-audit.md`）；ConfigRedactorPatterns 安全编译+失败降级 `DEGRADED_MASK`+patternErrors 记录；YuyBoxApp 启动记录错误；`RegexIcuCompatibilityTest` instrumented（设备/API34 emulator 3/3 通过，run 52586223748）；versionName 1.0.17 / versionCode 10017 |
+| S81 | 1.0.17 干净验证 | 完成（HEAD `462d4eb`，真机待验收） | 单测 1294（105/323 含 1 skip/50/816）、lintDebug 通过、BUILD SUCCESSFUL 16m24s（140 tasks 含 androidTest APK）、官方解析 13 PASS/1 FAIL、Go ok 0.159s；签名 APK arm64 57,167,525 `ac5f449f…` / armv7 57,993,795 `96432c54…` / x86_64 61,145,566 `9af1af34…`，apksigner v2，证书 64181674…；证据 `evidence/2026-12-30/` |

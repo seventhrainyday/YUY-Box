@@ -1,0 +1,498 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.7.0/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+
+> Configure project :app
+WARNING: The option setting 'android.builtInKotlin=false' is deprecated.
+The current default is 'true'.
+It will be removed in version 10.0 of the Android Gradle plugin.
+Add android.sync.suppressAgpWarnings=UNSUPPORTED_PROJECT_OPTION_USE to the gradle.properties file to suppress this warning.
+WARNING: The option setting 'android.newDsl=false' is deprecated.
+The current default is 'true'.
+It will be removed in version 10.0 of the Android Gradle plugin.
+Add android.sync.suppressAgpWarnings=UNSUPPORTED_PROJECT_OPTION_USE to the gradle.properties file to suppress this warning.
+WARNING: API 'applicationVariants' is obsolete and has been replaced with 'AndroidComponentsExtension'.
+It will be removed in version 10.0 of the Android Gradle plugin.
+The legacy variant API is disabled by default in AGP 9.0, but can be re-enabled by adding 
+    android.newDsl=false
+to this project's gradle.properties file.
+For more information, see http://developer.android.com/build/r/new-dsl.
+
+To determine what is calling applicationVariants, use -Pandroid.debug.obsoleteApi=true on the command line to display more information.
+Add android.sync.suppressAgpWarnings=DEPRECATED_DSL to the gradle.properties file to suppress this warning.
+WARNING: API 'testVariants' is obsolete and has been replaced with 'AndroidComponentsExtension'.
+It will be removed in version 10.0 of the Android Gradle plugin.
+The legacy variant API is disabled by default in AGP 9.0, but can be re-enabled by adding 
+    android.newDsl=false
+to this project's gradle.properties file.
+For more information, see http://developer.android.com/build/r/new-dsl.
+
+To determine what is calling testVariants, use -Pandroid.debug.obsoleteApi=true on the command line to display more information.
+Add android.sync.suppressAgpWarnings=DEPRECATED_DSL to the gradle.properties file to suppress this warning.
+WARNING: API 'unitTestVariants' is obsolete and has been replaced with 'AndroidComponentsExtension'.
+It will be removed in version 10.0 of the Android Gradle plugin.
+The legacy variant API is disabled by default in AGP 9.0, but can be re-enabled by adding 
+    android.newDsl=false
+to this project's gradle.properties file.
+For more information, see http://developer.android.com/build/r/new-dsl.
+
+To determine what is calling unitTestVariants, use -Pandroid.debug.obsoleteApi=true on the command line to display more information.
+Add android.sync.suppressAgpWarnings=DEPRECATED_DSL to the gradle.properties file to suppress this warning.
+w: ⚠️ Deprecated 'org.jetbrains.kotlin.android' plugin usage
+The 'org.jetbrains.kotlin.android' plugin in project ':app' is no longer required for Kotlin support since AGP 9.0.
+Solution: Remove both `android.builtInKotlin=true` and `android.newDsl=false` from `gradle.properties`, then migrate to built-in Kotlin.
+See https://kotl.in/gradle/agp-built-in-kotlin for more details.
+
+
+> Task :core-link:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :core-model:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :core-model:compileKotlin
+> Task :core-model:compileJava NO-SOURCE
+> Task :core-model:processResources NO-SOURCE
+> Task :core-model:classes UP-TO-DATE
+> Task :core-model:jar
+
+> Task :core-link:compileKotlin
+w: file:///workspace/clean1017/core-link/src/main/kotlin/com/yuybox/core/link/LinkParser.kt:371:53 Unnecessary non-null assertion (!!) on a non-null receiver of type 'String'.
+w: file:///workspace/clean1017/core-link/src/main/kotlin/com/yuybox/core/link/SubscriptionParser.kt:1072:40 Unnecessary safe call on a non-null receiver of type 'Map<Any?, Any?>'.
+w: file:///workspace/clean1017/core-link/src/main/kotlin/com/yuybox/core/link/SubscriptionParser.kt:1073:31 Unnecessary safe call on a non-null receiver of type 'Map<Any?, Any?>'.
+w: file:///workspace/clean1017/core-link/src/main/kotlin/com/yuybox/core/link/SubscriptionParser.kt:1078:24 Unnecessary safe call on a non-null receiver of type 'Map<Any?, Any?>'.
+
+> Task :core-link:compileJava NO-SOURCE
+> Task :core-link:processResources NO-SOURCE
+> Task :core-link:classes UP-TO-DATE
+> Task :core-link:jar
+> Task :core-link:compileTestKotlin
+> Task :core-link:compileTestJava NO-SOURCE
+> Task :core-link:processTestResources NO-SOURCE
+> Task :core-link:testClasses UP-TO-DATE
+> Task :core-link:test
+> Task :core-config:checkKotlinGradlePluginConfigurationErrors SKIPPED
+
+> Task :core-config:compileKotlin
+w: file:///workspace/clean1017/core-config/src/main/kotlin/com/yuybox/core/config/ConfigRedactor.kt:222:13 'when' is exhaustive so 'else' is redundant here.
+w: file:///workspace/clean1017/core-config/src/main/kotlin/com/yuybox/core/config/EngineValidator.kt:914:13 'when' is exhaustive so 'else' is redundant here.
+
+> Task :core-config:compileJava NO-SOURCE
+> Task :core-config:processResources NO-SOURCE
+> Task :core-config:classes UP-TO-DATE
+> Task :core-config:jar
+
+> Task :core-config:compileTestKotlin
+w: file:///workspace/clean1017/core-config/src/test/kotlin/com/yuybox/core/config/ConfigGeneratorTest.kt:178:144 This cast can never succeed.
+w: file:///workspace/clean1017/core-config/src/test/kotlin/com/yuybox/core/config/ConfigGeneratorTest.kt:184:82 This cast can never succeed.
+w: file:///workspace/clean1017/core-config/src/test/kotlin/com/yuybox/core/config/EngineGoldenTest.kt:404:28 Cast is redundant.
+w: file:///workspace/clean1017/core-config/src/test/kotlin/com/yuybox/core/config/EngineGoldenTest.kt:432:28 Cast is redundant.
+w: file:///workspace/clean1017/core-config/src/test/kotlin/com/yuybox/core/config/EngineGoldenTest.kt:459:28 Cast is redundant.
+
+> Task :core-config:compileTestJava NO-SOURCE
+> Task :core-config:processTestResources
+> Task :core-config:testClasses
+> Task :core-config:test
+> Task :core-backup:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :core-backup:compileKotlin
+> Task :core-backup:compileJava NO-SOURCE
+> Task :core-backup:processResources NO-SOURCE
+> Task :core-backup:classes UP-TO-DATE
+> Task :core-backup:jar
+> Task :core-backup:compileTestKotlin
+> Task :core-backup:compileTestJava NO-SOURCE
+> Task :core-backup:processTestResources
+> Task :core-backup:testClasses
+> Task :core-backup:test
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig
+> Task :app:generateDebugResources
+> Task :app:packageDebugResources
+> Task :app:processDebugNavigationResources
+> Task :app:parseDebugLocalResources
+> Task :app:generateDebugRFile
+> Task :app:kspDebugKotlin
+> Task :app:compileDebugKotlin
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/ConnectionManager.kt:101:12 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/GuardVpnService.kt:84:44 Unnecessary safe call on a non-null receiver of type 'Intent'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/GuardVpnService.kt:322:66 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/GuardVpnService.kt:323:71 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:798:94 Unnecessary safe call on a non-null receiver of type 'Intent'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:1123:21 'when' is exhaustive so 'else' is redundant here.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:6778:76 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:6931:47 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:7170:46 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/system/EngineRestartActivity.kt:362:94 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/system/EngineRestartActivity.kt:364:93 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/system/GeoDataUpdater.kt:150:41 Condition is always 'true'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/YuyBoxAppUi.kt:358:40 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/YuyBoxAppUi.kt:483:52 'fun centerAlignedTopAppBarColors(containerColor: Color = ..., scrolledContainerColor: Color = ..., navigationIconContentColor: Color = ..., titleContentColor: Color = ..., actionIconContentColor: Color = ...): TopAppBarColors' is deprecated. Use topAppBarColors instead.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/components/Components.kt:164:27 'fun interface VisualTransformation : Any' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to OutputTransformation.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/components/Components.kt:164:50 'fun interface VisualTransformation : Any' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to OutputTransformation.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/BackupScreen.kt:154:44 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/BackupScreen.kt:205:114 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/DashboardScreen.kt:76:62 Unnecessary non-null assertion (!!) on a non-null receiver of type 'String'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/DashboardScreen.kt:98:51 Unnecessary non-null assertion (!!) on a non-null receiver of type 'String'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/DashboardScreen.kt:524:37 Unnecessary safe call on a non-null receiver of type 'DelayInfo'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:496:26 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:735:55 Unnecessary safe call on a non-null receiver of type 'DelayInfo'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:990:65 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:1273:22 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:301:113 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:614:183 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:616:196 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:620:188 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/state/MainViewModel.kt:980:54 Unnecessary safe call on a non-null receiver of type 'ProxyProfile'.
+
+> Task :app:javaPreCompileDebug
+> Task :app:compileDebugJavaWithJavac
+> Task :app:checkDebugAarMetadata
+> Task :app:mapDebugSourceSetPaths
+> Task :app:compileDebugNavigationResources
+> Task :app:mergeDebugResources
+> Task :app:createDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksDebug
+> Task :app:processDebugMainManifest
+> Task :app:processDebugManifest
+> Task :app:processDebugManifestForPackage
+> Task :app:processDebugResources
+> Task :app:bundleDebugClassesToRuntimeJar
+> Task :app:bundleDebugClassesToCompileJar
+> Task :app:kspDebugUnitTestKotlin
+
+> Task :app:compileDebugUnitTestKotlin
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/engine/mihomo/MihomoEngineTest.kt:191:18 Unnecessary non-null assertion (!!) on a non-null receiver of type 'EngineEvent'.
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:53:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:55:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:61:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:549:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:564:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:565:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:574:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:589:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:590:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:609:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:633:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:634:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:653:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:675:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:676:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:698:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:713:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:714:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:726:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:727:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:728:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:841:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:870:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:871:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:872:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:878:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:908:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:943:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:944:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:945:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:951:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:975:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1010:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1011:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1012:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1018:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1038:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1073:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1074:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1075:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1081:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1102:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1132:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1133:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1134:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1140:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1163:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1202:65 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1213:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1214:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1227:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1228:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1236:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1237:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1386:73 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1401:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1402:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1407:27 Unnecessary non-null assertion (!!) on a non-null receiver of type 'StopFlowOutcome'.
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1425:73 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1451:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1484:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1491:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1512:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1547:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1554:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1582:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1617:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1624:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1651:81 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1687:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionCleanupProductionWiringTest.kt:1694:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:49:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:51:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:58:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:381:25 'when' is exhaustive so 'else' is redundant here.
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:1958:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:1959:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2066:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2067:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2102:65 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2136:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2137:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2299:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2300:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2355:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2356:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2396:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2397:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2410:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2413:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2449:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2450:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2460:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2468:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2469:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2504:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2505:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2507:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2511:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2520:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2523:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2557:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2558:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2561:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2562:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2563:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2569:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2622:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2623:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2625:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2626:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2627:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2633:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2713:65 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2729:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2730:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2744:66 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2759:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2760:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2802:41 Unnecessary non-null assertion (!!) on a non-null receiver of type 'Long'.
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2842:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2843:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2858:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2873:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2874:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2912:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2913:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2922:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2923:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2979:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2980:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2990:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:2999:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3000:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3043:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3044:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3315:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3316:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3327:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3328:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3329:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3486:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3487:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3619:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3620:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3678:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3679:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3683:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3684:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3704:65 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3736:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3737:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3771:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3772:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3781:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3782:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3783:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3789:13 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3916:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3917:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3986:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3987:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3997:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:3998:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4014:65 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4049:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4050:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4381:53 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4396:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4398:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4399:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4402:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4403:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4407:27 Unnecessary non-null assertion (!!) on a non-null receiver of type 'StopFlowOutcome'.
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4461:37 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4477:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4478:9 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4483:27 Unnecessary non-null assertion (!!) on a non-null receiver of type 'StopFlowOutcome'.
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/SessionConcurrencyIntegrationTest.kt:4500:85 This declaration needs opt-in. Its usage should be marked with '@kotlinx.coroutines.ExperimentalCoroutinesApi' or '@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)'
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/service/TrafficSplitTrackerTest.kt:745:45 Unnecessary non-null assertion (!!) on a non-null receiver of type 'String'.
+w: file:///workspace/clean1017/app/src/test/java/com/yuybox/app/system/GeoDataProvisionerTest.kt:234:17 Expression is unused.
+
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugJavaRes
+> Task :app:processDebugUnitTestJavaRes
+> Task :app:testDebugUnitTest
+> Task :app:preDebugAndroidTestBuild SKIPPED
+> Task :app:generateDebugAndroidTestLintModel
+> Task :app:extractProguardFiles
+> Task :app:generateDebugLintReportModel
+> Task :app:generateDebugUnitTestLintModel
+> Task :app:lintAnalyzeDebug
+> Task :app:lintAnalyzeDebugAndroidTest
+> Task :app:lintAnalyzeDebugUnitTest
+
+> Task :app:lintReportDebug
+Wrote HTML report to file:///workspace/clean1017/app/build/reports/lint-results-debug.html
+Wrote SARIF report to file:///workspace/clean1017/app/build/reports/lint-results-debug.sarif
+
+> Task :app:lintDebug
+> Task :app:preReleaseBuild UP-TO-DATE
+> Task :app:mergeReleaseJniLibFolders
+> Task :app:mergeReleaseNativeLibs
+
+> Task :app:stripReleaseDebugSymbols
+Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so, libbox.so, libdatastore_shared_counter.so, libmihomo.so, libxray.so. Run with --info option to learn more.
+
+> Task :app:extractReleaseNativeSymbolTables
+> Task :app:mergeReleaseNativeDebugMetadata NO-SOURCE
+> Task :app:buildKotlinToolingMetadata
+> Task :app:checkReleaseDuplicateClasses
+> Task :app:generateReleaseBuildConfig
+> Task :app:generateReleaseResources
+> Task :app:packageReleaseResources
+> Task :app:processReleaseNavigationResources
+> Task :app:parseReleaseLocalResources
+> Task :app:generateReleaseRFile
+> Task :app:kspReleaseKotlin
+> Task :app:compileReleaseKotlin
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/ConnectionManager.kt:101:12 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/GuardVpnService.kt:84:44 Unnecessary safe call on a non-null receiver of type 'Intent'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/GuardVpnService.kt:322:66 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/GuardVpnService.kt:323:71 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:798:94 Unnecessary safe call on a non-null receiver of type 'Intent'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:1123:21 'when' is exhaustive so 'else' is redundant here.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:6778:76 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:6931:47 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/service/YuyVpnService.kt:7170:46 'val allNetworks: Array<(out) Network!>' is deprecated. Deprecated in Java.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/system/EngineRestartActivity.kt:362:94 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/system/EngineRestartActivity.kt:364:93 Unnecessary safe call on a non-null receiver of type 'RestoreHandoffPolicy.RestoreRequest'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/system/GeoDataUpdater.kt:150:41 Condition is always 'true'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/YuyBoxAppUi.kt:358:40 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/YuyBoxAppUi.kt:483:52 'fun centerAlignedTopAppBarColors(containerColor: Color = ..., scrolledContainerColor: Color = ..., navigationIconContentColor: Color = ..., titleContentColor: Color = ..., actionIconContentColor: Color = ...): TopAppBarColors' is deprecated. Use topAppBarColors instead.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/components/Components.kt:164:27 'fun interface VisualTransformation : Any' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to OutputTransformation.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/components/Components.kt:164:50 'fun interface VisualTransformation : Any' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to OutputTransformation.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/BackupScreen.kt:154:44 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/BackupScreen.kt:205:114 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/DashboardScreen.kt:76:62 Unnecessary non-null assertion (!!) on a non-null receiver of type 'String'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/DashboardScreen.kt:98:51 Unnecessary non-null assertion (!!) on a non-null receiver of type 'String'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/DashboardScreen.kt:524:37 Unnecessary safe call on a non-null receiver of type 'DelayInfo'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:496:26 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:735:55 Unnecessary safe call on a non-null receiver of type 'DelayInfo'.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:990:65 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/ProfilesScreen.kt:1273:22 'fun rememberModalBottomSheetState(skipPartiallyExpanded: Boolean = ..., confirmValueChange: (SheetValue) -> Boolean = ...): SheetState' is deprecated. Use rememberBottomSheetState with Hidden initial value.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:301:113 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:614:183 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:616:196 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/screens/SettingsScreens.kt:620:188 'constructor(mask: Char = ...): PasswordVisualTransformation' is deprecated. The TextField flavors that use VisualTransformation are deprecated. Please refer to BasicSecureTextField and other SecureTextField composables for password inputs.
+w: file:///workspace/clean1017/app/src/main/java/com/yuybox/app/ui/state/MainViewModel.kt:980:54 Unnecessary safe call on a non-null receiver of type 'ProxyProfile'.
+
+> Task :app:javaPreCompileRelease
+> Task :app:compileReleaseJavaWithJavac
+> Task :app:mergeReleaseArtProfile
+> Task :app:checkReleaseAarMetadata
+> Task :app:mapReleaseSourceSetPaths
+> Task :app:compileReleaseNavigationResources
+> Task :app:mergeReleaseResources
+> Task :app:createReleaseCompatibleScreenManifests
+> Task :app:extractDeepLinksRelease
+> Task :app:processReleaseMainManifest
+> Task :app:processReleaseManifest
+> Task :app:processReleaseManifestForPackage
+> Task :app:processReleaseResources
+> Task :app:expandReleaseArtProfileWildcards
+> Task :app:mergeReleaseGeneratedProguardFiles
+> Task :app:processReleaseJavaRes
+> Task :app:mergeReleaseJavaResource
+> Task :app:mergeReleaseStartupProfile
+> Task :app:minifyReleaseWithR8
+> Task :app:produceReleaseComposeMapping
+> Task :app:reportReleaseComposeMappingErrors
+> Task :app:mergeReleaseComposeMapping
+> Task :app:compileReleaseArtProfile
+> Task :app:generateReleaseAssets UP-TO-DATE
+> Task :app:mergeReleaseAssets
+> Task :app:compressReleaseAssets
+> Task :app:generateReleaseLintVitalReportModel
+> Task :app:lintVitalAnalyzeRelease
+> Task :app:lintVitalReportRelease
+> Task :app:lintVitalRelease
+> Task :app:convertShrunkResourcesToBinaryRelease
+> Task :app:optimizeReleaseResources
+> Task :app:collectReleaseDependencies
+> Task :app:sdkReleaseDependencyData
+> Task :app:validateSigningRelease
+> Task :app:writeReleaseAppMetadata
+> Task :app:writeReleaseSigningConfigVersions
+> Task :app:packageRelease
+> Task :app:createReleaseApkListingFileRedirect
+> Task :app:assembleRelease
+> Task :app:mergeDebugAndroidTestManifest
+> Task :app:processDebugAndroidTestManifest
+> Task :app:generateDebugAndroidTestBuildConfig
+> Task :app:generateDebugAndroidTestResources
+> Task :app:packageDebugAndroidTestResources
+> Task :app:processDebugAndroidTestNavigationResources
+> Task :app:parseDebugAndroidTestLocalResources
+> Task :app:generateDebugAndroidTestRFile
+> Task :app:kspDebugAndroidTestKotlin
+> Task :app:compileDebugAndroidTestKotlin
+> Task :app:javaPreCompileDebugAndroidTest
+> Task :app:compileDebugAndroidTestJavaWithJavac
+> Task :app:generateDebugAndroidTestAssets UP-TO-DATE
+> Task :app:mergeDebugAndroidTestAssets
+> Task :app:compressDebugAndroidTestAssets
+> Task :app:generateDebugAndroidTestGlobalSynthetics
+> Task :app:processDebugAndroidTestJavaRes
+> Task :app:mergeDebugAndroidTestJavaResource
+> Task :app:checkDebugAndroidTestDuplicateClasses
+> Task :app:desugarDebugAndroidTestFileDependencies
+> Task :app:mergeExtDexDebugAndroidTest
+> Task :app:mergeLibDexDebugAndroidTest
+> Task :app:checkDebugAndroidTestAarMetadata
+> Task :app:mapDebugAndroidTestSourceSetPaths
+> Task :app:compileDebugAndroidTestNavigationResources
+> Task :app:mergeDebugAndroidTestResources
+> Task :app:processDebugAndroidTestResources
+> Task :app:dexBuilderDebugAndroidTest
+> Task :app:mergeProjectDexDebugAndroidTest
+> Task :app:mergeDebugAndroidTestJniLibFolders
+> Task :app:mergeDebugJniLibFolders
+> Task :app:mergeDebugNativeLibs
+> Task :app:mergeDebugAndroidTestNativeLibs NO-SOURCE
+> Task :app:stripDebugAndroidTestDebugSymbols NO-SOURCE
+> Task :app:validateSigningDebugAndroidTest
+> Task :app:writeDebugAndroidTestSigningConfigVersions
+> Task :app:packageDebugAndroidTest
+> Task :app:createDebugAndroidTestApkListingFileRedirect
+> Task :app:assembleDebugAndroidTest
+
+[Incubating] Problems report is available at: file:///workspace/clean1017/build/reports/problems/problems-report.html
+
+BUILD SUCCESSFUL in 16m 24s
+140 actionable tasks: 140 executed
+Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.7.0/userguide/configuration_cache_enabling.html

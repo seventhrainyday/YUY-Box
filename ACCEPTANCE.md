@@ -16,6 +16,15 @@
 >
 > **当前结论（2026-12-28，1.0.15）**：1.0.15 新增节点健康检查/故障转移、IPv6 AUTO 跟随、应用内检查更新、geodata 12h 更新/APK 去 geodata、节点拖拽排序、订阅失败通知/经代理更新、路由规则应用选择器，以及第三轮 pre-tag 修复（订阅脱敏顺序、geodata marker 分类/自愈、Mihomo LocalListenProbe、failover 冷却/通知重试、TCP 测速 fd 泄漏、归因 span/代次、脱敏脚本+CI）；最终干净 clone（commit `4467f73`）单测 830（0 failures / 0 errors / 1 skipped）、`BUILD SUCCESSFUL in 41m 42s`（105 tasks，含 lint）、签名构建/验签通过、官方解析 13 PASS/1 FAIL、Go 测试 ok 0.235s、evidence 脱敏 OK。**状态：已合并 main（merge commit `f2a62d2ec35a9c15d4fb24b570db5b057f3e1396`，Merge branch 'fix/1.0.15'）/ 已打 tag `v1.0.15` / 已发 Release**（https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.15 ，非 draft；Actions run 52301218166：redaction / build / Attach signed APKs to GitHub Release 全部 success）；**1.0.15 全部真机项与覆盖安装 1.0.14→1.0.15 仍保持 `待用户真机验收`**（3.17）。
 
+> **1.0.17 状态（2026-12-30，热修）**：修复 1.0.16 真机启动 `PatternSyntaxException`（ConfigRedactor ICU 正则）；全仓正则 ICU 审计见 `docs/1.0.17-regex-icu-audit.md`；静态初始化安全降级；新增 Android instrumented 测试并在模拟器实测通过（CI run 52586223748）。干净 clone HEAD `462d4eb`：单测 1294（105/323 含 1 skip/50/816）、lintDebug 通过、BUILD SUCCESSFUL 16m24s（140 tasks）、官方解析 13/1、Go ok 0.159s；签名 APK arm64 57,167,525 `ac5f449f…` / armv7 57,993,795 `96432c54…` / x86_64 61,145,566 `9af1af34…`，versionCode 10017。**真机与 1.0.16→1.0.17 覆盖安装待用户真机验收**。
+
+### 1.0.17 用户真机验收清单（全部 `待用户真机验收`）
+| item-id | 项目 | 步骤/期望 | 状态 |
+|---|---|---|---|
+| CR-1017 | 冷启动不崩 | 安装 1.0.17 后冷启动，Application 正常进入主界面（无 `ExceptionInInitializerError`/`PatternSyntaxException`） | 待用户真机验收 |
+| RG-1017 | 脱敏正常 | 配置预览/日志导出/通知中 `authentication: ["user:pass"]`、`password: ...` 等被替换为 `***`，不出现 `DEGRADED_MASK` 整段降级 | 待用户真机验收 |
+| UP-1017 | 覆盖安装 | 1.0.16→1.0.17 同签名覆盖安装，节点/订阅/规则/设置/累计流量保留，可连接 | 待用户真机验收 |
+
 > **1.0.16 状态（2026-12-29；验证完成，待合并 main / 待打 tag v1.0.16）**：分支 `fix/1.0.16`，默认 versionName `1.0.16`（versionCode 派生 `10016`）；**最终 HEAD 干净 clone 验证 commit `2f29fb4`**：全量单测 **1292 项**（core-link 105 / core-config 321 含 1 个门控 skip / core-backup 50 / app 816；0 failures / 0 errors / 1 skipped）、`:app:lintDebug` 通过、`BUILD SUCCESSFUL in 15m 23s`（105 tasks，`--no-build-cache --rerun-tasks`，`--max-workers=1`）、官方解析 13 PASS/1 FAIL（旧 multi-protocol 缺 cronet）、evidence 脱敏 OK、Go 测试 ok 0.158s；签名 Release 1.0.16/10016 最终 HEAD 本地干净 clone 验证构建（arm64 57,166,441 `a9cf6924…` / armv7 57,992,715 `aade86a2…` / x86_64 61,144,482 `b59d20d5…`；apksigner v2 Verified、证书 `64181674…`；不含 geodata、含三内核 `.so`）；证据 `evidence/2026-12-29/`。**状态：验证完成（HEAD 2f29fb4，1292 单测），已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674）**；A–H + J/K 两轮追加审计明细、M/N/O/P/Q 五轮摘要、R/S/T/U/V/W/Y 轮明细见 `docs/1.0.16-audit-notes.md`；**全部真机项（3.18）与覆盖安装 1.0.15→1.0.16 保持 `待用户真机验收`，1.0.16 没有真机通过证据**。旧证据（已作废，仅留档不引用）：`superseded-7a73a8c-*`（`7a73a8c` / 1274 单测 / `15m 32s`）、`superseded-0522f6f-*`（`0522f6f` / 1142 单测 / `1h 4m 14s`）、`superseded-8a59c36-*`（`8a59c36` / 1068 单测 / `14m 8s`）、`superseded-fdb7ae9-*`（`fdb7ae9` / 1012 单测 / `1h 1m 36s`）。
 
 ## 1. 基线、构建与运行入口

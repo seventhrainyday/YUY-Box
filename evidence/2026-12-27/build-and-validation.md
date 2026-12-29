@@ -299,3 +299,12 @@
   - app-x86_64-release.apk 61,144,738 bytes SHA256 `e03d9533dc7bc14dcb71f4f697e7182db6aba3a6f670c8be633c6dc0f01771b3`
 - CI 构建与开发主机干净 clone 构建（arm64 57,166,441 `a9cf6924…`）哈希/大小略有差异属正常；本地包为验证证据，Release 资产为正式发版包。
 - 真机与 1.0.15→1.0.16 覆盖安装仍 `待用户真机验收`（ACCEPTANCE 3.18）。
+
+## 23. 2026-12-30 1.0.17 热修：ConfigRedactor ICU 正则导致真机启动崩溃
+
+- 根因：`ConfigRedactor.AUTH_INLINE_REGEX` 的 `\{[^}\r\n]*}` 被 Android ICU 拒绝；修复为 `[{][^{}\r\n]*[}]`。
+- 全仓审计：`docs/1.0.17-regex-icu-audit.md`（ICU 74 C API 逐条编译全部 97 条生产模式 + 18 条测试模式；仅 1 条不兼容并改写）。
+- 静态初始化防崩：`ConfigRedactorPatterns` 编译失败记录 `patternErrors()`；`redactText`/`redactJson` 降级 `[REDACTED-REDACTOR-DEGRADED]`；`YuyBoxApp` 写 PersistentLog/logcat，不闪退不 fail-open。
+- 设备等价验证：`app/src/androidTest/java/com/yuybox/app/RegexIcuCompatibilityTest.kt` + CI `instrumented` job（API 34 x86_64 emulator）；GitHub Actions run `52586223748`（workflow_dispatch on fix/1.0.17）：redaction/build/instrumented 全 success，模拟器 3 tests started/finished，证据 `evidence/2026-12-30/android-instrumented-icu-1017.log`。
+- 干净 clone 验证 HEAD `462d4eb`：单测 1294（105/323 含 1 skip/50/816；0 failures/0 errors/1 skipped）、`:app:lintDebug` 通过、`BUILD SUCCESSFUL in 16m 24s`（140 tasks，含 androidTest APK）、官方解析 13 PASS/1 FAIL、Go `ok yuybox/mihomo-jni 0.159s`；签名 APK arm64 57,167,525 `ac5f449f8729444c3d222c831e7ada4c616754d809e18b3302b6a3b783e58055`、armv7 57,993,795 `96432c5404f95cbc0cc8e0abfffce121d9bf98ca347f497c94f00e0be3b1ec57`、x86_64 61,145,566 `9af1af34e3a7ca74dd11825b1d8cf92444ff380c9d1ee09e6069568cac0c5d0f`；apksigner v2 Verified（证书 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`）；versionCode 10017 / 1.0.17；证据 `evidence/2026-12-30/`。
+- 真机与 1.0.16→1.0.17 覆盖安装待用户验收。

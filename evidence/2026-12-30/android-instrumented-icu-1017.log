@@ -1,0 +1,39 @@
+# 1.0.17 Android instrumented ICU/startup smoke test (GitHub Actions)
+repo=seventhrainyday/YUY-Box
+run=52586223748
+job=instrumented (162716034061)
+ref=fix/1.0.17 head=462d4eb (workflow_dispatch)
+url=https://github.com/seventhrainyday/YUY-Box/actions/runs/52586223748
+result=success (3 tests started / 3 finished on test(AVD) - 14; api-level 34, x86_64)
+
+2026-12-29T18:32:27.5140033Z   api-level: 34
+2026-12-29T18:32:27.5141301Z   script: ./gradlew --no-daemon :app:connectedDebugAndroidTest
+2026-12-29T18:32:27.5784302Z ./gradlew --no-daemon :app:connectedDebugAndroidTest
+2026-12-29T18:32:36.5533628Z INFO         | Android emulator version 37.3.10.0 (build_id 16970787) (CL:N/A)
+2026-12-29T18:33:16.0639705Z [command]/usr/bin/sh -c ./gradlew --no-daemon :app:connectedDebugAndroidTest
+2026-12-29T18:38:33.2770454Z Starting 3 tests on test(AVD) - 14
+2026-12-29T18:38:34.1769858Z Finished 3 tests on test(AVD) - 14
+2026-12-29T18:38:34.7790577Z > Task :app:connectedDebugAndroidTest
+2026-12-29T18:38:34.7949415Z BUILD SUCCESSFUL in 5m 18s
+2026-12-29T18:38:10.9744680Z > Task :app:dexBuilderDebugAndroidTest
+2026-12-29T18:38:10.9759664Z > Task :app:mergeDebugAndroidTestJavaResource
+2026-12-29T18:38:10.9779186Z > Task :app:mergeProjectDexDebugAndroidTest
+2026-12-29T18:38:11.3744675Z > Task :app:packageDebugAndroidTest
+2026-12-29T18:38:11.3749252Z > Task :app:createDebugAndroidTestApkListingFileRedirect
+2026-12-29T18:38:11.3789079Z > Task :app:mergeProjectDexDebug
+2026-12-29T18:38:16.8743522Z > Task :app:packageDebug
+2026-12-29T18:38:16.8743922Z > Task :app:createDebugApkListingFileRedirect
+2026-12-29T18:38:34.7821893Z 
+2026-12-29T18:38:34.7906157Z [Incubating] Problems report is available at: file:///home/runner/work/YUY-Box/YUY-Box/build/reports/problems/problems-report.html
+2026-12-29T18:38:34.7949076Z 
+2026-12-29T18:38:34.7950074Z 82 actionable tasks: 79 executed, 3 from cache
+2026-12-29T18:38:34.7951375Z Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.7.0/userguide/configuration_cache_enabling.html
+2026-12-29T18:38:35.2240282Z ##[group]Terminate Emulator
+2026-12-29T18:38:35.2523971Z [command]/usr/local/lib/android/sdk/platform-tools/adb -s emulator-5554 emu kill
+2026-12-29T18:38:35.2649801Z OK: killing emulator, bye bye
+2026-12-29T18:38:35.2709063Z OK
+2026-12-29T18:38:35.2749995Z ##[endgroup]
+2026-12-29T18:38:35.2789287Z INFO         | Wait for emulator (pid 5588) 20 seconds to shutdown gracefully before kill;you can set environment variable ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL(in seconds) to change the default value (20 seconds)
+2026-12-29T18:38:35.2819145Z 
+2026-12-29T18:38:35.3050558Z USER_INFO    | Snapshots have been disabled by the user, save request is ignored.
+2026-12-29T18:38:35.3089587Z INFO         | Saving snapshot 'default_boot' took 0 ms
