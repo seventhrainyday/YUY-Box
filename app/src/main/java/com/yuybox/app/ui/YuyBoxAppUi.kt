@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yuybox.app.data.DeepLinkAction
+import com.yuybox.app.data.SettingsIssue
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.R
 import com.yuybox.app.service.ConnectionStatus
@@ -147,6 +148,10 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
     val ui by viewModel.ui.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val appearance = remember(context) { AppearanceState(context) }
+    val appearanceScope = rememberCoroutineScope()
+    val wallpaperPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) appearanceScope.launch { appearance.replacePhoto(uri) }
+    }
     val vpnLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         viewModel.onVpnPermissionResult(result.resultCode == android.app.Activity.RESULT_OK)
     }
@@ -165,10 +170,18 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
     YuyBoxTheme(ui.settings, appearance.palette, appearance.opacity) {
         MatchSystemBarIcons()
         when {
+            ui.settingsUnreadable -> SettingsRecoveryScreen(ui, viewModel)
             !ui.settingsLoaded -> LoadingSplash()
             ui.locked -> LockScreen(ui, viewModel)
-            else -> MainScaffold(ui, viewModel, appearance)
+            else -> SettingsRecoveryBanner(ui) {
+                MainScaffold(
+                    ui, viewModel, appearance,
+                    onChoosePhoto = { wallpaperPicker.launch("image/*") },
+                    onClearPhoto = { appearanceScope.launch { appearance.resetPhoto() } },
+                )
+            }
         }
+        if (ui.settingsUnreadable) return@YuyBoxTheme
         ui.pendingDeepLink?.let { action ->
             DeepLinkConfirmDialog(
                 action = action,
@@ -198,6 +211,49 @@ private fun MatchSystemBarIcons() {
         WindowCompat.getInsetsController(activity.window, view).apply {
             isAppearanceLightStatusBars = lightIconsBackground
             isAppearanceLightNavigationBars = lightIconsBackground
+        }
+    }
+}
+
+@Composable
+private fun SettingsRecoveryScreen(ui: UiState, viewModel: MainViewModel) {
+    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(tr("无法读取本地设置", "Local settings are unreadable"), style = MaterialTheme.typography.headlineSmall)
+            Text(
+                if (SettingsIssue.MALFORMED_JSON in ui.settingsIssues) {
+                    tr("设置格式损坏；原数据未改写，已阻止使用默认设置启动连接。", "The settings format is damaged. Original data was not overwritten, and connections cannot start with defaults.")
+                } else {
+                    tr("设置文件暂不可读；原数据未改写，已阻止使用默认设置启动连接。", "The settings file is inaccessible. Original data was not overwritten, and connections cannot start with defaults.")
+                },
+            )
+            Text(tr("请先解锁设备，再重试读取。若重启后仍失败，请保留应用数据和已有备份，以便恢复；不要先清除数据。", "Unlock the device, then retry. If the error persists after restart, keep the app data and any existing backups for recovery. Do not clear data first."))
+            Button(onClick = viewModel::retrySettingsRead) { Text(tr("重试读取", "Retry reading")) }
+            if (ui.serviceStatus == ConnectionStatus.STARTED || ui.serviceStatus == ConnectionStatus.STARTING) {
+                TextButton(onClick = viewModel::disconnect) { Text(tr("断开连接", "Disconnect")) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsRecoveryBanner(ui: UiState, content: @Composable () -> Unit) {
+    if (ui.settingsIssues.isEmpty()) {
+        content()
+        return
+    }
+    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+        Box(Modifier.weight(1f)) { content() }
+        Surface(color = MaterialTheme.colorScheme.errorContainer) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+                if (SettingsIssue.WEB_DAV_PASSWORD in ui.settingsIssues) {
+                    Text(tr("WebDAV 密码无法解密：请到「备份与同步」重新输入并保存。", "WebDAV password could not be decrypted. Re-enter and save it in Backup & Sync."))
+                }
+                if (SettingsIssue.LAN_PASSWORD in ui.settingsIssues) {
+                    Text(tr("局域网共享密码无法解密：请在设置中重新输入密码，或关闭共享。", "The LAN sharing password could not be decrypted. Re-enter it in Settings or turn off sharing."))
+                }
+                Text(tr("无法解密的密文未被自动覆盖。", "Unreadable password data was not automatically overwritten."))
+            }
         }
     }
 }
@@ -396,7 +452,13 @@ private fun LockScreen(ui: UiState, viewModel: MainViewModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScaffold(ui: UiState, viewModel: MainViewModel, appearance: AppearanceState) {
+private fun MainScaffold(
+    ui: UiState,
+    viewModel: MainViewModel,
+    appearance: AppearanceState,
+    onChoosePhoto: () -> Unit,
+    onClearPhoto: () -> Unit,
+) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -485,6 +547,7 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel, appearance: Appe
         ) {
             Scaffold(
                 containerColor = Color.Transparent,
+                contentColor = scheme.onBackground,
                 topBar = {
                     CenterAlignedTopAppBar(
                         title = {
@@ -522,7 +585,9 @@ private fun MainScaffold(ui: UiState, viewModel: MainViewModel, appearance: Appe
                         AppScreen.CONNECTIONS -> ConnectionsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.LOGS -> LogsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.BACKUP -> BackupScreen(ui, viewModel, Modifier.fillMaxSize())
-                        AppScreen.SETTINGS -> SettingsScreen(ui, viewModel, appearance, hasPhoto, scope, Modifier.fillMaxSize())
+                        AppScreen.SETTINGS -> SettingsScreen(
+                            ui, viewModel, appearance, hasPhoto, onChoosePhoto, onClearPhoto, Modifier.fillMaxSize(),
+                        )
                         AppScreen.CONFIG_PREVIEW -> ConfigPreviewScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.ABOUT -> AboutScreen(ui, viewModel, Modifier.fillMaxSize())
                     }

@@ -916,7 +916,9 @@ class XrayEngineTest {
                 perAppVpnPackages = listOf("com.a"),
             ),
         )
-        assertTrue(disabled.ipv6Addresses.isEmpty())
+        assertEquals(listOf(Cidr("fdfe:dcba:9876::1", 126)), disabled.ipv6Addresses)
+        assertEquals(listOf(Cidr("::", 0)), disabled.ipv6Routes)
+        assertTrue(disabled.ipv6ExcludeRoutes.isEmpty())
         assertEquals(listOf("223.5.5.5"), disabled.dnsServers)
         assertTrue(disabled.addDnsServers)
         assertNull(disabled.perApp)
@@ -933,8 +935,16 @@ class XrayEngineTest {
                 ),
             ),
         )
-        assertTrue(noIpDns.dnsServers.isEmpty())
-        assertFalse(noIpDns.addDnsServers)
+        assertEquals(listOf("192.0.2.53"), noIpDns.dnsServers)
+        assertTrue(noIpDns.addDnsServers)
+        val onlyV6 = DnsSettings(
+            remote = DnsServerConfig(host = "fd00::123"),
+            direct = DnsServerConfig(host = "dns.alidns.com"),
+        )
+        for (mode in listOf(Ipv6Mode.DISABLED, Ipv6Mode.PROXY_ONLY)) {
+            val filtered = buildXrayTunRequest(AppSettings(ipv6Mode = mode, dns = onlyV6))
+            assertEquals(listOf("192.0.2.53"), filtered.dnsServers)
+        }
     }
 
     @Test

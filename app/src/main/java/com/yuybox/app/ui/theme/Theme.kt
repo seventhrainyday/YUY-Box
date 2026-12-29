@@ -3,6 +3,7 @@ package com.yuybox.app.ui.theme
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
@@ -48,7 +49,7 @@ internal val LightColors = lightColorScheme(
     onSecondary = Color(0xFFFFFFFF),
     secondaryContainer = Color(0xFFCFE9DC),
     onSecondaryContainer = Color(0xFF092017),
-    tertiary = Color(0xFF3E6374),
+    tertiary = Color(0xFF294C5B),
     onTertiary = Color(0xFFFFFFFF),
     tertiaryContainer = Color(0xFFC2E8FB),
     onTertiaryContainer = Color(0xFF001F2B),
@@ -60,9 +61,13 @@ internal val LightColors = lightColorScheme(
     onBackground = Color(0xFF171D1A),
     surface = Color(0xFFF5F8F6),
     onSurface = Color(0xFF171D1A),
+    inverseSurface = Color(0xFF28342F),
+    inverseOnSurface = Color(0xFFF2F7F4),
+    inversePrimary = Color(0xFF8CD5B9),
+    surfaceTint = Color(0xFF105B47),
     surfaceVariant = Color(0xFFDBE5DF),
     onSurfaceVariant = Color(0xFF3F4944),
-    outline = Color(0xFF4F5C55),
+    outline = Color(0xFF43524B),
     outlineVariant = Color(0xFFBFC9C3),
     surfaceContainerLowest = Color(0xFFFFFFFF),
     surfaceContainerLow = Color(0xFFEFF3F0),
@@ -93,6 +98,10 @@ internal val DarkColors = darkColorScheme(
     onBackground = Color(0xFFDDE5DF),
     surface = Color(0xFF0D1512),
     onSurface = Color(0xFFDDE5DF),
+    inverseSurface = Color(0xFFE2EBE5),
+    inverseOnSurface = Color(0xFF111A16),
+    inversePrimary = Color(0xFF105B47),
+    surfaceTint = Color(0xFF8CD5B9),
     surfaceVariant = Color(0xFF3F4944),
     onSurfaceVariant = Color(0xFFBFC9C3),
     outline = Color(0xFFA9B5AE),
@@ -146,7 +155,7 @@ internal fun YuyBoxTheme(
     }
     val language = remember(settings.language) { resolveLanguage(settings.language) }
     val glass = remember(dark, opacity) { GlassTokens(opacity, dark) }
-    CompositionLocalProvider(LocalAppLanguage provides language, LocalGlass provides glass) {
+    CompositionLocalProvider(LocalAppLanguage provides language, LocalGlass provides glass, LocalContentColor provides colors.onBackground) {
         MaterialTheme(colorScheme = colors, shapes = YuyShapes, typography = YuyTypography, content = content)
     }
 }

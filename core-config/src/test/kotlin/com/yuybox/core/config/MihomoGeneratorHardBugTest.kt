@@ -136,6 +136,36 @@ class MihomoGeneratorHardBugTest {
     }
 
     @Test
+    fun lanDnsDomainsBypassFakeIpAndUseDirectNameserverPolicy() {
+        val base = EngineFixtures.baseSettings()
+        val settings = base.copy(
+            dns = base.dns.copy(fakeIp = true, finalTarget = DnsTarget.REMOTE),
+        )
+        val yaml = success(request(settings = settings)).content
+        assertTrue("FakeIP filter 必须排除 LAN suffix：\n$yaml", yaml.contains("fake-ip-filter:") && yaml.contains("+.lan") && yaml.contains("+.home.arpa"))
+        for (suffix in listOf("+.lan", "+.local", "+.home.arpa", "+.internal", "+.localhost")) {
+            val index = yaml.indexOf("\"$suffix\":")
+            assertTrue("LAN suffix $suffix 应进入 nameserver-policy：\n$yaml", index >= 0)
+            val block = yaml.substring(index, minOf(yaml.length, index + 120))
+            assertTrue("LAN suffix $suffix 应使用直连 DNS：$block", block.contains("223.5.5.5"))
+        }
+    }
+
+    @Test
+    fun mihomoRemoteProxyResolverKeepsDirectBootstrapAndRemoteTargetSeparate() {
+        val base = EngineFixtures.baseSettings()
+        val settings = base.copy(
+            dns = base.dns.copy(
+                remote = base.dns.remote.copy(host = "remote-dns.example.com"),
+                resolveProxyDomainsVia = DnsTarget.REMOTE,
+            ),
+        )
+        val yaml = success(request(settings = settings)).content
+        assertTrue("remote DNS endpoint 域名应由 default-nameserver 直连 bootstrap：\n$yaml", yaml.contains("default-nameserver:") && yaml.contains("223.5.5.5"))
+        assertTrue("代理节点域名解析应选 REMOTE DNS：\n$yaml", yaml.contains("proxy-server-nameserver:") && yaml.contains("remote-dns.example.com"))
+    }
+
+    @Test
     fun snifferFollowsSniffEnabled() {
         val on = success(request()).content
         assertTrue("sniffEnabled=true 必须生成 sniffer 配置：\n$on", on.contains("sniffer:") && on.contains("override-destination: true"))

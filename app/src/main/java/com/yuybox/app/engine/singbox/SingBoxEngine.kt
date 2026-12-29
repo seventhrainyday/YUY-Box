@@ -20,6 +20,7 @@ import com.yuybox.app.engine.HostInterfaceType
 import com.yuybox.app.engine.HostNetwork
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
+import com.yuybox.app.engine.withIpv6Capture
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
@@ -904,7 +905,7 @@ class SingBoxEngine internal constructor(
             allowBypass = settings.allowBypass,
             metered = false,
             perApp = perApp,
-        )
+        ).withIpv6Capture(settings.ipv6Mode)
         val fd = host.openTun(request)
         when (val fdCheck = SingBoxTunPolicy.validateFd(fd)) {
             is SingBoxTunPolicy.Check.Ok -> Unit

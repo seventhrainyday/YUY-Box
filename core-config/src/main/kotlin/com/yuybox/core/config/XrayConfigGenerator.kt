@@ -2,6 +2,7 @@ package com.yuybox.core.config
 
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.DnsProtocol
+import com.yuybox.core.model.DnsDetour
 import com.yuybox.core.model.DnsRuleType
 import com.yuybox.core.model.DnsServerConfig
 import com.yuybox.core.model.DnsTarget
@@ -715,10 +716,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
 
-        // 节点 detour 检查（E 矩阵已做主要校验，这里保证引用只指向本引擎有效节点）
-        fun detourTarget(profile: ProxyProfile): ProxyProfile? =
-            profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }?.let { profileById[it] }
-
         outbounds += buildJsonObject { put("tag", "direct"); put("protocol", "freedom") }
         outbounds += buildJsonObject { put("tag", "block"); put("protocol", "blackhole") }
         outbounds += buildJsonObject { put("tag", "dns"); put("protocol", "dns"); put("settings", buildJsonObject { }) }
@@ -969,21 +966,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
 
-        // 节点 detour 环检测（EngineValidator 已覆盖主要情况，这里保证生成器不会写出循环 dialerProxy）
-        val detourCycleIds = HashSet<String>()
-        for (profile in profiles) {
-            if (!profile.enabled) continue
-            val seen = LinkedHashSet<String>()
-            var cur: String? = profile.id
-            while (cur != null) {
-                if (!seen.add(cur)) { detourCycleIds += seen; break }
-                val next = profileById[cur]?.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
-                if (next == null) break
-                if (next == cur) { detourCycleIds += cur; break }
-                cur = next
-            }
-        }
-
         // 只写被引用节点的出站：被选中/规则/分组成员/链跳/detour 目标；直连不写代理出站。
         val referencedOutboundIds = LinkedHashSet<String>()
         referencedOutboundIds += hardProfileIds
@@ -996,50 +978,10 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 if (referencedOutboundIds.add(next)) refChanged = true
             }
         }
-        val profileOutbounds = LinkedHashMap<String, JsonObject>()
-        for ((index, profile) in profiles.withIndex()) {
+        val profileOutbounds = HashMap<String, JsonObject>()
+        for (profile in profiles) {
             if (profile.id !in validProfileIds || profile.id !in referencedOutboundIds) continue
-            if (profile.id in detourCycleIds) {
-                val cyclePath = "profiles[$index].detourProfileId"
-                if (profile.id in hardProfileIds) {
-                    if (errors.none { it.code == "DETOUR_CYCLE" && it.path == cyclePath }) {
-                        err("DETOUR_CYCLE", cyclePath, "节点「${profile.name}」的链式代理形成环", "修正或移除该节点的链式代理设置")
-                    }
-                } else {
-                    invalidIds += profile.id
-                    warn("PROFILE_SKIPPED", "profiles[$index]", "节点「${profile.name}」已跳过：链式代理形成环", "修正或移除该节点的链式代理设置")
-                }
-                continue
-            }
-            val detour = detourTarget(profile)
-            var dialer: String? = null
-            if (detour != null) {
-                if (detour.id !in validProfileIds) {
-                    if (profile.id in hardProfileIds) {
-                        err("MISSING_DETOUR", "profiles[$index].detourProfileId", "链式代理目标「${detour.name}」不可用", "修正或移除该节点的链式代理设置")
-                    } else {
-                        invalidIds += profile.id
-                        warn("PROFILE_SKIPPED", "profiles[$index]", "节点「${profile.name}」的链式代理目标不可用，已跳过")
-                    }
-                    continue
-                }
-                dialer = pTag(detour.id)
-                if (profile.type.lowercase() == Protocols.WIREGUARD) {
-                    // 同上：WireGuard 出站无法经 dialerProxy 走 detour，会绕过 detour 目标直连（泄漏）。
-                    if (profile.id in hardProfileIds) {
-                        err(
-                            "UNSUPPORTED_FEATURE",
-                            "profiles[$index].detourProfileId",
-                            "Xray WireGuard 节点「${profile.name}」不支持链式代理 detour（会绕过第一跳直连泄漏）",
-                            "移除该节点的链式代理设置，或改用其他协议节点",
-                        )
-                    } else {
-                        invalidIds += profile.id
-                        warn("PROFILE_SKIPPED", "profiles[$index]", "节点「${profile.name}」已跳过：Xray WireGuard 不支持链式代理 detour（会绕过第一跳）")
-                    }
-                    continue
-                }
-            }
+            val dialer = profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }?.let(::pTag)
             val outbound = buildProfileOutbound(profile, pTag(profile.id), dialer)
             if (outbound != null) {
                 profileOutbounds[profile.id] = outbound
@@ -1329,7 +1271,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                         if ((!settings.sniffEnabled && !fakeIpActive) || (!hasTunInbound && !hasMixedInbound)) {
                             warn("XRAY_RULE_NEVER_MATCH", "$path.value", "没有启用嗅探的 Xray 入站，PROTOCOL 规则无法命中")
                         }
-                        { putJsonArray("protocol") { values.forEach { add(JsonPrimitive(it.lowercase())) } } }
+                        ({ putJsonArray("protocol") { values.forEach { add(JsonPrimitive(it.lowercase())) } } })
                     }
                     RuleType.INBOUND -> {
                         val bad = values.filter { it !in XRAY_INBOUND_TAGS }
@@ -1352,7 +1294,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                             if (absent.isNotEmpty()) {
                                 warn("XRAY_RULE_NEVER_MATCH", "$path.value", "未生成 Xray 入站 ${absent.joinToString()}，这些 INBOUND 值无法命中")
                             }
-                            { putJsonArray("inboundTag") { values.forEach { add(JsonPrimitive(it)) } } }
+                            ({ putJsonArray("inboundTag") { values.forEach { add(JsonPrimitive(it)) } } })
                         }
                     }
                     RuleType.GEOSITE -> {

@@ -106,8 +106,15 @@ object ConnectionManager {
         if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
         if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
         val link = cm.getLinkProperties(network) ?: return false
-        return link.linkAddresses.any { isGlobalIpv6Address(it.address) }
+        // 地址和可用的 IPv6 默认路由必须属于同一个非 VPN 网络。
+        return supportsAutoIpv6(
+            link.linkAddresses.map { it.address },
+            link.routes.any { it.isDefaultRoute && it.destination.address is Inet6Address },
+        )
     }
+
+    internal fun supportsAutoIpv6(addresses: List<InetAddress>, hasIpv6Default: Boolean): Boolean =
+        hasIpv6Default && addresses.any { isGlobalIpv6Address(it) }
 
     /**
      * 是否为可用于 AUTO 判定的全局单播 IPv6 地址：排除回环、链路本地、组播、未指定、站点本地、
@@ -121,14 +128,12 @@ object ConnectionManager {
             return false
         }
         val bytes = address.address
-        // ULA fc00::/7：家用路由器的 fd00:: 与本应用 TUN 自用的 fdfe:... 都不是公网可路由 IPv6。
-        if (bytes.isNotEmpty() && (bytes[0].toInt() and 0xFE) == 0xFC) return false
-        // IPv4-mapped ::ffff:0:0/96 与 IPv4-compatible ::/96 不算全局 IPv6。
-        if (bytes.size == 16 && (0 until 10).all { bytes[it].toInt() == 0 }) {
-            val b10 = bytes[10].toInt() and 0xFF
-            val b11 = bytes[11].toInt() and 0xFF
-            if ((b10 == 0xFF && b11 == 0xFF) || (b10 == 0 && b11 == 0)) return false
-        }
+        // 只认 2000::/3，且排除两个文档前缀（RFC 3849、9637）与基准测试/FakeIP 前缀。
+        fun word(i: Int) = ((bytes[i].toInt() and 255) shl 8) or (bytes[i + 1].toInt() and 255)
+        val first = word(0)
+        if (first !in 0x2000..0x3fff) return false
+        if (first == 0x3fff && word(2) < 0x1000) return false
+        if (first == 0x2001 && (word(2) == 0x0db8 || (word(2) == 2 && word(4) == 0))) return false
         return true
     }
 
@@ -191,7 +196,13 @@ object ConnectionManager {
         skippedRuleIds: Set<String>? = null,
     ): BuildOutcome = withContext(Dispatchers.IO) {
         val effectiveSkippedRuleIds = skippedRuleIds ?: sessionSkippedRuleIds
-        val settings = app.settingsRepository.current()
+        val settings = try {
+            app.settingsRepository.currentState().requireConnectionSettings()
+        } catch (e: com.yuybox.app.data.SettingsUnavailableException) {
+            return@withContext BuildOutcome.Failure(
+                listOf(ConfigMessage("SETTINGS_UNREADABLE", "settings", e.message.orEmpty())),
+            )
+        }
         val selectionId = selectedProfileIdOverride ?: settings.selectedProfileId
         // ALLOWLIST 空列表 ≠ 全部应用：白名单模式下没有选择任何应用会阻断所有 App，必须明确阻止连接。
         VpnTunPolicy.validationError(settings)?.let { message ->

@@ -4,8 +4,6 @@ import com.yuybox.app.ui.icons.YuyIcons
 
 import android.content.Intent
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -71,8 +69,6 @@ import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.ThemeMode
 import com.yuybox.core.model.TunStack
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
@@ -90,8 +86,6 @@ private fun AppearanceSettingsCard(
     viewModel: MainViewModel,
     appearance: AppearanceState,
     hasPhoto: Boolean,
-    changingPhoto: Boolean,
-    photoError: Boolean,
     onChoosePhoto: () -> Unit,
     onClearPhoto: () -> Unit,
 ) {
@@ -150,16 +144,16 @@ private fun AppearanceSettingsCard(
             color = scheme.onSurfaceVariant,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = onChoosePhoto, enabled = !changingPhoto) {
+            OutlinedButton(onClick = onChoosePhoto, enabled = !appearance.changingPhoto) {
                 Text(if (hasPhoto) tr("更换图片", "Replace image") else tr("选择图片", "Choose image"))
             }
-            if (hasPhoto) TextButton(onClick = onClearPhoto, enabled = !changingPhoto) {
+            if (hasPhoto) TextButton(onClick = onClearPhoto, enabled = !appearance.changingPhoto) {
                 Text(tr("恢复默认", "Reset"))
             }
         }
-        if (changingPhoto) {
+        if (appearance.changingPhoto) {
             Text(tr("正在应用背景…", "Applying background…"), style = MaterialTheme.typography.bodySmall)
-        } else if (photoError) {
+        } else if (appearance.photoError) {
             InfoBanner(tr("图片无法读取，已保留当前背景。", "Could not read that image. The current background was kept."), tone = BannerTone.ERROR)
         }
     }
@@ -177,24 +171,10 @@ internal fun SettingsScreen(
     viewModel: MainViewModel,
     appearance: AppearanceState,
     hasPhoto: Boolean,
-    appearanceScope: CoroutineScope,
+    onChoosePhoto: () -> Unit,
+    onClearPhoto: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var changingPhoto by remember { mutableStateOf(false) }
-    var photoError by remember { mutableStateOf(false) }
-    val wallpaperPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null && !changingPhoto) {
-            changingPhoto = true
-            photoError = false
-            appearanceScope.launch {
-                try {
-                    photoError = !appearance.importPhoto(uri)
-                } finally {
-                    changingPhoto = false
-                }
-            }
-        }
-    }
     var mtuText by remember(ui.settings.tunMtu) { mutableStateOf(ui.settings.tunMtu.toString()) }
     var portText by remember(ui.settings.localSocksPort) { mutableStateOf(ui.settings.localSocksPort.toString()) }
     var lanUser by remember(ui.settings.lanUsername) { mutableStateOf(ui.settings.lanUsername) }
@@ -227,21 +207,7 @@ internal fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(key = "appearance") {
-            AppearanceSettingsCard(
-                ui, viewModel, appearance, hasPhoto, changingPhoto, photoError,
-                onChoosePhoto = { wallpaperPicker.launch("image/*") },
-                onClearPhoto = {
-                    changingPhoto = true
-                    photoError = false
-                    appearanceScope.launch {
-                        try {
-                            appearance.clearPhoto()
-                        } finally {
-                            changingPhoto = false
-                        }
-                    }
-                },
-            )
+            AppearanceSettingsCard(ui, viewModel, appearance, hasPhoto, onChoosePhoto, onClearPhoto)
         }
         item(key = "language") {
             SettingsCard(tr("语言", "Language")) {

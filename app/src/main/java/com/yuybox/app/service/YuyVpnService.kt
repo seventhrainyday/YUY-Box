@@ -1781,7 +1781,12 @@ class YuyVpnService : VpnService(), EngineHost {
         // 1.0.16 第十轮：同样取消旧代次的停止失败自动重试，避免重试误停刚接受的新会话。
         stopRetrySlot.cancel()
         val app = application as YuyBoxApp
-        val settings = app.settingsRepository.current()
+        val settings = try {
+            app.settingsRepository.currentState().requireConnectionSettings()
+        } catch (e: com.yuybox.app.data.SettingsUnavailableException) {
+            handleActiveUnavailable(e.message.orEmpty(), restore, requestGeneration)
+            return
+        }
         ServiceState.configureLogs(settings.logMaxLines, ServiceState.thresholdFor(settings.logLevel))
         ServiceState.serviceMode.value = settings.serviceMode
         // 25：routeMode/bypassCn 只在会话成功提交后才更新（见 commitSessionSettings）。
@@ -2278,7 +2283,12 @@ class YuyVpnService : VpnService(), EngineHost {
                 return@withLock
             }
             val app = application as YuyBoxApp
-            val snapshot = app.settingsRepository.current()
+            val snapshot = try {
+                app.settingsRepository.current()
+            } catch (e: com.yuybox.app.data.SettingsUnavailableException) {
+                handleActiveUnavailable(e.message.orEmpty())
+                return@withLock
+            }
             val next = when (snapshot.routeMode) {
                 com.yuybox.core.model.RouteMode.GLOBAL -> com.yuybox.core.model.RouteMode.RULE
                 com.yuybox.core.model.RouteMode.RULE -> com.yuybox.core.model.RouteMode.DIRECT
@@ -2391,7 +2401,12 @@ class YuyVpnService : VpnService(), EngineHost {
                     rejectSessionRequestForUserStop(src, request.generation)
                     return@withLock
                 }
-                val settings = app.settingsRepository.current()
+                val settings = try {
+                    app.settingsRepository.currentState().requireConnectionSettings()
+                } catch (e: com.yuybox.app.data.SettingsUnavailableException) {
+                    handleActiveUnavailable(e.message.orEmpty())
+                    return@withLock
+                }
                 when (val load = activeStore().load()) {
                     is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message)
                     is ActiveLoadResult.Ready -> {
@@ -6576,6 +6591,7 @@ class YuyVpnService : VpnService(), EngineHost {
         if (currentEngine !== engine) {
             throw IllegalStateException("stale engine openTun refused: engine is no longer current")
         }
+        VpnTunPolicy.requireExcludeSupport(Build.VERSION.SDK_INT, request)
         val builder = Builder()
             .setSession(request.sessionName)
             .setMtu(request.mtu.coerceIn(1280, 65535))

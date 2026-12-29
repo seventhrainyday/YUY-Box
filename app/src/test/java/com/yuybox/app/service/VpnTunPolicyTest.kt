@@ -1,6 +1,10 @@
 package com.yuybox.app.service
 
 import com.yuybox.app.engine.PerAppPolicy
+import com.yuybox.app.engine.Cidr
+import com.yuybox.app.engine.TunRequest
+import com.yuybox.app.engine.withIpv6Capture
+import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.app.engine.normalizePerAppPackages
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
@@ -14,6 +18,32 @@ import org.junit.Test
 class VpnTunPolicyTest {
     private val allow = PerAppPolicy(PerAppVpnMode.ALLOWLIST, listOf("com.example.app"))
     private val deny = PerAppPolicy(PerAppVpnMode.DENYLIST, listOf("com.example.app"))
+
+    @Test
+    fun disabledCapturesIpv6EvenIfNativeOptionsSupplyNoV6Address() {
+        val request = TunRequest(
+            dnsServers = listOf("172.19.0.2", "fdfe:dcba:9876::2"),
+            ipv6ExcludeRoutes = listOf(Cidr("fc00::", 7)),
+        ).withIpv6Capture(Ipv6Mode.DISABLED)
+        assertEquals(listOf(Cidr("fdfe:dcba:9876::1", 126)), request.ipv6Addresses)
+        assertEquals(listOf(Cidr("::", 0)), request.ipv6Routes)
+        assertTrue(request.ipv6ExcludeRoutes.isEmpty())
+        assertEquals(listOf("172.19.0.2"), request.dnsServers)
+    }
+
+    @Test
+    fun excludeRouteMustNotBeSilentlyIgnoredOnOldAndroid() {
+        VpnTunPolicy.requireExcludeSupport(32, TunRequest())
+        for (request in listOf(
+            TunRequest(ipv4ExcludeRoutes = listOf(Cidr("10.0.0.0", 8))),
+            TunRequest(ipv6ExcludeRoutes = listOf(Cidr("fe80::", 10))),
+        )) {
+            val failure = runCatching { VpnTunPolicy.requireExcludeSupport(32, request) }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException && failure.message.orEmpty().contains("Android 13"))
+            VpnTunPolicy.requireExcludeSupport(33, request)
+            assertTrue(runCatching { VpnTunPolicy.requireExcludeSupport(33, request.copy(autoRoute = false)) }.isFailure)
+        }
+    }
 
     @Test
     fun xrayDirectNeverRevivesDisabledSelectionsInEitherMode() {

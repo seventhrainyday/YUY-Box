@@ -3,6 +3,8 @@ package com.yuybox.app.engine.mihomo
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
+import com.yuybox.app.engine.mihomoLocalIpv6Exclusions
+import com.yuybox.app.engine.withIpv6Capture
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.ServiceMode
@@ -74,12 +76,8 @@ internal object MihomoSession {
      */
     fun buildTunRequest(settings: AppSettings): TunRequest? {
         if (settings.serviceMode != ServiceMode.VPN) return null
-        val ipv6Enabled = settings.ipv6Mode != Ipv6Mode.DISABLED
-        val dnsServers = ArrayList<String>(2)
-        dnsServers += "172.19.0.2"
-        if (ipv6Enabled) dnsServers += "fdfe:dcba:9876::2"
         val exclude6 = if (settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
-            listOf(Cidr("fc00::", 7), Cidr("fe80::", 10))
+            mihomoLocalIpv6Exclusions
         } else {
             emptyList()
         }
@@ -88,8 +86,8 @@ internal object MihomoSession {
             sessionName = "YUY-Box",
             mtu = settings.tunMtu.coerceIn(1280, 65535),
             ipv4Addresses = listOf(Cidr(DEFAULT_IPV4_ADDRESS, DEFAULT_IPV4_PREFIX)),
-            ipv6Addresses = if (ipv6Enabled) listOf(Cidr(DEFAULT_IPV6_ADDRESS, DEFAULT_IPV6_PREFIX)) else emptyList(),
-            dnsServers = dnsServers,
+            ipv6Addresses = listOf(Cidr(DEFAULT_IPV6_ADDRESS, DEFAULT_IPV6_PREFIX)),
+            dnsServers = listOf("172.19.0.2", "fdfe:dcba:9876::2"),
             addDnsServers = true,
             autoRoute = true,
             ipv4Routes = emptyList(),
@@ -101,6 +99,6 @@ internal object MihomoSession {
             perApp = perApp,
             // Mihomo JNI 当前没有 VpnService.protect 回调：宿主必须排除自身包名，避免出站回环。
             excludeSelf = true,
-        )
+        ).withIpv6Capture(settings.ipv6Mode)
     }
 }

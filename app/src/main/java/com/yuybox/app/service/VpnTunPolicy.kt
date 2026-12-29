@@ -49,6 +49,13 @@ object VpnTunPolicy {
         check(servers.count(add) > 0) { "未能添加任何 VPN DNS 服务器，已中止建立 TUN；请检查 DNS 地址" }
     }
 
+    fun requireExcludeSupport(sdk: Int, request: com.yuybox.app.engine.TunRequest) {
+        if (request.ipv4ExcludeRoutes.isEmpty() && request.ipv6ExcludeRoutes.isEmpty()) return
+        check(sdk >= 33 && request.autoRoute) {
+            "无法应用 VPN 排除路由：excludeRoute 需要 Android 13 及以上并启用自动路由，已中止建立 TUN"
+        }
+    }
+
     /**
      * 分应用设置的连接前校验（纯逻辑，可 JVM 单测）：
      * ALLOWLIST 的空列表不是「全部应用」，而是没有任何应用能进入 VPN（等于断网/误配），

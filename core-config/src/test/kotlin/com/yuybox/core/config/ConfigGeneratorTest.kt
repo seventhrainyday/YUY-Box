@@ -937,6 +937,16 @@ class ConfigGeneratorTest {
     }
 
     @Test
+    fun ipv6DisabledTunExcludesUlaAndAllIpv6Routes() {
+        val settings = baseSettings().copy(ipv6Mode = Ipv6Mode.DISABLED)
+        val root = parse(success(req(profiles = listOf(ss(groupId = null)), settings = settings)))
+        val tun = root["inbounds"]!!.jsonArray.first { it.jsonObject["type"]?.jsonPrimitive?.content == "tun" }.jsonObject
+        val excluded = tun["route_exclude_address"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue("IPv6 关闭时 TUN route exclusion 应含 ::/0：$excluded", "::/0" in excluded)
+        assertTrue("IPv6 关闭时 TUN route exclusion 应含 ULA：$excluded", "fc00::/7" in excluded)
+    }
+
+    @Test
     fun hysteriaV1AndHysteria2BandwidthAndAuth() {
         val hy1 = p("hy1", Protocols.HYSTERIA, fields = mapOf(FieldKeys.PASSWORD to fakePassword, FieldKeys.OBFS to "xplus", FieldKeys.SNI to "hy.example.com"), groupId = null)
         val root = parse(success(req(profiles = listOf(hy1), selected = "hy1")))

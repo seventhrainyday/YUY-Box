@@ -2516,6 +2516,11 @@ private class Generator(private val request: ConfigRequest) {
                     exclude += "fc00::/7"
                     exclude += "fe80::/10"
                 }
+                // IPv6 DISABLED 时将全部 IPv6 与 ULA 从 TUN 路由排除，避免系统/TUN 层仍接管这些流量。
+                if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
+                    exclude += "::/0"
+                    exclude += "fc00::/7"
+                }
                 // FakeIP IPv6 段 fc00::/18 不能从 TUN 排除（否则域名分流失效）。
                 // 仅代理模式原本排除 fc00::/7；开启 FakeIP 时在排除列表里「挖掉」fc00::/18，
                 // 改为排除 fc00::/7 中除 fc00::/18 以外的其余前缀（下方补集），保证 FakeIP 走 TUN。

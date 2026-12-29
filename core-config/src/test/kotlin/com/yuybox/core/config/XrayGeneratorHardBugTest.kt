@@ -62,6 +62,12 @@ class XrayGeneratorHardBugTest {
     private fun outbounds(root: JsonObject): Map<String, JsonObject> =
         root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
 
+    private fun wireGuard(id: String = "wg", extra: Map<String, String> = emptyMap()) = EngineFixtures.profile(
+        id = id, type = Protocols.WIREGUARD, port = 51820,
+        fields = mapOf(FieldKeys.PRIVATE_KEY to "private-key-placeholder", FieldKeys.PEER_PUBLIC_KEY to "peer-key-placeholder",
+            FieldKeys.LOCAL_ADDRESS to "10.0.0.2/32") + extra,
+    )
+
     @Test
     fun protocolRuleWritesProtocolArrayInsteadOfNetwork() {
         val request = EngineFixtures.request(
@@ -361,10 +367,17 @@ class XrayGeneratorHardBugTest {
     }
 
     @Test
-    fun directModeWithoutReferencesKeepsAllProfilesForBackwardCompatibility() {
+    fun directModeNeverEmitsProxyProfilesOrProbeGroups() {
         val base = EngineFixtures.baseSettings(RouteMode.DIRECT)
-        val result = success(EngineFixtures.request(profiles = listOf(vless), selected = null, settings = base))
-        assertTrue("直连模式无引用时应保留既有全量出站行为：${result.profileTags}", result.profileTags.containsKey(vless.id))
+        val group = ProxyGroup(id = "ut", name = "auto", type = GroupType.URL_TEST)
+        val result = success(EngineFixtures.request(profiles = listOf(vless.copy(groupId = group.id)), groups = listOf(group), selected = vless.id, settings = base))
+        val json = root(result)
+        assertTrue(result.profileTags.isEmpty())
+        assertTrue(result.groupTags.isEmpty())
+        assertEquals(setOf("direct", "block", "dns"), outbounds(json).keys)
+        assertNull(json["observatory"])
+        assertNull(json["routing"]!!.jsonObject["balancers"])
+        assertEquals("direct", result.finalTag)
     }
 
     @Test
@@ -387,10 +400,145 @@ class XrayGeneratorHardBugTest {
         val root = root(result)
         val balancer = root["routing"]!!.jsonObject["balancers"]!!.jsonArray[0].jsonObject
         assertEquals("leastPing", balancer["strategy"]!!.jsonObject["type"]!!.jsonPrimitive.content)
-        assertTrue("balancer 必须写 fallbackTag", balancer["fallbackTag"] != null)
+        assertEquals(result.profileTags.getValue(a.id), balancer["fallbackTag"]!!.jsonPrimitive.content)
         val observatory = root["observatory"]!!.jsonObject
         assertEquals("https://example.com/check", observatory["probeURL"]!!.jsonPrimitive.content)
         assertEquals("120s", observatory["probeInterval"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun balancerProbesOnlyReferencedMembersAndPrefersSelectedGroupParameters() {
+        val chosen = ProxyGroup(id = "chosen", name = "chosen", type = GroupType.URL_TEST,
+            testUrl = "https://selected.example/check", testIntervalSeconds = 61)
+        val ruleGroup = chosen.copy(id = "rule", testUrl = "https://rule.example/check", testIntervalSeconds = 127)
+        val unused = chosen.copy(id = "unused")
+        val a = vless.copy(id = "a1", groupId = chosen.id)
+        val lookalike = vless.copy(id = "a12", groupId = unused.id)
+        val b = vless.copy(id = "b1", groupId = ruleGroup.id)
+        val rs = listOf(
+            EngineFixtures.rule("group", RuleType.DOMAIN, "grp.example", OutboundRefs.group(ruleGroup.id)),
+            EngineFixtures.rule("node", RuleType.DOMAIN, "node.example", OutboundRefs.profile(lookalike.id)),
+        )
+        val gen = success(EngineFixtures.request(profiles = listOf(a, b, lookalike), groups = listOf(ruleGroup, unused, chosen), rules = rs, selected = chosen.id))
+        val json = root(gen)
+        val actual = outbounds(json).keys
+        val observatory = json["observatory"]!!.jsonObject
+        assertEquals("https://selected.example/check", observatory["probeURL"]!!.jsonPrimitive.content)
+        assertEquals("61s", observatory["probeInterval"]!!.jsonPrimitive.content)
+        val probes = observatory["subjectSelector"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertEquals(listOf("p_a1$", "p_b1$"), probes)
+        assertEquals(setOf("p_a1$", "p_b1$"), actual.filter { tag -> probes.any { tag.startsWith(it) } }.toSet())
+        assertFalse(unused.id in gen.groupTags)
+        assertTrue(gen.profileTags.getValue(lookalike.id) in actual)
+        val balancers = json["routing"]!!.jsonObject["balancers"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(listOf("g_chosen", "g_rule"), balancers.map { it["tag"]!!.jsonPrimitive.content })
+        for (balancer in balancers) {
+            val selectors = balancer["selector"]!!.jsonArray.map { it.jsonPrimitive.content }
+            assertEquals(setOf(balancer["fallbackTag"]!!.jsonPrimitive.content), actual.filter { tag -> selectors.any { tag.startsWith(it) } }.toSet())
+        }
+    }
+
+    @Test
+    fun detourRejectionPropagatesFromWireGuardHopToSelectedNode() {
+        val target = vless.copy(id = "target")
+        val mid = wireGuard("middle").copy(detourProfileId = target.id)
+        val selected = vless.copy(detourProfileId = mid.id)
+        val errors = failure(EngineFixtures.request(profiles = listOf(selected, mid, target), selected = selected.id)).errors
+        assertTrue(errors.any { it.code == "UNSUPPORTED_FEATURE" && it.path == "profiles[1].detourProfileId" })
+        assertTrue(errors.any { it.code == "MISSING_DETOUR" && it.path == "profiles[0].detourProfileId" })
+        val valid = success(EngineFixtures.request(profiles = listOf(selected, mid.copy(detourProfileId = null), target), selected = selected.id))
+        val outs = outbounds(root(valid))
+        val proxy = outs.getValue(valid.profileTags.getValue(selected.id))["streamSettings"]!!.jsonObject["sockopt"]!!.jsonObject
+        assertEquals(valid.profileTags.getValue(mid.id), proxy["dialerProxy"]!!.jsonPrimitive.content)
+        assertTrue(proxy["dialerProxy"]!!.jsonPrimitive.content in outs)
+    }
+
+    @Test
+    fun wireGuardPreservesCustomIpRangesAndValidatesReserved() {
+        val wg = wireGuard(extra = mapOf("allowedIPs" to "10.0.1.7, fdff::/64", FieldKeys.RESERVED to "1,2,255"))
+        fun config(p: com.yuybox.core.model.ProxyProfile, mode: Ipv6Mode) = EngineFixtures.request(
+            profiles = listOf(p), selected = p.id, settings = EngineFixtures.baseSettings().copy(ipv6Mode = mode))
+        fun settings(mode: Ipv6Mode) = outbounds(root(success(config(wg, mode)))).getValue("p_wg")["settings"]!!.jsonObject
+        fun allowed(mode: Ipv6Mode) = settings(mode)["peers"]!!.jsonArray.single().jsonObject["allowedIPs"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertEquals(listOf("10.0.1.7/32", "fdff::/64"), allowed(Ipv6Mode.ENABLED))
+        assertEquals(listOf("10.0.1.7/32"), allowed(Ipv6Mode.DISABLED))
+        assertEquals("AQL/", settings(Ipv6Mode.ENABLED)["reserved"]!!.jsonPrimitive.content)
+        for ((field, value) in listOf("allowedIPs" to "10.0.0.0/44", FieldKeys.RESERVED to "1,,2,3")) {
+            val bad = wg.copy(fields = wg.fields + (field to value))
+            assertTrue(failure(config(bad, Ipv6Mode.ENABLED)).errors.any { it.path == "profiles[0].fields.$field" })
+        }
+    }
+
+    @Test
+    fun realityRequiresExplicitEnableAndRejectsInapplicableProtocols() {
+        val leftover = vless.copy(fields = vless.fields + (FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY))
+        val stream = outbounds(root(success(EngineFixtures.request(profiles = listOf(leftover), selected = leftover.id))))
+            .getValue("p_nodevless")["streamSettings"]!!.jsonObject
+        assertEquals("tls", stream["security"]!!.jsonPrimitive.content)
+        assertNull(stream["realitySettings"])
+        val explicit = mapOf(FieldKeys.SECURITY to " Reality ", FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY)
+        val invalid = listOf(
+            wireGuard(extra = explicit),
+            EngineFixtures.profile(id = "ss", type = Protocols.SHADOWSOCKS, port = 443,
+                fields = explicit + mapOf(FieldKeys.METHOD to "aes-128-gcm", FieldKeys.PASSWORD to EngineFixtures.FAKE_PASSWORD)),
+            EngineFixtures.profile(id = "socks", type = Protocols.SOCKS, port = 1080, fields = explicit),
+            EngineFixtures.profile(id = "http", type = Protocols.HTTP, port = 8080, fields = explicit),
+        )
+        for (node in invalid) {
+            val errors = failure(EngineFixtures.request(profiles = listOf(node), selected = node.id)).errors
+            assertTrue("${node.type}: $errors", errors.any { it.path == "profiles[0].fields.reality" })
+        }
+    }
+
+    @Test
+    fun portRangesWildcardsAndNonmatchingRulesUseXraySemantics() {
+        val base = EngineFixtures.baseSettings()
+        val settings = base.copy(localMixedEnabled = false, sniffEnabled = false, dns = base.dns.copy(fakeIp = false))
+        val rs = listOf(
+            EngineFixtures.rule("port", RuleType.PORT, "443, 8000 : 9000", OutboundRefs.DIRECT),
+            EngineFixtures.rule("domain", RuleType.DOMAIN, "*.Example.COM", OutboundRefs.DIRECT),
+            EngineFixtures.rule("proto", RuleType.PROTOCOL, "tls", OutboundRefs.DIRECT),
+            EngineFixtures.rule("in", RuleType.INBOUND, "mixed-in", OutboundRefs.DIRECT),
+        )
+        val gen = success(EngineFixtures.request(profiles = listOf(vless), selected = vless.id, settings = settings, rules = rs))
+        val route = rules(root(gen))
+        assertTrue(route.any { it["port"]?.jsonPrimitive?.content == "443,8000-9000" })
+        val domain = route.flatMap { it["domain"]?.jsonArray.orEmpty() }.map { it.jsonPrimitive.content }
+        val wildcard = Regex(domain.single { it.startsWith("regexp:") }.removePrefix("regexp:"))
+        assertTrue(wildcard.matches("www.example.com"))
+        assertFalse(wildcard.matches("example.com"))
+        assertFalse(wildcard.matches("www.example.com.evil"))
+        assertEquals(setOf("rules[2].value", "rules[3].value"), gen.warnings.filter { it.code == "XRAY_RULE_NEVER_MATCH" }.map { it.path }.toSet())
+    }
+
+    @Test
+    fun explicitTrojanNoneAndHy2TlsOffDoNotSilentlyEnableTls() {
+        val trojan = EngineFixtures.profile(id = "trojan", type = Protocols.TROJAN, port = 443,
+            fields = mapOf(FieldKeys.PASSWORD to EngineFixtures.FAKE_PASSWORD, FieldKeys.SECURITY to "none",
+                FieldKeys.EXTRA_HEADERS to "X-Test: one", FieldKeys.PACKET_ENCODING to "xudp"))
+        val gen = success(EngineFixtures.request(profiles = listOf(trojan), selected = trojan.id))
+        assertNull(outbounds(root(gen)).getValue("p_trojan")["streamSettings"])
+        val warnings = gen.warnings.filter { it.code == EngineCapabilities.CODE_PARTIAL_FEATURE }.map { it.path }
+        assertTrue("profiles[0].fields.extraHeaders" in warnings)
+        assertTrue("profiles[0].fields.packetEncoding" in warnings)
+        val hy2 = EngineFixtures.profile(id = "hy2", type = Protocols.HYSTERIA2, port = 443,
+            fields = mapOf(FieldKeys.PASSWORD to EngineFixtures.FAKE_PASSWORD, FieldKeys.TLS to "false"))
+        assertTrue(failure(EngineFixtures.request(profiles = listOf(hy2), selected = hy2.id)).errors.any { it.path == "profiles[0].fields.tls" })
+    }
+
+    @Test
+    fun normalizedBalancerAndChainTagCollisionsFailGeneration() {
+        fun run(type: GroupType) {
+            val a = vless.copy(id = "a", groupId = if (type == GroupType.URL_TEST) "x-y" else null)
+            val b = vless.copy(id = "b", groupId = if (type == GroupType.URL_TEST) "xy" else null)
+            val g1 = ProxyGroup(id = "x-y", name = "g1", type = type, members = if (type == GroupType.CHAIN) listOf(a.id, b.id) else emptyList())
+            val g2 = g1.copy(id = "xy", name = "g2")
+            val rs = listOf(EngineFixtures.rule("r", RuleType.DOMAIN, "grp.example", OutboundRefs.group(g2.id)))
+            val errors = failure(EngineFixtures.request(profiles = listOf(a, b), groups = listOf(g1, g2), selected = g1.id, rules = rs)).errors
+            assertTrue("$type: $errors", errors.any { it.code == "DUPLICATE_TAG" && it.path.startsWith("groups[1]") })
+        }
+        run(GroupType.URL_TEST)
+        run(GroupType.CHAIN)
     }
 
     @Test

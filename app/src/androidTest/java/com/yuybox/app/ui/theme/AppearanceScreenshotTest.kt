@@ -1,0 +1,95 @@
+package com.yuybox.app.ui.theme
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import androidx.test.platform.app.InstrumentationRegistry
+import com.yuybox.app.ui.components.BannerTone
+import com.yuybox.app.ui.components.InfoBanner
+import com.yuybox.app.ui.components.LatencyBadge
+import com.yuybox.app.ui.components.YuyCard
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.ThemeMode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import java.io.File
+
+/** Deterministic component captures; release screenshots of real screens remain a separate check. */
+@OptIn(ExperimentalTestApi::class)
+class AppearanceScreenshotTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun captureFivePresetsInLightAndDarkAndPreserveCardAction() {
+        val palette = mutableStateOf(AppearancePalette.JADE)
+        val mode = mutableStateOf(ThemeMode.LIGHT)
+        val opacity = mutableStateOf(DEFAULT_GLASS_OPACITY)
+        var clicks = 0
+        compose.setContent {
+            YuyBoxTheme(AppSettings(themeMode = mode.value, dynamicColor = false), palette.value, opacity.value) {
+                val scheme = MaterialTheme.colorScheme
+                val glass = LocalGlass.current
+                val syntheticBackdrop = Brush.horizontalGradient(listOf(Color.Black, Color.White, Color.Cyan))
+                Box(Modifier.width(300.dp).testTag("appearance-fixture").background(syntheticBackdrop)) {
+                    Column(
+                        Modifier.fillMaxWidth().background(glass.photoScrim(scheme)).padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Appearance specimen", color = scheme.onBackground)
+                        YuyCard(Modifier.fillMaxWidth(), onClick = { clicks++ }, contentPadding = PaddingValues(12.dp)) {
+                            Text("Node A")
+                            Text("Profile details", color = scheme.onSurfaceVariant)
+                            LatencyBadge(125)
+                        }
+                        YuyCard(Modifier.fillMaxWidth(), selected = true) { Text("Active node") }
+                        InfoBanner("Connection warning", tone = BannerTone.WARN)
+                    }
+                }
+            }
+        }
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val folder = File(context.getExternalFilesDir(null) ?: context.filesDir, "appearance-screenshots")
+        assertTrue(folder.isDirectory || folder.mkdirs())
+        fun capture(name: String) {
+            val png = compose.onNodeWithTag("appearance-fixture").captureToImage().asAndroidBitmap()
+            File(folder, "$name.png").outputStream().use { assertTrue(png.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        }
+        for (preset in AppearancePalette.entries) {
+            for (theme in listOf(ThemeMode.LIGHT, ThemeMode.DARK)) {
+                compose.runOnIdle { palette.value = preset; mode.value = theme }
+                compose.onNodeWithText("Active node").assertIsDisplayed()
+                capture("${preset.wire}-${theme.name.lowercase()}")
+            }
+        }
+        for (endpoint in listOf(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY)) {
+            compose.runOnIdle { opacity.value = endpoint }
+            capture("rose-dark-opacity-$endpoint")
+        }
+        compose.onNodeWithText("Node A").performClick()
+        compose.runOnIdle { assertEquals(1, clicks) }
+    }
+}

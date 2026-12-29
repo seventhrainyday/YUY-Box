@@ -36,7 +36,6 @@ internal class AppearanceState(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("yuybox_appearance", Context.MODE_PRIVATE)
     private val photo = AtomicFile(File(app.noBackupFilesDir, "appearance-background.jpg"))
-    private val photoEdit = Mutex()
 
     var palette by mutableStateOf(AppearancePalette.fromWire(prefs.getString("palette", null)))
         private set
@@ -45,6 +44,10 @@ internal class AppearanceState(context: Context) {
     private var previewOpacity by mutableStateOf<Int?>(null)
     val opacity: Int get() = previewOpacity ?: committedOpacity
     var photoVersion by mutableIntStateOf(0)
+        private set
+    var changingPhoto by mutableStateOf(false)
+        private set
+    var photoError by mutableStateOf(false)
         private set
 
     fun selectPalette(value: AppearancePalette) {
@@ -79,7 +82,28 @@ internal class AppearanceState(context: Context) {
         }
     }
 
-    suspend fun importPhoto(uri: Uri): Boolean = photoEdit.withLock {
+    suspend fun replacePhoto(uri: Uri) = changePhoto { importPhoto(uri) }
+
+    suspend fun resetPhoto() = changePhoto {
+        photoEdit.withLock {
+            withContext(Dispatchers.IO) { photo.delete() }
+            photoVersion++
+        }
+        true
+    }
+
+    private suspend fun changePhoto(change: suspend () -> Boolean) {
+        if (changingPhoto) return
+        changingPhoto = true
+        photoError = false
+        try {
+            photoError = !change()
+        } finally {
+            changingPhoto = false
+        }
+    }
+
+    private suspend fun importPhoto(uri: Uri): Boolean = photoEdit.withLock {
         val written = withContext(Dispatchers.IO) {
             try {
                 val bitmap = decode(uri) ?: return@withContext false
@@ -108,11 +132,6 @@ internal class AppearanceState(context: Context) {
         written
     }
 
-    suspend fun clearPhoto() = photoEdit.withLock {
-        withContext(Dispatchers.IO) { photo.delete() }
-        photoVersion++
-    }
-
     private fun decode(uri: Uri): Bitmap? {
         val resolver = app.contentResolver
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -136,6 +155,7 @@ internal class AppearanceState(context: Context) {
 
     private companion object {
         const val PHOTO_EDGE_LIMIT = 2048
+        val photoEdit = Mutex()
     }
 }
 

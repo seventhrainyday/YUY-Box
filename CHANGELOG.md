@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.0.18（开发分支）
+
+> 1.0.16 因启动崩溃已撤回，请使用 1.0.17。1.0.18 的验收结果以最终提交的独立证据为准。
+
 ## 1.0.17 (2026-12-30，热修)
 
 - **修复真机启动崩溃**：`ConfigRedactor.AUTH_INLINE_REGEX` 的 `\{[^}\r\n]*}` 被 Android ICU 拒绝（`PatternSyntaxException near index 77`），改为 `[{][^{}\r\n]*[}]`；脱敏语义不变，原有脱敏单测全过。
@@ -8,7 +12,9 @@
 - **设备等价验证**：新增 Android instrumented `RegexIcuCompatibilityTest`（全部生产模式编译 + ConfigRedactor + Application 启动冒烟）及 CI `instrumented` job（API 34 x86_64 emulator），run 52586223748 实测 3/3 通过。
 - **版本/验证**：1.0.17 / 10017；干净 clone 单测 1294（105/323 含 1 skip/50/816）、lintDebug 通过、BUILD SUCCESSFUL 16m24s（140 tasks，含 androidTest APK）、官方解析 13/1、Go ok 0.159s；签名三 ABI arm64 57,167,525 `ac5f449f…` / armv7 57,993,795 `96432c54…` / x86_64 61,145,566 `9af1af34…`，apksigner v2，证书 64181674…。真机与覆盖安装待用户验收。
 
-## 1.0.16 (2026-12-29；验证完成，待合并 main / 待打 tag v1.0.16)
+## 1.0.16 (2026-12-29；已撤回)
+
+> 1.0.16 因启动崩溃已撤回，请使用 1.0.17。Release 页面与 APK 已移除，保留源码标签。
 
 > 状态：**验证完成（HEAD 2f29fb4，1292 单测），已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674）**；分线 A–H、J/K 两轮、M/N/O/P/Q 五轮、R 轮、S 轮、T 轮、U 轮、V 轮、W 轮、Y 轮（修正轮）明细见 `docs/1.0.16-audit-notes.md`（§R/§S/§T/§U/§V/§W/§Y）。真机待用户验收（ACCEPTANCE 3.18），无真机通过证据。旧证据（已作废，仅留档不引用）：`superseded-7a73a8c-*`（`7a73a8c` / 1274 单测 / `15m 32s`）、`superseded-0522f6f-*`（`0522f6f` / 1142 单测 / `1h 4m 14s`）、`superseded-8a59c36-*`（`8a59c36` / 1068 单测 / `14m 8s`）、`superseded-fdb7ae9-*`（`fdb7ae9` / 1012 单测 / `1h 1m 36s`）。
 

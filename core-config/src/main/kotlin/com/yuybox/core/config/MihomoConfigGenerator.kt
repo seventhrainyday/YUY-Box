@@ -1175,7 +1175,11 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             if (directList.isNotEmpty()) {
                 for (suffix in DnsServerRules.LAN_DOMAIN_SUFFIXES) {
                     val key = "+.$suffix"
-                    if (!policy.containsKey(key)) policy[key] = directList
+                    // LAN 解析不允许被用户的同名 policy 改为 remote，避免把局域网 DNS 查询送出网络。
+                    if (policy[key] != null && policy[key] != directList) {
+                        warn("DNS_LAN_POLICY_FORCED_DIRECT", "settings.dns.rules", "局域网后缀 $suffix 强制使用直连 DNS，覆盖冲突的用户 nameserver-policy")
+                    }
+                    policy[key] = directList
                 }
                 put("nameserver-policy", policy)
             }

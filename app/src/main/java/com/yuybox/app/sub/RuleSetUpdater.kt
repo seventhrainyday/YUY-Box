@@ -33,6 +33,7 @@ class RuleSetUpdater(
         .readTimeout(30, TimeUnit.SECONDS)
         .callTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(false)
         .build(),
     /** Allows tests to exercise validation without depending on the upstream network. */
     private val validateSrs: (ByteArray) -> Boolean = ::isValidSrs,
@@ -49,7 +50,7 @@ class RuleSetUpdater(
     /** 已成功缓存（存在且非空）的规则集 tag 集合，传给 ConfigGenerator.availableRuleSets。 */
     fun cachedTags(): Set<String> {
         val files = directory.listFiles() ?: return emptySet()
-        return files.filter { it.isFile && it.name.endsWith(".srs") && it.length() > 0L &&
+        return files.filter { it.isFile && it.name.endsWith(".srs") && it.length() in 1L..MAX_RULESET_BYTES &&
             runCatching { validateSrs(Files.readAllBytes(it.toPath())) }.getOrDefault(false) }
             .map { it.name.removeSuffix(".srs") }
             .toSet()
@@ -111,7 +112,11 @@ class RuleSetUpdater(
                     Log.w(TAG, LogRedactor.redact("ruleset ${definition.tag} HTTP ${response.code}"))
                     return DownloadResult(false, false)
                 }
-                val bytes = (response.body?.bytes() ?: ByteArray(0))
+                val body = response.body ?: return DownloadResult(false, false)
+                if (body.contentLength() > MAX_RULESET_BYTES || body.source().request(MAX_RULESET_BYTES + 1)) {
+                    return DownloadResult(false, false)
+                }
+                val bytes = body.bytes()
                 if (bytes.isEmpty()) {
                     return DownloadResult(false, false)
                 }
@@ -123,7 +128,7 @@ class RuleSetUpdater(
                     Log.w(TAG, LogRedactor.redact("ruleset ${definition.tag} invalid SRS format"))
                     return DownloadResult(false, false)
                 }
-                val oldHash = if (target.isFile) runCatching { sha256(Files.readAllBytes(target.toPath())) }.getOrNull() else null
+                val oldHash = if (target.isFile && target.length() <= MAX_RULESET_BYTES) runCatching { sha256(Files.readAllBytes(target.toPath())) }.getOrNull() else null
                 val newHash = sha256(bytes)
                 if (oldHash == newHash) return DownloadResult(true, false)
                 FileOutputStream(tmp).use { output ->
@@ -175,10 +180,38 @@ class RuleSetUpdater(
         private const val MAX_RULESET_BYTES = 32L * 1024 * 1024
         private val fileLocks = ConcurrentHashMap<String, Any>()
 
-        /** Binary sing-box rule-set container: SRS magic plus supported format version. */
-        internal fun isValidSrs(bytes: ByteArray): Boolean =
-            bytes.size >= 5 && bytes[0] == 'S'.code.toByte() && bytes[1] == 'R'.code.toByte() &&
-                bytes[2] == 'S'.code.toByte() && bytes[3].toInt() == 1
+        /** sing-box 1.14.11 common/srs: magic, version, zlib stream with uvarint count. */
+        internal fun isValidSrs(bytes: ByteArray): Boolean {
+            if (bytes.size < 12 || bytes.size > MAX_RULESET_BYTES || bytes[0].toInt() != 83 ||
+                bytes[1].toInt() != 82 || bytes[2].toInt() != 83 || bytes[3].toInt() !in 1..5) return false
+            val z = java.util.zip.Inflater()
+            return try {
+                z.setInput(bytes, 4, bytes.size - 4)
+                val buffer = ByteArray(8192)
+                var count = 0L
+                var header = 0
+                var complete = false
+                var total = 0L
+                while (!z.finished()) {
+                    val size = z.inflate(buffer)
+                    if (size == 0 && !z.finished()) return false
+                    total += size
+                    if (total > 128L * 1024 * 1024) return false
+                    for (i in 0 until size) {
+                        if (complete) break
+                        if (header >= 4) return false
+                        val b = buffer[i].toInt() and 255
+                        count = count or ((b and 127).toLong() shl (7 * header++))
+                        complete = b < 128
+                    }
+                }
+                z.remaining == 0 && complete && count > 0 && total - header >= 3 * count
+            } catch (_: java.util.zip.DataFormatException) {
+                false
+            } finally {
+                z.end()
+            }
+        }
 
         private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
             .digest(bytes).joinToString("") { "%02x".format(it) }

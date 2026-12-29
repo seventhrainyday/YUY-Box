@@ -221,6 +221,18 @@ class DnsFakeIpIpv6ConsistencyTest {
         assertNull(remote["finalQuery"])
     }
 
+    @Test
+    fun xrayFinalRemotePreventsDirectFallback() {
+        val base = EngineFixtures.baseSettings()
+        val remoteFinal = base.copy(dns = base.dns.copy(finalTarget = DnsTarget.REMOTE))
+        val servers = json(success(request(remoteFinal), KernelEngine.XRAY).content)["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
+        val remote = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-remote" }
+        val direct = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-direct" }
+        assertEquals("REMOTE final 应由远程 DNS 兜底", "true", remote["finalQuery"]!!.jsonPrimitive.content)
+        assertEquals("REMOTE final 下 direct DNS 不得 fallback", "true", direct["skipFallback"]!!.jsonPrimitive.content)
+        assertNull(direct["finalQuery"])
+    }
+
     // ------------------------------------------------------------------ 19 bypassCn DNS / LAN / FakeIP IP 规则
 
     @Test

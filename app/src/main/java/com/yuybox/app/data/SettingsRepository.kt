@@ -26,12 +26,14 @@ import java.io.IOException
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "yuybox_settings")
 
 /** 设置仓库：整份 [AppSettings] 以 JSON 存在 DataStore；口令类字段落盘前用 [SecretCipher] 加密。 */
-class SettingsRepository(
-    private val context: Context,
-    private val cipher: SecretCipher,
+class SettingsRepository internal constructor(
+    private val dataStore: DataStore<Preferences>,
+    private val codec: SettingsCodec,
 ) {
+    constructor(context: Context, cipher: SecretCipher) :
+        this(context.settingsDataStore, SettingsCodec(cipher::decrypt, cipher::encrypt))
+
     private val key = stringPreferencesKey(KEY_SETTINGS)
-    private val codec = SettingsCodec(cipher::decrypt, cipher::encrypt)
     private val readAttempt = MutableStateFlow(0L)
 
     private fun report(state: SettingsReadState): SettingsReadState {
@@ -43,7 +45,7 @@ class SettingsRepository(
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val readState: Flow<SettingsReadState> = readAttempt.flatMapLatest {
-        context.settingsDataStore.data.map { prefs -> codec.read(prefs[key]) }.catch { e ->
+        dataStore.data.map { prefs -> codec.read(prefs[key]) }.catch { e ->
             if (e is IOException || e is CorruptionException) emit(SettingsReadState(null, setOf(SettingsIssue.STORAGE)))
             else throw e
         }
@@ -69,7 +71,7 @@ class SettingsRepository(
         withContext(Dispatchers.IO) {
             var edit: SettingsCodec.Edit? = null
             try {
-                context.settingsDataStore.edit { prefs ->
+                dataStore.edit { prefs ->
                     val result = codec.edit(prefs[key], transform)
                     edit = result
                     result.replacement?.let { prefs[key] = it }
@@ -77,6 +79,9 @@ class SettingsRepository(
             } catch (e: SettingsUnavailableException) {
                 retryRead()
                 throw e
+            } catch (e: CorruptionException) {
+                retryRead()
+                throw SettingsUnavailableException(SettingsIssue.STORAGE)
             } catch (e: IOException) {
                 retryRead()
                 throw SettingsUnavailableException(SettingsIssue.STORAGE)

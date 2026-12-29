@@ -212,8 +212,8 @@ object RestoreHandoffPolicy {
     }
 
     /**
-     * 1.0.16 第十三轮：跳板/服务 TTL 超时兜底终局。
-     * 已有终局（started/failed）时返回 null，绝不覆盖；否则返回 failed(reason)。
+     * 服务执行期超时兜底终局。调用方必须与 token 归属和锁内状态迁移校验组合使用；
+     * 只有同轮真实 started 才能纠正 failed，迟到的请求/starting 不得洗白失败。
      */
     fun timeoutTerminalIfNotTerminal(status: String?, reason: String): String? =
         if (isTerminalStatus(status)) null else failedStatus(reason)
@@ -234,11 +234,7 @@ object RestoreHandoffPolicy {
         }
     }
 
-    /**
-     * 1.0.16 第十四轮：写 failed 终局的判定（与 [canUpdateRestoreStatus] 同一规则）。
-     * onlyIfNotAcked=true 时仅允许覆盖 null/requested（服务尚未 ack）；starting 已被服务接管，
-     * 等待 ack 超时不得把它写成 failed。
-     */
+    /** failed 写入必须仍属于当前轮；onlyIfNotAcked 限定只能在 null/requested 时写入。 */
     fun canWriteFailedTerminal(
         currentStatus: String?,
         terminalStatus: String,

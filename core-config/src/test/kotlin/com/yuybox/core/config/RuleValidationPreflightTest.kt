@@ -83,7 +83,7 @@ class RuleValidationPreflightTest {
         val req = request(listOf(profile("a")), rules = listOf(pkgRule), selected = "a")
         val xr = EngineCapabilities.validate(req, KernelEngine.XRAY)
         assertTrue("direct 出站的 PACKAGE 不应报错：$xr", EngineCapabilities.errorsOf(xr).isEmpty())
-        assertTrue(xr.any { it.code == "XRAY_APP_RULE_TO_VPN" && it.path == "rules[0].type" })
+        assertTrue(xr.any { it.code == "XRAY_APP_RULE_TO_VPN" && it.path == "rules[0].type" && it.message.contains("不保留规则顺序") })
         // 翻译结果：包名进入 VpnService disallowed 名单
         val translated = XrayAppRuleTranslation.translate(listOf(pkgRule))
         assertEquals(listOf("com.example.app"), translated.disallowedPackages)

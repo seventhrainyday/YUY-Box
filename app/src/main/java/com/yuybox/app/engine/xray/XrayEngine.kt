@@ -18,6 +18,7 @@ import com.yuybox.app.engine.tunFingerprint
 import com.yuybox.app.engine.EngineTraffic
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
+import com.yuybox.app.engine.withIpv6Capture
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
@@ -829,20 +830,15 @@ class XrayEngine internal constructor(
 
 /**
  * 构造 TUN 请求：地址/MTU/IPv6/分应用绕过策略与 sing-box 生成器保持一致。
- * DNS 只取 settings.dns 中 remote/direct 的 IP 字面量（域名不是合法的 addDnsServer 参数）；
- * IPv6 DNS 在 ipv6Mode=DISABLED 时不下发给系统。
+ * DNS 优先取可用的 IP 字面量；若两项均为域名，用 TEST-NET-1 的虚拟地址交给内核 53 劫持。
+ * 不用 172.19.0.2，否则会先命中 Xray 的私网 53 直连规则。
  */
 internal fun buildXrayTunRequest(settings: AppSettings): TunRequest {
     val ipv4 = listOf(Cidr("172.19.0.1", 30))
-    val ipv6 = if (settings.ipv6Mode != Ipv6Mode.DISABLED) {
-        listOf(Cidr("fdfe:dcba:9876::1", 126))
-    } else {
-        emptyList()
-    }
-    val dnsServers = buildList {
+    val ipv6 = listOf(Cidr("fdfe:dcba:9876::1", 126))
+    val dnsServers = buildList<String> {
         for (host in listOf(settings.dns.remote.host, settings.dns.direct.host)) {
             val ip = ipLiteralOrNull(host) ?: continue
-            if (ip.contains(':') && settings.ipv6Mode == Ipv6Mode.DISABLED) continue
             if (ip !in this) add(ip)
         }
     }
@@ -858,7 +854,7 @@ internal fun buildXrayTunRequest(settings: AppSettings): TunRequest {
         ipv4Addresses = ipv4,
         ipv6Addresses = ipv6,
         dnsServers = dnsServers,
-        addDnsServers = dnsServers.isNotEmpty(),
+        addDnsServers = true,
         autoRoute = true,
         ipv4Routes = emptyList(),
         ipv6Routes = emptyList(),
@@ -869,7 +865,9 @@ internal fun buildXrayTunRequest(settings: AppSettings): TunRequest {
         perApp = perApp,
         // Xray JNI 当前没有 VpnService.protect 回调：宿主排除自身包名，避免出站回环。
         excludeSelf = true,
-    )
+    ).withIpv6Capture(settings.ipv6Mode).let { request ->
+        if (request.dnsServers.isEmpty()) request.copy(dnsServers = listOf("192.0.2.53")) else request
+    }
 }
 
 private fun ipLiteralOrNull(raw: String): String? {

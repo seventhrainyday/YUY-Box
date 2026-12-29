@@ -45,6 +45,17 @@ class EfgAuditTest {
         assertFalse(ConnectionManager.isGlobalIpv6Address(address("::ffff:192.0.2.1")))
         // IPv4 永远不算 IPv6 能力
         assertFalse(ConnectionManager.isGlobalIpv6Address(address("223.5.5.5")))
+        assertFalse(ConnectionManager.isGlobalIpv6Address(address("2001:db8::1")))
+        assertFalse(ConnectionManager.isGlobalIpv6Address(address("3fff:fff::1")))
+        assertFalse(ConnectionManager.isGlobalIpv6Address(address("2001:2::1")))
+    }
+
+    @Test
+    fun autoRequiresDefaultRouteAndUsableAddressTogether() {
+        val global = listOf(address("2001:4860:4860::8888"))
+        assertFalse(ConnectionManager.supportsAutoIpv6(global, false))
+        assertFalse(ConnectionManager.supportsAutoIpv6(listOf(address("2001:db8::1")), true))
+        assertTrue(ConnectionManager.supportsAutoIpv6(global, true))
     }
 
     @Test

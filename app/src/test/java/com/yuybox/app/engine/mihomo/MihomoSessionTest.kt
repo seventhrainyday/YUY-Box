@@ -68,7 +68,9 @@ class MihomoSessionTest {
             tunMtu = 1400,
         )
         val request = requireNotNull(MihomoSession.buildTunRequest(settings))
-        assertTrue(request.ipv6Addresses.isEmpty())
+        assertEquals(listOf(Cidr("fdfe:dcba:9876::1", 126)), request.ipv6Addresses)
+        assertEquals(listOf(Cidr("::", 0)), request.ipv6Routes)
+        assertTrue(request.ipv6ExcludeRoutes.isEmpty())
         assertEquals(listOf("172.19.0.2"), request.dnsServers)
         assertEquals(1400, request.mtu)
         assertEquals(PerAppPolicy(PerAppVpnMode.ALLOWLIST, listOf("com.example.a")), request.perApp)
@@ -85,7 +87,24 @@ class MihomoSessionTest {
     @Test
     fun ipv6ProxyOnlyExcludesLocalIpv6Routes() {
         val request = requireNotNull(MihomoSession.buildTunRequest(AppSettings(ipv6Mode = Ipv6Mode.PROXY_ONLY)))
-        assertEquals(listOf(Cidr("fc00::", 7), Cidr("fe80::", 10)), request.ipv6ExcludeRoutes)
+        assertEquals(listOf("172.19.0.2"), request.dnsServers)
+        assertEquals(12, request.ipv6ExcludeRoutes.size)
+        fun excluded(ip: String): Boolean {
+            val bytes = java.net.InetAddress.getByName(ip).address
+            return request.ipv6ExcludeRoutes.any { cidr ->
+                val network = java.net.InetAddress.getByName(cidr.address).address
+                (0 until cidr.prefix).all { bit ->
+                    val mask = 128 shr (bit % 8)
+                    (network[bit / 8].toInt() and mask) == (bytes[bit / 8].toInt() and mask)
+                }
+            }
+        }
+        assertFalse(excluded("fc00::1"))
+        assertFalse(excluded("fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff"))
+        assertTrue(excluded("fc00:4000::"))
+        assertTrue(excluded("fdfe:dcba:9876::2"))
+        assertTrue(excluded("fe80::1"))
+        assertFalse(excluded("2001:4860:4860::8888"))
         assertEquals(listOf(Cidr("fdfe:dcba:9876::1", 126)), request.ipv6Addresses)
     }
 

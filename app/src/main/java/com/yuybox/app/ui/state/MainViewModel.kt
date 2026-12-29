@@ -1917,10 +1917,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val settings = settingsRepository.current()
                 val rules = repository.snapshotRules()
                 val needed = ConnectionManager.neededRuleSetTags(settings, rules)
-                val failedMissing = withContext(Dispatchers.IO) { app.ruleSetUpdater.ensureAvailable(needed) }
+                val missing = withContext(Dispatchers.IO) { needed - app.ruleSetUpdater.cachedTags() }
+                val failedMissing = withContext(Dispatchers.IO) { app.ruleSetUpdater.ensureAvailable(missing) }
                 val totalFailed = summary.failed + failedMissing.distinct().size
-                val installedMissing = (needed.size - failedMissing.size).coerceAtLeast(0)
-                val changed = summary.updated > 0 || failedMissing.any { it !in summary.messages }
+                val installedMissing = withContext(Dispatchers.IO) { missing.intersect(app.ruleSetUpdater.cachedTags()).size }
+                val changed = summary.changed || installedMissing > 0
                 note(
                     "规则集更新完成：成功 ${summary.updated + installedMissing}，" +
                         "失败 $totalFailed（失败的规则集继续使用旧缓存；尚无缓存的会跳过对应规则）",
