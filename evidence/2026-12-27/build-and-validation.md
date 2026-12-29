@@ -287,3 +287,15 @@
 - **U 轮（第十一轮）追加审计（已完成代码+单测，已并入最终 HEAD `2f29fb4` 验证，`docs/1.0.16-audit-notes.md` §U）**：finalizer 代次守卫 + 预算硬上限（`FinalizeDestroyPolicy`/`FinalizeDestroyGuard`）；restore 终态信号归属校验（`RestoreSignalPolicy`）；`ControlCommandStampGate` 锁内覆盖盖戳并入队 + Stop 执行 acceptSeq 复检（`StopRequestPolicy.staleAcceptSeqReason`）；看门狗逐条过期（`SessionControlQueue.expireNext`）；`StopTimeoutFinalizer`/`DelayedStopCleanupDriver` 生产 internal 驱动器与测试驱动生产本体。
 - **V/W/Y 轮（第十二轮/收尾轮/修正轮，已完成代码+单测，已并入最终 HEAD `2f29fb4` 验证，`docs/1.0.16-audit-notes.md` §V/§W/§Y）**：V 轮 —— destroy finalizer 不自我推进代次、进程级共享 gen/acceptSeq、hard budget 截断 closeTun/状态写/START 重派 + 检查动作同锁原子；restore TTL/restart-in-flight/token/唯一 tmp/兜底终局；延迟清理耗尽 acceptSeq 锁内+再重试+守卫接管、`preservedActive` 删除。W 轮 —— 守卫接管 `GuardTakeoverGate` 原子化、hard budget 内层门控 stopFlow 状态写/closeTun/postError/异常、restore TTL token 随机+时效、watchdog terminal gate、跳板 TTL、abort order。Y 轮 —— onRevoke 自推进豁免与 acceptSeq 判据、回滚所有权令牌、迟到建立堵死/回滚失败不吞、预算耗尽迟到 engineStopConfirmed 不写、commitStopped 守卫确认后写 STOPPED、预算耗尽不吞排队 START、restore started 终局不可覆盖/原子写、TTL 对齐、token 脱敏、watchdog SKIP_TERMINAL blockedReason+通知、ProcessRestart import 修复、证据最终 HEAD。
 - **真机待验收**：ACCEPTANCE 3.18 全部 `待用户真机验收`（6 条骨架条目 + A–G 线 10 条重点步骤与日志关键字 + §3.18.2 K 轮 8 条关注点 + §3.18.3 R/S 轮 8 条关注点 + §3.18.4 T/U 轮 6 条关注点）；`mcp__phone__android_shell` disabled，1.0.15→1.0.16 覆盖安装未验证；**1.0.16 没有真机通过证据**。
+
+## 21. 1.0.16 发布记录（v1.0.16）
+
+- 合并 main：`c7a2bdb2b97f53b75b30f9ffb57df007abac1c14`（Merge branch 'fix/1.0.16'）；tag `v1.0.16`；验证证据代码 HEAD `2f29fb4`（1292 单测 / 15m23s / 三 ABI 本地签名包）。
+- GitHub Actions run 52535694674（https://github.com/seventhrainyday/YUY-Box/actions/runs/52535694674）：redaction / build / Attach signed APKs to GitHub Release 全部 success。
+- Release：https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.16 （非 draft，tag v1.0.16）。
+- GitHub Release 资产（CI 构建，已下载 apksigner 核对 v2 Verified、证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`、aapt versionCode=10016 versionName=1.0.16、APK 不含 geodata、含 libbox/libmihomo/libxray）：
+  - app-arm64-v8a-release.apk 57,167,981 bytes SHA256 `3cb9974885e55616b161d97cd44c530f118321391134bd60c745e5f6c078b268`
+  - app-armeabi-v7a-release.apk 57,991,815 bytes SHA256 `ba13ac1636eebcad199454ff77661ff0a196d41ec7c1d3b91b5050a452a211d6`
+  - app-x86_64-release.apk 61,144,738 bytes SHA256 `e03d9533dc7bc14dcb71f4f697e7182db6aba3a6f670c8be633c6dc0f01771b3`
+- CI 构建与开发主机干净 clone 构建（arm64 57,166,441 `a9cf6924…`）哈希/大小略有差异属正常；本地包为验证证据，Release 资产为正式发版包。
+- 真机与 1.0.15→1.0.16 覆盖安装仍 `待用户真机验收`（ACCEPTANCE 3.18）。
