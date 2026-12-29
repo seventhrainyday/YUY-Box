@@ -345,7 +345,14 @@ class SessionConcurrencyIntegrationTest {
          */
         fun onQueueRejectedForTest(command: SessionControlCommand) {
             when (command) {
-                is SessionControlCommand.Stop -> onStopTimeout(command, 0L)
+                is SessionControlCommand.Stop -> {
+                    onStopTimeout(command, 0L)
+                    // 与生产一致：队列满拒绝时 error 是「队列已满」拒绝文案（不是等锁超时文案）；
+                    // 新会话被保留（STARTED/STARTING）时 error 保持为空，不覆盖。
+                    if (status == ConnectionStatus.FAILED) {
+                        error = ControlQueuePolicy.rejectedMessage(command.source)
+                    }
+                }
                 is SessionControlCommand.Start -> {
                     val action = QueueRejectionSideEffectPolicy.decideStartTerminal(
                         isRestoreStart = command.restore,
