@@ -391,11 +391,8 @@ class EngineRestartActivity : Activity() {
                 waitRestoreThenLaunch(attempt + 1)
                 return@postDelayed
             }
-            // 1.0.16 第十三轮：等待服务 ack 的 TTL 到期（仍无状态/只有 requested）时写 failed 终局，
-            // 不能让 restore 永久停在 requested；服务稍后真正收到 ACTION_START 仍会写 starting/started。
-            if (status == null || status == RestoreHandoffPolicy.STATUS_REQUESTED) {
-                writeFailedTerminalIfPending("trampoline-ack-timeout", onlyIfNotAcked = true)
-            }
+            // Ack 超时只结束跳板等待并拉起主页，不能写不可变 failed：
+            // startForegroundService 已返回不代表服务未排队；迟到的同轮 starting/started 仍应被接受。
             val failed = RestoreHandoffPolicy.isFailedStatus(status)
             val acked = status != null && status != RestoreHandoffPolicy.STATUS_REQUESTED
             val level = if (acked && !failed) "INFO" else "WARN"
@@ -457,8 +454,7 @@ class EngineRestartActivity : Activity() {
 
     companion object {
         private const val TAG = "EngineRestart"
-        // 50ms 轮询、总预算 500ms（10 次回调：attempt 0..9，第 10 次在 500ms 处兜底）：
-        // 服务一写出 starting/started/failed 就立刻拉起 UI，不再等旧版 5 秒。
+        // 50ms 轮询、总预算 5s；超时拉起 UI，但保持未 ack 状态可继续恢复/由主页兜底重试。
         private const val RESTORE_WAIT_INTERVAL_MS = 50L
         // 1.0.16 第十四轮：跳板启动段 TTL 与旧进程等待 ready marker 的预算一致（4.05s），
         // 绝不比 ready 预算短，避免冷启动稍慢的正常恢复被跳板提前判超时。

@@ -1,5 +1,6 @@
 package com.yuybox.app.sub
 
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Subscription
@@ -178,17 +179,18 @@ class SubscriptionUpdatePolicyTest {
         val raw = "failed https://sub.example.com/abcdef0123456789token/link?token=SECRET123&x=1 " +
             "Authorization: Bearer abc.def.ghi uuid=11111111-2222-3333-4444-555555555555 auth=zzz"
         val safe = SubscriptionUpdatePolicy.redactSecrets(raw)
-        assertTrue(safe.contains("https://sub.example.com"))
+        assertTrue(safe.contains("https://[REDACTED]"))
+        assertFalse(safe.contains("sub.example.com"))
         assertTrue("路径段 token 不应泄漏: $safe", !safe.contains("abcdef0123456789token"))
         assertTrue("query token 不应泄漏: $safe", !safe.contains("SECRET123"))
         assertTrue("query 整体应被丢弃: $safe", !safe.contains("x=1"))
         assertTrue("Bearer 值不应泄漏: $safe", !safe.contains("abc.def.ghi"))
-        assertTrue("Authorization 应整体脱敏而非留下裸 token: $safe", safe.contains("Authorization=<redacted>"))
+        assertTrue(safe.contains("Authorization: ***"))
         assertTrue("Bearer 关键字不应残留: $safe", !safe.contains("Bearer"))
         assertTrue("uuid 不应泄漏: $safe", !safe.contains("11111111-2222"))
         assertTrue("auth 参数值不应泄漏: $safe", !safe.contains("auth=zzz"))
         val userinfo = SubscriptionUpdatePolicy.redactSecrets("https://user:pass@host.example/p/token123")
-        assertTrue(userinfo.contains("https://host.example"))
+        assertEquals("https://[REDACTED]", userinfo)
         assertTrue(!userinfo.contains("pass") && !userinfo.contains("token123"))
     }
 
@@ -197,14 +199,13 @@ class SubscriptionUpdatePolicyTest {
         val bearer = SubscriptionUpdatePolicy.redactSecrets(
             "GET https://sub.example.com/sub failed: Authorization: Bearer abc.def.ghi",
         )
-        assertTrue("Authorization 整值应整体脱敏: $bearer", bearer.contains("Authorization=<redacted>"))
+        assertTrue(bearer.contains("Authorization: ***"))
         assertTrue("Bearer token 不应残留: $bearer", !bearer.contains("abc.def.ghi"))
         assertTrue("Bearer 关键字不应残留: $bearer", !bearer.contains("Bearer"))
 
         val basic = SubscriptionUpdatePolicy.redactSecrets("Proxy-Authorization: Basic dXNlcjpwYXNz extra=1")
-        assertTrue("Basic 整值应整体脱敏: $basic", basic.contains("Proxy-Authorization=<redacted>"))
+        assertEquals("Proxy-Authorization: ***", basic)
         assertTrue("Basic token 不应残留: $basic", !basic.contains("dXNlcjpwYXNz"))
-        assertTrue("Authorization 之后的普通文本保留: $basic", basic.contains("extra=1"))
 
         val equalsForm = SubscriptionUpdatePolicy.redactSecrets("authorization=Bearer abcdef012345")
         assertTrue(!equalsForm.contains("abcdef012345"))
@@ -216,11 +217,11 @@ class SubscriptionUpdatePolicyTest {
         val bearer = SubscriptionUpdatePolicy.redactSecrets(
             "token rejected: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
         )
-        assertTrue("裸 Bearer 应脱敏: $bearer", bearer.contains("Bearer <redacted>"))
+        assertTrue(bearer.contains("Bearer ***"))
         assertTrue("裸 Bearer token 不应泄漏: $bearer", !bearer.contains("eyJhbGciOiJIUzI1NiJ9"))
 
         val basic = SubscriptionUpdatePolicy.redactSecrets("gateway rejected Basic dXNlcjpwYXNz")
-        assertTrue("裸 Basic 应脱敏: $basic", basic.contains("Basic <redacted>"))
+        assertTrue(basic.contains("Basic ***"))
         assertTrue("裸 Basic token 不应泄漏: $basic", !basic.contains("dXNlcjpwYXNz"))
     }
 
@@ -229,12 +230,22 @@ class SubscriptionUpdatePolicyTest {
         val raw = "subscribe failed: vless://11111111-2222-3333-4444-555555555555@node.example.com:443" +
             "?security=reality&pbk=PUBKEY123456&token=SECRET123#NodeName"
         val safe = SubscriptionUpdatePolicy.redactSecrets(raw)
-        assertTrue("应保留 vless scheme 与 host:port: $safe", safe.contains("vless://node.example.com:443"))
+        assertTrue(safe.contains("vless://[REDACTED]"))
+        assertFalse(safe.contains("node.example.com"))
         assertTrue("userinfo uuid 不应泄漏: $safe", !safe.contains("11111111-2222"))
         assertTrue("query 参数不应泄漏: $safe", !safe.contains("PUBKEY123456"))
         assertTrue("query token 不应泄漏: $safe", !safe.contains("SECRET123"))
         assertTrue("fragment 不应泄漏: $safe", !safe.contains("#NodeName"))
         assertTrue(safe.contains("subscribe failed"))
+    }
+
+    @Test
+    fun redactBeforeTruncationAndPersistence() {
+        val raw = "naive://demo@example.org Basic YTpi\n" + "ok ".repeat(120) + "Q".repeat(43) + " end".repeat(10)
+        val safe = SubscriptionUpdatePolicy.redactSecrets(raw)
+        assertEquals(LogRedactor.redact(raw).take(400), safe)
+        assertFalse(safe.contains("example.org") || safe.contains("YTpi") || safe.contains("QQ"))
+        assertEquals(safe, SubscriptionUpdatePolicy.failedSubscription(subscription, raw, UpdatePath.DIRECT, 1L).lastError)
     }
 
     @Test

@@ -17,8 +17,6 @@ object GuardRestorePolicy {
         SKIP_DISABLED,
         SKIP_USER_STOP,
         SKIP_GENERATION_MISMATCH,
-        /** 1.0.16 第十三轮：restore-status 已是终局（started/failed），不得再重发 ACTION_START。 */
-        SKIP_TERMINAL,
         /** 1.0.16 第十三轮：token 已过期或随机部分不合法，不得再重发。 */
         SKIP_EXPIRED_TOKEN,
         SKIP_TARGET_MISMATCH,
@@ -32,12 +30,8 @@ object GuardRestorePolicy {
     fun blockedReasonForGate(gate: WatchdogGate): String =
         "watchdog-gate:" + gate.name.lowercase()
 
-    /**
-     * 1.0.16 第十四轮：看门狗 SKIP_TERMINAL 的公告去重。
-     * 首次（false）必须写 blockedReason + 发用户可见通知；之后（true）不重复写/不重复通知，
-     * 避免终局后守卫仍阻断却成为无声黑洞，也避免看门狗重复刷屏。
-     */
-    fun shouldAnnounceTerminalBlocked(alreadyAnnounced: Boolean): Boolean = !alreadyAnnounced
+    // First probe at 8s, then 2/4/8/8s: all five attempts fit inside a fresh 60s lease.
+    fun retryDelayMs(attempt: Int): Long = 2_000L shl (attempt - 1).coerceIn(0, 2)
 
     /**
      * gate 不通过时的重排策略：
@@ -48,7 +42,6 @@ object GuardRestorePolicy {
     fun watchdogGateAction(gate: WatchdogGate, gateFailures: Int): WatchdogGateAction = when {
         gate == WatchdogGate.ALLOW_RETRY -> WatchdogGateAction.RETRY_LATER
         gate == WatchdogGate.SKIP_USER_STOP ||
-            gate == WatchdogGate.SKIP_TERMINAL ||
             gate == WatchdogGate.SKIP_EXPIRED_TOKEN -> WatchdogGateAction.GIVE_UP_KEEP_BLOCKING
         gateFailures >= WATCHDOG_GATE_MAX_RESCHEDULES -> WatchdogGateAction.GIVE_UP_KEEP_BLOCKING
         else -> WatchdogGateAction.RETRY_LATER
@@ -63,9 +56,7 @@ object GuardRestorePolicy {
         nowMs: Long = System.currentTimeMillis(),
     ): WatchdogGate {
         if (userStopMarker) return WatchdogGate.SKIP_USER_STOP
-        // 1.0.16 第十三轮：重发 ACTION_START 前先查 restore-status 是否已有终局（started/failed）。
-        // 已终局说明本轮恢复已经结束，再重发会覆盖真终局/重复启动引擎。
-        if (RestoreHandoffPolicy.isTerminalStatus(restoreStatus)) return WatchdogGate.SKIP_TERMINAL
+        // Only called while the guard owns the TUN. A historical status is not proof of a live replacement.
         val request = RestoreHandoffPolicy.decodeRestoreRequest(restoreRequestText)
             ?: return WatchdogGate.SKIP_NO_REQUEST
         if (!request.enabled) return WatchdogGate.SKIP_DISABLED

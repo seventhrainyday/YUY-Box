@@ -851,12 +851,7 @@ internal fun buildXrayTunRequest(settings: AppSettings): TunRequest {
     } else {
         emptyList()
     }
-    val packages = com.yuybox.app.engine.normalizePerAppPackages(settings.perAppVpnPackages)
-    val perApp = if (settings.perAppVpnEnabled && packages.isNotEmpty()) {
-        PerAppPolicy(settings.perAppVpnMode, packages)
-    } else {
-        null
-    }
+    val perApp = PerAppPolicy.from(settings)
     return TunRequest(
         sessionName = "YUY-Box",
         mtu = settings.tunMtu.coerceIn(1280, 65535),

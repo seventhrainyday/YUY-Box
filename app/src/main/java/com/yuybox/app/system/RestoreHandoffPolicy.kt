@@ -18,8 +18,8 @@ object RestoreHandoffPolicy {
     const val STATUS_STARTED = "started"
     const val STATUS_FAILED = "failed"
 
-    /** 跳板等待服务 ack 的总预算；超过后立即拉起 MainActivity 兜底（1.0.12 从 5s 缩到 500ms）。 */
-    const val SERVICE_ACK_TIMEOUT_MS = 500L
+    /** 跳板等待服务 ack 的总预算；超时只拉起 MainActivity，不把仍可能到达的 START 写成失败终局。 */
+    const val SERVICE_ACK_TIMEOUT_MS = 5_000L
 
     /**
      * 1.0.16 第十四轮：跳板启动段 TTL 与旧进程等待 ready marker 的预算对齐。
@@ -218,20 +218,20 @@ object RestoreHandoffPolicy {
     fun timeoutTerminalIfNotTerminal(status: String?, reason: String): String? =
         if (isTerminalStatus(status)) null else failedStatus(reason)
 
-    /**
-     * 1.0.16 第十四轮：restore-status 更新判定（调用方在锁内读-判-写）。
-     * - 终局（started/failed）不可覆盖：迟到令牌（不同/过期 token、旧轮次）或同轮迟到的
-     *   failed/starting 都不得把 started 改写；
-     * - 未终局时只有本轮 token 与磁盘当前 generation 完全一致（同一轮）才允许更新。
-     */
+    /** restore-status 状态迁移判定；调用方在锁内读-判-写，token 必须属于当前轮次。 */
     fun canUpdateRestoreStatus(
         currentStatus: String?,
+        nextStatus: String,
         writerGeneration: String?,
         currentGeneration: String?,
     ): Boolean {
-        if (isStartedTerminal(currentStatus)) return false
-        if (isTerminalStatus(currentStatus)) return false
-        return generationOwnedBy(currentGeneration, writerGeneration)
+        if (!generationOwnedBy(currentGeneration, writerGeneration)) return false
+        return when {
+            currentStatus == STATUS_STARTED -> false
+            currentStatus == STATUS_STARTING && nextStatus == STATUS_REQUESTED -> false
+            isFailedStatus(currentStatus) -> nextStatus == STATUS_STARTED
+            else -> true
+        }
     }
 
     /**
@@ -241,11 +241,18 @@ object RestoreHandoffPolicy {
      */
     fun canWriteFailedTerminal(
         currentStatus: String?,
+        terminalStatus: String,
         writerGeneration: String?,
         currentGeneration: String?,
         onlyIfNotAcked: Boolean = false,
     ): Boolean {
-        if (!canUpdateRestoreStatus(currentStatus, writerGeneration, currentGeneration)) return false
+        if (!isFailedStatus(terminalStatus) || !canUpdateRestoreStatus(
+                currentStatus = currentStatus,
+                nextStatus = terminalStatus,
+                writerGeneration = writerGeneration,
+                currentGeneration = currentGeneration,
+            )
+        ) return false
         if (onlyIfNotAcked && currentStatus != null && currentStatus != STATUS_REQUESTED) return false
         return true
     }

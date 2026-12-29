@@ -170,8 +170,7 @@ object ProcessRestart {
     }
 
     /**
-     * 1.0.16 第十四轮：受 token 约束的 restore-status 更新。
-     * 终局不可覆盖；只有本轮 token（与磁盘 generation 相等）且当前未终局才写入。
+     * 受 token 与状态迁移约束的 restore-status 更新；同轮真实 started 可纠正此前 failed。
      */
     fun writeRestoreStatus(
         context: Context,
@@ -184,13 +183,18 @@ object ProcessRestart {
                 val currentStatus = readRestoreStatus(app)
                 val currentGeneration = readTrampolineGeneration(app)
                 val skip = when {
-                    RestoreHandoffPolicy.isTerminalStatus(currentStatus) ->
-                        RestoreStatusWriteOutcome.SKIPPED_TERMINAL
                     !RestoreHandoffPolicy.canUpdateRestoreStatus(
                         currentStatus = currentStatus,
+                        nextStatus = status,
                         writerGeneration = generation,
                         currentGeneration = currentGeneration,
-                    ) -> RestoreStatusWriteOutcome.SKIPPED_STALE_GENERATION
+                    ) -> if (RestoreHandoffPolicy.isStartedTerminal(currentStatus)) {
+                        RestoreStatusWriteOutcome.SKIPPED_TERMINAL
+                    } else if (!RestoreHandoffPolicy.generationOwnedBy(currentGeneration, generation)) {
+                        RestoreStatusWriteOutcome.SKIPPED_STALE_GENERATION
+                    } else {
+                        RestoreStatusWriteOutcome.SKIPPED_NOT_PENDING_ACK
+                    }
                     else -> null
                 }
                 if (skip != null) skip
@@ -220,6 +224,7 @@ object ProcessRestart {
                 when {
                     !RestoreHandoffPolicy.canWriteFailedTerminal(
                         currentStatus = currentStatus,
+                        terminalStatus = terminalStatus,
                         writerGeneration = generation,
                         currentGeneration = currentGeneration,
                         onlyIfNotAcked = onlyIfNotAcked,

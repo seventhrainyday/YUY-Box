@@ -30,7 +30,8 @@ internal class ConfigRedactorPatterns(
         """[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}""",
     )
     val link = c("LINK_REGEX", 
-        """(?i)\b(ss|ssr|vmess|vless|trojan|hysteria2?|hy2|tuic|anytls|wireguard|wg|socks5?|http|https|ssh|naive\+https|naive\+quic)://[^\s"'<>]+""",
+        // 包括 naive://、naive+https:// 及未知订阅协议，不保留主机或 userinfo。
+        """\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s"'<>]+""",
     )
     // 1.0.16 第四轮追加审计 (a)：文本规则的敏感键名必须覆盖下划线/连字符变量名与短名 key
     // （旧版 SubscriptionUpdatePolicy.redactSecrets 覆盖的 token/key/secret/password/passwd/auth/uuid/
@@ -44,7 +45,7 @@ internal class ConfigRedactorPatterns(
             "auth[-_]?token|client[-_]?secret|client[-_]?passphrase|pass[-_]?phrase|" +
             "restart[-_]?token|restore[-_]?token|pending[-_]?restart[-_]?token|" +
             "set-cookie|cookie|plugin[-_]?opts|session[-_]?id|session|api[-_]?key|apikey|" +
-            "uuid|token|secret|auth|key)"
+            "short[-_]?id|sid|pbk|uuid|token|secret|auth|key)"
     /** 单个敏感键名（用于判断值之后是否又开始了一个新的键值参数）。 */
     val sensitiveKeyName = c("SENSITIVE_KEY_NAME_REGEX", """(?i)^(?:$TEXT_SECRET_KEYS)$""")
     val jsonKv = c("JSON_KV_REGEX", 
@@ -80,18 +81,18 @@ internal class ConfigRedactorPatterns(
     val paramKv = c("PARAM_KV_REGEX", 
         """(?i)\b($TEXT_SECRET_KEYS)(?:(["']?[ \t]*=[ \t]*)($KV_VALUE_PATTERN)|(["']?[ \t]*:[ \t]*)($KV_VALUE_PATTERN))""",
     )
-    // Reality / WireGuard 裸密钥：单行 32/43/44 字符 base64（含 URL-safe）或 64 位 hex，
-    // 出现在 private_key/public_key/peer_public_key/private_key_passphrase 等键后面时由 KV 规则处理；
-    // 这里兜底独立出现的 WireGuard/Reality 风格密钥（43+ 字符 base64 且非普通长串）。
+    // 补充带空格的密钥标签；无标签的 32 字节密钥由下方 standaloneKey 处理。
     val bareKey = c("BARE_KEY_REGEX", 
         """(?i)\b(?:private[_ -]?key|public[_ -]?key|peer[_ -]?public[_ -]?key|pre[_ -]?shared[_ -]?key|reality[_ -]?(?:private|public)[_ -]?key|short[_ -]?id)\b\s*[:=]\s*([A-Za-z0-9+/=_-]{15,})""",
+    )
+    val standaloneKey = c("STANDALONE_KEY_REGEX",
+        """(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{43,44}=?(?![A-Za-z0-9+/_-])""",
     )
     val bearer = c("BEARER_REGEX", """(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+""")
     // 1.0.16 #7：Basic 凭据（Base64 的 user:pass）。必须与 BEARER 一样先于键值/冒号规则处理，
     // 否则 `authorization=Basic <base64>` 会被 KV 规则先吃成 `authorization=*** <base64>` 而漏出真凭据。
-    // 只匹配「基本像 base64 令牌」的串（8 位以上且含数字 / + / =，或大小写混合），
-    // 避免把 "Basic authentication needed" 这类普通英文误伤成 `Basic ***`。
-    val basic = c("BASIC_REGEX", """(?i:\bbasic)\s+([A-Za-z0-9._~+/=-]{8,})""")
+    // Basic YTpi 即 a:b，不能要求至少 8 位或混合大小写。
+    val basic = c("BASIC_REGEX", """(?i:\bbasic)\s+([A-Za-z0-9._~+/=-]+)""")
     val longBlob = c("LONG_BLOB_REGEX", """[A-Za-z0-9+/=_-]{64,}""")
     // 1.0.16 #4：Mihomo/Clash 的 `authentication` 字段（`user:pass` 列表）脱敏：
     // - 内联形式：`authentication: ["user:pass"]`、JSON `"authentication": ["u:p"]`、`authentication = "u:p"`；
@@ -138,7 +139,7 @@ object ConfigRedactor {
 
     private val SENSITIVE_KEYS = setOf(
         "password", "passwd", "pass", "uuid", "private_key", "private_key_passphrase",
-        "pre_shared_key", "public_key", "peer_public_key",
+        "pre_shared_key", "public_key", "peer_public_key", "short_id", "short-id", "shortid", "sid", "pbk",
         "auth", "auth_str", "token", "secret", "authorization", "proxy-authorization",
         "cookie", "set-cookie", "plugin_opts", "api_key", "apikey", "access_token",
         "refresh_token", "session", "session_id", "authentication",
@@ -278,9 +279,7 @@ object ConfigRedactor {
         // 1.0.16 #7：Basic 凭据同样整段替换为 `Basic ***`（裸形式和 `authorization=Basic ...` 都覆盖）。
         out = P.basic!!.replace(out) { m ->
             val token = m.groupValues[1]
-            val looksLikeBase64 = token.any { it.isDigit() || it == '+' || it == '/' || it == '=' } ||
-                (token.any { it.isUpperCase() } && token.any { it.isLowerCase() })
-            if (looksLikeBase64) "Basic ***" else m.value
+            if (token.equals("authentication", true) || token.equals("check", true)) m.value else "Basic ***"
         }
         // 1.0.16 #4：authentication 必须在 JSON/键值规则之前整体打码（原值 `user:pass` 里带冒号，
         // 后面的冒号/键值规则会把 `user:pass` 切碎而漏出密码）。块列表与内联数组两种形态都覆盖。
@@ -313,6 +312,7 @@ object ConfigRedactor {
         out = P.bareKey!!.replace(out) { m -> m.value.replace(m.groupValues[1], "***") }
         out = P.longBlob!!.replace(out, "[REDACTED-BLOB]")
         out = P.restoreTokenValue!!.replace(out, "[REDACTED-TOKEN]")
+        out = P.standaloneKey!!.replace(out, "[REDACTED-KEY]")
         return out
     }
 
@@ -366,13 +366,10 @@ object ConfigRedactor {
         var cursor = 0
         var guard = 0
         while (true) {
-            guard += 1
-            if (guard > 10_000) {
-                sb.append(text, cursor, text.length)
-                break
-            }
-            val paramKv = P.paramKv ?: return text
+            val paramKv = P.paramKv ?: return DEGRADED_MASK
             val match = paramKv.find(text, cursor) ?: break
+            // 超限时绝不能把未检查的尾部追加回输出。
+            if (++guard > 10_000) return sb.append(DEGRADED_MASK).toString()
             val key = match.groupValues[1]
             val isEquals = match.groupValues[2].isNotEmpty()
             val sep = if (isEquals) match.groupValues[2] else match.groupValues[4]

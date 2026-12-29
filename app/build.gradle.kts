@@ -9,7 +9,7 @@ plugins {
 }
 
 val releaseKeystore = System.getenv("YUYBOX_KEYSTORE")?.let { File(it) }?.takeIf { it.isFile }
-// 版本号由 tag 注入（CI 设置 YUYBOX_VERSION_NAME，去掉前缀 v）；本地默认 1.0.17。
+// CI 不从 tag 注入版本，以便独立对照源码版本与发布标签。
 val injectedVersionName = System.getenv("YUYBOX_VERSION_NAME")?.trim()?.removePrefix("v")?.takeIf { it.isNotBlank() }
 // versionCode 由版本号派生：major*10000 + minor*100 + patch（1.0.2 -> 10002），保证 tag 发版单调递增。
 fun deriveVersionCode(name: String): Int {
@@ -18,12 +18,23 @@ fun deriveVersionCode(name: String): Int {
     if (parts.isEmpty()) return 1
     return parts.getOrElse(0) { 0 } * 10_000 + parts.getOrElse(1) { 0 } * 100 + parts.getOrElse(2) { 0 }
 }
-val effectiveVersionName = injectedVersionName ?: "1.0.17"
-// tag 发布构建必须使用正式签名；未配置签名时直接失败，而不是产出 debug 签名的 release 包。
-// 仅在真正执行 Release 打包任务时检查：同一 tag 构建里的单测/lint 步骤此时还未解密签名，
-// 不能因为它们配置工程就抛错。
-val releaseTaskRequested = gradle.startParameter.taskNames.any {
-    it.contains("Release", ignoreCase = true) || it.contains("release", ignoreCase = false)
+val effectiveVersionName = injectedVersionName ?: "1.0.18"
+val releaseSigningReady = releaseKeystore != null && listOf(
+    "YUYBOX_KEYSTORE_PASSWORD", "YUYBOX_KEY_ALIAS", "YUYBOX_KEY_PASSWORD",
+).all { !System.getenv(it).isNullOrBlank() }
+
+// 在打包任务上拦截，覆盖 build / assemble 等间接调用，不影响 lintRelease 或单测。
+if (!releaseSigningReady) {
+    val requireReleaseSigning = tasks.register("requireReleaseSigning") {
+        doLast {
+            throw GradleException("Release packaging requires YUYBOX_KEYSTORE and YUYBOX_KEYSTORE_PASSWORD / YUYBOX_KEY_ALIAS / YUYBOX_KEY_PASSWORD")
+        }
+    }
+    tasks.configureEach {
+        if (name in setOf("packageRelease", "assembleRelease", "packageReleaseBundle", "signReleaseBundle", "bundleRelease")) {
+            dependsOn(requireReleaseSigning)
+        }
+    }
 }
 // 1.0.15 体积实测（arm64 干净构建）：useLegacyPackaging=false（.so 不压缩、extractNativeLibs=false）
 // 会因三内核 .so 未压缩（libbox 82MB + libmihomo 40MB + libxray 36MB）使 APK 达 161MB；
@@ -34,9 +45,6 @@ val legacyJniPackaging = providers.gradleProperty("yuybox.legacyJniPackaging")
     .orNull
     ?.toBooleanStrictOrNull()
     ?: true
-if (System.getenv("YUYBOX_REQUIRE_RELEASE_SIGNING") == "true" && releaseKeystore == null && releaseTaskRequested) {
-    throw GradleException("Release build requires signing: set YUYBOX_KEYSTORE and YUYBOX_KEYSTORE_PASSWORD / YUYBOX_KEY_ALIAS / YUYBOX_KEY_PASSWORD")
-}
 
 android {
     namespace = "com.yuybox.app"
@@ -61,7 +69,7 @@ android {
     }
 
     signingConfigs {
-        if (releaseKeystore != null) {
+        if (releaseSigningReady) {
             create("release") {
                 storeFile = releaseKeystore
                 storePassword = System.getenv("YUYBOX_KEYSTORE_PASSWORD")
@@ -84,11 +92,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = if (releaseKeystore != null) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.findByName("release")
             vcsInfo.include = false
         }
     }

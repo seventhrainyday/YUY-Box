@@ -93,52 +93,17 @@ class GuardRestorePolicyTest {
         )
     }
 
-    // ===== 1.0.16 第十三轮：终局不重发 / 过期令牌不重发 =====
-
     @Test
-    fun watchdogRefusesResendWhenRestoreStatusAlreadyTerminal() {
+    fun blockingGuardRetriesEvenAfterStaleTerminalButNeverOverridesUserStop() {
         val current = token()
-        assertEquals(
-            "restore-status 已 started：不得再重发 ACTION_START",
-            WatchdogGate.SKIP_TERMINAL,
-            GuardRestorePolicy.watchdogGate(
-                request(true, "xray", current),
-                current,
-                "xray",
-                userStopMarker = false,
-                restoreStatus = RestoreHandoffPolicy.STATUS_STARTED,
-                nowMs = now,
-            ),
-        )
-        assertEquals(
-            "restore-status 已 failed：不得再重发 ACTION_START",
-            WatchdogGate.SKIP_TERMINAL,
-            GuardRestorePolicy.watchdogGate(
-                request(true, "xray", current),
-                current,
-                "xray",
-                userStopMarker = false,
-                restoreStatus = RestoreHandoffPolicy.failedStatus("timeout"),
-                nowMs = now,
-            ),
-        )
-        assertEquals(
-            "非终局（starting）仍允许看门狗重试",
-            WatchdogGate.ALLOW_RETRY,
-            GuardRestorePolicy.watchdogGate(
-                request(true, "xray", current),
-                current,
-                "xray",
-                userStopMarker = false,
-                restoreStatus = RestoreHandoffPolicy.STATUS_STARTING,
-                nowMs = now,
-            ),
-        )
-        assertEquals(
-            "终局 gate 不再重排，保持阻断",
-            GuardRestorePolicy.WatchdogGateAction.GIVE_UP_KEEP_BLOCKING,
-            GuardRestorePolicy.watchdogGateAction(WatchdogGate.SKIP_TERMINAL, 1),
-        )
+        for (status in listOf("started", "starting", RestoreHandoffPolicy.failedStatus("ack-timeout"))) {
+            fun gate(stop: Boolean) = GuardRestorePolicy.watchdogGate(
+                request(true, "xray", current), current, "xray", stop, status, now,
+            )
+            assertEquals(WatchdogGate.ALLOW_RETRY, gate(false))
+            assertEquals(WatchdogGate.SKIP_USER_STOP, gate(true))
+        }
+        assertEquals(listOf(2000L, 4000L, 8000L, 8000L), (1..4).map(GuardRestorePolicy::retryDelayMs))
     }
 
     @Test
@@ -527,28 +492,10 @@ class GuardRestorePolicyTest {
         assertTrue(msg.contains("重试") || msg.contains("再次点击"))
     }
 
-    // ===== 1.0.16 第十四轮：SKIP_TERMINAL 写 blockedReason + 用户可见通知，不重复刷屏 =====
-
     @Test
-    fun skipTerminalBlockedIsAnnouncedOnceWithBlockedReason() {
-        val reason = GuardRestorePolicy.blockedReasonForGate(WatchdogGate.SKIP_TERMINAL)
-        assertEquals("watchdog-gate:skip_terminal", reason)
-        assertTrue(
-            "终局后守卫仍阻断：首次必须写 blockedReason 并发用户可见通知（不是无声黑洞）",
-            GuardRestorePolicy.shouldAnnounceTerminalBlocked(alreadyAnnounced = false),
-        )
-        assertFalse(
-            "已公告过：不重复写 blockedReason / 不重复通知刷屏",
-            GuardRestorePolicy.shouldAnnounceTerminalBlocked(alreadyAnnounced = true),
-        )
+    fun staleStartedDoesNotOverrideDisabledRequest() {
         assertEquals(
-            "SKIP_TERMINAL 不重排（已终局不重发 ACTION_START）",
-            GuardRestorePolicy.WatchdogGateAction.GIVE_UP_KEEP_BLOCKING,
-            GuardRestorePolicy.watchdogGateAction(WatchdogGate.SKIP_TERMINAL, 0),
-        )
-        // 终局判定优先于其它 gate：即使 restore-request 已 disabled/代次不匹配，仍按 SKIP_TERMINAL 公告阻断。
-        assertEquals(
-            WatchdogGate.SKIP_TERMINAL,
+            WatchdogGate.SKIP_DISABLED,
             GuardRestorePolicy.watchdogGate(
                 restoreRequestText = request(false, "xray", token()),
                 trampolineGeneration = token("f9e8d7c6"),

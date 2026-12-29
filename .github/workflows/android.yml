@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+env:
+  GO_VERSION: '1.26.12'
+  GOMOBILE_VERSION: 'v0.1.13'
+  NDK_VERSION: '28.0.13004108'
+
 concurrency:
   group: android-ci-${{ github.ref }}
   cancel-in-progress: true
@@ -25,12 +30,13 @@ jobs:
         uses: actions/checkout@v4
       - name: Evidence redaction check
         run: bash scripts/check-evidence-redaction.sh
+      - name: Assert pinned kernel versions independently of AAR cache
+        run: bash scripts/assert-kernel-versions.sh
 
 
   instrumented:
     # 1.0.17：Android ICU 正则兼容性 / Application 启动冒烟（instrumented test 跑在真实 Android 运行时，
-    # 只跑 JVM 单测无法发现 ICU 拒绝的 Pattern）。main / tag / PR / 手动触发。
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    # 只跑 JVM 单测无法发现 ICU 拒绝的 Pattern）。所有触发均执行，包括 fix/**。
     needs: redaction
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -60,20 +66,20 @@ jobs:
           SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort | tail -1)"
           test -n "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;28.0.13004108" "emulator" "system-images;android-34;google_apis;x86_64"
-          echo "ANDROID_NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;$NDK_VERSION" "emulator" "system-images;android-34;google_apis;x86_64"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
       - name: Set up Go 1.26
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.12'
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
       - name: Install gomobile / gobind
         run: |
-          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
-          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+          go install github.com/sagernet/gomobile/cmd/gomobile@"$GOMOBILE_VERSION"
+          go install github.com/sagernet/gomobile/cmd/gobind@"$GOMOBILE_VERSION"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Cache libbox.aar (sing-box 1.14.11)
@@ -81,7 +87,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libbox.aar
-          key: libbox-1.14.11-${{ hashFiles('scripts/build-libbox.sh') }}
+          key: libbox-1.14.11-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh') }}
 
       - name: Build sing-box v1.14.11 libbox AAR
         if: steps.libbox-cache-i.outputs.cache-hit != 'true'
@@ -92,7 +98,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libmihomo.aar
-          key: libmihomo-1.19.0-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
+          key: libmihomo-1.19.0-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
 
       - name: Build Mihomo v1.19.0 libmihomo AAR
         if: steps.libmihomo-cache-i.outputs.cache-hit != 'true'
@@ -103,7 +109,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libxray.aar
-          key: libxray-26.9.30-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
+          key: libxray-26.9.30-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
 
       - name: Build Xray v26.9.30 libxray AAR
         if: steps.libxray-cache-i.outputs.cache-hit != 'true'
@@ -168,34 +174,31 @@ jobs:
           echo "Using sdkmanager: $SDKMANAGER"
           test -n "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;28.0.13004108"
+          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;$NDK_VERSION"
           # Pin NDK 28: the hosted runner may point ANDROID_NDK_HOME at an older NDK, while
           # libcronet.a in sing-box v1.14.11 requires NDK 28.
-          test -f "$SDK/ndk/28.0.13004108/source.properties"
-          echo "ANDROID_NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          test -f "$SDK/ndk/$NDK_VERSION/source.properties"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
       - name: Set up Go 1.26
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.12'
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
       - name: Install gomobile / gobind
         run: |
-          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
-          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+          go install github.com/sagernet/gomobile/cmd/gomobile@"$GOMOBILE_VERSION"
+          go install github.com/sagernet/gomobile/cmd/gobind@"$GOMOBILE_VERSION"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      - name: Assert kernel build scripts exist and pinned versions match
-        run: bash scripts/assert-kernel-versions.sh
 
       - name: Cache libbox.aar (sing-box 1.14.11)
         id: libbox-cache
         uses: actions/cache@v4
         with:
           path: app/libs/libbox.aar
-          key: libbox-1.14.11-${{ hashFiles('scripts/build-libbox.sh') }}
+          key: libbox-1.14.11-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh') }}
 
       - name: Build sing-box v1.14.11 libbox AAR (single entry scripts/build-libbox.sh)
         if: steps.libbox-cache.outputs.cache-hit != 'true'
@@ -206,7 +209,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libmihomo.aar
-          key: libmihomo-1.19.0-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
+          key: libmihomo-1.19.0-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
 
       - name: Build Mihomo v1.19.0 libmihomo AAR (single entry scripts/build-mihomo.sh)
         if: steps.libmihomo-cache.outputs.cache-hit != 'true'
@@ -217,7 +220,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libxray.aar
-          key: libxray-26.9.30-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
+          key: libxray-26.9.30-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
 
       - name: Build Xray v26.9.30 libxray AAR (single entry scripts/build-xray.sh)
         if: steps.libxray-cache.outputs.cache-hit != 'true'
@@ -230,7 +233,7 @@ jobs:
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
-            echo "YUYBOX_VERSION_NAME=$VERSION" >> "$GITHUB_ENV"
+            [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]] || { echo '::error::Expected vMAJOR.MINOR.PATCH'; exit 1; }
             echo "YUYBOX_REQUIRE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
             echo "TAG_VERSION=$VERSION" >> "$GITHUB_ENV"
           fi
@@ -238,11 +241,11 @@ jobs:
       - name: Prepare local.properties
         run: echo "sdk.dir=${ANDROID_HOME}" > local.properties
 
-      - name: Unit tests (core-link, core-config, core-backup, app)
-        run: ./gradlew --no-daemon :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
+      - name: Unit tests (core-model, core-link, core-config, core-backup, app)
+        run: ./gradlew --no-daemon :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 
-      - name: Lint (Debug)
-        run: ./gradlew --no-daemon :app:lintDebug
+      - name: Lint (Debug and Release)
+        run: ./gradlew --no-daemon :app:lintDebug :app:lintRelease
 
       - name: Build APKs (signed release when signing secrets exist; tags require signing)
         id: build
@@ -311,21 +314,33 @@ jobs:
           test -s app/build/outputs/apk-sizes.txt
           cat app/build/outputs/apk-sizes.txt
 
+      - name: Assert release signer SHA-256 on every split
+        if: steps.build.outputs.build_type == 'release'
+        run: |
+          set -euo pipefail
+          expected=64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          [[ ${#apks[@]} -eq 3 ]]
+          for apk in "${apks[@]}"; do
+            actual="$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$apk" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print tolower($NF)}')"
+            [[ "$actual" == "$expected" ]] || { echo "::error::Unexpected release signer: $apk"; exit 1; }
+          done
+
       - name: Upload APK artifacts
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: yuybox-apks-${{ github.sha }}-${{ steps.build.outputs.build_type }}
           path: |
-            app/build/outputs/apk/release/*.apk
-            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/${{ steps.build.outputs.build_type }}/*.apk
             app/build/outputs/apk-sizes.txt
           if-no-files-found: error
           retention-days: 30
 
   release:
     name: Attach signed APKs to GitHub Release
-    needs: build
+    needs: [build, instrumented]
     if: startsWith(github.ref, 'refs/tags/v') && needs.build.outputs.build_type == 'release'
     runs-on: ubuntu-latest
     permissions:
@@ -342,7 +357,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${{ github.ref_name }}"
+          TAG="$GITHUB_REF_NAME"
           # download-artifact 保留上传时的相对目录（release/...），递归查找全部 APK。
           mapfile -t APKS < <(find apks -type f -name '*.apk' | sort)
           if [ "${#APKS[@]}" -eq 0 ]; then

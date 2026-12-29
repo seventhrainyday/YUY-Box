@@ -820,13 +820,10 @@ class SingBoxEngine internal constructor(
 
     override fun autoDetectInterfaceControl(fd: Int) {
         val protected = runCatching { host?.protectSocket(fd) == true }.getOrDefault(false)
-        if (!protected) {
-            // 27：protect 失败必须抛异常中止拨号并 emit 错误（绝不静默继续，造成出站回环/直连泄漏）。
-            val message = SingBoxTunPolicy.protectFailedMessage(fd)
-            Log.e(TAG, LogRedactor.redact(message))
-            emitPinnedLog(EngineLogLevel.ERROR, message)
-            emit(EngineEvent.Failed(message, fatal = true))
-            throw IllegalStateException(message)
+        SingBoxTunPolicy.requireProtected(fd, protected) { failure ->
+            Log.e(TAG, LogRedactor.redact(failure.message))
+            emitPinnedLog(EngineLogLevel.ERROR, failure.message)
+            emit(failure)
         }
     }
 
@@ -890,13 +887,8 @@ class SingBoxEngine internal constructor(
             exclude4 = emptyList()
             exclude6 = emptyList()
         }
-        val packages = com.yuybox.app.engine.normalizePerAppPackages(settings.perAppVpnPackages)
         // 分应用策略与 autoRoute 解耦：autoRoute=false 时也不能静默忽略用户配置的分应用过滤。
-        val perApp = if (settings.perAppVpnEnabled && packages.isNotEmpty()) {
-            PerAppPolicy(settings.perAppVpnMode, packages)
-        } else {
-            null
-        }
+        val perApp = PerAppPolicy.from(settings)
         val request = TunRequest(
             sessionName = "YUY-Box",
             mtu = optionsMtu.coerceIn(1280, 65535),

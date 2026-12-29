@@ -469,6 +469,7 @@ class YuyVpnService : VpnService(), EngineHost {
 
     override fun onCreate() {
         super.onCreate()
+        PersistentLog.append("INFO", "[vpn] onCreate pid=${android.os.Process.myPid()}")
         VpnSocketProtector.attach(this)
         YuyNotifications.createChannels(this)
         // 1.0.16 第四轮追加审计：控制命令单消费者（FIFO）。start/reload/stop/revoke 都从这里串行执行，
@@ -601,6 +602,13 @@ class YuyVpnService : VpnService(), EngineHost {
         // 1.0.16 第四轮追加审计：记录最新 startId（stopSelf(startId) 语义：之后再有新的 START 送达时，
         // 旧停止的 stopSelf 不再生效，排队 START 不会被 onDestroy 吞掉）。
         lastStartCommandId = startId
+        val commandName = when (intent?.action) {
+            ACTION_START -> "START"
+            ACTION_STOP -> "STOP"
+            ACTION_RELOAD -> "RELOAD"
+            else -> "OTHER"
+        }
+        PersistentLog.append("INFO", "[vpn] onStartCommand pid=${android.os.Process.myPid()} action=$commandName startId=$startId flags=$flags restore=${intent?.getBooleanExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, false)}")
         when (intent?.action) {
             ACTION_STOP -> {
                 // 22：停止先递增 session generation，使已入队的 start/reload 失效。
@@ -2650,17 +2658,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 resolved = resolved.copy(ipv6Mode = effective)
             }
         }
-        val extra = meta.xrayDisallowedPackages.map { it.trim() }.filter { it.isNotEmpty() }
-        if (meta.engine == KernelEngine.XRAY && extra.isNotEmpty() &&
-            !(resolved.perAppVpnEnabled && resolved.perAppVpnMode == com.yuybox.core.model.PerAppVpnMode.ALLOWLIST)
-        ) {
-            resolved = resolved.copy(
-                perAppVpnEnabled = true,
-                perAppVpnMode = com.yuybox.core.model.PerAppVpnMode.DENYLIST,
-                perAppVpnPackages = (resolved.perAppVpnPackages + extra).distinct(),
-            )
-        }
-        return resolved
+        return VpnTunPolicy.mergeXrayDirect(resolved, meta.engine, meta.xrayDisallowedPackages)
     }
 
     private fun logSessionSettings(settings: AppSettings, meta: ActiveMeta) {
@@ -3760,6 +3758,7 @@ class YuyVpnService : VpnService(), EngineHost {
             tunOwnership.clear()
             runCatching { tunPfd?.close() }
             tunPfd = null
+            ServiceState.warnings.value = emptyList()
         }
     }
 
@@ -6591,12 +6590,10 @@ class YuyVpnService : VpnService(), EngineHost {
         request.ipv4Addresses.forEach { builder.addAddress(it.address, it.prefix) }
         request.ipv6Addresses.forEach { builder.addAddress(it.address, it.prefix) }
         if (request.autoRoute) {
-            if (request.addDnsServers) {
-                request.dnsServers.forEach { server ->
-                    runCatching { builder.addDnsServer(server) }.onFailure {
-                        Log.w(TAG, LogRedactor.redact("addDnsServer($server) failed: ${it.javaClass.simpleName}"))
-                    }
-                }
+            VpnTunPolicy.applyDnsServers(request.addDnsServers, request.dnsServers) { server ->
+                runCatching { builder.addDnsServer(server) }.onFailure {
+                    Log.w(TAG, LogRedactor.redact("addDnsServer($server) failed: ${it.javaClass.simpleName}"))
+                }.isSuccess
             }
             if (request.ipv4Routes.isNotEmpty()) {
                 request.ipv4Routes.forEach { builder.addRoute(it.address, it.prefix) }
@@ -6615,7 +6612,7 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         // 分应用与自身排除与 autoRoute 解耦：autoRoute=false 时也不能静默忽略用户配置。
         val selfPolicy = VpnTunPolicy.selfPolicy(request.perApp, request.excludeSelf)
-        applyPerAppPolicy(builder, request.perApp, selfPolicy)
+        val denylistWarning = applyPerAppPolicy(builder, request.perApp, selfPolicy)
         // ALLOWLIST 下 allowed/disallowed 不能混用：自身不加入 allowed 即被排除，不能再调用 disallowed。
         // 显式 disallow 失败必须中止 TUN 建立并记录错误，不能吞掉造成 Mihomo/Xray 出站回环。
         VpnTunPolicy.applyExplicitDisallow(selfPolicy, packageName) { pkg ->
@@ -6636,8 +6633,11 @@ class YuyVpnService : VpnService(), EngineHost {
         if (!tunOwnership.bindIfCurrent(engine) { currentEngine }) {
             runCatching { pfd.close() }
             tunPfd = null
+            ServiceState.warnings.value = emptyList()
             throw IllegalStateException("stale engine openTun refused: engine changed during establish")
         }
+        // 跟随已绑定的 TUN，而非启动成功时会被清空的 error；建立失败不覆盖旧 TUN 的警告。
+        ServiceState.warnings.value = listOfNotNull(denylistWarning)
         // 告诉系统本 VPN 的底层网络（优先 VALIDATED），帮助系统路由/计量判断。
         val underlying = runCatching { underlyingNetworks() }.getOrDefault(emptyList())
         runCatching {
@@ -6695,6 +6695,7 @@ class YuyVpnService : VpnService(), EngineHost {
             if (!tunOwnership.releaseIfCurrentOwned(engine) { currentEngine }) return false
             runCatching { tunPfd?.close() }
             tunPfd = null
+            ServiceState.warnings.value = emptyList()
             return true
         }
     }
@@ -6875,11 +6876,9 @@ class YuyVpnService : VpnService(), EngineHost {
         return AutoCloseable { networkChangeListeners -= listener }
     }
 
-    private fun applyPerAppPolicy(builder: Builder, perApp: PerAppPolicy?, selfPolicy: SelfVpnPolicy) {
-        if (perApp == null) return
-        // 三核统一：trim + 去空 + distinct + 排序后再建 policy。
-        val packages = com.yuybox.app.engine.normalizePerAppPackages(perApp.packages)
-        if (packages.isEmpty()) return
+    private fun applyPerAppPolicy(builder: Builder, perApp: PerAppPolicy?, selfPolicy: SelfVpnPolicy): String? {
+        if (perApp == null) return null
+        val packages = VpnTunPolicy.checkedPackages(perApp, packageName)
         val failed = ArrayList<String>()
         when (perApp.mode) {
             PerAppVpnMode.ALLOWLIST -> {
@@ -6905,7 +6904,7 @@ class YuyVpnService : VpnService(), EngineHost {
             }
             PerAppVpnMode.DENYLIST -> {
                 // 列表中的应用绕过 VPN；自身归属由 openTun 中的 selfPolicy 统一处理（显式 disallow 失败即中止）。
-                packages.filter { it != packageName }.forEach { pkg ->
+                packages.forEach { pkg ->
                     try {
                         builder.addDisallowedApplication(pkg)
                     } catch (t: Throwable) {
@@ -6914,14 +6913,13 @@ class YuyVpnService : VpnService(), EngineHost {
                     }
                 }
                 // DENYLIST 失败（常见：应用已卸载）：不中止隧道，但必须明确通知/标记，不能静默。
-                if (failed.isNotEmpty()) {
-                    val message = "以下排除应用无法加入 VPN（可能已卸载或包名无效），其余设置继续生效：" +
-                        failed.joinToString("、")
+                VpnTunPolicy.denylistWarning(failed)?.let { message ->
                     serviceLog(ServiceState.LEVEL_WARN, message)
-                    ServiceState.error.value = LogRedactor.redact(message)
+                    return LogRedactor.redact(message)
                 }
             }
         }
+        return null
     }
 
     /** 当前跟踪到的底层网络：VALIDATED 优先，其次以太网/Wi-Fi/蜂窝。 */

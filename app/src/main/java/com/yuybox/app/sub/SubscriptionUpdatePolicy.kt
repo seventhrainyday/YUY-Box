@@ -1,5 +1,6 @@
 package com.yuybox.app.sub
 
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.UpdatePath
@@ -86,43 +87,8 @@ object SubscriptionUpdatePolicy {
         UpdatePath.PROXY -> "经代理 (proxy) 请求失败（仍受本地代理规则/路由影响；${endpoint?.address ?: "本地入口未就绪"}）：${redactSecrets(detail)}（$OLD_PROFILES_KEPT_ZH）"
     }
 
-    /**
-     * 1.0.15 #1（含 1.0.14 #8）：失败原因/通知/日志不得包含订阅 URL 的 token、userinfo
-     * 或 Authorization / Bearer / Basic 凭据。
-     * - 先整段脱敏 `Authorization[:=] (Bearer|Basic) <token>` 或 Authorization 整值
-     *   （必须先于独立 Bearer/Basic，否则只剩 `Authorization=<redacted>` + 裸 token）；
-     * - 再脱敏独立的 Bearer / Basic 令牌；
-     * - URL 只保留 `scheme://host[:port]`：http(s) 与 vless://uuid@host:443?... 等非 http scheme
-     *   一律去掉 userinfo、路径、query 与 fragment；
-     * - token/key/secret/password/auth/uuid 等参数值脱敏。
-     */
-    fun redactSecrets(text: String): String {
-        if (text.isBlank()) return text
-        // 1) Authorization / Proxy-Authorization 整值（含 `Authorization: Bearer <token>` / `Basic <token>`）。
-        var out = Regex("""(?i)\b((?:proxy-)?authorization)\s*[:=]\s*(?:(?:bearer|basic)\s+)?[^\s,;]+""").replace(text) { m ->
-            m.groupValues[1] + "=<redacted>"
-        }
-        // 2) 独立 Bearer 令牌（不在 Authorization 头里的裸形式）。
-        out = Regex("""(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{4,}""").replace(out) { m ->
-            m.groupValues[1] + " <redacted>"
-        }
-        // 2b) 独立 Basic 令牌（base64 形态才脱敏，避免误伤 "Basic authentication" 这类普通文本）。
-        out = Regex("""\b(Basic)\s+([A-Za-z0-9._~+/=-]{8,})""").replace(out) { m ->
-            val token = m.groupValues[2]
-            val looksLikeToken = token.any { it.isDigit() || it == '+' || it == '/' || it == '=' } ||
-                (token.any { it.isUpperCase() } && token.any { it.isLowerCase() })
-            if (looksLikeToken) m.groupValues[1] + " <redacted>" else m.value
-        }
-        // 3) URL：只保留 scheme://host（非 http(s) 的 vless://uuid@host:443?... 同样去掉 userinfo/路径/query/fragment）。
-        out = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/@\s]+@)?([^/\s?#]+)(?:[/?#][^\s]*)?""").replace(out) { m ->
-            m.groupValues[1] + m.groupValues[2]
-        }
-        // 4) 常见凭据/令牌参数（token/key/secret/password/passwd/auth/uuid 等）。
-        out = Regex("""(?i)\b(token|key|secret|password|passwd|auth|uuid|access_token|apikey|api_key)=([^&\s]+)""").replace(out) { m ->
-            m.groupValues[1] + "=<redacted>"
-        }
-        return out.take(400)
-    }
+    /** 先完整脱敏再截断，避免截断密钥后失去识别特征。 */
+    fun redactSecrets(text: String): String = LogRedactor.redact(text).take(400)
 
     /** 保留旧节点的失败订阅副本（只写本次尝试信息，绝不改写节点列表）。 */
     fun failedSubscription(
@@ -132,7 +98,7 @@ object SubscriptionUpdatePolicy {
         now: Long,
     ): Subscription = subscription.copy(
         lastAttemptAt = now,
-        lastError = reason,
+        lastError = redactSecrets(reason),
         lastPath = path,
     )
 }

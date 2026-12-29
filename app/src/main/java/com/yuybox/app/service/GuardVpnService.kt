@@ -53,9 +53,6 @@ class GuardVpnService : VpnService() {
     /** 26：marker 写失败时的明确 blocked 状态（给重试/停止入口）。 */
     @Volatile
     private var blockedStateReason: String? = null
-    /** 1.0.16 第十四轮：restore-status 终局后的阻断提示已写 blockedReason/已发通知，不重复刷屏。 */
-    @Volatile
-    private var terminalBlockedAnnounced = false
     /** 1.0.16 修正轮：本次守卫启动的 ownership token（回滚只允许停止自己的守卫）。 */
     @Volatile
     private var ownerToken: String? = null
@@ -115,7 +112,7 @@ class GuardVpnService : VpnService() {
                         "WARN",
                         "[guard] late guard start refused: ownership token revoked (action=${intent?.action})",
                     )
-                    shutdown()
+                    if (pfd == null) stopSelf(startId)
                     return START_NOT_STICKY
                 }
                 // 已存在的守卫保持原所有权（不把此前存在的守卫改记到本次接管名下）。
@@ -135,7 +132,6 @@ class GuardVpnService : VpnService() {
                 handler.removeCallbacksAndMessages(null)
                 watchdogAttempts = 0
                 watchdogGateFailures = 0
-                terminalBlockedAnnounced = false
                 scheduleWatchdog(TIMEOUT_NOTIFY_MS)
             }
         }
@@ -171,8 +167,7 @@ class GuardVpnService : VpnService() {
         }
         // 26：看门狗重试自动恢复前校验 restore-request/generation/target/用户停止标记；
         // 不满足（已被 abort、用户已停止、目标不一致）只保持阻断并通知，绝不自动恢复。
-        // 1.0.16 第十三轮：重发 ACTION_START 前必须查 restore-status 是否已有终局（started/failed），
-        // 已终局则不再重发，避免覆盖真终局/重复启动引擎。
+        if (pfd == null) return
         val restoreStatus = ProcessRestart.readRestoreStatus(this)
         val gate = GuardRestorePolicy.watchdogGate(
             restoreRequestText = ProcessRestart.readRestoreRequestText(this),
@@ -190,34 +185,6 @@ class GuardVpnService : VpnService() {
             shutdown()
             return
         }
-        if (gate == GuardRestorePolicy.WatchdogGate.SKIP_TERMINAL) {
-            val reason = GuardRestorePolicy.blockedReasonForGate(gate)
-            val announce = GuardRestorePolicy.shouldAnnounceTerminalBlocked(terminalBlockedAnnounced)
-            if (announce || blockedStateReason != reason) {
-                terminalBlockedAnnounced = true
-                // 1.0.16 第十四轮：终局后守卫仍然阻断网络，不能成为无声黑洞——
-                // 写 BLOCKED_MARKER（UI 显示 blockedReason）并发用户可见通知（只公告一次，不重复刷屏）。
-                writeBlockedReason(reason)
-                notifyBlockedWatchdog(delivered = false, exhausted = true)
-                if (announce) {
-                    PersistentLog.append(
-                        "WARN",
-                        "[guard] watchdog gate=skip_terminal restoreStatus=$restoreStatus reason=$reason; " +
-                            "restore already terminal, not resending ACTION_START; " +
-                            "wrote blockedReason and notified user (TUN kept blocking)",
-                    )
-                }
-            } else {
-                PersistentLog.append(
-                    "INFO",
-                    "[guard] watchdog gate=skip_terminal restoreStatus=$restoreStatus; " +
-                        "terminal notice already announced, not resending ACTION_START (TUN kept blocking)",
-                )
-            }
-            return
-        }
-        // 非终局 gate：新一轮/新的重试机会，允许后续再次进入终局时公告。
-        terminalBlockedAnnounced = false
         if (gate != GuardRestorePolicy.WatchdogGate.ALLOW_RETRY) {
             watchdogGateFailures += 1
             val action = GuardRestorePolicy.watchdogGateAction(gate, watchdogGateFailures)
@@ -233,7 +200,7 @@ class GuardVpnService : VpnService() {
             )
             when (action) {
                 GuardRestorePolicy.WatchdogGateAction.RETRY_LATER ->
-                    scheduleWatchdog(EngineSwitchGuardPolicy.GUARD_RETRY_INTERVAL_MS)
+                    scheduleWatchdog(GuardRestorePolicy.retryDelayMs(watchdogGateFailures))
                 GuardRestorePolicy.WatchdogGateAction.GIVE_UP_KEEP_BLOCKING ->
                     PersistentLog.append(
                         "ERROR",
@@ -263,7 +230,7 @@ class GuardVpnService : VpnService() {
                         "[guard] automatic restore retries exhausted; guard TUN stays blocking until user retries or stops",
                     )
                 } else {
-                    scheduleWatchdog(EngineSwitchGuardPolicy.GUARD_RETRY_INTERVAL_MS)
+                    scheduleWatchdog(GuardRestorePolicy.retryDelayMs(watchdogAttempts))
                 }
             }
             EngineSwitchGuardPolicy.GuardWatchdogAction.GIVE_UP_NOTIFY_KEEP_BLOCKING -> {
@@ -278,15 +245,7 @@ class GuardVpnService : VpnService() {
 
     /** 自动恢复：向 YuyVpnService 重发 ACTION_START（与跳板恢复同一入口，服务侧按 hash 幂等）。 */
     private fun requestEngineRestore(): Boolean {
-        // 1.0.16 第十三轮：发送前再查一次 restore-status，已有终局（started/failed）时绝不重发。
-        val restoreStatus = ProcessRestart.readRestoreStatus(this)
-        if (com.yuybox.app.system.RestoreHandoffPolicy.isTerminalStatus(restoreStatus)) {
-            PersistentLog.append(
-                "INFO",
-                "[guard] watchdog restore skipped: restore-status already terminal ($restoreStatus)",
-            )
-            return false
-        }
+        if (pfd == null || ProcessRestart.hasUserStopMarker(this)) return false
         // 1.0.16 第十一轮追加审计：看门狗重试必须带本轮 restore 请求的 target/generation，
         // 不能退化成无目标/无令牌的自动恢复（与跳板同一语义）。
         val request = com.yuybox.app.system.RestoreHandoffPolicy.decodeRestoreRequest(
@@ -324,7 +283,7 @@ class GuardVpnService : VpnService() {
         return runCatching {
             ContextCompat.startForegroundService(this, intent)
         }.fold(
-            onSuccess = { true },
+            onSuccess = { it != null },
             onFailure = {
                 PersistentLog.append(
                     "ERROR",
@@ -498,6 +457,7 @@ class GuardVpnService : VpnService() {
             }
         } catch (t: Throwable) {
             runCatching { fd?.close() }
+            if (pfd === fd) pfd = null
             if (pfd == null) releaseAliveLock()
             PersistentLog.append("ERROR", "[guard] failed to establish guard VPN: ${t.javaClass.name}: ${t.message}")
         }
@@ -688,6 +648,7 @@ class GuardVpnService : VpnService() {
             probeBlocking(context.applicationContext ?: context) == true
 
         /** 探测阻断状态；返回 null 表示探测异常/读不到（未知）。 */
+        @Synchronized
         private fun probeBlocking(context: Context): Boolean? {
             val app = context.applicationContext ?: context
             return try {
@@ -705,8 +666,7 @@ class GuardVpnService : VpnService() {
                     val lock = try {
                         ch.tryLock()
                     } catch (_: OverlappingFileLockException) {
-                        // 同一进程（守卫自身）持锁：仍视为阻断中
-                        return true
+                        return null // Concurrent local lock is not proof of a live TUN.
                     }
                     if (lock == null) {
                         // 其它进程（:guard）持有存活锁 -> 守卫 TUN 有效
@@ -735,6 +695,7 @@ class GuardVpnService : VpnService() {
             probeAlive(context.applicationContext ?: context) ?: true
 
         /** 探测 :guard 存活；返回 null 表示探测异常/读不到（未知）。 */
+        @Synchronized
         private fun probeAlive(context: Context): Boolean? {
             val app = context.applicationContext ?: context
             return try {
@@ -746,7 +707,7 @@ class GuardVpnService : VpnService() {
                     val lock = try {
                         ch.tryLock()
                     } catch (_: OverlappingFileLockException) {
-                        return true
+                        return null
                     }
                     if (lock == null) {
                         true

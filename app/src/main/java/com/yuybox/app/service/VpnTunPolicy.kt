@@ -1,7 +1,9 @@
 package com.yuybox.app.service
 
 import com.yuybox.app.engine.PerAppPolicy
+import com.yuybox.app.engine.normalizePerAppPackages
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.ServiceMode
 
@@ -16,6 +18,37 @@ enum class SelfVpnPolicy {
 }
 
 object VpnTunPolicy {
+    /** 会话和 UI 指纹都只合并生效中的黑名单，不恢复关闭分应用前留存的选择。 */
+    fun mergeXrayDirect(settings: AppSettings, engine: KernelEngine, translated: List<String>): AppSettings {
+        if (engine != KernelEngine.XRAY) return settings
+        val extra = normalizePerAppPackages(translated)
+        if (extra.isEmpty()) return settings
+        if (settings.perAppVpnEnabled && settings.perAppVpnMode == PerAppVpnMode.ALLOWLIST) return settings
+        val active = if (settings.perAppVpnEnabled) settings.perAppVpnPackages else emptyList()
+        return settings.copy(
+            perAppVpnEnabled = true,
+            perAppVpnMode = PerAppVpnMode.DENYLIST,
+            perAppVpnPackages = normalizePerAppPackages(active + extra),
+        )
+    }
+
+    fun checkedPackages(policy: PerAppPolicy, self: String): List<String> {
+        val packages = normalizePerAppPackages(policy.packages).filterNot { it == self }
+        check(policy.mode != PerAppVpnMode.ALLOWLIST || packages.isNotEmpty()) {
+            "分应用白名单为空，已中止建立 TUN；请至少选择一个其他应用"
+        }
+        return packages
+    }
+
+    fun denylistWarning(failed: List<String>): String? = if (failed.isEmpty()) null else
+        "以下应用未能排除，可能仍走 VPN（请检查是否已卸载或包名无效）：${failed.joinToString("、")}"
+
+    fun applyDnsServers(enabled: Boolean, servers: List<String>, add: (String) -> Boolean) {
+        if (!enabled) return
+        // 不用 any：即使首个地址成功，仍需添加其余 IPv4/IPv6 服务器。
+        check(servers.count(add) > 0) { "未能添加任何 VPN DNS 服务器，已中止建立 TUN；请检查 DNS 地址" }
+    }
+
     /**
      * 分应用设置的连接前校验（纯逻辑，可 JVM 单测）：
      * ALLOWLIST 的空列表不是「全部应用」，而是没有任何应用能进入 VPN（等于断网/误配），

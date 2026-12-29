@@ -54,13 +54,36 @@ class ConfigRedactorTest {
         // 按审计要求：Reality/WG 裸密钥（含 public_key）一律打码，宁可多打码。
         assertTrue(outbounds[0]["tls"]!!.jsonObject["reality"]!!.jsonObject["public_key"]!!.jsonPrimitive.content == "***")
         assertTrue(outbounds[1]["peers"]!!.let { it as kotlinx.serialization.json.JsonArray }[0].jsonObject["public_key"]!!.jsonPrimitive.content == "***")
-        // 私钥/预共享密钥必须打码；short_id 不是密钥可保留
+        assertFalse(redacted.contains("0123abcd"))
         assertTrue(outbounds[1]["private_key"]!!.jsonPrimitive.content == "***")
         assertTrue(outbounds[1]["peers"]!!.let { it as kotlinx.serialization.json.JsonArray }[0].jsonObject["pre_shared_key"]!!.jsonPrimitive.content == "***")
         assertTrue(outbounds[2]["password"]!!.jsonPrimitive.content == "***")
         val headers = outbounds[3]["headers"]!!.jsonObject
         assertTrue(headers["Authorization"]!!.jsonPrimitive.content == "***")
         assertTrue(headers["X-Test"]!!.jsonPrimitive.content == "visible")
+    }
+
+    @Test
+    fun masksUnprocessedTailAfterParameterLimit() {
+        val raw = "token=x ".repeat(10_000) + "token=tailSecret\nunchecked tail"
+        val out = LogRedactor.redact(raw)
+        assertTrue(out.startsWith("token=***"))
+        assertTrue(out.endsWith(ConfigRedactor.DEGRADED_MASK))
+        assertFalse(out.contains("tailSecret") || out.contains("unchecked"))
+    }
+
+    @Test
+    fun bareKeysShortIdsNaiveAndShortBasic() {
+        val wg = "+/" + "A".repeat(41) + "="
+        val reality = "_-" + "B".repeat(41)
+        val raw = "peer $wg other=$reality\nshortId=abcd short-id=dead short_id=beef\n" +
+            "naive://demo@example.org Basic YTpi basic Og=="
+        val out = LogRedactor.redact(raw)
+        assertTrue(out.contains("peer [REDACTED-KEY] other=[REDACTED-KEY]"))
+        assertTrue(out.contains("naive://[REDACTED] Basic *** Basic ***"))
+        listOf(wg, reality, "abcd", "dead", "beef", "demo", "YTpi", "Og==").forEach { assertFalse(out.contains(it)) }
+        val json = ConfigRedactor.redactJson("""{"shortId":"abcd","short-id":"dead","note":"$reality"}""")
+        assertFalse(json.contains("abcd") || json.contains("dead") || json.contains(reality))
     }
 
     @Test

@@ -1,5 +1,7 @@
 package com.yuybox.app.engine.singbox
 
+import com.yuybox.app.engine.EngineEvent
+
 /**
  * 27：sing-box `openTun` 的确定性校验策略（纯 JVM 可测）。
  * 任何「空地址名单 / autoRoute=false / Android<13 请求 exclude 路由 / MTU 与设置不一致 /
@@ -53,4 +55,12 @@ object SingBoxTunPolicy {
 
     fun protectFailedMessage(fd: Int): String =
         "protect(fd=$fd) 失败：无法保护出站套接字避免回环，已中止拨号"
+
+    /** 拒绝未受保护的单次拨号，不让单个 fd 的错误触发会话级 onEngineFailure。 */
+    fun requireProtected(fd: Int, protected: Boolean, report: (EngineEvent.Failed) -> Unit) {
+        if (protected) return
+        val message = protectFailedMessage(fd)
+        report(EngineEvent.Failed(message, fatal = false))
+        throw IllegalStateException(message)
+    }
 }

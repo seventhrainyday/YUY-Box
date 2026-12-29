@@ -9,7 +9,17 @@ data class Cidr(val address: String, val prefix: Int)
 data class PerAppPolicy(
     val mode: PerAppVpnMode,
     val packages: List<String>,
-)
+) {
+    companion object {
+        /** 保留空白名单给 openTun 拒绝，只有空黑名单才等价于无限制。 */
+        fun from(settings: com.yuybox.core.model.AppSettings): PerAppPolicy? {
+            if (!settings.perAppVpnEnabled) return null
+            val packages = normalizePerAppPackages(settings.perAppVpnPackages)
+            if (packages.isEmpty() && settings.perAppVpnMode == PerAppVpnMode.DENYLIST) return null
+            return PerAppPolicy(settings.perAppVpnMode, packages)
+        }
+    }
+}
 
 /**
  * 分应用包名统一规范化：trim、去空、去重、排序。

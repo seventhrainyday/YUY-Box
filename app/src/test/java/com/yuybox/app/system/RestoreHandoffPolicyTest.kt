@@ -38,7 +38,7 @@ class RestoreHandoffPolicyTest {
     @Test
     fun trampolineLaunchesUiAsSoonAsServiceAcknowledgesStart() {
         val maxAttempts = (RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS / 50L).toInt() - 1
-        assertEquals("500ms / 50ms 轮询 = 10 次回调（attempt 0..9）", 9, maxAttempts)
+        assertEquals("5s / 50ms 轮询 = 100 次回调（attempt 0..99）", 99, maxAttempts)
         assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(null, 0, maxAttempts))
         assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, maxAttempts - 1, maxAttempts))
         assertFalse(
@@ -49,6 +49,63 @@ class RestoreHandoffPolicyTest {
         assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.failedStatus("no-tun"), 0, maxAttempts))
         assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(null, maxAttempts, maxAttempts))
         assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, maxAttempts, maxAttempts))
+    }
+
+    @Test
+    fun trampolineAckTimeoutDoesNotMakeRestoreTerminalAndLateAckRemainsValid() {
+        val maxAttempts = (RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS / 50L).toInt() - 1
+        assertEquals(5_000L, RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS)
+        assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, 0, maxAttempts))
+        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, maxAttempts, maxAttempts))
+
+        // 超时后跳板只拉起主页；requested 本身仍非终局，迟到的同轮服务 ack 可继续推进。
+        assertFalse(RestoreHandoffPolicy.isTerminalStatus(RestoreHandoffPolicy.STATUS_REQUESTED))
+        assertTrue(RestoreHandoffPolicy.canUpdateRestoreStatus(
+            currentStatus = RestoreHandoffPolicy.STATUS_REQUESTED,
+            nextStatus = RestoreHandoffPolicy.STATUS_STARTING,
+            writerGeneration = "round-1",
+            currentGeneration = "round-1",
+        ))
+        assertTrue(RestoreHandoffPolicy.canUpdateRestoreStatus(
+            currentStatus = RestoreHandoffPolicy.STATUS_STARTING,
+            nextStatus = RestoreHandoffPolicy.STATUS_STARTED,
+            writerGeneration = "round-1",
+            currentGeneration = "round-1",
+        ))
+        assertFalse(RestoreHandoffPolicy.canUpdateRestoreStatus(
+            currentStatus = RestoreHandoffPolicy.failedStatus("service-failed"),
+            nextStatus = RestoreHandoffPolicy.STATUS_STARTING,
+            writerGeneration = "round-1",
+            currentGeneration = "round-1",
+        ))
+        assertTrue("真实的同轮 started 可纠正此前 failed",
+            RestoreHandoffPolicy.canUpdateRestoreStatus(
+                currentStatus = RestoreHandoffPolicy.failedStatus("service-failed"),
+                nextStatus = RestoreHandoffPolicy.STATUS_STARTED,
+                writerGeneration = "round-1",
+                currentGeneration = "round-1",
+            ),
+        )
+        assertFalse("starting 不得回退到 requested",
+            RestoreHandoffPolicy.canUpdateRestoreStatus(
+                currentStatus = RestoreHandoffPolicy.STATUS_STARTING,
+                nextStatus = RestoreHandoffPolicy.STATUS_REQUESTED,
+                writerGeneration = "round-1",
+                currentGeneration = "round-1",
+            ),
+        )
+        assertFalse(RestoreHandoffPolicy.canUpdateRestoreStatus(
+            currentStatus = RestoreHandoffPolicy.STATUS_REQUESTED,
+            nextStatus = RestoreHandoffPolicy.STATUS_STARTING,
+            writerGeneration = "old-round",
+            currentGeneration = "round-1",
+        ))
+        assertFalse(RestoreHandoffPolicy.canUpdateRestoreStatus(
+            currentStatus = RestoreHandoffPolicy.STATUS_STARTED,
+            nextStatus = RestoreHandoffPolicy.STATUS_FAILED,
+            writerGeneration = "round-1",
+            currentGeneration = "round-1",
+        ))
     }
 
     @Test
@@ -590,6 +647,7 @@ class RestoreHandoffPolicyTest {
             "started 是真正终局：同轮 token 的迟到 failed 不得覆盖",
             RestoreHandoffPolicy.canUpdateRestoreStatus(
                 currentStatus = RestoreHandoffPolicy.STATUS_STARTED,
+                nextStatus = RestoreHandoffPolicy.STATUS_FAILED,
                 writerGeneration = round,
                 currentGeneration = round,
             ),
@@ -598,6 +656,7 @@ class RestoreHandoffPolicyTest {
             "started 终局：不同/过期 token 不得覆盖",
             RestoreHandoffPolicy.canUpdateRestoreStatus(
                 currentStatus = RestoreHandoffPolicy.STATUS_STARTED,
+                nextStatus = RestoreHandoffPolicy.STATUS_FAILED,
                 writerGeneration = other,
                 currentGeneration = round,
             ),
@@ -606,6 +665,7 @@ class RestoreHandoffPolicyTest {
             "started 终局：只允许 not-acked 超时的写法也不得覆盖",
             RestoreHandoffPolicy.canWriteFailedTerminal(
                 currentStatus = RestoreHandoffPolicy.STATUS_STARTED,
+                terminalStatus = RestoreHandoffPolicy.failedStatus("late"),
                 writerGeneration = round,
                 currentGeneration = round,
                 onlyIfNotAcked = true,
@@ -619,6 +679,7 @@ class RestoreHandoffPolicyTest {
             "非终局的 starting 同轮可继续更新（服务写 started）",
             RestoreHandoffPolicy.canUpdateRestoreStatus(
                 currentStatus = RestoreHandoffPolicy.STATUS_STARTING,
+                nextStatus = RestoreHandoffPolicy.STATUS_STARTED,
                 writerGeneration = round,
                 currentGeneration = round,
             ),
@@ -627,6 +688,34 @@ class RestoreHandoffPolicyTest {
             "非本轮 token 不得写 starting/started",
             RestoreHandoffPolicy.canUpdateRestoreStatus(
                 currentStatus = RestoreHandoffPolicy.STATUS_REQUESTED,
+                nextStatus = RestoreHandoffPolicy.STATUS_STARTING,
+                writerGeneration = other,
+                currentGeneration = round,
+            ),
+        )
+        assertFalse(
+            "同轮 failed 不得被 requested 洗白",
+            RestoreHandoffPolicy.canUpdateRestoreStatus(
+                currentStatus = RestoreHandoffPolicy.failedStatus("old-failure"),
+                nextStatus = RestoreHandoffPolicy.STATUS_REQUESTED,
+                writerGeneration = round,
+                currentGeneration = round,
+            ),
+        )
+        assertTrue(
+            "同轮真实服务 started 可纠正 failed",
+            RestoreHandoffPolicy.canUpdateRestoreStatus(
+                currentStatus = RestoreHandoffPolicy.failedStatus("ack-timeout"),
+                nextStatus = RestoreHandoffPolicy.STATUS_STARTED,
+                writerGeneration = round,
+                currentGeneration = round,
+            ),
+        )
+        assertFalse(
+            "旧 token 即使提交 started 也不能纠正当前轮 failed",
+            RestoreHandoffPolicy.canUpdateRestoreStatus(
+                currentStatus = RestoreHandoffPolicy.failedStatus("ack-timeout"),
+                nextStatus = RestoreHandoffPolicy.STATUS_STARTED,
                 writerGeneration = other,
                 currentGeneration = round,
             ),

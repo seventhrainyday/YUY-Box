@@ -3,6 +3,7 @@ package com.yuybox.app.service
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.normalizePerAppPackages
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.ServiceMode
 import org.junit.Assert.assertEquals
@@ -13,6 +14,67 @@ import org.junit.Test
 class VpnTunPolicyTest {
     private val allow = PerAppPolicy(PerAppVpnMode.ALLOWLIST, listOf("com.example.app"))
     private val deny = PerAppPolicy(PerAppVpnMode.DENYLIST, listOf("com.example.app"))
+
+    @Test
+    fun xrayDirectNeverRevivesDisabledSelectionsInEitherMode() {
+        for (mode in PerAppVpnMode.values()) {
+            val stored = AppSettings(
+                perAppVpnEnabled = false, perAppVpnMode = mode, perAppVpnPackages = listOf("com.old"),
+            )
+            val extra = listOf(" com.new ", "", "com.new")
+            val result = VpnTunPolicy.mergeXrayDirect(stored, KernelEngine.XRAY, extra)
+            assertTrue(result.perAppVpnEnabled)
+            assertEquals(PerAppVpnMode.DENYLIST, result.perAppVpnMode)
+            assertEquals(listOf("com.new"), result.perAppVpnPackages)
+            assertEquals(stored, VpnTunPolicy.mergeXrayDirect(stored, KernelEngine.XRAY, listOf(" ")))
+            assertEquals(stored, VpnTunPolicy.mergeXrayDirect(stored, KernelEngine.MIHOMO, extra))
+            val active = stored.copy(perAppVpnEnabled = true)
+            val merged = VpnTunPolicy.mergeXrayDirect(active, KernelEngine.XRAY, extra)
+            if (mode == PerAppVpnMode.DENYLIST) {
+                assertEquals(listOf("com.new", "com.old"), merged.perAppVpnPackages)
+            } else {
+                assertEquals(active, merged)
+            }
+        }
+    }
+
+    @Test
+    fun openTunRejectsEmptyAllowlistEvenWhenPreflightWasSkipped() {
+        val self = "com.yuybox.app"
+        for (packages in listOf(emptyList(), listOf(" "), listOf(" $self "))) {
+            val settings = AppSettings(
+                perAppVpnEnabled = true, perAppVpnMode = PerAppVpnMode.ALLOWLIST, perAppVpnPackages = packages,
+            )
+            val policy = checkNotNull(PerAppPolicy.from(settings))
+            val error = runCatching { VpnTunPolicy.checkedPackages(policy, self) }.exceptionOrNull()
+            assertTrue(error is IllegalStateException && error.message.orEmpty().contains("白名单"))
+            assertEquals(null, PerAppPolicy.from(settings.copy(perAppVpnEnabled = false)))
+        }
+        assertEquals(listOf("com.example.app"), VpnTunPolicy.checkedPackages(allow, self))
+        assertTrue(VpnTunPolicy.checkedPackages(deny.copy(packages = emptyList()), self).isEmpty())
+    }
+
+    @Test
+    fun denylistFailureWarnsAboutTrafficStillEnteringVpn() {
+        val warning = checkNotNull(VpnTunPolicy.denylistWarning(listOf("com.missing")))
+        assertTrue(warning.contains("未能排除") && warning.contains("仍走 VPN") && warning.contains("com.missing"))
+        assertEquals(null, VpnTunPolicy.denylistWarning(emptyList()))
+    }
+
+    @Test
+    fun dnsRequiresOneSuccessButAttemptsAllServersUnlessDisabled() {
+        val servers = listOf("192.0.2.1", "2001:db8::1")
+        VpnTunPolicy.applyDnsServers(false, servers) { error("disabled DNS must not call Builder") }
+        for (candidates in listOf(emptyList(), servers)) {
+            val failure = runCatching { VpnTunPolicy.applyDnsServers(true, candidates) { false } }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException && failure.message.orEmpty().contains("DNS"))
+        }
+        for (valid in servers) {
+            val attempts = mutableListOf<String>()
+            VpnTunPolicy.applyDnsServers(true, servers) { attempts += it; it == valid }
+            assertEquals(servers, attempts)
+        }
+    }
 
     @Test
     fun singBoxIncludedInAllModes() {

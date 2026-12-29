@@ -71,6 +71,17 @@ class SingBoxTunPolicyTest {
     }
 
     @Test
+    fun failedProtectAbortsOnlyOneDialAndAllowsNextProtectedSocket() {
+        val reported = mutableListOf<Boolean>()
+        val failure = runCatching {
+            SingBoxTunPolicy.requireProtected(42, false) { reported += it.fatal }
+        }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException && failure.message.orEmpty().contains("fd=42"))
+        SingBoxTunPolicy.requireProtected(43, true) { reported += it.fatal }
+        assertEquals(listOf(false), reported)
+    }
+
+    @Test
     fun invalidFdIsError() {
         assertTrue(SingBoxTunPolicy.validateFd(0) is Check.Error)
         assertTrue(SingBoxTunPolicy.validateFd(-1) is Check.Error)
