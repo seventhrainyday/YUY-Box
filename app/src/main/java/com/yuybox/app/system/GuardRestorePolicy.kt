@@ -61,13 +61,13 @@ object GuardRestorePolicy {
     }
 
     /**
-     * 请求里的 generation 与磁盘当前令牌必须相等；任一侧为空（旧文件/旧请求）按兼容放行，
-     * 与跳板 generation 校验语义一致。
+     * 1.0.16 第十二轮：请求里的 generation 与磁盘当前令牌必须非空且相等。
+     * 旧文件/空令牌不再按兼容放行，否则看门狗会带着未校验的 generation 自动恢复。
      */
     private fun requestGenerationMatches(requestGeneration: String?, currentGeneration: String?): Boolean {
         val a = requestGeneration?.trim().orEmpty()
         val b = currentGeneration?.trim().orEmpty()
-        if (a.isEmpty() || b.isEmpty()) return true
+        if (a.isEmpty() || b.isEmpty()) return false
         return a == b
     }
 

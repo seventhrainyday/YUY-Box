@@ -54,10 +54,11 @@ class GuardRestorePolicyTest {
     }
 
     @Test
-    fun watchdogAcceptsLegacyRequestWithoutGenerationField() {
+    fun watchdogRejectsLegacyRequestWithoutGenerationField() {
         val legacy = RestoreHandoffPolicy.encodeRestoreRequest(true, "xray")
         assertEquals(
-            WatchdogGate.ALLOW_RETRY,
+            "第十二轮：看门狗 generation 必须真实匹配，空令牌不再放行",
+            WatchdogGate.SKIP_GENERATION_MISMATCH,
             GuardRestorePolicy.watchdogGate(legacy, "gen-9", "xray", userStopMarker = false),
         )
     }

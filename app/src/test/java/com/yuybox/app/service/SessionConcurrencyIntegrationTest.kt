@@ -164,6 +164,12 @@ class SessionConcurrencyIntegrationTest {
         /** 1.0.16 第八轮：延迟清理等锁失败次数（有界重试，不能一次失败就永久残留）。 */
         var delayedCleanupLockFailures = 0
         var delayedCleanupExhausted = 0
+        /** 1.0.16 第十二轮：清理轮次重试 / 守卫接管 / 耗尽写 FAILED 前并发注入点。 */
+        var delayedCleanupRoundRetries = 0
+        var delayedCleanupGuardTakeovers = 0
+        var delayedCleanupGuardTakeoverConfirmed = 0
+        var guardTakeoverSucceeds = true
+        var delayedCleanupExhaustedHook: (() -> Unit)? = null
         /** 1.0.16 第八轮 (d)：START/RELOAD/CYCLE 排队超时出队次数与健康会话被保留次数。 */
         var queuedCommandTimeouts = 0
         var queuedCommandHealthyPreserved = 0
@@ -177,8 +183,6 @@ class SessionConcurrencyIntegrationTest {
         var stopTimeoutHook: (() -> Unit)? = null
         /** 1.0.16 第十一轮：自动重试耗尽写状态前的并发注入点（模拟同代次新会话 acceptSeq 前进）。 */
         var stopRetryExhaustedHook: (() -> Unit)? = null
-        /** 1.0.16 第九轮：超时/拒绝收尾遇到 STARTED/STARTING 而保留状态/error 的次数。 */
-        var stopTimeoutPreservedActive = 0
         var activeSessionTimeoutsPreserved = 0
         /** 1.0.16 第九轮：延迟清理因 acceptSeq 已变化（同代次新会话被接受）而跳过的次数。 */
         var delayedCleanupAcceptSeqSkips = 0
@@ -465,23 +469,14 @@ class SessionConcurrencyIntegrationTest {
                 return
             }
             val timeoutGeneration = command.stopGeneration ?: generation.next().also { persistedGeneration = it }
-            val currentStatus = status
-            // 1.0.16 第十轮：只有确认是新会话（acceptSeq 已前进）才保留 STARTED/STARTING；
-            // 同一会话（acceptSeq 相等）或无法判定（< 0）必须写 FAILED + error 并安排真正停引擎。
-            val preserveStatus = StopTimeoutPolicy.mustPreserveActiveSessionStatus(currentStatus) &&
-                StopTimeoutPolicy.decideActiveSession(command.acceptSeqAtSubmit, acceptSeqAtTimeout) ==
-                StopTimeoutPolicy.ActiveSessionDecision.PRESERVE_NEW_SESSION
+            // 1.0.16 第十二轮：decideTimeout 已在同一临界区复检 acceptSeq——新会话已接受直接 stale 丢弃；
+            // 同会话（acceptSeq 相等）或无法判定（< 0）一律写 FAILED + error 并安排真正停引擎。
             if (StopLockWaitPolicy.CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT) {
                 stopInProgressFlag = false
                 stoppingFlag = false
             }
-            if (preserveStatus) {
-                stopTimeoutPreservedActive++
-                logs += "stop timeout side effects skipped: active session status=$currentStatus"
-            } else {
-                status = StopLockWaitPolicy.timeoutStatus()
-                error = StopLockWaitPolicy.timeoutMessage(command.source, waitMs)
-            }
+            status = StopLockWaitPolicy.timeoutStatus()
+            error = StopLockWaitPolicy.timeoutMessage(command.source, waitMs)
             scheduleDelayedStopCleanup(command, timeoutGeneration, acceptSeqAtTimeout)
         }
 
@@ -564,7 +559,10 @@ class SessionConcurrencyIntegrationTest {
             logs += "stale stop ignored: $staleReason"
         }
 
-        private suspend fun handleStop(command: SessionControlCommand.Stop): Boolean {
+        private suspend fun handleStop(
+            command: SessionControlCommand.Stop,
+            advanceNullStopGeneration: Boolean = true,
+        ): Boolean {
             val staleReason = stopCommandStaleReason(command)
             if (staleReason != null) {
                 recordStaleStop(command, staleReason)
@@ -594,21 +592,14 @@ class SessionConcurrencyIntegrationTest {
                     return false
                 }
                 val timeoutGeneration = command.stopGeneration ?: generation.next()
-                val currentStatus = status
-                val preserveStatus = StopTimeoutPolicy.mustPreserveActiveSessionStatus(currentStatus) &&
-                    StopTimeoutPolicy.decideActiveSession(command.acceptSeqAtSubmit, acceptSeqAtTimeout) ==
-                    StopTimeoutPolicy.ActiveSessionDecision.PRESERVE_NEW_SESSION
+                // 1.0.16 第十二轮：decideTimeout 已在同一临界区复检 acceptSeq——新会话已接受直接 stale 丢弃；
+                // 同会话（acceptSeq 相等）或无法判定（< 0）一律写 FAILED + error。
                 if (StopLockWaitPolicy.CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT) {
                     stopInProgressFlag = false
                     stoppingFlag = false
                 }
-                if (preserveStatus) {
-                    stopTimeoutPreservedActive++
-                    logs += "stop timeout side effects skipped: active session status=$currentStatus"
-                } else {
-                    status = StopLockWaitPolicy.timeoutStatus()
-                    error = StopLockWaitPolicy.timeoutMessage(command.source)
-                }
+                status = StopLockWaitPolicy.timeoutStatus()
+                error = StopLockWaitPolicy.timeoutMessage(command.source)
                 // 1.0.16 第八轮 (b)：不能只恢复状态，安排延迟清理真正停引擎/TUN/守卫。
                 scheduleDelayedStopCleanup(command, timeoutGeneration, acceptSeqAtTimeout)
                 return false
@@ -638,7 +629,19 @@ class SessionConcurrencyIntegrationTest {
                             logs += "inside-lock stale stop ignored: StopRequested generation changed"
                             return false
                         }
-                        generation.next().also { persistedGeneration = it }
+                        if (advanceNullStopGeneration) {
+                            generation.next().also { persistedGeneration = it }
+                        } else {
+                            // 1.0.16 第十二轮：finalizer 排空 StopRequested 不推进代次（不自我判 stale）。
+                            FinalizeDestroyPolicy.drainedStopGeneration(
+                                expectedGeneration = command.expectedGeneration,
+                                currentGeneration = currentGeneration,
+                            ) ?: run {
+                                staleStopIgnoredInsideLock++
+                                logs += "inside-lock stale stop ignored: StopRequested generation changed"
+                                return false
+                            }
+                        }
                     } else {
                         command.stopGeneration
                     }
@@ -679,46 +682,12 @@ class SessionConcurrencyIntegrationTest {
             delayedCleanupJob = scope.launch {
                 try {
                     delay(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS)
-                    repeat(StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS) { attempt ->
-                        if (!StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
-                                timeoutGeneration,
-                                generation.current(),
-                                acceptSeqAtSchedule,
-                                acceptSeq,
-                            )
-                        ) {
-                            if (acceptSeq != acceptSeqAtSchedule) delayedCleanupAcceptSeqSkips++
-                            delayedCleanupSkips++
-                            return@launch
-                        }
-                        if (!StopTimeoutRecoveryPolicy.hasResidual(
-                                enginePresent = currentEngine != null || engineRunning,
-                                tunPresent = tunOpen,
-                                guardBlocking = guardBlocking,
-                                guardAlive = guardAlive,
-                            )
-                        ) {
-                            return@launch
-                        }
-                        if (!StopLockWaitPolicy.acquireWithin(sessionMutex, StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS)) {
-                            delayedCleanupLockFailures++
-                            if (attempt < StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS - 1) {
-                                delay(StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS)
-                            }
-                            return@repeat
-                        }
-                        try {
-                            // 与生产一致：锁内复检代次、新会话接受序号、健康 STARTED 会话（任一命中都跳过）。
+                    var completedRounds = 0
+                    while (true) {
+                        for (attempt in 0 until StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS) {
                             if (!StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
                                     timeoutGeneration,
                                     generation.current(),
-                                    acceptSeqAtSchedule,
-                                    acceptSeq,
-                                ) ||
-                                StopTimeoutRecoveryPolicy.mustSkipHealthyStarted(
-                                    status,
-                                    currentEngine != null,
-                                    stopInProgressFlag,
                                     acceptSeqAtSchedule,
                                     acceptSeq,
                                 )
@@ -727,37 +696,150 @@ class SessionConcurrencyIntegrationTest {
                                 delayedCleanupSkips++
                                 return@launch
                             }
-                            delayedCleanupRuns++
-                            stopFlow.run(
-                                stopGeneration = timeoutGeneration,
-                                userStop = StopIntentPolicy.effectiveUserStop(command.userStop, userStopMarker),
-                                stopSelf = true,
-                                stopStartId = command.stopStartId,
+                            if (!StopTimeoutRecoveryPolicy.hasResidual(
+                                    enginePresent = currentEngine != null || engineRunning,
+                                    tunPresent = tunOpen,
+                                    guardBlocking = guardBlocking,
+                                    guardAlive = guardAlive,
+                                )
+                            ) {
+                                return@launch
+                            }
+                            if (!StopLockWaitPolicy.acquireWithin(
+                                    sessionMutex,
+                                    StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS,
+                                )
+                            ) {
+                                delayedCleanupLockFailures++
+                                if (attempt < StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS - 1) {
+                                    delay(StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS)
+                                }
+                                continue
+                            }
+                            try {
+                                // 与生产一致：锁内复检代次、新会话接受序号、健康 STARTED 会话（任一命中都跳过）。
+                                if (!StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
+                                        timeoutGeneration,
+                                        generation.current(),
+                                        acceptSeqAtSchedule,
+                                        acceptSeq,
+                                    ) ||
+                                    StopTimeoutRecoveryPolicy.mustSkipHealthyStarted(
+                                        status,
+                                        currentEngine != null,
+                                        stopInProgressFlag,
+                                        acceptSeqAtSchedule,
+                                        acceptSeq,
+                                    )
+                                ) {
+                                    if (acceptSeq != acceptSeqAtSchedule) delayedCleanupAcceptSeqSkips++
+                                    delayedCleanupSkips++
+                                    return@launch
+                                }
+                                delayedCleanupRuns++
+                                stopFlow.run(
+                                    stopGeneration = timeoutGeneration,
+                                    userStop = StopIntentPolicy.effectiveUserStop(command.userStop, userStopMarker),
+                                    stopSelf = true,
+                                    stopStartId = command.stopStartId,
+                                )
+                                return@launch
+                            } finally {
+                                sessionMutex.unlock()
+                            }
+                        }
+                        completedRounds++
+                        // 1.0.16 第十二轮：一轮耗尽后仍有残留 → 再调度一轮有界清理。
+                        val residual = synchronized(controlStateLock) {
+                            StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
+                                timeoutGeneration,
+                                generation.current(),
+                                acceptSeqAtSchedule,
+                                acceptSeq,
+                            ) && StopTimeoutRecoveryPolicy.hasResidual(
+                                enginePresent = currentEngine != null || engineRunning,
+                                tunPresent = tunOpen,
+                                guardBlocking = guardBlocking,
+                                guardAlive = guardAlive,
                             )
-                            return@launch
-                        } finally {
-                            sessionMutex.unlock()
+                        }
+                        if (StopTimeoutRecoveryPolicy.shouldStartAnotherCleanupRound(completedRounds, residual)) {
+                            delayedCleanupRoundRetries++
+                            delay(StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS)
+                            continue
+                        }
+                        break
+                    }
+                    delayedCleanupExhaustedHook?.invoke()
+                    // 1.0.16 第十二轮：耗尽写 FAILED 前在 controlStateLock 内复检 acceptSeq（与生产一致）。
+                    val residualNow = synchronized(controlStateLock) {
+                        if (!StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
+                                timeoutGeneration,
+                                generation.current(),
+                                acceptSeqAtSchedule,
+                                acceptSeq,
+                            )
+                        ) {
+                            null
+                        } else {
+                            StopTimeoutRecoveryPolicy.hasResidual(
+                                enginePresent = currentEngine != null || engineRunning,
+                                tunPresent = tunOpen,
+                                guardBlocking = guardBlocking,
+                                guardAlive = guardAlive,
+                            )
                         }
                     }
-                    delayedCleanupExhausted++
-                    // 1.0.16 第十轮：只有代次/acceptSeq 已前进（新会话接管）才不得覆盖；
-                    // 同一会话即使处于 STARTED/STARTING，重试耗尽也必须写 FAILED。
-                    val supersededByNewSession =
-                        !StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
-                            timeoutGeneration,
-                            generation.current(),
-                            acceptSeqAtSchedule,
-                            acceptSeq,
-                        )
-                    if (supersededByNewSession) {
+                    if (residualNow == null) {
+                        delayedCleanupExhausted++
                         logs += "stop timeout delayed cleanup exhausted but a new session owns state"
                         return@launch
                     }
-                    status = ConnectionStatus.FAILED
-                    error = StopTimeoutRecoveryPolicy.exhaustedMessage(
+                    // 1.0.16 第十二轮：耗尽后仍有残留必须尝试守卫接管（实测确认），不能直接放弃。
+                    var guardTakeoverConfirmed = false
+                    if (StopTimeoutRecoveryPolicy.shouldAttemptGuardTakeoverOnExhausted(residualNow)) {
+                        guardTakeoverConfirmed = when {
+                            guardBlocking -> true
+                            guardTakeoverSucceeds -> {
+                                guardBlocking = true
+                                guardAlive = true
+                                true
+                            }
+                            else -> false
+                        }
+                        delayedCleanupGuardTakeovers++
+                        if (guardTakeoverConfirmed) delayedCleanupGuardTakeoverConfirmed++
+                        logs += if (guardTakeoverConfirmed) {
+                            "stop timeout delayed cleanup exhausted: guard VPN takeover confirmed"
+                        } else {
+                            "stop timeout delayed cleanup exhausted: guard VPN takeover not confirmed"
+                        }
+                    }
+                    val message = StopTimeoutRecoveryPolicy.exhaustedMessage(
                         command.source,
-                        StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS,
+                        StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS * StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS,
+                        guardTakeoverConfirmed,
                     )
+                    val applied = synchronized(controlStateLock) {
+                        if (!StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
+                                timeoutGeneration,
+                                generation.current(),
+                                acceptSeqAtSchedule,
+                                acceptSeq,
+                            )
+                        ) {
+                            false
+                        } else {
+                            engineStopConfirmed = false
+                            status = ConnectionStatus.FAILED
+                            error = message
+                            true
+                        }
+                    }
+                    delayedCleanupExhausted++
+                    if (!applied) {
+                        logs += "stop timeout delayed cleanup exhausted but a new session was accepted before FAILED write"
+                    }
                 } finally {
                     if (delayedCleanupGeneration == timeoutGeneration) {
                         delayedCleanupJob = null
@@ -779,7 +861,8 @@ class SessionConcurrencyIntegrationTest {
         }
 
         /** onDestroy 排空时执行保留下来的 STOP（与队列消费者同一执行体）。 */
-        suspend fun executeDrainedStop(command: SessionControlCommand.Stop): Boolean = handleStop(command)
+        suspend fun executeDrainedStop(command: SessionControlCommand.Stop): Boolean =
+            handleStop(command, advanceNullStopGeneration = false)
 
         /**
          * 对应 YuyVpnService.onDestroy：执行排空的 STOP 后必须确认守卫 VPN 真消失；
@@ -1299,6 +1382,7 @@ class SessionConcurrencyIntegrationTest {
             var startsRedispatched: Int = 0,
             var markerCleared: Boolean = false,
             var guardConfirmCalls: Int = 0,
+            var tunClosed: Int = 0,
         )
 
         /**
@@ -1342,14 +1426,24 @@ class SessionConcurrencyIntegrationTest {
                 result.stopExecuted++
                 executeDrainedStop(command)
             }
+            onBeforeStep("closeTun")
+            // 1.0.16 第十二轮：预算耗尽/过期后不得 closeTun（检查与动作同一步完成）。
+            if (guard.allowsStep()) {
+                if (tunOpen) {
+                    tunOpen = false
+                    result.tunClosed++
+                }
+            } else {
+                skipStep("closeTun")
+            }
             onBeforeStep("writeState")
-            // 状态写入不是等待步骤：只要求仍属于所属会话（预算耗尽也要写最终状态，不能留假 STARTED）。
-            if (guard.isCurrent()) {
+            // 1.0.16 第十二轮：状态写入同样受总预算硬上限约束（预算耗尽不得写状态）。
+            if (guard.allowsStep()) {
                 result.stateWrites++
                 status = ConnectionStatus.STOPPED
                 error = null
             } else {
-                logs += guard.staleSkipMessage("writeState")
+                skipStep("writeState")
             }
             onBeforeStep("guardConfirm")
             if (guard.allowsStep()) {
@@ -2349,7 +2443,6 @@ class SessionConcurrencyIntegrationTest {
         // 1.0.16 第十轮：同一会话的 STOP 超时不得被 healthy-skip 吞掉 → 写 FAILED + error。
         assertEquals(ConnectionStatus.FAILED, s.status)
         assertNotNull(s.error)
-        assertEquals(0, s.stopTimeoutPreservedActive)
         assertFalse(s.stopInProgressFlag)
         assertEquals(1, s.delayedCleanupScheduled)
 
@@ -2459,15 +2552,23 @@ class SessionConcurrencyIntegrationTest {
         runCurrent()
         advanceTimeBy(
             (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
-                (StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS + 1) + 100,
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
         )
         runCurrent()
         settleWithoutAdvancingTime()
 
         assertEquals(
-            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS,
+            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS * StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS,
             s.delayedCleanupLockFailures,
         )
+        assertEquals(
+            "1.0.16 第十二轮：一轮耗尽后必须再调度一轮有界清理",
+            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS - 1,
+            s.delayedCleanupRoundRetries,
+        )
+        assertEquals("1.0.16 第十二轮：耗尽且有残留必须尝试守卫接管", 1, s.delayedCleanupGuardTakeovers)
         assertEquals(1, s.delayedCleanupExhausted)
         assertEquals(0, s.delayedCleanupRuns)
         // 1.0.16 第十轮：同一会话（acceptSeq 未前进）延迟清理重试耗尽必须写 FAILED + 重试提示，
@@ -2479,6 +2580,57 @@ class SessionConcurrencyIntegrationTest {
         assertTrue(s.error!!.contains("重试"))
         assertTrue("引擎仍有残留，不能谎报已停止", s.engineRunning)
         assertTrue(s.guardBlocking)
+    }
+
+    /**
+     * 1.0.16 第十二轮：耗尽写 FAILED 前必须在 controlStateLock 内复检 acceptSeq。
+     * 同代次新会话在耗尽写状态前被接受（acceptSeq 前进）时，不得写 FAILED/error 覆盖新会话。
+     */
+    @Test
+    fun delayedStopCleanupExhaustedDoesNotWriteFailedWhenNewSessionAcceptedBeforeWrite() = runTest {
+        val s = FakeSession(cleanupScope = backgroundScope)
+        s.seedRunning(guardBlocking = false, guardAlive = false)
+        s.engineStopConfirmed = true
+        backgroundScope.launch { s.consumeLoop() }
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+        s.delayedCleanupExhaustedHook = {
+            // 所有轮次耗尽后、写 FAILED 前：同代次新会话被接受（generation 不变，acceptSeq 前进）。
+            s.acceptNewSessionForTest()
+            s.status = ConnectionStatus.STARTED
+            s.error = null
+        }
+        s.onActionStop(startId = 1)
+        settleWithoutAdvancingTime()
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+        advanceTimeBy(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS + 1)
+        runCurrent()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(1, s.delayedCleanupExhausted)
+        assertEquals("同代次新会话已接受：不得写 FAILED", ConnectionStatus.STARTED, s.status)
+        assertNull("同代次新会话已接受：不得写耗尽错误", s.error)
+        assertTrue("不得覆盖新会话 engineStopConfirmed", s.engineStopConfirmed)
+        assertEquals("已被新会话接管：不得尝试守卫接管", 0, s.delayedCleanupGuardTakeovers)
+        assertTrue(s.logs.any { it.contains("new session owns state") })
+        gate.complete(Unit)
+        settleScheduler()
     }
 
     /**
@@ -2685,7 +2837,6 @@ class SessionConcurrencyIntegrationTest {
         // 1.0.16 第十轮：同一会话的 STOP 超时不得被 healthy-skip 吞掉 → 写 FAILED + error。
         assertEquals(ConnectionStatus.FAILED, s.status)
         assertNotNull(s.error)
-        assertEquals(0, s.stopTimeoutPreservedActive)
         assertFalse(s.stopInProgressFlag)
         // 与生产一致：ACTION_STOP 入口只置 stopInProgress；stopFlow 未执行，stopping 仍是 false。
         assertFalse(s.stoppingFlag)
@@ -3241,7 +3392,6 @@ class SessionConcurrencyIntegrationTest {
         assertEquals(ConnectionStatus.FAILED, started.status)
         assertNotNull(started.error)
         assertTrue(started.error!!.contains("已满"))
-        assertEquals(0, started.stopTimeoutPreservedActive)
         assertFalse(started.stopInProgressFlag)
 
         // 新会话已接受（acceptSeq 前进）时，旧 STOP 拒绝不得污染新会话（保留 STARTED + 不清 flags）。
@@ -3622,7 +3772,9 @@ class SessionConcurrencyIntegrationTest {
             runCurrent()
             advanceTimeBy(
                 (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
-                    (StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS + 1) + 100,
+                    StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                    StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                    StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
             )
             runCurrent()
             settleWithoutAdvancingTime()
@@ -4045,7 +4197,8 @@ class SessionConcurrencyIntegrationTest {
 
     /**
      * 1.0.16 第十一轮追加审计：FINALIZE_BUDGET_MS 是累计硬上限。
-     * 前一步耗尽预算后，后续需要等待的步骤（排空 STOP / 守卫确认 / 重派 START / 清 marker）必须跳过。
+     * 1.0.16 第十二轮：硬预算必须真截断全部步骤——预算耗尽后不得 closeTun、状态写入、
+     * 重派 START、清 marker（不只是跳过等待步骤）。
      */
     @Test
     fun finalizerBudgetHardCapSkipsWaitingStepsAfterExhaustion() = runTest {
@@ -4082,13 +4235,129 @@ class SessionConcurrencyIntegrationTest {
         )
 
         assertEquals("预算耗尽不得再执行排空 STOP", 0, r.stopExecuted)
-        assertEquals("非等待的状态写入仍必须落最终状态（不得留假 STARTED）", 1, r.stateWrites)
+        assertEquals("预算耗尽不得 closeTun", 0, r.tunClosed)
+        assertEquals("预算耗尽不得写状态（硬上限截断全部步骤）", 0, r.stateWrites)
         assertEquals("预算耗尽不得再做守卫确认等待", 0, r.guardConfirmCalls)
         assertEquals("预算耗尽不得重派 pending START", 0, r.startsRedispatched)
         assertFalse("预算耗尽不得清 user-stop marker", r.markerCleared)
-        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertEquals("预算耗尽后状态保持原样，不得被 finalizer 改写", ConnectionStatus.STARTED, s.status)
+        assertTrue("预算耗尽不得关闭 TUN", s.tunOpen)
         assertTrue(s.userStopMarker)
         assertTrue(s.logs.any { it.contains("预算耗尽") })
+    }
+
+    /**
+     * 1.0.16 第十二轮追加审计 (a)：onDestroy finalizer 排空 StopRequested（stopGeneration == null）时
+     * 不得推进代次（否则把自己判成 stale，后续 staleAbort 吞掉守卫确认/引擎收尾/尾随 START 重派）；
+     * 排在其后的 START 仍必须按终态一致性重派。
+     */
+    @Test
+    fun finalizerDrainedStopRequestedDoesNotAdvanceGenerationAndRedispatchesTrailingStart() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.userStopMarker = true
+        val finalizeGeneration = s.generation.current()
+        val finalizeAcceptSeq = s.acceptSeqForTest()
+        val engine = s.currentEngine
+        val stopRequested = SessionControlCommand.Stop(
+            source = "EngineEvent.StopRequested",
+            stopGeneration = null,
+            userStop = false,
+            stopStartId = 1,
+            expectedEngine = engine,
+            expectedGeneration = finalizeGeneration,
+            expectedEngineGeneration = engine?.generation,
+            acceptSeqAtSubmit = finalizeAcceptSeq,
+        )
+        val trailingStart = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = finalizeGeneration,
+            startId = 2,
+            userInitiated = true,
+        )
+
+        val r = s.runFinalizerForTest(
+            finalizeGeneration = finalizeGeneration,
+            finalizeAcceptSeq = finalizeAcceptSeq,
+            pendingStops = listOf(stopRequested),
+            pendingStarts = listOf(trailingStart),
+        )
+
+        assertEquals("排空 StopRequested 不得推进会话代次", finalizeGeneration, s.generation.current())
+        assertEquals("排空 StopRequested 仍必须真正执行停止", 1, r.stopExecuted)
+        assertEquals("finalizer 未 stale：尾随 START 不得被吞", 1, r.startsRedispatched)
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+        assertFalse(
+            "不得出现 finalizer 自我 stale 跳过日志",
+            s.logs.any { it.contains("stale onDestroy finalize step skipped") },
+        )
+    }
+
+    /**
+     * 1.0.16 第十二轮追加审计 (c)：硬预算耗尽后不得 closeTun/写状态/重派 START；
+     * 且步骤的 isCurrent 校验与动作必须同一步完成（新会话接受后不得再 closeTun/写状态/重派）。
+     */
+    @Test
+    fun finalizerCloseTunStateWriteAndRedispatchAreGatedByBudgetAndCurrentSession() = runTest {
+        // 1) 预算在 closeTun 前耗尽：closeTun / 状态写入 / 重派 START / 清 marker 全部跳过。
+        val budgetExhausted = FakeSession()
+        budgetExhausted.seedRunning()
+        budgetExhausted.userStopMarker = true
+        val gen1 = budgetExhausted.generation.current()
+        val seq1 = budgetExhausted.acceptSeqForTest()
+        val start1 = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = gen1,
+            startId = 2,
+            userInitiated = true,
+        )
+        var now = 0L
+        val r1 = budgetExhausted.runFinalizerForTest(
+            finalizeGeneration = gen1,
+            finalizeAcceptSeq = seq1,
+            pendingStarts = listOf(start1),
+            budgetMs = 100L,
+            nowMs = { now },
+            onBeforeStep = { stage ->
+                if (stage == "closeTun") now = 100L
+            },
+        )
+        assertEquals("预算耗尽不得 closeTun", 0, r1.tunClosed)
+        assertTrue("预算耗尽不得关闭 TUN", budgetExhausted.tunOpen)
+        assertEquals("预算耗尽不得写状态", 0, r1.stateWrites)
+        assertEquals(ConnectionStatus.STARTED, budgetExhausted.status)
+        assertEquals("预算耗尽不得重派 START", 0, r1.startsRedispatched)
+        assertFalse("预算耗尽不得清 marker", r1.markerCleared)
+        assertTrue(budgetExhausted.logs.any { it.contains("预算耗尽") })
+
+        // 2) closeTun 前新会话已被接受（acceptSeq 前进）：finalizer 过期，不得 closeTun/写状态/重派。
+        val stale = FakeSession()
+        stale.seedRunning()
+        stale.userStopMarker = true
+        val gen2 = stale.generation.current()
+        val seq2 = stale.acceptSeqForTest()
+        val start2 = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = gen2,
+            startId = 3,
+            userInitiated = true,
+        )
+        val r2 = stale.runFinalizerForTest(
+            finalizeGeneration = gen2,
+            finalizeAcceptSeq = seq2,
+            pendingStarts = listOf(start2),
+            onBeforeStep = { stage ->
+                if (stage == "closeTun") stale.acceptNewSessionForTest()
+            },
+        )
+        assertEquals("同代次新会话已接受：不得 closeTun", 0, r2.tunClosed)
+        assertTrue("新会话 TUN 不得被旧 finalizer 关闭", stale.tunOpen)
+        assertEquals("过期 finalizer 不得写状态", 0, r2.stateWrites)
+        assertEquals(ConnectionStatus.STARTED, stale.status)
+        assertEquals("过期 finalizer 不得重派 START", 0, r2.startsRedispatched)
+        assertFalse("过期 finalizer 不得清 marker", r2.markerCleared)
+        assertTrue(stale.logs.any { it.contains("stale onDestroy finalize step skipped") })
     }
 
     /**

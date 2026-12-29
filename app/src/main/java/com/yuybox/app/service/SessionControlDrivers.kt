@@ -50,8 +50,6 @@ internal class StopTimeoutFinalizer(
         data class Applied(
             val timeoutGeneration: Long,
             val acceptSeqAtTimeout: Long,
-            /** true = 已确认是新会话，STARTED/STARTING 状态/error 被保留。 */
-            val preservedActive: Boolean,
         ) : Outcome
     }
 
@@ -87,30 +85,19 @@ internal class StopTimeoutFinalizer(
                 )
                 return@withControlStateLock Outcome.StaleTimeout
             }
-            val currentStatus = host.currentStatus()
-            // 1.0.16 第十轮：STARTED/STARTING 只有在确认是新会话（acceptSeq 已前进）时才保留；
-            // 同一会话（acceptSeq 相等）或无法判定（< 0）必须写 FAILED + error 并安排真正停引擎。
-            val preserveStatus = StopTimeoutPolicy.mustPreserveActiveSessionStatus(currentStatus) &&
-                StopTimeoutPolicy.decideActiveSession(command.acceptSeqAtSubmit, currentAcceptSeq) ==
-                StopTimeoutPolicy.ActiveSessionDecision.PRESERVE_NEW_SESSION
             val timeoutGeneration = command.stopGeneration ?: host.advanceGeneration()
             if (StopLockWaitPolicy.CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT) {
                 host.setStopInProgress(false)
                 host.setStopping(false)
             }
-            if (preserveStatus) {
-                host.log(
-                    ServiceState.LEVEL_WARN,
-                    "stop timeout side effects skipped: active session status=$currentStatus " +
-                        "(generation=$timeoutGeneration, source=${command.source})",
-                )
-            } else {
-                host.log(ServiceState.LEVEL_ERROR, message)
-                host.setStatus(StopLockWaitPolicy.timeoutStatus())
-                host.setError(message)
-                host.notifyStatus()
-            }
-            Outcome.Applied(timeoutGeneration, currentAcceptSeq, preserveStatus)
+            // 1.0.16 第十二轮：decideTimeout 已在同一把控制锁内复检 acceptSeq——「acceptSeq 已知且已前进」
+            // 在这里必然返回 STALE_IGNORE，所以不存在「保留新会话状态」的可达分支。同会话（acceptSeq 相等）
+            // 或无法判定（< 0）一律写 FAILED + error，并安排真正停引擎。
+            host.log(ServiceState.LEVEL_ERROR, message)
+            host.setStatus(StopLockWaitPolicy.timeoutStatus())
+            host.setError(message)
+            host.notifyStatus()
+            Outcome.Applied(timeoutGeneration, currentAcceptSeq)
         }
     }
 }
@@ -125,6 +112,8 @@ internal class DelayedStopCleanupDriver(
     private val slot: DelayedCleanupSlot,
     private val host: Host,
     private val listener: Listener = object : Listener {},
+    /** 测试注入：所有轮次耗尽、写 FAILED 前的并发窗口（生产为 null）。 */
+    private val beforeExhaustedWrite: (() -> Unit)? = null,
 ) {
     interface Host {
         fun <T> withControlStateLock(block: () -> T): T
@@ -147,6 +136,12 @@ internal class DelayedStopCleanupDriver(
         fun setError(message: String)
         fun log(level: Int, message: String)
         fun notifyStatus()
+        /**
+         * 1.0.16 第十二轮：耗尽且仍有残留时的守卫接管尝试（有界、必须实测确认守卫 TUN 建立）。
+         * 调用前需在锁内复检 [timeoutGeneration] / [acceptSeqAtSchedule] 仍属当前会话。
+         * 返回 true 仅当守卫 VPN 已确认阻断。
+         */
+        fun attemptGuardTakeover(timeoutGeneration: Long, acceptSeqAtSchedule: Long): Boolean
     }
 
     interface Listener {
@@ -155,6 +150,10 @@ internal class DelayedStopCleanupDriver(
         fun onNoResidual() {}
         fun onLockFailure(attempt: Int) {}
         fun onRun() {}
+        /** 一轮有界清理耗尽且有残留，已再调度一轮。 */
+        fun onRoundRetry(completedRounds: Int) {}
+        /** 所有轮次耗尽且有残留：守卫接管尝试结果。 */
+        fun onRescue(guardTakeoverConfirmed: Boolean) {}
         fun onExhausted(supersededByNewSession: Boolean) {}
     }
 
@@ -180,6 +179,43 @@ internal class DelayedStopCleanupDriver(
         acceptSeqAtSchedule: Long,
     ) {
         delay(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS)
+        var completedRounds = 0
+        while (true) {
+            if (runCleanupRound(command, timeoutGeneration, acceptSeqAtSchedule) != RoundOutcome.EXHAUSTED) {
+                return
+            }
+            completedRounds++
+            // 1.0.16 第十二轮：一轮耗尽后仍有残留 → 再调度一轮有界清理，不能直接放弃让残留永久存在。
+            val residual = host.withControlStateLock {
+                StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
+                    timeoutGeneration,
+                    host.currentGeneration(),
+                    acceptSeqAtSchedule,
+                    host.currentAcceptSeq(),
+                ) && host.hasResidual()
+            }
+            if (StopTimeoutRecoveryPolicy.shouldStartAnotherCleanupRound(completedRounds, residual)) {
+                host.log(
+                    ServiceState.LEVEL_WARN,
+                    "stop timeout delayed cleanup round=$completedRounds/" +
+                        "${StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS} exhausted with residual; " +
+                        "scheduling another bounded round (source=${command.source}, " +
+                        "timeoutGeneration=$timeoutGeneration)",
+                )
+                listener.onRoundRetry(completedRounds)
+                delay(StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS)
+                continue
+            }
+            finishExhausted(command, timeoutGeneration, acceptSeqAtSchedule)
+            return
+        }
+    }
+
+    private suspend fun runCleanupRound(
+        command: SessionControlCommand.Stop,
+        timeoutGeneration: Long,
+        acceptSeqAtSchedule: Long,
+    ): RoundOutcome {
         repeat(StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS) { attempt ->
             val staleSnapshot = host.withControlStateLock {
                 val currentGeneration = host.currentGeneration()
@@ -204,12 +240,12 @@ internal class DelayedStopCleanupDriver(
                     staleByAcceptSeq = acceptSeqAtSchedule >= 0L && acceptSeqAtSchedule != staleSnapshot.third,
                     insideLock = false,
                 )
-                return
+                return RoundOutcome.SKIPPED
             }
             if (!host.hasResidual()) {
                 host.log(ServiceState.LEVEL_INFO, "stop timeout delayed cleanup: no residual engine/TUN/guard")
                 listener.onNoResidual()
-                return
+                return RoundOutcome.NO_RESIDUAL
             }
             if (!host.acquireSessionMutex(StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS)) {
                 host.log(
@@ -259,7 +295,7 @@ internal class DelayedStopCleanupDriver(
                             acceptSeqAtSchedule >= 0L && acceptSeqAtSchedule != currentAcceptSeq,
                         insideLock = true,
                     )
-                    return
+                    return RoundOutcome.SKIPPED
                 }
                 listener.onRun()
                 val handled = host.runStopFlow(
@@ -273,27 +309,36 @@ internal class DelayedStopCleanupDriver(
                     "stop timeout delayed cleanup executed: handled=$handled generation=$timeoutGeneration " +
                         "source=${command.source}",
                 )
-                return
+                return RoundOutcome.RUN
             } finally {
                 host.releaseSessionMutex()
             }
         }
-        val message = StopTimeoutRecoveryPolicy.exhaustedMessage(
-            command.source,
-            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS,
-        )
-        host.log(ServiceState.LEVEL_ERROR, message)
-        // 1.0.16 第十轮：只有「代次/acceptSeq 已前进（新会话接管）」时才不得覆盖状态/错误；
-        // 同一会话（acceptSeq 相等）即使状态是 STARTED/STARTING，重试耗尽也必须写 FAILED。
-        val supersededByNewSession = host.withControlStateLock {
-            !StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
-                timeoutGeneration,
-                host.currentGeneration(),
-                acceptSeqAtSchedule,
-                host.currentAcceptSeq(),
-            )
+        return RoundOutcome.EXHAUSTED
+    }
+
+    private suspend fun finishExhausted(
+        command: SessionControlCommand.Stop,
+        timeoutGeneration: Long,
+        acceptSeqAtSchedule: Long,
+    ) {
+        beforeExhaustedWrite?.invoke()
+        // 1.0.16 第十二轮：控制锁内复检代次 + acceptSeq；同代次新会话被接受（acceptSeq 前进）时
+        // 不得写 FAILED 覆盖新会话，也不再尝试守卫接管。
+        val residualNow = host.withControlStateLock {
+            if (!StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
+                    timeoutGeneration,
+                    host.currentGeneration(),
+                    acceptSeqAtSchedule,
+                    host.currentAcceptSeq(),
+                )
+            ) {
+                null
+            } else {
+                host.hasResidual()
+            }
         }
-        if (supersededByNewSession) {
+        if (residualNow == null) {
             host.log(
                 ServiceState.LEVEL_WARN,
                 "stop timeout delayed cleanup exhausted but a new session owns state; " +
@@ -302,12 +347,62 @@ internal class DelayedStopCleanupDriver(
             listener.onExhausted(supersededByNewSession = true)
             return
         }
-        host.setEngineStopConfirmed(false)
-        host.setStatus(ConnectionStatus.FAILED)
-        host.setError(message)
+        // 1.0.16 第十二轮：耗尽后引擎/守卫仍在跑时，先尝试守卫接管（实测确认），不能直接放弃。
+        var guardTakeoverConfirmed = false
+        if (StopTimeoutRecoveryPolicy.shouldAttemptGuardTakeoverOnExhausted(residualNow)) {
+            guardTakeoverConfirmed = runCatching {
+                host.attemptGuardTakeover(timeoutGeneration, acceptSeqAtSchedule)
+            }.getOrDefault(false)
+            listener.onRescue(guardTakeoverConfirmed)
+            host.log(
+                if (guardTakeoverConfirmed) ServiceState.LEVEL_WARN else ServiceState.LEVEL_ERROR,
+                if (guardTakeoverConfirmed) {
+                    "stop timeout delayed cleanup exhausted: guard VPN takeover confirmed " +
+                        "(blocking=true, source=${command.source}, timeoutGeneration=$timeoutGeneration)"
+                } else {
+                    "stop timeout delayed cleanup exhausted: guard VPN takeover not confirmed " +
+                        "(source=${command.source}, timeoutGeneration=$timeoutGeneration); " +
+                        "keeping FAILED + cleanup entry"
+                },
+            )
+        }
+        val message = StopTimeoutRecoveryPolicy.exhaustedMessage(
+            command.source,
+            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS * StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS,
+            guardTakeoverConfirmed,
+        )
+        // 1.0.16 第十二轮：写 FAILED/error 与 acceptSeq 复检必须在同一把 controlStateLock 内原子完成；
+        // 否则复检通过后同代次新会话被接受（acceptSeq 前进）仍会被 FAILED 覆盖。
+        val applied = host.withControlStateLock {
+            if (!StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
+                    timeoutGeneration,
+                    host.currentGeneration(),
+                    acceptSeqAtSchedule,
+                    host.currentAcceptSeq(),
+                )
+            ) {
+                false
+            } else {
+                host.setEngineStopConfirmed(false)
+                host.setStatus(ConnectionStatus.FAILED)
+                host.setError(message)
+                true
+            }
+        }
+        if (!applied) {
+            host.log(
+                ServiceState.LEVEL_WARN,
+                "stop timeout delayed cleanup exhausted but a new session was accepted before " +
+                    "FAILED write; not overwriting status/error (timeoutGeneration=$timeoutGeneration)",
+            )
+            listener.onExhausted(supersededByNewSession = true)
+            return
+        }
+        host.log(ServiceState.LEVEL_ERROR, message)
         host.notifyStatus()
         listener.onExhausted(supersededByNewSession = false)
     }
 
     private enum class SkipReason { STALE, HEALTHY }
+    private enum class RoundOutcome { RUN, SKIPPED, NO_RESIDUAL, EXHAUSTED }
 }

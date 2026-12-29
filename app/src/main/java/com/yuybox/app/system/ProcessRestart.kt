@@ -59,7 +59,12 @@ object ProcessRestart {
         writeRestoreRequest(context, enabled, normalizedTarget)
         writeRestoreStatus(
             context,
-            if (enabled) RestoreHandoffPolicy.STATUS_REQUESTED else RestoreHandoffPolicy.STATUS_STARTED,
+            if (enabled) {
+                RestoreHandoffPolicy.STATUS_REQUESTED
+            } else {
+                // 1.0.16 第十二轮：未请求恢复/abort 是明确终局 failed，不能写成 started 假成功。
+                RestoreHandoffPolicy.failedStatus("restore-disabled")
+            },
         )
     }
 
@@ -87,16 +92,11 @@ object ProcessRestart {
         targetEngine: String?,
         generation: String? = null,
     ) {
-        runCatching {
-            val file = java.io.File(context.filesDir, RESTORE_REQUEST_FILE)
-            val tmp = java.io.File(context.filesDir, RESTORE_REQUEST_FILE + ".tmp")
-            tmp.writeText(RestoreHandoffPolicy.encodeRestoreRequest(enabled, targetEngine, generation))
-            if (file.exists()) file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
-            }
-        }
+        writeTextAtomically(
+            context,
+            RESTORE_REQUEST_FILE,
+            RestoreHandoffPolicy.encodeRestoreRequest(enabled, targetEngine, generation),
+        )
     }
 
     /** 每次直接读磁盘（不走 SharedPreferences 缓存），供 :restart 跳板读取最新恢复请求/取消标记。 */
@@ -104,16 +104,7 @@ object ProcessRestart {
         runCatching { java.io.File(context.filesDir, RESTORE_REQUEST_FILE).readText() }.getOrNull()
 
     fun writeRestoreStatus(context: Context, status: String) {
-        runCatching {
-            val file = java.io.File(context.filesDir, RESTORE_STATUS_FILE)
-            val tmp = java.io.File(context.filesDir, RESTORE_STATUS_FILE + ".tmp")
-            tmp.writeText(status)
-            if (file.exists()) file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
-            }
-        }
+        writeTextAtomically(context, RESTORE_STATUS_FILE, status)
     }
 
     fun readRestoreStatus(context: Context): String? =
@@ -125,7 +116,7 @@ object ProcessRestart {
 
     /** 每次切核写一个新的跳板令牌；跳板实例据此判断自己是否已被更新的重启取代。 */
     fun writeTrampolineGeneration(context: Context, generation: String) {
-        runCatching { java.io.File(context.filesDir, TRAMPOLINE_GENERATION_FILE).writeText(generation) }
+        writeTextAtomically(context, TRAMPOLINE_GENERATION_FILE, generation)
     }
 
     fun readTrampolineGeneration(context: Context): String? =
@@ -144,14 +135,28 @@ object ProcessRestart {
     fun writeSessionGeneration(context: Context, generation: Long) {
         if (generation <= 0L) return
         val app = context.applicationContext ?: context
+        writeTextAtomically(app, SESSION_GENERATION_FILE, generation.toString())
+    }
+
+    /**
+     * 1.0.16 第十二轮：状态/restore-request 文件原子写使用唯一临时文件名（tmp + pid + 纳秒），
+     * 写完再 rename 覆盖，避免并发写共用同一个 .tmp 互相覆盖/读到半截内容。
+     */
+    private fun writeTextAtomically(context: Context, name: String, text: String) {
+        val app = context.applicationContext ?: context
         runCatching {
-            val file = java.io.File(app.filesDir, SESSION_GENERATION_FILE)
-            val tmp = java.io.File(app.filesDir, SESSION_GENERATION_FILE + ".tmp")
-            tmp.writeText(generation.toString())
-            if (file.exists()) file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
+            val dir = app.filesDir
+            val file = java.io.File(dir, name)
+            val tmp = java.io.File(dir, "$name.tmp-${Process.myPid()}-${System.nanoTime()}")
+            try {
+                tmp.writeText(text)
+                if (file.exists()) file.delete()
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
+            } finally {
+                if (tmp.exists()) tmp.delete()
             }
         }
     }
@@ -159,7 +164,7 @@ object ProcessRestart {
     /** 26：用户主动停止标记（守卫看门狗据此不再自动恢复，只保持阻断等待用户操作）。 */
     fun writeUserStopMarker(context: Context) {
         val app = context.applicationContext ?: context
-        runCatching { java.io.File(app.filesDir, USER_STOP_MARKER_FILE).writeText(System.currentTimeMillis().toString()) }
+        writeTextAtomically(app, USER_STOP_MARKER_FILE, System.currentTimeMillis().toString())
     }
 
     fun clearUserStopMarker(context: Context) {
@@ -310,6 +315,11 @@ object ProcessRestart {
         val guardBlocking = guardActive || GuardVpnService.isBlocking(app)
         PersistentLog.append("ERROR", "[ENGINE] engine switch aborted: $reason")
         markAutoConnect(app, false)
+        // 1.0.16 第十二轮：abort 必须留下明确 failed 终局，代理模式/跳板失败都不能停在 requested/starting。
+        writeRestoreStatus(
+            app,
+            RestoreHandoffPolicy.failedStatus(if (hasUserStopMarker(app)) "user-stop" else "restart-aborted"),
+        )
         // 26：abort 递增/替换 generation，使已发出的旧跳板/旧守卫自动恢复请求立即失效。
         runCatching {
             writeTrampolineGeneration(

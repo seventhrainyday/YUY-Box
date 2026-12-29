@@ -106,16 +106,16 @@ class RestoreHandoffPolicyTest {
             "系统复用的旧跳板实例读到新令牌必须退出，不得再发 ACTION_START/拉 UI",
             RestoreHandoffPolicy.trampolineGenerationMatches("2000-42", "1000-42"),
         )
-        assertTrue(
-            "旧版 Intent 无令牌或磁盘写失败时按兼容放行",
+        assertFalse(
+            "第十二轮：旧版 Intent 无令牌不再放行（令牌必须真实匹配）",
             RestoreHandoffPolicy.trampolineGenerationMatches("1000-42", null),
         )
-        assertTrue(
-            "磁盘无记录时按兼容放行",
+        assertFalse(
+            "第十二轮：磁盘无记录不再放行（fail-closed）",
             RestoreHandoffPolicy.trampolineGenerationMatches(null, "1000-42"),
         )
-        assertTrue(
-            "空令牌/空文件按兼容放行",
+        assertFalse(
+            "第十二轮：空令牌/空文件不再放行",
             RestoreHandoffPolicy.trampolineGenerationMatches("", ""),
         )
     }
@@ -198,23 +198,49 @@ class RestoreHandoffPolicyTest {
         val pending = RestoreSignalPolicy.Pending(generation = 7L, target = "xray", restartToken = "1000-42")
         assertTrue(
             "同代次同目标的 started/failed 才能消费本轮恢复信号",
-            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(generation = 7L, target = "xray")),
+            RestoreSignalPolicy.matches(
+                pending,
+                RestoreSignalPolicy.Event(generation = 7L, target = "xray", restartToken = "1000-42"),
+            ),
         )
         assertTrue(
             "事件未带 target 时只按 generation 校验",
-            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(generation = 7L)),
+            RestoreSignalPolicy.matches(
+                pending,
+                RestoreSignalPolicy.Event(generation = 7L, restartToken = "1000-42"),
+            ),
         )
         assertFalse(
             "旧代次失败不得误消费本轮恢复信号",
-            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(generation = 6L, target = "xray")),
+            RestoreSignalPolicy.matches(
+                pending,
+                RestoreSignalPolicy.Event(generation = 6L, target = "xray", restartToken = "1000-42"),
+            ),
         )
         assertFalse(
             "空 generation 的非全局事件不得消费任何 pending",
-            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(target = "xray")),
+            RestoreSignalPolicy.matches(
+                pending,
+                RestoreSignalPolicy.Event(target = "xray", restartToken = "1000-42"),
+            ),
         )
         assertFalse(
             "目标内核不一致不得消费",
-            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(generation = 7L, target = "mihomo")),
+            RestoreSignalPolicy.matches(
+                pending,
+                RestoreSignalPolicy.Event(generation = 7L, target = "mihomo", restartToken = "1000-42"),
+            ),
+        )
+        assertFalse(
+            "第十二轮：restartToken 不一致不得消费",
+            RestoreSignalPolicy.matches(
+                pending,
+                RestoreSignalPolicy.Event(generation = 7L, target = "xray", restartToken = "2000-42"),
+            ),
+        )
+        assertFalse(
+            "第十二轮：pending 带 restartToken 时事件空令牌不得消费",
+            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(generation = 7L, target = "xray")),
         )
         assertTrue(
             "用户停止/服务销毁是全局终态，必须能终结任意 pending",
@@ -223,7 +249,10 @@ class RestoreHandoffPolicyTest {
         // pending 目标为空（active 任意内核）：带 target 的事件仍匹配。
         val activeTarget = RestoreSignalPolicy.Pending(generation = 7L, target = null)
         assertTrue(
-            RestoreSignalPolicy.matches(activeTarget, RestoreSignalPolicy.Event(generation = 7L, target = "mihomo")),
+            RestoreSignalPolicy.matches(
+                activeTarget,
+                RestoreSignalPolicy.Event(generation = 7L, target = "mihomo", restartToken = null),
+            ),
         )
         // 同一代次内新旧恢复请求重叠：startId 不匹配的旧命令不得消费新 pending。
         val withStartId = RestoreSignalPolicy.Pending(generation = 7L, target = "xray", startId = 9)
@@ -316,5 +345,82 @@ class RestoreHandoffPolicyTest {
         // 没有 in-flight 命令，或 in-flight 就是 pending 归属方：放行。
         assertFalse(RestoreSignalPolicy.shouldRejectInFlightSignal(6, 0, null))
         assertFalse(RestoreSignalPolicy.shouldRejectInFlightSignal(6, 6, null))
+    }
+
+    // ===== 1.0.16 第十二轮追加审计：TTL 终局 / restart-in-flight / 令牌真校验 / 原子重派 =====
+
+    @Test
+    fun pendingRestoreExecutionTtlAlwaysProducesTimeoutTerminal() {
+        assertTrue(RestoreSignalPolicy.RESTORE_EXECUTION_TTL_MS in 1..60_000L)
+        assertFalse(RestoreSignalPolicy.isExecutionTtlExpired(0L, 99_999L))
+        assertFalse(
+            RestoreSignalPolicy.isExecutionTtlExpired(
+                startedAtMs = 1_000L,
+                nowMs = 1_000L + RestoreSignalPolicy.RESTORE_EXECUTION_TTL_MS - 1L,
+            ),
+        )
+        assertTrue(
+            "执行期等待达到 TTL 必须判定超时",
+            RestoreSignalPolicy.isExecutionTtlExpired(
+                startedAtMs = 1_000L,
+                nowMs = 1_000L + RestoreSignalPolicy.RESTORE_EXECUTION_TTL_MS,
+            ),
+        )
+        val timeout = RestoreSignalPolicy.timeoutStatus()
+        assertTrue(RestoreHandoffPolicy.isFailedStatus(timeout))
+        assertTrue(timeout.contains("timeout"))
+        assertTrue(RestoreHandoffPolicy.isTerminalStatus(timeout))
+    }
+
+    @Test
+    fun restartInFlightNeverReportsStartedAsSuccess() {
+        assertFalse(
+            "重启交接中即使旧服务状态已启动也不能写 started",
+            RestoreSignalPolicy.startedAllowed(restartInFlight = true, serviceConfirmed = true),
+        )
+        assertFalse(RestoreSignalPolicy.startedAllowed(restartInFlight = false, serviceConfirmed = false))
+        assertTrue(
+            "只有无重启交接且服务真正确认启动才允许 started",
+            RestoreSignalPolicy.startedAllowed(restartInFlight = false, serviceConfirmed = true),
+        )
+    }
+
+    @Test
+    fun restartTokenMustBePresentAndMatchTrampolineAndRequestGeneration() {
+        assertTrue(
+            RestoreHandoffPolicy.restoreRestartTokenMatches("1000-42", "1000-42", "1000-42"),
+        )
+        assertFalse(
+            "空 incoming 令牌不得放行",
+            RestoreHandoffPolicy.restoreRestartTokenMatches("1000-42", "1000-42", null),
+        )
+        assertFalse(
+            "旧令牌不得放行",
+            RestoreHandoffPolicy.restoreRestartTokenMatches("2000-42", "2000-42", "1000-42"),
+        )
+        assertFalse(
+            "restore-request 与跳板 generation 不一致不得放行",
+            RestoreHandoffPolicy.restoreRestartTokenMatches("2000-42", "1000-42", "1000-42"),
+        )
+        assertFalse(
+            "磁盘令牌缺失不得放行",
+            RestoreHandoffPolicy.restoreRestartTokenMatches(null, null, "1000-42"),
+        )
+    }
+
+    @Test
+    fun restoreTerminalAndRedispatchDecisionIsShared() {
+        assertFalse(
+            "销毁已写 restore 终局时不得重派 restore START",
+            RestoreSignalPolicy.shouldRedispatchAfterTerminal(startRestore = true, terminalWritten = true),
+        )
+        assertTrue(
+            "非 restore 的用户 START 仍可重派",
+            RestoreSignalPolicy.shouldRedispatchAfterTerminal(startRestore = false, terminalWritten = true),
+        )
+        assertTrue(
+            "未写终局时 restore START 可重派",
+            RestoreSignalPolicy.shouldRedispatchAfterTerminal(startRestore = true, terminalWritten = false),
+        )
     }
 }

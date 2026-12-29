@@ -24,6 +24,8 @@ class EngineRestartActivity : Activity() {
     private var uiLaunchRequested = false
     private var resumed = false
     private var requestValid = false
+    /** 1.0.16 第十二轮：正常拉起 UI 后 finish 不算「跳板被杀」，不写兜底失败。 */
+    private var finishedNormally = false
     private var requestToken = ""
     private var requestReceivedAt = 0L
     private var extraRestore = false
@@ -68,6 +70,36 @@ class EngineRestartActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        // 1.0.16 第十二轮：跳板被系统/用户销毁而恢复流程尚未写出终局时，兜底写 failed，
+        // 不能让看门狗/UI 永远等 requested/starting。
+        if (!finishedNormally) {
+            // 即使 Activity 尚未走到 handleRestartIntent 就被销毁，也用 Intent 里的令牌确认仍是本轮请求，
+            // 避免旧实例销毁误伤已被更新 generation 取代的新一轮恢复。
+            val token = requestToken.ifBlank {
+                intent?.getStringExtra(ProcessRestart.EXTRA_RESTART_GENERATION).orEmpty()
+            }
+            val generationCurrent = RestoreHandoffPolicy.trampolineGenerationMatches(
+                ProcessRestart.readTrampolineGeneration(this),
+                token,
+            )
+            if (generationCurrent) {
+                val request = resolveRequest()
+                if (request?.enabled == true) {
+                    val status = ProcessRestart.readRestoreStatus(this)
+                    if (!RestoreHandoffPolicy.isTerminalStatus(status)) {
+                        ProcessRestart.writeRestoreStatus(
+                            this,
+                            RestoreHandoffPolicy.failedStatus("trampoline-destroyed"),
+                        )
+                        PersistentLog.append(
+                            "WARN",
+                            "[ENGINE] restart trampoline destroyed before restore terminal " +
+                                "(status=${status ?: "none"}); wrote failed terminal",
+                        )
+                    }
+                }
+            }
+        }
         super.onDestroy()
     }
 
@@ -305,6 +337,8 @@ class EngineRestartActivity : Activity() {
     private fun launchMainActivity() {
         if (uiLaunchRequested) return
         uiLaunchRequested = true
+        // 正常完成路径：无论 UI 拉起成功与否，后续 finish 都不得被 onDestroy 误判为跳板被杀。
+        finishedNormally = true
         if (!isCurrentGeneration()) {
             PersistentLog.append(
                 "WARN",

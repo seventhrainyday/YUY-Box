@@ -14,8 +14,8 @@ import java.util.concurrent.atomic.AtomicLong
  * - 1.0.16 追加审计：新进程不能恒从 0 开始（守卫 stopAfterNewTunEstablished 会一直判 generation
  *   无效）。默认起始值改为有效值 1，并支持从持久化值恢复；同进程 [next] 递增语义不变。
  */
-class SessionGeneration(initial: Long = 1L) {
-    private val value = AtomicLong(initial)
+class SessionGeneration private constructor(private val value: AtomicLong) {
+    constructor(initial: Long = 1L) : this(AtomicLong(initial))
 
     fun current(): Long = value.get()
 
@@ -33,6 +33,61 @@ class SessionGeneration(initial: Long = 1L) {
 
         fun fromPersisted(persisted: Long?): SessionGeneration =
             SessionGeneration(initialFromPersisted(persisted))
+
+        // ===== 1.0.16 第十二轮追加审计：进程级共享会话状态 =====
+        // 服务实例重建时旧实例的 onDestroy finalizer 仍在后台运行；若 generation/acceptSeq 是
+        // 实例字段，旧 finalizer 永远看不到新实例已推进的会话，会把过期状态当成当前会话。
+        // 这里改为进程级静态共享（同进程所有实例读写同一组 AtomicLong），并共享控制状态锁，
+        // 使「isCurrent 校验 + 动作」跨实例也不会被新会话接受插入。
+        private val sharedLock = Any()
+        private val sharedGeneration = AtomicLong(INITIAL_GENERATION)
+        private val sharedAcceptSeqValue = AtomicLong(0L)
+        private val sharedControlLock = Any()
+        private val sharedSessionMutex = Mutex()
+        private var sharedInitialized = false
+
+        /**
+         * 进程级共享的会话代次视图。首次调用从持久化值恢复；后续实例/旧 finalizer 复用同一值，
+         * 持久化值更高时单调提升（绝不回退）。
+         */
+        fun sharedFromPersisted(persisted: Long?): SessionGeneration = synchronized(sharedLock) {
+            val persistedValue = initialFromPersisted(persisted)
+            if (!sharedInitialized) {
+                sharedGeneration.set(persistedValue)
+                sharedInitialized = true
+            } else if (persistedValue > sharedGeneration.get()) {
+                sharedGeneration.set(persistedValue)
+            }
+            SessionGeneration(sharedGeneration)
+        }
+
+        /** 进程级共享的「新会话接受序号」原子量（与 generation 一样跨服务实例共享）。 */
+        fun sharedAcceptSeq(): AtomicLong = sharedAcceptSeqValue
+
+        /** 进程级共享的控制状态锁（generation/acceptSeq 递增与 finalizer 校验共用）。 */
+        fun sharedControlStateLock(): Any = sharedControlLock
+
+        /**
+         * 进程级共享的会话互斥锁：旧实例 finalizer 的停止执行与新实例的会话接受/启动必须串行，
+         * 否则旧 finalizer 通过 isCurrent 检查后、stopFlow 写状态前仍可能被新实例会话插入。
+         */
+        fun sharedSessionMutex(): Mutex = sharedSessionMutex
+
+        fun currentSharedGeneration(): Long = sharedGeneration.get()
+
+        fun currentSharedAcceptSeq(): Long = sharedAcceptSeqValue.get()
+
+        /** 测试用：重置进程级共享状态，避免用例间相互影响。 */
+        fun resetSharedForTest(
+            generation: Long = INITIAL_GENERATION,
+            acceptSeq: Long = 0L,
+        ) {
+            synchronized(sharedLock) {
+                sharedGeneration.set(generation)
+                sharedAcceptSeqValue.set(acceptSeq)
+                sharedInitialized = true
+            }
+        }
     }
 }
 
@@ -840,6 +895,17 @@ object FinalizeDestroyPolicy {
     )
 
     /**
+     * 1.0.16 第十二轮追加审计：onDestroy finalizer 排空 StopRequested（stopGeneration == null）时，
+     * 不得再推进会话代次（否则会把 finalizer 自己判成过期，后续 staleAbort 吞掉守卫确认/引擎收尾/
+     * 尾随 START 重派）。这里直接沿用命令提交时的 expectedGeneration（缺省为当前代次）。
+     * 返回 null 表示 expectedGeneration 已不是当前代次，该 StopRequested 已 stale，必须丢弃。
+     */
+    fun drainedStopGeneration(expectedGeneration: Long?, currentGeneration: Long): Long? = when {
+        expectedGeneration != null && expectedGeneration != currentGeneration -> null
+        else -> expectedGeneration ?: currentGeneration
+    }
+
+    /**
      * 排空 STOP 的 stopFlow 等待预算：等锁 + cleanup engine.stop + 守卫停止确认共用同一剩余预算，
      * 绝不各自再给一份完整超时（否则多步相加突破 FINALIZE_BUDGET_MS）。
      */
@@ -1060,6 +1126,11 @@ object StopTimeoutRecoveryPolicy {
     const val MAX_CLEANUP_ATTEMPTS: Int = 3
     /** 两次尝试之间的间隔。 */
     const val RETRY_INTERVAL_MS: Long = 500L
+    /**
+     * 1.0.16 第十二轮追加审计：一轮有界清理耗尽后若仍有残留，最多再跑的有界轮数（总轮数）。
+     * 每轮仍为 [MAX_CLEANUP_ATTEMPTS] 次等锁尝试，总次数 = MAX_CLEANUP_ATTEMPTS * MAX_CLEANUP_ROUNDS。
+     */
+    const val MAX_CLEANUP_ROUNDS: Int = 2
 
     /** 超时代次仍为当前代次时才允许执行延迟清理（新会话/新停止已接管则不得触碰）。 */
     fun shouldRunCleanup(timeoutGeneration: Long, currentGeneration: Long): Boolean =
@@ -1114,6 +1185,35 @@ object StopTimeoutRecoveryPolicy {
     fun exhaustedMessage(source: String, attempts: Int): String =
         "停止超时后的延迟清理未完成（source=$source, attempts=$attempts）：引擎/守卫可能仍在运行，" +
             "已标记失败并保留收尾入口，请重新打开应用再断开/连接以重试清理"
+
+    /**
+     * 1.0.16 第十二轮追加审计：一轮耗尽后是否再调度一轮有界清理。
+     * 只有「仍有引擎/TUN/守卫残留」且未达总轮数上限时才继续；无残留或新会话已接管则不再重试。
+     */
+    fun shouldStartAnotherCleanupRound(completedRounds: Int, residual: Boolean): Boolean =
+        residual && completedRounds < MAX_CLEANUP_ROUNDS
+
+    /**
+     * 1.0.16 第十二轮追加审计：所有有界清理轮次耗尽且仍有残留时，必须先尝试守卫接管
+     * （实测确认守卫 TUN 建立），不能直接放弃让残留永久存在。
+     */
+    fun shouldAttemptGuardTakeoverOnExhausted(residual: Boolean): Boolean = residual
+
+    /**
+     * 1.0.16 第十二轮追加审计：耗尽后的明确错误。守卫接管已确认时写明阻断状态；
+     * 未确认时写明引擎/守卫可能仍在运行。两者都保留收尾入口（engineStopConfirmed=false + 重试提示）。
+     */
+    fun exhaustedMessage(
+        source: String,
+        attempts: Int,
+        guardTakeoverConfirmed: Boolean,
+    ): String = if (guardTakeoverConfirmed) {
+        "停止超时后的延迟清理未完成（source=$source, attempts=$attempts）：引擎仍未确认停止，" +
+            "守卫 VPN 已接管阻断（TUN 实测建立）；已标记失败并保留收尾入口，" +
+            "请重新打开应用再断开/连接以重试清理"
+    } else {
+        exhaustedMessage(source, attempts)
+    }
 }
 
 /**

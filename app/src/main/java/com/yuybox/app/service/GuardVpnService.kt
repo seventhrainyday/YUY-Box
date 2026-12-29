@@ -213,6 +213,28 @@ class GuardVpnService : VpnService() {
         val request = com.yuybox.app.system.RestoreHandoffPolicy.decodeRestoreRequest(
             ProcessRestart.readRestoreRequestText(this),
         )
+        // 1.0.16 第十二轮：看门狗真正发 ACTION_START 前再校验一次令牌/目标（gate 到发送之间文件可能已变），
+        // 空令牌、旧 generation、已禁用请求或目标不一致一律拒绝，不能只把字段带出去不校验。
+        val currentGeneration = ProcessRestart.readTrampolineGeneration(this)
+        if (request == null || !request.enabled ||
+            !com.yuybox.app.system.RestoreHandoffPolicy.restoreRestartTokenMatches(
+                currentGeneration,
+                request.generation,
+                request.generation,
+            ) ||
+            !com.yuybox.app.system.RestoreHandoffPolicy.targetMatches(
+                request.targetEngine,
+                activeEngineWire().orEmpty(),
+            )
+        ) {
+            PersistentLog.append(
+                "WARN",
+                "[guard] watchdog restore rejected: restore-request/token/target mismatch " +
+                    "(enabled=${request?.enabled}, requestGeneration=${request?.generation ?: "none"}, " +
+                    "currentGeneration=${currentGeneration ?: "none"}, target=${request?.targetEngine ?: "active"})",
+            )
+            return false
+        }
         val intent = Intent(this, YuyVpnService::class.java)
             .setAction(YuyVpnService.ACTION_START)
             .putExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, true)

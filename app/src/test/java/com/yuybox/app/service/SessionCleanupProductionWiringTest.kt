@@ -109,13 +109,18 @@ class SessionCleanupProductionWiringTest {
         var stopFlowRuns = 0
         var stopLockTimeouts = 0
         var staleStopTimeouts = 0
-        var stopTimeoutPreservedActive = 0
         var delayedCleanupScheduled = 0
         var delayedCleanupRuns = 0
         var delayedCleanupSkips = 0
         var delayedCleanupAcceptSeqSkips = 0
         var delayedCleanupLockFailures = 0
         var delayedCleanupExhausted = 0
+        /** 1.0.16 第十二轮：清理轮次重试/守卫接管/耗尽写 FAILED 前并发注入点。 */
+        var delayedCleanupRoundRetries = 0
+        var delayedCleanupGuardTakeovers = 0
+        var delayedCleanupGuardTakeoverConfirmed = 0
+        var guardTakeoverSucceeds = true
+        var beforeExhaustedWriteHook: (() -> Unit)? = null
         val stopSelfCalls = mutableListOf<Int?>()
         val logs = mutableListOf<String>()
 
@@ -142,6 +147,11 @@ class SessionCleanupProductionWiringTest {
             }
             override fun onLockFailure(attempt: Int) { delayedCleanupLockFailures++ }
             override fun onRun() { delayedCleanupRuns++ }
+            override fun onRoundRetry(completedRounds: Int) { delayedCleanupRoundRetries++ }
+            override fun onRescue(guardTakeoverConfirmed: Boolean) {
+                delayedCleanupGuardTakeovers++
+                if (guardTakeoverConfirmed) delayedCleanupGuardTakeoverConfirmed++
+            }
             override fun onExhausted(supersededByNewSession: Boolean) { delayedCleanupExhausted++ }
         }
 
@@ -182,8 +192,16 @@ class SessionCleanupProductionWiringTest {
                 override fun setError(message: String) { error = message }
                 override fun log(level: Int, message: String) { logs += message }
                 override fun notifyStatus() = Unit
+                override fun attemptGuardTakeover(timeoutGeneration: Long, acceptSeqAtSchedule: Long): Boolean {
+                    if (guardBlocking) return true
+                    if (!guardTakeoverSucceeds) return false
+                    guardBlocking = true
+                    guardAlive = true
+                    return true
+                }
             },
             listener = cleanupListener,
+            beforeExhaustedWrite = { beforeExhaustedWriteHook?.invoke() },
         )
 
         fun seedRunning(guardBlocking: Boolean = false, guardAlive: Boolean = false) {
@@ -268,7 +286,6 @@ class SessionCleanupProductionWiringTest {
                     StopLockWaitPolicy.timeoutMessage(command.source),
                 )) {
                     is StopTimeoutFinalizer.Outcome.Applied -> {
-                        if (outcome.preservedActive) stopTimeoutPreservedActive++
                         delayedCleanup.schedule(command, outcome.timeoutGeneration, outcome.acceptSeqAtTimeout)
                     }
                     StopTimeoutFinalizer.Outcome.StaleTimeout -> staleStopTimeouts++
@@ -663,7 +680,6 @@ class SessionCleanupProductionWiringTest {
         applied as StopTimeoutFinalizer.Outcome.Applied
         assertEquals(5L, applied.timeoutGeneration)
         assertEquals(2L, applied.acceptSeqAtTimeout)
-        assertFalse("同一会话不得被保留为 STARTED", applied.preservedActive)
         assertEquals(ConnectionStatus.FAILED, hostStatus)
         assertEquals("timeout-message", error)
         assertFalse(stopInProgress)
@@ -747,15 +763,23 @@ class SessionCleanupProductionWiringTest {
         runCurrent()
         advanceTimeBy(
             (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
-                (StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS + 1) + 100,
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
         )
         runCurrent()
         settleWithoutAdvancingTime()
 
         assertEquals(
-            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS,
+            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS * StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS,
             s.delayedCleanupLockFailures,
         )
+        assertEquals(
+            "1.0.16 第十二轮：一轮耗尽后必须再调度一轮有界清理",
+            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS - 1,
+            s.delayedCleanupRoundRetries,
+        )
+        assertEquals("1.0.16 第十二轮：耗尽且有残留必须尝试守卫接管", 1, s.delayedCleanupGuardTakeovers)
         assertEquals(1, s.delayedCleanupExhausted)
         assertEquals(0, s.delayedCleanupRuns)
         assertEquals("同会话重试耗尽必须写 FAILED", ConnectionStatus.FAILED, s.status)
@@ -763,6 +787,135 @@ class SessionCleanupProductionWiringTest {
         assertTrue(s.error!!.contains("延迟清理未完成"))
         assertTrue("引擎仍有残留，不能谎报已停止", s.engineRunning)
         assertTrue(s.guardBlocking)
+        gate.complete(Unit)
+        settleScheduler()
+    }
+
+    /**
+     * 1.0.16 第十二轮：耗尽写 FAILED 前必须在 controlStateLock 内复检 acceptSeq。
+     * 同代次新会话在耗尽写状态前被接受（acceptSeq 前进）时，不得写 FAILED/error 覆盖新会话。
+     */
+    @Test
+    fun delayedCleanupExhaustedDoesNotWriteFailedWhenNewSessionAcceptedBeforeWrite() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = false, guardAlive = false)
+        s.engineStopConfirmed = true
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+        s.beforeExhaustedWriteHook = {
+            // 模拟所有轮次耗尽后、写 FAILED 前同代次新会话被接受（generation 不变，acceptSeq 前进）。
+            s.acceptNewSessionForTest()
+            s.status = ConnectionStatus.STARTED
+            s.error = null
+        }
+
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
+        settleWithoutAdvancingTime()
+
+        advanceTimeBy(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS + 1)
+        runCurrent()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(1, s.delayedCleanupExhausted)
+        assertEquals(
+            "同代次新会话已接受：不得写 FAILED",
+            ConnectionStatus.STARTED,
+            s.status,
+        )
+        assertNull("同代次新会话已接受：不得写耗尽错误", s.error)
+        assertTrue("不得覆盖新会话 engineStopConfirmed", s.engineStopConfirmed)
+        assertEquals("已被新会话接管：不得尝试守卫接管", 0, s.delayedCleanupGuardTakeovers)
+        assertTrue(
+            s.logs.any { it.contains("new session owns state") },
+        )
+        gate.complete(Unit)
+        settleScheduler()
+    }
+
+    /**
+     * 1.0.16 第十二轮：耗尽后仍有残留且守卫接管失败时，必须保持 FAILED + 明确错误 + 保留收尾入口
+     * （engineStopConfirmed=false），不能静默放弃。
+     */
+    @Test
+    fun delayedCleanupExhaustedKeepsFailedAndCleanupEntryWhenGuardTakeoverUnconfirmed() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = false, guardAlive = false)
+        s.engineStopConfirmed = true
+        s.guardTakeoverSucceeds = false
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
+        settleWithoutAdvancingTime()
+
+        advanceTimeBy(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS + 1)
+        runCurrent()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(1, s.delayedCleanupGuardTakeovers)
+        assertEquals(0, s.delayedCleanupGuardTakeoverConfirmed)
+        assertEquals(1, s.delayedCleanupExhausted)
+        assertEquals("守卫接管失败也必须保持 FAILED", ConnectionStatus.FAILED, s.status)
+        assertNotNull(s.error)
+        assertTrue(s.error!!.contains("延迟清理未完成"))
+        assertTrue(s.error!!.contains("重试"))
+        assertTrue("必须保留收尾入口（engineStopConfirmed=false）", !s.engineStopConfirmed)
+        assertTrue("残留引擎仍在跑，不得谎报停止", s.engineRunning)
+        assertTrue(s.logs.any { it.contains("guard VPN takeover not confirmed") })
         gate.complete(Unit)
         settleScheduler()
     }
@@ -900,5 +1053,53 @@ class SessionCleanupProductionWiringTest {
         assertTrue(guard.budgetExhaustedMessage("engineStop").contains("预算耗尽"))
         assertFalse(writeFinalStatus("finalStatus", ConnectionStatus.STOPPED))
         assertEquals(0L, guard.boundedWaitMs(2_000L))
+    }
+
+    /**
+     * 1.0.16 第十二轮追加审计 (c)：生产 [FinalizeDestroyGuard] 的硬预算必须截断全部步骤——
+     * 预算耗尽后不得 closeTun、写状态、重派 START；同代次新会话接受后同样全部拦截。
+     */
+    @Test
+    fun finalizeDestroyGuardBudgetExhaustedBlocksCloseTunStateWriteAndRedispatch() {
+        var now = 0L
+        var generation = 5L
+        var acceptSeq = 2L
+        var status = ConnectionStatus.STARTED
+        var tunOpen = true
+        var redispatched = 0
+        var markerCleared = false
+        val guard = FinalizeDestroyGuard(
+            finalizeGeneration = 5L,
+            finalizeAcceptSeq = 2L,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+            nowMs = { now },
+            budgetMs = 100L,
+        )
+
+        // 预算耗尽：closeTun / 写状态 / 重派 START / 清 marker 一律不得执行。
+        now = 100L
+        assertEquals(FinalizeDestroyPolicy.Decision.BUDGET_EXHAUSTED, guard.decideStep())
+        if (guard.allowsStep()) tunOpen = false
+        if (guard.allowsStep()) status = ConnectionStatus.STOPPED
+        if (guard.allowsStep()) redispatched++
+        if (guard.allowsStep()) markerCleared = true
+        assertTrue("预算耗尽不得 closeTun", tunOpen)
+        assertEquals(ConnectionStatus.STARTED, status)
+        assertEquals(0, redispatched)
+        assertFalse(markerCleared)
+
+        // 恢复预算但同代次新会话已接受：旧 finalizer 仍必须全部拦截。
+        now = 0L
+        acceptSeq = 3L
+        assertEquals(FinalizeDestroyPolicy.Decision.STALE_IGNORE, guard.decideStep())
+        if (guard.allowsStep()) tunOpen = false
+        if (guard.allowsStep()) status = ConnectionStatus.STOPPED
+        if (guard.allowsStep()) redispatched++
+        if (guard.allowsStep()) markerCleared = true
+        assertTrue("新会话已接受：不得 closeTun", tunOpen)
+        assertEquals(ConnectionStatus.STARTED, status)
+        assertEquals(0, redispatched)
+        assertFalse(markerCleared)
     }
 }

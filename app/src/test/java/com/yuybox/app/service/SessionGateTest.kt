@@ -687,9 +687,28 @@ class SessionGateTest {
         assertTrue(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS in 1..StopLockWaitPolicy.MAX_WAIT_MS)
         assertTrue(StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS in 1..StopLockWaitPolicy.MAX_WAIT_MS)
         assertTrue(StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS >= 2)
+        assertTrue("1.0.16 第十二轮：至少两轮有界清理", StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS >= 2)
+        assertTrue(
+            StopTimeoutRecoveryPolicy.shouldStartAnotherCleanupRound(
+                completedRounds = 1,
+                residual = true,
+            ),
+        )
+        assertFalse(
+            StopTimeoutRecoveryPolicy.shouldStartAnotherCleanupRound(
+                completedRounds = StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS,
+                residual = true,
+            ),
+        )
+        assertFalse(StopTimeoutRecoveryPolicy.shouldStartAnotherCleanupRound(1, residual = false))
+        assertTrue(StopTimeoutRecoveryPolicy.shouldAttemptGuardTakeoverOnExhausted(residual = true))
+        assertFalse(StopTimeoutRecoveryPolicy.shouldAttemptGuardTakeoverOnExhausted(residual = false))
         val exhausted = StopTimeoutRecoveryPolicy.exhaustedMessage("ACTION_STOP", 3)
         assertTrue(exhausted.contains("重试"))
         assertTrue(exhausted.contains("ACTION_STOP"))
+        val exhaustedWithGuard = StopTimeoutRecoveryPolicy.exhaustedMessage("ACTION_STOP", 3, true)
+        assertTrue(exhaustedWithGuard.contains("守卫 VPN 已接管阻断"))
+        assertTrue(exhaustedWithGuard.contains("重试"))
     }
 
     @Test
@@ -1923,5 +1942,128 @@ class SessionGateTest {
         assertEquals("1000-42", copied.restartGeneration)
         assertTrue(copied.restore)
         assertFalse(copied.userInitiated)
+    }
+
+    // ===== 1.0.16 第十二轮追加审计：finalizer 排空 StopRequested / 进程级共享代次 / 硬预算截断 =====
+
+    @Test
+    fun finalizerDrainedStopRequestedUsesCurrentGenerationWithoutAdvancing() {
+        // 排空 StopRequested（stopGeneration==null）：沿用 expectedGeneration，不推进代次。
+        assertEquals(
+            7L,
+            FinalizeDestroyPolicy.drainedStopGeneration(expectedGeneration = 7L, currentGeneration = 7L),
+        )
+        assertEquals(
+            7L,
+            FinalizeDestroyPolicy.drainedStopGeneration(expectedGeneration = null, currentGeneration = 7L),
+        )
+        // expectedGeneration 已不是当前代次：该 StopRequested 已 stale，必须丢弃（不得再推进代次）。
+        assertNull(
+            FinalizeDestroyPolicy.drainedStopGeneration(expectedGeneration = 6L, currentGeneration = 7L),
+        )
+        // 不推进代次 → finalizer 自身仍 current，后续步骤不会被误判 stale。
+        val resolved = FinalizeDestroyPolicy.drainedStopGeneration(7L, 7L)
+        assertNotNull(resolved)
+        assertTrue(FinalizeDestroyPolicy.isCurrent(resolved!!, 7L, 2L, 2L))
+    }
+
+    @Test
+    fun processSharedGenerationAndAcceptSeqAreVisibleAcrossServiceInstances() {
+        SessionGeneration.resetSharedForTest(generation = 5L, acceptSeq = 2L)
+        try {
+            val oldInstance = SessionGeneration.sharedFromPersisted(5L)
+            val newInstance = SessionGeneration.sharedFromPersisted(5L)
+
+            // 新实例推进代次 → 旧实例（旧 finalizer）立即看到同一值。
+            assertEquals(6L, newInstance.next())
+            assertEquals("旧实例必须感知新实例推进的代次", 6L, oldInstance.current())
+            assertFalse(oldInstance.isCurrent(5L))
+            assertFalse(
+                "旧 finalizer 捕获的 generation 已过期",
+                FinalizeDestroyPolicy.isCurrent(
+                    finalizeGeneration = 5L,
+                    currentGeneration = oldInstance.current(),
+                    finalizeAcceptSeq = 2L,
+                    currentAcceptSeq = SessionGeneration.currentSharedAcceptSeq(),
+                ),
+            )
+
+            // 新实例接受新会话（acceptSeq 递增，代次不变）→ 旧实例看到 acceptSeq 变化。
+            SessionGeneration.sharedAcceptSeq().incrementAndGet()
+            assertEquals(3L, SessionGeneration.currentSharedAcceptSeq())
+            assertFalse(
+                "同代次新会话已接受：旧 finalizer 必须过期",
+                FinalizeDestroyPolicy.isCurrent(
+                    finalizeGeneration = 6L,
+                    currentGeneration = oldInstance.current(),
+                    finalizeAcceptSeq = 2L,
+                    currentAcceptSeq = SessionGeneration.currentSharedAcceptSeq(),
+                ),
+            )
+
+            // 同进程后续实例从持久化恢复不得把共享代次回退。
+            val restarted = SessionGeneration.sharedFromPersisted(5L)
+            assertEquals(6L, restarted.current())
+            assertTrue(SessionGeneration.sharedControlStateLock() === SessionGeneration.sharedControlStateLock())
+            assertTrue(SessionGeneration.sharedSessionMutex() === SessionGeneration.sharedSessionMutex())
+        } finally {
+            SessionGeneration.resetSharedForTest()
+        }
+    }
+
+    @Test
+    fun finalizeDestroyBudgetExhaustedBlocksStateWritesAndRedispatch() {
+        // 1.0.16 第十二轮：总预算耗尽后，状态写入/重派 START 等所有步骤都不得再执行。
+        var now = 0L
+        var generation = 5L
+        var acceptSeq = 2L
+        var status = ConnectionStatus.STARTED
+        var redispatched = 0
+        val guard = FinalizeDestroyGuard(
+            finalizeGeneration = 5L,
+            finalizeAcceptSeq = 2L,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+            nowMs = { now },
+            budgetMs = 100L,
+        )
+        now = 100L
+        assertEquals(FinalizeDestroyPolicy.Decision.BUDGET_EXHAUSTED, guard.decideStep())
+        assertFalse(guard.allowsStep())
+        if (guard.allowsStep()) status = ConnectionStatus.STOPPED
+        if (guard.allowsStep()) redispatched++
+        assertEquals(ConnectionStatus.STARTED, status)
+        assertEquals(0, redispatched)
+        // 预算耗尽后即使代次/acceptSeq 仍匹配也不得执行。
+        assertEquals(5L, generation)
+        assertEquals(2L, acceptSeq)
+    }
+
+    @Test
+    fun restoreTerminalAndRedispatchUseOneAtomicRule() {
+        // 1.0.16 第十二轮：销毁已写 restore 终局时不得重派 restore START；非 restore 用户 START 仍可重派。
+        assertFalse(
+            com.yuybox.app.system.RestoreSignalPolicy.shouldRedispatchAfterTerminal(
+                startRestore = true,
+                terminalWritten = true,
+            ),
+        )
+        assertTrue(
+            com.yuybox.app.system.RestoreSignalPolicy.shouldRedispatchAfterTerminal(
+                startRestore = false,
+                terminalWritten = true,
+            ),
+        )
+        assertTrue(
+            com.yuybox.app.system.RestoreSignalPolicy.shouldRedispatchAfterTerminal(
+                startRestore = true,
+                terminalWritten = false,
+            ),
+        )
+        // 执行期 TTL 到期必须给出 failed(timeout) 终局，而不是继续悬挂。
+        val timeout = com.yuybox.app.system.RestoreSignalPolicy.timeoutStatus()
+        assertTrue(com.yuybox.app.system.RestoreHandoffPolicy.isFailedStatus(timeout))
+        assertTrue(com.yuybox.app.system.RestoreHandoffPolicy.isTerminalStatus(timeout))
+        assertTrue(timeout.contains("timeout"))
     }
 }

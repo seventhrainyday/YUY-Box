@@ -66,14 +66,34 @@ object RestoreHandoffPolicy {
             restoreStatus == STATUS_STARTED
 
     /**
-     * 跳板 generation 校验：本轮 Intent 带令牌且磁盘记录了令牌时必须相等；任一侧为空
-     * （旧版 Intent / 磁盘写失败）按兼容放行，绝不因文件问题阻断切核。
+     * 1.0.16 第十二轮：跳板 generation 校验必须真实匹配。
+     * 本轮 Intent 与磁盘记录都必须带非空令牌且完全相等；旧版空令牌/磁盘写失败不再按兼容放行，
+     * 否则「字段存在但不校验」会让旧跳板或伪造请求抢跑新一轮恢复。
      */
     fun trampolineGenerationMatches(recorded: String?, incoming: String?): Boolean {
         val incomingToken = incoming?.trim().orEmpty()
         val recordedToken = recorded?.trim().orEmpty()
-        if (incomingToken.isEmpty() || recordedToken.isEmpty()) return true
+        if (incomingToken.isEmpty() || recordedToken.isEmpty()) return false
         return incomingToken == recordedToken
+    }
+
+    /**
+     * 1.0.16 第十二轮：服务入口对跳板/看门狗携带的 restartToken 做真实校验。
+     * 令牌必须非空，且与磁盘 trampoline generation、restore-request generation 都相等；
+     * 磁盘任一侧缺失/为空时视为无有效令牌，fail-closed 拒绝。
+     */
+    fun restoreRestartTokenMatches(
+        recordedTrampolineGeneration: String?,
+        requestGeneration: String?,
+        incoming: String?,
+    ): Boolean {
+        val incomingToken = incoming?.trim().orEmpty()
+        if (incomingToken.isEmpty()) return false
+        val recorded = recordedTrampolineGeneration?.trim().orEmpty()
+        val requested = requestGeneration?.trim().orEmpty()
+        // 磁盘两侧令牌都必须存在且与携带的 restartToken 完全一致（fail-closed）。
+        if (recorded.isEmpty() || requested.isEmpty()) return false
+        return incomingToken == recorded && incomingToken == requested
     }
 
     /**
