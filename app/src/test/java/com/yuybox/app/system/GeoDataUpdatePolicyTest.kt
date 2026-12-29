@@ -42,7 +42,7 @@ class GeoDataUpdatePolicyTest {
     @Test
     fun proxyRequestedWithInvalidPortIsUnavailable() {
         val route = GeoDataUpdatePolicy.route(
-            AppSettings(geoDataUpdateViaProxy = true, localSocksPort = 0),
+            AppSettings(geoDataUpdateViaProxy = true, localMixedEnabled = true, localSocksPort = 0),
             connected = true,
         )
         assertTrue(route is GeoDataProxyRoute.Unavailable)
@@ -52,7 +52,7 @@ class GeoDataUpdatePolicyTest {
     @Test
     fun proxyReadyUsesLocalMixedInboundEndpointAndOptionalLanAuth() {
         val route = GeoDataUpdatePolicy.route(
-            AppSettings(geoDataUpdateViaProxy = true, localSocksPort = 2080),
+            AppSettings(geoDataUpdateViaProxy = true, localMixedEnabled = true, localSocksPort = 2080),
             connected = true,
         )
         assertEquals(
@@ -64,6 +64,7 @@ class GeoDataUpdatePolicyTest {
         val authed = GeoDataUpdatePolicy.route(
             AppSettings(
                 geoDataUpdateViaProxy = true,
+                localMixedEnabled = true,
                 localSocksPort = 2081,
                 lanShareEnabled = true,
                 lanUsername = "u",

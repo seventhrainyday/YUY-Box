@@ -4,7 +4,6 @@ import com.yuybox.core.config.LogRedactor
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * 1.0.16 第四轮追加审计 (a)：SubscriptionNotifier 通知原因只走 LogRedactor→ConfigRedactor 唯一实现，
@@ -12,23 +11,14 @@ import java.io.File
  * token/key/secret/password/passwd/auth/uuid/access_token/apikey/api_key + URL/Authorization/Bearer/Basic。
  */
 class SubscriptionNotifierRedactionTest {
-    private fun source(relative: String): String {
-        val candidates = listOf(
-            File("src/main/java/$relative"),
-            File("app/src/main/java/$relative"),
-            File("YUY-Box/app/src/main/java/$relative"),
-        )
-        return candidates.firstOrNull { it.isFile }?.readText()
-            ?: error("source $relative not found from ${File(".").absolutePath}")
-    }
-
     @Test
     fun notifierReasonsGoThroughSharedLogRedactor() {
-        val notifier = source("com/yuybox/app/sub/SubscriptionNotifier.kt")
-        assertTrue(
-            "通知原因必须经 LogRedactor.redact 脱敏（唯一实现）",
-            notifier.contains("LogRedactor.redact(reason)"),
-        )
+        val reason = "连接失败 token=fixture-must-not-appear"
+        val notice = SubscriptionUpdateNotificationPolicy.buildFailureNotice("fixture", reason, path = null)
+        val expected = LogRedactor.redact(reason)
+        assertFalse(notice.bigText.contains("fixture-must-not-appear"))
+        assertTrue(notice.contentText == expected)
+        assertTrue(notice.bigText.startsWith(expected))
     }
 
     @Test
