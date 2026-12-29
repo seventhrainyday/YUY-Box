@@ -308,3 +308,15 @@
 - 设备等价验证：`app/src/androidTest/java/com/yuybox/app/RegexIcuCompatibilityTest.kt` + CI `instrumented` job（API 34 x86_64 emulator）；GitHub Actions run `52586223748`（workflow_dispatch on fix/1.0.17）：redaction/build/instrumented 全 success，模拟器 3 tests started/finished，证据 `evidence/2026-12-30/android-instrumented-icu-1017.log`。
 - 干净 clone 验证 HEAD `462d4eb`：单测 1294（105/323 含 1 skip/50/816；0 failures/0 errors/1 skipped）、`:app:lintDebug` 通过、`BUILD SUCCESSFUL in 16m 24s`（140 tasks，含 androidTest APK）、官方解析 13 PASS/1 FAIL、Go `ok yuybox/mihomo-jni 0.159s`；签名 APK arm64 57,167,525 `ac5f449f8729444c3d222c831e7ada4c616754d809e18b3302b6a3b783e58055`、armv7 57,993,795 `96432c5404f95cbc0cc8e0abfffce121d9bf98ca347f497c94f00e0be3b1ec57`、x86_64 61,145,566 `9af1af34e3a7ca74dd11825b1d8cf92444ff380c9d1ee09e6069568cac0c5d0f`；apksigner v2 Verified（证书 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`）；versionCode 10017 / 1.0.17；证据 `evidence/2026-12-30/`。
 - 真机与 1.0.16→1.0.17 覆盖安装待用户验收。
+
+## 24. 2026-12-30 1.0.17 发布记录（v1.0.17）
+
+- `main` 合并提交：`6076955`（fast-forward 自 `fix/1.0.17`，代码验证 HEAD `462d4eb`）；tag `v1.0.17`（annotated tag 指向 6076955）。
+- GitHub Actions run **52589769581**（https://github.com/seventhrainyday/YUY-Box/actions/runs/52589769581）：redaction / instrumented（API 34 x86_64 模拟器 3 个 instrumented 测试）/ build / Attach signed APKs to GitHub Release 全部 success。
+- Release：https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.17 （非 draft）。
+- CI 资产（已下载 apksigner 核对 v2 Verified、证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`、aapt versionCode=10017 versionName=1.0.17、无 geodata、含 libbox/libmihomo/libxray）：
+  - app-arm64-v8a-release.apk 57,169,061 bytes SHA256 `f75ba9182ac5a929db3dee1c63bf24a95171275c5218b897733341816eb42001`
+  - app-armeabi-v7a-release.apk 57,992,899 bytes SHA256 `ac02c5c275f10adc38a64257b237a2e94a70944c59c1e1e1ed794bf67d98bed3`
+  - app-x86_64-release.apk 61,145,822 bytes SHA256 `e0bb5c9766574b5e16fdcdf965d2a01970ff96853f7fb4030f05179b8b678c02`
+- 本地干净 clone 验证包（arm64 57,167,525 `ac5f449f…`）与 CI 资产哈希/大小略有差异属正常；本地包为验证证据，Release 资产为正式发版包。
+- 真机与 1.0.16→1.0.17 覆盖安装仍 `待用户真机验收`。

@@ -429,7 +429,7 @@
 
 ## 2026-12-30 1.0.17 热修：修复 1.0.16 真机启动崩溃（ConfigRedactor ICU 正则）
 
-> 分支 `fix/1.0.17`（基于 main `d1fe865`）；干净验证 commit `462d4eb`（待合并 main / 待打 tag v1.0.17 / 未发 Release）。
+> 分支 `fix/1.0.17`（基于 main `d1fe865`）；干净验证 commit `462d4eb`（已合并 main（`6076955`）/ 已打 tag v1.0.17 / 已发 Release（run 52589769581））。
 
 - **根因**：`ConfigRedactor.AUTH_INLINE_REGEX` 的 `\{[^}\r\n]*}` 被 Android ICU 拒绝（JVM 接受），`YuyBoxApp.onCreate` 静态初始化 `ConfigRedactor` 时抛 `ExceptionInInitializerError` / `PatternSyntaxException near index 77`，真机启动必崩。
 - **修复**：改写为 `[{][^{}\r\n]*[}]`（语义不变，脱敏单测全过）；全仓 97 生产 + 18 测试正则用 ICU 74 C API 逐条审计，仅此 1 条不兼容并改写（`docs/1.0.17-regex-icu-audit.md` 含逐条清单）；`ConfigRedactorPatterns` 安全编译（catch Throwable→记录 `patternErrors()`），失败时 `redactText`/`redactJson` 降级 `[REDACTED-REDACTOR-DEGRADED]` 整段打码，Application 启动写 PersistentLog+logcat，不闪退、不 fail-open。
