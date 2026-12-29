@@ -356,7 +356,7 @@ class GuardVpnService : VpnService() {
                 .putExtra(ProcessRestart.EXTRA_USER_INITIATED, true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val stopIntent = PendingIntent.getForegroundService(
+        val stopIntent = PendingIntent.getService(
             this,
             93,
             Intent(this, YuyVpnService::class.java)

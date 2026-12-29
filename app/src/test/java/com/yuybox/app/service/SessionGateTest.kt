@@ -1828,19 +1828,19 @@ class SessionGateTest {
     @Test
     fun startRedispatchDecisionIgnoresBudgetButDistinguishesStaleOwnership() {
         assertEquals(
+            "预算耗尽不是 redispatch 的拒绝原因",
             FinalizeDestroyPolicy.RedispatchDecision.ALLOW,
             FinalizeDestroyPolicy.redispatchDecision(5L, 5L, 2L, 2L),
-            "预算耗尽不是 redispatch 的拒绝原因",
         )
         assertEquals(
+            "新 generation 归属变化才拒绝重派",
             FinalizeDestroyPolicy.RedispatchDecision.STALE_IGNORE,
             FinalizeDestroyPolicy.redispatchDecision(5L, 6L, 2L, 2L),
-            "新 generation 归属变化才拒绝重派",
         )
         assertEquals(
+            "同 generation 的新 acceptSeq 也使旧 finalizer stale",
             FinalizeDestroyPolicy.RedispatchDecision.STALE_IGNORE,
             FinalizeDestroyPolicy.redispatchDecision(5L, 5L, 2L, 3L),
-            "同 generation 的新 acceptSeq 也使旧 finalizer stale",
         )
     }
 

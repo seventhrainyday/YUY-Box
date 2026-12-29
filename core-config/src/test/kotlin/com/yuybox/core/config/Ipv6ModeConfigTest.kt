@@ -30,7 +30,7 @@ class Ipv6ModeConfigTest {
         val on = content(request(Ipv6Mode.ENABLED, true), KernelEngine.SING_BOX)
         assertTrue(off.contains("\"strategy\": \"ipv4_only\""))
         assertTrue(off.contains("\"rcode\": \"NOERROR\""))
-        assertFalse(off.contains("fdfe:dcba:9876::1/126"))
+        assertTrue("IPv6 disabled still assigns a ULA TUN address", off.contains("fdfe:dcba:9876::1/126"))
         assertEquals("AUTO 无 IPv6 网络应与关闭等价", off, autoOff)
         assertEquals("AUTO 有 IPv6 网络应与开启等价", on, autoOn)
         assertTrue(on.contains("fdfe:dcba:9876::1/126"))

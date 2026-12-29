@@ -937,13 +937,13 @@ class ConfigGeneratorTest {
     }
 
     @Test
-    fun ipv6DisabledTunExcludesUlaAndAllIpv6Routes() {
+    fun ipv6DisabledTunCapturesThenRejectsUlaAndAllIpv6Routes() {
         val settings = baseSettings().copy(ipv6Mode = Ipv6Mode.DISABLED)
         val root = parse(success(req(profiles = listOf(ss(groupId = null)), settings = settings)))
         val tun = root["inbounds"]!!.jsonArray.first { it.jsonObject["type"]?.jsonPrimitive?.content == "tun" }.jsonObject
-        val excluded = tun["route_exclude_address"]!!.jsonArray.map { it.jsonPrimitive.content }
-        assertTrue("IPv6 关闭时 TUN route exclusion 应含 ::/0：$excluded", "::/0" in excluded)
-        assertTrue("IPv6 关闭时 TUN route exclusion 应含 ULA：$excluded", "fc00::/7" in excluded)
+        assertTrue("IPv6 disabled still assigns a ULA TUN address", tun["address"]!!.jsonArray.any { it.jsonPrimitive.content.startsWith("fdfe:") })
+        assertTrue("IPv6 disabled must reject captured v6 inside TUN", root["route"]!!.jsonObject["rules"]!!.jsonArray.any { rule -> rule.jsonObject["ip_cidr"]?.jsonArray?.any { it.jsonPrimitive.content == "::/0" } == true && rule.jsonObject["action"]?.jsonPrimitive?.content == "reject" })
+        assertFalse("IPv6 must not be excluded to system direct", tun["route_exclude_address"]?.jsonArray?.any { it.jsonPrimitive.content == "::/0" } == true)
     }
 
     @Test

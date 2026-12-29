@@ -696,8 +696,6 @@ class YuyVpnService : VpnService(), EngineHost {
                                 } else {
                                     "stale-generation"
                                 }
-                            val currentRoundToken =
-                                com.yuybox.app.system.ProcessRestart.readTrampolineGeneration(applicationContext)
                             serviceLog(
                                 ServiceState.LEVEL_WARN,
                                 "auto-restore ACTION_START rejected: restart token mismatch/expired " +
@@ -706,11 +704,7 @@ class YuyVpnService : VpnService(), EngineHost {
                                     "recorded=${com.yuybox.app.system.RestoreHandoffPolicy.tokenFingerprintForLog(recordedTrampolineGeneration)}, " +
                                     "request=${com.yuybox.app.system.RestoreHandoffPolicy.tokenFingerprintForLog(requestGenerationToken)})",
                             )
-                            com.yuybox.app.system.ProcessRestart.writeRestoreStatus(
-                                applicationContext,
-                                com.yuybox.app.system.RestoreHandoffPolicy.failedStatus(rejectReason),
-                                currentRoundToken,
-                            )
+                            // Rejection belongs to the incoming request, never the active round.
                             return START_NOT_STICKY
                         }
                     }
@@ -720,11 +714,10 @@ class YuyVpnService : VpnService(), EngineHost {
                         restartToken = restoreRestartGeneration,
                         startId = startId,
                     )
-                    val roundToken = com.yuybox.app.system.ProcessRestart.readTrampolineGeneration(applicationContext)
-                    com.yuybox.app.system.ProcessRestart.writeRestoreStatus(
+                    if (restoreRestartGeneration != null) com.yuybox.app.system.ProcessRestart.writeRestoreStatus(
                         applicationContext,
                         com.yuybox.app.system.RestoreHandoffPolicy.STATUS_STARTING,
-                        roundToken,
+                        restoreRestartGeneration,
                     )
                     // 服务层先同步置 STARTING：UI 并发打开时不会把守卫阻断误报成 FAILED，也不会重复 startEngine。
                     if (ServiceState.status.value == ConnectionStatus.STOPPED || ServiceState.status.value == ConnectionStatus.FAILED) {
