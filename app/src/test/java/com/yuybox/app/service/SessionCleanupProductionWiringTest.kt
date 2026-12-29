@@ -77,8 +77,8 @@ class SessionCleanupProductionWiringTest {
         var guardStopSucceeds = true
         var userStopMarker = false
 
-        var stopInProgress = false
-        var stopping = false
+        var stopInProgressFlag = false
+        var stoppingFlag = false
         var acceptSeq = 0L
         var latestStartCommandId = 0
 
@@ -112,8 +112,8 @@ class SessionCleanupProductionWiringTest {
 
         fun onActionStop(startId: Int) {
             latestStartCommandId = startId
-            // 与生产 ACTION_STOP 入口一致：只置 stopInProgress、推进代次、写 user-stop marker。
-            stopInProgress = true
+            // 与生产 ACTION_STOP 入口一致：只置 stopInProgressFlag、推进代次、写 user-stop marker。
+            stopInProgressFlag = true
             val stopGeneration = generation.next()
             userStopMarker = true
             val seq = acceptSeqForTest()
@@ -218,8 +218,8 @@ class SessionCleanupProductionWiringTest {
                 StopTimeoutPolicy.ActiveSessionDecision.PRESERVE_NEW_SESSION
             val timeoutGeneration = command.stopGeneration ?: generation.next()
             if (StopLockWaitPolicy.CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT) {
-                stopInProgress = false
-                stopping = false
+                stopInProgressFlag = false
+                stoppingFlag = false
             }
             if (preserveStatus) {
                 logs += "stop timeout side effects skipped: active session status=$currentStatus"
@@ -294,7 +294,7 @@ class SessionCleanupProductionWiringTest {
                         StopTimeoutRecoveryPolicy.mustSkipHealthyStarted(
                             status = status,
                             hasEngine = currentEngine != null,
-                            stopInProgress = stopInProgress,
+                            stopInProgressFlag = stopInProgressFlag,
                             acceptSeqAtSchedule = acceptSeqAtSchedule,
                             currentAcceptSeq = acceptSeq,
                         ) -> "healthy STARTED session exists"
@@ -334,7 +334,7 @@ class SessionCleanupProductionWiringTest {
                 return
             }
             try {
-                when (SessionGatePolicy.decideStart(stopInProgress, command.requestGeneration, generation.current())) {
+                when (SessionGatePolicy.decideStart(stopInProgressFlag, command.requestGeneration, generation.current())) {
                     is SessionRequestResult.RejectedStopping -> {
                         status = ConnectionStatus.STOPPED
                         error = null
@@ -347,8 +347,8 @@ class SessionCleanupProductionWiringTest {
                         }
                         // 与生产 launchSessionLocked 一致：新会话真正被接受 → 取消停止超时延迟清理。
                         cleanupSlot.cancel()
-                        stopInProgress = false
-                        stopping = false
+                        stopInProgressFlag = false
+                        stoppingFlag = false
                         synchronized(controlLock) { acceptSeq++ }
                         engineStartCalls++
                         currentEngine = FakeEngine()
@@ -365,10 +365,10 @@ class SessionCleanupProductionWiringTest {
 
         // ===== SessionStopFlow.Effects =====
 
-        override fun isStopInProgress(): Boolean = stopInProgress
-        override fun setStopInProgress(value: Boolean) { stopInProgress = value }
-        override fun isStopping(): Boolean = stopping
-        override fun setStopping(value: Boolean) { stopping = value }
+        override fun isStopInProgress(): Boolean = stopInProgressFlag
+        override fun setStopInProgress(value: Boolean) { stopInProgressFlag = value }
+        override fun isStopping(): Boolean = stoppingFlag
+        override fun setStopping(value: Boolean) { stoppingFlag = value }
         override fun hasUserStopMarker(): Boolean = userStopMarker
         override fun persistGeneration(token: Long) = Unit
 
@@ -472,7 +472,7 @@ class SessionCleanupProductionWiringTest {
         assertEquals(1, s.engineStartCalls)
         assertTrue(s.engineRunning)
         assertTrue(s.tunOpen)
-        assertFalse(s.stopInProgress)
+        assertFalse(s.stopInProgressFlag)
         assertEquals(2L, s.generation.current())
         assertEquals("新会话接受必须递增 acceptSeq", 1L, s.acceptSeqForTest())
 
