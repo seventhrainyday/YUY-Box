@@ -87,7 +87,12 @@ class YuyBoxApp : Application() {
                     "[redactor] pattern compile failed (degraded to full mask, count=${redactorErrors.size}): " +
                         redactorErrors.joinToString("; "),
                 )
-                android.util.Log.e("YUYBox", "ConfigRedactor degraded: ${redactorErrors.size} pattern(s) failed to compile")
+                android.util.Log.e(
+                    "YUYBox",
+                    com.yuybox.core.config.LogRedactor.redact(
+                        "ConfigRedactor degraded: ${redactorErrors.size} pattern(s) failed to compile",
+                    ),
+                )
             }
         }
         PersistentLog.append("INFO", "[app] YuyBoxApp.onCreate start version=${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
