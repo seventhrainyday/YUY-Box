@@ -746,4 +746,26 @@ class ConfigRedactorTest {
         assertEquals("***", parsed["restoreToken"]!!.jsonPrimitive.content)
         assertEquals("***", parsed["pendingRestartToken"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun patternCompileFailureDegradesToMaskInsteadOfCrashingOrLeaking() {
+        // 1.0.17：模拟 Android ICU 拒绝某条模式——脱敏器必须降级为整段打码并记录错误，绝不抛异常/漏明文。
+        val failing = ConfigRedactorPatterns { pattern ->
+            throw java.util.regex.PatternSyntaxException("simulated ICU rejection", pattern, 0)
+        }
+        assertTrue("编译失败必须记录错误", failing.patternErrors.isNotEmpty())
+        val out = ConfigRedactor.redactTextWithPatterns(failing, "password: s3cr3t-token token=abc123 Bearer xyz")
+        assertEquals(ConfigRedactor.DEGRADED_MASK, out)
+        assertFalse("降级输出不得泄漏明文", out.contains("s3cr3t"))
+        assertFalse("降级输出不得泄漏 token", out.contains("abc123"))
+    }
+
+    @Test
+    fun productionPatternsCompileWithoutErrorsOnJvm() {
+        assertTrue("生产模式应全部编译成功: ${ConfigRedactor.patternErrors()}", ConfigRedactor.patternErrors().isEmpty())
+        val out = ConfigRedactor.redactText("authentication: [\"u:p@ss\"] password: s3cr3t tail=visible")
+        assertFalse(out.contains("p@ss"))
+        assertFalse(out.contains("s3cr3t"))
+        assertTrue(out.contains("tail=visible"))
+    }
 }

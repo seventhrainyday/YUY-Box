@@ -26,6 +26,111 @@ jobs:
       - name: Evidence redaction check
         run: bash scripts/check-evidence-redaction.sh
 
+
+  instrumented:
+    # 1.0.17：Android ICU 正则兼容性 / Application 启动冒烟（instrumented test 跑在真实 Android 运行时，
+    # 只跑 JVM 单测无法发现 ICU 拒绝的 Pattern）。main / tag / PR / 手动触发。
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    needs: redaction
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 for Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Install OpenJDK 17 for gomobile kernel builds
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openjdk-17-jdk-headless
+          echo "JAVA17_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
+
+      - name: Install Android platforms, build-tools and NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort | tail -1)"
+          test -n "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;28.0.13004108" "emulator" "system-images;android-34;google_apis;x86_64"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK/ndk/28.0.13004108" >> "$GITHUB_ENV"
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+
+      - name: Install gomobile / gobind
+        run: |
+          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
+          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Cache libbox.aar (sing-box 1.14.11)
+        id: libbox-cache-i
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libbox.aar
+          key: libbox-1.14.11-${{ hashFiles('scripts/build-libbox.sh') }}
+
+      - name: Build sing-box v1.14.11 libbox AAR
+        if: steps.libbox-cache-i.outputs.cache-hit != 'true'
+        run: bash scripts/build-libbox.sh
+
+      - name: Cache libmihomo.aar (Mihomo 1.19.0)
+        id: libmihomo-cache-i
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libmihomo.aar
+          key: libmihomo-1.19.0-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
+
+      - name: Build Mihomo v1.19.0 libmihomo AAR
+        if: steps.libmihomo-cache-i.outputs.cache-hit != 'true'
+        run: bash scripts/build-mihomo.sh
+
+      - name: Cache libxray.aar (Xray 26.9.30)
+        id: libxray-cache-i
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libxray.aar
+          key: libxray-26.9.30-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
+
+      - name: Build Xray v26.9.30 libxray AAR
+        if: steps.libxray-cache-i.outputs.cache-hit != 'true'
+        run: bash scripts/build-xray.sh
+
+      - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86_64 .so
+        run: bash scripts/assert-kernel-aars.sh
+
+      - name: Prepare local.properties
+        run: echo "sdk.dir=${ANDROID_HOME}" > local.properties
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run instrumented ICU/startup smoke tests on Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          target: google_apis
+          disable-animations: true
+          script: ./gradlew --no-daemon :app:connectedDebugAndroidTest
+
   build:
     # 所有触发（含 fix/* push）都跑单测 + lint；APK 打包/断言/上传与 tag 发布由下方各步的 if 限定，
     # 避免修复分支要等合 main 才暴露测试/lint 问题。build 依赖 redaction 先通过。

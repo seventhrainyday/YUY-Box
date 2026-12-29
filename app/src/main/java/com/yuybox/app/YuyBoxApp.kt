@@ -78,6 +78,18 @@ class YuyBoxApp : Application() {
         PersistentLog.init(this)
         StartupTrace.mark("log_init")
         PersistentLog.installUncaughtExceptionHandler()
+        // 1.0.17：脱敏器模式编译失败不得拖崩进程；这里记录错误（脱敏器降级为整段打码）。
+        runCatching {
+            val redactorErrors = com.yuybox.core.config.ConfigRedactor.patternErrors()
+            if (redactorErrors.isNotEmpty()) {
+                PersistentLog.append(
+                    "ERROR",
+                    "[redactor] pattern compile failed (degraded to full mask, count=${redactorErrors.size}): " +
+                        redactorErrors.joinToString("; "),
+                )
+                android.util.Log.e("YUYBox", "ConfigRedactor degraded: ${redactorErrors.size} pattern(s) failed to compile")
+            }
+        }
         PersistentLog.append("INFO", "[app] YuyBoxApp.onCreate start version=${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         cipher = SecretCipher(this)
         database = AppDatabase.build(this)
