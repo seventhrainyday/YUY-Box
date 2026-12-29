@@ -34,6 +34,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
@@ -514,7 +516,15 @@ private fun MainScaffold(
                                     viewModel.selectScreen(entry.screen)
                                     scope.launch { drawerState.close() }
                                 },
-                                icon = { Icon(entry.icon, contentDescription = null) },
+                                icon = {
+                                    if (entry.screen == AppScreen.ABOUT && ui.updateState.newer == true) {
+                                        BadgedBox(badge = { Badge { Text(tr("新", "New")) } }) {
+                                            Icon(entry.icon, contentDescription = tr("有新版本", "Update available"))
+                                        }
+                                    } else {
+                                        Icon(entry.icon, contentDescription = null)
+                                    }
+                                },
                                 colors = NavigationDrawerItemDefaults.colors(
                                     selectedContainerColor = scheme.primaryContainer,
                                     selectedTextColor = scheme.onPrimaryContainer,

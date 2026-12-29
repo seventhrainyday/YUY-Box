@@ -2,6 +2,7 @@ package com.yuybox.app.util
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -11,6 +12,8 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -49,46 +52,102 @@ object UpdateCheckPolicy {
  * 因此绝不会出现「升级到更旧版本」的提示。
  *
  * GitHub 的 `/releases/latest` 按发布时间取最新，不保证语义版本最大；这里取
- * `/releases?per_page=30` 并在本地过滤 draft/prerelease 后按严格 semver 选出最高正式版。
+ * 分页扫描正式版，再按严格 semver 选出最高版本；部分扫描失败不宣称已是最新。
  */
 object UpdateChecker {
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .callTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(false)
         .build()
 
     private val json = Json { ignoreUnknownKeys = true }
     private val repoPattern = Regex("""[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+""")
+    private val numericReleasePath = Regex("/repositories/[0-9]+/releases")
     private val semverPattern =
         Regex("""^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$""")
     private const val MAX_NOTES = 4000
+    private const val MAX_PAGES = 20
+    private const val PAGE_SIZE = 100
+    private const val MAX_PAGE_BYTES = 8L * 1024 * 1024
+
+    internal data class ReleasePage(val code: Int, val body: String, val links: List<String> = emptyList())
 
     suspend fun check(
         repo: String,
         currentVersion: String,
         preferredAbi: String? = null,
     ): UpdateInfo = withContext(Dispatchers.IO) {
-        val slug = normalizedRepo(repo)
-        val request = Request.Builder()
-            .url("https://api.github.com/repos/$slug/releases?per_page=30")
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "YUY-Box/$currentVersion")
-            .build()
-        val (code, body) = try {
-            http.newCall(request).execute().use { response ->
-                response.code to response.body?.string().orEmpty()
+        scanReleases(repo, currentVersion, preferredAbi) { url ->
+            ensureActive()
+            val request = Request.Builder()
+                .url(url)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "YUY-Box/$currentVersion")
+                .build()
+            try {
+                http.newCall(request).execute().use { response ->
+                    val body = response.body
+                    val text = if (response.isSuccessful && body != null) {
+                        if (body.contentLength() > MAX_PAGE_BYTES || body.source().request(MAX_PAGE_BYTES + 1)) {
+                            throw UpdateCheckException("发布页响应过大，无法完整检查更新")
+                        }
+                        body.string()
+                    } else ""
+                    ReleasePage(response.code, text, response.headers("Link"))
+                }
+            } catch (t: Exception) {
+                if (t is CancellationException || t is UpdateCheckException) throw t
+                throw UpdateCheckException(describeNetworkFailure(t))
             }
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            throw UpdateCheckException(describeNetworkFailure(t))
         }
-        handleResponse(code, body, slug, currentVersion, preferredAbi)
+    }
+
+    internal fun scanReleases(
+        repo: String,
+        currentVersion: String,
+        preferredAbi: String? = null,
+        fetch: (HttpUrl) -> ReleasePage,
+    ): UpdateInfo {
+        val slug = normalizedRepo(repo)
+        val current = requireAppVersion(currentVersion)
+        val endpoint = checkNotNull("https://api.github.com/repos/$slug/releases?per_page=$PAGE_SIZE".toHttpUrlOrNull())
+        var url = endpoint
+        var best: ReleaseCandidate? = null
+        repeat(MAX_PAGES) { index ->
+            val response = fetch(url)
+            requireSuccess(response.code, slug)
+            val candidate = bestStableRelease(response.body, slug)
+            val previous = best
+            if (candidate != null && (previous == null || candidate.version > previous.version)) best = candidate
+            val next = nextReleasePage(response.links, endpoint, index + 2)
+                ?: return updateInfo(best, current, currentVersion, preferredAbi)
+            url = next
+        }
+        throw UpdateCheckException("发布页数量超过检查上限，请打开项目发布页核对最新正式版")
+    }
+
+    private val nextLink = Regex("""<([^<>]+)>\s*;\s*rel\s*=\s*(?:"next"|next)(?=\s*(?:[,;]|$))""", RegexOption.IGNORE_CASE)
+
+    private fun nextReleasePage(links: List<String>, endpoint: HttpUrl, page: Int): HttpUrl? {
+        val matches = links.flatMap { nextLink.findAll(it).map { match -> match.groupValues[1] }.toList() }
+        if (matches.isEmpty()) return null
+        val target = matches.singleOrNull()?.toHttpUrlOrNull()
+        if (target == null || !target.isHttps || target.host != endpoint.host || target.port != endpoint.port ||
+            target.username.isNotEmpty() || target.password.isNotEmpty() || target.fragment != null ||
+            target.queryParameterValues("page") != listOf(page.toString()) ||
+            target.queryParameterValues("per_page") != listOf(PAGE_SIZE.toString()) ||
+            target.queryParameterNames != setOf("page", "per_page") ||
+            (target.encodedPath != endpoint.encodedPath && !target.encodedPath.matches(numericReleasePath))
+        ) throw UpdateCheckException("更新服务返回了无效的发布分页链接")
+        // GitHub 有时用数字仓库 ID 返回链接；始终按原 owner/repo 发下一页，避免跳到其他仓库。
+        return endpoint.newBuilder().setQueryParameter("page", page.toString()).build()
     }
 
     internal fun normalizedRepo(repo: String): String {
         val slug = repo.trim().trim('/')
-        if (slug.isBlank() || !slug.matches(repoPattern)) {
+        if (slug.isBlank() || !slug.matches(repoPattern) || slug.split('/').any { it == "." || it == ".." }) {
             throw UpdateCheckException("未配置有效的更新仓库（格式应为 owner/repo），无法检查更新")
         }
         return slug
@@ -102,6 +161,12 @@ object UpdateChecker {
         currentVersion: String,
         preferredAbi: String? = null,
     ): UpdateInfo {
+        requireSuccess(code, slug)
+        val current = requireAppVersion(currentVersion)
+        return updateInfo(bestStableRelease(body.orEmpty(), slug), current, currentVersion, preferredAbi)
+    }
+
+    private fun requireSuccess(code: Int, slug: String) {
         when {
             code in 200..299 -> Unit
             code == 404 -> throw UpdateCheckException("未找到本项目仓库的发布页（$slug），请确认仓库地址")
@@ -109,7 +174,6 @@ object UpdateChecker {
                 throw UpdateCheckException("GitHub API 请求受限（HTTP $code），请稍后再试")
             else -> throw UpdateCheckException("检查更新失败：HTTP $code")
         }
-        return parseReleases(body.orEmpty(), currentVersion, preferredAbi)
     }
 
     /** 解析 releases 列表；非法 JSON、非数组、没有正式版本时抛出 [UpdateCheckException]。 */
@@ -117,16 +181,20 @@ object UpdateChecker {
         body: String,
         currentVersion: String,
         preferredAbi: String? = null,
-    ): UpdateInfo {
+    ): UpdateInfo = updateInfo(bestStableRelease(body, null), requireAppVersion(currentVersion), currentVersion, preferredAbi)
+
+    private fun requireAppVersion(currentVersion: String): Version = parseAppVersion(currentVersion)
+        ?: throw UpdateCheckException("当前应用版本号格式无效，无法安全比较更新版本")
+
+    private fun bestStableRelease(body: String, slug: String?): ReleaseCandidate? {
         val root = try {
             json.parseToJsonElement(body)
-        } catch (_: Throwable) {
+        } catch (_: IllegalArgumentException) {
             throw UpdateCheckException("更新服务返回了无法解析的数据")
         }
         val releases = root as? JsonArray
             ?: throw UpdateCheckException("更新服务返回了无法解析的数据")
 
-        val current = parseAppVersion(currentVersion) ?: Version(0, 0, 0)
         var best: ReleaseCandidate? = null
         for (element in releases) {
             val item = element as? JsonObject ?: continue
@@ -138,18 +206,23 @@ object UpdateChecker {
                 best = ReleaseCandidate(
                     version = version,
                     tag = tag,
-                    releaseUrl = safeHttpsUrl(item.text("html_url")),
+                    releaseUrl = releaseLink(item.text("html_url"), slug, "tag", tag),
                     notes = item.text("body").take(MAX_NOTES),
-                    assets = parseAssets(item),
+                    assets = parseAssets(item, slug, tag),
                 )
             }
         }
+        return best
+    }
+
+    private fun updateInfo(best: ReleaseCandidate?, current: Version, currentVersion: String, preferredAbi: String?): UpdateInfo {
         val latest = best ?: throw UpdateCheckException("仓库中还没有正式发布版本")
-        val asset = pickApkAsset(latest.assets, preferredAbi)
+        val newer = latest.version > current
+        val asset = if (newer) pickApkAsset(latest, preferredAbi) else null
         return UpdateInfo(
             currentVersion = currentVersion,
             latestVersion = latest.tag.removePrefix("v").removePrefix("V"),
-            newer = latest.version > current,
+            newer = newer,
             releaseUrl = latest.releaseUrl,
             notes = latest.notes,
             assetUrl = asset?.url.orEmpty(),
@@ -166,11 +239,11 @@ object UpdateChecker {
 
     /**
      * 仅当 remote 是正式版本且严格大于 current 时返回 true；用于避免任何降级或预发布提示。
-     * 当前版本无法解析时沿用既有行为（视为 0.0.0），使开发/异常构建仍能收到正式更新提示。
+     * 当前版本无法解析时禁用比较，避免把未知版本当作 0.0.0 而提示降级。
      */
     fun isStrictlyNewer(remote: String, current: String): Boolean {
         val r = parseStableVersion(remote) ?: return false
-        val c = parseAppVersion(current) ?: return true
+        val c = parseAppVersion(current) ?: return false
         return r > c
     }
 
@@ -184,12 +257,12 @@ object UpdateChecker {
 
     private data class ReleaseAsset(val name: String, val url: String)
 
-    private fun parseAssets(item: JsonObject): List<ReleaseAsset> {
+    private fun parseAssets(item: JsonObject, slug: String?, tag: String): List<ReleaseAsset> {
         val array = item["assets"] as? JsonArray ?: return emptyList()
         return array.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
             val name = obj.text("name").trim()
-            val url = safeHttpsUrl(obj.text("browser_download_url"))
+            val url = releaseLink(obj.text("browser_download_url"), slug, "download", tag, name)
             if (name.isBlank() || url.isBlank()) null else ReleaseAsset(name, url)
         }
     }
@@ -198,29 +271,28 @@ object UpdateChecker {
      * 只选 APK 资产：优先当前设备 ABI 对应的分包（arm64-v8a / armeabi-v7a / x86_64），
      * 其次 universal；都没有时返回 null，由 UI 回退到 release 页面。
      */
-    private fun pickApkAsset(assets: List<ReleaseAsset>, preferredAbi: String?): ReleaseAsset? {
-        val apks = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
-        if (apks.isEmpty()) return null
-        val abi = preferredAbi?.trim()?.lowercase().orEmpty()
-        if (abi.isNotEmpty()) {
-            val aliases = when {
-                abi.contains("arm64") -> listOf("arm64-v8a", "arm64")
-                abi.contains("armeabi") || abi.contains("armv7") -> listOf("armeabi-v7a", "armeabi", "armv7")
-                abi.contains("x86_64") || abi.contains("amd64") -> listOf("x86_64", "x86-64", "amd64")
-                abi.contains("x86") -> listOf("x86")
-                else -> listOf(abi)
-            }
-            apks.firstOrNull { asset ->
-                val lower = asset.name.lowercase()
-                aliases.any { lower.contains(it) }
-            }?.let { return it }
+    private fun pickApkAsset(release: ReleaseCandidate, preferredAbi: String?): ReleaseAsset? {
+        fun matching(abi: String): ReleaseAsset? {
+            val version = release.tag.removePrefix("v").removePrefix("V")
+            val names = setOf("app-$abi-release.apk", "YUY-Box-$version-$abi-release.apk")
+            return release.assets.singleOrNull { it.name in names }
         }
-        return apks.firstOrNull { it.name.contains("universal", ignoreCase = true) }
+        val abi = preferredAbi?.trim()?.lowercase()
+        return abi?.takeIf { it in setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86", "riscv64") }
+            ?.let(::matching) ?: matching("universal")
     }
 
-    private fun safeHttpsUrl(raw: String): String {
-        val url = raw.trim()
-        return if (url.startsWith("https://", ignoreCase = true)) url else ""
+    private fun releaseLink(raw: String, slug: String?, kind: String, tag: String, asset: String? = null): String {
+        val url = raw.trim().toHttpUrlOrNull() ?: return ""
+        if (!url.isHttps || url.host != "github.com" || url.port != 443 ||
+            url.username.isNotEmpty() || url.password.isNotEmpty() || url.query != null || url.fragment != null
+        ) return ""
+        val segments = url.pathSegments
+        if (segments.size != (if (asset == null) 5 else 6)) return ""
+        val ownerRepo = "${segments[0]}/${segments[1]}"
+        if (!ownerRepo.matches(repoPattern) || (slug != null && !ownerRepo.equals(slug, ignoreCase = true))) return ""
+        if (segments.drop(2) != listOfNotNull("releases", kind, tag, asset)) return ""
+        return url.toString()
     }
 
     private fun JsonObject.text(key: String): String =

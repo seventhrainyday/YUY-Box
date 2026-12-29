@@ -9,6 +9,7 @@ import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.ServiceMode
 
 /** 功能矩阵支持级别。 */
 enum class CapabilityStatus { SUPPORTED, PARTIAL, UNSUPPORTED }
@@ -111,6 +112,26 @@ object EngineCapabilities {
         } else {
             null
         }
+
+    internal fun unauthenticatedMixedWarning(settings: AppSettings): ConfigMessage? =
+        if (settings.localMixedEnabled && !settings.lanShareEnabled) {
+            ConfigMessage(
+                "LOCAL_MIXED_OPEN",
+                "settings.localMixedEnabled",
+                "本地 SOCKS/HTTP 入站在 127.0.0.1:${settings.localSocksPort} 开启且未经身份验证；本机其他应用可使用此代理，不受 VPN 分应用名单限制",
+                "不需要本地代理或经代理更新订阅时，关闭「本地入站」",
+            )
+        } else null
+
+    internal fun missingProxyOnlyInboundError(settings: AppSettings): ConfigMessage? =
+        if (settings.serviceMode == ServiceMode.PROXY_ONLY && !settings.localMixedEnabled) {
+            ConfigMessage(
+                errorCode("NO_INBOUND"),
+                "settings",
+                "仅代理模式必须启用本地 SOCKS/HTTP 入站，否则没有任何流量入口",
+                "开启本地入站或改用 VPN 模式",
+            )
+        } else null
 
     /** 全部矩阵项（供文档/UI 展示）。 */
     val entries: List<CapabilityEntry> get() = EngineMatrix.entries

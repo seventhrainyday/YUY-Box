@@ -10,6 +10,21 @@ import org.junit.Test
 /** 订阅更新失败通知策略：只在失败且未关闭通知时提示，内容含原因/保留旧节点/路径/订阅页入口。 */
 class SubscriptionUpdateNotificationPolicyTest {
     @Test
+    fun failureNoticeRedactsCredentialsInNameAndReasonBeforeFormatting() {
+        val notice = SubscriptionUpdateNotificationPolicy.buildFailureNotice(
+            subscriptionName = "Test subscription password=fixture-name-secret",
+            reason = "HTTP 500 access_token=fixture-error-secret",
+            path = UpdatePath.PROXY,
+        )
+        assertTrue(notice.title.contains("Test subscription"))
+        assertTrue(notice.contentText.contains("HTTP 500"))
+        for (text in listOf(notice.title, notice.contentText, notice.bigText)) {
+            assertFalse(text.contains("fixture-name-secret"))
+            assertFalse(text.contains("fixture-error-secret"))
+        }
+    }
+
+    @Test
     fun shouldNotifyOnlyWhenNotificationsEnabled() {
         assertTrue(SubscriptionUpdateNotificationPolicy.shouldNotify(AppSettings()))
         assertFalse(

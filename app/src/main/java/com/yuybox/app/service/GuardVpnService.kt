@@ -95,9 +95,11 @@ class GuardVpnService : VpnService() {
                 // Check the owner in the same main-looper turn that closes the descriptor.
                 val requestedOwner = intent.getStringExtra(EXTRA_OWNER_TOKEN)
                 val revoked = readRevokedOwners(this)
-                if (GuardTakeoverOwnershipPolicy.startAllowed(requestedOwner, revoked).not() &&
-                    GuardTakeoverOwnershipPolicy.ownsGuard(requestedOwner, ownerToken)
+                if (GuardTakeoverOwnershipPolicy.canStopRevokedGuard(
+                        requestedOwner, ownerToken, revoked, ProcessRestart.hasUserStopMarker(this),
+                    )
                 ) shutdown()
+                else if (pfd == null) stopSelf(startId)
                 return START_NOT_STICKY
             }
             else -> {
@@ -317,7 +319,9 @@ class GuardVpnService : VpnService() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "YUY-Box engine switch guard", NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(CHANNEL_ID, "YUY-Box engine switch guard", NotificationManager.IMPORTANCE_LOW).apply {
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+                },
             )
         }
         val contentIntent = PendingIntent.getActivity(
@@ -326,13 +330,13 @@ class GuardVpnService : VpnService() {
             Intent().setClassName(packageName, "$packageName.MainActivity"),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_yuy)
             .setContentTitle("YUY-Box")
             .setContentText("切换内核中，已阻断防直连")
             .setOngoing(true)
             .setContentIntent(contentIntent)
-            .build()
+        val notification = YuyNotifications.protectAlert(builder, this, CHANNEL_ID, YuyNotifications.PublicAlert.GUARD).build()
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else 0
@@ -372,16 +376,15 @@ class GuardVpnService : VpnService() {
             else ->
                 "切换内核中，已阻断防直连；自动重试未送达（${watchdogAttempts}/${EngineSwitchGuardPolicy.GUARD_RETRY_MAX_ATTEMPTS}）$blockedReasonText，请打开 YUY-Box 重试或停止"
         }
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_yuy)
             .setContentTitle("YUY-Box")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(contentIntent)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .addAction(0, "重试连接", retryIntent)
             .addAction(0, "停止代理", stopIntent)
-            .build()
+        val notification = YuyNotifications.protectAlert(builder, this, CHANNEL_ID, YuyNotifications.PublicAlert.GUARD).build()
         runCatching { nm.notify(NOTIFICATION_ID, notification) }
     }
 
@@ -393,6 +396,11 @@ class GuardVpnService : VpnService() {
             )
             return
         }
+        if (pfd != null) {
+            // 此处处理的是新的 START；不得用它关闭已有的阻断 TUN。
+            writeReadyMarker()
+            return
+        }
         // 1.0.16 修正轮：回滚可能发生在 start 命令处理之后、establish 之前；
         // 已被撤销的 ownership token 绝不允许再建立黑洞 TUN。
         if (!GuardTakeoverOwnershipPolicy.startAllowed(ownerToken, readRevokedOwners(this))) {
@@ -401,11 +409,6 @@ class GuardVpnService : VpnService() {
                 "[guard] establishGuard refused: ownership token revoked; no guard TUN established",
             )
             shutdown()
-            return
-        }
-        if (pfd != null) {
-            // 已在阻断：重写 ready marker（startAndWait/重试可能刚删除过 marker）。
-            writeReadyMarker()
             return
         }
         // 清理可能残留的旧 marker：本次建立成功并且拿到存活锁后再写入。

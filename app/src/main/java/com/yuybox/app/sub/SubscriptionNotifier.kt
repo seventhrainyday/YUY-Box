@@ -39,11 +39,7 @@ object SubscriptionNotifier {
             val isChinese = Locale.getDefault().language.startsWith("zh")
             val notice = SubscriptionUpdateNotificationPolicy.buildFailureNotice(
                 subscriptionName = subscriptionName,
-                // 1.0.15 #2：通知出口统一走脱敏，绝不展示 URL 路径 token / Authorization / Bearer。
-                // 1.0.16 第三轮：与日志/UI 出口共用 LogRedactor（→ ConfigRedactor.redactText 唯一实现）。
-                // 1.0.16 第四轮 (a)：ConfigRedactor 已补齐行中冒号形与下划线变量名裸参数（key=/access_token=/
-                // api_key= 等），覆盖面不窄于上一版 SubscriptionUpdatePolicy.redactSecrets。
-                reason = LogRedactor.redact(reason),
+                reason = reason,
                 path = path,
                 isChinese = isChinese,
             )
@@ -57,15 +53,7 @@ object SubscriptionNotifier {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val publicNotification = NotificationCompat.Builder(context, YuyNotifications.CHANNEL_MISC)
-                .setSmallIcon(R.drawable.ic_stat_yuy)
-                .setContentTitle("YUY-Box")
-                .setContentText(
-                    if (isChinese) "订阅更新失败（解锁查看详情）" else "Subscription update failed (unlock for details)",
-                )
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .build()
-            val notification = NotificationCompat.Builder(context, YuyNotifications.CHANNEL_MISC)
+            val builder = NotificationCompat.Builder(context, YuyNotifications.CHANNEL_MISC)
                 .setSmallIcon(R.drawable.ic_stat_yuy)
                 .setContentTitle(notice.title)
                 .setContentText(notice.contentText)
@@ -73,9 +61,9 @@ object SubscriptionNotifier {
                 .setAutoCancel(true)
                 .setContentIntent(contentIntent)
                 .setCategory(NotificationCompat.CATEGORY_ERROR)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPublicVersion(publicNotification)
-                .build()
+            val notification = YuyNotifications.protectAlert(
+                builder, context, YuyNotifications.CHANNEL_MISC, YuyNotifications.PublicAlert.SUBSCRIPTION_FAILURE, isChinese,
+            ).build()
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.notify(notificationId, notification)
         }.onFailure {
@@ -91,7 +79,7 @@ object SubscriptionNotifier {
             context = context,
             subscriptionId = "worker",
             subscriptionName = if (Locale.getDefault().language.startsWith("zh")) "定时更新" else "Scheduled update",
-            reason = LogRedactor.redact(reason),
+            reason = reason,
             path = null,
         )
     }
@@ -116,29 +104,17 @@ object SubscriptionNotifier {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val publicNotification = NotificationCompat.Builder(context, YuyNotifications.CHANNEL_MISC)
+            val builder = NotificationCompat.Builder(context, YuyNotifications.CHANNEL_MISC)
                 .setSmallIcon(R.drawable.ic_stat_yuy)
-                .setContentTitle("YUY-Box")
-                .setContentText(
-                    if (Locale.getDefault().language.startsWith("zh")) {
-                        "当前节点已更改（解锁查看详情）"
-                    } else {
-                        "Selected profile changed (unlock for details)"
-                    },
-                )
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .build()
-            val notification = NotificationCompat.Builder(context, YuyNotifications.CHANNEL_MISC)
-                .setSmallIcon(R.drawable.ic_stat_yuy)
-                .setContentTitle(notice.title)
-                .setContentText(notice.contentText)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(notice.bigText))
+                .setContentTitle(LogRedactor.redact(notice.title))
+                .setContentText(LogRedactor.redact(notice.contentText))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(LogRedactor.redact(notice.bigText)))
                 .setAutoCancel(true)
                 .setContentIntent(contentIntent)
                 .setCategory(NotificationCompat.CATEGORY_STATUS)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPublicVersion(publicNotification)
-                .build()
+            val notification = YuyNotifications.protectAlert(
+                builder, context, YuyNotifications.CHANNEL_MISC, YuyNotifications.PublicAlert.SELECTION_CHANGED,
+            ).build()
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.notify(notificationId, notification)
         }.onFailure {

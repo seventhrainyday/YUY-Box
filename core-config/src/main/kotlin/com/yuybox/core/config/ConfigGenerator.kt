@@ -334,8 +334,8 @@ private class Generator(private val request: ConfigRequest) {
         if (settings.localMixedEnabled && settings.localSocksPort !in 1..65535) {
             addError("INVALID_PORT_SETTING", "settings.localSocksPort", "本地代理端口必须在 1 到 65535 之间", "在设置里改一个未占用的端口")
         }
-        if (settings.serviceMode == ServiceMode.PROXY_ONLY && !settings.localMixedEnabled) {
-            addError("NO_INBOUND", "settings", "仅代理模式必须启用本地 SOCKS/HTTP 入站，否则没有任何流量入口", "开启本地入站或改用 VPN 模式")
+        EngineCapabilities.missingProxyOnlyInboundError(settings)?.let {
+            addError(it.code.removePrefix(EngineCapabilities.ERROR_CODE_PREFIX), it.path, it.message, it.hint)
         }
         // 只有真的会监听本地入站时才要求 lanShare 凭据（与 Mihomo/Xray 的 localMixedEnabled 门控一致）：
         // localMixed 关闭时没有任何本地监听，不能拿「缺少账号密码」阻断整个配置。
@@ -350,6 +350,9 @@ private class Generator(private val request: ConfigRequest) {
         // 1.0.16 #4：lanShare 开启但 localMixed 关闭 → 不会生成 mixed-in 入站（无本地监听），
         // 三核统一 WARN，不阻断；文案/判定与 EngineCapabilities.lanShareNoInboundWarning 共用一份。
         EngineCapabilities.lanShareNoInboundWarning(settings)?.let {
+            addWarning(it.code, it.path, it.message, it.hint)
+        }
+        EngineCapabilities.unauthenticatedMixedWarning(settings)?.let {
             addWarning(it.code, it.path, it.message, it.hint)
         }
         if (settings.testUrl.isNotBlank() && !isValidHttpUrl(settings.testUrl)) {
@@ -2533,14 +2536,6 @@ private class Generator(private val request: ConfigRequest) {
             }
         }
         if (settings.localMixedEnabled) {
-            if (!settings.lanShareEnabled) {
-                addWarning(
-                    "LOCAL_MIXED_OPEN",
-                    "settings.localMixedEnabled",
-                    "本地 SOCKS/HTTP 入站在 127.0.0.1:${settings.localSocksPort} 开启（仅本机可访问，按需关闭）",
-                    "不需要本机入站时可在设置里关闭「本地入站」",
-                )
-            }
             inbounds += buildJsonObject {
                 put("type", "mixed")
                 put("tag", "mixed-in")

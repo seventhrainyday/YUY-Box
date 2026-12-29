@@ -4,8 +4,35 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.regex.PatternSyntaxException
 
 class LogReplayDeduplicatorTest {
+    @Test
+    fun unsupportedReplayPatternRetainsLogsAndKeepsCompatibleParser() {
+        var first = true
+        var compilations = 0
+        val patterns by lazy {
+            LogReplayPatterns { pattern, option ->
+                compilations++
+                if (first) {
+                    first = false
+                    throw PatternSyntaxException("unsupported test pattern", pattern, 0)
+                }
+                Regex(pattern, option)
+            }
+        }
+        val dedup = LogReplayDeduplicator(maxEntries = 2, patterns = { patterns })
+        assertEquals(0, compilations)
+        val xray = "[Info] [1] alpha"
+        assertTrue(dedup.accept(xray))
+        assertTrue(dedup.accept(xray))
+        assertEquals(0, dedup.sizeForTest())
+        val singBox = "INFO[0000] [2 1ms] beta"
+        assertTrue(dedup.accept(singBox))
+        assertFalse(dedup.accept(singBox))
+        assertEquals(2, compilations)
+    }
+
     @Test
     fun xraySameConnectionIdSameContentIsAcceptedOnce() {
         val dedup = LogReplayDeduplicator()

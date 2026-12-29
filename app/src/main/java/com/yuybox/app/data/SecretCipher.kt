@@ -59,9 +59,9 @@ class SecretCipher(context: Context) {
 
     val usingFallbackKey: Boolean get() = fallbackUsed
 
-    /** 加密；已经是密文或空串时原样返回。 */
+    /** 输入始终是明文；即使内容恰好以 enc1: 开头也必须加密。 */
     fun encrypt(plain: String): String {
-        if (plain.isEmpty() || plain.startsWith(PREFIX)) return plain
+        if (plain.isEmpty()) return plain
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv
@@ -74,7 +74,7 @@ class SecretCipher(context: Context) {
      * 由调用方决定展示占位项还是回退默认设置，绝不静默当作成功。
      */
     fun decrypt(stored: String): String {
-        if (!stored.startsWith(PREFIX)) return stored
+        if (!isEncrypted(stored)) return stored
         val raw = try {
             Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
         } catch (t: Throwable) {
@@ -91,6 +91,8 @@ class SecretCipher(context: Context) {
             throw IllegalStateException("无法解密本地数据：密钥不匹配或数据损坏", t)
         }
     }
+
+    internal fun isEncrypted(stored: String): Boolean = stored.startsWith(PREFIX)
 
     companion object {
         private const val TAG = "SecretCipher"

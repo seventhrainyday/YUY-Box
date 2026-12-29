@@ -4,6 +4,7 @@ import com.yuybox.app.ui.icons.YuyIcons
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -34,6 +35,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,6 +46,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.system.GeoDataState
@@ -63,12 +68,16 @@ import com.yuybox.app.ui.theme.AppearanceState
 import com.yuybox.app.ui.theme.MAX_GLASS_OPACITY
 import com.yuybox.app.ui.theme.MIN_GLASS_OPACITY
 import com.yuybox.app.ui.theme.tr
+import com.yuybox.app.util.UpdateDownload
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.ThemeMode
 import com.yuybox.core.model.TunStack
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 @Composable
@@ -738,6 +747,21 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
     val context = LocalContext.current
     val about = ui.about
     val update = ui.updateState
+    var downloadId by rememberSaveable(update.assetUrl) { mutableStateOf<Long?>(null) }
+    var downloadStatus by remember(update.assetUrl) { mutableStateOf<UpdateDownload.Status?>(null) }
+    var launchFailed by remember(update.assetUrl, update.url) { mutableStateOf(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(downloadId, lifecycle) {
+        val id = downloadId ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            do {
+                val status = withContext(Dispatchers.IO) { UpdateDownload.status(context, id) }
+                downloadStatus = status
+                if (status != UpdateDownload.Status.ACTIVE) break
+                delay(2_000)
+            } while (true)
+        }
+    }
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(16.dp),
@@ -834,12 +858,29 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                         }
                         Spacer(Modifier.height(6.dp))
                         if (update.assetUrl.isNotBlank()) {
-                            Button(onClick = {
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.assetUrl)))
-                                }
-                            }) {
-                                Text(tr("下载 APK（系统浏览器/下载器）", "Download APK (browser/download manager)"))
+                            Button(
+                                enabled = downloadStatus != UpdateDownload.Status.ACTIVE,
+                                onClick = {
+                                    launchFailed = false
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        try {
+                                            downloadId = UpdateDownload.enqueue(context, update.assetUrl, update.assetName)
+                                            downloadStatus = UpdateDownload.Status.ACTIVE
+                                        } catch (_: Exception) {
+                                            downloadId = null
+                                            downloadStatus = UpdateDownload.Status.FAILED
+                                        }
+                                    } else {
+                                        launchFailed = runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.assetUrl)))
+                                        }.isFailure
+                                    }
+                                },
+                            ) {
+                                Text(
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) tr("下载 APK（系统下载器）", "Download APK (system downloader)")
+                                    else tr("在浏览器中下载 APK", "Download APK in browser"),
+                                )
                             }
                             if (update.assetName.isNotBlank()) {
                                 Spacer(Modifier.height(4.dp))
@@ -851,13 +892,21 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                             }
                             Spacer(Modifier.height(4.dp))
                         }
-                        OutlinedButton(onClick = {
-                            if (update.url.isNotBlank()) {
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url)))
-                                }
-                            }
+                        OutlinedButton(enabled = update.url.isNotBlank(), onClick = {
+                            launchFailed = runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url)))
+                            }.isFailure
                         }) { Text(tr("打开发布页（手动下载安装）", "Open release page (manual download)")) }
+                        if (launchFailed) {
+                            InfoBanner(tr("未能打开浏览器或下载器，请使用其他浏览器访问项目发布页。", "Could not launch a browser or downloader. Open the release page in another browser."), tone = BannerTone.ERROR)
+                        }
+                        when (downloadStatus) {
+                            UpdateDownload.Status.ACTIVE -> Text(tr("系统正在处理下载…", "Download in progress…"))
+                            UpdateDownload.Status.COMPLETE -> InfoBanner(tr("APK 已下载至系统下载目录。", "APK saved to the system Downloads folder."), tone = BannerTone.OK)
+                            UpdateDownload.Status.FAILED -> InfoBanner(tr("APK 下载失败，请重试或在发布页手动下载。", "APK download failed. Retry or download manually from the release page."), tone = BannerTone.ERROR)
+                            UpdateDownload.Status.UNAVAILABLE -> InfoBanner(tr("无法确认下载状态，请查看系统下载记录。", "Download status unavailable. Check system Downloads."))
+                            null -> Unit
+                        }
                         Spacer(Modifier.height(4.dp))
                         Text(
                             tr(

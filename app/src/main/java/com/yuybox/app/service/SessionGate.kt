@@ -561,6 +561,14 @@ object GuardTakeoverOwnershipPolicy {
     fun startAllowed(ownershipToken: String?, revokedTokens: Collection<String>?): Boolean =
         revokedTokens != null && (ownershipToken == null || ownershipToken !in revokedTokens)
 
+    fun canStopRevokedGuard(
+        requestedOwner: String?,
+        currentOwner: String?,
+        revokedTokens: Collection<String>?,
+        userStopped: Boolean,
+    ): Boolean = userStopped && requestedOwner != null &&
+        revokedTokens?.contains(requestedOwner) == true && ownsGuard(requestedOwner, currentOwner)
+
     /**
      * 1.0.16 修正轮：带 token 的「取消尚未建立的启动」是否允许执行。
      * 无 token 的旧取消保持原行为；带 token 时只有 owner 明确等于该 token 才可取消：

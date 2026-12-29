@@ -1030,6 +1030,8 @@ internal class EngineValidator(
      */
     private fun validateLanShare() {
         EngineCapabilities.lanShareNoInboundWarning(settings)?.let { add(it) }
+        EngineCapabilities.unauthenticatedMixedWarning(settings)?.let { add(it) }
+        EngineCapabilities.missingProxyOnlyInboundError(settings)?.let { add(it) }
     }
 
     // ------------------------------------------------------------------ DNS 校验

@@ -16,6 +16,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SensitiveStorageTest {
+    @Test fun literalEncryptionPrefixDoesNotBypassSealing() {
+        val cipher = ApplicationProvider.getApplicationContext<YuyBoxApp>().cipher
+        val plain = "enc1:literal-password"
+        val sealed = cipher.encrypt(plain)
+        assertTrue(cipher.isEncrypted(sealed))
+        assertFalse(sealed == plain)
+        assertEquals(plain, cipher.decrypt(sealed))
+        assertThrows(IllegalStateException::class.java) { cipher.decrypt("enc1:?") }
+    }
+
     @Test fun realCipherAndShareBoundaries() {
         val app = ApplicationProvider.getApplicationContext<YuyBoxApp>()
         val dir = Files.createTempDirectory(app.cacheDir.toPath(), "active-test").toFile()

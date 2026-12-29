@@ -156,19 +156,18 @@ class YuyRepository(
     }
 
     /**
-     * 旧版规则 payload 为明文 JSON：一次性重写为密文（已加密的 encrypt 会原样返回）。
+     * 仅迁移旧版明文 JSON；所有已加密或损坏的条目保留原样。
      * 不改变表结构/不升 Room schemaVersion；返回迁移条数。失败条目跳过并保留原样。
      */
     suspend fun migratePlaintextRulePayloads(): Int {
         var migrated = 0
         for (entity in ruleDao.getAll()) {
-            val encrypted = runCatching { cipher.encrypt(entity.payload) }.getOrNull() ?: continue
-            if (encrypted == entity.payload) continue
-            // 只有明文能正常解码成 RouteRule 才迁移，损坏的密文/明文绝不改写。
+            if (cipher.isEncrypted(entity.payload)) continue
             val readable = runCatching {
-                AppJson.decodeFromString(RouteRule.serializer(), cipher.decrypt(entity.payload))
+                AppJson.decodeFromString(RouteRule.serializer(), entity.payload)
             }.isSuccess
             if (!readable) continue
+            val encrypted = runCatching { cipher.encrypt(entity.payload) }.getOrNull() ?: continue
             runCatching { ruleDao.upsert(entity.copy(payload = encrypted)) }
                 .onSuccess { migrated++ }
         }

@@ -65,9 +65,36 @@ object YuyNotifications {
             },
         )
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_MISC, "YUY-Box Alerts", NotificationManager.IMPORTANCE_DEFAULT),
+            NotificationChannel(CHANNEL_MISC, "YUY-Box Alerts", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            },
         )
     }
+
+    /** No dynamic content or actions can enter the lock-screen version through this API. */
+    internal enum class PublicAlert(val zh: String, val en: String) {
+        GUARD("连接状态已隐藏（解锁查看详情）", "Connection status hidden (unlock for details)"),
+        HEALTH("连接提醒（解锁查看详情）", "Connection alert (unlock for details)"),
+        SUBSCRIPTION_FAILURE("订阅更新失败（解锁查看详情）", "Subscription update failed (unlock for details)"),
+        SELECTION_CHANGED("当前节点状态有变（解锁查看详情）", "Selected profile status changed (unlock for details)"),
+    }
+
+    internal fun protectAlert(
+        builder: NotificationCompat.Builder,
+        context: Context,
+        channel: String,
+        kind: PublicAlert,
+        isChinese: Boolean = Locale.getDefault().language.startsWith("zh"),
+    ): NotificationCompat.Builder = builder
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setPublicVersion(
+            NotificationCompat.Builder(context, channel)
+                .setSmallIcon(R.drawable.ic_stat_yuy)
+                .setContentTitle(PUBLIC_TITLE)
+                .setContentText(if (isChinese) kind.zh else kind.en)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .build(),
+        )
 
     /** 纯文本内容（不含 Android 对象，便于 JVM 单测）。 */
     data class StatusContent(
@@ -120,8 +147,8 @@ object YuyNotifications {
         elapsedRealtimeMs: Long = 0L,
         groupName: String = "",
     ): StatusContent {
-        val node = profileName.trim().ifBlank { "YUY-Box" }
-        val group = groupName.trim()
+        val node = LogRedactor.redact(profileName).trim().ifBlank { "YUY-Box" }
+        val group = LogRedactor.redact(groupName).trim()
         val engineLabel = when (engine) {
             KernelEngine.SING_BOX -> "sing-box"
             KernelEngine.MIHOMO -> "Mihomo"
@@ -303,22 +330,14 @@ object YuyNotifications {
                 Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val publicNotification = NotificationCompat.Builder(context, CHANNEL_MISC)
-                .setSmallIcon(R.drawable.ic_stat_yuy)
-                .setContentTitle(PUBLIC_TITLE)
-                .setContentText(publicStatusText(isChinese))
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .build()
-            val notification = NotificationCompat.Builder(context, CHANNEL_MISC)
+            val builder = NotificationCompat.Builder(context, CHANNEL_MISC)
                 .setSmallIcon(R.drawable.ic_stat_yuy)
                 .setContentTitle(safeTitle.take(80))
                 .setContentText(safeText.take(180))
                 .setStyle(NotificationCompat.BigTextStyle().bigText(safeText.take(800)))
                 .setAutoCancel(true)
                 .setContentIntent(contentIntent)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPublicVersion(publicNotification)
-                .build()
+            val notification = protectAlert(builder, context, CHANNEL_MISC, PublicAlert.HEALTH, isChinese).build()
             manager.notify(HEALTH_ALERT_NOTIFICATION_ID, notification)
         }.isSuccess
     }

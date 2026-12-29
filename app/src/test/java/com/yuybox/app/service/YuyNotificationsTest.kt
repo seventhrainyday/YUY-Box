@@ -11,6 +11,27 @@ import org.junit.Test
 
 class YuyNotificationsTest {
     @Test
+    fun statusNotificationRedactsCredentialsFromProfileAndGroupNames() {
+        val content = YuyNotifications.buildStatusContent(
+            status = ConnectionStatus.STARTED,
+            profileName = "Fixture node password=fixture-node-secret",
+            engine = KernelEngine.SING_BOX,
+            routeMode = RouteMode.RULE,
+            bypassCn = true,
+            error = null,
+            traffic = TrafficStats(),
+            startedAt = 1_000L,
+            now = 2_000L,
+            isChinese = true,
+            groupName = "Fixture group access_token=fixture-group-secret",
+        )
+        assertTrue(content.displayTitle.contains("Fixture node"))
+        assertTrue(content.displayTitle.contains("Fixture group"))
+        assertFalse(content.displayTitle.contains("fixture-node-secret"))
+        assertFalse(content.displayTitle.contains("fixture-group-secret"))
+    }
+
+    @Test
     fun speedAndBytesFormatting() {
         assertEquals("0 B/s", YuyNotifications.formatSpeed(0))
         assertEquals("999 B/s", YuyNotifications.formatSpeed(999))

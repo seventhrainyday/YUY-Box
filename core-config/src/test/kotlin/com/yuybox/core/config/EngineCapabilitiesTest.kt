@@ -861,8 +861,8 @@ class EngineCapabilitiesTest {
                 issues.any { it.code == EngineCapabilities.CODE_LAN_SHARE_NO_INBOUND && it.message.contains("无本地监听") },
             )
         }
-        // localMixed 开启（默认有本地监听）时不得误报。
-        val withInbound = AppSettings(lanShareEnabled = true, lanUsername = "tester", lanPassword = "test-password")
+        // 用户显式开启 localMixed 时不得误报。
+        val withInbound = AppSettings(localMixedEnabled = true, lanShareEnabled = true, lanUsername = "tester", lanPassword = "test-password")
         for (engine in KernelEngine.values()) {
             val issues = EngineCapabilities.validate(request(listOf(ss("a")), selected = "a", settings = withInbound), engine)
             assertTrue(

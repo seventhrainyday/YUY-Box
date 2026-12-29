@@ -92,7 +92,7 @@ class UpdateCheckerTest {
         assertEquals("https://github.com/o/r/releases/tag/v1.0.16", info.releaseUrl)
         assertEquals("YUY-Box-1.0.16-arm64-v8a-release.apk", info.assetName)
         assertEquals(
-            "https://github.com/o/r/releases/download/v1/YUY-Box-1.0.16-arm64-v8a-release.apk",
+            "https://github.com/o/r/releases/download/v1.0.16/YUY-Box-1.0.16-arm64-v8a-release.apk",
             info.assetUrl,
         )
     }
@@ -185,11 +185,95 @@ class UpdateCheckerTest {
 
     @Test
     fun nonHttpsUrlsFromApiAreIgnored() {
-        val assets = """[{"name":"evil.apk","browser_download_url":"javascript:alert(1)"}]"""
+        val assets = """[{"name":"app-arm64-v8a-release.apk","browser_download_url":"javascript:alert(1)"}]"""
         val body = "[${release("v1.0.16", assets = assets)}]"
         val info = UpdateChecker.parseReleases(body, "1.0.15", "arm64-v8a")
         assertEquals("", info.assetUrl)
     }
+
+    @Test
+    fun unparseableCurrentVersionDoesNotOfferADowngradeOrFetch() {
+        assertFalse(UpdateChecker.isStrictlyNewer("v1.0.16", "dev-build"))
+        val error = assertThrows(UpdateCheckException::class.java) {
+            UpdateChecker.scanReleases("o/r", "dev-build") { throw AssertionError("unexpected network request") }
+        }
+        assertTrue(error.message.orEmpty().contains("当前应用版本号"))
+    }
+
+    @Test
+    fun paginatedScanFindsHighestStableEvenWhenFirstPageHasNoStableRelease() {
+        val pages = mutableListOf<String>()
+        val info = UpdateChecker.scanReleases("o/r", "1.0.15") { url ->
+            pages += url.toString()
+            when (pages.size) {
+                1 -> UpdateChecker.ReleasePage(200, "[${release("v2.0.0-rc.1")}]", nextLink(2))
+                2 -> UpdateChecker.ReleasePage(200, "[${release("v1.0.16")}]", nextLink(3))
+                else -> UpdateChecker.ReleasePage(200, "[${release("v1.0.19")},${release("v1.0.18")}]")
+            }
+        }
+        assertEquals("1.0.19", info.latestVersion)
+        assertEquals(listOf(
+            "https://api.github.com/repos/o/r/releases?per_page=100",
+            "https://api.github.com/repos/o/r/releases?per_page=100&page=2",
+            "https://api.github.com/repos/o/r/releases?per_page=100&page=3",
+        ), pages)
+    }
+
+    @Test
+    fun secondPageFailureIsNotReportedAsSuccessfulCheck() {
+        var requests = 0
+        val error = assertThrows(UpdateCheckException::class.java) {
+            UpdateChecker.scanReleases("o/r", "1.0.16") {
+                if (++requests == 1) UpdateChecker.ReleasePage(200, "[${release("v1.0.16")}]", nextLink(2))
+                else UpdateChecker.ReleasePage(503, "")
+            }
+        }
+        assertEquals(2, requests)
+        assertTrue(error.message.orEmpty().contains("HTTP 503"))
+    }
+
+    @Test
+    fun invalidPaginationLinksNeverTriggerASecondRequest() {
+        for (target in listOf(
+            "https://example.invalid/repos/o/r/releases?per_page=100&page=2",
+            "https://api.github.com/repos/other/r/releases?per_page=100&page=2",
+            "https://api.github.com/repos/o/r/releases?per_page=100&page=1",
+        )) {
+            var requests = 0
+            val error = assertThrows(UpdateCheckException::class.java) {
+                UpdateChecker.scanReleases("o/r", "1.0.15") {
+                    ++requests
+                    UpdateChecker.ReleasePage(200, "[]", listOf("<$target>; rel=next"))
+                }
+            }
+            assertEquals(1, requests)
+            assertTrue(error.message.orEmpty().contains("分页链接"))
+        }
+    }
+
+    @Test
+    fun assetMustMatchAbiReleaseBuildRepositoryAndTagExactly() {
+        val assets = listOf(
+            apk("app-x86_64-release.apk"),
+            apk("app-x86-debug.apk"),
+            apk("app-x86-release.apk", tag = "v1.0.15"),
+            apk("app-x86-release.apk", repo = "elsewhere/r"),
+            apk("YUY-Box-1.0.15-x86-release.apk"),
+            apk("app-x86-release.apk"),
+            apk("app-universal-release.apk"),
+        ).joinToString(",", "[", "]")
+        val body = "[${release("v1.0.16", assets = assets)}]"
+        val x86 = UpdateChecker.handleResponse(200, body, "o/r", "1.0.15", "x86")
+        assertEquals("https://github.com/o/r/releases/download/v1.0.16/app-x86-release.apk", x86.assetUrl)
+        val older = UpdateChecker.handleResponse(200, body, "o/r", "1.0.17", "x86")
+        assertFalse(older.newer)
+        assertEquals("", older.assetUrl)
+    }
+
+    private fun nextLink(page: Int): List<String> = listOf(
+        "<https://api.github.com/repositories/123/releases?per_page=100&page=$page>; rel=\"next\", " +
+            "<https://api.github.com/repositories/123/releases?per_page=100&page=3>; rel=\"last\"",
+    )
 
     private fun release(
         tag: String,
@@ -205,6 +289,6 @@ class UpdateCheckerTest {
         return """{"tag_name":"$tag","draft":$draft,"prerelease":$prerelease,"body":"$escapedNotes","html_url":"https://github.com/o/r/releases/tag/$tag","assets":$assets}"""
     }
 
-    private fun apk(name: String): String =
-        """{"name":"$name","browser_download_url":"https://github.com/o/r/releases/download/v1/$name"}"""
+    private fun apk(name: String, tag: String = "v1.0.16", repo: String = "o/r"): String =
+        """{"name":"$name","browser_download_url":"https://github.com/$repo/releases/download/$tag/$name"}"""
 }

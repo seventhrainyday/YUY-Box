@@ -2,7 +2,10 @@ package com.yuybox.app
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.yuybox.app.logging.LogReplayDeduplicator
+import com.yuybox.app.logging.LogReplayPatterns
 import com.yuybox.core.config.ConfigRedactor
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -10,13 +13,13 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.regex.Pattern
 
-/** 1.0.17：真机/模拟器 ICU 实测——编译全部生产正则并验证脱敏器不会在静态初始化时崩溃。 */
+/** Android ICU checks for live logging patterns and a compatibility snapshot for other sources. */
 @RunWith(AndroidJUnit4::class)
 class RegexIcuCompatibilityTest {
     @Test
-    fun allProductionRegexPatternsCompileUnderAndroidIcu() {
+    fun legacyRegexSnapshotCompilesUnderAndroidIcu() {
         val failures = ArrayList<String>()
-        for ((name, pattern) in PRODUCTION_PATTERNS) {
+        for ((name, pattern) in LEGACY_PATTERN_SNAPSHOT) {
             try {
                 Pattern.compile(pattern)
             } catch (t: Throwable) {
@@ -24,6 +27,58 @@ class RegexIcuCompatibilityTest {
             }
         }
         assertTrue("ICU 拒绝的生产正则: $failures", failures.isEmpty())
+    }
+
+    @Test
+    fun liveLoggingPatternsCompileUnderAndroidIcu() {
+        // The holders compile all declarations through their production compiler seam. Recording
+        // those calls picks up new declarations, interpolated constants and flags without copies.
+        val failures = ArrayList<String>()
+        val replayAttempts = ArrayList<String>()
+        LogReplayPatterns { pattern, option ->
+            replayAttempts += pattern
+            compileAndRecord("LogReplayPatterns", failures) { Regex(pattern, option) }
+        }
+        assertAllRegexFieldsUseCompiler(LogReplayPatterns::class.java, replayAttempts.size)
+
+        // ConfigRedactorPatterns is internal to another Gradle module. Use its existing injection
+        // constructor rather than exposing a testing API or duplicating sensitive patterns here.
+        val redactorType = Class.forName("com.yuybox.core.config.ConfigRedactorPatterns")
+        val compilerConstructor = redactorType.getDeclaredConstructor(Function1::class.java)
+        val redactorAttempts = ArrayList<String>()
+        val compiler: (String) -> Regex = { pattern ->
+            redactorAttempts += pattern
+            compileAndRecord("ConfigRedactorPatterns", failures) { Regex(pattern) }
+        }
+        compilerConstructor.newInstance(compiler)
+        assertAllRegexFieldsUseCompiler(redactorType, redactorAttempts.size)
+        assertTrue("ICU 拒绝的当前日志正则: $failures", failures.isEmpty())
+    }
+
+    private fun assertAllRegexFieldsUseCompiler(holder: Class<*>, attempted: Int) {
+        val fields = holder.declaredFields.filter { it.type == Regex::class.java || it.type == Pattern::class.java }
+        assertFalse("${holder.simpleName} 未发现正则字段", fields.isEmpty())
+        assertEquals("${holder.simpleName} 正则字段与编译调用数不符：${fields.map { it.name }}", fields.size, attempted)
+    }
+
+    private inline fun compileAndRecord(owner: String, failures: MutableList<String>, compile: () -> Regex): Regex =
+        try {
+            compile()
+        } catch (e: java.util.regex.PatternSyntaxException) {
+            failures.add("$owner: ${e.message}")
+            throw e
+        }
+
+    @Test
+    fun replayDeduplicatorUsesLivePatternsOnDevice() {
+        val dedup = LogReplayDeduplicator()
+        val xray = "2026/12/27 00:00:01.123456 [warning] [123456] alpha"
+        val singBox = "2026-12-27T00:00:00+08:00 INFO[0000] [123456 1ms] beta"
+        assertTrue(dedup.accept(xray))
+        assertFalse(dedup.accept(xray))
+        assertTrue(dedup.accept(singBox))
+        assertFalse(dedup.accept(singBox.replace("1ms", "9ms")))
+        assertEquals(2, dedup.sizeForTest())
     }
 
     @Test
@@ -44,7 +99,8 @@ class RegexIcuCompatibilityTest {
     }
 
     companion object {
-        private val PRODUCTION_PATTERNS: List<Pair<String, String>> = listOf(
+        // Kept for sources outside the two live logging holders. Not a whole-repo discovery test.
+        private val LEGACY_PATTERN_SNAPSHOT: List<Pair<String, String>> = listOf(
             "app/src/main/java/com/yuybox/app/engine/LocalMixedPostcheck.kt:76" to "(?m)^mixed-port\\s*:\\s*[\"']?(\\d+)[\"']?\\s*(?:#.*)?\$",
             "app/src/main/java/com/yuybox/app/engine/mihomo/LocalListenProbe.kt:135" to "\\s+",
             "app/src/main/java/com/yuybox/app/engine/mihomo/MihomoEngine.kt:440" to "(?m)^\\s*mode\\s*:\\s*[\"']?direct",

@@ -1,5 +1,6 @@
 package com.yuybox.app.sub
 
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.UpdatePath
 
@@ -30,8 +31,8 @@ object SubscriptionUpdateNotificationPolicy {
         path: UpdatePath?,
         isChinese: Boolean = true,
     ): SubscriptionFailureNotice {
-        val name = subscriptionName.trim().ifBlank { if (isChinese) "订阅" else "Subscription" }
-        val detail = reason.trim().ifBlank { if (isChinese) "未知错误" else "Unknown error" }
+        val name = LogRedactor.redact(subscriptionName).trim().ifBlank { if (isChinese) "订阅" else "Subscription" }
+        val detail = LogRedactor.redact(reason).trim().ifBlank { if (isChinese) "未知错误" else "Unknown error" }
         val pathLabel = path?.let { SubscriptionUpdatePolicy.routeLabel(it, isChinese) }
             ?: if (isChinese) "未知" else "unknown"
         val keepLabel = if (isChinese) {
