@@ -1,6 +1,12 @@
 package com.yuybox.app.service
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * 1.0.16 第四轮追加审计：会话控制命令（start / reload / stop）的 FIFO 串行队列。
@@ -21,24 +27,37 @@ import kotlinx.coroutines.channels.Channel
  */
 sealed interface SessionControlCommand {
     val source: String
+    /**
+     * 1.0.16 第十轮追加审计：提交时的「新会话接受序号」（submitControlCommand 锁内盖戳）。
+     * 队列拒绝/排队超时/等锁超时收尾必须带它做代次 + acceptSeq 复检，不能硬编码 -1 跳过检查。
+     * -1 表示未知（直接构造命令的旧调用/测试），按保守处理。
+     */
+    val acceptSeqAtSubmit: Long
 
     data class Start(
         override val source: String,
         val requestGeneration: Long,
         val startId: Int = 0,
         val userInitiated: Boolean = true,
+        override val acceptSeqAtSubmit: Long = -1L,
+        /** 1.0.16 第十轮：restore/trampoline START（入口已把状态写成 STARTING），被拒绝必须写终态。 */
+        val restore: Boolean = false,
     ) : SessionControlCommand
 
     data class Reload(
         override val source: String,
         val requestGeneration: Long,
         val startId: Int = 0,
+        /** 1.0.16 第十轮：提交时的新会话接受序号（见 [Start.acceptSeqAtSubmit]）。 */
+        override val acceptSeqAtSubmit: Long = -1L,
     ) : SessionControlCommand
 
     /** 1.0.16 第五轮追加审计：通知栏切模式与 start/reload/stop 同队列串行（不再 ioScope.launch 绕过队列）。 */
     data class CycleMode(
         override val source: String,
         val requestGeneration: Long,
+        /** 1.0.16 第十轮：提交时的新会话接受序号（见 [Start.acceptSeqAtSubmit]）。 */
+        override val acceptSeqAtSubmit: Long = -1L,
     ) : SessionControlCommand
 
     data class Stop(
@@ -65,7 +84,7 @@ sealed interface SessionControlCommand {
          * 被接受；超时收尾必须同时校验该序号，否则旧停止超时会清掉新会话 flag / 覆盖成 FAILED。
          * -1 表示未知（未经过服务入队入口，例如旧事件/测试直接构造），跳过该检查。
          */
-        val acceptSeqAtSubmit: Long = -1L,
+        override val acceptSeqAtSubmit: Long = -1L,
     ) : SessionControlCommand
 }
 
@@ -212,5 +231,63 @@ object SessionDestroyDrainPolicy {
             .filterIsInstance<SessionControlCommand.Start>()
             .map { SessionDestroyDrainAction.RedispatchStart(it) }
         return stops + trailingStarts
+    }
+}
+
+/**
+ * 1.0.16 第十轮追加审计：控制队列排队上限看门狗的「退出瞬间新命令入队」竞态修复。
+ *
+ * 旧实现：看门狗循环发现队列空 → 退出 try → finally 清槽 → 在 finally 之外补查 hasPending。
+ * 存在两个缺口：
+ *  - 补查在 finally 之外：处理过期命令抛异常/协程取消时直接跳过补查，队列里残留命令无人超时；
+ *  - 退出瞬间新命令入队：submit 触发的 ensure 可能因槽仍被旧任务占用而启动失败，
+ *    若旧任务已过补查点，新命令就再也没有看门狗。
+ * 现在：先释放单实例槽，再在同一 finally 内补查；有 pending 就补起一份看门狗（异常/取消路径同样执行）。
+ * 所有动作都在 finally 内完成，保证「看门狗退出」与「新命令入队」不会留下无人看管的命令。
+ */
+class QueueDeadlineWatcher(
+    private val scope: CoroutineScope,
+    private val queue: SessionControlQueue,
+    private val maxWaitMs: Long = StopLockWaitPolicy.MAX_WAIT_MS,
+    private val intervalMs: Long = ControlQueuePolicy.WATCH_INTERVAL_MS,
+    private val onExpired: (SessionControlQueue.ExpiredCommand) -> Unit,
+    private val onError: (Throwable) -> Unit = {},
+    /**
+     * 测试注入：看门狗退出、释放单实例槽之前调用。
+     * 用于模拟「退出瞬间新命令入队」（此时槽仍被占用，submit 触发的 ensure 不会启动第二份）。
+     */
+    private val onBeforeSlotRelease: () -> Unit = {},
+) {
+    private val slot = SingleInstanceJobSlot()
+
+    fun isActive(): Boolean = slot.isActive()
+
+    /**
+     * 原子单实例启动看门狗（已有 active 任务返回 false，不启动第二份）。
+     * 任务退出时在 finally 内先释放槽、再补查 pending，有则重新调度一份。
+     */
+    fun ensure(): Boolean = slot.launchIfIdle { token ->
+        scope.launch {
+            try {
+                while (currentCoroutineContext().isActive) {
+                    queue.expirePending(maxWaitMs).forEach(onExpired)
+                    if (!queue.hasPending()) break
+                    delay(intervalMs.coerceAtLeast(1L))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                onError(t)
+            } finally {
+                // 1) 退出瞬间新命令入队：submit 可能因槽仍被旧任务占用而未能启动看门狗。
+                onBeforeSlotRelease()
+                // 2) 必须先释放槽，后面的补查/并发 submit 才能启动新看门狗。
+                slot.clear(token)
+                // 3) 补查：异常/取消/正常退出都执行；有 pending 就补起一份，绝不让命令无人超时。
+                if (queue.hasPending() && scope.isActive) {
+                    ensure()
+                }
+            }
+        }
     }
 }

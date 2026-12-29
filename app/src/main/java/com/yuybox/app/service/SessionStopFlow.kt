@@ -12,6 +12,20 @@ data class GuardStopEvidence(
 )
 
 /**
+ * 1.0.16 第十轮追加审计：一次停止执行的完整结果（供自动重试驱动器判断是否继续重试）。
+ */
+data class StopFlowOutcome(
+    /** 本次停止是否真正执行（stale 丢弃为 false）。 */
+    val handled: Boolean,
+    /** 引擎是否确认停止。 */
+    val engineStopOk: Boolean,
+    /** 守卫是否确认消失（非用户停止时恒 true）。 */
+    val guardConfirmed: Boolean,
+    /** 是否仍需重试（引擎未确认停止或守卫未确认消失）。 */
+    val retryRequired: Boolean,
+)
+
+/**
  * 1.0.16 第四轮追加审计：一次停止请求的执行体（从 YuyVpnService.stopEverything 抽出，纯 JVM 可测）。
  *
  * 不变量：
@@ -54,6 +68,18 @@ class SessionStopFlow(
         /** stale 停止的有限清理：只清旧代次 pending reload；用户停止时仍确认守卫消失。 */
         suspend fun cleanupStale(stopGeneration: Long, effectiveUserStop: Boolean)
         fun log(level: Int, message: String)
+
+        /**
+         * 1.0.16 第十轮追加审计：停止失败（引擎未确认停止/守卫未确认消失）后调度自动重试。
+         * 返回 true 表示已调度（后台按有界次数/间隔重试）；false 表示同代次已有在途重试（去重）
+         * 或无法调度。默认 false：旧实现/测试可不调度。
+         */
+        fun scheduleStopRetry(
+            stopGeneration: Long,
+            userStop: Boolean,
+            stopStartId: Int?,
+            nextAttempt: Int,
+        ): Boolean = false
     }
 
     suspend fun run(
@@ -61,8 +87,31 @@ class SessionStopFlow(
         userStop: Boolean = false,
         stopSelf: Boolean = true,
         stopStartId: Int? = null,
-    ): Boolean {
-        if (effects.isStopping() && !stopSelf) return false
+    ): Boolean = runDetailed(
+        stopGeneration = stopGeneration,
+        userStop = userStop,
+        stopSelf = stopSelf,
+        stopStartId = stopStartId,
+    ).handled
+
+    /**
+     * 1.0.16 第十轮追加审计：返回完整结果，并在失败时真正调度自动重试（有界次数/间隔）。
+     *
+     * @param retryAttempt 已执行的自动重试次数（首次停止为 0，由自动重试驱动器传入）。
+     * @param autoScheduleRetry 是否由本函数调度下一次自动重试；自动重试驱动器自己循环时传 false，
+     *        避免在重试任务内部再次调度造成并发重复重试。
+     */
+    suspend fun runDetailed(
+        stopGeneration: Long? = null,
+        userStop: Boolean = false,
+        stopSelf: Boolean = true,
+        stopStartId: Int? = null,
+        retryAttempt: Int = 0,
+        autoScheduleRetry: Boolean = true,
+    ): StopFlowOutcome {
+        if (effects.isStopping() && !stopSelf) {
+            return StopFlowOutcome(handled = false, engineStopOk = true, guardConfirmed = true, retryRequired = false)
+        }
         // 22：停止先递增 session generation（ACTION_STOP/onRevoke 已同步推进并传入的沿用其值）。
         val token = stopGeneration ?: generation.next().also { effects.persistGeneration(it) }
         if (StopRequestPolicy.decide(token, generation.current()) == StopRequestPolicy.Decision.STALE_IGNORE) {
@@ -70,7 +119,7 @@ class SessionStopFlow(
                 token,
                 StopIntentPolicy.effectiveUserStop(userStop, effects.hasUserStopMarker()),
             )
-            return false
+            return StopFlowOutcome(handled = false, engineStopOk = true, guardConfirmed = true, retryRequired = false)
         }
         effects.setStopInProgress(true)
         effects.setStopping(true)
@@ -118,11 +167,29 @@ class SessionStopFlow(
             }
         }
         // 1.0.16 第九轮追加审计：引擎停失败/守卫确认失败必须保留可重试收尾入口（不静默丢弃失败）。
-        if (StopFlowRetryPolicy.retryRequired(engineStopOk, guardConfirmed)) {
+        val retryRequired = StopFlowRetryPolicy.retryRequired(engineStopOk, guardConfirmed)
+        if (retryRequired) {
             effects.log(
                 ServiceState.LEVEL_WARN,
                 StopFlowRetryPolicy.retryMessage(engineStopOk, guardConfirmed),
             )
+            when {
+                !StopFlowRetryPolicy.canScheduleAutoRetry(retryAttempt) -> {
+                    effects.log(
+                        ServiceState.LEVEL_ERROR,
+                        StopFlowRetryPolicy.retryExhaustedMessage("stopFlow", retryAttempt),
+                    )
+                }
+                autoScheduleRetry -> {
+                    val nextAttempt = retryAttempt + 1
+                    val scheduled = effects.scheduleStopRetry(token, userStop, stopStartId, nextAttempt)
+                    effects.log(
+                        if (scheduled) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN,
+                        StopFlowRetryPolicy.retryScheduledMessage("stopFlow", token, nextAttempt, scheduled),
+                    )
+                }
+                // else：自动重试驱动器自己负责下一次尝试（不在这里重复调度，避免并发重复重试）。
+            }
         }
         // 只清自己代次的 stop 标记：期间若有更新停止/启动推进了 generation，保留 stopInProgress 给新请求。
         if (StopIntentPolicy.clearsStopInProgress(token, generation.current())) {
@@ -134,6 +201,11 @@ class SessionStopFlow(
             "stop finished: generation=$token userStop=$userStop effectiveUserStop=$effectiveUserStop " +
                 "engineStopOk=$engineStopOk stopStartId=$stopStartId",
         )
-        return true
+        return StopFlowOutcome(
+            handled = true,
+            engineStopOk = engineStopOk,
+            guardConfirmed = guardConfirmed,
+            retryRequired = retryRequired,
+        )
     }
 }

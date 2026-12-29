@@ -596,6 +596,16 @@ object EngineStopBoundPolicy {
 
     fun engineStopTimeoutMessage(label: String, timeoutMs: Long = CLEANUP_ENGINE_STOP_TIMEOUT_MS): String =
         "engine.stop 在 ${timeoutMs}ms 内未返回（$label，超时）；按未确认停止处理，保留 TUN 与收尾入口供下次重试"
+
+    /**
+     * 1.0.16 第十轮追加审计：旧引擎 stop 迟到完成（有界等待已超时返回之后才结束）必须有观测，
+     * 不能静默丢弃结果；调用方据此记录日志/状态并按确认结果清理待停登记。
+     */
+    fun lateCompletionMessage(
+        engineLabel: String,
+        outcome: SessionDestroyEngineStopPolicy.EngineStopOutcome,
+    ): String = "late engine.stop completion: engine=$engineLabel outcome=$outcome " +
+        "(bounded wait already returned; late result observed, never overwrites a newer session)"
 }
 
 /**
@@ -604,6 +614,15 @@ object EngineStopBoundPolicy {
  * 未确认停止的引擎登记在 PendingEngineStopRegistry，下次断开继续有界重试）。
  */
 object StopFlowRetryPolicy {
+    /** 1.0.16 第十轮追加审计：自动重试的最大次数（不含首次停止）；有界，避免无限重试/耗电。 */
+    const val MAX_AUTO_RETRIES: Int = 2
+    /** 第 1 次自动重试前的等待（后续每次递增 RETRY_DELAY_STEP_MS）。 */
+    const val RETRY_DELAY_MS: Long = 1_000L
+    /** 每次自动重试递增的等待步长（退避，避免立即重复打满 stop 流程）。 */
+    const val RETRY_DELAY_STEP_MS: Long = 1_000L
+    /** 单次自动重试等待 sessionMutex 的上限（有界，不阻塞控制队列/主线程）。 */
+    const val RETRY_LOCK_WAIT_MS: Long = 2_000L
+
     fun retryRequired(engineStopOk: Boolean, guardConfirmed: Boolean): Boolean =
         !engineStopOk || !guardConfirmed
 
@@ -615,6 +634,108 @@ object StopFlowRetryPolicy {
         else ->
             "停止未完成：守卫 VPN 未确认消失；已保留收尾入口，请再次断开重试清理"
     }
+
+    /**
+     * 1.0.16 第十轮追加审计：[retryAttempt] 为已执行的自动重试次数（首次停止为 0）。
+     * 只有还能再排一次自动重试才返回 true（有界次数）。
+     */
+    fun canScheduleAutoRetry(retryAttempt: Int): Boolean =
+        retryAttempt >= 0 && retryAttempt < MAX_AUTO_RETRIES
+
+    /** 第 [nextAttempt] 次自动重试前的等待（从 1 起算，递增退避）。 */
+    fun delayMsForAttempt(nextAttempt: Int): Long =
+        RETRY_DELAY_MS + (nextAttempt - 1).coerceAtLeast(0).toLong() * RETRY_DELAY_STEP_MS
+
+    /**
+     * 自动重试前复核：会话代次/新会话接受序号未变，且确实仍有引擎或守卫残留才重试。
+     * 已确认停止或已有新会话接管时绝不重试（防止重试误停新会话）。
+     */
+    fun shouldAttemptRetry(
+        stopGeneration: Long,
+        currentGeneration: Long,
+        acceptSeqAtSchedule: Long,
+        currentAcceptSeq: Long,
+        engineStopConfirmed: Boolean,
+        guardResidualMaybe: Boolean,
+    ): Boolean = StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
+        timeoutGeneration = stopGeneration,
+        currentGeneration = currentGeneration,
+        acceptSeqAtSchedule = acceptSeqAtSchedule,
+        currentAcceptSeq = currentAcceptSeq,
+    ) && (!engineStopConfirmed || guardResidualMaybe)
+
+    fun retryScheduledMessage(source: String, stopGeneration: Long, nextAttempt: Int, scheduled: Boolean): String =
+        if (scheduled) {
+            "stop auto retry scheduled: source=$source generation=$stopGeneration " +
+                "attempt=$nextAttempt/${MAX_AUTO_RETRIES} delay=${delayMsForAttempt(nextAttempt)}ms"
+        } else {
+            "stop auto retry not scheduled (dedup/in-flight): source=$source generation=$stopGeneration " +
+                "attempt=$nextAttempt/${MAX_AUTO_RETRIES}；同代次已有在途重试，不重复调度"
+        }
+
+    fun retryDedupedMessage(source: String, stopGeneration: Long): String =
+        "stop auto retry deduped: source=$source generation=$stopGeneration 已有在途重试，忽略本次重复调度"
+
+    fun retrySkippedMessage(
+        source: String,
+        attempt: Int,
+        stopGeneration: Long,
+        currentGeneration: Long,
+        engineStopConfirmed: Boolean,
+        guardResidualMaybe: Boolean,
+    ): String = "stop auto retry skipped: source=$source attempt=$attempt generation=$stopGeneration " +
+        "current=$currentGeneration engineStopConfirmed=$engineStopConfirmed guardResidual=$guardResidualMaybe " +
+        "（会话已换代/新会话接管或已无残留）"
+
+    fun retryAttemptMessage(
+        source: String,
+        attempt: Int,
+        engineStopOk: Boolean,
+        guardConfirmed: Boolean,
+        pendingRegistrySize: Int,
+    ): String = "stop auto retry attempt=$attempt/${MAX_AUTO_RETRIES} finished: source=$source " +
+        "engineStopOk=$engineStopOk guardConfirmed=$guardConfirmed pendingRegistry=$pendingRegistrySize" +
+        if (retryRequired(engineStopOk, guardConfirmed)) " (retry still required)" else " (stop confirmed)"
+
+    fun retryExhaustedMessage(source: String, attempts: Int): String =
+        "停止自动重试已耗尽（source=$source, attempts=$attempts）：引擎/守卫仍未确认停止，" +
+            "已保留收尾入口（engineStopConfirmed=false）与 TUN 阻断，请再次断开或重新打开应用重试清理"
+}
+
+/**
+ * 1.0.16 第十轮追加审计：onDestroy 主线程总等待预算。
+ *
+ * onDestroy 里的锁等待（STOP 等 sessionMutex）+ stopFlow（engine.stop + 守卫确认）+ onDestroy 自身的
+ * 守卫确认轮询 + engine.stop join + 守卫接管确认相加可能超过 Android ANR 5s 阈值。
+ * 现在所有可能阻塞的收尾都放到后台收尾线程执行，主线程只在 [MAIN_THREAD_BUDGET_MS]（≤3s）内
+ * 有界等待；预算耗尽即转异步收尾并保留收尾入口（engineStopConfirmed=false），绝不阻塞主线程到 ANR。
+ */
+object ServiceDestroyPolicy {
+    /** onDestroy 主线程总等待上限：必须远低于 Android ANR 5s 阈值。 */
+    const val MAIN_THREAD_BUDGET_MS: Long = 3_000L
+    /** 后台收尾线程的总预算（排空 STOP/守卫确认/engine.stop/守卫接管合计上限）。 */
+    const val FINALIZE_BUDGET_MS: Long = 8_000L
+
+    /** 剩余预算（不小于 0）。 */
+    fun remainingBudgetMs(deadlineMs: Long, nowMs: Long): Long =
+        (deadlineMs - nowMs).coerceAtLeast(0L)
+
+    /** 主线程预算已耗尽：必须转异步收尾，不能再 join/runBlocking。 */
+    fun mustFinalizeAsync(remainingMs: Long): Boolean = remainingMs <= 0L
+
+    fun asyncFinalizeMessage(
+        budgetMs: Long,
+        pendingStops: Int,
+        pendingStarts: Int,
+        engines: Int,
+    ): String = "服务销毁收尾超过主线程预算（${budgetMs}ms）：已转入后台异步收尾" +
+        "（pendingStops=$pendingStops, pendingStarts=$pendingStarts, engines=$engines），主线程不阻塞防 ANR；" +
+        "收尾入口已保留（engineStopConfirmed=false），后台完成后会写入最终状态；" +
+        "若仍失败请重新打开应用再断开/连接重试清理"
+
+    fun finalizeBudgetExhaustedMessage(stage: String, budgetMs: Long = FINALIZE_BUDGET_MS): String =
+        "服务销毁后台收尾预算耗尽（stage=$stage, budget=${budgetMs}ms）：该步骤按未确认处理，" +
+            "保留待停引擎/收尾入口，请重新打开应用再断开/连接重试清理"
 }
 
 // ===== 1.0.16 第八轮追加审计：停止超时/等锁/队列有界 =====
@@ -722,6 +843,32 @@ object StopTimeoutPolicy {
      */
     fun mustPreserveActiveSessionStatus(status: ConnectionStatus): Boolean =
         status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING
+
+    /**
+     * 1.0.16 第十轮追加审计：STARTED/STARTING 状态下的停止超时/拒绝收尾必须区分「同一会话」与「新会话」。
+     * - acceptSeqAtSubmit 已知且与 currentAcceptSeq 不同 = 停止提交后已有新会话被接受 → 保留新会话；
+     * - acceptSeq 相等 = 同一会话 → 必须真实收尾（写 FAILED + 安排真正停引擎），绝不能被跳过/吞掉；
+     * - acceptSeqAtSubmit < 0（无法判定）→ 保守按同一会话处理（写 FAILED 并停引擎）。
+     */
+    enum class ActiveSessionDecision { STOP_SAME_SESSION, PRESERVE_NEW_SESSION }
+
+    fun decideActiveSession(
+        acceptSeqAtSubmit: Long,
+        currentAcceptSeq: Long,
+    ): ActiveSessionDecision =
+        if (acceptSeqAtSubmit >= 0L && acceptSeqAtSubmit != currentAcceptSeq) {
+            ActiveSessionDecision.PRESERVE_NEW_SESSION
+        } else {
+            ActiveSessionDecision.STOP_SAME_SESSION
+        }
+
+    /** 同一会话（或无法判定）必须真实收尾/停引擎；只有确认的新会话才允许保留。 */
+    fun mustStopSameSessionForActiveStatus(
+        status: ConnectionStatus,
+        acceptSeqAtSubmit: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = mustPreserveActiveSessionStatus(status) &&
+        decideActiveSession(acceptSeqAtSubmit, currentAcceptSeq) == ActiveSessionDecision.STOP_SAME_SESSION
 }
 
 /**
@@ -767,12 +914,26 @@ object StopTimeoutRecoveryPolicy {
         guardAlive: Boolean,
     ): Boolean = enginePresent || tunPresent || guardBlocking || guardAlive
 
-    /** 超时后用户已重连并得到健康 STARTED 会话：绝不能把新会话停掉。 */
+    /**
+     * 1.0.16 第十轮追加审计：healthy-skip 必须看 acceptSeq。
+     * 只有「停止提交后已有新会话被接受（acceptSeq 已知且已前进）」才允许跳过延迟清理；
+     * acceptSeq 相等（同一会话）或未知（< 0）时绝不能跳过，否则同一会话的停止会被吞掉
+     * （STARTED 时只跳过清理、引擎继续在跑）。
+     */
     fun mustSkipHealthyStarted(
         status: ConnectionStatus,
         hasEngine: Boolean,
         stopInProgress: Boolean,
-    ): Boolean = status == ConnectionStatus.STARTED && hasEngine && !stopInProgress
+        acceptSeqAtSchedule: Long = -1L,
+        currentAcceptSeq: Long = -1L,
+    ): Boolean {
+        if (StopTimeoutPolicy.decideActiveSession(acceptSeqAtSchedule, currentAcceptSeq) !=
+            StopTimeoutPolicy.ActiveSessionDecision.PRESERVE_NEW_SESSION
+        ) {
+            return false
+        }
+        return status == ConnectionStatus.STARTED && hasEngine && !stopInProgress
+    }
 
     fun exhaustedMessage(source: String, attempts: Int): String =
         "停止超时后的延迟清理未完成（source=$source, attempts=$attempts）：引擎/守卫可能仍在运行，" +
@@ -795,6 +956,22 @@ object StartLockWaitPolicy {
         hasEngine &&
         !guardBlocking &&
         (serviceMode != ServiceMode.VPN || tunEstablished)
+
+    /**
+     * 1.0.16 第十轮追加审计：停止清理路径的健康跳过必须同时确认「新会话」（acceptSeq 已前进）。
+     * 同一会话（acceptSeq 相等）或无法判定（< 0）时即使健康 STARTED 也不得跳过停止清理。
+     */
+    fun isHealthyNewSession(
+        status: ConnectionStatus,
+        hasEngine: Boolean,
+        serviceMode: ServiceMode,
+        tunEstablished: Boolean,
+        guardBlocking: Boolean,
+        acceptSeqAtSchedule: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = StopTimeoutPolicy.decideActiveSession(acceptSeqAtSchedule, currentAcceptSeq) ==
+        StopTimeoutPolicy.ActiveSessionDecision.PRESERVE_NEW_SESSION &&
+        isHealthyStarted(status, hasEngine, serviceMode, tunEstablished, guardBlocking)
 
     fun shouldWriteFailure(healthyStarted: Boolean): Boolean = !healthyStarted
 
@@ -842,12 +1019,42 @@ object QueueRejectionSideEffectPolicy {
         acceptSeqAtSubmit: Long,
         currentAcceptSeq: Long,
         status: ConnectionStatus,
+        /** 1.0.16 第十轮：restore/trampoline START 在入口已把状态写成 STARTING；被拒绝/超时必须写明确终态。 */
+        finalizeStarting: Boolean = false,
     ): Boolean = isStillCurrent(
         requestGeneration,
         currentGeneration,
         acceptSeqAtSubmit,
         currentAcceptSeq,
-    ) && !preservesSessionStatus(status)
+    ) && (!preservesSessionStatus(status) || (finalizeStarting && status == ConnectionStatus.STARTING))
+
+    /**
+     * 1.0.16 第十轮追加审计：被队列拒绝/排队超时/等锁超时的 START 终态收尾判定。
+     * restore/trampoline START 在 ACTION_START 入口已把状态写成 STARTING；它被拒绝/超时后
+     * 绝不能永久停在 STARTING（跳板/UI 永远等不到 started|failed），必须写明确终态 FAILED。
+     * 其他来源的 START 被拒绝时若当前是另一会话的 STARTED/STARTING，则保留当前会话。
+     */
+    enum class StartTerminalAction { WRITE_FAILED, PRESERVE_CURRENT_SESSION }
+
+    fun decideStartTerminal(
+        isRestoreStart: Boolean,
+        requestGeneration: Long?,
+        currentGeneration: Long,
+        acceptSeqAtSubmit: Long,
+        currentAcceptSeq: Long,
+        status: ConnectionStatus,
+    ): StartTerminalAction {
+        if (!isStillCurrent(requestGeneration, currentGeneration, acceptSeqAtSubmit, currentAcceptSeq)) {
+            return StartTerminalAction.PRESERVE_CURRENT_SESSION
+        }
+        if (status == ConnectionStatus.STARTED) return StartTerminalAction.PRESERVE_CURRENT_SESSION
+        if (status == ConnectionStatus.STARTING && !isRestoreStart) {
+            return StartTerminalAction.PRESERVE_CURRENT_SESSION
+        }
+        return StartTerminalAction.WRITE_FAILED
+    }
+
+    fun startTerminalStatus(): ConnectionStatus = ConnectionStatus.FAILED
 
     fun preservedMessage(
         source: String,
@@ -967,4 +1174,68 @@ object ControlQueuePolicy {
         maxWaitMs: Long = StopLockWaitPolicy.MAX_WAIT_MS,
     ): String = "会话控制命令排队超时（waited=${waitedMs}ms 上限=${maxWaitMs}ms, source=$source）：" +
         "已出队丢弃未执行，请重试"
+}
+
+/**
+ * 1.0.16 第十轮追加审计：新会话启动/重载前的 PendingEngineStopRegistry 门禁。
+ *
+ * engine.stop 超时/异常后旧引擎可能仍在 native 调用里运行（已登记待停）。
+ * 此时绝不允许并行创建/启动新引擎（两个内核会争抢本地入站端口/TUN）：
+ * 先做一次有界停止重试；仍未确认停止则明确拒绝本次 start/reload 并写 FAILED + 原因。
+ */
+object PendingEngineStartPolicy {
+    enum class Decision { PROCEED, RETRY_PENDING, REJECT_PENDING }
+
+    /** 入口检查：没有待停引擎才直接放行；否则先做有界停止重试。 */
+    fun decide(pendingCount: Int): Decision =
+        if (pendingCount <= 0) Decision.PROCEED else Decision.RETRY_PENDING
+
+    /** 有界重试之后：仍有待停引擎就必须明确拒绝，绝不并行启动新内核。 */
+    fun decideAfterRetry(pendingCount: Int): Decision =
+        if (pendingCount <= 0) Decision.PROCEED else Decision.REJECT_PENDING
+
+    fun canStartNewEngine(pendingCount: Int): Boolean = pendingCount <= 0
+
+    fun rejectedMessage(source: String, phase: String, pendingCount: Int): String =
+        "会话启动被拒绝：仍有 ${pendingCount} 个旧引擎未确认停止（source=$source, phase=$phase）；" +
+            "为避免两个内核并行占用本地端口/TUN，未启动/重载新引擎；请再次断开/停止重试清理"
+}
+
+/**
+ * 1.0.16 第十轮追加审计：TUN 归属的原子比较交换。
+ *
+ * [lock] 必须与 currentEngine 替换、TUN 建立/关闭共用同一把锁（YuyVpnService.tunLock），
+ * 这样「检查 currentEngine === engine 后再关 TUN」不再有检查-执行竞态：
+ * 旧引擎线程即使先通过了外层 isCurrent() 检查，也只能关闭自己拥有的 TUN；
+ * 新引擎已 openTun 绑定归属后，旧引擎的迟到 close 只能得到 false。
+ */
+internal class TunOwnershipGate(private val lock: Any = Any()) {
+    private var owner: Any? = null
+
+    fun owner(): Any? = synchronized(lock) { owner }
+
+    fun isOwnedBy(engine: Any): Boolean = synchronized(lock) { owner === engine }
+
+    /** 新引擎 openTun 成功后绑定 TUN 归属：只有引擎仍是当前引擎才允许。 */
+    fun bindIfCurrent(engine: Any, currentEngine: () -> Any?): Boolean = synchronized(lock) {
+        if (currentEngine() !== engine) return@synchronized false
+        owner = engine
+        true
+    }
+
+    /**
+     * 引擎请求关闭 TUN：只有「仍是当前引擎 + TUN 归属该引擎（或尚无归属）」才清空归属并返回 true。
+     * 新引擎已绑定 TUN 后，旧引擎迟到的 close 返回 false（调用方不得关闭新 TUN）。
+     */
+    fun releaseIfCurrentOwned(engine: Any, currentEngine: () -> Any?): Boolean = synchronized(lock) {
+        if (currentEngine() !== engine) return@synchronized false
+        val currentOwner = owner
+        if (currentOwner != null && currentOwner !== engine) return@synchronized false
+        owner = null
+        true
+    }
+
+    fun clear() {
+        synchronized(lock) { owner = null }
+    }
 }

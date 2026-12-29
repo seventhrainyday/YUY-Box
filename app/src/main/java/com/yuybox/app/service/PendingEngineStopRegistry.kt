@@ -33,5 +33,8 @@ internal object PendingEngineStopRegistry {
 
     fun size(): Int = synchronized(lock) { pending.size }
 
+    /** 1.0.16 第十轮追加审计：新会话启动/重载前的门禁查询。 */
+    fun hasPending(): Boolean = synchronized(lock) { pending.isNotEmpty() }
+
     fun engines(): List<Engine> = snapshot().filterIsInstance<Engine>()
 }

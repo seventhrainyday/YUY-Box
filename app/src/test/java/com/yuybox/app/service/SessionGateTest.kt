@@ -626,12 +626,35 @@ class SessionGateTest {
         assertTrue(StopTimeoutRecoveryPolicy.hasResidual(false, false, true, false))
         assertTrue(StopTimeoutRecoveryPolicy.hasResidual(false, false, false, true))
         assertFalse(StopTimeoutRecoveryPolicy.hasResidual(false, false, false, false))
-        // 超时后用户已重连得到健康 STARTED 会话 → 延迟清理必须跳过（不能停掉新会话）。
-        assertTrue(
+        // 1.0.16 第十轮：healthy-skip 必须看 acceptSeq——
+        // 同一会话（acceptSeq 相等）或无法判定（< 0）必须执行停止，不能跳过；
+        // 只有确认的新会话（acceptSeq 已知且已前进）才允许跳过（不能停掉新会话）。
+        assertFalse(
+            "同一会话的 STARTED 健康会话不得被 healthy-skip 吞掉",
             StopTimeoutRecoveryPolicy.mustSkipHealthyStarted(
                 status = ConnectionStatus.STARTED,
                 hasEngine = true,
                 stopInProgress = false,
+                acceptSeqAtSchedule = 2L,
+                currentAcceptSeq = 2L,
+            ),
+        )
+        assertFalse(
+            "acceptSeq 无法判定（< 0）时保守执行停止",
+            StopTimeoutRecoveryPolicy.mustSkipHealthyStarted(
+                status = ConnectionStatus.STARTED,
+                hasEngine = true,
+                stopInProgress = false,
+            ),
+        )
+        assertTrue(
+            "停止后已有新会话被接受（acceptSeq 前进）才允许跳过",
+            StopTimeoutRecoveryPolicy.mustSkipHealthyStarted(
+                status = ConnectionStatus.STARTED,
+                hasEngine = true,
+                stopInProgress = false,
+                acceptSeqAtSchedule = 2L,
+                currentAcceptSeq = 3L,
             ),
         )
         assertFalse(
@@ -639,6 +662,8 @@ class SessionGateTest {
                 status = ConnectionStatus.STARTED,
                 hasEngine = false,
                 stopInProgress = false,
+                acceptSeqAtSchedule = 2L,
+                currentAcceptSeq = 3L,
             ),
         )
         assertFalse(
@@ -646,6 +671,8 @@ class SessionGateTest {
                 status = ConnectionStatus.STARTED,
                 hasEngine = true,
                 stopInProgress = true,
+                acceptSeqAtSchedule = 2L,
+                currentAcceptSeq = 3L,
             ),
         )
         assertFalse(
@@ -653,6 +680,8 @@ class SessionGateTest {
                 status = ConnectionStatus.FAILED,
                 hasEngine = true,
                 stopInProgress = false,
+                acceptSeqAtSchedule = 2L,
+                currentAcceptSeq = 3L,
             ),
         )
         assertTrue(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS in 1..StopLockWaitPolicy.MAX_WAIT_MS)
@@ -971,6 +1000,7 @@ class SessionGateTest {
         var closed = 0
         var opened = 0
         var registered = 0
+        var protectedCalls = 0
         val delegate = object : EngineHost {
             override fun openTun(request: TunRequest): Int {
                 opened++
@@ -981,7 +1011,10 @@ class SessionGateTest {
                 closed++
             }
 
-            override fun protectSocket(fd: Int): Boolean = true
+            override fun protectSocket(fd: Int): Boolean {
+                protectedCalls++
+                return true
+            }
 
             override fun findConnectionOwner(
                 ipProtocol: Int,
@@ -1004,12 +1037,20 @@ class SessionGateTest {
             override fun underlyingNetwork(): HostNetwork? = null
         }
         var current = true
-        val host = EngineScopedHost(delegate) { current }
+        val staleLogs = mutableListOf<String>()
+        val host = EngineScopedHost(
+            delegate = delegate,
+            engineToken = "engineA",
+            isCurrent = { current },
+            onStaleCall = { staleLogs += it },
+        )
         host.closeTun()
         assertEquals(1, closed)
         assertEquals(7, host.openTun(TunRequest()))
         host.registerTunInterface("tun0")
         assertEquals(1, registered)
+        assertTrue(host.protectSocket(11))
+        assertEquals(1, protectedCalls)
 
         // 旧引擎（已不是当前引擎）：迟到的 stop 不得关闭新 TUN / 注册旧接口名 / 重建 TUN。
         current = false
@@ -1017,6 +1058,11 @@ class SessionGateTest {
         assertEquals(1, closed)
         host.registerTunInterface("old-tun")
         assertEquals(1, registered)
+        // 1.0.16 第十轮：旧引擎迟到的 protect 不得作用于新会话 socket/fd。
+        assertFalse("旧引擎 protectSocket 必须返回 false", host.protectSocket(12))
+        assertEquals("旧引擎不得再调用 delegate.protectSocket", 1, protectedCalls)
+        assertTrue(staleLogs.any { it.contains("protectSocket") })
+        assertTrue(staleLogs.any { it.contains("closeTun") })
         var refused = false
         try {
             host.openTun(TunRequest())
@@ -1025,6 +1071,163 @@ class SessionGateTest {
         }
         assertTrue("旧引擎不得再建立/替换当前 TUN", refused)
         assertEquals(1, opened)
+    }
+
+    @Test
+    fun scopedHostUsesAtomicServiceOpsAndRejectsStaleProtectCloseRegister() {
+        var current = true
+        var opened = 0
+        var closed = 0
+        var registered = 0
+        var protectedCalls = 0
+        val staleLogs = mutableListOf<String>()
+        val delegate = object : EngineHost {
+            override fun openTun(request: TunRequest): Int = 1
+            override fun closeTun() { error("旧引擎不得直接走 delegate.closeTun") }
+            override fun protectSocket(fd: Int): Boolean = error("旧引擎不得直接走 delegate.protectSocket")
+            override fun findConnectionOwner(
+                ipProtocol: Int,
+                sourceAddress: String,
+                sourcePort: Int,
+                destinationAddress: String,
+                destinationPort: Int,
+            ): SocketOwner? = null
+            override fun interfaces(): List<HostInterface> = emptyList()
+            override fun startDefaultInterfaceMonitor(listener: DefaultInterfaceListener) = Unit
+            override fun closeDefaultInterfaceMonitor(listener: DefaultInterfaceListener) = Unit
+            override fun registerTunInterface(name: String) { error("旧引擎不得直接走 delegate.registerTunInterface") }
+            override fun underlyingNetwork(): HostNetwork? = null
+        }
+        val host = EngineScopedHost(
+            delegate = delegate,
+            engineToken = "engineA",
+            isCurrent = { current },
+            onStaleCall = { staleLogs += it },
+            openTunScoped = { _, _ -> opened++; 9 },
+            closeTunScoped = { token ->
+                // 模拟服务侧 tunLock 内原子比较 currentEngine + tunOwner。
+                if (current && token == "engineA") { closed++; true } else false
+            },
+            registerTunScoped = { token, _ ->
+                if (current && token == "engineA") { registered++; true } else false
+            },
+            protectScoped = { token, _ ->
+                if (current && token == "engineA") { protectedCalls++; true } else false
+            },
+        )
+
+        assertEquals(9, host.openTun(TunRequest()))
+        assertEquals(1, opened)
+        assertTrue(host.protectSocket(21))
+        host.closeTun()
+        host.registerTunInterface("tun0")
+        assertEquals(1, protectedCalls)
+        assertEquals(1, closed)
+        assertEquals(1, registered)
+
+        // 引擎被新引擎替换后：即使旧引擎线程已通过外层 isCurrent() 预检，
+        // 服务侧原子比较也会拒绝（返回 false），且旧引擎不再触发任何 delegate 调用。
+        current = false
+        assertFalse(host.protectSocket(22))
+        assertEquals(1, protectedCalls)
+        host.closeTun()
+        host.registerTunInterface("old-tun")
+        assertEquals(1, closed)
+        assertEquals(1, registered)
+        assertTrue(staleLogs.any { it.contains("protectSocket") })
+        assertTrue(staleLogs.any { it.contains("closeTun") })
+        assertTrue(staleLogs.any { it.contains("registerTunInterface") })
+    }
+
+    @Test
+    fun tunOwnershipGateOnlyReleasesOwnedTunForCurrentEngine() {
+        val gate = TunOwnershipGate()
+        var currentEngine: Any? = "engineA"
+        assertFalse("非当前引擎不得绑定 TUN", gate.bindIfCurrent("engineB") { currentEngine })
+        assertTrue(gate.bindIfCurrent("engineA") { currentEngine })
+        assertTrue(gate.isOwnedBy("engineA"))
+
+        // 旧引擎先通过检查，随后新引擎替换并绑定新 TUN：旧引擎的迟到 close 必须失败。
+        currentEngine = "engineB"
+        assertTrue(gate.bindIfCurrent("engineB") { currentEngine })
+        assertFalse(
+            "旧引擎不得释放/关闭新引擎的 TUN",
+            gate.releaseIfCurrentOwned("engineA") { currentEngine },
+        )
+        assertTrue("新 TUN 归属必须保持", gate.isOwnedBy("engineB"))
+
+        // 新引擎自己的 close 成功并清空归属。
+        assertTrue(gate.releaseIfCurrentOwned("engineB") { currentEngine })
+        assertFalse(gate.isOwnedBy("engineB"))
+        // 归属已清空后，非当前引擎仍然不能关（currentEngine 校验优先）。
+        assertFalse(gate.releaseIfCurrentOwned("engineA") { currentEngine })
+    }
+
+    @Test
+    fun tunOwnershipGateSerializesStaleReleaseWithEngineReplacementOnSharedLock() {
+        val lock = Any()
+        val gate = TunOwnershipGate(lock)
+        var currentEngine: Any? = "engineA"
+        assertTrue(gate.bindIfCurrent("engineA") { currentEngine })
+
+        val releaseResult = java.util.concurrent.atomic.AtomicBoolean(true)
+        val releaseDone = java.util.concurrent.CountDownLatch(1)
+        // 模拟旧引擎线程：已通过外层 isCurrent() 检查，随后调用原子 close（releaseIfCurrentOwned）。
+        val oldEngineThread = Thread {
+            releaseResult.set(gate.releaseIfCurrentOwned("engineA") { currentEngine })
+            releaseDone.countDown()
+        }
+        // 主线程持有与 gate 共享的锁，模拟「新引擎替换 currentEngine + 绑定新 TUN」的原子段。
+        synchronized(lock) {
+            oldEngineThread.start()
+            currentEngine = "engineB"
+            assertTrue(gate.bindIfCurrent("engineB") { currentEngine })
+            // 旧线程必须阻塞在同一把锁上，不能趁替换窗口关闭/释放新 TUN。
+            assertFalse(releaseDone.await(50, java.util.concurrent.TimeUnit.MILLISECONDS))
+        }
+        assertTrue(releaseDone.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse("旧引擎迟到 close 必须失败", releaseResult.get())
+        assertTrue("新引擎 TUN 归属必须保持", gate.isOwnedBy("engineB"))
+    }
+
+    @Test
+    fun pendingEngineStartGateRejectsParallelEngineStartUntilStopConfirmed() {
+        val before = PendingEngineStopRegistry.snapshot()
+        PendingEngineStopRegistry.clear()
+        try {
+            assertFalse(PendingEngineStopRegistry.hasPending())
+            assertEquals(
+                PendingEngineStartPolicy.Decision.PROCEED,
+                PendingEngineStartPolicy.decide(PendingEngineStopRegistry.engines().size),
+            )
+            val pending = Any()
+            PendingEngineStopRegistry.retain(pending)
+            assertTrue(PendingEngineStopRegistry.hasPending())
+            assertEquals(1, PendingEngineStopRegistry.size())
+            assertEquals(
+                PendingEngineStartPolicy.Decision.RETRY_PENDING,
+                PendingEngineStartPolicy.decide(PendingEngineStopRegistry.size()),
+            )
+            assertEquals(
+                PendingEngineStartPolicy.Decision.REJECT_PENDING,
+                PendingEngineStartPolicy.decideAfterRetry(PendingEngineStopRegistry.size()),
+            )
+            assertFalse(PendingEngineStartPolicy.canStartNewEngine(PendingEngineStopRegistry.size()))
+            val message = PendingEngineStartPolicy.rejectedMessage("ACTION_START", "startEngine", 1)
+            assertTrue(message.contains("ACTION_START"))
+            assertTrue(message.contains("startEngine"))
+            assertTrue(message.contains("未确认停止"))
+            assertTrue(message.contains("并行"))
+            PendingEngineStopRegistry.remove(pending)
+            assertFalse(PendingEngineStopRegistry.hasPending())
+            assertEquals(
+                PendingEngineStartPolicy.Decision.PROCEED,
+                PendingEngineStartPolicy.decideAfterRetry(PendingEngineStopRegistry.size()),
+            )
+        } finally {
+            PendingEngineStopRegistry.clear()
+            before.forEach { PendingEngineStopRegistry.retain(it) }
+        }
     }
 
     // ===== 1.0.16 第九轮追加审计：StopRequested 代次复检 / 延迟清理 acceptSeq / 队列拒绝健康复检 / 看门狗原子 =====
@@ -1161,5 +1364,275 @@ class SessionGateTest {
         assertTrue("cancel 后旧任务被取消", second.isCancelled)
         assertTrue("cancel 后可重新调度", slot.launchIfNeeded(9L) { starts++; Job() })
         assertEquals(3, starts)
+    }
+
+    // ===== 1.0.16 第十轮追加审计：同会话停止不许被吞 / restore START 终态 =====
+
+    @Test
+    fun activeSessionStopTimeoutOnlyPreservesConfirmedNewSession() {
+        // acceptSeq 相等 = 同一会话：必须真实收尾，绝不能保留 STARTED/STARTING 吞掉停止。
+        assertEquals(
+            StopTimeoutPolicy.ActiveSessionDecision.STOP_SAME_SESSION,
+            StopTimeoutPolicy.decideActiveSession(acceptSeqAtSubmit = 2L, currentAcceptSeq = 2L),
+        )
+        // acceptSeq 已知且已前进 = 新会话：允许保留。
+        assertEquals(
+            StopTimeoutPolicy.ActiveSessionDecision.PRESERVE_NEW_SESSION,
+            StopTimeoutPolicy.decideActiveSession(acceptSeqAtSubmit = 2L, currentAcceptSeq = 3L),
+        )
+        // acceptSeq 无法判定（< 0）：保守按同一会话处理。
+        assertEquals(
+            StopTimeoutPolicy.ActiveSessionDecision.STOP_SAME_SESSION,
+            StopTimeoutPolicy.decideActiveSession(acceptSeqAtSubmit = -1L, currentAcceptSeq = 5L),
+        )
+        assertTrue(StopTimeoutPolicy.mustStopSameSessionForActiveStatus(ConnectionStatus.STARTED, 2L, 2L))
+        assertTrue(StopTimeoutPolicy.mustStopSameSessionForActiveStatus(ConnectionStatus.STARTING, 2L, 2L))
+        assertTrue(StopTimeoutPolicy.mustStopSameSessionForActiveStatus(ConnectionStatus.STARTED, -1L, 5L))
+        assertFalse(StopTimeoutPolicy.mustStopSameSessionForActiveStatus(ConnectionStatus.STARTED, 2L, 3L))
+        assertFalse(StopTimeoutPolicy.mustStopSameSessionForActiveStatus(ConnectionStatus.STOPPED, 2L, 2L))
+
+        // 停止清理路径的健康跳过同样必须确认新会话：同会话健康 STARTED 不得跳过。
+        assertFalse(
+            StartLockWaitPolicy.isHealthyNewSession(
+                status = ConnectionStatus.STARTED,
+                hasEngine = true,
+                serviceMode = ServiceMode.VPN,
+                tunEstablished = true,
+                guardBlocking = false,
+                acceptSeqAtSchedule = 2L,
+                currentAcceptSeq = 2L,
+            ),
+        )
+        assertFalse(
+            StartLockWaitPolicy.isHealthyNewSession(
+                status = ConnectionStatus.STARTED,
+                hasEngine = true,
+                serviceMode = ServiceMode.VPN,
+                tunEstablished = true,
+                guardBlocking = false,
+                acceptSeqAtSchedule = -1L,
+                currentAcceptSeq = 5L,
+            ),
+        )
+        assertTrue(
+            StartLockWaitPolicy.isHealthyNewSession(
+                status = ConnectionStatus.STARTED,
+                hasEngine = true,
+                serviceMode = ServiceMode.VPN,
+                tunEstablished = true,
+                guardBlocking = false,
+                acceptSeqAtSchedule = 2L,
+                currentAcceptSeq = 3L,
+            ),
+        )
+        assertFalse(
+            StartLockWaitPolicy.isHealthyNewSession(
+                status = ConnectionStatus.STARTING,
+                hasEngine = true,
+                serviceMode = ServiceMode.VPN,
+                tunEstablished = true,
+                guardBlocking = false,
+                acceptSeqAtSchedule = 2L,
+                currentAcceptSeq = 3L,
+            ),
+        )
+    }
+
+    @Test
+    fun rejectedRestoreStartWritesTerminalStatusInsteadOfStayingStarting() {
+        // restore/trampoline START 在入口已把状态写成 STARTING：被队列拒绝/超时必须写 FAILED。
+        assertEquals(
+            QueueRejectionSideEffectPolicy.StartTerminalAction.WRITE_FAILED,
+            QueueRejectionSideEffectPolicy.decideStartTerminal(
+                isRestoreStart = true,
+                requestGeneration = 7L,
+                currentGeneration = 7L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 2L,
+                status = ConnectionStatus.STARTING,
+            ),
+        )
+        // 普通 START 被拒绝时当前 STARTING 属于另一会话：保留，不覆盖。
+        assertEquals(
+            QueueRejectionSideEffectPolicy.StartTerminalAction.PRESERVE_CURRENT_SESSION,
+            QueueRejectionSideEffectPolicy.decideStartTerminal(
+                isRestoreStart = false,
+                requestGeneration = 7L,
+                currentGeneration = 7L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 2L,
+                status = ConnectionStatus.STARTING,
+            ),
+        )
+        // 健康 STARTED 会话（哪怕是 restore START 被拒）不得被覆盖成 FAILED。
+        assertEquals(
+            QueueRejectionSideEffectPolicy.StartTerminalAction.PRESERVE_CURRENT_SESSION,
+            QueueRejectionSideEffectPolicy.decideStartTerminal(
+                isRestoreStart = true,
+                requestGeneration = 7L,
+                currentGeneration = 7L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 2L,
+                status = ConnectionStatus.STARTED,
+            ),
+        )
+        // 旧代次 / 新会话已接受的 restore START 拒绝不得污染当前会话。
+        assertEquals(
+            QueueRejectionSideEffectPolicy.StartTerminalAction.PRESERVE_CURRENT_SESSION,
+            QueueRejectionSideEffectPolicy.decideStartTerminal(
+                isRestoreStart = true,
+                requestGeneration = 7L,
+                currentGeneration = 8L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 2L,
+                status = ConnectionStatus.STARTING,
+            ),
+        )
+        assertEquals(
+            QueueRejectionSideEffectPolicy.StartTerminalAction.PRESERVE_CURRENT_SESSION,
+            QueueRejectionSideEffectPolicy.decideStartTerminal(
+                isRestoreStart = true,
+                requestGeneration = 7L,
+                currentGeneration = 7L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 3L,
+                status = ConnectionStatus.STARTING,
+            ),
+        )
+        // 非活跃状态：restore START 被拒绝写 FAILED 终态。
+        assertEquals(
+            QueueRejectionSideEffectPolicy.StartTerminalAction.WRITE_FAILED,
+            QueueRejectionSideEffectPolicy.decideStartTerminal(
+                isRestoreStart = true,
+                requestGeneration = 7L,
+                currentGeneration = 7L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 2L,
+                status = ConnectionStatus.STOPPED,
+            ),
+        )
+        assertEquals(ConnectionStatus.FAILED, QueueRejectionSideEffectPolicy.startTerminalStatus())
+
+        // finalizeStarting 门禁：默认仍保留 STARTING；restore START 才允许覆盖写终态。
+        assertFalse(
+            QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(
+                requestGeneration = 7L,
+                currentGeneration = 7L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 2L,
+                status = ConnectionStatus.STARTING,
+            ),
+        )
+        assertTrue(
+            QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(
+                requestGeneration = 7L,
+                currentGeneration = 7L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 2L,
+                status = ConnectionStatus.STARTING,
+                finalizeStarting = true,
+            ),
+        )
+        assertFalse(
+            QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(
+                requestGeneration = 7L,
+                currentGeneration = 7L,
+                acceptSeqAtSubmit = 2L,
+                currentAcceptSeq = 2L,
+                status = ConnectionStatus.STARTED,
+                finalizeStarting = true,
+            ),
+        )
+    }
+
+    // ===== 1.0.16 第十轮追加审计：stop 自动重试 / onDestroy 主线程预算 / 迟到停止观测 =====
+
+    @Test
+    fun stopFlowRetryPolicyIsBoundedBacksOffAndChecksResidual() {
+        assertTrue("自动重试次数必须有界", StopFlowRetryPolicy.MAX_AUTO_RETRIES in 1..5)
+        assertTrue(StopFlowRetryPolicy.RETRY_DELAY_MS > 0L)
+        assertTrue(StopFlowRetryPolicy.RETRY_LOCK_WAIT_MS > 0L)
+        // 递增退避：第 2 次重试等待必须大于第 1 次。
+        assertTrue(
+            StopFlowRetryPolicy.delayMsForAttempt(2) > StopFlowRetryPolicy.delayMsForAttempt(1),
+        )
+        // 有界次数：0..MAX-1 可再排，MAX 起不再自动重试。
+        assertTrue(StopFlowRetryPolicy.canScheduleAutoRetry(0))
+        assertTrue(StopFlowRetryPolicy.canScheduleAutoRetry(StopFlowRetryPolicy.MAX_AUTO_RETRIES - 1))
+        assertFalse(StopFlowRetryPolicy.canScheduleAutoRetry(StopFlowRetryPolicy.MAX_AUTO_RETRIES))
+        assertFalse(StopFlowRetryPolicy.canScheduleAutoRetry(-1))
+
+        // 只有「代次/acceptSeq 未变 + 仍有引擎/守卫残留」才允许重试。
+        assertTrue(StopFlowRetryPolicy.shouldAttemptRetry(7L, 7L, 2L, 2L, engineStopConfirmed = false, guardResidualMaybe = false))
+        assertTrue(StopFlowRetryPolicy.shouldAttemptRetry(7L, 7L, 2L, 2L, engineStopConfirmed = true, guardResidualMaybe = true))
+        assertFalse("旧代次不得重试", StopFlowRetryPolicy.shouldAttemptRetry(7L, 8L, 2L, 2L, false, false))
+        assertFalse("同代次新会话已接受不得重试", StopFlowRetryPolicy.shouldAttemptRetry(7L, 7L, 2L, 3L, false, false))
+        assertFalse("已确认停止且无守卫残留不得再重试", StopFlowRetryPolicy.shouldAttemptRetry(7L, 7L, 2L, 2L, true, false))
+
+        val scheduled = StopFlowRetryPolicy.retryScheduledMessage("stopFlow", 7L, 1, scheduled = true)
+        assertTrue(scheduled.contains("scheduled"))
+        assertTrue(scheduled.contains("attempt=1"))
+        val deduped = StopFlowRetryPolicy.retryScheduledMessage("stopFlow", 7L, 1, scheduled = false)
+        assertTrue(deduped.contains("dedup"))
+        assertTrue(StopFlowRetryPolicy.retryDedupedMessage("stopFlow", 7L).contains("deduped"))
+        assertTrue(StopFlowRetryPolicy.retryExhaustedMessage("stopFlow", 2).contains("重试"))
+        assertTrue(StopFlowRetryPolicy.retryExhaustedMessage("stopFlow", 2).contains("收尾入口"))
+    }
+
+    @Test
+    fun serviceDestroyMainThreadBudgetStaysBelowAnrThreshold() {
+        assertTrue(
+            "onDestroy 主线程总等待必须 ≤3s，远低于 ANR 5s",
+            ServiceDestroyPolicy.MAIN_THREAD_BUDGET_MS in 1..3_000L,
+        )
+        assertTrue(ServiceDestroyPolicy.MAIN_THREAD_BUDGET_MS < 5_000L)
+        assertTrue(ServiceDestroyPolicy.FINALIZE_BUDGET_MS >= ServiceDestroyPolicy.MAIN_THREAD_BUDGET_MS)
+        assertEquals(0L, ServiceDestroyPolicy.remainingBudgetMs(deadlineMs = 1_000L, nowMs = 1_500L))
+        assertEquals(500L, ServiceDestroyPolicy.remainingBudgetMs(deadlineMs = 1_000L, nowMs = 500L))
+        assertTrue(ServiceDestroyPolicy.mustFinalizeAsync(0L))
+        assertFalse(ServiceDestroyPolicy.mustFinalizeAsync(1L))
+        val message = ServiceDestroyPolicy.asyncFinalizeMessage(
+            budgetMs = ServiceDestroyPolicy.MAIN_THREAD_BUDGET_MS,
+            pendingStops = 1,
+            pendingStarts = 2,
+            engines = 3,
+        )
+        assertTrue(message.contains("异步"))
+        assertTrue(message.contains("收尾入口"))
+        assertTrue(message.contains("engineStopConfirmed=false"))
+        assertTrue(ServiceDestroyPolicy.finalizeBudgetExhaustedMessage("engineStop").contains("未确认"))
+    }
+
+    @Test
+    fun lateEngineStopCompletionIsObservableNotSilent() {
+        val stopped = EngineStopBoundPolicy.lateCompletionMessage(
+            "sing-box",
+            SessionDestroyEngineStopPolicy.EngineStopOutcome.STOPPED,
+        )
+        assertTrue(stopped.contains("late engine.stop completion"))
+        assertTrue(stopped.contains("sing-box"))
+        assertTrue(stopped.contains("STOPPED"))
+        val timedOut = EngineStopBoundPolicy.lateCompletionMessage(
+            "mihomo",
+            SessionDestroyEngineStopPolicy.EngineStopOutcome.TIMED_OUT,
+        )
+        assertTrue(timedOut.contains("TIMED_OUT"))
+        // 迟到完成仍不得覆盖新引擎/新会话（只有当前无引擎 + 代次未变才可写状态）。
+        assertFalse(
+            EngineStopBoundPolicy.shouldApplyStopResult(
+                stoppedEngine = "old",
+                currentEngine = "new",
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 5L,
+            ),
+        )
+        assertFalse(
+            EngineStopBoundPolicy.shouldApplyStopResult(
+                stoppedEngine = "old",
+                currentEngine = null,
+                stopSessionGeneration = 5L,
+                currentSessionGeneration = 6L,
+            ),
+        )
     }
 }

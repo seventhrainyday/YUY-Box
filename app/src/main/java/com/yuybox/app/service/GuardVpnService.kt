@@ -610,7 +610,11 @@ class GuardVpnService : VpnService() {
          * 用户主动停止代理时使用：强制停止守卫服务并确认 TUN 真消失（唯一允许恢复直连的路径之一）。
          * 返回 true = 已确认不再阻断（stopService 返回值已查 + isBlocking()==false + 守卫进程退出）。
          */
-        fun stop(context: Context, recordUserStop: Boolean = true): Boolean {
+        fun stop(
+            context: Context,
+            recordUserStop: Boolean = true,
+            confirmTimeoutMs: Long = STOP_CONFIRM_TIMEOUT_MS,
+        ): Boolean {
             // 1.0.16 追加审计：用户停止必须写 restore-request disabled + 失效 generation + user-stop marker。
             // 1.0.16 第四轮追加审计：YuyVpnService 停止执行体里调用时传 recordUserStop=false——
             // 入口（onStartCommand ACTION_STOP / onRevoke）已同步写过 marker，这里重写会覆盖用户新 START
@@ -622,7 +626,11 @@ class GuardVpnService : VpnService() {
                 newTunEstablished = false,
             )
             if (decision != GuardRestorePolicy.GuardStopDecision.ALLOW) return false
-            return stopInternal(context, "user-stop").confirmed
+            return stopInternal(
+                context,
+                "user-stop",
+                confirmTimeoutMs = confirmTimeoutMs.coerceAtLeast(0L),
+            ).confirmed
         }
 
         /**
@@ -732,9 +740,14 @@ class GuardVpnService : VpnService() {
             var blocking = current.blocking
             var alive = current.alive
             if (GuardStopConfirmPolicy.confirmed(current)) return false to false
-            runCatching { stop(app, recordUserStop = false) }
+            // 1.0.16 第十轮：stop() 内部的退出确认轮询也要受总 timeoutMs 约束（不能先睡满 2s 再轮询）。
+            val stopConfirmBudget = (timeoutMs.coerceAtLeast(0L) / 2L).coerceAtLeast(0L)
+            runCatching {
+                stop(app, recordUserStop = false, confirmTimeoutMs = stopConfirmBudget)
+            }
+            val remainingAfterStop = (timeoutMs - stopConfirmBudget).coerceAtLeast(0L)
             GuardStopConfirmPolicy.awaitConfirmed(
-                timeoutMs = timeoutMs,
+                timeoutMs = remainingAfterStop,
                 pollIntervalMs = pollIntervalMs,
                 nowMs = { System.currentTimeMillis() },
                 sleepMs = { ms -> runCatching { Thread.sleep(ms) } },

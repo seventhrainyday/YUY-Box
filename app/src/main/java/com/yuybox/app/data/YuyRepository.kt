@@ -711,7 +711,7 @@ class YuyRepository(
             if (removedOldIds.isNotEmpty()) latencyDao.deleteByIds(removedOldIds.toList())
             selectedAfter = cleanup.selectedProfileId
             selectedChanged = cleanup.selectedChanged
-            report = SubscriptionRefreshReports.build(
+            report = SubscriptionRefreshWarningPipeline.generate(
                 oldProfiles = oldProfiles,
                 remapped = remapped,
                 idMap = idMap,
@@ -729,10 +729,15 @@ class YuyRepository(
                 settingsRepository.update { it.copy(selectedProfileId = fallback) }
             }
         }
-        referenceReports.set(report)
-        // 1.0.16 第八轮：按订阅独立保存本次刷新 warning（多订阅互不覆盖），
-        // 同时更新全局最近报告供删除/去重等非订阅路径读取。
-        subscriptionReports.setForSubscription(subscriptionId, report)
+        // 1.0.16 第八轮 + 第十轮：按订阅独立保存本次刷新 warning（多订阅互不覆盖），
+        // 同时更新全局最近报告供删除/去重等非订阅路径读取。生成与发布走共用流水线，
+        // 保证集成测试调用的是生产生成路径而不是手工构造 warning 字符串。
+        SubscriptionRefreshWarningPipeline.publish(
+            subscriptionId = subscriptionId,
+            report = report,
+            store = subscriptionReports,
+            globalReports = referenceReports,
+        )
         // 1.0.16 第三轮：记录本次刷新的旧 id → 新 id 映射，供后台/手动更新后的选中节点 fallback 判定
         // 区分「同一节点 id 变了（remap）」与「节点真正被删」；累积以免多订阅更新时后者覆盖前者。
         if (idMap.isNotEmpty()) lastReplaceIdMapRef.set(lastReplaceIdMapRef.get() + idMap)
@@ -836,5 +841,52 @@ class YuyRepository(
     companion object {
         private const val TAG = "YuyRepository"
         private const val HISTORY_SIZE = 20
+    }
+}
+
+/**
+ * 1.0.16 第十轮追加审计：订阅刷新 warning 的生成与发布（YuyRepository 与集成测试共用）。
+ *
+ * YuyRepository 依赖 Room，JVM 单测无法直接实例化；把「报告生成 + 全局/按订阅发布」抽成纯函数后，
+ * 生产事务与测试 fake repository 调用同一实现，避免测试绕过生产生成路径手工塞 warning 字符串。
+ */
+object SubscriptionRefreshWarningPipeline {
+    /** 与 YuyRepository.replaceSubscriptionProfiles 事务内使用的报告生成完全一致。 */
+    fun generate(
+        oldProfiles: List<ProxyProfile>,
+        remapped: List<ProxyProfile>,
+        idMap: Map<String, String>,
+        cleanupReports: List<String>,
+    ): List<String> = SubscriptionRefreshReports.build(
+        oldProfiles = oldProfiles,
+        remapped = remapped,
+        idMap = idMap,
+        cleanupReports = cleanupReports,
+    )
+
+    /** 事务提交后发布报告：全局最近报告 + 按订阅独立存储（多订阅互不覆盖）。 */
+    fun publish(
+        subscriptionId: String,
+        report: List<String>,
+        store: SubscriptionReferenceReportStore,
+        globalReports: java.util.concurrent.atomic.AtomicReference<List<String>>,
+    ) {
+        globalReports.set(report)
+        store.setForSubscription(subscriptionId, report)
+    }
+
+    /** 测试/单次调用便捷入口：生成并发布，返回生成的报告。 */
+    fun generateAndPublish(
+        subscriptionId: String,
+        oldProfiles: List<ProxyProfile>,
+        remapped: List<ProxyProfile>,
+        idMap: Map<String, String>,
+        cleanupReports: List<String>,
+        store: SubscriptionReferenceReportStore,
+        globalReports: java.util.concurrent.atomic.AtomicReference<List<String>>,
+    ): List<String> {
+        val report = generate(oldProfiles, remapped, idMap, cleanupReports)
+        publish(subscriptionId, report, store, globalReports)
+        return report
     }
 }
