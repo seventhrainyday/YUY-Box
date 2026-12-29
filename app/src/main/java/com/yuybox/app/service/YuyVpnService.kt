@@ -972,9 +972,9 @@ class YuyVpnService : VpnService(), EngineHost {
                             )
                             return@launch
                         }
-                    // 1.0.16 第九轮：探测异常/读不到按保守视为仍有残留（不得默认无残留）。
-                    val guardBlocking = runCatching { GuardVpnService.isBlocking(applicationContext) }.getOrDefault(true)
-                    val guardAlive = runCatching { GuardVpnService.isGuardProcessAlive(applicationContext) }.getOrDefault(true)
+                        // 1.0.16 第九轮：探测异常/读不到按保守视为仍有残留（不得默认无残留）。
+                        val guardBlocking = runCatching { GuardVpnService.isBlocking(applicationContext) }.getOrDefault(true)
+                        val guardAlive = runCatching { GuardVpnService.isGuardProcessAlive(applicationContext) }.getOrDefault(true)
                         if (!StopTimeoutRecoveryPolicy.hasResidual(
                                 enginePresent = currentEngine != null,
                                 tunPresent = tunPfd != null,
