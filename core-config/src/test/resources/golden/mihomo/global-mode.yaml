@@ -38,6 +38,17 @@ dns:
     - "udp://223.5.5.5:53"
   default-nameserver:
     - "udp://223.5.5.5:53"
+  nameserver-policy:
+    "+.lan":
+      - "udp://223.5.5.5:53"
+    "+.local":
+      - "udp://223.5.5.5:53"
+    "+.home.arpa":
+      - "udp://223.5.5.5:53"
+    "+.internal":
+      - "udp://223.5.5.5:53"
+    "+.localhost":
+      - "udp://223.5.5.5:53"
 proxies:
   - name: "p_globalnode"
     server: "example.com"

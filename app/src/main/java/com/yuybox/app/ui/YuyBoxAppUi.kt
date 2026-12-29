@@ -1,9 +1,9 @@
 package com.yuybox.app.ui
 
-import android.app.Activity
 import com.yuybox.app.ui.icons.YuyIcons
 
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.LocalActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
@@ -205,7 +205,7 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
 
 @Composable
 private fun MatchSystemBarIcons() {
-    val activity = LocalContext.current as? Activity ?: return
+    val activity = LocalActivity.current ?: return
     val view = LocalView.current
     val useDarkIcons = !LocalGlass.current.dark
     SideEffect {

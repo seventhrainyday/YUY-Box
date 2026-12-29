@@ -14,8 +14,14 @@
             {
                 "address": "223.5.5.5",
                 "domains": [
+                    "domain:lan",
+                    "domain:local",
+                    "domain:home.arpa",
+                    "domain:internal",
+                    "domain:localhost",
                     "geosite:cn"
                 ],
+                "skipFallback": true,
                 "tag": "dns-direct"
             }
         ],
