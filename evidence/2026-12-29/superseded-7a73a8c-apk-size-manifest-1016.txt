@@ -1,0 +1,55 @@
+# 1.0.16 APK 体积与内容事实（evidence，最终 HEAD 7a73a8c）
+
+# 说明：仅记录已验证的构建事实（体积 / SHA-256 / 内容 / 版本 / 验签），不做逐文件清单。
+# 来源：干净 clone 构建（commit 7a73a8cdbcb915df45b8f1644a065323fbd37239，HEAD=7a73a8c），
+#       原始输出见 evidence/2026-12-29/clean-clone-post-1016.txt。
+# 状态：验证完成（HEAD 7a73a8c，1274 单测），待合并 main / 待打 tag v1.0.16 / 未发 Release；
+#       本文件不是"已发版"结论，真机与 1.0.15→1.0.16 覆盖安装未验证。
+
+versionName=1.0.16
+versionCode=10016
+variant=release
+
+## 三 ABI
+
+chip=arm64-v8a
+size_bytes=57161365
+sha256=c2eb6f02a94ec1e06a3f65574d2b86c5369f2a0ce0861d7c1f30134b4bbfada1
+copied_to=/sdcard/Download/DSH-Go/YUY-Box-1.0.16-arm64-v8a-release.apk
+
+chip=armeabi-v7a
+size_bytes=57987635
+sha256=cb74f7d7e6574f486f51b93a7937542d11146900afeba0665fbf1615a317465a
+
+chip=x86_64
+size_bytes=61139406
+sha256=ec136744ec11f037f87f5dc8528053521b66f361f6dcebab7bf3214b40d57196
+
+## 内容事实
+
+- APK 不含 geodata（assets 无 geosite.dat / geoip.dat；1.0.15 起首启按需下载）。
+- 含三内核 .so：libbox.so / libmihomo.so / libxray.so（每 ABI 分包只含对应 ABI）。
+
+## 签名
+
+- apksigner verify：Verified using v2 scheme (APK Signature Scheme v2): true
+- 证书 SHA-256：64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0
+- 公钥 SHA-256：38ff9b05ce46de5411094aa38e2ad615caf63ba7ada57529325f0426153ffe0c
+
+## 状态
+
+- 本地干净 clone 构建 = 验证证据；1.0.16 验证完成（HEAD 7a73a8c），待合并 main / 待打 tag v1.0.16 / 未发 Release，
+  没有 CI 构建的 GitHub Release 资产。真机与 1.0.15→1.0.16 覆盖安装未验证。
+- 最终 HEAD 干净 clone 全量单测 1274 项（core-link 105 / core-config 319 含 1 个门控 skip /
+  core-backup 50 / app 800；0 failures / 0 errors / 1 skipped），`:app:lintDebug` 通过，
+  `BUILD SUCCESSFUL in 15m 32s`（105 tasks，`--no-build-cache --rerun-tasks`，`--max-workers=1`）。
+
+## 历史作废证据（仅留档，不引用）
+
+- superseded-0522f6f-*（上一轮 HEAD 0522f6f / 1142 单测 / `1h 4m 14s` / 旧 APK arm64 57,094,353
+  `5e8df724…`、armv7 57,920,627 `56b2ffd5…`、x86_64 61,072,394 `35bed08d…`）
+  已被最终 HEAD 7a73a8c 的 1274 单测 / 新哈希取代。
+- superseded-8a59c36-*（旧 HEAD 8a59c36 / 1068 单测 / `14m 8s` / 旧 APK arm64 57,059,029
+  `2588ce55…`、armv7 57,885,303 `0f0aa8b9…`、x86_64 61,037,070 `0727a8be…`）同样作废。
+- superseded-fdb7ae9-*（更早的 fdb7ae9 / 1012 单测 / `1h 1m 36s` / 旧 APK 哈希 3886c79c…、
+  f98cfbdd…、ec76fa38…、arm64 57,042,137）同样作废。
