@@ -294,7 +294,7 @@ class SessionCleanupProductionWiringTest {
                         StopTimeoutRecoveryPolicy.mustSkipHealthyStarted(
                             status = status,
                             hasEngine = currentEngine != null,
-                            stopInProgressFlag = stopInProgressFlag,
+                            stopInProgress = stopInProgressFlag,
                             acceptSeqAtSchedule = acceptSeqAtSchedule,
                             currentAcceptSeq = acceptSeq,
                         ) -> "healthy STARTED session exists"
