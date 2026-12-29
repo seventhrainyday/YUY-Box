@@ -2,6 +2,7 @@ package com.yuybox.app.service
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.TestScope
@@ -74,7 +75,8 @@ class SessionCleanupProductionWiringTest {
     ) : SessionStopFlow.Effects {
         val generation = SessionGeneration(1L)
         val queue = SessionControlQueue(nowMs = nowMs)
-        val stopFlow = SessionStopFlow(generation, this)
+        // 1.0.16 第十三轮：stopFlow 与测试虚拟时钟共用 nowMs（内层预算门禁可确定性验证）。
+        val stopFlow = SessionStopFlow(generation, this, nowMs)
         val sessionMutex = Mutex()
         val cleanupSlot = DelayedCleanupSlot()
         private val controlStateLock = Any()
@@ -87,6 +89,8 @@ class SessionCleanupProductionWiringTest {
         var guardBlocking = false
         var guardAlive = false
         var guardStopSucceeds = true
+        /** 1.0.16 第十三轮：cleanup 自身耗时（模拟预算在 cleanup 内耗尽）。 */
+        var cleanupDelayMs = 0L
         var userStopMarker = false
         var engineStopConfirmed = true
 
@@ -100,6 +104,12 @@ class SessionCleanupProductionWiringTest {
             lock = controlStateLock,
             acceptSeq = { acceptSeq },
             enqueue = { queue.submit(it) },
+        )
+        /** 1.0.16 收尾轮：测试与生产共用同一个守卫接管原子门（生产实现，不复制逻辑）。 */
+        private val guardTakeoverGate = GuardTakeoverGate(
+            lock = controlStateLock,
+            currentGeneration = { generation.current() },
+            currentAcceptSeq = { acceptSeq },
         )
 
         var engineStartCalls = 0
@@ -120,6 +130,11 @@ class SessionCleanupProductionWiringTest {
         var delayedCleanupGuardTakeovers = 0
         var delayedCleanupGuardTakeoverConfirmed = 0
         var guardTakeoverSucceeds = true
+        /** 1.0.16 收尾轮：生产 [GuardTakeoverGate] 的启动/回滚计数与并发注入点。 */
+        var guardTakeoverStarts = 0
+        var guardTakeoverRollbacks = 0
+        var beforeGuardTakeoverCheckHook: (() -> Unit)? = null
+        var duringGuardTakeoverStartHook: (() -> Unit)? = null
         var beforeExhaustedWriteHook: (() -> Unit)? = null
         val stopSelfCalls = mutableListOf<Int?>()
         val logs = mutableListOf<String>()
@@ -193,11 +208,35 @@ class SessionCleanupProductionWiringTest {
                 override fun log(level: Int, message: String) { logs += message }
                 override fun notifyStatus() = Unit
                 override fun attemptGuardTakeover(timeoutGeneration: Long, acceptSeqAtSchedule: Long): Boolean {
-                    if (guardBlocking) return true
-                    if (!guardTakeoverSucceeds) return false
-                    guardBlocking = true
-                    guardAlive = true
-                    return true
+                    beforeGuardTakeoverCheckHook?.invoke()
+                    return guardTakeoverGate.takeover(
+                        expectedGeneration = timeoutGeneration,
+                        expectedAcceptSeq = acceptSeqAtSchedule,
+                        startGuard = {
+                            guardTakeoverStarts++
+                            duringGuardTakeoverStartHook?.invoke()
+                            when {
+                                guardBlocking -> true
+                                !guardTakeoverSucceeds -> false
+                                else -> {
+                                    guardBlocking = true
+                                    guardAlive = true
+                                    true
+                                }
+                            }
+                        },
+                        rollbackGuard = {
+                            guardTakeoverRollbacks++
+                            if (guardBlocking || guardAlive) {
+                                guardBlocking = false
+                                guardAlive = false
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        log = { _, message -> logs += message },
+                    ) == GuardTakeoverGate.Outcome.CONFIRMED
                 }
             },
             listener = cleanupListener,
@@ -377,6 +416,7 @@ class SessionCleanupProductionWiringTest {
         }
 
         override suspend fun cleanupEngineAndSession(budgetMs: Long): Boolean {
+            if (cleanupDelayMs > 0L) delay(cleanupDelayMs)
             val engine = currentEngine
             currentEngine = null
             if (engine != null || engineRunning) {
@@ -860,6 +900,132 @@ class SessionCleanupProductionWiringTest {
     }
 
     /**
+     * 1.0.16 收尾轮：耗尽后、守卫接管门启动前复检时同代次新会话已被接受 → 不得启动守卫。
+     */
+    @Test
+    fun delayedCleanupExhaustedSkipsGuardTakeoverWhenNewSessionAcceptedBeforeCheck() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = false, guardAlive = false)
+        s.engineStopConfirmed = true
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+        s.beforeGuardTakeoverCheckHook = {
+            // 耗尽判定后、接管门启动前复检前：同代次新会话被接受（generation 不变，acceptSeq 前进）。
+            s.acceptNewSessionForTest()
+            s.status = ConnectionStatus.STARTED
+            s.error = null
+        }
+
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
+        settleWithoutAdvancingTime()
+
+        advanceTimeBy(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS + 1)
+        runCurrent()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals("接管前被取代不得启动守卫", 0, s.guardTakeoverStarts)
+        assertEquals(0, s.guardTakeoverRollbacks)
+        assertFalse(s.guardBlocking)
+        assertFalse(s.guardAlive)
+        assertEquals("不得覆盖新会话状态", ConnectionStatus.STARTED, s.status)
+        assertNull("不得写耗尽错误覆盖新会话", s.error)
+        assertTrue(s.logs.any { it.contains("guard takeover skipped before start") })
+        gate.complete(Unit)
+        settleScheduler()
+    }
+
+    /**
+     * 1.0.16 收尾轮：守卫启动阻塞期间同代次新会话被接受 → 启动后锁内复检发现被取代，
+     * 必须立即停守卫回滚，不能留下守卫黑洞新会话。
+     */
+    @Test
+    fun delayedCleanupExhaustedRollsBackGuardTakeoverWhenNewSessionAcceptedDuringStart() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = false, guardAlive = false)
+        s.engineStopConfirmed = true
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+        s.duringGuardTakeoverStartHook = {
+            // 启动守卫期间：同代次新会话被接受。
+            s.acceptNewSessionForTest()
+            s.status = ConnectionStatus.STARTED
+            s.error = null
+        }
+
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
+        settleWithoutAdvancingTime()
+
+        advanceTimeBy(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS + 1)
+        runCurrent()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS *
+                StopTimeoutRecoveryPolicy.MAX_CLEANUP_ROUNDS +
+                StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS + 1_000,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(1, s.delayedCleanupGuardTakeovers)
+        assertEquals("守卫已启动一次", 1, s.guardTakeoverStarts)
+        assertEquals("启动后发现被取代必须停守卫回滚", 1, s.guardTakeoverRollbacks)
+        assertFalse("守卫不得继续黑洞新会话", s.guardBlocking)
+        assertFalse(s.guardAlive)
+        assertEquals("不得覆盖新会话状态", ConnectionStatus.STARTED, s.status)
+        assertNull("不得写耗尽错误覆盖新会话", s.error)
+        assertTrue(s.logs.any { it.contains("guard takeover superseded after start") })
+        gate.complete(Unit)
+        settleScheduler()
+    }
+
+    /**
      * 1.0.16 第十二轮：耗尽后仍有残留且守卫接管失败时，必须保持 FAILED + 明确错误 + 保留收尾入口
      * （engineStopConfirmed=false），不能静默放弃。
      */
@@ -1101,5 +1267,46 @@ class SessionCleanupProductionWiringTest {
         assertEquals(ConnectionStatus.STARTED, status)
         assertEquals(0, redispatched)
         assertFalse(markerCleared)
+    }
+
+    /**
+     * 1.0.16 第十三轮追加审计：生产 [SessionStopFlow] 的 cleanup 在预算内未完成时，
+     * 内层 commitEngineStopFailed/stopForeground/stopSelf 都不得执行（预算耗尽即停止副作用），
+     * 也不得关闭 TUN（由 cleanup 自身的预算门禁保证）。
+     */
+    @Test
+    fun stopFlowBudgetExhaustedSkipsInnerCommitStateWrites() = runTest {
+        val s = ProductionWiredSession(backgroundScope, { testScheduler.currentTime })
+        s.seedRunning()
+        s.cleanupDelayMs = 60L
+        val stopGeneration = s.generation.next()
+        var outcome: StopFlowOutcome? = null
+        val job = launch {
+            outcome = s.stopFlow.runDetailed(
+                stopGeneration = stopGeneration,
+                userStop = false,
+                stopSelf = true,
+                stopStartId = 1,
+                autoScheduleRetry = false,
+                budgetMs = 50L,
+            )
+        }
+        advanceTimeBy(51L)
+        runCurrent()
+        job.join()
+
+        assertNotNull(outcome)
+        assertFalse("预算截断后 engine.stop 按未确认处理", outcome!!.engineStopOk)
+        assertTrue(outcome!!.retryRequired)
+        assertEquals(
+            "预算耗尽后内层 commitEngineStopFailed 不得写状态",
+            ConnectionStatus.STOPPING,
+            s.status,
+        )
+        assertNull("预算耗尽后不得回写 error", s.error)
+        assertTrue("预算耗尽后内层不得 closeTun", s.tunOpen)
+        assertEquals("预算耗尽后内层不得 closeTun", 0, s.tunCloseCalls)
+        assertEquals("预算耗尽后不得 stopSelf", emptyList<Int?>(), s.stopSelfCalls)
+        assertTrue(s.logs.any { it.contains("预算耗尽") })
     }
 }

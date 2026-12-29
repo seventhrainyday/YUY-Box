@@ -2066,4 +2066,299 @@ class SessionGateTest {
         assertTrue(com.yuybox.app.system.RestoreHandoffPolicy.isTerminalStatus(timeout))
         assertTrue(timeout.contains("timeout"))
     }
+
+    @Test
+    fun restoreTokenTtlTrampolineTimeoutAndAbortOrderAreEnforced() {
+        // 1.0.16 第十三轮：restore token 带随机部分与 TTL，过期令牌不被接受。
+        val now = 1_000_000L
+        val token = com.yuybox.app.system.RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "a1b2c3d4")
+        val other = com.yuybox.app.system.RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "f9e8d7c6")
+        assertTrue(
+            com.yuybox.app.system.RestoreHandoffPolicy.restoreRestartTokenMatches(token, token, token, now),
+        )
+        assertFalse(
+            "过期 token 不得被服务入口接受",
+            com.yuybox.app.system.RestoreHandoffPolicy.restoreRestartTokenMatches(
+                token,
+                token,
+                token,
+                now + com.yuybox.app.system.RestoreHandoffPolicy.RESTORE_TOKEN_TTL_MS + 1L,
+            ),
+        )
+        assertFalse(
+            "不匹配 token 不得被服务入口接受",
+            com.yuybox.app.system.RestoreHandoffPolicy.restoreRestartTokenMatches(other, other, token, now),
+        )
+
+        // 跳板 TTL 超时：非终局写 failed(timeout)，已有终局不覆盖。
+        val ackTimeout = com.yuybox.app.system.RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(
+            com.yuybox.app.system.RestoreHandoffPolicy.STATUS_REQUESTED,
+            "trampoline-ack-timeout",
+        )
+        assertTrue(com.yuybox.app.system.RestoreHandoffPolicy.isFailedStatus(ackTimeout))
+        assertTrue(com.yuybox.app.system.RestoreHandoffPolicy.isTerminalStatus(ackTimeout))
+        assertNull(
+            com.yuybox.app.system.RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(
+                com.yuybox.app.system.RestoreHandoffPolicy.STATUS_STARTED,
+                "trampoline-ack-timeout",
+            ),
+        )
+
+        // abort 收尾顺序：先写终局，再清 restore-request，最后失效 generation。
+        val steps = com.yuybox.app.system.RestoreHandoffPolicy.abortCleanupSteps(
+            roundOwnsGeneration = true,
+            terminalAlreadyWritten = false,
+        )
+        assertEquals(
+            listOf(
+                com.yuybox.app.system.RestoreHandoffPolicy.AbortCleanupStep.WRITE_TERMINAL,
+                com.yuybox.app.system.RestoreHandoffPolicy.AbortCleanupStep.CLEAR_RESTORE_REQUEST,
+                com.yuybox.app.system.RestoreHandoffPolicy.AbortCleanupStep.INVALIDATE_GENERATION,
+            ),
+            steps,
+        )
+        assertTrue(
+            "旧轮次 abort 不得清掉新轮次的恢复请求/generation",
+            com.yuybox.app.system.RestoreHandoffPolicy.abortCleanupSteps(
+                roundOwnsGeneration = false,
+                terminalAlreadyWritten = false,
+            ).isEmpty(),
+        )
+    }
+
+    @Test
+    fun guardTakeoverGateSkipsStartWhenSessionSupersededBeforeTakeover() {
+        // 1.0.16 收尾轮：接管前复检发现会话已被取代（acceptSeq 或 generation 前进）→ 绝不启动守卫。
+        val lock = Any()
+        var generation = 5L
+        var acceptSeq = 2L
+        var starts = 0
+        var rollbacks = 0
+        val gate = GuardTakeoverGate(
+            lock = lock,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+        )
+
+        // 同代次新会话已被接受（acceptSeq 前进）。
+        acceptSeq = 3L
+        assertEquals(
+            GuardTakeoverGate.Outcome.SKIPPED_STALE,
+            gate.takeover(
+                expectedGeneration = 5L,
+                expectedAcceptSeq = 2L,
+                startGuard = { starts++; true },
+                rollbackGuard = { rollbacks++; true },
+            ),
+        )
+
+        // 新停止推进代次（generation 前进）。
+        generation = 6L
+        assertEquals(
+            GuardTakeoverGate.Outcome.SKIPPED_STALE,
+            gate.takeover(
+                expectedGeneration = 5L,
+                expectedAcceptSeq = 3L,
+                startGuard = { starts++; true },
+                rollbackGuard = { rollbacks++; true },
+            ),
+        )
+
+        assertEquals("被取代时不得启动守卫", 0, starts)
+        assertEquals(0, rollbacks)
+    }
+
+    @Test
+    fun guardTakeoverGateRollsBackGuardWhenSupersededDuringStart() {
+        // 1.0.16 收尾轮：启动守卫期间同代次新会话被接受 → 启动后在锁内复检发现被取代，立即停守卫回滚。
+        val lock = Any()
+        var generation = 5L
+        var acceptSeq = 2L
+        var guardStarted = false
+        var rollbacks = 0
+        val gate = GuardTakeoverGate(
+            lock = lock,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+        )
+
+        val outcome = gate.takeover(
+            expectedGeneration = 5L,
+            expectedAcceptSeq = 2L,
+            startGuard = {
+                guardStarted = true
+                synchronized(lock) { acceptSeq = 3L } // 启动阻塞期间新会话被接受
+                true
+            },
+            rollbackGuard = {
+                rollbacks++
+                guardStarted = false
+                true
+            },
+        )
+
+        assertEquals(GuardTakeoverGate.Outcome.ROLLED_BACK, outcome)
+        assertEquals("启动后发现被取代必须停守卫回滚", 1, rollbacks)
+        assertFalse("守卫不得继续黑洞新会话", guardStarted)
+    }
+
+    @Test
+    fun guardTakeoverGateKeepsConfirmedGuardWhenSessionStillCurrent() {
+        // 会话仍当前且守卫确认建立：不得误回滚。
+        val lock = Any()
+        var generation = 5L
+        var acceptSeq = 2L
+        var guardStarted = false
+        var rollbacks = 0
+        val gate = GuardTakeoverGate(
+            lock = lock,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+        )
+
+        val outcome = gate.takeover(
+            expectedGeneration = 5L,
+            expectedAcceptSeq = 2L,
+            startGuard = {
+                guardStarted = true
+                true
+            },
+            rollbackGuard = {
+                rollbacks++
+                false
+            },
+        )
+
+        assertEquals(GuardTakeoverGate.Outcome.CONFIRMED, outcome)
+        assertEquals(0, rollbacks)
+        assertTrue(guardStarted)
+    }
+
+    @Test
+    fun guardTakeoverRollbackActionSeparatesUserStopFromNewSession() {
+        // 1.0.16 收尾轮：回滚策略区分「用户停止/新停止」与「同代次新会话被接受」。
+        assertEquals(
+            GuardTakeoverPolicy.TakeoverRollbackAction.STOP_GUARD,
+            GuardTakeoverPolicy.rollbackAction(
+                expectedGeneration = 5L,
+                currentGeneration = 6L,
+                expectedAcceptSeq = 2L,
+                currentAcceptSeq = 2L,
+                userStopMarker = false,
+            ),
+        )
+        assertEquals(
+            GuardTakeoverPolicy.TakeoverRollbackAction.STOP_GUARD,
+            GuardTakeoverPolicy.rollbackAction(
+                expectedGeneration = 5L,
+                currentGeneration = 5L,
+                expectedAcceptSeq = 2L,
+                currentAcceptSeq = 2L,
+                userStopMarker = true,
+            ),
+        )
+        assertEquals(
+            GuardTakeoverPolicy.TakeoverRollbackAction.STOP_AFTER_SESSION_ESTABLISHED,
+            GuardTakeoverPolicy.rollbackAction(
+                expectedGeneration = 5L,
+                currentGeneration = 5L,
+                expectedAcceptSeq = 2L,
+                currentAcceptSeq = 3L,
+                userStopMarker = false,
+            ),
+        )
+        assertEquals(
+            GuardTakeoverPolicy.TakeoverRollbackAction.KEEP_GUARD,
+            GuardTakeoverPolicy.rollbackAction(
+                expectedGeneration = 5L,
+                currentGeneration = 5L,
+                expectedAcceptSeq = 2L,
+                currentAcceptSeq = 2L,
+                userStopMarker = false,
+            ),
+        )
+    }
+
+    /**
+     * 1.0.16 第十三轮追加审计：预算耗尽后的内层副作用门禁（postError 回写 / closeTun /
+     * 异常 catch 写 FAILED）必须与剩余预算一致——remaining <= 0 时一律不得执行。
+     */
+    @Test
+    fun innerSideEffectBudgetPolicyBlocksSideEffectsAfterBudgetExhausted() {
+        // deadline / hasBudgetLeft 边界：剩余 0 即耗尽，Long.MAX_VALUE 表示无限制。
+        assertEquals(1_000L, ServiceDestroyPolicy.budgetDeadlineMs(1_000L, nowMs = 0L))
+        assertTrue(ServiceDestroyPolicy.hasBudgetLeft(1_000L, nowMs = 999L))
+        assertFalse(ServiceDestroyPolicy.hasBudgetLeft(1_000L, nowMs = 1_000L))
+        assertTrue(ServiceDestroyPolicy.hasBudgetLeft(Long.MAX_VALUE, nowMs = Long.MAX_VALUE - 1L))
+        assertEquals(Long.MAX_VALUE, ServiceDestroyPolicy.budgetDeadlineMs(Long.MAX_VALUE, nowMs = 5L))
+
+        // 预算耗尽：postError 回写被拦截（即使已处理、有文案、仍属当前会话）。
+        assertFalse(
+            InnerSideEffectBudgetPolicy.shouldWritePostError(
+                handled = true,
+                hasPostError = true,
+                stillCurrent = true,
+                remainingBudgetMs = 0L,
+            ),
+        )
+        assertTrue(
+            InnerSideEffectBudgetPolicy.shouldWritePostError(
+                handled = true,
+                hasPostError = true,
+                stillCurrent = true,
+                remainingBudgetMs = 1L,
+            ),
+        )
+        // 会话已过期/无文案/未处理时同样不写。
+        assertFalse(
+            InnerSideEffectBudgetPolicy.shouldWritePostError(
+                handled = true,
+                hasPostError = true,
+                stillCurrent = false,
+                remainingBudgetMs = 100L,
+            ),
+        )
+        assertFalse(
+            InnerSideEffectBudgetPolicy.shouldWritePostError(
+                handled = false,
+                hasPostError = true,
+                stillCurrent = true,
+                remainingBudgetMs = 100L,
+            ),
+        )
+
+        // closeTun：策略允许但预算耗尽 → 不得关闭 TUN。
+        assertFalse(InnerSideEffectBudgetPolicy.allowsCloseTun(remainingBudgetMs = 0L, policyAllows = true))
+        assertTrue(InnerSideEffectBudgetPolicy.allowsCloseTun(remainingBudgetMs = 1L, policyAllows = true))
+        assertFalse(InnerSideEffectBudgetPolicy.allowsCloseTun(remainingBudgetMs = 100L, policyAllows = false))
+
+        // 异常 catch 写 FAILED：预算耗尽或会话过期都不得写。
+        assertTrue(
+            InnerSideEffectBudgetPolicy.shouldWriteFailureOnException(
+                finalizeGeneration = 5L,
+                currentGeneration = 5L,
+                finalizeAcceptSeq = 2L,
+                currentAcceptSeq = 2L,
+                remainingBudgetMs = 100L,
+            ),
+        )
+        assertFalse(
+            InnerSideEffectBudgetPolicy.shouldWriteFailureOnException(
+                finalizeGeneration = 5L,
+                currentGeneration = 5L,
+                finalizeAcceptSeq = 2L,
+                currentAcceptSeq = 2L,
+                remainingBudgetMs = 0L,
+            ),
+        )
+        assertFalse(
+            InnerSideEffectBudgetPolicy.shouldWriteFailureOnException(
+                finalizeGeneration = 5L,
+                currentGeneration = 5L,
+                finalizeAcceptSeq = 2L,
+                currentAcceptSeq = 3L,
+                remainingBudgetMs = 100L,
+            ),
+        )
+    }
 }

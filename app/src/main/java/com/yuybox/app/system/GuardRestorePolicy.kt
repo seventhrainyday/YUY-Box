@@ -17,6 +17,10 @@ object GuardRestorePolicy {
         SKIP_DISABLED,
         SKIP_USER_STOP,
         SKIP_GENERATION_MISMATCH,
+        /** 1.0.16 第十三轮：restore-status 已是终局（started/failed），不得再重发 ACTION_START。 */
+        SKIP_TERMINAL,
+        /** 1.0.16 第十三轮：token 已过期或随机部分不合法，不得再重发。 */
+        SKIP_EXPIRED_TOKEN,
         SKIP_TARGET_MISMATCH,
     }
 
@@ -36,7 +40,9 @@ object GuardRestorePolicy {
      */
     fun watchdogGateAction(gate: WatchdogGate, gateFailures: Int): WatchdogGateAction = when {
         gate == WatchdogGate.ALLOW_RETRY -> WatchdogGateAction.RETRY_LATER
-        gate == WatchdogGate.SKIP_USER_STOP -> WatchdogGateAction.GIVE_UP_KEEP_BLOCKING
+        gate == WatchdogGate.SKIP_USER_STOP ||
+            gate == WatchdogGate.SKIP_TERMINAL ||
+            gate == WatchdogGate.SKIP_EXPIRED_TOKEN -> WatchdogGateAction.GIVE_UP_KEEP_BLOCKING
         gateFailures >= WATCHDOG_GATE_MAX_RESCHEDULES -> WatchdogGateAction.GIVE_UP_KEEP_BLOCKING
         else -> WatchdogGateAction.RETRY_LATER
     }
@@ -46,13 +52,22 @@ object GuardRestorePolicy {
         trampolineGeneration: String?,
         activeEngineWire: String?,
         userStopMarker: Boolean,
+        restoreStatus: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
     ): WatchdogGate {
         if (userStopMarker) return WatchdogGate.SKIP_USER_STOP
+        // 1.0.16 第十三轮：重发 ACTION_START 前先查 restore-status 是否已有终局（started/failed）。
+        // 已终局说明本轮恢复已经结束，再重发会覆盖真终局/重复启动引擎。
+        if (RestoreHandoffPolicy.isTerminalStatus(restoreStatus)) return WatchdogGate.SKIP_TERMINAL
         val request = RestoreHandoffPolicy.decodeRestoreRequest(restoreRequestText)
             ?: return WatchdogGate.SKIP_NO_REQUEST
         if (!request.enabled) return WatchdogGate.SKIP_DISABLED
         if (!requestGenerationMatches(request.generation, trampolineGeneration)) {
             return WatchdogGate.SKIP_GENERATION_MISMATCH
+        }
+        // 1.0.16 第十三轮：token 必须带合法随机部分且未过期。
+        if (!RestoreHandoffPolicy.isRestoreTokenValid(request.generation, nowMs)) {
+            return WatchdogGate.SKIP_EXPIRED_TOKEN
         }
         if (!RestoreHandoffPolicy.targetMatches(request.targetEngine, activeEngineWire.orEmpty())) {
             return WatchdogGate.SKIP_TARGET_MISMATCH

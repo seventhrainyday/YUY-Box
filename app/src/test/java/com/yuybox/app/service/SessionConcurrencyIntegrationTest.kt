@@ -103,6 +103,8 @@ class SessionConcurrencyIntegrationTest {
         var guardBlocking = false
         var guardAlive = false
         var guardStopSucceeds = true
+        /** 1.0.16 第十三轮：守卫停止确认自身耗时（模拟预算在 stopGuard 内耗尽）。 */
+        var guardStopDelayMs = 0L
         var engineStopFails = false
         /** 1.0.16 第九轮：模拟非协作 native stop 挂起（超过有界等待）。 */
         var engineStopHangs = false
@@ -1219,6 +1221,7 @@ class SessionConcurrencyIntegrationTest {
 
         override suspend fun stopGuard(timeoutMs: Long): GuardStopEvidence {
             guardStopCalls++
+            if (guardStopDelayMs > 0L) delay(guardStopDelayMs)
             if (guardStopSucceeds) {
                 guardBlocking = false
                 guardAlive = false
@@ -4386,17 +4389,94 @@ class SessionConcurrencyIntegrationTest {
         advanceTimeBy(49)
         runCurrent()
         assertNull("预算未耗尽前 stopFlow 不应结束", outcome)
-        // 预算耗尽：按未确认停止收尾（FAILED + 保留待停引擎/TUN），远早于固定 2000ms 超时。
+        // 预算耗尽：按未确认停止收尾（保留待停引擎/TUN；内层 commit 被预算复检拦截），远早于固定 2000ms 超时。
         advanceTimeBy(2)
         runCurrent()
         job.join()
         assertNotNull(outcome)
         assertFalse("预算截断后 engine.stop 按未确认处理", outcome!!.engineStopOk)
         assertTrue(outcome!!.retryRequired)
-        assertEquals(ConnectionStatus.FAILED, s.status)
+        // 1.0.16 第十三轮：预算耗尽后内层 commitEngineStopFailed 也不得执行（不写状态/error）。
+        assertEquals(
+            "预算耗尽后内层 commitEngineStopFailed 不得写状态",
+            ConnectionStatus.STOPPING,
+            s.status,
+        )
+        assertNull("预算耗尽后不得回写 error", s.error)
+        assertEquals("预算耗尽后不得 stopForeground", 0, s.foregroundStops)
+        assertEquals("预算耗尽后不得调 stopSelf", emptyList<Int?>(), s.stopSelfCalls)
         assertNotNull("必须保留待停引擎供下次重试", s.pendingStopEngine)
         assertTrue("引擎未确认停止时不得关闭 TUN（无直连窗口）", s.tunOpen)
         assertFalse("不得谎报 STOPPED", s.statusHistory.contains(ConnectionStatus.STOPPED))
+        assertFalse("不得写 FAILED（内层副作用须经预算复检）", s.statusHistory.contains(ConnectionStatus.FAILED))
+    }
+
+    /**
+     * 1.0.16 第十三轮追加审计：stopFlow 入口预算已耗尽时，连 beginStop/标记/代次推进等内层副作用
+     * 都不得执行（保持原状态、不碰引擎/TUN、不写 error）。
+     */
+    @Test
+    fun stopFlowWithZeroBudgetAtEntryWritesNothing() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        val stopGeneration = s.generation.next()
+        val outcome = s.stopFlow.runDetailed(
+            stopGeneration = stopGeneration,
+            userStop = true,
+            stopSelf = true,
+            stopStartId = 1,
+            autoScheduleRetry = false,
+            budgetMs = 0L,
+        )
+
+        assertFalse("预算为 0 时 stopFlow 不得声称已处理", outcome.handled)
+        assertTrue(outcome.retryRequired)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertNull(s.error)
+        assertEquals("预算为 0 不得停引擎", 0, s.engineStopCalls)
+        assertTrue(s.tunOpen)
+        assertEquals(0, s.guardStopCalls)
+        assertEquals(emptyList<Int?>(), s.stopSelfCalls)
+        assertTrue(s.logs.any { it.contains("预算耗尽") })
+    }
+
+    /**
+     * 1.0.16 第十三轮追加审计：守卫停止确认在预算内返回但自身耗尽了剩余预算时，
+     * commitGuardStillBlocking 不得执行（不写 FAILED/error），也不得再调度自动重试。
+     */
+    @Test
+    fun stopFlowBudgetExhaustedInsideGuardStopSkipsFailureStateWriteAndRetry() = runTest {
+        val s = FakeSession(
+            cleanupScope = backgroundScope,
+            nowMs = { testScheduler.currentTime },
+        )
+        s.seedRunning(guardBlocking = true, guardAlive = true)
+        s.guardStopSucceeds = false
+        s.guardStopDelayMs = 60L
+        val stopGeneration = s.generation.next()
+        var outcome: StopFlowOutcome? = null
+        val job = launch {
+            outcome = s.stopFlow.runDetailed(
+                stopGeneration = stopGeneration,
+                userStop = true,
+                stopSelf = true,
+                stopStartId = 1,
+                budgetMs = 50L,
+            )
+        }
+        advanceTimeBy(61L)
+        runCurrent()
+        job.join()
+
+        assertNotNull(outcome)
+        assertFalse("守卫未确认 → retryRequired", outcome!!.guardConfirmed)
+        assertTrue(outcome!!.retryRequired)
+        // cleanup 在预算内完成 → commitStopped 已写 STOPPED；守卫确认耗尽预算 → 不得再写 FAILED。
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertNull("预算耗尽后不得回写守卫错误", s.error)
+        assertFalse("不得写 FAILED", s.statusHistory.contains(ConnectionStatus.FAILED))
+        assertEquals("预算耗尽后不得调度自动重试", 0, s.stopRetryScheduled)
+        assertEquals("预算耗尽后不得 stopSelf", emptyList<Int?>(), s.stopSelfCalls)
     }
 
     /**

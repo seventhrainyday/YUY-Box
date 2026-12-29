@@ -242,25 +242,35 @@ class YuyVpnService : VpnService(), EngineHost {
                 override fun setError(message: String) { ServiceState.error.value = LogRedactor.redact(message) }
                 override fun log(level: Int, message: String) = serviceLog(level, message)
                 override fun notifyStatus() { runCatching { notifyStatusNow() } }
-                override fun attemptGuardTakeover(timeoutGeneration: Long, acceptSeqAtSchedule: Long): Boolean =
-                    runCatching {
-                        // 1.0.16 第十二轮：发起接管前再确认仍是同一会话（新会话已被接受则绝不建守卫黑洞）。
-                        val stillCurrent = synchronized(controlStateLock) {
-                            StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
-                                timeoutGeneration,
-                                sessionGeneration.current(),
-                                acceptSeqAtSchedule,
-                                sessionAcceptSeq.get(),
-                            )
-                        }
-                        if (!stillCurrent) return@runCatching false
-                        // 1.0.16 第十二轮：有界等待守卫 TUN 实测建立（只发起启动不算接管）。
-                        GuardVpnService.startAndWaitBounded(
-                            applicationContext,
-                            timeoutMs = GuardTakeoverPolicy.CONFIRM_TIMEOUT_MS,
-                        ) && GuardVpnService.isBlockingConfirmed(applicationContext)
-                    }.getOrDefault(false)
+                override fun attemptGuardTakeover(timeoutGeneration: Long, acceptSeqAtSchedule: Long): Boolean {
+                    // 1.0.16 收尾轮：启动前/启动后都在锁内复检会话归属；启动后才发现被取代则立即停守卫回滚。
+                    val outcome = guardTakeoverGate.takeover(
+                        expectedGeneration = timeoutGeneration,
+                        expectedAcceptSeq = acceptSeqAtSchedule,
+                        startGuard = {
+                            GuardVpnService.startAndWaitBounded(
+                                applicationContext,
+                                timeoutMs = GuardTakeoverPolicy.CONFIRM_TIMEOUT_MS,
+                            ) && GuardVpnService.isBlockingConfirmed(applicationContext)
+                        },
+                        rollbackGuard = { rollbackGuardTakeover(timeoutGeneration, acceptSeqAtSchedule) },
+                        log = { level, message -> serviceLog(level, message) },
+                    )
+                    return outcome == GuardTakeoverGate.Outcome.CONFIRMED
+                }
             },
+        )
+    }
+    /**
+     * 1.0.16 收尾轮：守卫接管原子门（启动前锁内复检 → 启动守卫 → 启动后锁内复检 → 被取代则回滚停守卫）。
+     * 延迟清理耗尽、onDestroy finalizer、引擎失败路径共用，避免「检查会话仍当前 → 启动守卫」之间
+     * 被新会话取代后误建守卫黑洞新会话。
+     */
+    private val guardTakeoverGate: GuardTakeoverGate by lazy {
+        GuardTakeoverGate(
+            lock = controlStateLock,
+            currentGeneration = { sessionGeneration.current() },
+            currentAcceptSeq = { sessionAcceptSeq.get() },
         )
     }
     /** 最近一次 onStartCommand 的 startId（stopSelf(startId) 语义：新 START 送达后旧 stopSelf 不生效）。 */
@@ -325,6 +335,12 @@ class YuyVpnService : VpnService(), EngineHost {
     /** 1.0.16 第十轮：服务正在销毁（onDestroy 已开始）——不再调度自动重试，收尾由 onDestroy 自己完成。 */
     @Volatile
     private var serviceDestroying = false
+    /**
+     * 1.0.16 第十三轮追加审计：onDestroy 后台收尾的绝对预算 deadline。
+     * 预算耗尽后，引擎 host 线程迟到的 closeTun 回调也不得再关闭 TUN（fail-closed）。
+     */
+    @Volatile
+    private var finalizeBudgetDeadlineMs: Long = Long.MAX_VALUE
     /** 22：会话状态迁移的单一 generation（停止先递增；start/reload 每阶段与提交前校验）。 */
     private val sessionGeneration: SessionGeneration by lazy {
         // 1.0.16 追加审计：新进程从持久化 generation 恢复（无记录时有效起始值 1），
@@ -632,7 +648,8 @@ class YuyVpnService : VpnService(), EngineHost {
                     com.yuybox.app.system.GuardRestorePolicy.StartRequestGateDecision.PROCEED -> Unit
                 }
                 if (restore) {
-                    // 1.0.16 第十二轮：跳板/看门狗携带的 restartToken 必须与磁盘当前令牌真实匹配。
+                    // 1.0.16 第十二/十三轮：跳板/看门狗携带的 restartToken 必须与磁盘当前令牌真实匹配，
+                    // 且令牌带合法随机部分、未过期（TTL）。
                     // 显式用户发起的手动重试（通知「重试连接」）不带令牌，按新用户请求放行；
                     // 其余自动恢复（跳板/看门狗）空令牌或旧令牌一律拒绝并写 failed 终局。
                     if (!userInitiated) {
@@ -642,22 +659,35 @@ class YuyVpnService : VpnService(), EngineHost {
                             com.yuybox.app.system.RestoreHandoffPolicy.decodeRestoreRequest(
                                 com.yuybox.app.system.ProcessRestart.readRestoreRequestText(applicationContext),
                             )?.generation
+                        val nowMs = System.currentTimeMillis()
                         if (!com.yuybox.app.system.RestoreHandoffPolicy.restoreRestartTokenMatches(
                                 recordedTrampolineGeneration,
                                 requestGenerationToken,
                                 restoreRestartGeneration,
+                                nowMs,
                             )
                         ) {
+                            val rejectReason =
+                                if (com.yuybox.app.system.RestoreHandoffPolicy.isRestoreTokenExpired(
+                                        restoreRestartGeneration,
+                                        nowMs,
+                                    )
+                                ) {
+                                    "expired-token"
+                                } else {
+                                    "stale-generation"
+                                }
                             serviceLog(
                                 ServiceState.LEVEL_WARN,
-                                "auto-restore ACTION_START rejected: restart token mismatch " +
+                                "auto-restore ACTION_START rejected: restart token mismatch/expired " +
+                                    "reason=$rejectReason " +
                                     "(incoming=${restoreRestartGeneration ?: "none"}, " +
                                     "recorded=${recordedTrampolineGeneration ?: "none"}, " +
                                     "request=${requestGenerationToken ?: "none"})",
                             )
                             com.yuybox.app.system.ProcessRestart.writeRestoreStatus(
                                 applicationContext,
-                                com.yuybox.app.system.RestoreHandoffPolicy.failedStatus("stale-generation"),
+                                com.yuybox.app.system.RestoreHandoffPolicy.failedStatus(rejectReason),
                             )
                             return START_NOT_STICKY
                         }
@@ -918,6 +948,9 @@ class YuyVpnService : VpnService(), EngineHost {
          */
         finalizerDrain: Boolean = false,
     ): Boolean {
+        // 1.0.16 第十三轮追加审计：本次停止可用的绝对预算 deadline（含等锁与 stopFlow），
+        // 用于执行完成后的 postError 回写复检——预算耗尽后不得再写 error。
+        val budgetDeadlineMs = ServiceDestroyPolicy.budgetDeadlineMs(budgetMs, SystemClock.elapsedRealtime())
         // finalizer 排空 StopRequested 时把 null 代次固化为 expectedGeneration/当前代次（不推进）。
         val effectiveCommand = if (finalizerDrain && command.stopGeneration == null) {
             command.copy(stopGeneration = command.expectedGeneration ?: sessionGeneration.current())
@@ -952,8 +985,27 @@ class YuyVpnService : VpnService(), EngineHost {
         )
         val postError = effectiveCommand.postErrorMessage
         // 1.0.16 第十一轮：写 postError 前复核命令所属会话仍为当前会话（旧停止不得污染新会话 error）。
-        if (handled && postError != null && stopCommandStillCurrent(effectiveCommand)) {
-            ServiceState.error.value = postError
+        // 1.0.16 第十三轮：同时复核预算——等待/清理耗尽预算后不得再回写 error。
+        if (handled && postError != null) {
+            val remainingBudgetMs = if (budgetDeadlineMs == Long.MAX_VALUE) {
+                Long.MAX_VALUE
+            } else {
+                ServiceDestroyPolicy.remainingBudgetMs(budgetDeadlineMs, SystemClock.elapsedRealtime())
+            }
+            if (InnerSideEffectBudgetPolicy.shouldWritePostError(
+                    handled = true,
+                    hasPostError = true,
+                    stillCurrent = stopCommandStillCurrent(effectiveCommand),
+                    remainingBudgetMs = remainingBudgetMs,
+                )
+            ) {
+                ServiceState.error.value = postError
+            } else if (!InnerSideEffectBudgetPolicy.allows(remainingBudgetMs)) {
+                serviceLog(
+                    ServiceState.LEVEL_ERROR,
+                    FinalizeDestroyPolicy.budgetExhaustedMessage("stopPostError"),
+                )
+            }
         }
         return handled
     }
@@ -1935,6 +1987,66 @@ class YuyVpnService : VpnService(), EngineHost {
         val next = sessionGeneration.next()
         com.yuybox.app.system.ProcessRestart.writeSessionGeneration(applicationContext, next)
         return next
+    }
+
+    /**
+     * 1.0.16 收尾轮：守卫接管启动后复检发现会话已被取代时的回滚。
+     * - 代次前进（新停止）或 user-stop marker：用户已停止，直接停守卫（不重写 user-stop marker，
+     *   避免覆盖用户新 START 刚清掉的标记）；
+     * - 同代次但 acceptSeq 前进（新会话被接受）：先按 stopAfterSessionEstablished 的 generation+TUN
+     *   策略停守卫；策略因新会话尚无 TUN 拒绝时仍以 stop(recordUserStop=false) 强制撤销本次误启动的
+     *   守卫并取消尚未建立 TUN 的启动，避免守卫黑洞新会话（回滚的是本次接管刚建立的守卫）。
+     */
+    private fun rollbackGuardTakeover(expectedGeneration: Long, expectedAcceptSeq: Long): Boolean {
+        val currentGeneration: Long
+        val currentAcceptSeq: Long
+        synchronized(controlStateLock) {
+            currentGeneration = sessionGeneration.current()
+            currentAcceptSeq = sessionAcceptSeq.get()
+        }
+        val userStopMarker = runCatching {
+            com.yuybox.app.system.ProcessRestart.hasUserStopMarker(applicationContext)
+        }.getOrDefault(false)
+        return when (GuardTakeoverPolicy.rollbackAction(
+            expectedGeneration = expectedGeneration,
+            currentGeneration = currentGeneration,
+            expectedAcceptSeq = expectedAcceptSeq,
+            currentAcceptSeq = currentAcceptSeq,
+            userStopMarker = userStopMarker,
+        )) {
+            GuardTakeoverPolicy.TakeoverRollbackAction.STOP_GUARD -> {
+                val stopped = runCatching {
+                    GuardVpnService.stop(applicationContext, recordUserStop = false)
+                }.getOrDefault(false)
+                // 已发起但尚未建立 TUN 的守卫启动也必须取消，防止回滚后迟到建立黑洞。
+                runCatching { GuardVpnService.cancelStartIfNotBlocking(applicationContext) }
+                stopped
+            }
+            GuardTakeoverPolicy.TakeoverRollbackAction.STOP_AFTER_SESSION_ESTABLISHED -> {
+                val vpnMode = ServiceState.serviceMode.value == ServiceMode.VPN
+                val tunEstablished = synchronized(tunLock) { tunPfd != null }
+                val stopped = runCatching {
+                    GuardVpnService.stopAfterSessionEstablished(
+                        applicationContext,
+                        currentGeneration,
+                        vpnMode = vpnMode,
+                        tunEstablished = tunEstablished,
+                    ).confirmed
+                }.getOrDefault(false)
+                // 即使策略报告已消失，也取消尚未建立 TUN 的守卫启动，防止迟到启动在回滚后建黑洞。
+                runCatching { GuardVpnService.cancelStartIfNotBlocking(applicationContext) }
+                if (stopped) {
+                    true
+                } else {
+                    // 策略因「新会话尚无可用 TUN」拒绝时仍必须撤销本次误启动的守卫，避免黑洞新会话；
+                    // 回滚的是本次接管刚建立的守卫，恢复到接管前状态（不写 user-stop marker）。
+                    runCatching {
+                        GuardVpnService.stop(applicationContext, recordUserStop = false)
+                    }.getOrDefault(false)
+                }
+            }
+            GuardTakeoverPolicy.TakeoverRollbackAction.KEEP_GUARD -> false
+        }
     }
 
     /**
@@ -3246,6 +3358,14 @@ class YuyVpnService : VpnService(), EngineHost {
         budgetMs: Long = Long.MAX_VALUE,
     ): Boolean {
         val stopSessionGeneration = sessionGeneration.current()
+        // 1.0.16 第十三轮追加审计：本次 cleanup 的绝对预算 deadline。
+        // engine.stop 等待耗尽预算后，内层的 engineStopConfirmed 写入与 closeTun 一律不得执行。
+        val budgetDeadlineMs = ServiceDestroyPolicy.budgetDeadlineMs(budgetMs, SystemClock.elapsedRealtime())
+        fun remainingBudgetMs(): Long = if (budgetDeadlineMs == Long.MAX_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            ServiceDestroyPolicy.remainingBudgetMs(budgetDeadlineMs, SystemClock.elapsedRealtime())
+        }
         EngineTrace.step("service", "stopEngine begin", "engine=${currentEngine?.id?.wire ?: "none"} closeTun=$closeTun")
         engineEventsJob?.cancel()
         engineEventsJob = null
@@ -3320,7 +3440,13 @@ class YuyVpnService : VpnService(), EngineHost {
                 currentSessionGeneration = sessionGeneration.current(),
             )
         }
-        if (applyStopResult) {
+        if (!InnerSideEffectBudgetPolicy.allows(remainingBudgetMs())) {
+            // 1.0.16 第十三轮：预算耗尽后不得再写 engineStopConfirmed 等共享状态。
+            serviceLog(
+                ServiceState.LEVEL_ERROR,
+                FinalizeDestroyPolicy.budgetExhaustedMessage("engineStopResult"),
+            )
+        } else if (applyStopResult) {
             ServiceState.engineStopConfirmed.value = stopOk && currentEngine == null
         } else {
             serviceLog(
@@ -3331,7 +3457,13 @@ class YuyVpnService : VpnService(), EngineHost {
             )
         }
         if (closeTun) {
-            if (deferTunCloseForFailure) {
+            if (!InnerSideEffectBudgetPolicy.allows(remainingBudgetMs())) {
+                // 1.0.16 第十三轮：预算耗尽后不得 closeTun（保留 TUN，fail-closed）。
+                serviceLog(
+                    ServiceState.LEVEL_ERROR,
+                    FinalizeDestroyPolicy.budgetExhaustedMessage("closeTun"),
+                )
+            } else if (deferTunCloseForFailure) {
                 serviceLog(ServiceState.LEVEL_WARN, "closeTun deferred: engine failure handoff to guard VPN / existing TUN")
             } else if (stopOk) {
                 closeTunInternal()
@@ -3340,13 +3472,24 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 关 TUN = 直连窗口；除非守卫 VPN 已确认接管阻断（系统路由在守卫黑洞内）才允许关闭旧 TUN。
                 // 1.0.16 第九轮：探测异常/读不到不算「已确认阻断」（isBlockingConfirmed）。
                 val guardBlocking = GuardVpnService.isBlockingConfirmed(applicationContext)
-                if (SessionDestroyEngineStopPolicy.shouldCloseTun(engineStopOk = false, guardBlocking = guardBlocking)) {
+                if (InnerSideEffectBudgetPolicy.allowsCloseTun(
+                        remainingBudgetMs = remainingBudgetMs(),
+                        policyAllows = SessionDestroyEngineStopPolicy.shouldCloseTun(
+                            engineStopOk = false,
+                            guardBlocking = guardBlocking,
+                        ),
+                    )
+                ) {
                     closeTunInternal()
                 } else {
                     serviceLog(
                         ServiceState.LEVEL_WARN,
-                        "closeTun skipped: engine stop not confirmed and guard blocking not confirmed; keeping TUN " +
-                            "(no direct-connection window)",
+                        if (!InnerSideEffectBudgetPolicy.allows(remainingBudgetMs())) {
+                            FinalizeDestroyPolicy.budgetExhaustedMessage("closeTun")
+                        } else {
+                            "closeTun skipped: engine stop not confirmed and guard blocking not confirmed; " +
+                                "keeping TUN (no direct-connection window)"
+                        },
                     )
                 }
             }
@@ -3560,6 +3703,14 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     private suspend fun cleanupSession(budgetMs: Long = Long.MAX_VALUE): Boolean {
+        // 1.0.16 第十三轮追加审计：cleanup 的剩余预算贯穿 engine.stop 与后续状态重置；
+        // 预算耗尽后不得再写 ServiceState（resetSession/resetSessionMetadata）或关闭 TUN。
+        val budgetDeadlineMs = ServiceDestroyPolicy.budgetDeadlineMs(budgetMs, SystemClock.elapsedRealtime())
+        fun remainingBudgetMs(): Long = if (budgetDeadlineMs == Long.MAX_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            ServiceDestroyPolicy.remainingBudgetMs(budgetDeadlineMs, SystemClock.elapsedRealtime())
+        }
         trafficSplitTracker.reset()
         ServiceState.trafficSplit.value = TrafficSplit()
         ipv6AutoFollowDebounceJob?.cancel()
@@ -3568,7 +3719,14 @@ class YuyVpnService : VpnService(), EngineHost {
         reloadDebounceJob?.cancel()
         reloadDebounceJob = null
         pendingReloadRequest = null
-        val engineStopOk = stopEngineInternal(budgetMs = budgetMs)
+        val engineStopOk = stopEngineInternal(budgetMs = remainingBudgetMs())
+        if (!InnerSideEffectBudgetPolicy.allows(remainingBudgetMs())) {
+            serviceLog(
+                ServiceState.LEVEL_ERROR,
+                FinalizeDestroyPolicy.budgetExhaustedMessage("cleanupSession"),
+            )
+            return engineStopOk
+        }
         currentConfigHash = ""
         currentMeta = ActiveMeta.LEGACY
         trafficTracker.reset()
@@ -3889,12 +4047,26 @@ class YuyVpnService : VpnService(), EngineHost {
     ) {
         val tunActive = tunPfd != null
         val vpnMode = currentSettings.serviceMode == ServiceMode.VPN
+        // 1.0.16 收尾轮：在入口捕获失败会话的 (generation, acceptSeq)，守卫接管前/后都在锁内复检。
+        val failureGeneration: Long
+        val failureAcceptSeq: Long
+        synchronized(controlStateLock) {
+            failureGeneration = generation ?: sessionGeneration.current()
+            failureAcceptSeq = sessionAcceptSeq.get()
+        }
         // 1.0.16 第九轮：只有实测确认守卫阻断才算已接管（探测异常/读不到不能当作已阻断）。
         val guardAlreadyBlocking = vpnMode && GuardVpnService.isBlockingConfirmed(applicationContext)
         val guardReady = if (guardAlreadyBlocking) true else runCatching {
             if (vpnMode && tunActive) {
                 guardTakeoverInProgress = true
-                GuardVpnService.startAndWait(applicationContext)
+                val outcome = guardTakeoverGate.takeover(
+                    expectedGeneration = failureGeneration,
+                    expectedAcceptSeq = failureAcceptSeq,
+                    startGuard = { GuardVpnService.startAndWait(applicationContext) },
+                    rollbackGuard = { rollbackGuardTakeover(failureGeneration, failureAcceptSeq) },
+                    log = { level, logMessage -> serviceLog(level, logMessage) },
+                )
+                outcome == GuardTakeoverGate.Outcome.CONFIRMED
             } else false
         }.getOrDefault(false)
         guardTakeoverInProgress = false
@@ -4078,7 +4250,10 @@ class YuyVpnService : VpnService(), EngineHost {
                 (budgetMs - (SystemClock.elapsedRealtime() - startedAtMs)).coerceAtLeast(0L)
             }
             // 1.0.16 第十一轮：真正执行的停止终结排在它之前的 pending 恢复信号（不误消费 STOP 之后的新 START）。
-            signalRestoreFailedForStop("session-stop", command.stopStartId)
+            // 1.0.16 第十三轮：预算已耗尽时不得再产生恢复信号等内层副作用（保留收尾入口）。
+            if (remainingBudgetMs > 0L) {
+                signalRestoreFailedForStop("session-stop", command.stopStartId)
+            }
             return stopFlow.run(
                 stopGeneration = resolvedStopGeneration,
                 userStop = command.userStop,
@@ -5626,6 +5801,9 @@ class YuyVpnService : VpnService(), EngineHost {
         networkChangeListeners.clear()
         interfaceListener = null
 
+        // 1.0.16 第十三轮追加审计：后台 finalizer 与异常 catch 共用同一绝对 deadline（总预算硬上限）。
+        val finalizeDeadlineMs = SystemClock.elapsedRealtime() + ServiceDestroyPolicy.FINALIZE_BUDGET_MS
+        finalizeBudgetDeadlineMs = finalizeDeadlineMs
         val finalizeDone = java.util.concurrent.CountDownLatch(1)
         val finalizer = Thread({
             try {
@@ -5636,6 +5814,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     finalizeGeneration = finalizeGeneration,
                     finalizeAcceptSeq = finalizeAcceptSeq,
                     restoreTerminalWritten = restoreTerminalWritten,
+                    finalizeDeadlineMs = finalizeDeadlineMs,
                 )
             } catch (t: Throwable) {
                 serviceLog(
@@ -5643,12 +5822,18 @@ class YuyVpnService : VpnService(), EngineHost {
                     "onDestroy finalize failed: ${t.javaClass.simpleName}: ${t.message}",
                 )
                 // 1.0.16 第十一轮：过期 finalizer 的异常收尾也不得覆盖新会话状态。
+                // 1.0.16 第十三轮：异常 catch 写 FAILED 也必须经过预算复检——预算耗尽后不得写状态/error。
                 val applied = synchronized(controlStateLock) {
-                    if (!FinalizeDestroyPolicy.isCurrent(
-                            finalizeGeneration,
-                            sessionGeneration.current(),
-                            finalizeAcceptSeq,
-                            sessionAcceptSeq.get(),
+                    val remainingBudgetMs = ServiceDestroyPolicy.remainingBudgetMs(
+                        finalizeDeadlineMs,
+                        SystemClock.elapsedRealtime(),
+                    )
+                    if (!InnerSideEffectBudgetPolicy.shouldWriteFailureOnException(
+                            finalizeGeneration = finalizeGeneration,
+                            currentGeneration = sessionGeneration.current(),
+                            finalizeAcceptSeq = finalizeAcceptSeq,
+                            currentAcceptSeq = sessionAcceptSeq.get(),
+                            remainingBudgetMs = remainingBudgetMs,
                         )
                     ) {
                         false
@@ -5663,16 +5848,33 @@ class YuyVpnService : VpnService(), EngineHost {
                     }
                 }
                 if (!applied) {
-                    serviceLog(
-                        ServiceState.LEVEL_WARN,
-                        FinalizeDestroyPolicy.staleSkipMessage(
-                            "finalizeException",
-                            finalizeGeneration,
-                            sessionGeneration.current(),
-                            finalizeAcceptSeq,
-                            sessionAcceptSeq.get(),
+                    val decision = FinalizeDestroyPolicy.decideStep(
+                        finalizeGeneration = finalizeGeneration,
+                        currentGeneration = sessionGeneration.current(),
+                        finalizeAcceptSeq = finalizeAcceptSeq,
+                        currentAcceptSeq = sessionAcceptSeq.get(),
+                        remainingBudgetMs = ServiceDestroyPolicy.remainingBudgetMs(
+                            finalizeDeadlineMs,
+                            SystemClock.elapsedRealtime(),
                         ),
                     )
+                    when (decision) {
+                        FinalizeDestroyPolicy.Decision.STALE_IGNORE -> serviceLog(
+                            ServiceState.LEVEL_WARN,
+                            FinalizeDestroyPolicy.staleSkipMessage(
+                                "finalizeException",
+                                finalizeGeneration,
+                                sessionGeneration.current(),
+                                finalizeAcceptSeq,
+                                sessionAcceptSeq.get(),
+                            ),
+                        )
+                        FinalizeDestroyPolicy.Decision.BUDGET_EXHAUSTED -> serviceLog(
+                            ServiceState.LEVEL_ERROR,
+                            FinalizeDestroyPolicy.budgetExhaustedMessage("finalizeException"),
+                        )
+                        FinalizeDestroyPolicy.Decision.PROCEED -> Unit
+                    }
                 }
             } finally {
                 // 先释放主线程等待，再在后台 flush 批量日志缓冲（不把日志 IO 计入主线程预算）。
@@ -5748,6 +5950,8 @@ class YuyVpnService : VpnService(), EngineHost {
         finalizeGeneration: Long,
         finalizeAcceptSeq: Long,
         restoreTerminalWritten: Boolean = false,
+        /** 1.0.16 第十三轮：onDestroy 入口捕获的总预算 deadline（与异常 catch 共用）。 */
+        finalizeDeadlineMs: Long = SystemClock.elapsedRealtime() + ServiceDestroyPolicy.FINALIZE_BUDGET_MS,
     ) {
         // 1.0.16 第十一轮追加审计：总预算硬上限 + 会话归属守卫（generation + acceptSeq）。
         // 所有步骤共享同一 deadline；任何等待都按剩余总预算截断；过期 finalizer 不写 ServiceState、
@@ -5759,6 +5963,7 @@ class YuyVpnService : VpnService(), EngineHost {
             currentAcceptSeq = { sessionAcceptSeq.get() },
             nowMs = { SystemClock.elapsedRealtime() },
             budgetMs = ServiceDestroyPolicy.FINALIZE_BUDGET_MS,
+            sharedDeadlineMs = finalizeDeadlineMs,
         )
 
         fun logStepSkip(stage: String, decision: FinalizeDestroyPolicy.Decision) {
@@ -6052,9 +6257,16 @@ class YuyVpnService : VpnService(), EngineHost {
                 serviceLog(ServiceState.LEVEL_ERROR, guard.budgetExhaustedMessage("guardTakeover"))
                 false
             } else {
-                runCatching {
-                    GuardVpnService.startAndWaitBounded(applicationContext, timeoutMs = takeoverBudget)
-                }.getOrDefault(false)
+                // 1.0.16 收尾轮：启动前/后都在锁内复检 finalizer 所属会话；启动后才发现被取代则立即停守卫回滚。
+                guardTakeoverGate.takeover(
+                    expectedGeneration = finalizeGeneration,
+                    expectedAcceptSeq = finalizeAcceptSeq,
+                    startGuard = {
+                        GuardVpnService.startAndWaitBounded(applicationContext, timeoutMs = takeoverBudget)
+                    },
+                    rollbackGuard = { rollbackGuardTakeover(finalizeGeneration, finalizeAcceptSeq) },
+                    log = { level, logMessage -> serviceLog(level, logMessage) },
+                ) == GuardTakeoverGate.Outcome.CONFIRMED
             }
             serviceLog(
                 if (guardReady) ServiceState.LEVEL_WARN else ServiceState.LEVEL_ERROR,
@@ -6240,7 +6452,19 @@ class YuyVpnService : VpnService(), EngineHost {
         }
     }
 
+    /** 1.0.16 第十三轮：销毁收尾预算已耗尽时，引擎 host 迟到的 closeTun 也不得执行。 */
+    private fun destroyBudgetExhausted(): Boolean =
+        serviceDestroying &&
+            !ServiceDestroyPolicy.hasBudgetLeft(finalizeBudgetDeadlineMs, SystemClock.elapsedRealtime())
+
     override fun closeTun() {
+        if (destroyBudgetExhausted()) {
+            serviceLog(
+                ServiceState.LEVEL_ERROR,
+                FinalizeDestroyPolicy.budgetExhaustedMessage("engineHost.closeTun"),
+            )
+            return
+        }
         if (deferTunCloseForFailure) {
             serviceLog(ServiceState.LEVEL_WARN, "closeTun deferred: engine start failure handoff to guard VPN")
             return
@@ -6261,6 +6485,13 @@ class YuyVpnService : VpnService(), EngineHost {
     private fun closeTunForEngine(engine: Any): Boolean {
         synchronized(tunLock) {
             if (currentEngine !== engine) return false
+            if (destroyBudgetExhausted()) {
+                serviceLog(
+                    ServiceState.LEVEL_ERROR,
+                    FinalizeDestroyPolicy.budgetExhaustedMessage("engineHost.closeTun"),
+                )
+                return false
+            }
             if (deferTunCloseForFailure) {
                 serviceLog(ServiceState.LEVEL_WARN, "closeTun deferred: engine start failure handoff to guard VPN")
                 return false

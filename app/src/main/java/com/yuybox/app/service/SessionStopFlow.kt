@@ -137,6 +137,19 @@ class SessionStopFlow(
         } else {
             (budgetDeadlineMs - nowMs()).coerceAtLeast(0L)
         }
+        fun budgetExhausted(): Boolean = hasBudget && remainingBudgetMs() <= 0L
+        fun logBudgetExhausted(stage: String) {
+            effects.log(
+                ServiceState.LEVEL_ERROR,
+                FinalizeDestroyPolicy.budgetExhaustedMessage("stopFlow.$stage"),
+            )
+        }
+        // 1.0.16 第十三轮追加审计：预算在进入 stopFlow 前就已耗尽时，连 beginStop 状态写入、
+        // 代次推进与 stopInProgress/stopping 标记都不得执行（保留收尾入口，由外层按未确认处理）。
+        if (budgetExhausted()) {
+            logBudgetExhausted("entry")
+            return StopFlowOutcome(handled = false, engineStopOk = false, guardConfirmed = false, retryRequired = true)
+        }
         if (effects.isStopping() && !stopSelf) {
             return StopFlowOutcome(handled = false, engineStopOk = true, guardConfirmed = true, retryRequired = false)
         }
@@ -185,13 +198,19 @@ class SessionStopFlow(
                 EngineStopBoundPolicy.cleanupTimeoutMessage("stopFlow"),
             )
         }
-        if (engineStopOk) {
-            effects.commitStopped()
+        // 1.0.16 第十三轮追加审计：内层终态写入同样受预算约束——cleanup 超时/异常后预算已耗尽时，
+        // commitStopped/commitEngineStopFailed/stopForeground 一律不得执行（不写假状态、不掩盖未确认）。
+        if (budgetExhausted()) {
+            logBudgetExhausted("commit")
         } else {
-            // 引擎 stop 异常/未能确认：绝不能写成 STOPPED（引擎在跑而 UI 显示已停止 = 假状态）。
-            effects.commitEngineStopFailed()
+            if (engineStopOk) {
+                effects.commitStopped()
+            } else {
+                // 引擎 stop 异常/未能确认：绝不能写成 STOPPED（引擎在跑而 UI 显示已停止 = 假状态）。
+                effects.commitEngineStopFailed()
+            }
+            effects.stopForeground()
         }
-        effects.stopForeground()
         // 26 + 第四轮：只有用户停止才允许停守卫；并发停止任一携带用户意图都算（marker 仍在也算）。
         val effectiveUserStop = StopIntentPolicy.effectiveUserStop(userStop, effects.hasUserStopMarker())
         var guardConfirmed = true
@@ -213,7 +232,12 @@ class SessionStopFlow(
                     GuardRestorePolicy.UserStopUiOutcome.GUARD_STILL_PRESENT
                 guardConfirmed = evidence.stopConfirmed && !stillPresent
                 if (!evidence.stopConfirmed || stillPresent) {
-                    effects.commitGuardStillBlocking(evidence)
+                    // 1.0.16 第十三轮：守卫停止确认也可能耗尽预算——耗尽后不得再写 FAILED/error。
+                    if (budgetExhausted()) {
+                        logBudgetExhausted("commitGuardStillBlocking")
+                    } else {
+                        effects.commitGuardStillBlocking(evidence)
+                    }
                 }
             }
         }
@@ -224,29 +248,45 @@ class SessionStopFlow(
                 ServiceState.LEVEL_WARN,
                 StopFlowRetryPolicy.retryMessage(engineStopOk, guardConfirmed),
             )
-            when {
-                !StopFlowRetryPolicy.canScheduleAutoRetry(retryAttempt) -> {
-                    effects.log(
-                        ServiceState.LEVEL_ERROR,
-                        StopFlowRetryPolicy.retryExhaustedMessage("stopFlow", retryAttempt),
-                    )
+            if (budgetExhausted()) {
+                // 1.0.16 第十三轮：预算耗尽后不得再调度后台重试（否则会在预算之外继续产生副作用）。
+                logBudgetExhausted("scheduleStopRetry")
+            } else {
+                when {
+                    !StopFlowRetryPolicy.canScheduleAutoRetry(retryAttempt) -> {
+                        effects.log(
+                            ServiceState.LEVEL_ERROR,
+                            StopFlowRetryPolicy.retryExhaustedMessage("stopFlow", retryAttempt),
+                        )
+                    }
+                    autoScheduleRetry -> {
+                        val nextAttempt = retryAttempt + 1
+                        val scheduled = effects.scheduleStopRetry(token, userStop, stopStartId, nextAttempt)
+                        effects.log(
+                            if (scheduled) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN,
+                            StopFlowRetryPolicy.retryScheduledMessage("stopFlow", token, nextAttempt, scheduled),
+                        )
+                    }
+                    // else：自动重试驱动器自己负责下一次尝试（不在这里重复调度，避免并发重复重试）。
                 }
-                autoScheduleRetry -> {
-                    val nextAttempt = retryAttempt + 1
-                    val scheduled = effects.scheduleStopRetry(token, userStop, stopStartId, nextAttempt)
-                    effects.log(
-                        if (scheduled) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN,
-                        StopFlowRetryPolicy.retryScheduledMessage("stopFlow", token, nextAttempt, scheduled),
-                    )
-                }
-                // else：自动重试驱动器自己负责下一次尝试（不在这里重复调度，避免并发重复重试）。
             }
         }
         // 只清自己代次的 stop 标记：期间若有更新停止/启动推进了 generation，保留 stopInProgress 给新请求。
         if (StopIntentPolicy.clearsStopInProgress(token, generation.current())) {
-            effects.setStopInProgress(false)
+            // 1.0.16 第十三轮：预算耗尽后内层标记写入同样不得执行（保留收尾入口给外层/下次断开）。
+            if (budgetExhausted()) {
+                logBudgetExhausted("clearStopInProgress")
+            } else {
+                effects.setStopInProgress(false)
+            }
         }
-        if (stopSelf) effects.stopSelf(stopStartId)
+        if (stopSelf) {
+            if (budgetExhausted()) {
+                logBudgetExhausted("stopSelf")
+            } else {
+                effects.stopSelf(stopStartId)
+            }
+        }
         effects.log(
             ServiceState.LEVEL_INFO,
             "stop finished: generation=$token userStop=$userStop effectiveUserStop=$effectiveUserStop " +

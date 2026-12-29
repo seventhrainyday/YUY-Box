@@ -15,16 +15,22 @@ import org.junit.Test
  * 停守卫必须带原因/generation 并校验新 TUN 或用户主动停止；marker 写失败进入明确 blocked 状态。
  */
 class GuardRestorePolicyTest {
+    private val now = 1_000_000L
+
+    private fun token(nonce: String = "a1b2c3d4", issuedAt: Long = now): String =
+        RestoreHandoffPolicy.newRestoreTokenWithNonce(issuedAt, nonce)
+
     private fun request(enabled: Boolean, target: String?, generation: String?): String =
         RestoreHandoffPolicy.encodeRestoreRequest(enabled, target, generation)
 
     @Test
     fun watchdogRetriesOnlyWhenRequestEnabledGenerationAndTargetAllMatch() {
         val gate = GuardRestorePolicy.watchdogGate(
-            restoreRequestText = request(true, "xray", "gen-1"),
-            trampolineGeneration = "gen-1",
+            restoreRequestText = request(true, "xray", token()),
+            trampolineGeneration = token(),
             activeEngineWire = "xray",
             userStopMarker = false,
+            nowMs = now,
         )
         assertEquals(WatchdogGate.ALLOW_RETRY, gate)
     }
@@ -33,23 +39,47 @@ class GuardRestorePolicyTest {
     fun watchdogSkipsOnUserStopDisabledStaleGenerationOrTargetMismatch() {
         assertEquals(
             WatchdogGate.SKIP_USER_STOP,
-            GuardRestorePolicy.watchdogGate(request(true, "xray", "gen-1"), "gen-1", "xray", userStopMarker = true),
+            GuardRestorePolicy.watchdogGate(
+                request(true, "xray", token()),
+                token(),
+                "xray",
+                userStopMarker = true,
+                nowMs = now,
+            ),
         )
         assertEquals(
             WatchdogGate.SKIP_DISABLED,
-            GuardRestorePolicy.watchdogGate(request(false, "xray", "gen-1"), "gen-1", "xray", userStopMarker = false),
+            GuardRestorePolicy.watchdogGate(
+                request(false, "xray", token()),
+                token(),
+                "xray",
+                userStopMarker = false,
+                nowMs = now,
+            ),
         )
         assertEquals(
             WatchdogGate.SKIP_NO_REQUEST,
-            GuardRestorePolicy.watchdogGate(null, "gen-1", "xray", userStopMarker = false),
+            GuardRestorePolicy.watchdogGate(null, token(), "xray", userStopMarker = false, nowMs = now),
         )
         assertEquals(
             WatchdogGate.SKIP_GENERATION_MISMATCH,
-            GuardRestorePolicy.watchdogGate(request(true, "xray", "gen-1"), "gen-2", "xray", userStopMarker = false),
+            GuardRestorePolicy.watchdogGate(
+                request(true, "xray", token()),
+                token("f9e8d7c6"),
+                "xray",
+                userStopMarker = false,
+                nowMs = now,
+            ),
         )
         assertEquals(
             WatchdogGate.SKIP_TARGET_MISMATCH,
-            GuardRestorePolicy.watchdogGate(request(true, "mihomo", "gen-1"), "gen-1", "xray", userStopMarker = false),
+            GuardRestorePolicy.watchdogGate(
+                request(true, "mihomo", token()),
+                token(),
+                "xray",
+                userStopMarker = false,
+                nowMs = now,
+            ),
         )
     }
 
@@ -59,7 +89,86 @@ class GuardRestorePolicyTest {
         assertEquals(
             "第十二轮：看门狗 generation 必须真实匹配，空令牌不再放行",
             WatchdogGate.SKIP_GENERATION_MISMATCH,
-            GuardRestorePolicy.watchdogGate(legacy, "gen-9", "xray", userStopMarker = false),
+            GuardRestorePolicy.watchdogGate(legacy, token("f9e8d7c6"), "xray", userStopMarker = false, nowMs = now),
+        )
+    }
+
+    // ===== 1.0.16 第十三轮：终局不重发 / 过期令牌不重发 =====
+
+    @Test
+    fun watchdogRefusesResendWhenRestoreStatusAlreadyTerminal() {
+        val current = token()
+        assertEquals(
+            "restore-status 已 started：不得再重发 ACTION_START",
+            WatchdogGate.SKIP_TERMINAL,
+            GuardRestorePolicy.watchdogGate(
+                request(true, "xray", current),
+                current,
+                "xray",
+                userStopMarker = false,
+                restoreStatus = RestoreHandoffPolicy.STATUS_STARTED,
+                nowMs = now,
+            ),
+        )
+        assertEquals(
+            "restore-status 已 failed：不得再重发 ACTION_START",
+            WatchdogGate.SKIP_TERMINAL,
+            GuardRestorePolicy.watchdogGate(
+                request(true, "xray", current),
+                current,
+                "xray",
+                userStopMarker = false,
+                restoreStatus = RestoreHandoffPolicy.failedStatus("timeout"),
+                nowMs = now,
+            ),
+        )
+        assertEquals(
+            "非终局（starting）仍允许看门狗重试",
+            WatchdogGate.ALLOW_RETRY,
+            GuardRestorePolicy.watchdogGate(
+                request(true, "xray", current),
+                current,
+                "xray",
+                userStopMarker = false,
+                restoreStatus = RestoreHandoffPolicy.STATUS_STARTING,
+                nowMs = now,
+            ),
+        )
+        assertEquals(
+            "终局 gate 不再重排，保持阻断",
+            GuardRestorePolicy.WatchdogGateAction.GIVE_UP_KEEP_BLOCKING,
+            GuardRestorePolicy.watchdogGateAction(WatchdogGate.SKIP_TERMINAL, 1),
+        )
+    }
+
+    @Test
+    fun watchdogRejectsExpiredOrForgedToken() {
+        val current = token()
+        assertEquals(
+            "过期 token 不得再重发",
+            WatchdogGate.SKIP_EXPIRED_TOKEN,
+            GuardRestorePolicy.watchdogGate(
+                request(true, "xray", current),
+                current,
+                "xray",
+                userStopMarker = false,
+                nowMs = now + RestoreHandoffPolicy.RESTORE_TOKEN_TTL_MS + 1L,
+            ),
+        )
+        assertEquals(
+            "旧版无随机/时效令牌不得重发",
+            WatchdogGate.SKIP_EXPIRED_TOKEN,
+            GuardRestorePolicy.watchdogGate(
+                request(true, "xray", "gen-1"),
+                "gen-1",
+                "xray",
+                userStopMarker = false,
+                nowMs = now,
+            ),
+        )
+        assertEquals(
+            GuardRestorePolicy.WatchdogGateAction.GIVE_UP_KEEP_BLOCKING,
+            GuardRestorePolicy.watchdogGateAction(WatchdogGate.SKIP_EXPIRED_TOKEN, 1),
         )
     }
 

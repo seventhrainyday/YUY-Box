@@ -98,25 +98,28 @@ class RestoreHandoffPolicyTest {
 
     @Test
     fun reusedTrampolineWithStaleGenerationIsRejected() {
+        val now = 1_000_000L
+        val token = RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "a1b2c3d4")
+        val other = RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "f9e8d7c6")
         assertTrue(
-            "同一轮重启的跳板令牌一致才允许继续",
-            RestoreHandoffPolicy.trampolineGenerationMatches("1000-42", "1000-42"),
+            "同一轮重启的跳板令牌一致且未过期才允许继续",
+            RestoreHandoffPolicy.trampolineGenerationMatches(token, token, now),
         )
         assertFalse(
             "系统复用的旧跳板实例读到新令牌必须退出，不得再发 ACTION_START/拉 UI",
-            RestoreHandoffPolicy.trampolineGenerationMatches("2000-42", "1000-42"),
+            RestoreHandoffPolicy.trampolineGenerationMatches(other, token, now),
         )
         assertFalse(
             "第十二轮：旧版 Intent 无令牌不再放行（令牌必须真实匹配）",
-            RestoreHandoffPolicy.trampolineGenerationMatches("1000-42", null),
+            RestoreHandoffPolicy.trampolineGenerationMatches(token, null, now),
         )
         assertFalse(
             "第十二轮：磁盘无记录不再放行（fail-closed）",
-            RestoreHandoffPolicy.trampolineGenerationMatches(null, "1000-42"),
+            RestoreHandoffPolicy.trampolineGenerationMatches(null, token, now),
         )
         assertFalse(
             "第十二轮：空令牌/空文件不再放行",
-            RestoreHandoffPolicy.trampolineGenerationMatches("", ""),
+            RestoreHandoffPolicy.trampolineGenerationMatches("", "", now),
         )
     }
 
@@ -387,24 +390,36 @@ class RestoreHandoffPolicyTest {
 
     @Test
     fun restartTokenMustBePresentAndMatchTrampolineAndRequestGeneration() {
+        val now = 1_000_000L
+        val token = RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "a1b2c3d4")
+        val other = RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "f9e8d7c6")
         assertTrue(
-            RestoreHandoffPolicy.restoreRestartTokenMatches("1000-42", "1000-42", "1000-42"),
+            RestoreHandoffPolicy.restoreRestartTokenMatches(token, token, token, now),
         )
         assertFalse(
             "空 incoming 令牌不得放行",
-            RestoreHandoffPolicy.restoreRestartTokenMatches("1000-42", "1000-42", null),
+            RestoreHandoffPolicy.restoreRestartTokenMatches(token, token, null, now),
         )
         assertFalse(
             "旧令牌不得放行",
-            RestoreHandoffPolicy.restoreRestartTokenMatches("2000-42", "2000-42", "1000-42"),
+            RestoreHandoffPolicy.restoreRestartTokenMatches(other, other, token, now),
         )
         assertFalse(
             "restore-request 与跳板 generation 不一致不得放行",
-            RestoreHandoffPolicy.restoreRestartTokenMatches("2000-42", "1000-42", "1000-42"),
+            RestoreHandoffPolicy.restoreRestartTokenMatches(other, token, token, now),
         )
         assertFalse(
             "磁盘令牌缺失不得放行",
-            RestoreHandoffPolicy.restoreRestartTokenMatches(null, null, "1000-42"),
+            RestoreHandoffPolicy.restoreRestartTokenMatches(null, null, token, now),
+        )
+        assertFalse(
+            "第十三轮：过期令牌不得放行",
+            RestoreHandoffPolicy.restoreRestartTokenMatches(
+                token,
+                token,
+                token,
+                now + RestoreHandoffPolicy.RESTORE_TOKEN_TTL_MS + 1L,
+            ),
         )
     }
 
@@ -422,5 +437,142 @@ class RestoreHandoffPolicyTest {
             "未写终局时 restore START 可重派",
             RestoreSignalPolicy.shouldRedispatchAfterTerminal(startRestore = true, terminalWritten = false),
         )
+    }
+
+    // ===== 1.0.16 第十三轮：restore token 随机+TTL / 跳板 TTL 终局 / abort 收尾顺序 =====
+
+    @Test
+    fun restoreTokenCarriesRandomNonceAndRejectsExpiredOrForgedTokens() {
+        val now = 1_000_000L
+        val first = RestoreHandoffPolicy.newRestoreToken(now)
+        val second = RestoreHandoffPolicy.newRestoreToken(now)
+        assertTrue("同一毫秒生成的两个令牌必须带不同随机部分", first != second)
+        val parsed = RestoreHandoffPolicy.parseRestoreToken(first)
+        assertNotNull(parsed)
+        assertEquals(now, parsed!!.issuedAtMs)
+        assertEquals(now + RestoreHandoffPolicy.RESTORE_TOKEN_TTL_MS, parsed.expiresAtMs)
+        assertTrue(parsed.nonce.matches(Regex("^[0-9a-f]{32}$")))
+
+        assertTrue(RestoreHandoffPolicy.isRestoreTokenValid(first, now))
+        assertTrue(
+            "到期时刻本身仍有效",
+            RestoreHandoffPolicy.isRestoreTokenValid(first, now + RestoreHandoffPolicy.RESTORE_TOKEN_TTL_MS),
+        )
+        assertFalse(
+            "过期令牌不得被接受",
+            RestoreHandoffPolicy.isRestoreTokenValid(first, now + RestoreHandoffPolicy.RESTORE_TOKEN_TTL_MS + 1L),
+        )
+        assertTrue(
+            RestoreHandoffPolicy.isRestoreTokenExpired(first, now + RestoreHandoffPolicy.RESTORE_TOKEN_TTL_MS + 1L),
+        )
+        assertFalse(
+            "旧版无随机/无时效令牌不得被接受",
+            RestoreHandoffPolicy.isRestoreTokenValid("1000-42", now),
+        )
+        assertFalse(
+            "随机部分非十六进制不得被接受",
+            RestoreHandoffPolicy.isRestoreTokenValid("v2:$now:${now + 1000L}:xyz", now),
+        )
+        assertFalse(
+            "随机部分不足 8 位不得被接受",
+            RestoreHandoffPolicy.isRestoreTokenValid(
+                "v2:$now:${now + 1000L}:abcd1234".dropLast(4),
+                now,
+            ),
+        )
+        assertFalse(
+            "伪造超长寿命（expiresAt 超出 TTL）不得被接受",
+            RestoreHandoffPolicy.isRestoreTokenValid(
+                "v2:$now:${now + RestoreHandoffPolicy.RESTORE_TOKEN_TTL_MS + 1L}:a1b2c3d4",
+                now,
+            ),
+        )
+        assertFalse(
+            "issuedAt 在未来的令牌不得被接受",
+            RestoreHandoffPolicy.isRestoreTokenValid(first, now - 1L),
+        )
+    }
+
+    @Test
+    fun trampolineTtlTimeoutWritesFailedTerminalOnlyWhenNoTerminal() {
+        assertNull(
+            "已有 started 终局时 TTL 不得覆盖",
+            RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(
+                RestoreHandoffPolicy.STATUS_STARTED,
+                "trampoline-ack-timeout",
+            ),
+        )
+        assertNull(
+            "已有 failed 终局时 TTL 不得覆盖",
+            RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(
+                RestoreHandoffPolicy.failedStatus("service-start-failed"),
+                "trampoline-start-timeout",
+            ),
+        )
+        val ackTimeout = RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(
+            RestoreHandoffPolicy.STATUS_REQUESTED,
+            "trampoline-ack-timeout",
+        )
+        assertNotNull(ackTimeout)
+        assertTrue(RestoreHandoffPolicy.isFailedStatus(ackTimeout))
+        assertTrue(ackTimeout!!.contains("trampoline-ack-timeout"))
+        assertTrue(RestoreHandoffPolicy.isTerminalStatus(ackTimeout))
+        val startTimeout = RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(null, "trampoline-start-timeout")
+        assertNotNull(startTimeout)
+        assertTrue(startTimeout!!.contains("trampoline-start-timeout"))
+        assertTrue(RestoreHandoffPolicy.isFailedStatus(startTimeout))
+        assertNotNull(
+            "无状态/starting 超时也必须写 failed 终局",
+            RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(
+                RestoreHandoffPolicy.STATUS_STARTING,
+                "trampoline-ack-timeout",
+            ),
+        )
+    }
+
+    @Test
+    fun abortWritesTerminalBeforeClearingFlagsAndNeverClobbersNewerRound() {
+        val steps = RestoreHandoffPolicy.abortCleanupSteps(
+            roundOwnsGeneration = true,
+            terminalAlreadyWritten = false,
+        )
+        assertEquals(
+            listOf(
+                RestoreHandoffPolicy.AbortCleanupStep.WRITE_TERMINAL,
+                RestoreHandoffPolicy.AbortCleanupStep.CLEAR_RESTORE_REQUEST,
+                RestoreHandoffPolicy.AbortCleanupStep.INVALIDATE_GENERATION,
+            ),
+            steps,
+        )
+        assertTrue(
+            "终局必须先于清 restore-request/失效 generation 写入",
+            steps.indexOf(RestoreHandoffPolicy.AbortCleanupStep.WRITE_TERMINAL) <
+                steps.indexOf(RestoreHandoffPolicy.AbortCleanupStep.CLEAR_RESTORE_REQUEST),
+        )
+        assertEquals(
+            "已有终局时只清标志，不覆盖终局",
+            listOf(
+                RestoreHandoffPolicy.AbortCleanupStep.CLEAR_RESTORE_REQUEST,
+                RestoreHandoffPolicy.AbortCleanupStep.INVALIDATE_GENERATION,
+            ),
+            RestoreHandoffPolicy.abortCleanupSteps(
+                roundOwnsGeneration = true,
+                terminalAlreadyWritten = true,
+            ),
+        )
+        assertTrue(
+            "旧轮次 abort 不得动新轮次的终局/恢复请求/generation",
+            RestoreHandoffPolicy.abortCleanupSteps(
+                roundOwnsGeneration = false,
+                terminalAlreadyWritten = false,
+            ).isEmpty(),
+        )
+        val now = 1_000_000L
+        val current = RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "a1b2c3d4")
+        val newer = RestoreHandoffPolicy.newRestoreTokenWithNonce(now, "f9e8d7c6")
+        assertTrue(RestoreHandoffPolicy.abortOwnsGeneration(current, current))
+        assertFalse(RestoreHandoffPolicy.abortOwnsGeneration(current, newer))
+        assertTrue("尚未创建 token 的轮次在磁盘为空时拥有", RestoreHandoffPolicy.abortOwnsGeneration(null, null))
+        assertFalse(RestoreHandoffPolicy.abortOwnsGeneration(null, current))
     }
 }

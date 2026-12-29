@@ -134,11 +134,16 @@ class GuardVpnService : VpnService() {
         }
         // 26：看门狗重试自动恢复前校验 restore-request/generation/target/用户停止标记；
         // 不满足（已被 abort、用户已停止、目标不一致）只保持阻断并通知，绝不自动恢复。
+        // 1.0.16 第十三轮：重发 ACTION_START 前必须查 restore-status 是否已有终局（started/failed），
+        // 已终局则不再重发，避免覆盖真终局/重复启动引擎。
+        val restoreStatus = ProcessRestart.readRestoreStatus(this)
         val gate = GuardRestorePolicy.watchdogGate(
             restoreRequestText = ProcessRestart.readRestoreRequestText(this),
             trampolineGeneration = ProcessRestart.readTrampolineGeneration(this),
             activeEngineWire = activeEngineWire(),
             userStopMarker = ProcessRestart.hasUserStopMarker(this),
+            restoreStatus = restoreStatus,
+            nowMs = System.currentTimeMillis(),
         )
         if (gate == GuardRestorePolicy.WatchdogGate.SKIP_USER_STOP) {
             PersistentLog.append(
@@ -146,6 +151,14 @@ class GuardVpnService : VpnService() {
                 "[guard] watchdog gate=skip_user_stop; shutting down guard TUN (user stopped, no blackhole)",
             )
             shutdown()
+            return
+        }
+        if (gate == GuardRestorePolicy.WatchdogGate.SKIP_TERMINAL) {
+            PersistentLog.append(
+                "INFO",
+                "[guard] watchdog gate=skip_terminal restoreStatus=$restoreStatus; " +
+                    "restore already terminal, not resending ACTION_START (TUN kept blocking)",
+            )
             return
         }
         if (gate != GuardRestorePolicy.WatchdogGate.ALLOW_RETRY) {
@@ -208,6 +221,15 @@ class GuardVpnService : VpnService() {
 
     /** 自动恢复：向 YuyVpnService 重发 ACTION_START（与跳板恢复同一入口，服务侧按 hash 幂等）。 */
     private fun requestEngineRestore(): Boolean {
+        // 1.0.16 第十三轮：发送前再查一次 restore-status，已有终局（started/failed）时绝不重发。
+        val restoreStatus = ProcessRestart.readRestoreStatus(this)
+        if (com.yuybox.app.system.RestoreHandoffPolicy.isTerminalStatus(restoreStatus)) {
+            PersistentLog.append(
+                "INFO",
+                "[guard] watchdog restore skipped: restore-status already terminal ($restoreStatus)",
+            )
+            return false
+        }
         // 1.0.16 第十一轮追加审计：看门狗重试必须带本轮 restore 请求的 target/generation，
         // 不能退化成无目标/无令牌的自动恢复（与跳板同一语义）。
         val request = com.yuybox.app.system.RestoreHandoffPolicy.decodeRestoreRequest(

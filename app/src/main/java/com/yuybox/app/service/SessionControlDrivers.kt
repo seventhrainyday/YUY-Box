@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
  * - [StopTimeoutFinalizer]：停止超时/队列拒绝的统一收尾（代次 + acceptSeq 复检、同会话不吞、清 flags、
  *   写 FAILED/error、StopRequested 的 null 代次在锁内推进）；
  * - [DelayedStopCleanupDriver]：停止超时后的延迟清理（延迟/等锁/重试/跳过/耗尽/真正执行 stopFlow）。
+ * - [GuardTakeoverGate]：守卫接管原子门（启动前/后锁内复检会话归属，启动后被取代则回滚停守卫）。
  *
  * 其余第十一轮生产策略（acceptSeq 盖戳原子提交 [ControlCommandStampGate]、Stop 执行 acceptSeq 复检
  * [StopRequestPolicy.staleAcceptSeqReason]、onDestroy finalizer 代次守卫/预算硬上限
@@ -405,4 +406,81 @@ internal class DelayedStopCleanupDriver(
 
     private enum class SkipReason { STALE, HEALTHY }
     private enum class RoundOutcome { RUN, SKIPPED, NO_RESIDUAL, EXHAUSTED }
+}
+
+/**
+ * 1.0.16 收尾轮：守卫接管原子门。
+ *
+ * 旧实现在锁内复检会话仍当前后释放锁、再启动守卫；「复检 → 启动」之间新会话被接受
+ * （同代次 acceptSeq 前进）或新停止（generation 前进）时，守卫会被误建立并黑洞新会话。
+ * 现在：
+ * 1) 启动前在锁内复检 (generation, acceptSeq)，已被取代 → 不启动；
+ * 2) 启动后在锁内再次复检，发现已被取代 → 立即调用 [rollbackGuard] 停守卫回滚；
+ * 3) 只有启动确认且复检仍当前才返回 [Outcome.CONFIRMED]。
+ *
+ * 启动/回滚本身可能阻塞（等待守卫 TUN 建立/停止确认），因此不在锁内执行；锁只保护两次
+ * 会话归属复检与共享状态（generation/acceptSeq）的原子读取。
+ */
+internal class GuardTakeoverGate(
+    private val lock: Any,
+    private val currentGeneration: () -> Long,
+    private val currentAcceptSeq: () -> Long,
+) {
+    enum class Outcome {
+        /** 启动前复检发现会话已被取代：未启动守卫。 */
+        SKIPPED_STALE,
+        /** 启动确认且启动后复检会话仍当前。 */
+        CONFIRMED,
+        /** 启动未确认（会话仍当前）：不得当作接管成功。 */
+        NOT_CONFIRMED,
+        /** 启动后复检发现会话已被取代：已停守卫回滚（或按策略保留守卫防直连）。 */
+        ROLLED_BACK,
+    }
+
+    fun takeover(
+        expectedGeneration: Long,
+        expectedAcceptSeq: Long,
+        startGuard: () -> Boolean,
+        rollbackGuard: () -> Boolean,
+        log: (Int, String) -> Unit = { _, _ -> },
+    ): Outcome {
+        val allowed = synchronized(lock) {
+            GuardTakeoverPolicy.isSessionCurrent(
+                expectedGeneration = expectedGeneration,
+                currentGeneration = currentGeneration(),
+                expectedAcceptSeq = expectedAcceptSeq,
+                currentAcceptSeq = currentAcceptSeq(),
+            )
+        }
+        if (!allowed) {
+            log(
+                ServiceState.LEVEL_WARN,
+                "guard takeover skipped before start: session superseded " +
+                    "(expectedGeneration=$expectedGeneration currentGeneration=${currentGeneration()}, " +
+                    "expectedAcceptSeq=$expectedAcceptSeq currentAcceptSeq=${currentAcceptSeq()})",
+            )
+            return Outcome.SKIPPED_STALE
+        }
+        val confirmed = runCatching { startGuard() }.getOrDefault(false)
+        // 启动后在锁内复检：期间新会话被接受/新停止推进代次 → 立即停守卫回滚，绝不黑洞新会话。
+        val stillCurrent = synchronized(lock) {
+            GuardTakeoverPolicy.isSessionCurrent(
+                expectedGeneration = expectedGeneration,
+                currentGeneration = currentGeneration(),
+                expectedAcceptSeq = expectedAcceptSeq,
+                currentAcceptSeq = currentAcceptSeq(),
+            )
+        }
+        if (!stillCurrent) {
+            val rolledBack = runCatching { rollbackGuard() }.getOrDefault(false)
+            log(
+                ServiceState.LEVEL_WARN,
+                "guard takeover superseded after start: rolledBack=$rolledBack confirmed=$confirmed " +
+                    "(expectedGeneration=$expectedGeneration currentGeneration=${currentGeneration()}, " +
+                    "expectedAcceptSeq=$expectedAcceptSeq currentAcceptSeq=${currentAcceptSeq()})",
+            )
+            return Outcome.ROLLED_BACK
+        }
+        return if (confirmed) Outcome.CONFIRMED else Outcome.NOT_CONFIRMED
+    }
 }

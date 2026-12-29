@@ -491,6 +491,41 @@ object GuardTakeoverPolicy {
 
     fun takeoverConfirmed(known: Boolean, blocking: Boolean): Boolean = known && blocking
 
+    /**
+     * 1.0.16 收尾轮：守卫接管归属判定。代次或 acceptSeq 任一前进（新停止/新会话被接受）
+     * 即视为已被取代；acceptSeq < 0 表示未捕获，只按代次判定。
+     */
+    fun isSessionCurrent(
+        expectedGeneration: Long,
+        currentGeneration: Long,
+        expectedAcceptSeq: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = expectedGeneration == currentGeneration &&
+        (expectedAcceptSeq < 0L || expectedAcceptSeq == currentAcceptSeq)
+
+    /** 1.0.16 收尾轮：守卫接管启动后复检发现被取代时的回滚动作。 */
+    enum class TakeoverRollbackAction {
+        /** 用户停止/新停止（代次前进或 user-stop marker）：直接停守卫，不重写 user-stop marker。 */
+        STOP_GUARD,
+        /** 同代次新会话被接受：按 stopAfterSessionEstablished 的 generation+TUN 策略停守卫。 */
+        STOP_AFTER_SESSION_ESTABLISHED,
+        /** 会话仍当前：不停守卫。 */
+        KEEP_GUARD,
+    }
+
+    fun rollbackAction(
+        expectedGeneration: Long,
+        currentGeneration: Long,
+        expectedAcceptSeq: Long,
+        currentAcceptSeq: Long,
+        userStopMarker: Boolean,
+    ): TakeoverRollbackAction = when {
+        userStopMarker || currentGeneration != expectedGeneration -> TakeoverRollbackAction.STOP_GUARD
+        expectedAcceptSeq >= 0L && expectedAcceptSeq != currentAcceptSeq ->
+            TakeoverRollbackAction.STOP_AFTER_SESSION_ESTABLISHED
+        else -> TakeoverRollbackAction.KEEP_GUARD
+    }
+
     fun message(confirmed: Boolean, probe: GuardProbe, timeoutMs: Long = CONFIRM_TIMEOUT_MS): String =
         if (confirmed) {
             "守卫 VPN 接管已确认：TUN 实测建立（blocking=true）"
@@ -797,6 +832,17 @@ object ServiceDestroyPolicy {
     fun remainingBudgetMs(deadlineMs: Long, nowMs: Long): Long =
         (deadlineMs - nowMs).coerceAtLeast(0L)
 
+    /**
+     * 1.0.16 第十三轮追加审计：把「本次可用预算」换算成绝对 deadline。
+     * Long.MAX_VALUE / 2 以上视为无额外限制（旧行为），返回 Long.MAX_VALUE 表示不截断。
+     */
+    fun budgetDeadlineMs(budgetMs: Long, nowMs: Long): Long =
+        if (budgetMs >= Long.MAX_VALUE / 2) Long.MAX_VALUE else nowMs + budgetMs.coerceAtLeast(0L)
+
+    /** 1.0.16 第十三轮：deadline 是否仍有预算（Long.MAX_VALUE 表示无限制）。 */
+    fun hasBudgetLeft(deadlineMs: Long, nowMs: Long): Boolean =
+        deadlineMs == Long.MAX_VALUE || deadlineMs > nowMs
+
     /** 主线程预算已耗尽：必须转异步收尾，不能再 join/runBlocking。 */
     fun mustFinalizeAsync(remainingMs: Long): Boolean = remainingMs <= 0L
 
@@ -928,6 +974,52 @@ object FinalizeDestroyPolicy {
 }
 
 /**
+ * 1.0.16 第十三轮追加审计：预算耗尽后的内层副作用门禁。
+ *
+ * 外层步骤有预算门禁不代表内层安全：stopFlow 的 commitStopped/commitEngineStopFailed/
+ * commitGuardStillBlocking、cleanupSession/stopEngineInternal 的 closeTun 与状态写入、
+ * executeStopCommand 的 postError 回写、onDestroy finalizer 异常 catch 写 FAILED 都发生在
+ * 外层检查之后；预算在等待/清理期间耗尽时，这些内层副作用一律不得执行（保留收尾入口）。
+ */
+object InnerSideEffectBudgetPolicy {
+    /** 预算是否仍允许执行内层副作用（remaining <= 0 即耗尽）。 */
+    fun allows(remainingBudgetMs: Long): Boolean = remainingBudgetMs > 0L
+
+    /**
+     * 是否允许关闭 TUN：策略本身允许（引擎确认停止或守卫已接管阻断）且预算未耗尽。
+     * 预算耗尽时保留 TUN（fail-closed，不制造直连窗口）。
+     */
+    fun allowsCloseTun(remainingBudgetMs: Long, policyAllows: Boolean): Boolean =
+        allows(remainingBudgetMs) && policyAllows
+
+    /** executeStopCommand 回写 postError 的门禁：已处理 + 有文案 + 仍属当前会话 + 预算未耗尽。 */
+    fun shouldWritePostError(
+        handled: Boolean,
+        hasPostError: Boolean,
+        stillCurrent: Boolean,
+        remainingBudgetMs: Long,
+    ): Boolean = handled && hasPostError && stillCurrent && allows(remainingBudgetMs)
+
+    /**
+     * onDestroy finalizer 异常 catch 写 FAILED 的门禁：代次 + acceptSeq 仍属当前会话且预算未耗尽。
+     * 预算耗尽时只记日志，保留收尾入口，不得改写共享状态。
+     */
+    fun shouldWriteFailureOnException(
+        finalizeGeneration: Long,
+        currentGeneration: Long,
+        finalizeAcceptSeq: Long,
+        currentAcceptSeq: Long,
+        remainingBudgetMs: Long,
+    ): Boolean = FinalizeDestroyPolicy.decideStep(
+        finalizeGeneration = finalizeGeneration,
+        currentGeneration = currentGeneration,
+        finalizeAcceptSeq = finalizeAcceptSeq,
+        currentAcceptSeq = currentAcceptSeq,
+        remainingBudgetMs = remainingBudgetMs,
+    ) == FinalizeDestroyPolicy.Decision.PROCEED
+}
+
+/**
  * 1.0.16 第十一轮追加审计：finalizer 步骤守卫（生产 finalizeDestroy 与测试 fake 共用）。
  *
  * 捕获所属会话 (generation, acceptSeq) 与总预算 deadline；所有有副作用的步骤执行前调用
@@ -940,9 +1032,14 @@ class FinalizeDestroyGuard(
     private val currentAcceptSeq: () -> Long,
     private val nowMs: () -> Long,
     budgetMs: Long = ServiceDestroyPolicy.FINALIZE_BUDGET_MS,
+    /**
+     * 1.0.16 第十三轮：可由调用方传入共享 deadline（onDestroy 异常 catch 与 finalizeDestroy
+     * 共用同一硬上限）；null 表示按 [budgetMs] 从 nowMs() 起算。
+     */
+    sharedDeadlineMs: Long? = null,
 ) {
     val budgetMs: Long = budgetMs.coerceAtLeast(0L)
-    val deadlineMs: Long = nowMs() + this.budgetMs
+    val deadlineMs: Long = sharedDeadlineMs ?: (nowMs() + this.budgetMs)
 
     fun remainingBudgetMs(): Long = ServiceDestroyPolicy.remainingBudgetMs(deadlineMs, nowMs())
 

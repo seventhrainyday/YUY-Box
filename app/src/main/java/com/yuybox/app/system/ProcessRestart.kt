@@ -187,11 +187,13 @@ object ProcessRestart {
     fun recordUserStop(context: Context) {
         val app = context.applicationContext ?: context
         writeUserStopMarker(app)
+        // 1.0.16 第十三轮：先写 failed 终局，再清 restore-request enabled / 失效 generation，
+        // 顺序颠倒会让终局被后续清理覆盖或丢失。
+        writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"))
         val target = peekTargetEngine(app)
         val aborted = GuardRestorePolicy.abortedGeneration(readTrampolineGeneration(app))
         writeTrampolineGeneration(app, aborted)
         writeRestoreRequest(app, enabled = false, targetEngine = target, generation = aborted)
-        writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"))
         runCatching {
             app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit()
@@ -242,6 +244,12 @@ object ProcessRestart {
             runCatching { onFailure?.invoke("切内核重启已在进行中，已忽略重复请求") }
             return
         }
+        // 1.0.16 第十三轮：记录本轮入口时的 generation 归属；abort 只能写/清仍属于本轮的标志，
+        // 防止旧轮次 abort 覆盖新轮次的终局或恢复请求。
+        val roundGeneration = readTrampolineGeneration(app)
+        // 新一轮重启开始即置为 requested（非终局）：本轮 abort 才能写自己的 failed，
+        // 不会被上一轮遗留的 started 终局挡住；真正终局由跳板/服务/abort 写入。
+        writeRestoreStatus(app, RestoreHandoffPolicy.STATUS_REQUESTED)
         PersistentLog.append(
             "INFO",
             "[ENGINE] process restart requested for engine switch (wasConnected=$wasConnected, vpnMode=$vpnMode); old process will exit",
@@ -258,14 +266,14 @@ object ProcessRestart {
         }
         if (!wasConnected || !vpnMode) {
             markAutoConnect(app, wasConnected, targetEngine)
-            launchTrampolineAndKill(app, guardActive = false, onFailure = onFailure)
+            launchTrampolineAndKill(app, guardActive = false, onFailure = onFailure, roundGeneration = roundGeneration)
             return
         }
         // 守卫已经接管（含上一次失败留下的阻断）：不要再重启服务/删除 marker，直接走文件锁握手。
         if (GuardVpnService.isBlocking(app)) {
             PersistentLog.append("INFO", "[ENGINE] guard VPN already blocking; proceeding with process restart")
             markAutoConnect(app, true, targetEngine)
-            launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
+            launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
             return
         }
         val started = runCatching {
@@ -275,17 +283,41 @@ object ProcessRestart {
             )
         }
         if (started.isFailure) {
-            abortRestart(app, "无法启动防泄漏守卫 VPN：${started.exceptionOrNull()?.message}", guardActive = false, onFailure = onFailure)
+            abortRestart(
+                app,
+                "无法启动防泄漏守卫 VPN：${started.exceptionOrNull()?.message}",
+                guardActive = false,
+                onFailure = onFailure,
+                roundGeneration = roundGeneration,
+            )
             return
         }
-        waitGuardReady(app, attempt = 0, targetEngine = targetEngine, onFailure = onFailure)
+        waitGuardReady(
+            app,
+            attempt = 0,
+            targetEngine = targetEngine,
+            onFailure = onFailure,
+            roundGeneration = roundGeneration,
+        )
     }
 
-    private fun waitGuardReady(app: Context, attempt: Int, targetEngine: String?, onFailure: ((String) -> Unit)?) {
+    private fun waitGuardReady(
+        app: Context,
+        attempt: Int,
+        targetEngine: String?,
+        onFailure: ((String) -> Unit)?,
+        roundGeneration: String?,
+    ) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
             if (hasUserStopMarker(app)) {
-                abortRestart(app, "用户已停止代理，已取消切内核并保持（不复活连接）", guardActive = false, onFailure = onFailure)
+                abortRestart(
+                    app,
+                    "用户已停止代理，已取消切内核并保持（不复活连接）",
+                    guardActive = false,
+                    onFailure = onFailure,
+                    roundGeneration = roundGeneration,
+                )
                 return@postDelayed
             }
             // 必须做存活校验（marker + :guard 进程文件锁），不能只看 marker 文件：守卫进程死亡后
@@ -293,39 +325,82 @@ object ProcessRestart {
             if (GuardVpnService.isBlocking(app)) {
                 PersistentLog.append("INFO", "[ENGINE] guard VPN ready; proceeding with process restart")
                 markAutoConnect(app, true, targetEngine)
-                launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
+                launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
             } else if (attempt < GUARD_WAIT_ATTEMPTS) {
-                waitGuardReady(app, attempt + 1, targetEngine, onFailure)
+                waitGuardReady(app, attempt + 1, targetEngine, onFailure, roundGeneration)
             } else {
                 // 超时最后一刻再确认一次：守卫可能恰好在超时瞬间接管，此时必须继续重启而不是取消。
                 if (GuardVpnService.isBlocking(app)) {
                     PersistentLog.append("INFO", "[ENGINE] guard VPN became ready at timeout; proceeding with process restart")
                     markAutoConnect(app, true, targetEngine)
-                    launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure)
+                    launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
                 } else {
-                    abortRestart(app, "守卫 VPN 未在等待时间内就绪，已取消切内核并保留旧连接", guardActive = false, onFailure = onFailure)
+                    abortRestart(
+                        app,
+                        "守卫 VPN 未在等待时间内就绪，已取消切内核并保留旧连接",
+                        guardActive = false,
+                        onFailure = onFailure,
+                        roundGeneration = roundGeneration,
+                    )
                 }
             }
         }, GUARD_WAIT_INTERVAL_MS)
     }
 
-    private fun abortRestart(app: Context, reason: String, guardActive: Boolean, onFailure: ((String) -> Unit)?) {
+    private fun abortRestart(
+        app: Context,
+        reason: String,
+        guardActive: Boolean,
+        onFailure: ((String) -> Unit)?,
+        roundGeneration: String? = null,
+    ) {
         restartInFlight.set(false)
         // 即使调用方认为守卫未就绪，也要再按存活校验确认一次：绝不停止已经接管 TUN 的守卫。
         val guardBlocking = guardActive || GuardVpnService.isBlocking(app)
         PersistentLog.append("ERROR", "[ENGINE] engine switch aborted: $reason")
-        markAutoConnect(app, false)
-        // 1.0.16 第十二轮：abort 必须留下明确 failed 终局，代理模式/跳板失败都不能停在 requested/starting。
-        writeRestoreStatus(
-            app,
-            RestoreHandoffPolicy.failedStatus(if (hasUserStopMarker(app)) "user-stop" else "restart-aborted"),
+        // 1.0.16 第十三轮：abort 收尾顺序——先带本轮 generation 校验写终局，再清 restore-request enabled /
+        // 失效 generation / 清 auto-connect。旧轮次的 abort 不得覆盖新轮次的终局或清掉新轮次的恢复请求。
+        val currentGeneration = readTrampolineGeneration(app)
+        val ownsRound = RestoreHandoffPolicy.abortOwnsGeneration(roundGeneration, currentGeneration)
+        val status = readRestoreStatus(app)
+        val steps = RestoreHandoffPolicy.abortCleanupSteps(
+            roundOwnsGeneration = ownsRound,
+            terminalAlreadyWritten = RestoreHandoffPolicy.isTerminalStatus(status),
         )
-        // 26：abort 递增/替换 generation，使已发出的旧跳板/旧守卫自动恢复请求立即失效。
-        runCatching {
-            writeTrampolineGeneration(
-                app,
-                com.yuybox.app.system.GuardRestorePolicy.abortedGeneration(readTrampolineGeneration(app)),
+        if (!ownsRound) {
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] abort cleanup skipped: round generation=${roundGeneration ?: "none"} is no longer current " +
+                    "(${currentGeneration ?: "none"}); newer round owns restore terminal/request",
             )
+        }
+        if (RestoreHandoffPolicy.AbortCleanupStep.WRITE_TERMINAL in steps) {
+            // 1.0.16 第十二/十三轮：abort 必须留下明确 failed 终局，且只在尚无终局时写，绝不覆盖真终局。
+            writeRestoreStatus(
+                app,
+                RestoreHandoffPolicy.failedStatus(if (hasUserStopMarker(app)) "user-stop" else "restart-aborted"),
+            )
+        }
+        if (RestoreHandoffPolicy.AbortCleanupStep.CLEAR_RESTORE_REQUEST in steps ||
+            RestoreHandoffPolicy.AbortCleanupStep.INVALIDATE_GENERATION in steps
+        ) {
+            // 26：abort 替换 generation，使已发出的旧跳板/旧守卫自动恢复请求立即失效。
+            val aborted = GuardRestorePolicy.abortedGeneration(currentGeneration)
+            if (RestoreHandoffPolicy.AbortCleanupStep.CLEAR_RESTORE_REQUEST in steps) {
+                runCatching {
+                    writeRestoreRequest(app, enabled = false, targetEngine = peekTargetEngine(app), generation = aborted)
+                }
+            }
+            if (RestoreHandoffPolicy.AbortCleanupStep.INVALIDATE_GENERATION in steps) {
+                runCatching { writeTrampolineGeneration(app, aborted) }
+            }
+            runCatching {
+                app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_AUTO_CONNECT, false)
+                    .remove(KEY_TARGET_ENGINE)
+                    .commit()
+            }
         }
         if (hasUserStopMarker(app)) {
             // 1.0.16 追加审计：用户已停止代理时取消切内核必须释放守卫，不能留下黑洞。
@@ -350,7 +425,12 @@ object ProcessRestart {
         }
     }
 
-    private fun launchTrampolineAndKill(app: Context, guardActive: Boolean, onFailure: ((String) -> Unit)?) {
+    private fun launchTrampolineAndKill(
+        app: Context,
+        guardActive: Boolean,
+        onFailure: ((String) -> Unit)?,
+        roundGeneration: String?,
+    ) {
         // 用文件锁做旧进程退出握手，跳板只有在锁释放（旧进程真正死亡）后才启动新进程。
         if (!RestartExitLock.hold(app)) {
             abortRestart(
@@ -358,6 +438,7 @@ object ProcessRestart {
                 "无法建立进程退出握手锁；已取消切内核并保留旧连接",
                 guardActive,
                 onFailure,
+                roundGeneration,
             )
             return
         }
@@ -371,12 +452,14 @@ object ProcessRestart {
                 "无法删除旧的跳板 ready marker；已取消切内核并保留旧连接",
                 guardActive,
                 onFailure,
+                roundGeneration,
             )
             RestartExitLock.release()
             return
         }
         // 每轮切核唯一令牌：防止上一轮残留/被系统复用的跳板实例抢跑本轮恢复。
-        val generation = "${System.currentTimeMillis()}-${oldPid}"
+        // 1.0.16 第十三轮：令牌带随机部分与 TTL，过期令牌不被跳板/看门狗/服务接受。
+        val generation = RestoreHandoffPolicy.newRestoreToken()
         writeTrampolineGeneration(app, generation)
         val restoreAfterSwitch = peekAutoConnect(app)
         val targetEngine = peekTargetEngine(app)
@@ -411,13 +494,21 @@ object ProcessRestart {
                     if (guardActive) "；守卫 VPN 正在阻断网络，请重试或手动停止" else "；已保留旧连接",
                 guardActive,
                 onFailure,
+                generation,
             )
             // abort 必须先把 restore-request 写成 enabled=false，再释放退出握手锁：
             // 否则跳板可能在锁释放后立刻读到旧的 enabled=true，在仍存活的旧进程里启动恢复。
             RestartExitLock.release()
             return
         }
-        waitTrampolineReadyThenKill(app, attempt = 0, oldPid = oldPid, guardActive = guardActive, onFailure = onFailure)
+        waitTrampolineReadyThenKill(
+            app,
+            attempt = 0,
+            oldPid = oldPid,
+            guardActive = guardActive,
+            onFailure = onFailure,
+            roundGeneration = generation,
+        )
     }
 
     private fun waitTrampolineReadyThenKill(
@@ -426,11 +517,18 @@ object ProcessRestart {
         oldPid: Int,
         guardActive: Boolean,
         onFailure: ((String) -> Unit)?,
+        roundGeneration: String?,
     ) {
         val handler = Handler(Looper.getMainLooper())
         handler.postDelayed({
             if (hasUserStopMarker(app)) {
-                abortRestart(app, "用户已停止代理，已取消切内核且不杀旧进程", guardActive = guardActive, onFailure = onFailure)
+                abortRestart(
+                    app,
+                    "用户已停止代理，已取消切内核且不杀旧进程",
+                    guardActive = guardActive,
+                    onFailure = onFailure,
+                    roundGeneration = roundGeneration,
+                )
                 RestartExitLock.release()
                 return@postDelayed
             }
@@ -445,7 +543,7 @@ object ProcessRestart {
                 return@postDelayed
             }
             if (attempt < TRAMPOLINE_WAIT_ATTEMPTS) {
-                waitTrampolineReadyThenKill(app, attempt + 1, oldPid, guardActive, onFailure)
+                waitTrampolineReadyThenKill(app, attempt + 1, oldPid, guardActive, onFailure, roundGeneration)
             } else {
                 abortRestart(
                     app,
@@ -453,6 +551,7 @@ object ProcessRestart {
                         if (guardActive) "；守卫 VPN 正在阻断网络，请重试或手动停止" else "；已保留旧连接",
                     guardActive,
                     onFailure,
+                    roundGeneration,
                 )
                 // 先写取消标记（markAutoConnect(false)）再释放锁，避免跳板抢跑启动恢复。
                 RestartExitLock.release()
@@ -481,13 +580,21 @@ object ProcessRestart {
             writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"))
             return false
         }
-        // 26：跳板恢复启动前做最后一次 generation 校验，旧请求/被更新重启取代时必须放弃。
-        if (!isTrampolineGenerationCurrent(app, generation)) {
+        // 26：跳板恢复启动前做最后一次 generation 校验，旧请求/被更新重启取代/令牌过期时必须放弃。
+        val generationFailure = RestoreHandoffPolicy.trampolineGenerationFailureReason(
+            readTrampolineGeneration(app),
+            generation,
+        )
+        if (generationFailure != null) {
             PersistentLog.append(
                 "WARN",
                 "[ENGINE] auto-restore generation check failed: incoming=${generation.orEmpty().ifBlank { "legacy" }} current=${readTrampolineGeneration(app) ?: "none"}; abort restore",
             )
-            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("stale-generation"))
+            // 1.0.16 第十三轮：过期/无效令牌写明确 failed 终局，不覆盖已有终局。
+            if (RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), generation)) {
+                RestoreHandoffPolicy.timeoutTerminalIfNotTerminal(readRestoreStatus(app), generationFailure)
+                    ?.let { writeRestoreStatus(app, it) }
+            }
             return false
         }
         val intent = Intent(app, com.yuybox.app.service.YuyVpnService::class.java)

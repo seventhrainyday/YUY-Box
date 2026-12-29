@@ -66,26 +66,110 @@ object RestoreHandoffPolicy {
             restoreStatus == STATUS_STARTED
 
     /**
-     * 1.0.16 第十二轮：跳板 generation 校验必须真实匹配。
-     * 本轮 Intent 与磁盘记录都必须带非空令牌且完全相等；旧版空令牌/磁盘写失败不再按兼容放行，
-     * 否则「字段存在但不校验」会让旧跳板或伪造请求抢跑新一轮恢复。
+     * 1.0.16 第十三轮：restore/restart token 增加随机部分与时效（TTL）。
+     * 令牌格式 v2:<issuedAtMs>:<expiresAtMs>:<nonce>，nonce 为 8..64 位十六进制随机串。
+     * 过期、伪造（随机部分不合法/寿命超过 TTL）或旧版格式的令牌一律不被接受。
      */
-    fun trampolineGenerationMatches(recorded: String?, incoming: String?): Boolean {
-        val incomingToken = incoming?.trim().orEmpty()
-        val recordedToken = recorded?.trim().orEmpty()
-        if (incomingToken.isEmpty() || recordedToken.isEmpty()) return false
-        return incomingToken == recordedToken
+    const val RESTORE_TOKEN_TTL_MS = 60_000L
+    private const val RESTORE_TOKEN_VERSION = "v2"
+    private val RESTORE_TOKEN_NONCE = Regex("^[0-9a-f]{8,64}$")
+
+    data class RestoreToken(
+        val issuedAtMs: Long,
+        val expiresAtMs: Long,
+        val nonce: String,
+    )
+
+    /** 生成带随机部分与过期时间的新一轮 restore token（跳板/看门狗/服务共用）。 */
+    fun newRestoreToken(
+        nowMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = RESTORE_TOKEN_TTL_MS,
+    ): String = newRestoreTokenWithNonce(nowMs, randomTokenNonce(), ttlMs)
+
+    /** 测试/确定性场景可指定 nonce；nonce 不合法时退回随机生成，绝不产出弱令牌。 */
+    fun newRestoreTokenWithNonce(
+        nowMs: Long,
+        nonce: String,
+        ttlMs: Long = RESTORE_TOKEN_TTL_MS,
+    ): String {
+        val normalizedNonce = nonce.trim().lowercase()
+        val safeNonce = if (RESTORE_TOKEN_NONCE.matches(normalizedNonce)) normalizedNonce else randomTokenNonce()
+        val safeTtl = ttlMs.coerceIn(1L, RESTORE_TOKEN_TTL_MS)
+        return "$RESTORE_TOKEN_VERSION:$nowMs:${nowMs + safeTtl}:$safeNonce"
+    }
+
+    fun randomTokenNonce(): String =
+        java.util.UUID.randomUUID().toString().replace("-", "")
+
+    fun parseRestoreToken(token: String?): RestoreToken? {
+        val raw = token?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val parts = raw.split(':')
+        if (parts.size != 4 || parts[0] != RESTORE_TOKEN_VERSION) return null
+        val issuedAt = parts[1].toLongOrNull() ?: return null
+        val expiresAt = parts[2].toLongOrNull() ?: return null
+        val nonce = parts[3]
+        if (issuedAt <= 0L || expiresAt <= issuedAt) return null
+        if (!RESTORE_TOKEN_NONCE.matches(nonce)) return null
+        return RestoreToken(issuedAtMs = issuedAt, expiresAtMs = expiresAt, nonce = nonce)
+    }
+
+    /** 令牌随机部分合法、寿命不超过 TTL，且 nowMs 落在 [issuedAt, expiresAt] 内才算有效。 */
+    fun isRestoreTokenValid(token: String?, nowMs: Long): Boolean {
+        val parsed = parseRestoreToken(token) ?: return false
+        val lifetime = parsed.expiresAtMs - parsed.issuedAtMs
+        if (lifetime <= 0L || lifetime > RESTORE_TOKEN_TTL_MS) return false
+        return nowMs >= parsed.issuedAtMs && nowMs <= parsed.expiresAtMs
+    }
+
+    fun isRestoreTokenExpired(token: String?, nowMs: Long): Boolean {
+        val parsed = parseRestoreToken(token) ?: return false
+        return nowMs > parsed.expiresAtMs
     }
 
     /**
-     * 1.0.16 第十二轮：服务入口对跳板/看门狗携带的 restartToken 做真实校验。
-     * 令牌必须非空，且与磁盘 trampoline generation、restore-request generation 都相等；
-     * 磁盘任一侧缺失/为空时视为无有效令牌，fail-closed 拒绝。
+     * 本轮 token 是否仍是磁盘上的当前代次（字符串归属校验，不看时效）。
+     * 用于「写终局/清标志」的归属判定：过期令牌仍是本轮，但新轮次令牌绝不能覆盖。
+     */
+    fun generationOwnedBy(recorded: String?, incoming: String?): Boolean {
+        val recordedToken = recorded?.trim().orEmpty()
+        val incomingToken = incoming?.trim().orEmpty()
+        return recordedToken.isNotEmpty() && incomingToken.isNotEmpty() && recordedToken == incomingToken
+    }
+
+    /** 跳板令牌校验失败原因：null=有效；stale-generation=不匹配；expired-token=过期/格式无效但仍是本轮。 */
+    fun trampolineGenerationFailureReason(
+        recorded: String?,
+        incoming: String?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String? = when {
+        !generationOwnedBy(recorded, incoming) -> "stale-generation"
+        isRestoreTokenValid(incoming, nowMs) -> null
+        else -> "expired-token"
+    }
+
+    /**
+     * 1.0.16 第十二/十三轮：跳板 generation 校验必须真实匹配且令牌未过期。
+     * 本轮 Intent 与磁盘记录都必须带非空、随机合法、未过期的令牌且完全相等。
+     */
+    fun trampolineGenerationMatches(
+        recorded: String?,
+        incoming: String?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        return trampolineGenerationFailureReason(recorded, incoming, nowMs) == null
+    }
+
+    /**
+     * 1.0.16 第十二/十三轮：服务入口对跳板/看门狗携带的 restartToken 做真实校验。
+     * 令牌必须非空、随机部分合法且未过期，并与磁盘 trampoline generation、
+     * restore-request generation 都相等；任一侧缺失/为空时 fail-closed 拒绝。
      */
     fun restoreRestartTokenMatches(
         recordedTrampolineGeneration: String?,
         requestGeneration: String?,
         incoming: String?,
+        nowMs: Long = System.currentTimeMillis(),
     ): Boolean {
         val incomingToken = incoming?.trim().orEmpty()
         if (incomingToken.isEmpty()) return false
@@ -93,8 +177,47 @@ object RestoreHandoffPolicy {
         val requested = requestGeneration?.trim().orEmpty()
         // 磁盘两侧令牌都必须存在且与携带的 restartToken 完全一致（fail-closed）。
         if (recorded.isEmpty() || requested.isEmpty()) return false
-        return incomingToken == recorded && incomingToken == requested
+        if (incomingToken != recorded || incomingToken != requested) return false
+        return isRestoreTokenValid(incomingToken, nowMs)
     }
+
+    /**
+     * 1.0.16 第十三轮：跳板/服务 TTL 超时兜底终局。
+     * 已有终局（started/failed）时返回 null，绝不覆盖；否则返回 failed(reason)。
+     */
+    fun timeoutTerminalIfNotTerminal(status: String?, reason: String): String? =
+        if (isTerminalStatus(status)) null else failedStatus(reason)
+
+    enum class AbortCleanupStep {
+        WRITE_TERMINAL,
+        CLEAR_RESTORE_REQUEST,
+        INVALIDATE_GENERATION,
+    }
+
+    /**
+     * 1.0.16 第十三轮：abort 收尾顺序固定。
+     * - 只有本轮仍拥有磁盘 generation 才允许动共享标志/终局（防覆盖新轮次）；
+     * - 必须先写终局（尚无终局时），再清 restore-request enabled，最后失效 generation。
+     */
+    fun abortCleanupSteps(
+        roundOwnsGeneration: Boolean,
+        terminalAlreadyWritten: Boolean,
+    ): List<AbortCleanupStep> {
+        if (!roundOwnsGeneration) return emptyList()
+        val steps = mutableListOf<AbortCleanupStep>()
+        if (!terminalAlreadyWritten) steps += AbortCleanupStep.WRITE_TERMINAL
+        steps += AbortCleanupStep.CLEAR_RESTORE_REQUEST
+        steps += AbortCleanupStep.INVALIDATE_GENERATION
+        return steps
+    }
+
+    /** abort 时本轮是否仍拥有磁盘当前 generation（尚未创建 token 的轮次仅在磁盘也为空时拥有）。 */
+    fun abortOwnsGeneration(roundGeneration: String?, currentGeneration: String?): Boolean =
+        if (roundGeneration.isNullOrBlank()) {
+            currentGeneration.isNullOrBlank()
+        } else {
+            generationOwnedBy(currentGeneration, roundGeneration)
+        }
 
     /**
      * 1.0.16 追加审计：跳板在写 ready marker / 发 ACTION_START / 拉 UI 前的最终门控。
