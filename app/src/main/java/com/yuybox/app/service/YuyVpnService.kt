@@ -707,9 +707,14 @@ class YuyVpnService : VpnService(), EngineHost {
                 }
             }
             is SessionControlCommand.Reload, is SessionControlCommand.CycleMode -> {
+                val requestGeneration = when (command) {
+                    is SessionControlCommand.Reload -> command.requestGeneration
+                    is SessionControlCommand.CycleMode -> command.requestGeneration
+                    else -> 0L
+                }
                 val applied = synchronized(controlStateLock) {
                     if (!QueueRejectionSideEffectPolicy.shouldWriteStatusAndError(
-                            requestGeneration = command.requestGeneration,
+                            requestGeneration = requestGeneration,
                             currentGeneration = sessionGeneration.current(),
                             acceptSeqAtSubmit = -1L,
                             currentAcceptSeq = sessionAcceptSeq.get(),
@@ -728,7 +733,7 @@ class YuyVpnService : VpnService(), EngineHost {
                         QueueRejectionSideEffectPolicy.preservedMessage(
                             command.source,
                             ServiceState.status.value,
-                            command.requestGeneration,
+                            requestGeneration,
                             sessionGeneration.current(),
                         ),
                     )
