@@ -462,6 +462,10 @@ class DnsFakeIpIpv6ConsistencyTest {
         val global = base.copy(routeMode = RouteMode.GLOBAL, bypassCn = true)
         assertTrue(EngineCapabilities.validate(request(global), KernelEngine.SING_BOX).any { it.code == "DNS_GLOBAL_IGNORED" })
 
+        val globalFakeIp = global.copy(dns = global.dns.copy(fakeIp = true))
+        val globalWarnings = success(request(globalFakeIp), KernelEngine.SING_BOX).warnings.map { it.code }
+        assertTrue("GLOBAL + FakeIP 应明确提示 DoT 853 可绕过：$globalWarnings", "DNS_DOT_853_UNMITIGATED" in globalWarnings)
+
         val proxyOnly = base.copy(serviceMode = ServiceMode.PROXY_ONLY)
         assertTrue(EngineCapabilities.validate(request(proxyOnly), KernelEngine.SING_BOX).any { it.code == "PROXY_ONLY_SYSTEM_DNS" })
     }

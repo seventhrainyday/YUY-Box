@@ -250,7 +250,7 @@ class EngineSessionSwitchTest {
         )
         val dir = Files.createTempDirectory("yuybox-switch").toFile()
         try {
-            val store = ActiveSessionStore(dir)
+            val store = testActiveStore(dir)
             store.write(oldMeta, oldSession.config)
             SessionRollback.applyMetaToState(oldMeta)
             val snapshot = SessionRollbackSnapshot(

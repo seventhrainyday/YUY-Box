@@ -46,7 +46,7 @@ class SessionRollbackTest {
     @Before
     fun setUp() {
         dir = Files.createTempDirectory("yuybox-rollback").toFile()
-        store = ActiveSessionStore(dir)
+        store = testActiveStore(dir)
         ServiceState.clearLogs()
         ServiceState.resetSession()
         ServiceState.resetSessionMetadata()

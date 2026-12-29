@@ -132,7 +132,9 @@ class MihomoGeneratorHardBugTest {
         assertTrue("nameserver-policy 应有 geosite:cn：\n$yaml", idx >= 0)
         val block = yaml.substring(idx, minOf(yaml.length, idx + 160))
         assertTrue("用户 geosite:cn 应指向 remote DNS：$block", block.contains("1.1.1.1"))
-        assertFalse("bypassCn 不得覆盖用户设置：$block", block.contains("223.5.5.5"))
+        val nextPolicy = yaml.indexOf("\"+.", idx + 1).takeIf { it >= 0 } ?: yaml.length
+        val cnBlock = yaml.substring(idx, nextPolicy)
+        assertFalse("bypassCn 不得覆盖用户 geosite:cn 设置：$cnBlock", cnBlock.contains("223.5.5.5"))
     }
 
     @Test

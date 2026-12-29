@@ -558,8 +558,8 @@ object GuardTakeoverOwnershipPolicy {
     fun ownsGuard(ownershipToken: String?, currentOwnerToken: String?): Boolean =
         ownershipToken != null && currentOwnerToken != null && ownershipToken == currentOwnerToken
 
-    fun startAllowed(ownershipToken: String?, revokedTokens: Collection<String>): Boolean =
-        ownershipToken == null || ownershipToken !in revokedTokens
+    fun startAllowed(ownershipToken: String?, revokedTokens: Collection<String>?): Boolean =
+        revokedTokens != null && (ownershipToken == null || ownershipToken !in revokedTokens)
 
     /**
      * 1.0.16 修正轮：带 token 的「取消尚未建立的启动」是否允许执行。

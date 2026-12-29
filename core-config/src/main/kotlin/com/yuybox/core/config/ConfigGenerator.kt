@@ -2140,7 +2140,7 @@ private class Generator(private val request: ConfigRequest) {
         if (dns.fakeIp) {
             addWarning("DNS_HTTPS_SVCB_SUPPRESSED", "settings.dns.fakeIp", "FakeIP 模式下 HTTPS/SVCB 查询类型会被空 NOERROR 应答抑制，相关服务绑定提示不可用")
         }
-        if (dns.fakeIp && settings.routeMode == RouteMode.RULE) {
+        if (dns.fakeIp) {
             addWarning("DNS_DOT_853_UNMITIGATED", "settings.dns.fakeIp", "FakeIP/DNS 劫持只覆盖 53 端口；DoT 853 可能绕过 DNS 规则", "在路由规则中显式拒绝 853，或在客户端关闭 DoT")
         }
 
@@ -2504,7 +2504,8 @@ private class Generator(private val request: ConfigRequest) {
                 put("tag", "tun-in")
                 putJsonArray("address") {
                     add(JsonPrimitive("172.19.0.1/30"))
-                    if (ipv6Enabled) add(JsonPrimitive("fdfe:dcba:9876::1/126"))
+                    // Keep IPv6 inside the VPN even when the routing policy rejects it.
+                    add(JsonPrimitive("fdfe:dcba:9876::1/126"))
                 }
                 put("mtu", settings.tunMtu)
                 put("auto_route", true)
@@ -2515,11 +2516,6 @@ private class Generator(private val request: ConfigRequest) {
                 if (settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
                     exclude += "fc00::/7"
                     exclude += "fe80::/10"
-                }
-                // IPv6 DISABLED 时将全部 IPv6 与 ULA 从 TUN 路由排除，避免系统/TUN 层仍接管这些流量。
-                if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
-                    exclude += "::/0"
-                    exclude += "fc00::/7"
                 }
                 // FakeIP IPv6 段 fc00::/18 不能从 TUN 排除（否则域名分流失效）。
                 // 仅代理模式原本排除 fc00::/7；开启 FakeIP 时在排除列表里「挖掉」fc00::/18，

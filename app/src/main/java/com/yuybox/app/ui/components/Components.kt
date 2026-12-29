@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -59,13 +60,14 @@ import com.yuybox.app.ui.theme.latencyColor
 internal fun GlassCapsule(
     modifier: Modifier = Modifier,
     minimumOpacity: Float = 0.88f,
+    shape: Shape = CircleShape,
     content: @Composable () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
     Surface(
         modifier = modifier,
-        shape = CircleShape,
+        shape = shape,
         color = glass.chrome(scheme, minimumOpacity),
         contentColor = scheme.onSurface,
         border = BorderStroke(1.dp, glass.outline(scheme, selected = false)),

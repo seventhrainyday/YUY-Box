@@ -91,6 +91,14 @@ class GuardVpnService : VpnService() {
                 }
                 return START_NOT_STICKY
             }
+            ACTION_STOP_OWNED -> {
+                // Check the owner in the same main-looper turn that closes the descriptor.
+                val requestedOwner = intent.getStringExtra(EXTRA_OWNER_TOKEN)
+                if (ProcessRestart.hasUserStopMarker(this) &&
+                    GuardTakeoverOwnershipPolicy.ownsGuard(requestedOwner, ownerToken)
+                ) shutdown()
+                return START_NOT_STICKY
+            }
             else -> {
                 if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
                     PersistentLog.append(
@@ -117,8 +125,12 @@ class GuardVpnService : VpnService() {
                 }
                 // 已存在的守卫保持原所有权（不把此前存在的守卫改记到本次接管名下）。
                 if (pfd == null && requestedOwner != null) {
+                    if (!writeOwnerMarker(requestedOwner)) {
+                        PersistentLog.append("ERROR", "[guard] owner marker write failed; takeover not confirmed")
+                        stopSelf(startId)
+                        return START_NOT_STICKY
+                    }
                     ownerToken = requestedOwner
-                    writeOwnerMarker(requestedOwner)
                 }
                 startGuardForeground()
                 establishGuard()
@@ -573,21 +585,13 @@ class GuardVpnService : VpnService() {
         runCatching {
             val file = File(filesDir, OWNER_MARKER)
             val current = if (file.isFile) file.readText().trim() else null
-            // 无 marker 或 marker 与自己的 token 一致才删除；token 未知（旧路径）清理为保持原行为。
-            if (owned == null || current == null || current == owned) file.delete()
+            if (owned != null && current == owned) file.delete()
         }
     }
 
     private fun writeOwnerMarker(token: String): Boolean = runCatching {
-        val target = File(filesDir, OWNER_MARKER)
-        val tmp = File(filesDir, OWNER_MARKER + ".tmp")
-        tmp.writeText(token)
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-        target.isFile
+        writeOwnerFileAtomically(File(filesDir, OWNER_MARKER), token)
+        true
     }.getOrDefault(false)
 
     private fun stopForegroundCompat() {
@@ -598,6 +602,7 @@ class GuardVpnService : VpnService() {
         const val ACTION_START = "com.yuybox.app.action.GUARD_START"
         const val ACTION_STOP = "com.yuybox.app.action.GUARD_STOP"
         const val ACTION_STOP_IF_IDLE = "com.yuybox.app.action.GUARD_STOP_IF_IDLE"
+        private const val ACTION_STOP_OWNED = "com.yuybox.app.action.GUARD_STOP_OWNED"
         /** 1.0.16 修正轮：每次守卫接管的 ownership token（只允许回滚自己的守卫）。 */
         const val EXTRA_OWNER_TOKEN = "com.yuybox.app.extra.GUARD_OWNER_TOKEN"
         const val READY_MARKER = "guard-ready"
@@ -608,6 +613,7 @@ class GuardVpnService : VpnService() {
         private const val ALIVE_LOCK = "guard-alive.lock"
         private const val OWNER_MARKER = "guard-owner"
         private const val REVOKED_OWNERS = "guard-owner-revoked"
+        private const val REVOKED_OWNERS_LOCK = "guard-owner-revoked.lock"
         private const val REVOKED_OWNERS_MAX = 64
         private const val CHANNEL_ID = "yuy_guard"
         private const val NOTIFICATION_ID = 0x4755
@@ -724,24 +730,42 @@ class GuardVpnService : VpnService() {
         }
 
         /** 1.0.16 修正轮：已被回滚撤销的 ownership token 表（持久化，迟到建立据此拒绝）。 */
-        private fun readRevokedOwners(context: Context): List<String> = runCatching {
+        private fun readRevokedOwners(context: Context): List<String>? = runCatching {
             val file = File(context.filesDir, REVOKED_OWNERS)
-            if (!file.isFile) emptyList() else file.readLines().map { it.trim() }.filter { it.isNotEmpty() }
-        }.getOrDefault(emptyList())
+            try {
+                java.nio.file.Files.readAllLines(file.toPath()).map { it.trim() }.filter { it.isNotEmpty() }
+            } catch (_: java.nio.file.NoSuchFileException) {
+                emptyList()
+            }
+        }.getOrNull()
 
-        /** 1.0.16 修正轮：记录回滚撤销的 token；写失败返回 false（调用方必须报告回滚失败）。 */
-        private fun markOwnerRevoked(context: Context, token: String): Boolean = runCatching {
-            val file = File(context.filesDir, REVOKED_OWNERS)
-            val existing = readRevokedOwners(context).filter { it != token }
-            val updated = (existing + token).takeLast(REVOKED_OWNERS_MAX)
-            val tmp = File(context.filesDir, REVOKED_OWNERS + ".tmp")
-            tmp.writeText(updated.joinToString("\n"))
-            if (file.exists()) file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
+        private fun writeOwnerFileAtomically(target: File, content: String) {
+            val tmp = File.createTempFile(target.name + ".", ".tmp", target.parentFile)
+            try {
+                FileOutputStream(tmp).use { stream ->
+                    stream.write(content.toByteArray(Charsets.UTF_8))
+                    stream.fd.sync()
+                }
+                java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally {
                 tmp.delete()
             }
-            file.isFile
+        }
+
+        /** 1.0.16 修正轮：记录回滚撤销的 token；写失败返回 false（调用方必须报告回滚失败）。 */
+        @Synchronized
+        private fun markOwnerRevoked(context: Context, token: String): Boolean = runCatching {
+            val file = File(context.filesDir, REVOKED_OWNERS)
+            FileOutputStream(File(context.filesDir, REVOKED_OWNERS_LOCK), true).channel.use { channel ->
+                val lock = channel.tryLock() ?: return false
+                lock.use {
+                    val existing = readRevokedOwners(context)?.filter { it != token } ?: return false
+                    val updated = (existing + token).takeLast(REVOKED_OWNERS_MAX)
+                    writeOwnerFileAtomically(file, updated.joinToString("\n") + "\n")
+                }
+            }
+            true
         }.getOrDefault(false)
 
         private fun readOwnerToken(context: Context): String? = runCatching {
@@ -791,25 +815,20 @@ class GuardVpnService : VpnService() {
                         "(token=$ownershipToken currentOwner=${currentOwner ?: "none"}); " +
                         "revocation marker retained to block late start",
                 )
-                return revocationRecorded
+                return revocationRecorded && probe(app).let { it.known && !it.blocking && !it.alive }
             }
-            val result = stopInternal(
-                app,
-                "takeover-rollback(token=$ownershipToken)",
-                confirmTimeoutMs = confirmTimeoutMs.coerceAtLeast(0L),
-            )
-            if (result.confirmed) {
-                clearOwnerMarkerIfOwned(app, ownershipToken)
-                // 未成功写入撤销表时仍要返回 false：守卫已停，但迟到 ACTION_START 尚不能保证被拒绝。
-                return revocationRecorded
-            }
-            PersistentLog.append(
-                "ERROR",
-                "[guard] rollback stop not confirmed (token=$ownershipToken): " +
-                    "stopServiceReturned=${result.stopServiceReturned} blocking=${result.guardBlocking} " +
-                    "alive=${result.guardProcessAlive} markersDeleted=${result.markersDeleted}; " +
-                    "revocation marker retained, caller must retry",
-            )
+            if (!revocationRecorded || !ProcessRestart.hasUserStopMarker(app)) return false
+            val dispatched = runCatching {
+                app.startService(Intent(app, GuardVpnService::class.java).setAction(ACTION_STOP_OWNED)
+                    .putExtra(EXTRA_OWNER_TOKEN, ownershipToken)) != null
+            }.getOrDefault(false)
+            if (!dispatched) return false
+            val deadline = android.os.SystemClock.elapsedRealtime() + confirmTimeoutMs.coerceAtLeast(0L)
+            do {
+                if (probe(app).let { it.known && !it.blocking && !it.alive }) return true
+                if (Looper.myLooper() == Looper.getMainLooper()) return false
+                android.os.SystemClock.sleep(STOP_CONFIRM_POLL_MS)
+            } while (android.os.SystemClock.elapsedRealtime() < deadline)
             return false
         }
 

@@ -637,13 +637,17 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
         animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
         label = "pulse",
     )
-    GlassCapsule(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp)) {
+    GlassCapsule(
+        Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp),
+        // Fixed corners keep the side controls clear if large fonts make the bar unusually tall.
+        shape = RoundedCornerShape(28.dp),
+    ) {
         Box {
             if (starting) {
                 LinearProgressIndicator(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(horizontal = 36.dp).height(2.dp))
             }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(

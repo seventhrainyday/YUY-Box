@@ -2423,6 +2423,8 @@ class SessionGateTest {
         assertTrue(GuardTakeoverOwnershipPolicy.startAllowed(null, listOf("tok-a")))
         assertFalse(GuardTakeoverOwnershipPolicy.startAllowed("tok-a", listOf("tok-a")))
         assertTrue(GuardTakeoverOwnershipPolicy.startAllowed("tok-b", listOf("tok-a")))
+        assertFalse(GuardTakeoverOwnershipPolicy.startAllowed("tok-b", null))
+        assertFalse(GuardTakeoverOwnershipPolicy.startAllowed(null, null))
         // 1.0.16 修正轮：带 token 的取消不得作用于 owner 未知/属于别的轮次的未建立启动。
         assertTrue(GuardTakeoverOwnershipPolicy.shouldCancelIdleStart(null, "tok-a"))
         assertTrue(GuardTakeoverOwnershipPolicy.shouldCancelIdleStart("tok-a", "tok-a"))

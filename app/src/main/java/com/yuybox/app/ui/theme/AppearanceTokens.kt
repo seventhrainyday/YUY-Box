@@ -126,7 +126,7 @@ internal fun presetColorScheme(palette: AppearancePalette, dark: Boolean): Color
         surfaceTint = accent,
         surfaceBright = if (dark) card else Color.White,
         surfaceDim = if (dark) background else card,
-        outline = if (dark) Color(0xFFB7ACBD) else Color(0xFF625866),
+        outline = if (dark) Color(0xFFB7ACBD) else Color(0xFF49404D),
         outlineVariant = softOutline,
         surfaceContainerLowest = if (dark) Color(0xFF0A0B11) else Color.White,
         surfaceContainerLow = card.copy(alpha = 0.45f).compositeOver(background),

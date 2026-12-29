@@ -2048,11 +2048,13 @@ class YuyVpnService : VpnService(), EngineHost {
             currentAcceptSeq = currentAcceptSeq,
             userStopMarker = userStopMarker,
         )
-        if (action == GuardTakeoverPolicy.TakeoverRollbackAction.KEEP_GUARD) {
+        // Accepting a START or advancing a generation does not establish a replacement TUN.
+        // The successful start path performs its own confirmed guard stop after establish.
+        if (!userStopMarker) {
             serviceLog(
                 ServiceState.LEVEL_WARN,
-                "guard takeover rollback kept guard: session still current " +
-                    "(ownershipToken=$ownershipToken expectedGeneration=$expectedGeneration " +
+                "guard takeover rollback kept guard: no confirmed replacement TUN " +
+                    "(expectedGeneration=$expectedGeneration " +
                     "currentGeneration=$currentGeneration expectedAcceptSeq=$expectedAcceptSeq " +
                     "currentAcceptSeq=$currentAcceptSeq)",
             )
@@ -6132,7 +6134,7 @@ class YuyVpnService : VpnService(), EngineHost {
             if (pendingStartsDispatched) return
             pendingStartsDispatched = true
             val dispatchableStarts = pendingStarts.filter { start ->
-                val allowed = RestoreSignalPolicy.shouldRedispatchAfterTerminal(
+                val allowed = com.yuybox.app.system.RestoreSignalPolicy.shouldRedispatchAfterTerminal(
                     startRestore = start.restore,
                     terminalWritten = restoreTerminalWritten,
                 ) && SessionDestroyDrainPolicy.shouldRedispatchStartAfterDestroy(start, restoreTerminalWritten)

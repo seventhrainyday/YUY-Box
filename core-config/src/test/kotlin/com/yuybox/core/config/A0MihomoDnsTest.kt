@@ -114,7 +114,7 @@ class A0MihomoDnsTest {
                     )
 
                     if (mode == RouteMode.RULE) {
-                        assertTrue("$label nameserver-policy 只应由 bypassCn 自动生成:\n$dns", dns.contains("nameserver-policy:") == bypassCn)
+                        assertTrue("$label CN policy 应只由 bypassCn 自动生成:\n$dns", dns.contains("\"geosite:cn\":") == bypassCn)
                         assertTrue("$label bypassCn 路由应与开关一致:\n$rules", rules.contains("GEOSITE,cn,DIRECT") == bypassCn)
                         assertTrue("$label bypassCn 路由应与开关一致:\n$rules", rules.contains("GEOIP,cn,DIRECT,no-resolve") == bypassCn)
                         assertTrue("$label 规则模式仍以选中节点 MATCH:\n$rules", rules.contains("MATCH,p_bypassnode"))
@@ -154,7 +154,7 @@ class A0MihomoDnsTest {
                     if (mode != RouteMode.DIRECT && fakeIp) {
                         assertTrue("$label FakeIP 应启用:\n$dns", dns.contains("enhanced-mode: \"fake-ip\"") && dns.contains("fake-ip-range: \"198.18.0.0/15\""))
                         assertTrue("$label FakeIP 应持久化", yaml.contains("store-fake-ip: true"))
-                        assertTrue("$label fake-ip-filter 只应在 rule+bypassCn 出现:\n$dns", dns.contains("fake-ip-filter:") == (mode == RouteMode.RULE && bypassCn))
+                         assertTrue("$label fake-ip-filter 应含 LAN suffix；CN filter 只在 rule+bypassCn 出现:\n$dns", dns.contains("fake-ip-filter:") == fakeIp && dns.contains("geosite:cn") == (mode == RouteMode.RULE && bypassCn && fakeIp))
                     } else if (mode != RouteMode.DIRECT) {
                         assertTrue("$label 关闭 FakeIP 应为 redir-host:\n$dns", dns.contains("enhanced-mode: \"redir-host\""))
                         assertTrue("$label 关闭 FakeIP 不得持久化", yaml.contains("store-fake-ip: false"))
@@ -359,7 +359,7 @@ class A0MihomoDnsTest {
             rules.indexOf("IP-CIDR,198.18.0.0/15,REJECT,no-resolve") < rules.indexOf("MATCH,"),
         )
         assertTrue("rule+bypassCn 应保留国内直连路由:\n$rules", rules.contains("GEOSITE,cn,DIRECT") && rules.contains("GEOIP,cn,DIRECT,no-resolve"))
-        assertTrue("FakeIP 国内域名应豁免并走直连 DNS:\n$dns", dns.contains("fake-ip-range: \"198.18.0.0/15\"") && dns.contains("fake-ip-filter:") && dns.contains("\"geosite:cn\":"))
+        assertTrue("FakeIP 国内域名应豁免并走直连 DNS:\n$dns", dns.contains("fake-ip-range: \"198.18.0.0/15\"") && dns.contains("fake-ip-filter:") && dns.contains("geosite:cn") && dns.contains("\"+.lan\":"))
         assertTrue("FakeIP 应持久化映射", yaml.contains("store-fake-ip: true"))
     }
 

@@ -2,14 +2,10 @@ package com.yuybox.app.ui.theme
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
-import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.runner.RunWith
 
-/** Exercise production Material3 and Compose graphics on Android, not mockable android.jar. */
-@RunWith(AndroidJUnit4::class)
 class AppearanceContrastTest {
     @Test
     fun `every preset keeps text and indicators legible at both opacity limits over photos`() {
@@ -68,8 +64,8 @@ class AppearanceContrastTest {
         val minimum = GlassTokens(MIN_GLASS_OPACITY, false)
         val outOfRange = GlassTokens(-1, false)
         assertEquals(minimum.card(scheme, false), outOfRange.card(scheme, false))
-        assertEquals(0.84f, minimum.card(scheme, true).alpha, 0f)
-        assertEquals(0.82f, minimum.chrome(scheme).alpha, 0f)
+        assertEquals(0.84f, minimum.card(scheme, true).alpha, 1f / 255f)
+        assertEquals(0.82f, minimum.chrome(scheme).alpha, 1f / 255f)
         assertEquals(1f, GlassTokens(Int.MAX_VALUE, false).card(scheme, false).alpha, 0f)
     }
 

@@ -26,8 +26,6 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.longClick
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import com.yuybox.app.ui.components.BannerTone
@@ -69,7 +67,7 @@ class AppearanceScreenshotTest {
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         GlassCapsule {
-                            IconButton(onClick = { navigationClicks++ }) { Text("Menu") }
+                            IconButton(onClick = { navigationClicks++ }, modifier = Modifier.testTag("capsule-menu")) { Text("Menu") }
                         }
                         YuyCard(Modifier.fillMaxWidth(), onClick = { clicks++ }, contentPadding = PaddingValues(12.dp)) {
                             Text("Node A")
@@ -109,7 +107,7 @@ class AppearanceScreenshotTest {
             capture("rose-dark-opacity-$endpoint")
         }
         compose.onNodeWithText("Node A").performClick()
-        compose.onNodeWithText("Menu").performClick()
+        compose.onNodeWithTag("capsule-menu").performClick()
         compose.runOnIdle { assertEquals(1, clicks); assertEquals(1, navigationClicks) }
     }
 }

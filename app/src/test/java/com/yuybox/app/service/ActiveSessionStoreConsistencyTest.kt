@@ -33,7 +33,7 @@ class ActiveSessionStoreConsistencyTest {
     @Before
     fun setUp() {
         dir = Files.createTempDirectory("yuybox-active").toFile()
-        store = ActiveSessionStore(dir)
+        store = testActiveStore(dir)
     }
 
     @After

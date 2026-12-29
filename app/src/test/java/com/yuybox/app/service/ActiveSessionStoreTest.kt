@@ -10,6 +10,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
+// JVM 无 Android Keystore，使用可逆替身验证存储层仅写入编码后的内容。
+internal fun testActiveStore(dir: File) = ActiveSessionStore(
+    dir,
+    encrypt = { "enc1:" + java.util.Base64.getEncoder().encodeToString(it.toByteArray()) },
+    decrypt = { java.util.Base64.getDecoder().decode(it.removePrefix("enc1:")).decodeToString() },
+)
+
 /** active 会话落盘/读取：损坏或缺失必须显式失败（不静默回退），写回旧 meta/config 即完成磁盘回滚。 */
 class ActiveSessionStoreTest {
     private lateinit var dir: File
@@ -39,12 +46,32 @@ class ActiveSessionStoreTest {
     @Before
     fun setUp() {
         dir = Files.createTempDirectory("yuybox-active").toFile()
-        store = ActiveSessionStore(dir)
+        store = testActiveStore(dir)
     }
 
     @After
     fun tearDown() {
         dir.deleteRecursively()
+    }
+
+    @Test
+    fun legacyConfigsAndRollbackNeverLeavePlaintext() {
+        val secret = "private-demo-value"
+        store.writeCommitted(oldMeta, secret)
+        assertTrue(!store.configFile(oldMeta).readText().contains(secret))
+        store.configFile(oldMeta).writeText(secret)
+        store.configFile(newMeta).writeText(secret)
+        val tmp = File(dir, "config.yaml.tmp").apply { writeText(secret) }
+        store.migrateLegacyConfigs()
+        assertTrue(!tmp.exists())
+        assertEquals(secret, (store.load() as ActiveLoadResult.Ready).config)
+        store.write(newMeta, secret)
+        for (meta in listOf(oldMeta, newMeta)) {
+            val stored = store.configFile(meta).readText()
+            assertTrue(stored.startsWith("enc1:") && !stored.contains(secret))
+        }
+        store.configFile(newMeta).writeText("enc1:broken!")
+        assertTrue(store.load() is ActiveLoadResult.Unavailable)
     }
 
     @Test
