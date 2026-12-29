@@ -208,9 +208,16 @@ class GuardVpnService : VpnService() {
 
     /** 自动恢复：向 YuyVpnService 重发 ACTION_START（与跳板恢复同一入口，服务侧按 hash 幂等）。 */
     private fun requestEngineRestore(): Boolean {
+        // 1.0.16 第十一轮追加审计：看门狗重试必须带本轮 restore 请求的 target/generation，
+        // 不能退化成无目标/无令牌的自动恢复（与跳板同一语义）。
+        val request = com.yuybox.app.system.RestoreHandoffPolicy.decodeRestoreRequest(
+            ProcessRestart.readRestoreRequestText(this),
+        )
         val intent = Intent(this, YuyVpnService::class.java)
             .setAction(YuyVpnService.ACTION_START)
             .putExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, true)
+            .putExtra(ProcessRestart.EXTRA_TARGET_ENGINE, request?.targetEngine.orEmpty())
+            .putExtra(ProcessRestart.EXTRA_RESTART_GENERATION, request?.generation.orEmpty())
         return runCatching {
             ContextCompat.startForegroundService(this, intent)
         }.fold(

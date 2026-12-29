@@ -41,6 +41,11 @@ data class StopFlowOutcome(
 class SessionStopFlow(
     private val generation: SessionGeneration,
     private val effects: Effects,
+    /**
+     * 1.0.16 第十一轮追加审计：总预算计时源（onDestroy finalizer 传入的剩余预算从这里扣减）。
+     * 默认单调时钟，纯 JVM 测试可用虚拟时间。
+     */
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     interface Effects {
         fun isStopInProgress(): Boolean
@@ -53,14 +58,23 @@ class SessionStopFlow(
         /** status STOPPING + 清 pending reload/defer/guardTakeover/traffic。 */
         fun beginStop()
 
-        /** 停引擎/关 TUN/重置会话状态（对应服务 cleanupSession）：返回引擎是否确认停止。 */
-        suspend fun cleanupEngineAndSession(): Boolean
+        /**
+         * 停引擎/关 TUN/重置会话状态（对应服务 cleanupSession）：返回引擎是否确认停止。
+         * [budgetMs] 是本次 cleanup 可用的等待预算（onDestroy finalizer 的剩余总预算）；
+         * 生产侧必须把它传入 engine.stop 的有界 join，不能固定等满 2s。
+         */
+        suspend fun cleanupEngineAndSession(budgetMs: Long = Long.MAX_VALUE): Boolean
         fun commitStopped()
         fun commitEngineStopFailed()
         fun stopForeground()
 
-        /** GuardVpnService.stop（不重写 user-stop marker）+ 实测 blocking/alive。 */
-        suspend fun stopGuard(): GuardStopEvidence
+        /**
+         * GuardVpnService.stop（不重写 user-stop marker）+ 实测 blocking/alive。
+         * [timeoutMs] 由调用方按剩余总预算截断（onDestroy finalizer 的 FINALIZE_BUDGET_MS 是硬上限）。
+         */
+        suspend fun stopGuard(
+            timeoutMs: Long = EngineStopBoundPolicy.STOPFLOW_GUARD_STOP_TIMEOUT_MS,
+        ): GuardStopEvidence
         fun commitGuardStillBlocking(evidence: GuardStopEvidence)
 
         fun stopSelf(stopStartId: Int?)
@@ -87,11 +101,13 @@ class SessionStopFlow(
         userStop: Boolean = false,
         stopSelf: Boolean = true,
         stopStartId: Int? = null,
+        budgetMs: Long = Long.MAX_VALUE,
     ): Boolean = runDetailed(
         stopGeneration = stopGeneration,
         userStop = userStop,
         stopSelf = stopSelf,
         stopStartId = stopStartId,
+        budgetMs = budgetMs,
     ).handled
 
     /**
@@ -108,7 +124,19 @@ class SessionStopFlow(
         stopStartId: Int? = null,
         retryAttempt: Int = 0,
         autoScheduleRetry: Boolean = true,
+        /**
+         * 1.0.16 第十一轮：本次停止可用的总预算（毫秒）。Long.MAX_VALUE 表示不额外限制（旧行为）。
+         * cleanup engine.stop 与守卫停止确认都从同一预算里按剩余量截断，绝不各给一份完整超时。
+         */
+        budgetMs: Long = Long.MAX_VALUE,
     ): StopFlowOutcome {
+        val hasBudget = budgetMs < Long.MAX_VALUE / 2
+        val budgetDeadlineMs = if (hasBudget) nowMs() + budgetMs.coerceAtLeast(0L) else Long.MAX_VALUE
+        fun remainingBudgetMs(): Long = if (!hasBudget) {
+            Long.MAX_VALUE
+        } else {
+            (budgetDeadlineMs - nowMs()).coerceAtLeast(0L)
+        }
         if (effects.isStopping() && !stopSelf) {
             return StopFlowOutcome(handled = false, engineStopOk = true, guardConfirmed = true, retryRequired = false)
         }
@@ -127,9 +155,19 @@ class SessionStopFlow(
         // 1.0.16 第九轮追加审计：cleanupSession/engine.stop 必须有界——生产侧在工作线程内
         // 有界 join（非协作 native stop 不会占满 sessionMutex），这里再加一层协程级兜底超时；
         // 超时/异常一律按「引擎未确认停止」处理（commitEngineStopFailed，绝不写 STOPPED）。
-        val cleanupOutcome = try {
-            withTimeoutOrNull(EngineStopBoundPolicy.STOPFLOW_CLEANUP_TIMEOUT_MS) {
-                effects.cleanupEngineAndSession()
+        val cleanupTimeoutMs = minOf(
+            EngineStopBoundPolicy.STOPFLOW_CLEANUP_TIMEOUT_MS,
+            remainingBudgetMs(),
+        )
+        val cleanupOutcome = if (cleanupTimeoutMs <= 0L) {
+            effects.log(
+                ServiceState.LEVEL_ERROR,
+                FinalizeDestroyPolicy.budgetExhaustedMessage("stopFlow.cleanup"),
+            )
+            null
+        } else try {
+            withTimeoutOrNull(cleanupTimeoutMs) {
+                effects.cleanupEngineAndSession(cleanupTimeoutMs)
             }
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
@@ -158,12 +196,25 @@ class SessionStopFlow(
         val effectiveUserStop = StopIntentPolicy.effectiveUserStop(userStop, effects.hasUserStopMarker())
         var guardConfirmed = true
         if (effectiveUserStop) {
-            val evidence = effects.stopGuard()
-            val stillPresent = GuardRestorePolicy.userStopUiOutcome(evidence.blocking, evidence.alive) ==
-                GuardRestorePolicy.UserStopUiOutcome.GUARD_STILL_PRESENT
-            guardConfirmed = evidence.stopConfirmed && !stillPresent
-            if (!evidence.stopConfirmed || stillPresent) {
-                effects.commitGuardStillBlocking(evidence)
+            val guardStopBudgetMs = minOf(
+                EngineStopBoundPolicy.STOPFLOW_GUARD_STOP_TIMEOUT_MS,
+                remainingBudgetMs(),
+            )
+            if (guardStopBudgetMs <= 0L) {
+                // 总预算已耗尽：不得再等守卫确认，按未确认处理（保留收尾入口，不谎报 STOPPED）。
+                guardConfirmed = false
+                effects.log(
+                    ServiceState.LEVEL_ERROR,
+                    EngineStopBoundPolicy.guardStopBudgetExhaustedMessage("stopFlow"),
+                )
+            } else {
+                val evidence = effects.stopGuard(guardStopBudgetMs)
+                val stillPresent = GuardRestorePolicy.userStopUiOutcome(evidence.blocking, evidence.alive) ==
+                    GuardRestorePolicy.UserStopUiOutcome.GUARD_STILL_PRESENT
+                guardConfirmed = evidence.stopConfirmed && !stillPresent
+                if (!evidence.stopConfirmed || stillPresent) {
+                    effects.commitGuardStillBlocking(evidence)
+                }
             }
         }
         // 1.0.16 第九轮追加审计：引擎停失败/守卫确认失败必须保留可重试收尾入口（不静默丢弃失败）。

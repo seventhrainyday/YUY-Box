@@ -173,6 +173,18 @@ object StopRequestPolicy {
         if (stopGeneration == currentGeneration) Decision.PROCEED else Decision.STALE_IGNORE
 
     /**
+     * 1.0.16 第十一轮追加审计：同一代次下新会话已被接受（acceptSeq 前进）时，旧停止不得执行。
+     * [acceptSeqAtSubmit] < 0 表示未知（直接构造的旧事件/测试），跳过该检查。
+     * 正常 Stop 执行路径（stopEverything 拿到 sessionMutex 后、stopFlow 之前）与提交前 stale 预检共用。
+     */
+    fun staleAcceptSeqReason(acceptSeqAtSubmit: Long, currentAcceptSeq: Long): String? =
+        if (acceptSeqAtSubmit >= 0L && acceptSeqAtSubmit != currentAcceptSeq) {
+            "stale acceptSeq: stop=$acceptSeqAtSubmit current=$currentAcceptSeq（新会话已被接受）"
+        } else {
+            null
+        }
+
+    /**
      * 1.0.16 第五轮追加审计：停止事件（EngineEvent.StopRequested）执行前的完整代次/身份校验。
      * 只验引擎身份（expectedEngine）不够：
      * - 旧代次事件（会话已被新的停止/启动推进 generation）不得停新会话；
@@ -543,6 +555,11 @@ object EngineStopBoundPolicy {
     const val CLEANUP_ENGINE_STOP_TIMEOUT_MS: Long = SessionDestroyEngineStopPolicy.ENGINE_STOP_TIMEOUT_MS
     const val CLEANUP_JOIN_GRACE_MS: Long = SessionDestroyEngineStopPolicy.ENGINE_STOP_JOIN_GRACE_MS
     /**
+     * 1.0.16 第十一轮追加审计：stopFlow 内守卫停止确认的等待上限。
+     * 与 cleanup 一样必须按剩余总预算截断（onDestroy finalizer 的 FINALIZE_BUDGET_MS 是硬上限）。
+     */
+    const val STOPFLOW_GUARD_STOP_TIMEOUT_MS: Long = 2_000L
+    /**
      * stopFlow 对 cleanupEngineAndSession 的协程级兜底超时：必须大于工作线程 join 总时长
      * （否则生产路径会在工作线程尚未返回时被提前取消，丢失待停引擎登记）。
      */
@@ -596,6 +613,11 @@ object EngineStopBoundPolicy {
 
     fun engineStopTimeoutMessage(label: String, timeoutMs: Long = CLEANUP_ENGINE_STOP_TIMEOUT_MS): String =
         "engine.stop 在 ${timeoutMs}ms 内未返回（$label，超时）；按未确认停止处理，保留 TUN 与收尾入口供下次重试"
+
+    /** 1.0.16 第十一轮：守卫停止确认预算耗尽（未执行/未确认），必须按守卫未确认处理。 */
+    fun guardStopBudgetExhaustedMessage(source: String): String =
+        "stopFlow 守卫停止确认预算已耗尽（source=$source）：未确认守卫消失，" +
+            "保留收尾入口与阻断，请重新打开应用再断开/连接重试清理"
 
     /**
      * 1.0.16 第十轮追加审计：旧引擎 stop 迟到完成（有界等待已超时返回之后才结束）必须有观测，
@@ -736,6 +758,160 @@ object ServiceDestroyPolicy {
     fun finalizeBudgetExhaustedMessage(stage: String, budgetMs: Long = FINALIZE_BUDGET_MS): String =
         "服务销毁后台收尾预算耗尽（stage=$stage, budget=${budgetMs}ms）：该步骤按未确认处理，" +
             "保留待停引擎/收尾入口，请重新打开应用再断开/连接重试清理"
+}
+
+/**
+ * 1.0.16 第十一轮追加审计：onDestroy 后台 finalizer 的会话归属守卫 + 总预算硬上限。
+ *
+ * finalizer 在 onDestroy 时捕获所属会话的 (generation, acceptSeq)。每个有副作用的步骤
+ * （写 ServiceState、执行排空 Stop、重派 pending START、清 user-stop marker）执行前都必须
+ * 重新校验；期间代次前进（新停止/新会话）或 acceptSeq 前进（同代次新会话被接受）后，
+ * 过期 finalizer 只记日志，不得触碰任何共享状态/引擎/TUN/marker。
+ *
+ * 预算：FINALIZE_BUDGET_MS 是「所有步骤累计」的硬上限，不是每步各自有界再相加。
+ * 任何等待（等 sessionMutex、stopFlow 清理、守卫确认、engine.stop join、守卫接管）都必须用
+ * [boundedWaitMs] 按剩余总预算截断；剩余预算为 0 时该步骤必须跳过并按未确认处理。
+ */
+object FinalizeDestroyPolicy {
+    enum class Decision { PROCEED, STALE_IGNORE, BUDGET_EXHAUSTED }
+
+    /**
+     * finalizer 是否仍属于当前会话。
+     * [finalizeAcceptSeq] < 0 表示未捕获（兼容旧路径），只按代次判定。
+     */
+    fun isCurrent(
+        finalizeGeneration: Long,
+        currentGeneration: Long,
+        finalizeAcceptSeq: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = finalizeGeneration == currentGeneration &&
+        (finalizeAcceptSeq < 0L || finalizeAcceptSeq == currentAcceptSeq)
+
+    /** 步骤门禁：仍为所属会话且总预算未耗尽才允许执行。 */
+    fun decideStep(
+        finalizeGeneration: Long,
+        currentGeneration: Long,
+        finalizeAcceptSeq: Long,
+        currentAcceptSeq: Long,
+        remainingBudgetMs: Long,
+    ): Decision = when {
+        !isCurrent(
+            finalizeGeneration,
+            currentGeneration,
+            finalizeAcceptSeq,
+            currentAcceptSeq,
+        ) -> Decision.STALE_IGNORE
+        remainingBudgetMs <= 0L -> Decision.BUDGET_EXHAUSTED
+        else -> Decision.PROCEED
+    }
+
+    fun shouldRunStep(
+        finalizeGeneration: Long,
+        currentGeneration: Long,
+        finalizeAcceptSeq: Long,
+        currentAcceptSeq: Long,
+        remainingBudgetMs: Long,
+    ): Boolean = decideStep(
+        finalizeGeneration,
+        currentGeneration,
+        finalizeAcceptSeq,
+        currentAcceptSeq,
+        remainingBudgetMs,
+    ) == Decision.PROCEED
+
+    /** 将某一步的等待时长按剩余总预算截断；返回 0 表示预算耗尽，必须跳过该步骤。 */
+    fun boundedWaitMs(requestedMs: Long, remainingBudgetMs: Long): Long =
+        minOf(requestedMs.coerceAtLeast(0L), remainingBudgetMs.coerceAtLeast(0L))
+
+    /**
+     * 清 user-stop marker 前的统一门禁：只有仍属于所属会话的 finalizer 才允许清 marker。
+     * 过期 finalizer 不得清掉用户停止标记（否则新会话/跳板会被误判成可自动恢复）。
+     */
+    fun shouldClearUserStopMarker(
+        finalizeGeneration: Long,
+        currentGeneration: Long,
+        finalizeAcceptSeq: Long,
+        currentAcceptSeq: Long,
+    ): Boolean = isCurrent(
+        finalizeGeneration,
+        currentGeneration,
+        finalizeAcceptSeq,
+        currentAcceptSeq,
+    )
+
+    /**
+     * 排空 STOP 的 stopFlow 等待预算：等锁 + cleanup engine.stop + 守卫停止确认共用同一剩余预算，
+     * 绝不各自再给一份完整超时（否则多步相加突破 FINALIZE_BUDGET_MS）。
+     */
+    fun stopFlowBudgetMs(requestedMs: Long, remainingBudgetMs: Long): Long =
+        boundedWaitMs(requestedMs, remainingBudgetMs)
+
+    fun staleSkipMessage(
+        stage: String,
+        finalizeGeneration: Long,
+        currentGeneration: Long,
+        finalizeAcceptSeq: Long,
+        currentAcceptSeq: Long,
+    ): String = "stale onDestroy finalize step skipped: stage=$stage " +
+        "finalizeGeneration=$finalizeGeneration currentGeneration=$currentGeneration " +
+        "finalizeAcceptSeq=$finalizeAcceptSeq currentAcceptSeq=$currentAcceptSeq" +
+        "（finalizer 所属会话已被新停止/新会话取代：不写状态/不停旧会话/不重派 START/不清 marker）"
+
+    fun budgetExhaustedMessage(stage: String, budgetMs: Long = ServiceDestroyPolicy.FINALIZE_BUDGET_MS): String =
+        ServiceDestroyPolicy.finalizeBudgetExhaustedMessage(stage, budgetMs)
+}
+
+/**
+ * 1.0.16 第十一轮追加审计：finalizer 步骤守卫（生产 finalizeDestroy 与测试 fake 共用）。
+ *
+ * 捕获所属会话 (generation, acceptSeq) 与总预算 deadline；所有有副作用的步骤执行前调用
+ * [allowsStep]，需要等待的步骤用 [boundedWaitMs] 按剩余总预算截断。
+ */
+class FinalizeDestroyGuard(
+    val finalizeGeneration: Long,
+    val finalizeAcceptSeq: Long,
+    private val currentGeneration: () -> Long,
+    private val currentAcceptSeq: () -> Long,
+    private val nowMs: () -> Long,
+    budgetMs: Long = ServiceDestroyPolicy.FINALIZE_BUDGET_MS,
+) {
+    val budgetMs: Long = budgetMs.coerceAtLeast(0L)
+    val deadlineMs: Long = nowMs() + this.budgetMs
+
+    fun remainingBudgetMs(): Long = ServiceDestroyPolicy.remainingBudgetMs(deadlineMs, nowMs())
+
+    fun isCurrent(): Boolean = FinalizeDestroyPolicy.isCurrent(
+        finalizeGeneration,
+        currentGeneration(),
+        finalizeAcceptSeq,
+        currentAcceptSeq(),
+    )
+
+    fun decideStep(): FinalizeDestroyPolicy.Decision = FinalizeDestroyPolicy.decideStep(
+        finalizeGeneration = finalizeGeneration,
+        currentGeneration = currentGeneration(),
+        finalizeAcceptSeq = finalizeAcceptSeq,
+        currentAcceptSeq = currentAcceptSeq(),
+        remainingBudgetMs = remainingBudgetMs(),
+    )
+
+    /** 当前步骤是否允许执行（仍属于所属会话 + 总预算未耗尽）。 */
+    fun allowsStep(): Boolean = decideStep() == FinalizeDestroyPolicy.Decision.PROCEED
+
+    /** 将等待时长按剩余总预算截断（0 = 预算耗尽，必须跳过该步骤）。 */
+    fun boundedWaitMs(requestedMs: Long): Long =
+        FinalizeDestroyPolicy.boundedWaitMs(requestedMs, remainingBudgetMs())
+
+    fun staleSkipMessage(stage: String): String = FinalizeDestroyPolicy.staleSkipMessage(
+        stage = stage,
+        finalizeGeneration = finalizeGeneration,
+        currentGeneration = currentGeneration(),
+        finalizeAcceptSeq = finalizeAcceptSeq,
+        currentAcceptSeq = currentAcceptSeq(),
+    )
+
+    fun budgetExhaustedMessage(stage: String): String =
+        FinalizeDestroyPolicy.budgetExhaustedMessage(stage, budgetMs)
 }
 
 // ===== 1.0.16 第八轮追加审计：停止超时/等锁/队列有界 =====
@@ -1064,6 +1240,35 @@ object QueueRejectionSideEffectPolicy {
     ): String = "会话控制命令被拒绝/超时（source=$source）但会话状态为 $status " +
         "(requestGeneration=${requestGeneration ?: "-"} currentGeneration=$currentGeneration)：" +
         "不写 FAILED/error、不覆盖在途/健康会话"
+}
+
+/** 1.0.16 第十一轮追加审计：控制命令原子提交结果（盖戳后的命令 + 是否入队成功）。 */
+data class ControlSubmitResult(
+    val command: SessionControlCommand,
+    val accepted: Boolean,
+)
+
+/**
+ * 1.0.16 第十一轮追加审计：「acceptSeq 盖戳 + 入队」原子提交门。
+ *
+ * 旧实现先锁外 stamp 再 submit（或先 submit 再 stamp），并发提交与新会话接受（acceptSeq 递增）
+ * 交错时会出现队列顺序与盖戳序号不一致；且命令自带 acceptSeqAtSubmit（-1 或调用方预置）会被
+ * 直接放行，绕过盖戳。
+ *
+ * 现在：
+ *  - [lock] 必须是服务的 controlStateLock（与 sessionAcceptSeq 递增共用同一把锁）；
+ *  - 命令的 acceptSeqAtSubmit 一律在锁内被当前 acceptSeq 覆盖（[withAcceptSeqAtSubmit]）；
+ *  - 盖戳与 [enqueue] 在同一临界区内完成，不可能交错。
+ */
+class ControlCommandStampGate(
+    private val lock: Any,
+    private val acceptSeq: () -> Long,
+    private val enqueue: (SessionControlCommand) -> Boolean,
+) {
+    fun submit(command: SessionControlCommand): ControlSubmitResult = synchronized(lock) {
+        val stamped = command.withAcceptSeqAtSubmit(acceptSeq())
+        ControlSubmitResult(stamped, enqueue(stamped))
+    }
 }
 
 /**

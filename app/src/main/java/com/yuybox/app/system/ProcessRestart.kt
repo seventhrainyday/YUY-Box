@@ -44,6 +44,9 @@ object ProcessRestart {
     /** 26：进程重启单飞（同一时刻只允许一轮切核重启在尝试）。 */
     private val restartInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    /** 1.0.16 第十一轮追加审计：恢复 START 提前返回时用于判断是否正在进程重启交接中。 */
+    fun isRestartInFlight(): Boolean = restartInFlight.get()
+
     fun markAutoConnect(context: Context, enabled: Boolean, targetEngine: String? = null) {
         val normalizedTarget = targetEngine?.trim().orEmpty()
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -481,6 +484,8 @@ object ProcessRestart {
             .setAction(com.yuybox.app.service.YuyVpnService.ACTION_START)
             .putExtra(EXTRA_RESTORE_AFTER_SWITCH, true)
             .putExtra(EXTRA_TARGET_ENGINE, targetEngine.orEmpty())
+            // 1.0.16 第十一轮追加审计：把本轮跳板 requestToken 一并传给服务，destroy 重派时保留。
+            .putExtra(EXTRA_RESTART_GENERATION, generation.orEmpty())
         val started = runCatching {
             androidx.core.content.ContextCompat.startForegroundService(app, intent)
         }

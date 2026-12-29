@@ -31,8 +31,21 @@ sealed interface SessionControlCommand {
      * 1.0.16 第十轮追加审计：提交时的「新会话接受序号」（submitControlCommand 锁内盖戳）。
      * 队列拒绝/排队超时/等锁超时收尾必须带它做代次 + acceptSeq 复检，不能硬编码 -1 跳过检查。
      * -1 表示未知（直接构造命令的旧调用/测试），按保守处理。
+     * 1.0.16 第十一轮追加审计：服务提交入口在 controlStateLock 内一律覆盖盖戳
+     * （见 [withAcceptSeqAtSubmit]），命令自带的值（-1 或调用方预置）不得绕过盖戳。
      */
     val acceptSeqAtSubmit: Long
+
+    /**
+     * 1.0.16 第十一轮追加审计：用 [seq] 覆盖命令的 acceptSeqAtSubmit（无论原值是否为 -1/预置值）。
+     * 必须在与 sessionAcceptSeq 递增共用的控制状态锁内调用（见 ControlCommandStampGate）。
+     */
+    fun withAcceptSeqAtSubmit(seq: Long): SessionControlCommand = when (this) {
+        is Start -> copy(acceptSeqAtSubmit = seq)
+        is Reload -> copy(acceptSeqAtSubmit = seq)
+        is CycleMode -> copy(acceptSeqAtSubmit = seq)
+        is Stop -> copy(acceptSeqAtSubmit = seq)
+    }
 
     data class Start(
         override val source: String,
@@ -42,6 +55,13 @@ sealed interface SessionControlCommand {
         override val acceptSeqAtSubmit: Long = -1L,
         /** 1.0.16 第十轮：restore/trampoline START（入口已把状态写成 STARTING），被拒绝必须写终态。 */
         val restore: Boolean = false,
+        /**
+         * 1.0.16 第十一轮追加审计：restore START 的目标内核与跳板 requestToken。
+         * onDestroy 重派时必须原样带回（EXTRA_TARGET_ENGINE / EXTRA_RESTART_GENERATION），
+         * 不能让重派后的 START 变成「无目标/无令牌」的另一轮恢复。
+         */
+        val restoreTarget: String? = null,
+        val restartGeneration: String? = null,
     ) : SessionControlCommand
 
     data class Reload(
@@ -168,6 +188,25 @@ class SessionControlQueue(
         }
 
     /**
+     * 1.0.16 第十一轮追加审计：逐条取出过期命令（FIFO 顺序取第一条已过期的）。
+     * 看门狗用它在处理完一条后才取下一条：单条处理抛错/取消不会让同批其它过期命令
+     * 随整批出队而丢失（[expirePending] 仍保留给需要整批快照的调用方/测试）。
+     */
+    fun expireNext(maxWaitMs: Long = StopLockWaitPolicy.MAX_WAIT_MS): ExpiredCommand? =
+        synchronized(lock) {
+            val now = nowMs()
+            val index = pending.indexOfFirst { entry ->
+                (now - entry.enqueuedAtMs).coerceAtLeast(0L) >= maxWaitMs
+            }
+            if (index < 0) {
+                null
+            } else {
+                val entry = pending.removeAt(index)
+                ExpiredCommand(entry.command, (now - entry.enqueuedAtMs).coerceAtLeast(0L))
+            }
+        }
+
+    /**
      * 1.0.16 第七轮追加审计：排队等待超过 [maxWaitMs] 仍未执行的 STOP 出队并返回。
      * 消费者被前一条命令（例如挂起的 reload/start）卡住时，STOP 不能无限留在队列里让排在后面
      * 的新 START 永不执行：调用方必须按等锁超时同样写 FAILED + 清卡死标志。
@@ -232,6 +271,17 @@ object SessionDestroyDrainPolicy {
             .map { SessionDestroyDrainAction.RedispatchStart(it) }
         return stops + trailingStarts
     }
+
+    /**
+     * 1.0.16 第十一轮追加审计：onDestroy 已为 restore 写出 FAILED 终态（service-destroyed）时，
+     * 不得再把 pending 的 restore START 重派给新服务实例——否则新实例会把 FAILED 当未发生，
+     * 重新写 STARTING 并复活自动恢复。自动恢复只能由守卫看门狗/跳板以新 generation 重新发起。
+     * 非 restore 的用户 START 仍可重派（保留 userInitiated 语义）。
+     */
+    fun shouldRedispatchStartAfterDestroy(
+        start: SessionControlCommand.Start,
+        restoreTerminalWritten: Boolean,
+    ): Boolean = !(start.restore && restoreTerminalWritten)
 }
 
 /**
@@ -270,7 +320,18 @@ class QueueDeadlineWatcher(
         scope.launch {
             try {
                 while (currentCoroutineContext().isActive) {
-                    queue.expirePending(maxWaitMs).forEach(onExpired)
+                    // 1.0.16 第十一轮追加审计：逐条取出并处理过期命令；单条抛错只上报 onError，
+                    // 继续处理剩余命令（整批出队后 forEach 抛错会丢掉同批尚未处理的命令）。
+                    while (true) {
+                        val expired = queue.expireNext(maxWaitMs) ?: break
+                        try {
+                            onExpired(expired)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            runCatching { onError(t) }
+                        }
+                    }
                     if (!queue.hasPending()) break
                     delay(intervalMs.coerceAtLeast(1L))
                 }

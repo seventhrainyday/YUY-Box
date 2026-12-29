@@ -202,6 +202,17 @@ class EngineRestartActivity : Activity() {
             oldProcessPhaseDone = true
             if (!oldExited) {
                 // 旧进程仍在：不得在旧进程里启动 MainActivity（会复用旧进程/旧内核）；跳板退出，保持 fail-closed。
+                // 1.0.16 第十一轮：跳板放弃且不再拉 UI 时必须写 failed 终态，不能让看门狗/UI 永远等 requested。
+                val abortedRequest = resolveRequest()
+                if (abortedRequest?.enabled == true &&
+                    (abortedRequest.generation.isNullOrBlank() ||
+                        RestoreHandoffPolicy.trampolineGenerationMatches(abortedRequest.generation, requestToken))
+                ) {
+                    ProcessRestart.writeRestoreStatus(
+                        this,
+                        RestoreHandoffPolicy.failedStatus("old-process-not-exited"),
+                    )
+                }
                 PersistentLog.append(
                     "ERROR",
                     "[ENGINE] old process exit lock still held after wait (attempt=$attempt); trampoline exits without launching MainActivity",

@@ -190,4 +190,131 @@ class RestoreHandoffPolicyTest {
         assertTrue(fromExtra!!.enabled)
         assertEquals("xray", fromExtra.targetEngine)
     }
+
+    // ===== 1.0.16 第十一轮追加审计：restore 终态信号归属校验 =====
+
+    @Test
+    fun restoreSignalConsumesOnlyMatchingGenerationAndTarget() {
+        val pending = RestoreSignalPolicy.Pending(generation = 7L, target = "xray", restartToken = "1000-42")
+        assertTrue(
+            "同代次同目标的 started/failed 才能消费本轮恢复信号",
+            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(generation = 7L, target = "xray")),
+        )
+        assertTrue(
+            "事件未带 target 时只按 generation 校验",
+            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(generation = 7L)),
+        )
+        assertFalse(
+            "旧代次失败不得误消费本轮恢复信号",
+            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(generation = 6L, target = "xray")),
+        )
+        assertFalse(
+            "空 generation 的非全局事件不得消费任何 pending",
+            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(target = "xray")),
+        )
+        assertFalse(
+            "目标内核不一致不得消费",
+            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(generation = 7L, target = "mihomo")),
+        )
+        assertTrue(
+            "用户停止/服务销毁是全局终态，必须能终结任意 pending",
+            RestoreSignalPolicy.matches(pending, RestoreSignalPolicy.Event(force = true)),
+        )
+        // pending 目标为空（active 任意内核）：带 target 的事件仍匹配。
+        val activeTarget = RestoreSignalPolicy.Pending(generation = 7L, target = null)
+        assertTrue(
+            RestoreSignalPolicy.matches(activeTarget, RestoreSignalPolicy.Event(generation = 7L, target = "mihomo")),
+        )
+        // 同一代次内新旧恢复请求重叠：startId 不匹配的旧命令不得消费新 pending。
+        val withStartId = RestoreSignalPolicy.Pending(generation = 7L, target = "xray", startId = 9)
+        assertFalse(
+            RestoreSignalPolicy.matches(
+                withStartId,
+                RestoreSignalPolicy.Event(generation = 7L, target = "xray", startId = 8),
+            ),
+        )
+        assertTrue(
+            RestoreSignalPolicy.matches(
+                withStartId,
+                RestoreSignalPolicy.Event(generation = 7L, target = "xray", startId = 9),
+            ),
+        )
+        assertTrue(
+            "事件未带 startId 时不做额外限制（内部路径仍按 generation/target）",
+            RestoreSignalPolicy.matches(withStartId, RestoreSignalPolicy.Event(generation = 7L, target = "xray")),
+        )
+    }
+
+    @Test
+    fun restorePreservedOrEarlyReturnPathsAlwaysWriteTerminalStatus() {
+        // 健康 STARTED 已达成恢复目标 → started。
+        assertEquals(
+            RestoreHandoffPolicy.STATUS_STARTED,
+            RestoreSignalPolicy.terminalStatusForPreserved(generationStale = false, healthyStarted = true),
+        )
+        // 非健康（在途 STARTING/被取代）→ 必须写 failed，不能悬挂。
+        val preservedFailed = RestoreSignalPolicy.terminalStatusForPreserved(
+            generationStale = false,
+            healthyStarted = false,
+        )
+        assertTrue(RestoreHandoffPolicy.isFailedStatus(preservedFailed))
+        assertTrue(preservedFailed.contains("restore-preserved-without-terminal"))
+        // 代次已变：即使当前有健康会话也不是本轮恢复的结果 → failed(stale-generation)。
+        val stale = RestoreSignalPolicy.terminalStatusForPreserved(
+            generationStale = true,
+            healthyStarted = true,
+        )
+        assertTrue(RestoreHandoffPolicy.isFailedStatus(stale))
+        assertTrue(stale.contains("stale-generation"))
+        // 命令正常返回但没有任何路径写终态的兜底。
+        assertEquals(
+            RestoreHandoffPolicy.STATUS_STARTED,
+            RestoreSignalPolicy.terminalStatusForEarlyReturn(healthyStarted = true),
+        )
+        val earlyFailed = RestoreSignalPolicy.terminalStatusForEarlyReturn(healthyStarted = false)
+        assertTrue(RestoreHandoffPolicy.isFailedStatus(earlyFailed))
+        assertTrue(earlyFailed.contains("restore-early-return"))
+    }
+
+    @Test
+    fun stopOnlyTerminatesRestoreRequestsThatArrivedBeforeIt() {
+        // 恢复 START 在 STOP 之前到达：STOP 必须终结它。
+        assertTrue(RestoreSignalPolicy.stopShouldTerminatePending(pendingStartId = 5, stopStartId = 6))
+        assertTrue(RestoreSignalPolicy.stopShouldTerminatePending(pendingStartId = 6, stopStartId = 6))
+        // 恢复 START 在 STOP 之后才到达（startId 更大）：旧 STOP 不得误消费它。
+        assertFalse(RestoreSignalPolicy.stopShouldTerminatePending(pendingStartId = 7, stopStartId = 6))
+        // 无法判断停止序号时保守终结。
+        assertTrue(RestoreSignalPolicy.stopShouldTerminatePending(pendingStartId = 7, stopStartId = null))
+    }
+
+    @Test
+    fun inFlightRestoreCommandCannotConsumeNewerPendingButQueueRejectionCanFinalizeItsOwn() {
+        // 旧命令（startId=5）还在处理，pending 已被新恢复请求（startId=6）取代：
+        // 旧命令不带 startId 的内部信号必须被拒绝。
+        assertTrue(
+            RestoreSignalPolicy.shouldRejectInFlightSignal(
+                pendingStartId = 6,
+                inFlightStartId = 5,
+                eventStartId = null,
+            ),
+        )
+        assertTrue(
+            RestoreSignalPolicy.shouldRejectInFlightSignal(
+                pendingStartId = 6,
+                inFlightStartId = 5,
+                eventStartId = 5,
+            ),
+        )
+        // 显式携带 pending startId 的归属方（队列满拒绝时命令未入队）可以写自己的终态。
+        assertFalse(
+            RestoreSignalPolicy.shouldRejectInFlightSignal(
+                pendingStartId = 6,
+                inFlightStartId = 5,
+                eventStartId = 6,
+            ),
+        )
+        // 没有 in-flight 命令，或 in-flight 就是 pending 归属方：放行。
+        assertFalse(RestoreSignalPolicy.shouldRejectInFlightSignal(6, 0, null))
+        assertFalse(RestoreSignalPolicy.shouldRejectInFlightSignal(6, 6, null))
+    }
 }

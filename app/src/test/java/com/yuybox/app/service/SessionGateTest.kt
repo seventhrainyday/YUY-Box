@@ -1635,4 +1635,293 @@ class SessionGateTest {
             ),
         )
     }
+
+    // ===== 1.0.16 第十一轮追加审计：原子盖戳入队 / 正常 Stop acceptSeq 复检 / 逐条过期 =====
+
+    @Test
+    fun controlCommandStampGateAlwaysOverridesPresetAcceptSeq() {
+        val lock = Any()
+        val seq = java.util.concurrent.atomic.AtomicLong(3L)
+        val enqueued = mutableListOf<SessionControlCommand>()
+        val gate = ControlCommandStampGate(lock, { seq.get() }) {
+            enqueued += it
+            true
+        }
+
+        // 预置 -1 与调用方预置值（99/42/7）都必须被锁内当前 acceptSeq 覆盖，不得绕过盖戳。
+        gate.submit(
+            SessionControlCommand.Start(
+                source = "ACTION_START",
+                requestGeneration = 1L,
+                startId = 1,
+                acceptSeqAtSubmit = -1L,
+            ),
+        )
+        gate.submit(
+            SessionControlCommand.Reload(
+                source = "ACTION_RELOAD",
+                requestGeneration = 1L,
+                startId = 2,
+                acceptSeqAtSubmit = 99L,
+            ),
+        )
+        gate.submit(
+            SessionControlCommand.CycleMode(
+                source = "ACTION_CYCLE_MODE",
+                requestGeneration = 1L,
+                acceptSeqAtSubmit = 42L,
+            ),
+        )
+        gate.submit(
+            SessionControlCommand.Stop(
+                source = "ACTION_STOP",
+                stopGeneration = 1L,
+                userStop = true,
+                stopStartId = 1,
+                acceptSeqAtSubmit = 7L,
+            ),
+        )
+
+        assertEquals(listOf(3L, 3L, 3L, 3L), enqueued.map { it.acceptSeqAtSubmit })
+        assertEquals(4, enqueued.size)
+    }
+
+    @Test
+    fun controlCommandStampGateHoldsSharedLockAcrossStampAndEnqueue() {
+        val lock = Any()
+        val seq = java.util.concurrent.atomic.AtomicLong(5L)
+        val bumpDone = java.util.concurrent.CountDownLatch(1)
+        var acceptSeqChangedDuringEnqueue = true
+        val gate = ControlCommandStampGate(lock, { seq.get() }) {
+            val bumper = Thread {
+                synchronized(lock) { seq.incrementAndGet() }
+                bumpDone.countDown()
+            }
+            bumper.start()
+            // 入队回调仍在 controlStateLock 内：并发的 acceptSeq 递增必须被挡在锁外。
+            acceptSeqChangedDuringEnqueue =
+                bumpDone.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+            true
+        }
+        val result = gate.submit(
+            SessionControlCommand.Start(
+                source = "ACTION_START",
+                requestGeneration = 1L,
+                startId = 1,
+                acceptSeqAtSubmit = 99L,
+            ),
+        )
+
+        assertEquals(5L, result.command.acceptSeqAtSubmit)
+        assertFalse("盖戳与入队期间必须持有同一把锁，acceptSeq 不得交错递增", acceptSeqChangedDuringEnqueue)
+        assertTrue("提交返回后锁释放，等待的递增必须完成", bumpDone.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(6L, seq.get())
+    }
+
+    @Test
+    fun stopRequestPolicyRejectsSameGenerationNewSessionAcceptSeq() {
+        assertNull(StopRequestPolicy.staleAcceptSeqReason(acceptSeqAtSubmit = 2L, currentAcceptSeq = 2L))
+        assertNull(StopRequestPolicy.staleAcceptSeqReason(acceptSeqAtSubmit = -1L, currentAcceptSeq = 9L))
+        val reason = StopRequestPolicy.staleAcceptSeqReason(acceptSeqAtSubmit = 2L, currentAcceptSeq = 3L)
+        assertNotNull(reason)
+        assertTrue(reason!!.contains("stale acceptSeq"))
+        assertTrue(reason.contains("2"))
+        assertTrue(reason.contains("3"))
+    }
+
+    @Test
+    fun expireNextRemovesOneExpiredCommandAtATime() {
+        var clock = 0L
+        val queue = SessionControlQueue(nowMs = { clock })
+        assertTrue(
+            queue.submit(
+                SessionControlCommand.Start(source = "ACTION_START", requestGeneration = 1L, startId = 1),
+            ),
+        )
+        assertTrue(
+            queue.submit(
+                SessionControlCommand.Stop(
+                    source = "ACTION_STOP",
+                    stopGeneration = 2L,
+                    userStop = true,
+                    stopStartId = 2,
+                ),
+            ),
+        )
+        clock = StopLockWaitPolicy.MAX_WAIT_MS - 1
+        assertNull(queue.expireNext())
+        assertEquals(2, queue.pendingCount())
+
+        clock = StopLockWaitPolicy.MAX_WAIT_MS
+        assertEquals("ACTION_START", queue.expireNext()?.command?.source)
+        assertEquals("每次只取一条，剩余命令仍在队列里", 1, queue.pendingCount())
+        assertEquals("ACTION_STOP", queue.expireNext()?.command?.source)
+        assertTrue(queue.pendingSnapshot().isEmpty())
+        assertNull(queue.expireNext())
+    }
+
+    // ===== 1.0.16 第十一轮追加审计：finalizer 会话归属守卫 + 总预算硬上限 =====
+
+    @Test
+    fun finalizeDestroyPolicyRequiresGenerationAndAcceptSeqAndHardBudget() {
+        // 仍属于所属会话（generation + acceptSeq 都未变）才允许步骤。
+        assertTrue(FinalizeDestroyPolicy.isCurrent(5L, 5L, 2L, 2L))
+        assertFalse("代次已前进（新停止/新会话）不得继续 finalize", FinalizeDestroyPolicy.isCurrent(5L, 6L, 2L, 2L))
+        assertFalse("同代次但新会话已接受（acceptSeq 前进）不得继续 finalize", FinalizeDestroyPolicy.isCurrent(5L, 5L, 2L, 3L))
+        assertTrue("acceptSeq 未捕获（<0）按旧路径只比代次", FinalizeDestroyPolicy.isCurrent(5L, 5L, -1L, 9L))
+
+        // 步骤门禁：stale 优先于预算；预算为 0 时任何等待步骤必须跳过。
+        assertEquals(
+            FinalizeDestroyPolicy.Decision.STALE_IGNORE,
+            FinalizeDestroyPolicy.decideStep(5L, 6L, 2L, 2L, remainingBudgetMs = 100L),
+        )
+        assertEquals(
+            FinalizeDestroyPolicy.Decision.BUDGET_EXHAUSTED,
+            FinalizeDestroyPolicy.decideStep(5L, 5L, 2L, 2L, remainingBudgetMs = 0L),
+        )
+        assertEquals(
+            FinalizeDestroyPolicy.Decision.PROCEED,
+            FinalizeDestroyPolicy.decideStep(5L, 5L, 2L, 2L, remainingBudgetMs = 1L),
+        )
+        assertFalse(FinalizeDestroyPolicy.shouldRunStep(5L, 5L, 2L, 2L, 0L))
+        assertTrue(FinalizeDestroyPolicy.shouldRunStep(5L, 5L, 2L, 2L, 1L))
+        // 清 user-stop marker 前同样必须校验会话归属：过期 finalizer 不得清 marker。
+        assertTrue(FinalizeDestroyPolicy.shouldClearUserStopMarker(5L, 5L, 2L, 2L))
+        assertFalse(FinalizeDestroyPolicy.shouldClearUserStopMarker(5L, 6L, 2L, 2L))
+        assertFalse(FinalizeDestroyPolicy.shouldClearUserStopMarker(5L, 5L, 2L, 3L))
+
+        // 等待时长按剩余总预算截断（不是每步各自给完整超时）。
+        assertEquals(1_000L, FinalizeDestroyPolicy.boundedWaitMs(2_000L, 1_000L))
+        assertEquals(2_000L, FinalizeDestroyPolicy.boundedWaitMs(2_000L, 5_000L))
+        assertEquals(0L, FinalizeDestroyPolicy.boundedWaitMs(2_000L, 0L))
+        assertEquals(0L, FinalizeDestroyPolicy.boundedWaitMs(-5L, 1_000L))
+        assertEquals(300L, FinalizeDestroyPolicy.stopFlowBudgetMs(2_000L, 300L))
+
+        val stale = FinalizeDestroyPolicy.staleSkipMessage("pendingStops", 5L, 6L, 2L, 2L)
+        assertTrue(stale.contains("stale onDestroy finalize step skipped"))
+        assertTrue(stale.contains("pendingStops"))
+        assertTrue(stale.contains("不写状态"))
+        assertTrue(stale.contains("不重派 START"))
+        assertTrue(stale.contains("不清 marker"))
+        assertTrue(FinalizeDestroyPolicy.budgetExhaustedMessage("engineStop").contains("预算耗尽"))
+    }
+
+    @Test
+    fun finalizeDestroyGuardBudgetIsCumulativeHardCapAcrossSteps() {
+        var now = 0L
+        var generation = 7L
+        var acceptSeq = 4L
+        val guard = FinalizeDestroyGuard(
+            finalizeGeneration = 7L,
+            finalizeAcceptSeq = 4L,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+            nowMs = { now },
+            budgetMs = ServiceDestroyPolicy.FINALIZE_BUDGET_MS,
+        )
+        assertEquals(ServiceDestroyPolicy.FINALIZE_BUDGET_MS, guard.remainingBudgetMs())
+        assertTrue(guard.allowsStep())
+        // 第一步等待截断到剩余预算。
+        assertEquals(
+            ServiceDestroyPolicy.FINALIZE_BUDGET_MS,
+            guard.boundedWaitMs(ServiceDestroyPolicy.FINALIZE_BUDGET_MS * 10),
+        )
+        // 第一步消耗 3s：第二步只能拿到剩余 5s。
+        now = 3_000L
+        assertEquals(ServiceDestroyPolicy.FINALIZE_BUDGET_MS - 3_000L, guard.remainingBudgetMs())
+        assertEquals(1_500L, guard.boundedWaitMs(1_500L))
+        assertEquals(
+            ServiceDestroyPolicy.FINALIZE_BUDGET_MS - 3_000L,
+            guard.boundedWaitMs(ServiceDestroyPolicy.FINALIZE_BUDGET_MS),
+        )
+        // 累计消耗完总预算：后续步骤一律 BUDGET_EXHAUSTED（不能再拿一份新的超时）。
+        now = ServiceDestroyPolicy.FINALIZE_BUDGET_MS
+        assertEquals(0L, guard.remainingBudgetMs())
+        assertEquals(FinalizeDestroyPolicy.Decision.BUDGET_EXHAUSTED, guard.decideStep())
+        assertFalse(guard.allowsStep())
+        assertEquals(0L, guard.boundedWaitMs(2_000L))
+        assertTrue(guard.budgetExhaustedMessage("guardConfirm").contains("预算耗尽"))
+
+        // 期间代次/acceptSeq 前进：即使还有预算也必须 stale 跳过。
+        now = 1_000L
+        generation = 8L
+        assertEquals(FinalizeDestroyPolicy.Decision.STALE_IGNORE, guard.decideStep())
+        assertFalse(guard.allowsStep())
+        assertTrue(guard.staleSkipMessage("writeState").contains("stale"))
+
+        // 同代次新会话被接受（acceptSeq 前进）同样 stale。
+        generation = 7L
+        acceptSeq = 5L
+        assertFalse(guard.allowsStep())
+        assertEquals(FinalizeDestroyPolicy.Decision.STALE_IGNORE, guard.decideStep())
+    }
+
+    @Test
+    fun stopFlowGuardStopBudgetIsBoundedByPolicyConstant() {
+        assertTrue(EngineStopBoundPolicy.STOPFLOW_GUARD_STOP_TIMEOUT_MS in 1..5_000L)
+        val msg = EngineStopBoundPolicy.guardStopBudgetExhaustedMessage("stopFlow")
+        assertTrue(msg.contains("预算已耗尽"))
+        assertTrue(msg.contains("收尾入口"))
+    }
+
+    // ===== 1.0.16 第十一轮追加审计：destroy 重派 restore START 与终态一致 =====
+
+    @Test
+    fun destroyNeverRedispatchesRestoreStartAfterFailedTerminalWritten() {
+        val restoreStart = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = 7L,
+            startId = 1,
+            userInitiated = false,
+            restore = true,
+            restoreTarget = "xray",
+            restartGeneration = "1000-42",
+        )
+        assertFalse(
+            "destroy 已写 FAILED(service-destroyed) 时重派 restore START 会复活自动恢复",
+            SessionDestroyDrainPolicy.shouldRedispatchStartAfterDestroy(
+                restoreStart,
+                restoreTerminalWritten = true,
+            ),
+        )
+        assertTrue(
+            "destroy 未写 restore 终态时允许按原 extra 重派",
+            SessionDestroyDrainPolicy.shouldRedispatchStartAfterDestroy(
+                restoreStart,
+                restoreTerminalWritten = false,
+            ),
+        )
+        val userStart = restoreStart.copy(
+            restore = false,
+            restoreTarget = null,
+            restartGeneration = null,
+        )
+        assertTrue(
+            "非 restore 的用户 START 仍可重派（保留 userInitiated）",
+            SessionDestroyDrainPolicy.shouldRedispatchStartAfterDestroy(
+                userStart,
+                restoreTerminalWritten = true,
+            ),
+        )
+    }
+
+    @Test
+    fun startCommandKeepsRestoreExtrasForDestroyRedispatch() {
+        val start = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = 7L,
+            startId = 3,
+            userInitiated = false,
+            restore = true,
+            restoreTarget = "xray",
+            restartGeneration = "1000-42",
+        )
+        assertEquals("xray", start.restoreTarget)
+        assertEquals("1000-42", start.restartGeneration)
+        val copied = start.copy(acceptSeqAtSubmit = 5L)
+        assertEquals("xray", copied.restoreTarget)
+        assertEquals("1000-42", copied.restartGeneration)
+        assertTrue(copied.restore)
+        assertFalse(copied.userInitiated)
+    }
 }

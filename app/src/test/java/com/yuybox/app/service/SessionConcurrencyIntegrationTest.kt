@@ -76,7 +76,16 @@ class SessionConcurrencyIntegrationTest {
         nowMs: () -> Long = { System.currentTimeMillis() },
     ) : SessionStopFlow.Effects {
         val queue = SessionControlQueue(nowMs = nowMs)
-        val stopFlow = SessionStopFlow(generation, this)
+        /** 1.0.16 第十一轮：与生产 controlStateLock 等价（acceptSeq 递增与盖戳入队共用同一把锁）。 */
+        private val controlStateLock = Any()
+        /** 对应 YuyVpnService.controlCommandStampGate：盖戳 + 入队原子完成，预置 acceptSeq 一律被覆盖。 */
+        private val stampGate = ControlCommandStampGate(
+            lock = controlStateLock,
+            acceptSeq = { acceptSeq },
+            enqueue = { queue.submit(it) },
+        )
+        // 1.0.16 第十一轮：stopFlow 与测试虚拟时钟共用 nowMs（预算截断测试可确定性推进）。
+        val stopFlow = SessionStopFlow(generation, this, nowMs)
         /** 与生产代码 YuyVpnService.sessionMutex 等价的串行锁（stopFlow 与 reload 必须共用）。 */
         val sessionMutex = Mutex()
 
@@ -161,11 +170,13 @@ class SessionConcurrencyIntegrationTest {
         /** 1.0.16 第八轮 (a)：新会话接受序号（对应 YuyVpnService.sessionAcceptSeq）。 */
         private var acceptSeq = 0L
         fun acceptSeqForTest(): Long = acceptSeq
-        fun acceptNewSessionForTest() { acceptSeq++ }
+        fun acceptNewSessionForTest() { synchronized(controlStateLock) { acceptSeq++ } }
         private var delayedCleanupJob: Job? = null
         private var delayedCleanupGeneration: Long = -1L
         /** 1.0.16 第九轮：停止超时进入控制锁前的并发注入点（模拟 stale 预检后的窗口）。 */
         var stopTimeoutHook: (() -> Unit)? = null
+        /** 1.0.16 第十一轮：自动重试耗尽写状态前的并发注入点（模拟同代次新会话 acceptSeq 前进）。 */
+        var stopRetryExhaustedHook: (() -> Unit)? = null
         /** 1.0.16 第九轮：超时/拒绝收尾遇到 STARTED/STARTING 而保留状态/error 的次数。 */
         var stopTimeoutPreservedActive = 0
         var activeSessionTimeoutsPreserved = 0
@@ -212,14 +223,12 @@ class SessionConcurrencyIntegrationTest {
             stopInProgressFlag = true
             val stopGeneration = generation.next()
             userStopMarker = true // 入口同步 recordUserStop
-            queue.submit(
-                stampAcceptSeq(
-                    SessionControlCommand.Stop(
-                        source = "ACTION_STOP",
-                        stopGeneration = stopGeneration,
-                        userStop = true,
-                        stopStartId = startId,
-                    ),
+            stampGate.submit(
+                SessionControlCommand.Stop(
+                    source = "ACTION_STOP",
+                    stopGeneration = stopGeneration,
+                    userStop = true,
+                    stopStartId = startId,
                 ),
             )
         }
@@ -228,15 +237,13 @@ class SessionConcurrencyIntegrationTest {
             stopInProgressFlag = true
             val revokeGeneration = generation.next()
             userStopMarker = true // 入口同步 recordUserStop
-            queue.submit(
-                stampAcceptSeq(
-                    SessionControlCommand.Stop(
-                        source = "onRevoke",
-                        stopGeneration = revokeGeneration,
-                        userStop = false,
-                        stopStartId = latestStartCommandId,
-                        postErrorMessage = "VPN 权限已被系统或其他应用撤销",
-                    ),
+            stampGate.submit(
+                SessionControlCommand.Stop(
+                    source = "onRevoke",
+                    stopGeneration = revokeGeneration,
+                    userStop = false,
+                    stopStartId = latestStartCommandId,
+                    postErrorMessage = "VPN 权限已被系统或其他应用撤销",
                 ),
             )
         }
@@ -260,15 +267,13 @@ class SessionConcurrencyIntegrationTest {
                     error = null
                 }
             }
-            queue.submit(
-                stampAcceptSeq(
-                    SessionControlCommand.Start(
-                        source = "ACTION_START",
-                        requestGeneration = requestGeneration,
-                        startId = startId,
-                        userInitiated = userInitiated,
-                        restore = restore,
-                    ),
+            stampGate.submit(
+                SessionControlCommand.Start(
+                    source = "ACTION_START",
+                    requestGeneration = requestGeneration,
+                    startId = startId,
+                    userInitiated = userInitiated,
+                    restore = restore,
                 ),
             )
         }
@@ -279,30 +284,17 @@ class SessionConcurrencyIntegrationTest {
             expectedEngineGeneration: Long? = currentEngine?.generation,
             expectedEngine: Any? = currentEngine,
         ) {
-            queue.submit(
-                stampAcceptSeq(
-                    SessionControlCommand.Stop(
-                        source = "EngineEvent.StopRequested",
-                        stopGeneration = null,
-                        userStop = false,
-                        stopStartId = startId,
-                        expectedEngine = expectedEngine,
-                        expectedGeneration = expectedGeneration,
-                        expectedEngineGeneration = expectedEngineGeneration,
-                    ),
+            stampGate.submit(
+                SessionControlCommand.Stop(
+                    source = "EngineEvent.StopRequested",
+                    stopGeneration = null,
+                    userStop = false,
+                    stopStartId = startId,
+                    expectedEngine = expectedEngine,
+                    expectedGeneration = expectedGeneration,
+                    expectedEngineGeneration = expectedEngineGeneration,
                 ),
             )
-        }
-
-        /** 对应 YuyVpnService.submitControlCommand：提交时在控制锁内给控制命令盖 acceptSeq 戳。 */
-        private fun stampAcceptSeq(command: SessionControlCommand): SessionControlCommand {
-            if (command.acceptSeqAtSubmit >= 0L) return command
-            return when (command) {
-                is SessionControlCommand.Start -> command.copy(acceptSeqAtSubmit = acceptSeq)
-                is SessionControlCommand.Reload -> command.copy(acceptSeqAtSubmit = acceptSeq)
-                is SessionControlCommand.CycleMode -> command.copy(acceptSeqAtSubmit = acceptSeq)
-                is SessionControlCommand.Stop -> command.copy(acceptSeqAtSubmit = acceptSeq)
-            }
         }
 
         // ===== 队列单消费者（对应 YuyVpnService.handleControlCommand）=====
@@ -630,19 +622,26 @@ class SessionConcurrencyIntegrationTest {
                     return false
                 }
                 // 1.0.16 第九轮：StopRequested（stopGeneration==null）在锁内复检代次 + acceptSeq 后再推进。
-                val resolvedStopGeneration = if (command.stopGeneration == null) {
-                    val currentGeneration = generation.current()
-                    val currentAcceptSeq = acceptSeq
-                    if ((command.expectedGeneration != null && command.expectedGeneration != currentGeneration) ||
-                        (command.acceptSeqAtSubmit >= 0L && command.acceptSeqAtSubmit != currentAcceptSeq)
-                    ) {
+                // 1.0.16 第十一轮：正常 Stop（stopGeneration!=null）同样在锁内复检 acceptSeq：
+                // 代次相同但新会话已接受（acceptSeq 前进）时旧 Stop 不得停新会话。
+                val resolvedStopGeneration = synchronized(controlStateLock) {
+                    val acceptSeqStale = StopRequestPolicy.staleAcceptSeqReason(command.acceptSeqAtSubmit, acceptSeq)
+                    if (acceptSeqStale != null) {
                         staleStopIgnoredInsideLock++
-                        logs += "inside-lock stale stop ignored: StopRequested generation/acceptSeq changed"
+                        logs += "inside-lock stale stop ignored: $acceptSeqStale"
                         return false
                     }
-                    generation.next().also { persistedGeneration = it }
-                } else {
-                    command.stopGeneration
+                    if (command.stopGeneration == null) {
+                        val currentGeneration = generation.current()
+                        if (command.expectedGeneration != null && command.expectedGeneration != currentGeneration) {
+                            staleStopIgnoredInsideLock++
+                            logs += "inside-lock stale stop ignored: StopRequested generation changed"
+                            return false
+                        }
+                        generation.next().also { persistedGeneration = it }
+                    } else {
+                        command.stopGeneration
+                    }
                 }
                 stopFlowRuns++
                 val handled = stopFlow.run(
@@ -923,7 +922,7 @@ class SessionConcurrencyIntegrationTest {
                 reloadGate.await()
                 if (stopInProgressFlag || stoppingFlag || generation.current() != token) {
                     // settleSupersededSession：引擎/TUN 真实收尾，状态按 SessionSupersededPolicy 写终态。
-                    val stopOk = cleanupEngineAndSession()
+                    val stopOk = cleanupEngineAndSession(Long.MAX_VALUE)
                     supersededCleanups++
                     status = SessionSupersededPolicy.terminalStatus(status, engineStillRunning = !stopOk)
                     return@withLock
@@ -1047,7 +1046,7 @@ class SessionConcurrencyIntegrationTest {
                         cancelDelayedStopCleanup()
                         stopInProgressFlag = false
                         stoppingFlag = false
-                        acceptSeq++
+                        synchronized(controlStateLock) { acceptSeq++ }
                         engineStartCalls++
                         currentEngine = FakeEngine()
                         engineRunning = true
@@ -1076,7 +1075,7 @@ class SessionConcurrencyIntegrationTest {
             status = ConnectionStatus.STOPPING
         }
 
-        override suspend fun cleanupEngineAndSession(): Boolean {
+        override suspend fun cleanupEngineAndSession(budgetMs: Long): Boolean {
             val primary = currentEngine
             val pending = pendingStopEngine
             currentEngine = null
@@ -1135,7 +1134,7 @@ class SessionConcurrencyIntegrationTest {
 
         override fun stopForeground() { foregroundStops++ }
 
-        override suspend fun stopGuard(): GuardStopEvidence {
+        override suspend fun stopGuard(timeoutMs: Long): GuardStopEvidence {
             guardStopCalls++
             if (guardStopSucceeds) {
                 guardBlocking = false
@@ -1262,7 +1261,12 @@ class SessionConcurrencyIntegrationTest {
                         "stopFlow",
                         StopFlowRetryPolicy.MAX_AUTO_RETRIES,
                     )
+                    stopRetryExhaustedHook?.invoke()
+                    stopRetryExhaustedHook = null
+                    // 1.0.16 第十一轮：重试耗尽写状态前除代次外还必须验 acceptSeq：
+                    // 同代次下新会话被接受（acceptSeq 前进）时不得覆盖其状态/错误。
                     if (generation.current() == stopGeneration &&
+                        (stopRetryAcceptSeq < 0L || acceptSeq == stopRetryAcceptSeq) &&
                         status != ConnectionStatus.STARTED && status != ConnectionStatus.STARTING
                     ) {
                         engineStopConfirmed = false
@@ -1286,6 +1290,90 @@ class SessionConcurrencyIntegrationTest {
             stopStartId: Int?,
             nextAttempt: Int,
         ): Boolean = scheduleStopRetry(stopGeneration, userStop, stopStartId, nextAttempt)
+
+        // ===== 1.0.16 第十一轮：onDestroy 后台 finalizer fake（与 YuyVpnService.finalizeDestroy 同一守卫策略）=====
+
+        data class FinalizerResult(
+            var stateWrites: Int = 0,
+            var stopExecuted: Int = 0,
+            var startsRedispatched: Int = 0,
+            var markerCleared: Boolean = false,
+            var guardConfirmCalls: Int = 0,
+        )
+
+        /**
+         * 模拟 YuyVpnService.finalizeDestroy：每个副作用步骤（排空 STOP / 写状态 / 守卫确认 /
+         * 重派 START / 清 user-stop marker）前用 FinalizeDestroyGuard 校验所属会话
+         * (generation, acceptSeq) 与剩余总预算；过期或预算耗尽则跳过并记日志。
+         */
+        suspend fun runFinalizerForTest(
+            finalizeGeneration: Long,
+            finalizeAcceptSeq: Long,
+            pendingStops: List<SessionControlCommand.Stop> = emptyList(),
+            pendingStarts: List<SessionControlCommand.Start> = emptyList(),
+            budgetMs: Long = ServiceDestroyPolicy.FINALIZE_BUDGET_MS,
+            nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+            onBeforeStep: (String) -> Unit = {},
+        ): FinalizerResult {
+            val result = FinalizerResult()
+            val guard = FinalizeDestroyGuard(
+                finalizeGeneration = finalizeGeneration,
+                finalizeAcceptSeq = finalizeAcceptSeq,
+                currentGeneration = { generation.current() },
+                currentAcceptSeq = { acceptSeq },
+                nowMs = nowMs,
+                budgetMs = budgetMs,
+            )
+            fun skipStep(stage: String) {
+                when (guard.decideStep()) {
+                    FinalizeDestroyPolicy.Decision.PROCEED -> Unit
+                    FinalizeDestroyPolicy.Decision.STALE_IGNORE ->
+                        logs += guard.staleSkipMessage(stage)
+                    FinalizeDestroyPolicy.Decision.BUDGET_EXHAUSTED ->
+                        logs += guard.budgetExhaustedMessage(stage)
+                }
+            }
+            for (command in pendingStops) {
+                onBeforeStep("pendingStop")
+                if (!guard.allowsStep()) {
+                    skipStep("pendingStop")
+                    continue
+                }
+                result.stopExecuted++
+                executeDrainedStop(command)
+            }
+            onBeforeStep("writeState")
+            // 状态写入不是等待步骤：只要求仍属于所属会话（预算耗尽也要写最终状态，不能留假 STARTED）。
+            if (guard.isCurrent()) {
+                result.stateWrites++
+                status = ConnectionStatus.STOPPED
+                error = null
+            } else {
+                logs += guard.staleSkipMessage("writeState")
+            }
+            onBeforeStep("guardConfirm")
+            if (guard.allowsStep()) {
+                result.guardConfirmCalls++
+            } else {
+                skipStep("guardConfirm")
+            }
+            for (start in pendingStarts) {
+                onBeforeStep("redispatchStart")
+                if (!guard.allowsStep()) {
+                    skipStep("redispatchStart")
+                    continue
+                }
+                result.startsRedispatched++
+            }
+            onBeforeStep("clearUserStopMarker")
+            if (guard.allowsStep()) {
+                result.markerCleared = true
+                userStopMarker = false
+            } else {
+                skipStep("clearUserStopMarker")
+            }
+            return result
+        }
 
         override fun log(level: Int, message: String) { logs += message }
     }
@@ -3674,5 +3762,421 @@ class SessionConcurrencyIntegrationTest {
         assertEquals(1, s.restoreFailSignals)
         gate.complete(Unit)
         settleScheduler()
+    }
+
+    // ======================= 1.0.16 第十一轮追加测试 =======================
+
+    /**
+     * 1.0.16 第十一轮追加审计：正常 Stop 执行路径（stopEverything 拿到 sessionMutex 后、stopFlow 之前）
+     * 必须复检 acceptSeq：代次相同但新会话已被接受（acceptSeq 前进）时，旧 Stop 不得停新会话。
+     */
+    @Test
+    fun normalStopInsideLockAcceptSeqRecheckDoesNotStopNewSession() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.statusHistory.clear()
+        backgroundScope.launch { s.consumeLoop() }
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+
+        // ACTION_STOP 入队（盖戳 acceptSeq=0）并推进代次；sessionMutex 被占用，Stop 尚未执行。
+        s.onActionStop(startId = 1)
+        settleWithoutAdvancingTime()
+        // 同代次新会话已被接受：acceptSeq 前进，新会话接管 flags 与运行态。
+        s.acceptNewSessionForTest()
+        s.stopInProgressFlag = false
+        s.status = ConnectionStatus.STARTED
+        s.error = null
+        gate.complete(Unit)
+        settleWithoutAdvancingTime()
+
+        assertEquals("旧 Stop 不得执行 stopFlow 停掉新会话", 0, s.stopFlowRuns)
+        assertEquals("旧 Stop 必须被锁内 acceptSeq 复检丢弃", 1, s.staleStopIgnoredInsideLock)
+        assertTrue("新会话引擎必须仍在运行", s.engineRunning)
+        assertTrue("新会话 TUN 必须保持", s.tunOpen)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertNull(s.error)
+        assertFalse("旧 Stop 不得写 STOPPED", s.statusHistory.contains(ConnectionStatus.STOPPED))
+    }
+
+    /**
+     * 1.0.16 第十一轮追加审计：自动重试耗尽写状态前必须验 acceptSeq——
+     * 同代次下新会话已被接受（acceptSeq 前进）时，重试耗尽不得覆盖新会话状态/错误。
+     */
+    @Test
+    fun stopAutoRetryExhaustedDoesNotOverwriteWhenNewSessionAcceptedAtSameGeneration() = runTest {
+        val s = FakeSession(cleanupScope = backgroundScope)
+        s.seedRunning()
+        s.engineStopFails = true
+        backgroundScope.launch { s.consumeLoop() }
+
+        s.onActionStop(startId = 1)
+        settleWithoutAdvancingTime()
+        assertEquals(1, s.stopRetryScheduled)
+
+        advanceTimeBy(StopFlowRetryPolicy.delayMsForAttempt(1) + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+        assertEquals(1, s.stopRetryRuns)
+
+        // 最后一次重试完成后、耗尽写状态前：同代次新会话被接受（acceptSeq 前进）。
+        s.stopRetryExhaustedHook = {
+            s.acceptNewSessionForTest()
+            s.status = ConnectionStatus.STOPPED
+            s.error = null
+        }
+        advanceTimeBy(StopFlowRetryPolicy.delayMsForAttempt(2) + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(StopFlowRetryPolicy.MAX_AUTO_RETRIES, s.stopRetryRuns)
+        assertEquals(1, s.stopRetryExhausted)
+        assertEquals("新会话已接受：重试耗尽不得覆盖状态", ConnectionStatus.STOPPED, s.status)
+        assertNull("新会话已接受：重试耗尽不得写错误", s.error)
+        assertTrue("新会话运行态不得被重试耗尽触碰", s.engineRunning && s.tunOpen)
+    }
+
+    /**
+     * 1.0.16 第十一轮追加审计：看门狗逐条处理过期命令；单条处理抛错只上报 onError，
+     * 不得丢掉同批其余过期命令（整批出队后 forEach 抛错会丢命令）。
+     */
+    @Test
+    fun queueDeadlineWatcherProcessesRemainingExpiredCommandsAfterOneHandlerThrows() = runTest {
+        val queue = SessionControlQueue(nowMs = { testScheduler.currentTime })
+        val processed = mutableListOf<String>()
+        val errors = mutableListOf<Throwable>()
+        val watcher = QueueDeadlineWatcher(
+            scope = backgroundScope,
+            queue = queue,
+            onExpired = { expired ->
+                if (expired.command.source == "ACTION_STOP") {
+                    throw IllegalStateException("handler boom")
+                }
+                processed += expired.command.source
+            },
+            onError = { errors += it },
+        )
+        assertTrue(
+            queue.submit(
+                SessionControlCommand.Stop(
+                    source = "ACTION_STOP",
+                    stopGeneration = 1L,
+                    userStop = true,
+                    stopStartId = 1,
+                ),
+            ),
+        )
+        assertTrue(
+            queue.submit(
+                SessionControlCommand.Start(source = "ACTION_START", requestGeneration = 1L, startId = 2),
+            ),
+        )
+        assertTrue(
+            queue.submit(
+                SessionControlCommand.Reload(source = "ACTION_RELOAD", requestGeneration = 1L, startId = 3),
+            ),
+        )
+        assertTrue(watcher.ensure())
+        advanceTimeBy(StopLockWaitPolicy.MAX_WAIT_MS + 1)
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(listOf("ACTION_START", "ACTION_RELOAD"), processed)
+        assertEquals(1, errors.size)
+        assertTrue(errors.single() is IllegalStateException)
+        assertTrue("同批过期命令必须全部出队", queue.pendingSnapshot().isEmpty())
+        assertFalse("队列清空后看门狗应退出", watcher.isActive())
+    }
+
+    // ======================= 1.0.16 第十一轮追加测试：finalizer 代次/acceptSeq 守卫 + 总预算硬上限 =======================
+
+    /**
+     * 1.0.16 第十一轮追加审计：finalizer 所属会话代次已前进（期间新停止/新会话推进 generation）时，
+     * 过期 finalizer 不得写 ServiceState、不得执行旧 Stop、不得重派 pending START、不得清 user-stop marker。
+     */
+    @Test
+    fun staleFinalizerByGenerationDoesNotWriteStateStopRedispatchOrClearMarker() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.userStopMarker = true
+        val finalizeGeneration = s.generation.current()
+        val finalizeAcceptSeq = s.acceptSeqForTest()
+        // finalizer 捕获后新会话/新停止推进代次：finalizer 过期。
+        val newGeneration = s.generation.next()
+
+        val staleStop = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = finalizeGeneration,
+            userStop = true,
+            stopStartId = 1,
+            postErrorMessage = "旧停止错误",
+            acceptSeqAtSubmit = finalizeAcceptSeq,
+        )
+        val pendingStart = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = newGeneration,
+            startId = 2,
+            userInitiated = true,
+        )
+        val r = s.runFinalizerForTest(
+            finalizeGeneration = finalizeGeneration,
+            finalizeAcceptSeq = finalizeAcceptSeq,
+            pendingStops = listOf(staleStop),
+            pendingStarts = listOf(pendingStart),
+        )
+
+        assertEquals("过期 finalizer 不得执行旧 Stop", 0, r.stopExecuted)
+        assertEquals("过期 finalizer 不得写 ServiceState", 0, r.stateWrites)
+        assertEquals("过期 finalizer 不得重派 pending START", 0, r.startsRedispatched)
+        assertFalse("过期 finalizer 不得清 user-stop marker", r.markerCleared)
+        assertEquals(0, r.guardConfirmCalls)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertNull("过期 finalizer 不得写 error", s.error)
+        assertTrue(s.engineRunning)
+        assertTrue(s.tunOpen)
+        assertEquals("不得停引擎", 0, s.engineStopCalls)
+        assertEquals("不得调 stopSelf", emptyList<Int?>(), s.stopSelfCalls)
+        assertTrue("user-stop marker 必须保留", s.userStopMarker)
+    }
+
+    /**
+     * 1.0.16 第十一轮追加审计：同代次下新会话被接受（acceptSeq 前进，START 不推进 generation）时，
+     * 旧 finalizer 同样过期：不得停/写新会话、不得重派 START、不得清 marker。
+     */
+    @Test
+    fun staleFinalizerByAcceptSeqDoesNotTouchNewSession() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.userStopMarker = true
+        val finalizeGeneration = s.generation.current()
+        val finalizeAcceptSeq = s.acceptSeqForTest()
+        // 同代次新会话被接受：generation 不变，acceptSeq 前进。
+        s.acceptNewSessionForTest()
+
+        val staleStop = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = finalizeGeneration,
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = finalizeAcceptSeq,
+        )
+        val pendingStart = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = finalizeGeneration,
+            startId = 2,
+            userInitiated = true,
+        )
+        val r = s.runFinalizerForTest(
+            finalizeGeneration = finalizeGeneration,
+            finalizeAcceptSeq = finalizeAcceptSeq,
+            pendingStops = listOf(staleStop),
+            pendingStarts = listOf(pendingStart),
+        )
+
+        assertEquals(0, r.stopExecuted)
+        assertEquals(0, r.stateWrites)
+        assertEquals(0, r.startsRedispatched)
+        assertFalse(r.markerCleared)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertNull(s.error)
+        assertTrue(s.engineRunning)
+        assertTrue(s.tunOpen)
+        assertEquals(0, s.engineStopCalls)
+        assertTrue("同代次新会话被接受后 marker 不得被旧 finalizer 清掉", s.userStopMarker)
+        assertTrue(s.logs.any { it.contains("stale onDestroy finalize step skipped") })
+    }
+
+    /**
+     * 1.0.16 第十一轮追加审计：finalizer 执行到一半时新会话被接受（acceptSeq 前进）——
+     * 已开始的旧 Stop 可以完成，但后续的状态写入/重派 START/清 marker 必须全部被拦截。
+     */
+    @Test
+    fun finalizerBecomesStaleMidwaySkipsRemainingSideEffects() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.userStopMarker = true
+        val finalizeGeneration = s.generation.current()
+        val finalizeAcceptSeq = s.acceptSeqForTest()
+        val stop = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = finalizeGeneration,
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = finalizeAcceptSeq,
+        )
+        val pendingStart = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = finalizeGeneration,
+            startId = 2,
+            userInitiated = true,
+        )
+        var advanced = false
+        val r = s.runFinalizerForTest(
+            finalizeGeneration = finalizeGeneration,
+            finalizeAcceptSeq = finalizeAcceptSeq,
+            pendingStops = listOf(stop),
+            pendingStarts = listOf(pendingStart),
+            onBeforeStep = { stage ->
+                if (stage == "writeState" && !advanced) {
+                    advanced = true
+                    // 旧 Stop 已执行，但在写状态前同代次新会话被接受（acceptSeq 前进）。
+                    s.acceptNewSessionForTest()
+                }
+            },
+        )
+
+        assertEquals("第一步时 finalizer 仍有效，旧 Stop 可执行一次", 1, r.stopExecuted)
+        assertEquals("写状态前已过期 → 不得写 ServiceState", 0, r.stateWrites)
+        assertEquals("过期后不得重派 pending START", 0, r.startsRedispatched)
+        assertFalse("过期后不得清 user-stop marker", r.markerCleared)
+        assertEquals(0, r.guardConfirmCalls)
+        assertTrue(s.userStopMarker)
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+        assertTrue(s.logs.any { it.contains("stage=writeState") })
+    }
+
+    /**
+     * 1.0.16 第十一轮追加审计：FINALIZE_BUDGET_MS 是累计硬上限。
+     * 前一步耗尽预算后，后续需要等待的步骤（排空 STOP / 守卫确认 / 重派 START / 清 marker）必须跳过。
+     */
+    @Test
+    fun finalizerBudgetHardCapSkipsWaitingStepsAfterExhaustion() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        s.userStopMarker = true
+        val finalizeGeneration = s.generation.current()
+        val finalizeAcceptSeq = s.acceptSeqForTest()
+        val stop = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = finalizeGeneration,
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = finalizeAcceptSeq,
+        )
+        val pendingStart = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = finalizeGeneration,
+            startId = 2,
+            userInitiated = true,
+        )
+        var now = 0L
+        val r = s.runFinalizerForTest(
+            finalizeGeneration = finalizeGeneration,
+            finalizeAcceptSeq = finalizeAcceptSeq,
+            pendingStops = listOf(stop),
+            pendingStarts = listOf(pendingStart),
+            budgetMs = 100L,
+            nowMs = { now },
+            onBeforeStep = { stage ->
+                // 进入第一步前预算已被前面的等待耗尽。
+                if (stage == "pendingStop") now = 100L
+            },
+        )
+
+        assertEquals("预算耗尽不得再执行排空 STOP", 0, r.stopExecuted)
+        assertEquals("非等待的状态写入仍必须落最终状态（不得留假 STARTED）", 1, r.stateWrites)
+        assertEquals("预算耗尽不得再做守卫确认等待", 0, r.guardConfirmCalls)
+        assertEquals("预算耗尽不得重派 pending START", 0, r.startsRedispatched)
+        assertFalse("预算耗尽不得清 user-stop marker", r.markerCleared)
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertTrue(s.userStopMarker)
+        assertTrue(s.logs.any { it.contains("预算耗尽") })
+    }
+
+    /**
+     * 1.0.16 第十一轮追加审计：排空 STOP 的 stopFlow 清理等待必须按传入的剩余总预算截断，
+     * 不能固定等满 STOPFLOW_CLEANUP_TIMEOUT_MS（否则多步相加突破 FINALIZE_BUDGET_MS）。
+     */
+    @Test
+    fun stopFlowCleanupWaitIsTruncatedByRemainingBudget() = runTest {
+        val s = FakeSession(nowMs = { testScheduler.currentTime })
+        s.seedRunning()
+        s.engineStopHangs = true
+        val stopGeneration = s.generation.next()
+        var outcome: StopFlowOutcome? = null
+        val job = launch {
+            outcome = s.stopFlow.runDetailed(
+                stopGeneration = stopGeneration,
+                userStop = false,
+                stopSelf = true,
+                stopStartId = 1,
+                autoScheduleRetry = false,
+                budgetMs = 50L,
+            )
+        }
+        runCurrent()
+        // 50ms 预算内 cleanup 仍挂起：不得提前报停止完成。
+        advanceTimeBy(49)
+        runCurrent()
+        assertNull("预算未耗尽前 stopFlow 不应结束", outcome)
+        // 预算耗尽：按未确认停止收尾（FAILED + 保留待停引擎/TUN），远早于固定 2000ms 超时。
+        advanceTimeBy(2)
+        runCurrent()
+        job.join()
+        assertNotNull(outcome)
+        assertFalse("预算截断后 engine.stop 按未确认处理", outcome!!.engineStopOk)
+        assertTrue(outcome!!.retryRequired)
+        assertEquals(ConnectionStatus.FAILED, s.status)
+        assertNotNull("必须保留待停引擎供下次重试", s.pendingStopEngine)
+        assertTrue("引擎未确认停止时不得关闭 TUN（无直连窗口）", s.tunOpen)
+        assertFalse("不得谎报 STOPPED", s.statusHistory.contains(ConnectionStatus.STOPPED))
+    }
+
+    /**
+     * 1.0.16 第十一轮追加审计：onDestroy 已写 FAILED(service-destroyed) 终态时，
+     * 队列里 pending 的 restore START 不得再重派（否则新实例重新写 STARTING 复活自动恢复）；
+     * 若允许重派，必须原样保留 restore / target / requestToken / userInitiated。
+     */
+    @Test
+    fun destroyDrainNeverRedispatchesRestoreStartAfterFailedTerminal() = runTest {
+        val s = FakeSession()
+        s.seedRunning()
+        backgroundScope.launch { s.consumeLoop() }
+        s.onActionStop(startId = 1)
+        settleScheduler()
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+
+        val restoreStart = SessionControlCommand.Start(
+            source = "ACTION_START",
+            requestGeneration = s.generation.current(),
+            startId = 2,
+            userInitiated = false,
+            restore = true,
+            restoreTarget = "xray",
+            restartGeneration = "1000-42",
+        )
+        val plan = SessionDestroyDrainPolicy.plan(listOf(restoreStart))
+        val redispatched = plan
+            .filterIsInstance<SessionDestroyDrainAction.RedispatchStart>()
+            .map { it.command }
+        assertEquals(1, redispatched.size)
+        val command = redispatched.single()
+        assertTrue(command.restore)
+        assertEquals("xray", command.restoreTarget)
+        assertEquals("1000-42", command.restartGeneration)
+        assertFalse(command.userInitiated)
+
+        assertFalse(
+            "destroy 已写 FAILED 终态：restore START 不得重派复活自动恢复",
+            SessionDestroyDrainPolicy.shouldRedispatchStartAfterDestroy(
+                command,
+                restoreTerminalWritten = true,
+            ),
+        )
+        assertTrue(
+            "未写 restore 终态时重派必须保留全部 restore extra",
+            SessionDestroyDrainPolicy.shouldRedispatchStartAfterDestroy(
+                command,
+                restoreTerminalWritten = false,
+            ),
+        )
     }
 }

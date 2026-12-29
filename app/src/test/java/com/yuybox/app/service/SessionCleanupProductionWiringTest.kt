@@ -2,7 +2,6 @@ package com.yuybox.app.service
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.TestScope
@@ -13,24 +12,37 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 1.0.16 第十轮追加审计 (a)：cleanup revive 真集成测试（不复制生产延迟清理逻辑）。
+ * 1.0.16 第十轮/第十一轮追加审计：cleanup revive 真集成测试（驱动生产本体，不复制生产逻辑）。
  *
- * 与 SessionConcurrencyIntegrationTest 的 FakeSession 不同，本测试直接驱动生产实现：
+ * 第十一轮起，本测试直接驱动生产实现（生产与测试共用同一份代码）：
+ * - 控制命令盖戳 + 入队：生产 [ControlCommandStampGate]；
  * - 控制命令：生产 [SessionControlQueue]（FIFO 单消费者）；
+ * - 停止超时/队列拒绝收尾：生产 [StopTimeoutFinalizer]；
  * - 停止执行体：生产 [SessionStopFlow]（真实停引擎/TUN/守卫、stopSelf、状态终态）；
- * - START/停止入口判定：生产 [SessionGatePolicy] / [StopTimeoutPolicy] / [StopLockWaitPolicy]；
- * - 延迟清理调度/取消：生产 [DelayedCleanupSlot]；
+ * - 延迟清理调度/执行：生产 [DelayedStopCleanupDriver] + [DelayedCleanupSlot]；
+ * - START/停止入口判定：生产 [SessionGatePolicy] / [StopTimeoutPolicy] / [StopLockWaitPolicy] /
+ *   [StopRequestPolicy.staleAcceptSeqReason]；
  * - 延迟清理跳过判定：生产 [StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq] /
- *   [StopTimeoutRecoveryPolicy.mustSkipHealthyStarted]（带 acceptSeq）/ [hasResidual]。
+ *   [StopTimeoutRecoveryPolicy.mustSkipHealthyStarted] / [hasResidual]；
+ * - onDestroy finalizer 守卫：生产 [FinalizeDestroyGuard] / [FinalizeDestroyPolicy]。
+ *
+ * 测试里的 [ProductionWiredSession] 只保留 Android 侧最小桩（引擎/TUN/守卫/状态写入），
+ * 不再复刻超时判定、延迟清理调度、停止收尾等逻辑。
  *
  * 覆盖：
  * 1. 停止超时 → 延迟清理尚未执行 → 用户真 START 成功 → 延迟清理被取消/跳过，绝不停新会话；
- * 2. 同会话（acceptSeq 相等）即使状态是健康 STARTED，也不得被 healthy-skip 吞掉，必须真正执行停止。
+ * 2. 同会话（acceptSeq 相等）即使状态是健康 STARTED，也不得被 healthy-skip 吞掉，必须真正执行停止；
+ * 3. 延迟清理等锁失败有界重试/耗尽写 FAILED（同会话不保留 STARTED）；
+ * 4. Stop 执行前 acceptSeq 复检（同代次新会话已接受 → 旧 Stop 被丢弃）；
+ * 5. 看门狗按每条命令自己的入队时间逐条过期；
+ * 6. finalizer 代次/acceptSeq 守卫 + 总预算硬上限拦截过期状态写入。
  */
 class SessionCleanupProductionWiringTest {
 
@@ -54,7 +66,7 @@ class SessionCleanupProductionWiringTest {
     }
 
     /**
-     * 最小服务环境：只保存状态/引擎/TUN/守卫与锁；所有会话决策都调用生产策略与生产执行体。
+     * 最小服务环境：只保存状态/引擎/TUN/守卫与锁；所有会话决策都调用生产驱动器/策略/执行体。
      */
     private class ProductionWiredSession(
         private val cleanupScope: CoroutineScope,
@@ -65,7 +77,7 @@ class SessionCleanupProductionWiringTest {
         val stopFlow = SessionStopFlow(generation, this)
         val sessionMutex = Mutex()
         val cleanupSlot = DelayedCleanupSlot()
-        private val controlLock = Any()
+        private val controlStateLock = Any()
 
         var status = ConnectionStatus.STOPPED
         var error: String? = null
@@ -76,11 +88,19 @@ class SessionCleanupProductionWiringTest {
         var guardAlive = false
         var guardStopSucceeds = true
         var userStopMarker = false
+        var engineStopConfirmed = true
 
         var stopInProgressFlag = false
         var stoppingFlag = false
         var acceptSeq = 0L
         var latestStartCommandId = 0
+        var persistedGeneration = 0L
+        /** 对应生产 controlCommandStampGate：盖戳与入队在同一把控制状态锁内原子完成。 */
+        val stampGate = ControlCommandStampGate(
+            lock = controlStateLock,
+            acceptSeq = { acceptSeq },
+            enqueue = { queue.submit(it) },
+        )
 
         var engineStartCalls = 0
         var engineStopCalls = 0
@@ -89,11 +109,82 @@ class SessionCleanupProductionWiringTest {
         var stopFlowRuns = 0
         var stopLockTimeouts = 0
         var staleStopTimeouts = 0
+        var stopTimeoutPreservedActive = 0
         var delayedCleanupScheduled = 0
         var delayedCleanupRuns = 0
         var delayedCleanupSkips = 0
+        var delayedCleanupAcceptSeqSkips = 0
+        var delayedCleanupLockFailures = 0
+        var delayedCleanupExhausted = 0
         val stopSelfCalls = mutableListOf<Int?>()
         val logs = mutableListOf<String>()
+
+        val stopTimeoutFinalizer = StopTimeoutFinalizer(object : StopTimeoutFinalizer.Host {
+            override fun <T> withControlStateLock(block: () -> T): T = synchronized(controlStateLock, block)
+            override fun currentGeneration(): Long = generation.current()
+            override fun currentAcceptSeq(): Long = acceptSeq
+            override fun advanceGeneration(): Long = generation.next().also { persistedGeneration = it }
+            override fun currentStatus(): ConnectionStatus = status
+            override fun setStatus(status: ConnectionStatus) { this@ProductionWiredSession.status = status }
+            override fun setError(message: String) { error = message }
+            override fun setStopInProgress(value: Boolean) { stopInProgressFlag = value }
+            override fun setStopping(value: Boolean) { stoppingFlag = value }
+            override fun log(level: Int, message: String) { logs += message }
+            override fun notifyStatus() = Unit
+            override fun stopCommandStaleReason(command: SessionControlCommand.Stop): String? = stopReason(command)
+        })
+
+        private val cleanupListener = object : DelayedStopCleanupDriver.Listener {
+            override fun onScheduled() { delayedCleanupScheduled++ }
+            override fun onSkipped(staleByAcceptSeq: Boolean, insideLock: Boolean) {
+                delayedCleanupSkips++
+                if (staleByAcceptSeq) delayedCleanupAcceptSeqSkips++
+            }
+            override fun onLockFailure(attempt: Int) { delayedCleanupLockFailures++ }
+            override fun onRun() { delayedCleanupRuns++ }
+            override fun onExhausted(supersededByNewSession: Boolean) { delayedCleanupExhausted++ }
+        }
+
+        val delayedCleanup = DelayedStopCleanupDriver(
+            scope = cleanupScope,
+            slot = cleanupSlot,
+            host = object : DelayedStopCleanupDriver.Host {
+                override fun <T> withControlStateLock(block: () -> T): T = synchronized(controlStateLock, block)
+                override fun currentGeneration(): Long = generation.current()
+                override fun currentAcceptSeq(): Long = acceptSeq
+                override fun currentStatus(): ConnectionStatus = status
+                override fun isStopInProgress(): Boolean = stopInProgressFlag
+                override fun hasEngine(): Boolean = currentEngine != null
+                override fun hasResidual(): Boolean = StopTimeoutRecoveryPolicy.hasResidual(
+                    enginePresent = currentEngine != null || engineRunning,
+                    tunPresent = tunOpen,
+                    guardBlocking = guardBlocking,
+                    guardAlive = guardAlive,
+                )
+                override suspend fun acquireSessionMutex(timeoutMs: Long): Boolean =
+                    StopLockWaitPolicy.acquireWithin(sessionMutex, timeoutMs)
+                override fun releaseSessionMutex() { sessionMutex.unlock() }
+                override suspend fun runStopFlow(
+                    stopGeneration: Long,
+                    userStop: Boolean,
+                    stopSelf: Boolean,
+                    stopStartId: Int?,
+                ): Boolean = stopFlow.run(
+                    stopGeneration = stopGeneration,
+                    userStop = StopIntentPolicy.effectiveUserStop(userStop, userStopMarker),
+                    stopSelf = stopSelf,
+                    stopStartId = stopStartId,
+                )
+                override fun setEngineStopConfirmed(confirmed: Boolean) {
+                    engineStopConfirmed = confirmed
+                }
+                override fun setStatus(status: ConnectionStatus) { this@ProductionWiredSession.status = status }
+                override fun setError(message: String) { error = message }
+                override fun log(level: Int, message: String) { logs += message }
+                override fun notifyStatus() = Unit
+            },
+            listener = cleanupListener,
+        )
 
         fun seedRunning(guardBlocking: Boolean = false, guardAlive: Boolean = false) {
             currentEngine = FakeEngine()
@@ -102,28 +193,29 @@ class SessionCleanupProductionWiringTest {
             status = ConnectionStatus.STARTED
             this.guardBlocking = guardBlocking
             this.guardAlive = guardAlive
+            engineStopConfirmed = false
         }
 
-        fun acceptSeqForTest(): Long = synchronized(controlLock) { acceptSeq }
+        fun acceptSeqForTest(): Long = synchronized(controlStateLock) { acceptSeq }
 
         fun acceptNewSessionForTest() {
-            synchronized(controlLock) { acceptSeq++ }
+            synchronized(controlStateLock) { acceptSeq++ }
         }
 
         fun onActionStop(startId: Int) {
             latestStartCommandId = startId
-            // 与生产 ACTION_STOP 入口一致：只置 stopInProgressFlag、推进代次、写 user-stop marker。
-            stopInProgressFlag = true
-            val stopGeneration = generation.next()
+            // 与生产 ACTION_STOP 入口一致：锁内只置 stopInProgressFlag + 推进代次；stopping 由 stopFlow/超时管理。
+            val stopGeneration = synchronized(controlStateLock) {
+                stopInProgressFlag = true
+                generation.next()
+            }
             userStopMarker = true
-            val seq = acceptSeqForTest()
-            queue.submit(
+            stampGate.submit(
                 SessionControlCommand.Stop(
                     source = "ACTION_STOP",
                     stopGeneration = stopGeneration,
                     userStop = true,
                     stopStartId = startId,
-                    acceptSeqAtSubmit = seq,
                 ),
             )
         }
@@ -131,14 +223,12 @@ class SessionCleanupProductionWiringTest {
         fun onActionStart(startId: Int) {
             latestStartCommandId = startId
             userStopMarker = false
-            val seq = acceptSeqForTest()
-            queue.submit(
+            stampGate.submit(
                 SessionControlCommand.Start(
                     source = "ACTION_START",
                     requestGeneration = generation.current(),
                     startId = startId,
                     userInitiated = true,
-                    acceptSeqAtSubmit = seq,
                 ),
             )
         }
@@ -153,7 +243,7 @@ class SessionCleanupProductionWiringTest {
             }
         }
 
-        private fun stopStaleReason(command: SessionControlCommand.Stop): String? =
+        fun stopReason(command: SessionControlCommand.Stop): String? =
             StopRequestPolicy.staleEventReason(
                 expectedEngine = command.expectedEngine,
                 currentEngine = currentEngine,
@@ -163,169 +253,59 @@ class SessionCleanupProductionWiringTest {
                 currentEngineGeneration = currentEngine?.generation,
             )
 
-        private suspend fun handleStop(command: SessionControlCommand.Stop) {
-            val stale = stopStaleReason(command)
+        suspend fun executeStopForTest(command: SessionControlCommand.Stop): Boolean = handleStop(command)
+
+        private suspend fun handleStop(command: SessionControlCommand.Stop): Boolean {
+            val stale = stopReason(command)
             if (stale != null) {
                 logs += "stale stop ignored: $stale"
-                return
+                return false
             }
             if (!StopLockWaitPolicy.acquireWithin(sessionMutex)) {
                 stopLockTimeouts++
-                applyStopTimeout(command, StopLockWaitPolicy.MAX_WAIT_MS)
-                return
+                when (val outcome = stopTimeoutFinalizer.apply(
+                    command,
+                    StopLockWaitPolicy.timeoutMessage(command.source),
+                )) {
+                    is StopTimeoutFinalizer.Outcome.Applied -> {
+                        if (outcome.preservedActive) stopTimeoutPreservedActive++
+                        delayedCleanup.schedule(command, outcome.timeoutGeneration, outcome.acceptSeqAtTimeout)
+                    }
+                    StopTimeoutFinalizer.Outcome.StaleTimeout -> staleStopTimeouts++
+                    StopTimeoutFinalizer.Outcome.StalePrecheck -> Unit
+                }
+                return false
             }
             try {
-                val insideStale = stopStaleReason(command)
+                val insideStale = stopReason(command)
                 if (insideStale != null) {
                     logs += "inside-lock stale stop ignored: $insideStale"
-                    return
+                    return false
+                }
+                // 1.0.16 第十一轮：锁内复检 acceptSeq（同代次新会话已接受 → 旧 Stop 不得停新会话）。
+                val acceptSeqStale = synchronized(controlStateLock) {
+                    StopRequestPolicy.staleAcceptSeqReason(command.acceptSeqAtSubmit, acceptSeq)
+                }
+                if (acceptSeqStale != null) {
+                    logs += "inside-lock stale stop ignored: $acceptSeqStale"
+                    return false
+                }
+                val resolvedStopGeneration = if (command.stopGeneration == null) {
+                    synchronized(controlStateLock) { generation.next().also { persistedGeneration = it } }
+                } else {
+                    command.stopGeneration
                 }
                 stopFlowRuns++
                 stopFlow.run(
-                    stopGeneration = command.stopGeneration,
+                    stopGeneration = resolvedStopGeneration,
                     userStop = command.userStop,
                     stopSelf = true,
                     stopStartId = command.stopStartId,
                 )
+                return true
             } finally {
                 sessionMutex.unlock()
             }
-        }
-
-        /** 与生产 applyStopTimeout 同语义：只有确认的新会话才保留 STARTED/STARTING。 */
-        private fun applyStopTimeout(command: SessionControlCommand.Stop, waitMs: Long) {
-            val currentGeneration = generation.current()
-            val currentAcceptSeq = acceptSeqForTest()
-            if (StopTimeoutPolicy.decideTimeout(
-                    stopGeneration = command.stopGeneration,
-                    expectedGeneration = command.expectedGeneration,
-                    currentGeneration = currentGeneration,
-                    acceptSeqAtSubmit = command.acceptSeqAtSubmit,
-                    currentAcceptSeq = currentAcceptSeq,
-                ) != StopTimeoutPolicy.Decision.APPLY_TIMEOUT
-            ) {
-                staleStopTimeouts++
-                logs += StopTimeoutPolicy.staleMessage(
-                    command.source,
-                    command.stopGeneration ?: (command.expectedGeneration ?: currentGeneration),
-                    currentGeneration,
-                )
-                return
-            }
-            val currentStatus = status
-            val preserveStatus = StopTimeoutPolicy.mustPreserveActiveSessionStatus(currentStatus) &&
-                StopTimeoutPolicy.decideActiveSession(command.acceptSeqAtSubmit, currentAcceptSeq) ==
-                StopTimeoutPolicy.ActiveSessionDecision.PRESERVE_NEW_SESSION
-            val timeoutGeneration = command.stopGeneration ?: generation.next()
-            if (StopLockWaitPolicy.CLEAR_BLOCKING_FLAGS_AFTER_TIMEOUT) {
-                stopInProgressFlag = false
-                stoppingFlag = false
-            }
-            if (preserveStatus) {
-                logs += "stop timeout side effects skipped: active session status=$currentStatus"
-            } else {
-                status = StopLockWaitPolicy.timeoutStatus()
-                error = StopLockWaitPolicy.timeoutMessage(command.source, waitMs)
-            }
-            scheduleDelayedCleanup(command, timeoutGeneration, currentAcceptSeq)
-        }
-
-        /** 与生产 scheduleStopTimeoutCleanup 一致：用生产 DelayedCleanupSlot 做单实例调度/取消。 */
-        private fun scheduleDelayedCleanup(
-            command: SessionControlCommand.Stop,
-            timeoutGeneration: Long,
-            acceptSeqAtSchedule: Long,
-        ) {
-            cleanupSlot.launchIfNeeded(timeoutGeneration) { token ->
-                cleanupScope.launch {
-                    try {
-                        delayedCleanupScheduled++
-                        runDelayedCleanup(command, timeoutGeneration, acceptSeqAtSchedule)
-                    } finally {
-                        cleanupSlot.clear(token)
-                    }
-                }
-            }
-        }
-
-        /** 直接按生产延迟清理的判定顺序执行一次：所有跳过/残留/等锁判定都调用生产策略。 */
-        private suspend fun runDelayedCleanup(
-            command: SessionControlCommand.Stop,
-            timeoutGeneration: Long,
-            acceptSeqAtSchedule: Long,
-        ) {
-            delay(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS)
-            val stale = synchronized(controlLock) {
-                !StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
-                    timeoutGeneration,
-                    generation.current(),
-                    acceptSeqAtSchedule,
-                    acceptSeq,
-                )
-            }
-            if (stale) {
-                delayedCleanupSkips++
-                logs += "stop timeout delayed cleanup skipped: generation/acceptSeq changed"
-                return
-            }
-            if (!StopTimeoutRecoveryPolicy.hasResidual(
-                    enginePresent = currentEngine != null,
-                    tunPresent = tunOpen,
-                    guardBlocking = guardBlocking,
-                    guardAlive = guardAlive,
-                )
-            ) {
-                logs += "stop timeout delayed cleanup: no residual engine/TUN/guard"
-                return
-            }
-            if (!StopLockWaitPolicy.acquireWithin(sessionMutex, StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS)) {
-                logs += "stop timeout delayed cleanup could not acquire sessionMutex (source=${command.source})"
-                return
-            }
-            try {
-                val skipReason = synchronized(controlLock) {
-                    when {
-                        !StopTimeoutRecoveryPolicy.shouldRunCleanupWithAcceptSeq(
-                            timeoutGeneration,
-                            generation.current(),
-                            acceptSeqAtSchedule,
-                            acceptSeq,
-                        ) -> "generation/acceptSeq changed"
-                        StopTimeoutRecoveryPolicy.mustSkipHealthyStarted(
-                            status = status,
-                            hasEngine = currentEngine != null,
-                            stopInProgress = stopInProgressFlag,
-                            acceptSeqAtSchedule = acceptSeqAtSchedule,
-                            currentAcceptSeq = acceptSeq,
-                        ) -> "healthy STARTED session exists"
-                        else -> null
-                    }
-                }
-                if (skipReason != null) {
-                    delayedCleanupSkips++
-                    logs += "stop timeout delayed cleanup skipped inside lock: $skipReason"
-                    return
-                }
-                delayedCleanupRuns++
-                stopFlow.run(
-                    stopGeneration = timeoutGeneration,
-                    userStop = StopIntentPolicy.effectiveUserStop(command.userStop, userStopMarker),
-                    stopSelf = true,
-                    stopStartId = command.stopStartId,
-                )
-            } finally {
-                sessionMutex.unlock()
-            }
-        }
-
-        /** 单测入口：直接驱动生产判定/执行体（不经过 stop 超时调度）。 */
-        suspend fun runDelayedCleanupForTest(
-            command: SessionControlCommand.Stop,
-            timeoutGeneration: Long,
-            acceptSeqAtSchedule: Long,
-        ) {
-            delayedCleanupScheduled++
-            runDelayedCleanup(command, timeoutGeneration, acceptSeqAtSchedule)
         }
 
         private suspend fun handleStart(command: SessionControlCommand.Start) {
@@ -347,13 +327,16 @@ class SessionCleanupProductionWiringTest {
                         }
                         // 与生产 launchSessionLocked 一致：新会话真正被接受 → 取消停止超时延迟清理。
                         cleanupSlot.cancel()
-                        stopInProgressFlag = false
-                        stoppingFlag = false
-                        synchronized(controlLock) { acceptSeq++ }
+                        synchronized(controlStateLock) {
+                            stopInProgressFlag = false
+                            stoppingFlag = false
+                            acceptSeq++
+                        }
                         engineStartCalls++
                         currentEngine = FakeEngine()
                         engineRunning = true
                         tunOpen = true
+                        engineStopConfirmed = false
                         status = ConnectionStatus.STARTED
                         error = null
                     }
@@ -370,13 +353,13 @@ class SessionCleanupProductionWiringTest {
         override fun isStopping(): Boolean = stoppingFlag
         override fun setStopping(value: Boolean) { stoppingFlag = value }
         override fun hasUserStopMarker(): Boolean = userStopMarker
-        override fun persistGeneration(token: Long) = Unit
+        override fun persistGeneration(token: Long) { persistedGeneration = token }
 
         override fun beginStop() {
             status = ConnectionStatus.STOPPING
         }
 
-        override suspend fun cleanupEngineAndSession(): Boolean {
+        override suspend fun cleanupEngineAndSession(budgetMs: Long): Boolean {
             val engine = currentEngine
             currentEngine = null
             if (engine != null || engineRunning) {
@@ -387,6 +370,7 @@ class SessionCleanupProductionWiringTest {
                 tunCloseCalls++
                 tunOpen = false
             }
+            engineStopConfirmed = true
             return true
         }
 
@@ -402,7 +386,7 @@ class SessionCleanupProductionWiringTest {
 
         override fun stopForeground() = Unit
 
-        override suspend fun stopGuard(): GuardStopEvidence {
+        override suspend fun stopGuard(timeoutMs: Long): GuardStopEvidence {
             guardStopCalls++
             if (guardStopSucceeds) {
                 guardBlocking = false
@@ -506,20 +490,13 @@ class SessionCleanupProductionWiringTest {
             stopStartId = 1,
             acceptSeqAtSubmit = s.acceptSeqForTest(),
         )
-        s.cleanupSlot.launchIfNeeded(s.generation.current()) { token ->
-            backgroundScope.launch {
-                try {
-                    s.runDelayedCleanupForTest(
-                        command = command,
-                        timeoutGeneration = s.generation.current(),
-                        acceptSeqAtSchedule = 0L,
-                    )
-                } finally {
-                    s.cleanupSlot.clear(token)
-                }
-            }
-        }
+        s.delayedCleanup.schedule(
+            command = command,
+            timeoutGeneration = s.generation.current(),
+            acceptSeqAtSchedule = 0L,
+        )
         settleWithoutAdvancingTime()
+        assertEquals(1, s.delayedCleanupScheduled)
 
         // 同代次下新会话已被接受（acceptSeq 前进）：清理尚未到点。
         s.acceptNewSessionForTest()
@@ -533,6 +510,7 @@ class SessionCleanupProductionWiringTest {
         settleScheduler()
 
         assertEquals("acceptSeq 已前进 → 延迟清理必须跳过", 1, s.delayedCleanupSkips)
+        assertEquals(1, s.delayedCleanupAcceptSeqSkips)
         assertEquals(0, s.delayedCleanupRuns)
         assertEquals("新会话引擎不得被停掉", 0, s.engineStopCalls)
         assertEquals("新会话 TUN 不得被关闭", 0, s.tunCloseCalls)
@@ -559,20 +537,14 @@ class SessionCleanupProductionWiringTest {
             stopStartId = 1,
             acceptSeqAtSubmit = s.acceptSeqForTest(),
         )
-        // 直接调度生产延迟清理槽（同代次、同 acceptSeq），模拟停止超时后已排队的清理。
-        s.cleanupSlot.launchIfNeeded(s.generation.current()) { token ->
-            backgroundScope.launch {
-                try {
-                    s.runDelayedCleanupForTest(
-                        command = command,
-                        timeoutGeneration = s.generation.current(),
-                        acceptSeqAtSchedule = s.acceptSeqForTest(),
-                    )
-                } finally {
-                    s.cleanupSlot.clear(token)
-                }
-            }
-        }
+        // 直接调度生产延迟清理驱动器（同代次、同 acceptSeq），模拟停止超时后已排队的清理。
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
         settleWithoutAdvancingTime()
 
         advanceTimeBy(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS + 1)
@@ -623,6 +595,7 @@ class SessionCleanupProductionWiringTest {
         assertEquals(0L, s.acceptSeqForTest())
         // 同会话停止超时：不能保留 STARTED 假装会话正常，且必须安排延迟清理真正收尾。
         assertEquals(ConnectionStatus.FAILED, s.status)
+        assertNotNull(s.error)
 
         gate.complete(Unit)
         runCurrent()
@@ -641,5 +614,291 @@ class SessionCleanupProductionWiringTest {
         assertTrue(s.tunCloseCalls >= 1)
         assertTrue(s.guardStopCalls >= 1)
         assertEquals(listOf<Int?>(1), s.stopSelfCalls)
+    }
+
+    // ======================= 1.0.16 第十一轮：生产驱动器专项 =======================
+
+    /**
+     * 生产 [StopTimeoutFinalizer]：
+     * - 同一会话（acceptSeq 相等）的停止超时必须写 FAILED + error 并清 flags；
+     * - 同代次新会话已接受（acceptSeq 前进）→ 旧超时 stale 丢弃，不覆盖新会话；
+     * - 代次已前进 → stale 丢弃；
+     * - StopRequested（stopGeneration == null）在锁内推进代次并持久化。
+     */
+    @Test
+    fun stopTimeoutFinalizerStopsSameSessionAndDiscardsStaleNewSessionOrGeneration() = runTest {
+        val generation = AtomicLong(5L)
+        val acceptSeq = AtomicLong(2L)
+        var hostStatus = ConnectionStatus.STARTED
+        var error: String? = null
+        var stopInProgress = true
+        var stopping = true
+        var persisted = 0L
+        val logs = mutableListOf<String>()
+        val host = object : StopTimeoutFinalizer.Host {
+            override fun <T> withControlStateLock(block: () -> T): T = synchronized(this, block)
+            override fun currentGeneration(): Long = generation.get()
+            override fun currentAcceptSeq(): Long = acceptSeq.get()
+            override fun advanceGeneration(): Long = generation.incrementAndGet().also { persisted = it }
+            override fun currentStatus(): ConnectionStatus = hostStatus
+            override fun setStatus(status: ConnectionStatus) { hostStatus = status }
+            override fun setError(message: String) { error = message }
+            override fun setStopInProgress(value: Boolean) { stopInProgress = value }
+            override fun setStopping(value: Boolean) { stopping = value }
+            override fun log(level: Int, message: String) { logs += message }
+            override fun notifyStatus() = Unit
+            override fun stopCommandStaleReason(command: SessionControlCommand.Stop): String? = null
+        }
+        val finalizer = StopTimeoutFinalizer(host)
+
+        val sameSession = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = 5L,
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = 2L,
+        )
+        val applied = finalizer.apply(sameSession, "timeout-message")
+        assertTrue(applied is StopTimeoutFinalizer.Outcome.Applied)
+        applied as StopTimeoutFinalizer.Outcome.Applied
+        assertEquals(5L, applied.timeoutGeneration)
+        assertEquals(2L, applied.acceptSeqAtTimeout)
+        assertFalse("同一会话不得被保留为 STARTED", applied.preservedActive)
+        assertEquals(ConnectionStatus.FAILED, hostStatus)
+        assertEquals("timeout-message", error)
+        assertFalse(stopInProgress)
+        assertFalse(stopping)
+
+        // 同代次新会话已接受（acceptSeq 前进）：旧超时 stale 丢弃，不覆盖新会话。
+        hostStatus = ConnectionStatus.STARTED
+        error = null
+        stopInProgress = true
+        stopping = true
+        acceptSeq.set(3L)
+        val staleBySeq = finalizer.apply(sameSession, "timeout-message")
+        assertEquals(StopTimeoutFinalizer.Outcome.StaleTimeout, staleBySeq)
+        assertEquals(ConnectionStatus.STARTED, hostStatus)
+        assertNull(error)
+        assertTrue(stopInProgress)
+        assertTrue(stopping)
+
+        // 代次已前进：同样 stale 丢弃。
+        generation.set(6L)
+        acceptSeq.set(2L)
+        val staleByGen = finalizer.apply(sameSession, "timeout-message")
+        assertEquals(StopTimeoutFinalizer.Outcome.StaleTimeout, staleByGen)
+        assertEquals(ConnectionStatus.STARTED, hostStatus)
+
+        // StopRequested（stopGeneration == null）：锁内推进代次并持久化。
+        generation.set(7L)
+        acceptSeq.set(2L)
+        val stopRequested = SessionControlCommand.Stop(
+            source = "EngineEvent.StopRequested",
+            stopGeneration = null,
+            userStop = false,
+            stopStartId = 1,
+            expectedGeneration = 7L,
+            acceptSeqAtSubmit = 2L,
+        )
+        val requested = finalizer.apply(stopRequested, "timeout-message")
+        assertTrue(requested is StopTimeoutFinalizer.Outcome.Applied)
+        requested as StopTimeoutFinalizer.Outcome.Applied
+        assertEquals(8L, requested.timeoutGeneration)
+        assertEquals(8L, generation.get())
+        assertEquals(8L, persisted)
+    }
+
+    /**
+     * 生产 [DelayedStopCleanupDriver]：等锁失败有界重试；重试耗尽时同一会话必须写 FAILED + 错误，
+     * 不得保留 STARTED 谎报会话正常。
+     */
+    @Test
+    fun delayedCleanupDriverRetriesLockFailuresAndExhaustsToFailedOnSameSession() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning(guardBlocking = true, guardAlive = true)
+        // 长期占用 sessionMutex：延迟清理每次都等锁失败，最终耗尽。
+        val gate = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        backgroundScope.launch {
+            s.sessionMutex.lock()
+            locked.complete(Unit)
+            gate.await()
+            s.sessionMutex.unlock()
+        }
+        locked.await()
+
+        val command = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(
+            s.delayedCleanup.schedule(
+                command = command,
+                timeoutGeneration = s.generation.current(),
+                acceptSeqAtSchedule = s.acceptSeqForTest(),
+            ),
+        )
+        settleWithoutAdvancingTime()
+
+        advanceTimeBy(StopTimeoutRecoveryPolicy.CLEANUP_DELAY_MS + 1)
+        runCurrent()
+        advanceTimeBy(
+            (StopTimeoutRecoveryPolicy.CLEANUP_WAIT_MS + StopTimeoutRecoveryPolicy.RETRY_INTERVAL_MS) *
+                (StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS + 1) + 100,
+        )
+        runCurrent()
+        settleWithoutAdvancingTime()
+
+        assertEquals(
+            StopTimeoutRecoveryPolicy.MAX_CLEANUP_ATTEMPTS,
+            s.delayedCleanupLockFailures,
+        )
+        assertEquals(1, s.delayedCleanupExhausted)
+        assertEquals(0, s.delayedCleanupRuns)
+        assertEquals("同会话重试耗尽必须写 FAILED", ConnectionStatus.FAILED, s.status)
+        assertNotNull(s.error)
+        assertTrue(s.error!!.contains("延迟清理未完成"))
+        assertTrue("引擎仍有残留，不能谎报已停止", s.engineRunning)
+        assertTrue(s.guardBlocking)
+        gate.complete(Unit)
+        settleScheduler()
+    }
+
+    /**
+     * Stop 执行前 acceptSeq 复检：同代次新会话已接受（acceptSeq 前进）时，旧 Stop 必须被丢弃，
+     * 不得停掉刚接受的新会话。
+     */
+    @Test
+    fun productionWiredStopExecutionRechecksAcceptSeqInsideLock() = runTest {
+        val s = ProductionWiredSession(backgroundScope, nowMs = { testScheduler.currentTime })
+        s.seedRunning()
+        val oldStop = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 1,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        // 同代次下新会话已被接受：acceptSeq 前进，generation 不变。
+        s.acceptNewSessionForTest()
+        assertFalse(s.executeStopForTest(oldStop))
+        assertEquals("旧 Stop 不得执行 stopFlow", 0, s.stopFlowRuns)
+        assertEquals("新会话引擎不得被停", 0, s.engineStopCalls)
+        assertEquals(ConnectionStatus.STARTED, s.status)
+        assertTrue(s.engineRunning)
+        assertTrue(s.tunOpen)
+
+        // 新会话自己的 Stop（acceptSeq 匹配）才允许执行。
+        val newStop = SessionControlCommand.Stop(
+            source = "ACTION_STOP",
+            stopGeneration = s.generation.current(),
+            userStop = true,
+            stopStartId = 2,
+            acceptSeqAtSubmit = s.acceptSeqForTest(),
+        )
+        assertTrue(s.executeStopForTest(newStop))
+        assertEquals(1, s.stopFlowRuns)
+        assertEquals(ConnectionStatus.STOPPED, s.status)
+        assertFalse(s.engineRunning)
+        assertFalse(s.tunOpen)
+    }
+
+    /**
+     * 生产 [QueueDeadlineWatcher]：每条命令按自己的入队时间逐条过期（不是整批一起出队），
+     * 先入队的先过期，后入队的未到期必须留在队列里。
+     */
+    @Test
+    fun watchdogExpiresStaggeredCommandsOneByOneAtTheirOwnDeadline() = runTest {
+        val queue = SessionControlQueue(nowMs = { testScheduler.currentTime })
+        val expired = mutableListOf<SessionControlQueue.ExpiredCommand>()
+        val watcher = QueueDeadlineWatcher(
+            scope = backgroundScope,
+            queue = queue,
+            onExpired = { expired += it },
+        )
+        assertTrue(watcher.ensure())
+        queue.submit(SessionControlCommand.Start(source = "ACTION_START", requestGeneration = 1L, startId = 1))
+        settleWithoutAdvancingTime()
+
+        advanceTimeBy(3_000L)
+        runCurrent()
+        queue.submit(
+            SessionControlCommand.Stop(
+                source = "ACTION_STOP",
+                stopGeneration = 2L,
+                userStop = true,
+                stopStartId = 2,
+            ),
+        )
+        settleWithoutAdvancingTime()
+        assertEquals(2, queue.pendingCount())
+
+        // 第一条到自己的上限（入队 0ms → 10000ms）；第二条入队 3000ms 尚未到期。
+        advanceTimeBy(7_001L)
+        runCurrent()
+        settleWithoutAdvancingTime()
+        assertEquals(1, expired.size)
+        assertEquals("ACTION_START", expired.single().command.source)
+        assertEquals(1, queue.pendingCount())
+        assertEquals("ACTION_STOP", queue.pendingSnapshot().single().source)
+
+        // 再推进越过第二条自己的上限（3000 + 10000）：逐条过期。
+        advanceTimeBy(3_001L)
+        runCurrent()
+        settleWithoutAdvancingTime()
+        assertEquals(2, expired.size)
+        assertEquals("ACTION_STOP", expired[1].command.source)
+        assertTrue("两条都过期后队列必须清空", queue.pendingSnapshot().isEmpty())
+        assertFalse("队列清空后看门狗应退出", watcher.isActive())
+    }
+
+    /**
+     * 生产 [FinalizeDestroyGuard]：onDestroy 后台 finalizer 捕获的会话归属被新会话/新代次取代后，
+     * 所有状态写入步骤都必须被拦截；总预算耗尽后同样不得再执行等待步骤。
+     */
+    @Test
+    fun finalizeDestroyGuardBlocksStateWritesAfterNewSessionAcceptedOrBudgetExhausted() {
+        var now = 0L
+        var generation = 5L
+        var acceptSeq = 2L
+        var status = ConnectionStatus.STOPPING
+        val guard = FinalizeDestroyGuard(
+            finalizeGeneration = 5L,
+            finalizeAcceptSeq = 2L,
+            currentGeneration = { generation },
+            currentAcceptSeq = { acceptSeq },
+            nowMs = { now },
+            budgetMs = 1_000L,
+        )
+        fun writeFinalStatus(stage: String, value: ConnectionStatus): Boolean {
+            if (!guard.allowsStep()) return false
+            status = value
+            return true
+        }
+
+        assertTrue(writeFinalStatus("finalStatus", ConnectionStatus.FAILED))
+        assertEquals(ConnectionStatus.FAILED, status)
+
+        // 同代次新会话被接受（acceptSeq 前进）：旧 finalizer 不得再写状态。
+        acceptSeq = 3L
+        assertFalse(writeFinalStatus("finalStatus", ConnectionStatus.STOPPED))
+        assertEquals(ConnectionStatus.FAILED, status)
+        assertTrue(guard.staleSkipMessage("finalStatus").contains("stale"))
+
+        // 新代次（新停止/新会话）：同样拦截。
+        generation = 6L
+        acceptSeq = 2L
+        assertFalse(writeFinalStatus("finalStatus", ConnectionStatus.STOPPED))
+
+        // 预算硬上限：累计时间耗尽后剩余步骤一律跳过。
+        generation = 5L
+        acceptSeq = 2L
+        now = 1_000L
+        assertTrue(guard.budgetExhaustedMessage("engineStop").contains("预算耗尽"))
+        assertFalse(writeFinalStatus("finalStatus", ConnectionStatus.STOPPED))
+        assertEquals(0L, guard.boundedWaitMs(2_000L))
     }
 }
