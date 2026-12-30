@@ -481,6 +481,9 @@ data class GuardProbe(
  * 「已发起启动」不算接管成功；必须在有界时间内实测到守卫 TUN 真建立（probe.known && blocking）。
  */
 object GuardTakeoverPolicy {
+    fun replacementTunConfirmed(previousTun: Any?, currentTun: Any?): Boolean =
+        currentTun != null && currentTun !== previousTun
+
     /** 守卫接管确认的有界等待上限（含工作线程轮询）。 */
     const val CONFIRM_TIMEOUT_MS: Long = 2_000L
     /** 主线程/调用方 join 工作线程的额外余量。 */
@@ -556,7 +559,7 @@ object GuardTakeoverPolicy {
  */
 object GuardTakeoverOwnershipPolicy {
     fun ownsGuard(ownershipToken: String?, currentOwnerToken: String?): Boolean =
-        ownershipToken != null && currentOwnerToken != null && ownershipToken == currentOwnerToken
+        !ownershipToken.isNullOrBlank() && !currentOwnerToken.isNullOrBlank() && ownershipToken == currentOwnerToken
 
     fun startAllowed(ownershipToken: String?, revokedTokens: Collection<String>?): Boolean =
         revokedTokens != null && (ownershipToken == null || ownershipToken !in revokedTokens)
@@ -566,7 +569,8 @@ object GuardTakeoverOwnershipPolicy {
         currentOwner: String?,
         revokedTokens: Collection<String>?,
         userStopped: Boolean,
-    ): Boolean = userStopped && requestedOwner != null &&
+        replacementTunConfirmed: Boolean = false,
+    ): Boolean = (userStopped || replacementTunConfirmed) && requestedOwner != null &&
         revokedTokens?.contains(requestedOwner) == true && ownsGuard(requestedOwner, currentOwner)
 
     /**
@@ -1738,4 +1742,30 @@ internal class TunOwnershipGate(private val lock: Any = Any()) {
     fun clear() {
         synchronized(lock) { owner = null }
     }
+}
+
+/** 守卫是否真的回滚与为防直连而保留阻断是不同结果。 */
+internal enum class GuardTakeoverRollbackResult { STOPPED, KEPT_BLOCKING, FAILED }
+
+/** 保留已结束尝试的身份以识别迟到 onRevoke；并行尝试各自结束，互不清除。 */
+internal class GuardTakeoverAttempts {
+    data class Attempt(val generation: Long, val acceptSeq: Long, val inProgress: Boolean)
+    private val attempts = mutableMapOf<String, Attempt>()
+
+    @Synchronized
+    fun begin(token: String, generation: Long, acceptSeq: Long) {
+        attempts.entries.removeAll { (_, attempt) ->
+            attempt.generation != generation || attempt.acceptSeq != acceptSeq
+        }
+        attempts[token] = Attempt(generation, acceptSeq, true)
+    }
+
+    @Synchronized
+    fun finish(token: String) {
+        attempts[token]?.let { attempts[token] = it.copy(inProgress = false) }
+    }
+
+    @Synchronized
+    fun ownedAttempt(token: String?, generation: Long, acceptSeq: Long): Attempt? =
+        attempts[token]?.takeIf { it.generation == generation && it.acceptSeq == acceptSeq }
 }

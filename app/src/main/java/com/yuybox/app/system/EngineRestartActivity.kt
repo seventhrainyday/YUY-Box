@@ -365,7 +365,7 @@ class EngineRestartActivity : Activity() {
                 if (!started) {
                     PersistentLog.append(
                         "WARN",
-                        "[ENGINE] ACTION_START not delivered; launch MainActivity fallback without UI auto-connect (guard stays)",
+                        "[ENGINE] ACTION_START not delivered; request remains pending for MainActivity/watchdog retry (guard stays)",
                     )
                 }
                 waitRestoreThenLaunch(attempt = 0)

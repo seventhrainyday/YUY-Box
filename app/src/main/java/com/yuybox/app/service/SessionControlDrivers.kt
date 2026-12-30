@@ -430,6 +430,9 @@ internal class GuardTakeoverGate(
     private val currentGeneration: () -> Long,
     private val currentAcceptSeq: () -> Long,
     private val newOwnershipToken: () -> String = { java.util.UUID.randomUUID().toString() },
+    private val attemptStarted: (String, Long, Long) -> Unit = { _, _, _ -> },
+    private val attemptFinished: (String) -> Unit = {},
+    private val confirmGuardOwnership: (String) -> Boolean = { true },
 ) {
     enum class Outcome {
         /** 启动前复检发现会话已被取代：未启动守卫。 */
@@ -440,6 +443,8 @@ internal class GuardTakeoverGate(
         NOT_CONFIRMED,
         /** 启动后复检发现会话已被取代：已停守卫回滚（或按策略保留守卫防直连）。 */
         ROLLED_BACK,
+        /** 新会话尚未建立替代 TUN，守卫继续阻断；没有完成回滚。 */
+        KEPT_BLOCKING,
         /**
          * 启动后复检发现新会话已被接受，但回滚停守卫失败：不得吞掉，调用方必须保留 FAILED/
          * 撤销标记并重试收尾。撤销标记保证迟到的同 token 启动会被拒绝。
@@ -451,7 +456,7 @@ internal class GuardTakeoverGate(
         expectedGeneration: Long,
         expectedAcceptSeq: Long,
         startGuard: (String) -> Boolean,
-        rollbackGuard: (String) -> Boolean,
+        rollbackGuard: (String) -> GuardTakeoverRollbackResult,
         log: (Int, String) -> Unit = { _, _ -> },
     ): Outcome {
         val allowed = synchronized(lock) {
@@ -473,6 +478,7 @@ internal class GuardTakeoverGate(
         }
         val ownershipToken = newOwnershipToken()
         val confirmed = try {
+            attemptStarted(ownershipToken, expectedGeneration, expectedAcceptSeq)
             startGuard(ownershipToken)
         } catch (t: Throwable) {
             log(
@@ -481,13 +487,13 @@ internal class GuardTakeoverGate(
                     "${t.javaClass.simpleName}: ${t.message}",
             )
             false
+        } finally {
+            attemptFinished(ownershipToken)
         }
-        // 启动后在锁内复检：只有同代次新会话被接受（acceptSeq 前进）才算被取代。
-        // 守卫接管期间 onRevoke 的代次推进是本次接管的自推进，不能据此误回滚守卫。
+        // token 匹配的 onRevoke 不推进代次；真实的新停止或新会话都必须触发复核。
         val supersededByNewSession = synchronized(lock) {
-            GuardTakeoverPolicy.isSupersededByNewSession(
-                expectedAcceptSeq = expectedAcceptSeq,
-                currentAcceptSeq = currentAcceptSeq(),
+            !GuardTakeoverPolicy.isSessionCurrent(
+                expectedGeneration, currentGeneration(), expectedAcceptSeq, currentAcceptSeq(),
             )
         }
         if (supersededByNewSession) {
@@ -496,7 +502,14 @@ internal class GuardTakeoverGate(
             while (!rolledBack && attempt < ROLLBACK_MAX_ATTEMPTS) {
                 attempt++
                 try {
-                    rolledBack = rollbackGuard(ownershipToken)
+                    when (rollbackGuard(ownershipToken)) {
+                        GuardTakeoverRollbackResult.STOPPED -> rolledBack = true
+                        GuardTakeoverRollbackResult.KEPT_BLOCKING -> {
+                            log(ServiceState.LEVEL_WARN, "guard takeover rollback deferred: replacement TUN not confirmed; guard kept blocking")
+                            return Outcome.KEPT_BLOCKING
+                        }
+                        GuardTakeoverRollbackResult.FAILED -> Unit
+                    }
                 } catch (t: Throwable) {
                     log(
                         ServiceState.LEVEL_ERROR,
@@ -535,11 +548,32 @@ internal class GuardTakeoverGate(
             )
             return Outcome.ROLLED_BACK
         }
-        return if (confirmed) Outcome.CONFIRMED else Outcome.NOT_CONFIRMED
+        return if (confirmed && confirmGuardOwnership(ownershipToken)) Outcome.CONFIRMED else Outcome.NOT_CONFIRMED
     }
 
     companion object {
         /** 回滚失败时的有界重试次数（生产回滚内部已带停止确认等待，这里只做有限重试）。 */
         const val ROLLBACK_MAX_ATTEMPTS = 2
+    }
+}
+
+internal enum class StartDispatchOutcome { DISPATCHED, FAILED, STALE }
+
+/** 派发失败保持请求闭包并有界重试；每次由生产派发函数原子复核会话归属。 */
+internal class StartDispatchRetryDriver(
+    private val schedule: (Long, () -> Unit) -> Unit,
+    private val maxAttempts: Int = 5,
+) {
+    fun submit(dispatch: () -> StartDispatchOutcome, onExhausted: () -> Unit = {}) {
+        fun attempt(number: Int) {
+            when (dispatch()) {
+                StartDispatchOutcome.DISPATCHED, StartDispatchOutcome.STALE -> Unit
+                StartDispatchOutcome.FAILED -> {
+                    if (number >= maxAttempts) onExhausted()
+                    else schedule(250L shl (number - 1).coerceIn(0, 4)) { attempt(number + 1) }
+                }
+            }
+        }
+        attempt(1)
     }
 }

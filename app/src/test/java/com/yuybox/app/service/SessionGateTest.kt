@@ -2167,7 +2167,7 @@ class SessionGateTest {
                 expectedGeneration = 5L,
                 expectedAcceptSeq = 2L,
                 startGuard = { _ -> starts++; true },
-                rollbackGuard = { _ -> rollbacks++; true },
+                rollbackGuard = { _ -> rollbacks++; GuardTakeoverRollbackResult.STOPPED },
             ),
         )
 
@@ -2179,7 +2179,7 @@ class SessionGateTest {
                 expectedGeneration = 5L,
                 expectedAcceptSeq = 3L,
                 startGuard = { _ -> starts++; true },
-                rollbackGuard = { _ -> rollbacks++; true },
+                rollbackGuard = { _ -> rollbacks++; GuardTakeoverRollbackResult.STOPPED },
             ),
         )
 
@@ -2212,7 +2212,7 @@ class SessionGateTest {
             rollbackGuard = { _ ->
                 rollbacks++
                 guardStarted = false
-                true
+                GuardTakeoverRollbackResult.STOPPED
             },
         )
 
@@ -2244,7 +2244,7 @@ class SessionGateTest {
             },
             rollbackGuard = { _ ->
                 rollbacks++
-                false
+                GuardTakeoverRollbackResult.FAILED
             },
         )
 
@@ -2299,7 +2299,7 @@ class SessionGateTest {
     }
 
     @Test
-    fun guardTakeoverGateIgnoresOnRevokeGenerationAdvanceDuringStart() {
+    fun guardTakeoverGateDetectsRealStopGenerationAdvanceDuringStart() {
         // 1.0.16 修正轮：守卫接管期间系统替换旧 TUN 触发 onRevoke，onRevoke 可能自推进 generation；
         // 这不是新会话取代，启动后复检不得据此回滚守卫。
         val lock = Any()
@@ -2323,12 +2323,12 @@ class SessionGateTest {
             },
             rollbackGuard = { _ ->
                 rollbacks++
-                true
+                GuardTakeoverRollbackResult.STOPPED
             },
         )
 
-        assertEquals(GuardTakeoverGate.Outcome.CONFIRMED, outcome)
-        assertEquals("onRevoke 自推进不得触发守卫回滚", 0, rollbacks)
+        assertEquals(GuardTakeoverGate.Outcome.ROLLED_BACK, outcome)
+        assertEquals("匹配 token 的 revoke 已不推进代次，真正代次变化必须复核回滚", 1, rollbacks)
         assertEquals(6L, generation)
     }
 
@@ -2360,7 +2360,7 @@ class SessionGateTest {
             },
             rollbackGuard = { token ->
                 rollbackTokens += token
-                false // 停守卫失败/未确认
+                GuardTakeoverRollbackResult.FAILED // 停守卫失败/未确认
             },
             log = { _, message -> logs += message },
         )
@@ -2403,11 +2403,11 @@ class SessionGateTest {
                     guardBlocking = false
                     guardOwner = ""
                 }
-                true
+                if (guardBlocking) GuardTakeoverRollbackResult.KEPT_BLOCKING else GuardTakeoverRollbackResult.STOPPED
             },
         )
 
-        assertEquals(GuardTakeoverGate.Outcome.ROLLED_BACK, outcome)
+        assertEquals(GuardTakeoverGate.Outcome.KEPT_BLOCKING, outcome)
         assertTrue("此前已存在的守卫不得被本次回滚误杀", guardBlocking)
         assertEquals("tok-preexisting", guardOwner)
         assertFalse(GuardTakeoverOwnershipPolicy.ownsGuard("tok-this-round", guardOwner))

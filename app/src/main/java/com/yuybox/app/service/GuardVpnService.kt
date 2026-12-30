@@ -98,6 +98,7 @@ class GuardVpnService : VpnService() {
                 val revoked = readRevokedOwners(this)
                 if (GuardTakeoverOwnershipPolicy.canStopRevokedGuard(
                         requestedOwner, ownerToken, revoked, ProcessRestart.hasUserStopMarker(this),
+                        replacementTunConfirmed = intent.getBooleanExtra(EXTRA_REPLACEMENT_TUN_CONFIRMED, false),
                     )
                 ) shutdown()
                 else if (pfd == null) stopSelf(startId)
@@ -127,11 +128,11 @@ class GuardVpnService : VpnService() {
                     if (pfd == null) stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                // 已存在的守卫保持原所有权（不把此前存在的守卫改记到本次接管名下）。
-                if (pfd == null && requestedOwner != null) {
+                // 已有 TUN 同样由主线程接受本次 token；历史 blocking 不能确认另一轮接管。
+                if (requestedOwner != null) {
                     if (!writeOwnerMarker(requestedOwner)) {
                         PersistentLog.append("ERROR", "[guard] owner marker write failed; takeover not confirmed")
-                        stopSelf(startId)
+                        if (pfd == null) stopSelf(startId)
                         return START_NOT_STICKY
                     }
                     ownerToken = requestedOwner
@@ -439,15 +440,13 @@ class GuardVpnService : VpnService() {
             }
             fd = established
             pfd = established
-            // 1.0.16 修正轮：establish 期间可能刚被回滚撤销（token 已进撤销表）：
-            // 立即关掉守卫 TUN，堵死「回滚判定后才迟到建立」。
+            // 撤销会拒绝尚未建立的 START；若撤销与 establish 交错，已建立 TUN 先保留阻断。
+            // 只有用户停止或已确认替代 TUN 的 STOP_OWNED 才能关闭它。
             if (!GuardTakeoverOwnershipPolicy.startAllowed(ownerToken, readRevokedOwners(this))) {
                 PersistentLog.append(
                     "WARN",
-                    "[guard] ownership token revoked while establishing; closing guard TUN immediately",
+                    "[guard] ownership token revoked while establishing; retaining blocking TUN until confirmed stop",
                 )
-                shutdown()
-                return
             }
             // 1.0.16 第二轮追加审计：建立期间用户刚好停止代理时，立刻关掉守卫 TUN/标记，绝不留黑洞。
             if (GuardRestorePolicy.guardStartBlockedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
@@ -609,6 +608,7 @@ class GuardVpnService : VpnService() {
         const val ACTION_STOP = "com.yuybox.app.action.GUARD_STOP"
         const val ACTION_STOP_IF_IDLE = "com.yuybox.app.action.GUARD_STOP_IF_IDLE"
         private const val ACTION_STOP_OWNED = "com.yuybox.app.action.GUARD_STOP_OWNED"
+        private const val EXTRA_REPLACEMENT_TUN_CONFIRMED = "replacement_tun_confirmed"
         /** 1.0.16 修正轮：每次守卫接管的 ownership token（只允许回滚自己的守卫）。 */
         const val EXTRA_OWNER_TOKEN = "com.yuybox.app.extra.GUARD_OWNER_TOKEN"
         const val READY_MARKER = "guard-ready"
@@ -761,7 +761,7 @@ class GuardVpnService : VpnService() {
 
         /** 1.0.16 修正轮：记录回滚撤销的 token；写失败返回 false（调用方必须报告回滚失败）。 */
         @Synchronized
-        private fun markOwnerRevoked(context: Context, token: String): Boolean = runCatching {
+        fun markOwnerRevoked(context: Context, token: String): Boolean = runCatching {
             val file = File(context.filesDir, REVOKED_OWNERS)
             FileOutputStream(File(context.filesDir, REVOKED_OWNERS_LOCK), true).channel.use { channel ->
                 val lock = channel.tryLock() ?: return false
@@ -774,7 +774,7 @@ class GuardVpnService : VpnService() {
             true
         }.getOrDefault(false)
 
-        private fun readOwnerToken(context: Context): String? = runCatching {
+        fun readOwnerToken(context: Context): String? = runCatching {
             val file = File(context.filesDir, OWNER_MARKER)
             if (file.isFile) file.readText().trim().takeIf { it.isNotEmpty() } else null
         }.getOrNull()
@@ -800,6 +800,7 @@ class GuardVpnService : VpnService() {
             context: Context,
             ownershipToken: String,
             confirmTimeoutMs: Long = STOP_CONFIRM_TIMEOUT_MS,
+            replacementTunConfirmed: Boolean = false,
         ): Boolean {
             val app = context.applicationContext ?: context
             val revocationRecorded = markOwnerRevoked(app, ownershipToken)
@@ -826,7 +827,8 @@ class GuardVpnService : VpnService() {
             if (!revocationRecorded) return false
             val dispatched = runCatching {
                 app.startService(Intent(app, GuardVpnService::class.java).setAction(ACTION_STOP_OWNED)
-                    .putExtra(EXTRA_OWNER_TOKEN, ownershipToken)) != null
+                    .putExtra(EXTRA_OWNER_TOKEN, ownershipToken)
+                    .putExtra(EXTRA_REPLACEMENT_TUN_CONFIRMED, replacementTunConfirmed)) != null
             }.getOrDefault(false)
             if (!dispatched) return false
             val deadline = android.os.SystemClock.elapsedRealtime() + confirmTimeoutMs.coerceAtLeast(0L)
@@ -1163,6 +1165,14 @@ class GuardVpnService : VpnService() {
          * 失败/超时不会触碰旧 VPN；调用方必须根据 false 保持旧连接或保留既有 TUN 阻断，不得直接放行。
          * 主线程调用时绝不 sleep（防 ANR）：只触发启动并立即按当前状态返回，后续守卫接管也仍是 fail-closed。
          */
+        /** 确认本次 token 被守卫接受后的阻断，不接受其它轮次的遗留 marker。 */
+        fun isOwnedBlockingConfirmed(context: Context, ownerToken: String?): Boolean {
+            val app = context.applicationContext ?: context
+            return GuardTakeoverOwnershipPolicy.startAllowed(ownerToken, readRevokedOwners(app)) &&
+                (ownerToken == null || GuardTakeoverOwnershipPolicy.ownsGuard(ownerToken, readOwnerToken(app))) &&
+                isBlockingConfirmed(app)
+        }
+
         fun startAndWait(
             context: Context,
             timeoutMs: Long = 3000L,
@@ -1186,31 +1196,30 @@ class GuardVpnService : VpnService() {
                 return false
             }
             // 1.0.16 第九轮：只有实测确认阻断才算接管成功（发起启动不算）。
-            if (isBlockingConfirmed(app)) return true
             val started = runCatching {
                 ContextCompat.startForegroundService(
                     app,
                     Intent(app, GuardVpnService::class.java)
                         .setAction(ACTION_START)
                         .apply { if (ownerToken != null) putExtra(EXTRA_OWNER_TOKEN, ownerToken) },
-                )
-            }.isSuccess
-            if (!started) return isBlockingConfirmed(app)
+                ) != null
+            }.getOrDefault(false)
+            if (!started) return isOwnedBlockingConfirmed(app, ownerToken)
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 PersistentLog.append("WARN", "[guard] startAndWait called on main thread; refusing to block (fail-closed)")
-                return isBlockingConfirmed(app)
+                return isOwnedBlockingConfirmed(app, ownerToken)
             }
             val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
             while (System.currentTimeMillis() < deadline) {
-                if (isBlockingConfirmed(app)) return true
+                if (isOwnedBlockingConfirmed(app, ownerToken)) return true
                 try {
                     Thread.sleep(50L)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
-                    return isBlockingConfirmed(app)
+                    return isOwnedBlockingConfirmed(app, ownerToken)
                 }
             }
-            return isBlockingConfirmed(app)
+            return isOwnedBlockingConfirmed(app, ownerToken)
         }
 
         /**
@@ -1239,7 +1248,6 @@ class GuardVpnService : VpnService() {
                 return false
             }
             // 已阻断时不得早于撤销检查返回 true，否则已撤销/被拒绝的 token 仍会被门判为接管确认。
-            if (isBlockingConfirmed(app)) return true
             val result = AtomicReference(false)
             val worker = Thread({
                 result.set(startAndWait(app, timeoutMs, ownerToken))
@@ -1250,7 +1258,7 @@ class GuardVpnService : VpnService() {
                 worker.join(timeoutMs.coerceAtLeast(0L) + GuardTakeoverPolicy.JOIN_GRACE_MS)
             }.isSuccess
             // join 超时/中断一律按未确认处理（fail-closed）。
-            return joined && result.get() && isBlockingConfirmed(app)
+            return joined && result.get() && isOwnedBlockingConfirmed(app, ownerToken)
         }
     }
 }

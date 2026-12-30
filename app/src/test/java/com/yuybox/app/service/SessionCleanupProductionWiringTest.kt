@@ -110,6 +110,8 @@ class SessionCleanupProductionWiringTest {
             lock = controlStateLock,
             currentGeneration = { generation.current() },
             currentAcceptSeq = { acceptSeq },
+            attemptStarted = { token, gen, seq -> guardTakeoverAttempts.begin(token, gen, seq) },
+            attemptFinished = { token -> guardTakeoverAttempts.finish(token) },
         )
 
         var engineStartCalls = 0
@@ -142,6 +144,9 @@ class SessionCleanupProductionWiringTest {
         var guardDeferEstablish = false
         var pendingLateGuardToken: String? = null
         var guardLateStartBlocked = 0
+        private val guardTakeoverAttempts = GuardTakeoverAttempts()
+        private var tunIdentity: Any? = Any()
+        private var takeoverTunIdentity: Any? = null
         var guardTakeoverInProgressFlag = false
         var onRevokeDuringTakeoverCalls = 0
         var beforeGuardTakeoverCheckHook: (() -> Unit)? = null
@@ -226,11 +231,13 @@ class SessionCleanupProductionWiringTest {
                             expectedGeneration = timeoutGeneration,
                             expectedAcceptSeq = acceptSeqAtSchedule,
                             startGuard = { ownershipToken ->
+                                takeoverTunIdentity = tunIdentity
                                 guardTakeoverStarts++
                                 guardStartTokens += ownershipToken
                                 when {
-                                    // 守卫此前已存在：不把所有权改记到本次接管。
+                                    // 生产 START 会由守卫主线程接受本次 token。
                                     guardBlocking -> {
+                                        guardOwnerToken = ownershipToken
                                         duringGuardTakeoverStartHook?.invoke()
                                         true
                                     }
@@ -259,8 +266,10 @@ class SessionCleanupProductionWiringTest {
                                 guardTakeoverRollbacks++
                                 guardRollbackTokens += ownershipToken
                                 guardRevokedTokens += ownershipToken
-                                if (!guardRollbackSucceeds) {
-                                    false
+                                if (!userStopMarker && !GuardTakeoverPolicy.replacementTunConfirmed(takeoverTunIdentity, tunIdentity)) {
+                                    GuardTakeoverRollbackResult.KEPT_BLOCKING
+                                } else if (!guardRollbackSucceeds) {
+                                    GuardTakeoverRollbackResult.FAILED
                                 } else if (GuardTakeoverOwnershipPolicy.ownsGuard(
                                     ownershipToken,
                                     guardOwnerToken,
@@ -268,10 +277,11 @@ class SessionCleanupProductionWiringTest {
                                     guardBlocking = false
                                     guardAlive = false
                                     guardOwnerToken = null
-                                    true
+                                    GuardTakeoverRollbackResult.STOPPED
                                 } else {
-                                    // 不是本次接管的守卫：不停止，撤销标记已保留。
-                                    true
+                                    // 未停止存量/其它轮次的守卫不等于回滚成功。
+                                    if (guardBlocking || guardAlive) GuardTakeoverRollbackResult.KEPT_BLOCKING
+                                    else GuardTakeoverRollbackResult.STOPPED
                                 }
                             },
                             log = { _, message -> logs += message },
@@ -291,7 +301,7 @@ class SessionCleanupProductionWiringTest {
          */
         fun onRevokeDuringGuardTakeoverForTest() {
             onRevokeDuringTakeoverCalls++
-            if (!guardTakeoverInProgressFlag && !guardBlocking && !guardAlive) {
+            if (guardTakeoverAttempts.ownedAttempt(guardOwnerToken, generation.current(), acceptSeq) == null) {
                 synchronized(controlStateLock) { generation.next() }
             }
         }
@@ -322,6 +332,8 @@ class SessionCleanupProductionWiringTest {
         }
 
         fun acceptSeqForTest(): Long = synchronized(controlStateLock) { acceptSeq }
+
+        fun confirmReplacementTunForTest() { tunIdentity = Any() }
 
         fun acceptNewSessionForTest() {
             synchronized(controlStateLock) { acceptSeq++ }
@@ -920,6 +932,7 @@ class SessionCleanupProductionWiringTest {
         s.beforeExhaustedWriteHook = {
             // 模拟所有轮次耗尽后、写 FAILED 前同代次新会话被接受（generation 不变，acceptSeq 前进）。
             s.acceptNewSessionForTest()
+            s.confirmReplacementTunForTest()
             s.status = ConnectionStatus.STARTED
             s.error = null
         }
@@ -987,6 +1000,7 @@ class SessionCleanupProductionWiringTest {
         s.beforeGuardTakeoverCheckHook = {
             // 耗尽判定后、接管门启动前复检前：同代次新会话被接受（generation 不变，acceptSeq 前进）。
             s.acceptNewSessionForTest()
+            s.confirmReplacementTunForTest()
             s.status = ConnectionStatus.STARTED
             s.error = null
         }
@@ -1050,6 +1064,7 @@ class SessionCleanupProductionWiringTest {
         s.duringGuardTakeoverStartHook = {
             // 启动守卫期间：同代次新会话被接受。
             s.acceptNewSessionForTest()
+            s.confirmReplacementTunForTest()
             s.status = ConnectionStatus.STARTED
             s.error = null
         }
@@ -1525,6 +1540,7 @@ class SessionCleanupProductionWiringTest {
         s.duringGuardTakeoverStartHook = {
             // 启动守卫期间同代次新会话被接受（generation 不变，acceptSeq 前进）。
             s.acceptNewSessionForTest()
+            s.confirmReplacementTunForTest()
             s.status = ConnectionStatus.STARTED
             s.error = null
         }
@@ -1595,6 +1611,7 @@ class SessionCleanupProductionWiringTest {
         s.duringGuardTakeoverStartHook = {
             // 守卫已建立期间新会话被接受。
             s.acceptNewSessionForTest()
+            s.confirmReplacementTunForTest()
             s.status = ConnectionStatus.STARTED
             s.error = null
         }
@@ -1665,6 +1682,7 @@ class SessionCleanupProductionWiringTest {
         s.duringGuardTakeoverStartHook = {
             // 守卫启动尚未建立 TUN 期间新会话被接受。
             s.acceptNewSessionForTest()
+            s.confirmReplacementTunForTest()
             s.status = ConnectionStatus.STARTED
             s.error = null
         }

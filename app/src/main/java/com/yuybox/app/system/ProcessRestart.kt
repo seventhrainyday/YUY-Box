@@ -425,7 +425,7 @@ object ProcessRestart {
                 Intent(app, GuardVpnService::class.java).setAction(GuardVpnService.ACTION_START),
             )
         }
-        if (started.isFailure) {
+        if (started.getOrNull() == null) {
             abortRestart(
                 app,
                 "无法启动防泄漏守卫 VPN：${started.exceptionOrNull()?.message}",
@@ -764,7 +764,7 @@ object ProcessRestart {
                 "ERROR",
                 "[ENGINE] auto-restore startForegroundService failed: ${started.exceptionOrNull()?.javaClass?.simpleName}: ${started.exceptionOrNull()?.message}",
             )
-            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("service-start-failed"), generation)
+            // 派发失败不代表本轮恢复终局：保留 requested，允许主页/守卫按同 token 重试。
             return false
         } else {
             PersistentLog.append(
