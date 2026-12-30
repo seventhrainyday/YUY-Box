@@ -2,10 +2,46 @@ package com.yuybox.app.ui.screens
 
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.ThemeMode
+import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.DarkColors
+import com.yuybox.app.ui.theme.LightColors
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.ProxyProfile
 import org.junit.Assert.*
 import org.junit.Test
 
 class DashboardPresentationTest {
+    @Test fun chartLeavesRoomForPowerAndStopsGrowingOnTablets() {
+        assertEquals(40, dashboardChartHeight(530))
+        assertEquals(68, dashboardChartHeight(670))
+        assertEquals(94, dashboardChartHeight(1100))
+    }
+
+    @Test fun nodeMetadataRequiresTheSameRouteAndSession() {
+        assertTrue(dashboardShowsNode(false, false, true, false, "a", "a"))
+        assertFalse(dashboardShowsNode(false, false, true, true, "a", "a"))
+        assertFalse(dashboardShowsNode(false, false, true, false, "b", "a"))
+        assertFalse(dashboardShowsNode(true, false, false, false, "a", ""))
+        assertFalse(dashboardShowsNode(false, true, false, false, "a", ""))
+        assertEquals("直连", dashboardNodeLabel("direct", "直连", "阻断"))
+        assertEquals("direct-1", dashboardNodeLabel("direct-1", "直连", "阻断"))
+    }
+
+    @Test fun liveEngineWinsOverProfileOverrideAndDefault() {
+        val ui = UiState(settings = AppSettings(defaultEngine = KernelEngine.MIHOMO, selectedProfileId = "a"))
+        assertEquals(KernelEngine.MIHOMO, dashboardEngine(ui, null))
+        val selected = ui.copy(profiles = listOf(ProxyProfile("a", "vmess", engineOverride = KernelEngine.XRAY)))
+        assertEquals(KernelEngine.XRAY, dashboardEngine(selected, null))
+        assertEquals(KernelEngine.SING_BOX, dashboardEngine(selected, KernelEngine.SING_BOX))
+    }
+
+    @Test fun directionsUseTheSamePaletteAsTheGraph() {
+        for (scheme in listOf(DarkColors, LightColors)) {
+            assertEquals(scheme.primary, TrafficColors(scheme).download)
+            assertEquals(scheme.tertiary, TrafficColors(scheme).upload)
+        }
+    }
+
     @Test fun uptimeRequiresAnActiveServiceAndAValidClock() {
         assertEquals("—", dashboardUptime(false, 1000, 5000))
         assertEquals("—", dashboardUptime(true, 0, 5000))

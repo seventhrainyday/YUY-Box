@@ -25,7 +25,7 @@ internal fun trafficPeak(points: List<TrafficPoint>): Long = points.maxOfOrNull 
 internal fun trafficFraction(rate: Long, peak: Long): Float =
     if (peak <= 0L) 0f else (rate.coerceIn(0L, peak).toDouble() / peak.toDouble()).toFloat()
 
-/** Both directions use the same linear scale. Dashes distinguish upload without relying on hue. */
+/** Both directions use the same linear scale. */
 @Composable
 internal fun TrafficChart(
     points: List<TrafficPoint>,

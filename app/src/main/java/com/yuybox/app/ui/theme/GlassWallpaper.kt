@@ -18,7 +18,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -46,21 +45,34 @@ internal fun DrawScope.paintWallpaper(scene: WallpaperScene) {
             val center = Offset(w*x, h*y)
             drawCircle(Brush.radialGradient(listOf(color, color.copy(alpha=0f)), center, w*r), w*r, center)
         }
-        orb(.95f, .28f, .85f, scene.accent2.copy(alpha=if(scene.dark) .40f else .30f))
-        orb(.0f, .64f, .65f, scene.accent.copy(alpha=if(scene.dark) .24f else .35f))
-        orb(.9f, .92f, .80f, scene.accent2.copy(alpha=if(scene.dark) .30f else .25f))
-        val ribbon = Path().apply {
-            moveTo(w*.78f, -h*.12f)
-            cubicTo(w*.15f, h*.32f, w*1.60f, h*.40f, w*.40f, h*.70f)
-            cubicTo(-w*.22f, h*.86f, w*.32f, h*.94f, w*1.1f, h*1.02f)
+        if (scene.dark) {
+            orb(.78f, .16f, .42f, Color(0x976329EE))
+            orb(.02f, .23f, .25f, Color(0xAA00BEFF))
+            orb(.75f, .80f, .42f, scene.accent2.copy(alpha = .30f))
+            orb(.28f, .85f, .38f, scene.accent.copy(alpha = .21f))
+        } else {
+            orb(.08f, .48f, .68f, Color(0x77C9FBFF))
+            orb(.95f, .68f, .72f, Color(0x788267FF))
+            orb(.88f, .97f, .55f, Color(0xA9FFA6DC))
         }
-        drawPath(ribbon, Brush.linearGradient(listOf(scene.accent.copy(alpha=.08f), scene.accent2.copy(alpha=.24f), scene.accent.copy(alpha=.08f))), style=Stroke(w*.19f))
-        drawPath(ribbon, Color.White.copy(alpha=if(scene.dark) .06f else .26f), style=Stroke(w*.008f))
-        drawPath(ribbon, Color(0xFF64DFFF).copy(alpha=if(scene.dark) .12f else .32f), style=Stroke(w*.003f))
-        if (!scene.dark) {
-            val bubble = Offset(w*1.18f, h*.32f)
-            drawCircle(Brush.radialGradient(listOf(Color.Transparent, Color(0x227B6DFF), Color(0x88D5F5FF)), bubble, w*.71f), w*.71f, bubble)
-            drawCircle(Color.White.copy(alpha=.30f), w*.71f, bubble, style=Stroke(w*.008f))
+        // Soft refracted edges fade into the wallpaper on both sides of the rim.
+        fun lens(x: Float, y: Float, radius: Float, strength: Float) {
+            val center = Offset(w * x, h * y)
+            val r = w * radius
+            val edge = Brush.radialGradient(
+                0f to Color.Transparent, .74f to Color.Transparent,
+                .89f to scene.accent2.copy(alpha = .15f),
+                .94f to Color(0x66BEDFFF), .96f to Color(0xBFFFFFFF),
+                .97f to scene.accent.copy(alpha = .23f), 1f to Color.Transparent,
+                center = center, radius = r,
+            )
+            drawCircle(edge, r, center, alpha = strength)
+        }
+        if (scene.dark) {
+            lens(.50f, .71f, .82f, .09f)
+        } else {
+            lens(1.16f, .22f, .66f, .76f)
+            lens(-.20f, .74f, .64f, .52f)
         }
     }
     scene.photo?.let { bitmap ->
@@ -96,7 +108,7 @@ internal fun FrostedGlass(
                 translate(-offset.x,-offset.y) { paintWallpaper(scene) }
             }
         }
-        Box(Modifier.matchParentSize().background(fill).background(Brush.linearGradient(listOf(Color.White.copy(alpha=if(glass.dark) .10f else .19f),Color.Transparent,Color.White.copy(alpha=.04f)))))
+        Box(Modifier.matchParentSize().background(fill).background(Brush.linearGradient(listOf(Color.White.copy(alpha=if(glass.dark) .045f else .19f),Color.Transparent,Color.White.copy(alpha=.04f)))))
         content()
     }
 }

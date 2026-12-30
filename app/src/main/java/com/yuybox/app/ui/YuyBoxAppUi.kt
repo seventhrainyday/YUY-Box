@@ -799,11 +799,11 @@ private fun ConnectedButton(connected: Boolean, starting: Boolean, enabled: Bool
         shadowElevation = 1.dp,
     ) {
         Box(contentAlignment = Alignment.Center) {
-        Icon(
+            Icon(
                 YuyIcons.PowerSettingsNew,
                 contentDescription = if (!enabled) tr("请稍候", "Please wait") else if (connected || starting) tr("断开连接", "Disconnect") else tr("连接", "Connect"),
                 modifier = Modifier.size(26.dp),
-                )
+            )
         }
     }
 }
