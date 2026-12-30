@@ -7,12 +7,8 @@
     "dns": {
         "servers": [
             {
-                "address": "https://1.1.1.1:443/dns-query",
-                "finalQuery": true,
-                "tag": "dns-remote"
-            },
-            {
-                "address": "223.5.5.5",
+                "address": "192.168.1.1",
+                "tag": "dns-lan",
                 "domains": [
                     "domain:lan",
                     "domain:local",
@@ -20,11 +16,24 @@
                     "domain:internal",
                     "domain:localhost"
                 ],
+                "finalQuery": true,
+                "skipFallback": true,
+                "timeoutMs": 250
+            },
+            {
+                "address": "https://1.1.1.1:443/dns-query",
+                "finalQuery": true,
+                "tag": "dns-remote"
+            },
+            {
+                "address": "223.5.5.5",
                 "skipFallback": true,
                 "tag": "dns-direct"
             }
         ],
-        "queryStrategy": "UseIPv4v6"
+        "queryStrategy": "UseIPv4v6",
+        "disableFallback": true,
+        "disableFallbackIfMatch": true
     },
     "inbounds": [
         {
@@ -70,6 +79,13 @@
         {
             "tag": "direct",
             "protocol": "freedom"
+        },
+        {
+            "tag": "direct-lan",
+            "protocol": "freedom",
+            "settings": {
+                "targetStrategy": "ForceIP"
+            }
         },
         {
             "tag": "block",
@@ -163,12 +179,26 @@
             },
             {
                 "type": "field",
+                "inboundTag": [
+                    "dns-lan"
+                ],
+                "outboundTag": "direct"
+            },
+            {
+                "type": "field",
                 "ip": [
                     "198.18.0.0/15",
                     "fc00::/18",
                     "2001:2::/48"
                 ],
                 "outboundTag": "block"
+            },
+            {
+                "type": "field",
+                "inboundTag": [
+                    "mixed-in"
+                ],
+                "outboundTag": "p_xhttp1"
             },
             {
                 "type": "field",
@@ -207,7 +237,7 @@
                     "domain:internal",
                     "domain:localhost"
                 ],
-                "outboundTag": "direct"
+                "outboundTag": "direct-lan"
             },
             {
                 "type": "field",

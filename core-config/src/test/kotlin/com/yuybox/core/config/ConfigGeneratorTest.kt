@@ -663,8 +663,9 @@ class ConfigGeneratorTest {
         // 直连模式：FakeIP 开启时保留 sniff + hijack-dns + FakeIP 段 REJECT 兜底；
         // 映射存在的旧假 IP 由 FakeIP store 还原成域名后走 final=direct，无映射假 IP 快速拒绝而非直连拨号。
         val actions = route["rules"]!!.jsonArray.map { it.jsonObject["action"]?.jsonPrimitive?.content }
-        // sniff → hijack-dns → FakeIP 段 reject → 局域网域名直连(route) → IPv6 DISABLED ::/0 reject
-        assertEquals(listOf("sniff", "hijack-dns", "reject", "route", "route", "reject"), actions)
+        // IPv6 拒绝必须先于 LAN 直连，防止局域网域名把禁用的 IPv6 连接送出。
+        assertEquals(listOf("sniff", "hijack-dns", "reject", "reject", "route", "route"), actions)
+        assertEquals("::/0", route["rules"]!!.jsonArray[3].jsonObject["ip_cidr"]!!.jsonArray.single().jsonPrimitive.content)
         assertNull("FakeIP 段兜底规则不能带 outbound", route["rules"]!!.jsonArray[2].jsonObject["outbound"])
         val dns = root["dns"]!!.jsonObject
         assertEquals(3, dns["servers"]!!.jsonArray.size)

@@ -42,15 +42,15 @@ dns:
     "geosite:cn":
       - "udp://223.5.5.5:53"
     "+.lan":
-      - "udp://223.5.5.5:53"
+      - "udp://192.168.1.1:53#DIRECT"
     "+.local":
-      - "udp://223.5.5.5:53"
+      - "udp://192.168.1.1:53#DIRECT"
     "+.home.arpa":
-      - "udp://223.5.5.5:53"
+      - "udp://192.168.1.1:53#DIRECT"
     "+.internal":
-      - "udp://223.5.5.5:53"
+      - "udp://192.168.1.1:53#DIRECT"
     "+.localhost":
-      - "udp://223.5.5.5:53"
+      - "udp://192.168.1.1:53#DIRECT"
 proxies:
   - name: "p_bypassnode"
     server: "example.com"
@@ -64,6 +64,7 @@ rules:
   - "IP-CIDR,198.18.0.0/15,REJECT,no-resolve"
   - "IP-CIDR6,fc00::/18,REJECT,no-resolve"
   - "IP-CIDR6,2001:2::/48,REJECT,no-resolve"
+  - "IN-TYPE,HTTP/HTTPS/SOCKS,p_bypassnode"
   - "DOMAIN-SUFFIX,lan,DIRECT"
   - "DOMAIN-SUFFIX,local,DIRECT"
   - "DOMAIN-SUFFIX,home.arpa,DIRECT"

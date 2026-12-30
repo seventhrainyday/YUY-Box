@@ -6,6 +6,13 @@
     "dns": {
         "servers": [
             {
+                "type": "udp",
+                "tag": "dns-lan",
+                "server": "192.168.1.1",
+                "server_port": 53,
+                "detour": "direct"
+            },
+            {
                 "type": "https",
                 "tag": "dns-remote",
                 "server": "1.1.1.1",
@@ -30,6 +37,17 @@
         ],
         "rules": [
             {
+                "domain_suffix": [
+                    "lan",
+                    "local",
+                    "home.arpa",
+                    "internal",
+                    "localhost"
+                ],
+                "action": "route",
+                "server": "dns-lan"
+            },
+            {
                 "query_type": [
                     "AAAA"
                 ],
@@ -43,17 +61,6 @@
                 ],
                 "action": "predefined",
                 "rcode": "NOERROR"
-            },
-            {
-                "domain_suffix": [
-                    "lan",
-                    "local",
-                    "home.arpa",
-                    "internal",
-                    "localhost"
-                ],
-                "action": "route",
-                "server": "dns-direct"
             },
             {
                 "query_type": [
@@ -91,6 +98,11 @@
             "type": "direct",
             "tag": "direct",
             "domain_resolver": "dns-direct"
+        },
+        {
+            "type": "direct",
+            "tag": "direct-lan",
+            "domain_resolver": "dns-lan"
         },
         {
             "type": "block",
@@ -319,27 +331,6 @@
             ],
             "default": "p_trojan",
             "interrupt_exist_connections": true
-        },
-        {
-            "type": "urltest",
-            "tag": "yuy_auto",
-            "outbounds": [
-                "p_ss",
-                "p_vmess",
-                "p_vless",
-                "p_trojan",
-                "p_hy1",
-                "p_hy2",
-                "p_tuic",
-                "p_anytls",
-                "p_naive",
-                "p_ssh",
-                "p_socks",
-                "p_http"
-            ],
-            "url": "https://www.gstatic.com/generate_204",
-            "interval": "10m",
-            "tolerance": 50
         }
     ],
     "endpoints": [
@@ -390,6 +381,19 @@
                 "no_drop": true
             },
             {
+                "ip_cidr": [
+                    "::/0"
+                ],
+                "action": "reject"
+            },
+            {
+                "inbound": [
+                    "mixed-in"
+                ],
+                "action": "route",
+                "outbound": "g_grpauto"
+            },
+            {
                 "domain_suffix": [
                     "lan",
                     "local",
@@ -398,16 +402,20 @@
                     "localhost"
                 ],
                 "action": "route",
-                "outbound": "direct"
+                "outbound": "direct-lan"
             },
             {
                 "ip_cidr": [
-                    "::/0"
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16"
                 ],
-                "action": "reject"
-            },
-            {
-                "action": "resolve"
+                "port": [
+                    53
+                ],
+                "action": "route",
+                "outbound": "direct"
             },
             {
                 "port": [
@@ -434,6 +442,9 @@
                     "dns-only"
                 ],
                 "action": "hijack-dns"
+            },
+            {
+                "action": "resolve"
             },
             {
                 "ip_cidr": [

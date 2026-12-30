@@ -7,6 +7,13 @@
         "servers": [
             {
                 "type": "udp",
+                "tag": "dns-lan",
+                "server": "192.168.1.1",
+                "server_port": 53,
+                "detour": "direct"
+            },
+            {
+                "type": "udp",
                 "tag": "dns-direct",
                 "server": "223.5.5.5",
                 "server_port": 53
@@ -18,6 +25,17 @@
             }
         ],
         "rules": [
+            {
+                "domain_suffix": [
+                    "lan",
+                    "local",
+                    "home.arpa",
+                    "internal",
+                    "localhost"
+                ],
+                "action": "route",
+                "server": "dns-lan"
+            },
             {
                 "query_type": [
                     "AAAA"
@@ -32,17 +50,6 @@
                 ],
                 "action": "predefined",
                 "rcode": "NOERROR"
-            },
-            {
-                "domain_suffix": [
-                    "lan",
-                    "local",
-                    "home.arpa",
-                    "internal",
-                    "localhost"
-                ],
-                "action": "route",
-                "server": "dns-direct"
             },
             {
                 "query_type": [
@@ -77,6 +84,11 @@
             "domain_resolver": "dns-direct"
         },
         {
+            "type": "direct",
+            "tag": "direct-lan",
+            "domain_resolver": "dns-lan"
+        },
+        {
             "type": "block",
             "tag": "block"
         }
@@ -101,6 +113,12 @@
                 "no_drop": true
             },
             {
+                "ip_cidr": [
+                    "::/0"
+                ],
+                "action": "reject"
+            },
+            {
                 "domain_suffix": [
                     "lan",
                     "local",
@@ -109,13 +127,20 @@
                     "localhost"
                 ],
                 "action": "route",
-                "outbound": "direct"
+                "outbound": "direct-lan"
             },
             {
                 "ip_cidr": [
-                    "::/0"
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16"
                 ],
-                "action": "reject"
+                "port": [
+                    53
+                ],
+                "action": "route",
+                "outbound": "direct"
             }
         ],
         "final": "direct",

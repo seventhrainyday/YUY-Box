@@ -117,7 +117,10 @@ class GroupDefaultMemberTest {
 
         val mihomo = EngineConfigs.generate(request, KernelEngine.MIHOMO)
         assertTrue("Mihomo 直连生成失败：$mihomo", mihomo is EngineConfigResult.Success)
-        assertTrue((mihomo as EngineConfigResult.Success).content.contains("type: \"select\""))
+        mihomo as EngineConfigResult.Success
+        assertTrue(mihomo.profileTags.isEmpty())
+        assertTrue(mihomo.groupTags.isEmpty())
+        assertTrue(!mihomo.content.contains("type: \"select\""))
         assertTrue(!mihomo.content.contains("type: \"url-test\""))
 
         val xray = EngineConfigs.generate(request, KernelEngine.XRAY)
