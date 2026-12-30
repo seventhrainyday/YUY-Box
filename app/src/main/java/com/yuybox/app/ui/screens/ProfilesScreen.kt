@@ -9,6 +9,9 @@ import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -45,7 +48,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -64,6 +66,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
+import com.yuybox.app.ui.components.GlassCapsule
+import com.yuybox.app.ui.theme.formatBytes
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -85,8 +93,6 @@ import com.yuybox.app.ui.components.EmptyState
 import com.yuybox.app.ui.components.GlassCardTone
 import com.yuybox.app.ui.components.InfoBanner
 import com.yuybox.app.ui.components.LabeledField
-import com.yuybox.app.service.YuyNotifications
-import com.yuybox.app.ui.components.LatencyBadge
 import com.yuybox.app.ui.components.PillText
 import com.yuybox.app.ui.components.rememberReorderState
 import com.yuybox.app.ui.components.reorderHandle
@@ -133,7 +139,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     val scanPromptMsg = tr("请对准二维码", "Align the QR code")
     var query by remember { mutableStateOf("") }
     var filterGroup by remember { mutableStateOf<String?>(null) }
-    var sortMode by remember { mutableStateOf(ProfileSort.MANUAL) }
+    var sortMode by remember { mutableStateOf(ProfileSort.LATENCY) }
     var selectionMode by remember { mutableStateOf(false) }
     var selection by remember { mutableStateOf(setOf<String>()) }
     var importSheet by remember { mutableStateOf(false) }
@@ -145,6 +151,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     var deleteConfirm by remember { mutableStateOf<Set<String>?>(null) }
     var manageMenu by remember { mutableStateOf(false) }
     var addSubOpen by remember { mutableStateOf(false) }
+    var filtersOpen by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
@@ -176,7 +183,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
 
     val filtered by produceState(
         initialValue = ui.profiles,
-        ui.profiles, query, filterGroup, sortMode, ui.latencies,
+        ui.profiles, query, filterGroup, sortMode, ui.latencies, ui.outboundDelays, ui.profileTags,
     ) {
         delay(220)
         value = withContext(Dispatchers.Default) {
@@ -204,8 +211,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 ProfileSort.LATENCY -> base.sortedWith(
                     compareBy(
                         {
-                            val rec = ui.latencies[it.id]
-                            rec?.urlMs?.takeIf { v -> v > 0 } ?: rec?.tcpMs?.takeIf { v -> v > 0 } ?: Int.MAX_VALUE
+                            nodeMeasuredLatency(ui, it.id) ?: Int.MAX_VALUE
                         },
                         { it.name.lowercase() },
                     ),
@@ -220,8 +226,10 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         if (sortMode == ProfileSort.MANUAL) {
             val allIds = ui.profiles.map { it.id }
             val visibleIds = filtered.map { it.id }
-            if (from in visibleIds.indices && to in visibleIds.indices) {
-                val next = ProfileOrder.moveVisible(allIds, visibleIds, from, to)
+            val fromProfile = from - 2
+            val toProfile = to - 2
+            if (fromProfile in visibleIds.indices && toProfile in visibleIds.indices) {
+                val next = ProfileOrder.moveVisible(allIds, visibleIds, fromProfile, toProfile)
                 if (next != allIds) viewModel.reorderProfiles(next)
             }
         }
@@ -234,74 +242,27 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         selection = if (id in selection) selection - id else selection + id
     }
 
-    Box(modifier) {
+    val online = ui.profiles.count { it.usable && nodeMeasuredLatency(ui, it.id) != null }
+    val preferredIds = if (sortMode == ProfileSort.LATENCY) {
+        filtered.filter { it.usable && nodeMeasuredLatency(ui, it.id) != null }.take(3).map { it.id }.toSet()
+    } else emptySet()
+    val preferred = filtered.filter { it.id in preferredIds }
+    val otherProfiles = filtered.filter { it.id !in preferredIds }
+    Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item(key = "all") {
-                    FilterChip(
-                        selected = filterGroup == null,
-                        onClick = { filterGroup = null },
-                        label = { Text(tr("全部", "All")) },
-                    )
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(tr("节点", "Nodes"), fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                NodePill(tr("$online 在线", "$online online"), accented = true)
+                Spacer(Modifier.weight(1f))
+                NodeRoundButton(YuyIcons.Refresh, tr("更新全部订阅", "Refresh all subscriptions"), enabled = !ui.busy) {
+                    ui.subscriptions.filter { it.enabled }.forEach { viewModel.updateSubscription(it.id) }
                 }
-                if (ui.profiles.any { it.groupId == null }) {
-                    item(key = "ungrouped") {
-                        FilterChip(
-                            selected = filterGroup == UNGROUPED,
-                            onClick = { filterGroup = UNGROUPED },
-                            label = { Text(tr("未分组", "Ungrouped")) },
-                        )
-                    }
-                }
-                items(ui.groups, key = { "group-${it.id}" }) { group ->
-                    FilterChip(
-                        selected = filterGroup == group.id,
-                        onClick = { filterGroup = group.id },
-                        label = { Text(group.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    )
-                }
-            }
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                placeholder = { Text(tr("搜索名称、服务器、协议或标签", "Search name, server, protocol or tag")) },
-                leadingIcon = { Icon(YuyIcons.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) { Icon(YuyIcons.Close, contentDescription = tr("清空搜索", "Clear search")) }
-                    }
-                },
-                singleLine = true,
-                shape = MaterialTheme.shapes.medium,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                DropdownField(
-                    label = tr("排序", "Sort"),
-                    value = sortMode.name,
-                    options = listOf(
-                        ProfileSort.MANUAL.name to tr("手动顺序", "Manual"),
-                        ProfileSort.LATENCY.name to tr("延迟从低到高", "Latency"),
-                        ProfileSort.NAME.name to tr("名称", "Name"),
-                        ProfileSort.PROTOCOL.name to tr("协议", "Protocol"),
-                    ),
-                    onSelect = { sortMode = ProfileSort.valueOf(it) },
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
                 Box {
-                    OutlinedButton(onClick = { manageMenu = true }) {
-                        Icon(YuyIcons.MoreVert, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(tr("管理", "Manage"))
-                    }
+                    NodeRoundButton(YuyIcons.MoreVert, tr("更多节点操作", "More node actions")) { manageMenu = true }
                     DropdownMenu(expanded = manageMenu, onDismissRequest = { manageMenu = false }) {
+                        DropdownMenuItem(text = { Text(tr("导入 / 添加节点", "Import / Add nodes")) }, onClick = { manageMenu = false; importSheet = true })
+                        DropdownMenuItem(text = { Text(tr("订阅管理", "Manage subscriptions")) }, onClick = { manageMenu = false; viewModel.selectScreen(AppScreen.SUBSCRIPTIONS) })
+                        DropdownMenuItem(text = { Text(tr("筛选和排序", "Filter and sort")) }, onClick = { manageMenu = false; filtersOpen = !filtersOpen })
                         DropdownMenuItem(
                             text = { Text(tr("多选", "Multi-select")) },
                             onClick = {
@@ -333,22 +294,39 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     }
                 }
             }
-            if (filtered.isNotEmpty()) {
-                Text(
-                    text = when {
-                        sortMode != ProfileSort.MANUAL ->
-                            tr("切换到「手动顺序」后可用左侧手柄拖拽排序", "Switch to Manual sort to drag with the handle")
-                        query.isNotBlank() || filterGroup != null ->
-                            tr(
-                                "长按左侧手柄拖动排序；只调整当前显示的节点，其他节点保持原位",
-                                "Long-press the handle to reorder; only shown profiles move, others keep their place",
-                            )
-                        else ->
-                            tr("长按节点左侧手柄拖动排序", "Long-press the handle on the left to drag and reorder")
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 4.dp),
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassCapsule(Modifier.weight(1f)) {
+                    androidx.compose.foundation.text.BasicTextField(
+                        value = query, onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = Brush.verticalGradient(listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary)),
+                        decorationBox = { inner ->
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(YuyIcons.Search, contentDescription = null, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Box(Modifier.weight(1f)) {
+                                    if (query.isEmpty()) Text(tr("搜索节点、国家或协议", "Search nodes, country or protocol"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    inner()
+                                }
+                                if (query.isNotEmpty()) Icon(YuyIcons.Close, contentDescription = tr("清空搜索", "Clear search"), modifier = Modifier.size(20.dp).clickable { query = "" })
+                            }
+                        },
+                    )
+                }
+                NodeRoundButton(YuyIcons.Tune, tr("筛选和排序", "Filter and sort")) { filtersOpen = !filtersOpen }
+            }
+            if (filtersOpen) {
+                LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item { FilterChip(selected = filterGroup == null, onClick = { filterGroup = null }, label = { Text(tr("全部", "All")) }) }
+                    item { FilterChip(selected = filterGroup == UNGROUPED, onClick = { filterGroup = UNGROUPED }, label = { Text(tr("未分组", "Ungrouped")) }) }
+                    items(ui.groups, key = { it.id }) { group ->
+                        FilterChip(selected = filterGroup == group.id, onClick = { filterGroup = group.id }, label = { Text(group.name) })
+                    }
+                }
+                DropdownField(
+                    label = tr("排序", "Sort"), value = sortMode.name,
+                    options = listOf(ProfileSort.MANUAL.name to tr("手动顺序（长按手柄拖拽）", "Manual (hold handle to reorder)"), ProfileSort.LATENCY.name to tr("延迟从低到高", "Latency"), ProfileSort.NAME.name to tr("名称", "Name"), ProfileSort.PROTOCOL.name to tr("协议", "Protocol")),
+                    onSelect = { sortMode = ProfileSort.valueOf(it) }, modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                 )
             }
             if (selectionMode) {
@@ -390,64 +368,93 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     }
                 }
             }
-            if (ui.testProgress != null) {
-                val p = ui.testProgress
-                InfoBanner(
-                    "${p.label} ${p.done}/${p.total}",
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                    tone = BannerTone.INFO,
-                )
+
+            ui.testProgress?.let { progress ->
+                InfoBanner(progress.label + " " + progress.done + "/" + progress.total, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp), tone = BannerTone.INFO)
             }
-            if (filtered.isEmpty()) {
-                EmptyState(
-                    title = if (ui.profiles.isEmpty()) tr("还没有节点", "No profiles yet") else tr("没有匹配的节点", "No matching profiles"),
-                    subtitle = if (ui.profiles.isEmpty()) {
-                        tr("点右下角 + 从剪贴板、文件、二维码或订阅导入；也可以手动添加。", "Tap + to import from clipboard, file, QR or subscription, or add manually.")
-                    } else {
-                        tr("试试清空搜索或切换分组筛选。", "Try clearing the search or switching the group filter.")
-                    },
-                    icon = YuyIcons.Search,
-                )
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    itemsIndexed(filtered, key = { _, profile -> profile.id }) { index, profile ->
-                        val manualSort = sortMode == ProfileSort.MANUAL
-                        val dragEnabled = manualSort && !selectionMode
-                        val isDragging = reorderState.isDraggingIndex(index)
-                        val isTarget = reorderState.isTargetIndex(index)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .graphicsLayer { translationY = if (isDragging) reorderState.offsetY else 0f }
-                                .zIndex(if (isDragging) 1f else 0f),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (manualSort) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .reorderHandle(reorderState, index, listState, enabled = dragEnabled),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        YuyIcons.SwapVert,
-                                        contentDescription = tr("长按拖动排序", "Long-press to reorder"),
-                                        tint = if (dragEnabled) {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        } else {
-                                            MaterialTheme.colorScheme.outlineVariant
-                                        },
-                                    )
+            LazyColumn(state = listState, modifier = Modifier.weight(1f), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 88.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item(key = "subscriptions") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (ui.subscriptions.isEmpty()) {
+                            YuyCard(onClick = { addSubOpen = true }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    NodeOrb("◇", 46)
+                                    Column(Modifier.weight(1f)) {
+                                        Text(tr("我的订阅", "My subscriptions"), style = MaterialTheme.typography.titleMedium)
+                                        Text(tr("添加订阅以同步节点", "Add a subscription to sync nodes"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Icon(YuyIcons.Add, contentDescription = null)
                                 }
-                                Spacer(Modifier.width(2.dp))
                             }
-                            Box(Modifier.weight(1f)) {
+                        } else ui.subscriptions.forEach { subscription ->
+                            NodeSubscriptionCard(subscription, ui.busy, onManage = { viewModel.selectScreen(AppScreen.SUBSCRIPTIONS) }, onUpdate = { viewModel.updateSubscription(subscription.id) })
+                        }
+                    }
+                }
+                item(key = "preferred") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (preferred.isNotEmpty()) {
+                            NodeSectionHeading(tr("优选节点", "Preferred nodes"), tr("按延迟排序 ↕", "By latency ↕"), onAction = { filtersOpen = !filtersOpen })
+                            preferred.forEach { profile ->
                                 ProfileCard(
+                                    profile = profile,
+                                    ui = ui,
+                                    isActive = ui.settings.selectedProfileId == profile.id,
+                                    inSelection = profile.id in selection,
+                                    selectionMode = selectionMode,
+                                    dragHighlighted = false,
+                                    onClick = {
+                                        if (selectionMode) toggleSelection(profile.id) else viewModel.selectProfile(profile.id)
+                                    },
+                                    onLongClick = {
+                                        selectionMode = true
+                                        toggleSelection(profile.id)
+                                    },
+                                    onEdit = {
+                                        editingProfile = profile
+                                        editorOpen = true
+                                    },
+                                    onClone = { viewModel.cloneProfile(profile.id) },
+                                    onQr = { qrProfile = profile },
+                                    onCopyLink = {
+                                        val link = viewModel.linkFor(profile)
+                                        if (link == null) {
+                                            Toast.makeText(context, linkUnavailableMsg, Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            context.getSystemService(ClipboardManager::class.java)
+                                                ?.setPrimaryClip(sensitiveProfileClip(link))
+                                            Toast.makeText(context, linkCopiedMsg, Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onDelete = { deleteConfirm = setOf(profile.id) },
+                                    onToggleEnabled = { viewModel.setProfileEnabled(profile.id, !profile.enabled) },
+                                    onTcpTest = { viewModel.testTcp(profile.id) },
+                                    onUrlTest = { viewModel.testUrl(profile.id) },
+                                    onResetTraffic = { viewModel.resetProfileTraffic(profile.id) },
+                                )
+                            }
+                        }
+                        NodeSectionHeading(tr("全部节点", "All nodes"), tr("共 " + filtered.size + " 个", filtered.size.toString() + " total"), onAction = { filtersOpen = !filtersOpen })
+                        if (filtered.isEmpty()) EmptyState(
+                            title = if (ui.profiles.isEmpty()) tr("还没有节点", "No profiles yet") else tr("没有匹配的节点", "No matching profiles"),
+                            subtitle = if (ui.profiles.isEmpty()) tr("点右上角更多菜单导入节点或添加订阅", "Open the top-right menu to import nodes or add subscriptions") else tr("试试清空搜索或切换分组筛选", "Clear search or switch group filters"), icon = YuyIcons.Search,
+                        )
+                    }
+                }
+                itemsIndexed(otherProfiles, key = { _, profile -> profile.id }) { index, profile ->
+                    val manualSort = sortMode == ProfileSort.MANUAL
+                    val lazyIndex = index + 2
+                    val dragEnabled = manualSort && !selectionMode
+                    val isDragging = reorderState.isDraggingIndex(lazyIndex)
+                    val isTarget = reorderState.isTargetIndex(lazyIndex)
+                    Row(Modifier.fillMaxWidth().graphicsLayer { translationY = if (isDragging) reorderState.offsetY else 0f }.zIndex(if (isDragging) 1f else 0f), verticalAlignment = Alignment.CenterVertically) {
+                        if (manualSort) {
+                            Box(Modifier.size(28.dp).reorderHandle(reorderState, lazyIndex, listState, enabled = dragEnabled), contentAlignment = Alignment.Center) {
+                                Icon(YuyIcons.SwapVert, contentDescription = tr("长按拖动排序", "Long-press to reorder"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        Box(Modifier.weight(1f)) {
+                            ProfileCard(
                                     profile = profile,
                                     ui = ui,
                                     isActive = ui.settings.selectedProfileId == profile.id,
@@ -482,20 +489,18 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                                     onTcpTest = { viewModel.testTcp(profile.id) },
                                     onUrlTest = { viewModel.testUrl(profile.id) },
                                     onResetTraffic = { viewModel.resetProfileTraffic(profile.id) },
-                                )
-                            }
+                            )
                         }
                     }
                 }
             }
         }
-        FloatingActionButton(
-            onClick = { importSheet = true },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        ) {
-            Icon(YuyIcons.Add, contentDescription = tr("导入或添加节点", "Import or add profiles"))
+        GlassCapsule(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)) {
+            Row(Modifier.clickable(enabled = ui.profiles.isNotEmpty() && ui.testProgress == null) { viewModel.testBatchTcp(filtered.map { it.id }) }.padding(horizontal = 18.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(YuyIcons.Speed, contentDescription = null, modifier = Modifier.size(20.dp))
+                Text(tr("测速 · 全部延迟", "Test · All latencies"), style = MaterialTheme.typography.labelLarge)
+                Icon(YuyIcons.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp))
+            }
         }
     }
 
@@ -666,8 +671,9 @@ private fun ProfileCard(
     val record = ui.latencies[profile.id]
     val liveDelayInfo = ui.profileTags[profile.id]?.let { ui.outboundDelays[it] }
     val liveDelay = liveDelayInfo?.delayMs?.takeIf { it > 0 }
-    val delay = liveDelay ?: record?.urlMs ?: record?.tcpMs
-    val initial = Protocols.displayName(profile.type).take(1).uppercase()
+    val delay = measuredNodeLatency(liveDelay, record?.urlMs, record?.tcpMs)
+    val initial = explicitNodeFlag(profile.name)
+    Box {
     YuyCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -681,25 +687,8 @@ private fun ProfileCard(
                 Checkbox(checked = inSelection, onCheckedChange = null, modifier = Modifier.size(36.dp))
                 Spacer(Modifier.width(2.dp))
             }
-            Box(
-                modifier = Modifier.size(42.dp).padding(0.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                androidx.compose.material3.Surface(
-                    shape = CircleShape,
-                    color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = if (isActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            initial,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.width(10.dp))
+            NodeOrb(initial, 46)
+            Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -711,11 +700,14 @@ private fun ProfileCard(
                     )
                     if (isActive) {
                         Spacer(Modifier.width(6.dp))
-                        PillText(tr("当前", "Active"), container = MaterialTheme.colorScheme.primary, content = MaterialTheme.colorScheme.onPrimary)
+                        Text(tr("● 当前使用", "● Active"), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
                     }
                 }
+                Spacer(Modifier.height(4.dp))
+                NodePill(Protocols.displayName(profile.type), accented = false)
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    "${Protocols.displayName(profile.type)} · ${profile.endpoint}",
+                    profile.server + " · " + profile.port + tr(" 端口", " port"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -741,7 +733,8 @@ private fun ProfileCard(
             }
             Spacer(Modifier.width(6.dp))
             Column(horizontalAlignment = Alignment.End) {
-                LatencyBadge(delay)
+                NodeLatencyPill(delay)
+                Spacer(Modifier.height(4.dp))
                 if (liveDelay != null && liveDelayInfo?.type == "app") {
                     Text(
                         tr("应用层", "App-layer"),
@@ -749,12 +742,10 @@ private fun ProfileCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Row {
-                    IconButton(onClick = onTcpTest, modifier = Modifier.size(36.dp)) {
-                        Icon(YuyIcons.Speed, contentDescription = tr("TCP 测速", "TCP test"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    NodeSignalBars(delay)
                     Box {
-                        IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(36.dp)) {
+                        IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(24.dp)) {
                             Icon(YuyIcons.MoreVert, contentDescription = tr("更多操作", "More actions"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
@@ -801,17 +792,25 @@ private fun ProfileCard(
                         }
                     }
                 }
+                val quota = ui.subscriptions.firstOrNull { it.id == profile.subscriptionId }?.info
                 val nodeTraffic = ui.nodeTraffic[profile.id]
                 Text(
-                    nodeTraffic?.let {
-                        "↑ ${YuyNotifications.formatBytes(it.uploadTotal)} ↓ ${YuyNotifications.formatBytes(it.downloadTotal)}"
-                    } ?: "—",
+                    if (quota?.hasQuota == true) tr("订阅剩余 ", "Sub left ") + formatBytes(quota.remaining)
+                    else nodeTraffic?.let { tr("已用 ", "Used ") + formatBytes(it.uploadTotal + it.downloadTotal) } ?: "—",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
     }
+        if (isActive && !selectionMode) {
+            Box(
+                Modifier.align(Alignment.TopEnd).size(23.dp).background(Brush.linearGradient(listOf(Color(0xFF65EDFF), Color(0xFF009BFF))), CircleShape).border(1.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) { Icon(YuyIcons.Check, contentDescription = tr("当前使用", "Active"), tint = Color.White, modifier = Modifier.size(16.dp)) }
+        }
+    }
+
 }
 
 @Composable
