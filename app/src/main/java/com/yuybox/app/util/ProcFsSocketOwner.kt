@@ -7,6 +7,10 @@ import java.net.InetAddress
 object ProcFsSocketOwner {
     private val tcp = listOf(File("/proc/net/tcp"), File("/proc/net/tcp6"))
     private val udp = listOf(File("/proc/net/udp"), File("/proc/net/udp6"))
+    private val whitespace = Regex("\\s+")
+
+    /** Only these categories may leave the resolver. Never log a raw row, address or port. */
+    enum class Failure { TABLE_READ, TABLE_FORMAT, INTERRUPTED, PORT_ABSENT, NO_LIVE_MATCH, AMBIGUOUS, INVALID_UID }
 
     fun available(): Boolean = (tcp + udp).all { file ->
         runCatching { file.bufferedReader().use { it.readLine()?.contains("local_address") == true } }.getOrDefault(false)
@@ -20,21 +24,25 @@ object ProcFsSocketOwner {
         val remote: ProcAddr,
         val state: Int,
         val uid: Int,
-        val inode: String,
+        val inode: ULong,
     )
 
-    fun findUid(protocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int): Int? {
+    fun findUid(
+        protocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int,
+        onFailure: (Failure) -> Unit = {},
+    ): Int? {
         val files = when (protocol) {
             6 -> tcp
             17 -> udp
             else -> return null
         }
-        return lookup(protocol, sourceAddress, sourcePort, destinationAddress, destinationPort, files) { Thread.sleep(8) }
+        return lookup(protocol, sourceAddress, sourcePort, destinationAddress, destinationPort, files, { Thread.sleep(8) }, onFailure)
     }
 
     internal fun lookup(
         protocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int,
         files: List<File>, waitForSyn: () -> Unit,
+        onFailure: (Failure) -> Unit = {},
     ): Int? = try {
         val source = InetAddress.getByName(sourceAddress).address
         val dest = InetAddress.getByName(destinationAddress).address
@@ -52,11 +60,16 @@ object ProcFsSocketOwner {
             waitForSyn()
             snapshot()
         } else first
-        uniqueOwner(protocol, source, sourcePort, dest, destinationPort, entries)
+        uniqueOwner(protocol, source, sourcePort, dest, destinationPort, entries, onFailure)
     } catch (_: InterruptedException) {
         Thread.currentThread().interrupt()
+        onFailure(Failure.INTERRUPTED)
+        null
+    } catch (_: IllegalStateException) {
+        onFailure(Failure.TABLE_FORMAT)
         null
     } catch (_: Exception) {
+        onFailure(Failure.TABLE_READ)
         null
     }
 
@@ -64,12 +77,13 @@ object ProcFsSocketOwner {
     internal fun uniqueOwner(
         protocol: Int, source: ByteArray, sourcePort: Int, dest: ByteArray, destinationPort: Int,
         entries: List<ProcEntry>,
+        onFailure: (Failure) -> Unit = {},
     ): Int? {
         val local = normalizeAddress(source)
         val remote = normalizeAddress(dest)
         val uids = mutableSetOf<Int>()
         for (entry in entries) {
-            if (entry.local.port != sourcePort || (entry.inode.toULongOrNull() ?: 0uL) == 0uL) continue
+            if (entry.local.port != sourcePort || entry.inode == 0uL) continue
             val isUdp = protocol == 17
             if (!isUdp && (protocol != 6 || entry.state !in 1..3)) continue
             val localAddress = normalizeAddress(entry.local.address)
@@ -81,25 +95,38 @@ object ProcFsSocketOwner {
             }
             uids += entry.uid
         }
-        return uids.singleOrNull()?.takeIf { it > 0 }
+        val uid = uids.singleOrNull()
+        if (uid != null && uid > 0) return uid
+        onFailure(when {
+            entries.isEmpty() -> Failure.PORT_ABSENT
+            uids.isEmpty() -> Failure.NO_LIVE_MATCH
+            uids.size > 1 -> Failure.AMBIGUOUS
+            else -> Failure.INVALID_UID
+        })
+        return null
     }
 
     /** 解析一行 /proc/net/{tcp,tcp6,udp,udp6}：local、remote、state、uid 列（下标 7）、inode。 */
     internal fun parseProcNetLine(line: String): ProcEntry? {
-        val t = line.trim().split(Regex("\\s+"))
+        val t = line.trim().split(whitespace)
         if (t.size < 10) return null
         val local = parseProcAddress(t[1]) ?: return null
         val remote = parseProcAddress(t[2]) ?: return null
-        val state = t[3].toIntOrNull(16) ?: return null
+        if (local.address.size != remote.address.size || t[3].length != 2 || !t[3].isHex()) return null
+        val state = t[3].toInt(16)
+        // Zero is a valid closed socket. A corrupt inode could conceal a second, live owner.
+        if (!t[7].all { it in '0'..'9' } || !t[9].all { it in '0'..'9' }) return null
         val uid = t[7].toIntOrNull() ?: return null
-        return ProcEntry(local, remote, state, uid, t[9])
+        val inode = t[9].toULongOrNull() ?: return null
+        return ProcEntry(local, remote, state, uid, inode)
     }
 
     internal fun parseProcAddress(hex: String): ProcAddr? {
         val parts = hex.split(':')
         if (parts.size != 2) return null
         val addrHex = parts[0]
-        val port = parts[1].toIntOrNull(16) ?: return null
+        if (parts[1].length != 4 || !parts[1].isHex() || !addrHex.isHex()) return null
+        val port = parts[1].toInt(16)
         return when (addrHex.length) {
             8 -> {
                 val raw = hexToBytes(addrHex) ?: return null
@@ -133,6 +160,8 @@ object ProcFsSocketOwner {
         }
         return bytes
     }
+
+    private fun String.isHex() = all { it in '0'..'9' || it in 'A'..'F' || it in 'a'..'f' }
 
     private fun hexToBytes(hex: String): ByteArray? {
         if (hex.length % 2 != 0) return null

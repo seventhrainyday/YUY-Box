@@ -48,6 +48,7 @@ import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.SocketOwner
 import com.yuybox.app.engine.TunRequest
 import com.yuybox.app.util.ConfigHash
+import com.yuybox.app.util.ProcFsSocketOwner
 import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
@@ -6730,6 +6731,15 @@ class YuyVpnService : VpnService(), EngineHost {
 
     override fun protectSocket(fd: Int): Boolean = protect(fd)
 
+    // Bound diagnostics to one warning per reason per service, without retaining socket tuples or UIDs.
+    private val reportedOwnerFailures = ConcurrentHashMap.newKeySet<String>()
+
+    private fun reportOwnerFailure(reason: String) {
+        if (currentMeta.appRouteUids.isNotEmpty() && reportedOwnerFailures.add(reason)) {
+            serviceLog(ServiceState.LEVEL_WARN, "[app-route] socket owner unavailable reason=$reason")
+        }
+    }
+
     override fun findConnectionOwner(
         ipProtocol: Int,
         sourceAddress: String,
@@ -6748,13 +6758,20 @@ class YuyVpnService : VpnService(), EngineHost {
                     InetSocketAddress(sourceAddress, sourcePort),
                     InetSocketAddress(destinationAddress, destinationPort),
                 )
-            }.getOrNull()
+            }.getOrNull()?.takeIf { it > 0 } ?: run {
+                reportOwnerFailure("SYSTEM_UID")
+                return null
+            }
         } else {
-            com.yuybox.app.util.ProcFsSocketOwner.findUid(
+            ProcFsSocketOwner.findUid(
                 ipProtocol, sourceAddress, sourcePort, destinationAddress, destinationPort,
+                onFailure = { reportOwnerFailure(it.name) },
             )
         } ?: return null
-        return ownerForUid(uid)
+        return ownerForUid(uid) ?: run {
+            reportOwnerFailure("PACKAGE_BINDING")
+            null
+        }
     }
 
     override fun ownerForUid(uid: Int): SocketOwner? {

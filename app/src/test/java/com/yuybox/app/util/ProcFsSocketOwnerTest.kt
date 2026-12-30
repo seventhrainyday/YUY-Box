@@ -1,5 +1,6 @@
 package com.yuybox.app.util
 
+import com.yuybox.app.util.ProcFsSocketOwner.Failure
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -44,6 +45,56 @@ class ProcFsSocketOwnerTest {
     }
 
     @Test
+    fun malformedCompetingRowCannotHideAnOwnerInTheOtherTable() {
+        val tables = listOf(temp.newFile("tcp"), temp.newFile("tcp6"))
+        val header = "sl local_address rem_address st\n"
+        val live = "0: 0100007F:0050 0200007F:C350 02 0:0 00:0 0 10123 0 54321\n"
+        val competing = "0: 0000000000000000FFFF00000100007F:0050 0000000000000000FFFF00000200007F:C350 02 0:0 00:0 0 10124 0 12345\n"
+        val failures = mutableListOf<Failure>()
+        fun lookup() = ProcFsSocketOwner.lookup(6, "127.0.0.1", 80, "127.0.0.2", 50000, tables,
+            waitForSyn = { throw AssertionError("unexpected retry") }, onFailure = { failures.add(it) })
+        tables.first().writeText(header + live)
+        for (malformed in listOf(
+            competing.replace("12345", "truncated"), competing.replace("12345", "18446744073709551616"),
+            competing.replace("12345", "+1"), competing.replace("10124", "-1"), competing.replace(" 02 ", " +2 "),
+            competing.replace(":0050", ":10050"), competing.replace(":C350", ":+350"), competing.replace("0100007F", "-100007F"),
+        )) {
+            tables.last().writeText(header + malformed)
+            assertNull(lookup())
+            assertEquals(listOf(Failure.TABLE_FORMAT), failures)
+            failures.clear()
+        }
+        tables.last().writeText(header + competing)
+        assertNull(lookup())
+        assertEquals(listOf(Failure.AMBIGUOUS), failures)
+        failures.clear()
+        tables.last().writeText(header + competing.replace("12345", "0"))
+        assertEquals(10123, lookup())
+        assertTrue(failures.isEmpty())
+    }
+
+    @Test
+    fun failureCategoriesDistinguishMissingSocketFromClosedInvalidOrUnreadableRows() {
+        val tables = listOf(temp.newFile("tcp"), temp.newFile("tcp6"))
+        val header = "sl local_address rem_address st\n"
+        val row = "0: 0100007F:0050 0200007F:C350 02 0:0 00:0 0 10123 0 12345\n"
+        fun rejected(reason: Failure) {
+            val failures = mutableListOf<Failure>()
+            assertNull(ProcFsSocketOwner.lookup(6, "127.0.0.1", 80, "127.0.0.2", 50000, tables,
+                waitForSyn = {}, onFailure = { failures.add(it) }))
+            assertEquals(listOf(reason), failures)
+        }
+        tables.forEach { it.writeText(header) }
+        rejected(Failure.PORT_ABSENT)
+        tables.first().appendText(row.replace("12345", "0"))
+        rejected(Failure.NO_LIVE_MATCH)
+        tables.first().writeText(header + row.replace("10123", "0"))
+        rejected(Failure.INVALID_UID)
+        tables.last().delete()
+        rejected(Failure.TABLE_READ)
+    }
+
+    @Test
     fun parsesLittleEndianProcIpv4AddressAndPort() {
         val parsed = ProcFsSocketOwner.parseProcAddress("0100007F:0050")
         assertNotNull(parsed)
@@ -64,7 +115,7 @@ class ProcFsSocketOwnerTest {
         assertEquals(10124, owner(entry.copy(uid = 10124)))
         assertNull(owner(entry.copy(remote = entry.remote.copy(port = 9000))))
         assertNull(owner(entry.copy(remote = entry.local.copy(port = 50000))))
-        assertNull(owner(entry.copy(inode = "0")))
+        assertNull(owner(entry.copy(inode = 0uL)))
         for (state in listOf(6, 10)) assertNull(owner(entry.copy(state = state)))
     }
 
@@ -94,7 +145,7 @@ class ProcFsSocketOwnerTest {
         assertEquals(10123, entry!!.uid)
         assertEquals(80, entry.local.port)
         assertEquals(0x01, entry.state)
-        assertEquals("12345", entry.inode)
+        assertEquals(12345uL, entry.inode)
         // 非 socket 行/格式错误返回 null
         assertNull(ProcFsSocketOwner.parseProcNetLine("garbage"))
     }
