@@ -103,6 +103,8 @@ import com.yuybox.core.model.SubscriptionWarningUi
 import com.yuybox.core.model.XRAY_VERSION
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
@@ -116,6 +118,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -126,7 +129,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
 
 enum class AppScreen {
     DASHBOARD, PROFILES, CHAIN, ROUTING, DNS, SUBSCRIPTIONS, CONNECTIONS, LOGS, BACKUP, SETTINGS, ABOUT, CONFIG_PREVIEW,
@@ -343,6 +345,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var stopRequested = false
     private var unlockedInSession = false
     private var testJob: Job? = null
+    private val tcpRuns = TcpTestRuns {
+        TcpSession(ServiceState.appliedGeneration.value, ServiceState.status.value,
+            ServiceState.engine.value, ServiceState.serviceMode.value)
+    }
     private val updateChecks = UpdateCheckRequests()
     private val processedDelays = LinkedHashSet<String>()
     private var lastScheduledAuto: Boolean? = null
@@ -592,7 +598,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val profileId = tagToProfile[tag] ?: continue
                     val key = "$tag:${info.timeSeconds}:${info.delayMs}"
                     if (processedDelays.add(key)) {
-                        repository.recordUrlLatency(profileId, info.delayMs.takeIf { it > 0 })
+                        repository.recordUrlLatency(profileId, info.delayMs.takeIf { it > 0 }, now = info.timeSeconds * 1000L)
                     }
                 }
                 if (processedDelays.size > 4000) processedDelays.clear()
@@ -2107,13 +2113,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ======================= 测速 =======================
+    /** Re-read after acquiring a slot and check the exact same rows again when publishing. */
+    private suspend fun probeTcp(profile: ProxyProfile, timeout: Int, current: (String) -> Boolean): TcpProbeOutcome? {
+        if (!current(profile.id)) return null
+        val target = repository.tcpTarget(profile) ?: return null
+        if (!current(profile.id)) return null
+        val outcome = TcpTester.testDetailed(profile.server, profile.port, timeout)
+        return outcome.takeIf { repository.recordTcpLatency(target, it) { current(profile.id) } }
+    }
+
     fun testTcp(profileId: String) {
         val profile = _ui.value.profiles.firstOrNull { it.id == profileId } ?: return
         viewModelScope.launch {
-            val outcome = TcpTester.testDetailed(profile.server, profile.port, _ui.value.settings.testTimeoutMs)
-            val ms = (outcome as? TcpProbeOutcome.Ok)?.ms
-            repository.recordTcpLatency(profileId, ms)
+            val outcome = try {
+                tcpRuns.run(listOf(profile)) { probeTcp(profile, _ui.value.settings.testTimeoutMs, it) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                fail("无法读取节点或保存 TCP 测速结果")
+                return@launch
+            }
             when (outcome) {
+                null -> fail("节点、订阅、连接或测速任务已变化，本次结果已作废")
                 is TcpProbeOutcome.Ok -> note("「${profile.name}」TCP ${outcome.ms}ms")
                 TcpProbeOutcome.ProtectFailed -> {
                     PersistentLog.append("WARN", "[tcp] protect failed for ${profile.name}; test aborted (not through TUN)")
@@ -2140,45 +2161,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun testBatchTcp(requested: List<ProxyProfile>) {
         if (testJob?.isActive == true) return
         testJob = viewModelScope.launch {
-            val profiles = batchTargets(requested) ?: return@launch
+            val profiles = requested.distinctBy { it.id }
             if (profiles.isEmpty()) {
                 fail("没有可测速的节点，请检查节点或订阅是否已变更或停用")
                 return@launch
             }
-            val skipped = requested.size - profiles.size
-            val skippedNote = if (skipped > 0) "，已跳过 $skipped 个已变更或不可用节点" else ""
-            val timeout = _ui.value.settings.testTimeoutMs.coerceIn(500, 30_000)
-            val concurrency = _ui.value.settings.testConcurrency.coerceIn(1, 64)
-            val semaphore = Semaphore(concurrency)
-            val done = AtomicInteger(0)
+            val settings = _ui.value.settings
+            val timeout = settings.testTimeoutMs.coerceIn(500, 30_000)
+            val slots = Semaphore(settings.testConcurrency.coerceIn(1, 64))
+            var done = 0
             _ui.update { it.copy(testProgress = TestProgress("TCP 测速", 0, profiles.size)) }
-            var okCount = 0
-            var protectFailed = 0
-            coroutineScope {
-                for (profile in profiles) {
-                    launch(Dispatchers.IO) {
-                        semaphore.withPermit {
-                            val outcome = TcpTester.testDetailed(profile.server, profile.port, timeout)
-                            val ms = (outcome as? TcpProbeOutcome.Ok)?.ms
-                            repository.recordTcpLatency(profile.id, ms)
-                            if (ms != null) synchronized(this@MainViewModel) { okCount++ }
-                            if (outcome == TcpProbeOutcome.ProtectFailed) {
-                                synchronized(this@MainViewModel) { protectFailed++ }
+            val results = try {
+                tcpRuns.run(profiles) { current ->
+                    coroutineScope {
+                        profiles.map { profile ->
+                            async {
+                                slots.withPermit {
+                                    // Room dispatches transactions to its executor and TcpTester uses IO.
+                                    // Keep progress updates on the view model's main dispatcher.
+                                    val result = probeTcp(profile, timeout, current)
+                                    done++
+                                    if (isActive) _ui.update { it.copy(testProgress = TestProgress("TCP 测速", done, profiles.size)) }
+                                    result
+                                }
                             }
-                            val current = done.incrementAndGet()
-                            _ui.update { it.copy(testProgress = TestProgress("TCP 测速", current, profiles.size)) }
-                        }
+                        }.awaitAll()
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                fail("无法读取节点或保存 TCP 测速结果，已中止批量测速")
+                return@launch
+            } finally {
+                // cancelTests already cleared the progress and may have started a new batch.
+                if (isActive) _ui.update { it.copy(testProgress = null) }
             }
-            _ui.update { it.copy(testProgress = null) }
-            val ok = synchronized(this@MainViewModel) { okCount }
-            val pf = synchronized(this@MainViewModel) { protectFailed }
-            if (pf > 0) {
-                PersistentLog.append("WARN", "[tcp] batch protect failed count=$pf/${profiles.size}")
-                fail("TCP 测速完成：$ok/${profiles.size} 成功，$pf 个因 VPN 保护失败中止（不进入 TUN）$skippedNote")
-            } else {
-                note("TCP 测速完成：$ok/${profiles.size} 成功$skippedNote")
+            val ok = results.count { it is TcpProbeOutcome.Ok }
+            val pf = results.count { it == TcpProbeOutcome.ProtectFailed }
+            val skipped = results.count { it == null }
+            val tested = profiles.size - skipped
+            val skippedNote = if (skipped == 0) "" else "，因节点、订阅、连接或任务变化已跳过 $skipped 个"
+            when {
+                tested == 0 -> fail("本轮无有效测速结果$skippedNote")
+                pf > 0 -> {
+                    PersistentLog.append("WARN", "[tcp] batch protect failed count=$pf/$tested")
+                    fail("TCP 测速完成：$ok/$tested 成功，$pf 个因 VPN 保护失败中止（不进入 TUN）$skippedNote")
+                }
+                else -> note("TCP 测速完成：$ok/$tested 成功$skippedNote")
             }
         }
     }

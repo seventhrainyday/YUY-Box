@@ -13,6 +13,9 @@ interface ProfileDao {
     @Query("SELECT * FROM profiles")
     suspend fun getAll(): List<ProfileEntity>
 
+    @Query("SELECT * FROM profiles WHERE id = :id")
+    suspend fun get(id: String): ProfileEntity?
+
     @Upsert
     suspend fun upsert(entity: ProfileEntity)
 
@@ -105,6 +108,9 @@ interface SubscriptionDao {
 
     @Query("SELECT * FROM subscriptions")
     suspend fun getAll(): List<SubscriptionEntity>
+
+    @Query("SELECT * FROM subscriptions WHERE id = :id")
+    suspend fun get(id: String): SubscriptionEntity?
 
     @Upsert
     suspend fun upsert(entity: SubscriptionEntity)

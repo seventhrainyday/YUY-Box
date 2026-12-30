@@ -19,6 +19,7 @@ import com.yuybox.core.model.SubscriptionRefreshReports
 import com.yuybox.core.model.SubscriptionRemap
 import com.yuybox.app.service.NodeTrafficStore
 import com.yuybox.app.sub.SubscriptionUpdateStore
+import com.yuybox.app.test.TcpProbeOutcome
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -27,15 +28,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
-
-data class LatencyRecord(
-    val profileId: String,
-    val tcpMs: Int?,
-    val urlMs: Int?,
-    val testedAt: Long,
-    /** 最近若干次延迟（毫秒），用于延迟历史小图。 */
-    val history: List<Int> = emptyList(),
-)
 
 data class RepoSnapshot(
     val profiles: List<ProxyProfile> = emptyList(),
@@ -328,7 +320,11 @@ class YuyRepository(
             )
             profileEntity(stamped)
         }
-        profileDao.upsertAll(entities)
+        db.withTransaction {
+            // Imported IDs may replace previously measured nodes.
+            entities.map { it.id }.chunked(900).forEach { latencyDao.deleteByIds(it) }
+            profileDao.upsertAll(entities)
+        }
     }
 
     suspend fun saveProfile(profile: ProxyProfile, now: Long = System.currentTimeMillis()) {
@@ -337,7 +333,11 @@ class YuyRepository(
             createdAt = if (profile.createdAt == 0L) now else profile.createdAt,
             updatedAt = now,
         )
-        profileDao.upsert(profileEntity(stamped))
+        db.withTransaction {
+            val previous = profileDao.get(stamped.id)?.let(::decodeProfileOrNull)
+            if (previous == null || !previous.sameLatencyTarget(stamped)) latencyDao.deleteByIds(listOf(stamped.id))
+            profileDao.upsert(profileEntity(stamped))
+        }
     }
 
     suspend fun setProfileEnabled(id: String, enabled: Boolean) {
@@ -843,7 +843,14 @@ class YuyRepository(
             val changedOthers = finalOthers.filterIndexed { i, p -> p != otherProfiles.getOrNull(i) }
             if (changedOthers.isNotEmpty()) profileDao.upsertAll(changedOthers.map(::profileEntity))
             // latency 随确定性 id 迁移：旧 id 记录搬到新 id（新 id 已有则保留新记录），消失节点记录删除。
+            val finalById = finalMerged.associateBy { it.id }
             for ((oldId, newId) in idMap) {
+                val old = oldById[oldId]
+                val updated = finalById[newId]
+                if (old == null || updated == null || !old.sameLatencyTarget(updated)) {
+                    latencyDao.deleteByIds(listOf(oldId))
+                    continue
+                }
                 if (oldId == newId) continue
                 val record = oldLatencies[oldId] ?: continue
                 if (oldLatencies[newId] == null) latencyDao.upsert(record.copy(profileId = newId))
@@ -923,23 +930,49 @@ class YuyRepository(
     }
 
     // ---------- 延迟 ----------
-    suspend fun recordTcpLatency(profileId: String, ms: Int?, now: Long = System.currentTimeMillis()) {
-        val existing = latencyDao.get(profileId)
-        val history = (existing?.let(::decodeLatency)?.history.orEmpty() + listOfNotNull(ms)).takeLast(HISTORY_SIZE)
-        latencyDao.upsert(
-            LatencyEntity(
-                profileId = profileId,
-                tcpMs = ms,
-                urlMs = existing?.urlMs,
-                testedAt = now,
-                historyCsv = history.joinToString(","),
-            ),
-        )
+    // Each encrypted payload changes on a rewrite, even if a row is deleted and recreated with
+    // identical fields and timestamps. Keep the exact rows in memory only while the probe runs.
+    internal class TcpTarget(val profile: ProfileEntity, val subscription: SubscriptionEntity?)
+
+    internal suspend fun tcpTarget(expected: ProxyProfile): TcpTarget? = db.withTransaction {
+        val profile = profileDao.get(expected.id) ?: return@withTransaction null
+        if (profile.subscriptionId != expected.subscriptionId || decodeProfileOrNull(profile) != expected) {
+            return@withTransaction null
+        }
+        val subscription = expected.subscriptionId?.let { subscriptionDao.get(it) }
+        if (!expected.eligibleForProbe(subscription?.let(::decodeSubscription))) return@withTransaction null
+        TcpTarget(profile, subscription)
     }
 
-    suspend fun recordUrlLatency(profileId: String, ms: Int?, now: Long = System.currentTimeMillis()) {
-        val existing = latencyDao.get(profileId)
-        val history = (existing?.let(::decodeLatency)?.history.orEmpty() + listOfNotNull(ms)).takeLast(HISTORY_SIZE)
+    private class StaleTcpProbe : Exception()
+
+    internal suspend fun recordTcpLatency(
+        target: TcpTarget, outcome: TcpProbeOutcome, current: () -> Boolean,
+    ): Boolean = try {
+        db.withTransaction {
+            val id = target.profile.id
+            if (!current() || profileDao.get(id) != target.profile ||
+                target.subscription?.let { subscriptionDao.get(it.id) != it } == true) return@withTransaction false
+            val existing = latencyDao.get(id)
+            val ms = (outcome as? TcpProbeOutcome.Ok)?.ms
+            val history = (existing?.let(::decodeLatency)?.history.orEmpty() + listOfNotNull(ms)).takeLast(HISTORY_SIZE)
+            // The health check uses testedAt to age the URL result. A TCP probe cannot refresh it.
+            val url = existing?.urlMs?.takeUnless { outcome == TcpProbeOutcome.ProtectFailed }
+            val testedAt = existing?.testedAt?.takeIf { url != null } ?: System.currentTimeMillis()
+            if (!current()) return@withTransaction false
+            latencyDao.upsert(LatencyEntity(id, ms, url, testedAt, history.joinToString(",")))
+            if (!current()) throw StaleTcpProbe() // Roll back if superseded during the write.
+            true
+        }
+    } catch (_: StaleTcpProbe) {
+        false
+    }
+
+    suspend fun recordUrlLatency(profileId: String, ms: Int?, now: Long = System.currentTimeMillis()) = db.withTransaction {
+        if (profileDao.get(profileId) == null) return@withTransaction
+        val existing = latencyDao.get(profileId)?.let(::decodeLatency)
+        if (existing?.acceptsLiveDelay(now / 1000L) == false) return@withTransaction
+        val history = (existing?.history.orEmpty() + listOfNotNull(ms)).takeLast(HISTORY_SIZE)
         latencyDao.upsert(
             LatencyEntity(
                 profileId = profileId,

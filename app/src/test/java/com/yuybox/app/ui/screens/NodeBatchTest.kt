@@ -1,15 +1,26 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.data.LatencyRecord
+import com.yuybox.app.data.sameLatencyTarget
+import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.ui.state.BatchUrlSession
+import com.yuybox.app.ui.state.TcpSession
+import com.yuybox.app.ui.state.TcpTestRuns
 import com.yuybox.app.ui.state.batchTestProfiles
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.Subscription
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -108,5 +119,56 @@ class NodeBatchTest {
             assertEquals(listOf("first"), called)
         }
         assertEquals(1, session.dispatch(nodes, { session }) { if (it == "first") "failed" else null })
+    }
+
+    @Test fun tcpResultsExpireOnReloadSwitchAndVpnTransitions() = runBlocking {
+        val start = TcpSession(9, ConnectionStatus.STARTED, KernelEngine.SING_BOX, ServiceMode.VPN)
+        var session = start
+        val runs = TcpTestRuns { session }
+        for (changed in listOf(start.copy(generation = 10), start.copy(status = ConnectionStatus.STOPPING),
+            start.copy(engine = KernelEngine.MIHOMO), start.copy(mode = ServiceMode.PROXY_ONLY))) {
+            session = start
+            runs.run(nodes) { current ->
+                assertTrue(current(manual.id))
+                session = changed
+                assertFalse(current(manual.id))
+                assertFalse(current(remote.id))
+            }
+        }
+        session = start.copy(status = ConnectionStatus.STOPPED, generation = 0)
+        runs.run(nodes) { current ->
+            assertTrue(current(manual.id))
+            session = session.copy(status = ConnectionStatus.STARTING)
+            assertFalse(current(manual.id))
+        }
+    }
+
+    @Test fun failedProbeRejectsEarlierAndSameSecondReplaysButAllowsTheNextLiveReading() {
+        val cleared = LatencyRecord(manual.id, null, null, testedAt = 50_321, history = listOf(40))
+        assertFalse(cleared.acceptsLiveDelay(49))
+        assertFalse(cleared.acceptsLiveDelay(50))
+        assertTrue(cleared.acceptsLiveDelay(51))
+        assertTrue(cleared.copy(urlMs = 20).acceptsLiveDelay(50))
+        assertTrue(manual.sameLatencyTarget(manual.copy(name = "new name")))
+        assertFalse(manual.sameLatencyTarget(manual.copy(server = "replaced.example")))
+        assertFalse(manual.sameLatencyTarget(manual.copy(port = 8443)))
+    }
+
+    @Test fun supersededOrCancelledTcpResultsCannotOverwriteTheNewerTest() = runBlocking {
+        val runs = TcpTestRuns { TcpSession(3, ConnectionStatus.STARTED, KernelEngine.XRAY, ServiceMode.VPN) }
+        val ready = CompletableDeferred<(String) -> Boolean>()
+        val first = launch { runs.run(nodes) { current -> ready.complete(current); awaitCancellation() } }
+        val old = ready.await()
+        assertTrue(old(remote.id))
+        runs.run(listOf(remote)) { fresh ->
+            assertFalse(old(remote.id))
+            assertTrue(old(manual.id))
+            assertTrue(fresh(remote.id))
+            assertFalse(fresh(manual.id))
+            first.cancelAndJoin()
+            assertFalse(old(manual.id))
+            assertTrue(fresh(remote.id))
+        }
+        assertFalse(old(remote.id))
     }
 }
