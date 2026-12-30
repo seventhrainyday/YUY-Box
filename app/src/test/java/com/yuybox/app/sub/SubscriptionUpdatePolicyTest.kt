@@ -13,6 +13,13 @@ import org.junit.Test
 
 /** 订阅更新路径/代理前置/路径标注/失败保留/旧数据兼容的纯 JVM 策略测试。 */
 class SubscriptionUpdatePolicyTest {
+    @Test fun proxyCannotClaimProxyPathWhileKernelIsInDirectMode() {
+        val result = SubscriptionUpdatePolicy.proxyEndpoint(AppSettings(localMixedEnabled = true,
+            routeMode = com.yuybox.core.model.RouteMode.DIRECT), connected = true)
+        assertTrue(result is ProxyRouteResult.Unavailable)
+        assertTrue((result as ProxyRouteResult.Unavailable).reason.contains("直连模式"))
+    }
+
     private val subscription = Subscription(id = "s1", name = "Sub", url = "https://example.com/sub")
 
     @Test

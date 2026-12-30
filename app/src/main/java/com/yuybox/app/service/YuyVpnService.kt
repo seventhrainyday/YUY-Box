@@ -2556,6 +2556,7 @@ class YuyVpnService : VpnService(), EngineHost {
             meta.format,
             config,
             com.yuybox.app.engine.TunFingerprint.of(meta.engine, resolveSessionSettings(settings, meta)),
+            com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
         )
         if (startHash == currentConfigHash) {
             val skipState = ReloadSkipState(
@@ -2893,6 +2894,7 @@ class YuyVpnService : VpnService(), EngineHost {
             meta.format,
             newConfig,
             com.yuybox.app.engine.TunFingerprint.of(meta.engine, resolveSessionSettings(settings, meta)),
+            com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
         )
         // 同 hash 幂等：hash 含 TUN 参数指纹，per-app/allowBypass/MTU/IPv6 变化会改变 hash，
         // 不会被这里静默跳过；随后引擎指纹校验会明确拒绝并要求断开重连。
@@ -5657,6 +5659,7 @@ class YuyVpnService : VpnService(), EngineHost {
             load.meta.format,
             load.config,
             com.yuybox.app.engine.TunFingerprint.of(load.meta.engine, resolveSessionSettings(settings, load.meta)),
+            com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
         )
         reloadSessionLocked(load.config, settings, load.meta, source = SOURCE_HEALTH_FAILOVER)
         val started = ServiceState.status.value == ConnectionStatus.STARTED

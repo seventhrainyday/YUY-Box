@@ -96,6 +96,8 @@ class SubscriptionManagerRouteTest {
         val logs: MutableList<String>,
         val notified: MutableList<Notified>,
         val manager: SubscriptionManager,
+        val recovered: MutableList<String>,
+        val warned: MutableList<String>,
     )
 
     private fun harness(
@@ -108,6 +110,8 @@ class SubscriptionManagerRouteTest {
         val store = FakeStore(listOf(subscription), initialProfiles)
         val logs = mutableListOf<String>()
         val notified = mutableListOf<Notified>()
+        val recovered = mutableListOf<String>()
+        val warned = mutableListOf<String>()
         val manager = SubscriptionManager(
             repository = store,
             settingsProvider = { settings },
@@ -116,9 +120,54 @@ class SubscriptionManagerRouteTest {
             failureNotifier = SubscriptionUpdateFailureNotifier { id, name, reason, path, _ ->
                 notified += Notified(id, name, reason, path)
             },
+            successNotifier = { recovered += it },
+            warningNotifier = { _, _, warning, _ -> warned += warning },
             logger = { _, message -> logs += message },
         )
-        return Harness(store, logs, notified, manager)
+        return Harness(store, logs, notified, manager, recovered, warned)
+    }
+
+    @Test fun queuedAutomaticUpdateHonorsDisabledGlobalSwitchButManualUpdateWorks() = runBlocking {
+        FakeHttpServer().use { server ->
+            server.responder = { FakeHttpResponse(200, ssLink) }
+            val h = harness(AppSettings(subscriptionAutoUpdate = false), subscription = baseSubscription.copy(url = server.baseUrl + "/sub"))
+            assertEquals(UpdateAllSummary(0, 0, 0, 0), h.manager.updateAllDetailed(autoOnly = true))
+            assertTrue(server.requests.isEmpty())
+            assertEquals(1, h.manager.updateAllDetailed(autoOnly = false).updated)
+            assertEquals(1, server.requests.size)
+        }
+    }
+
+    @Test fun partialParseSuccessNotifiesWarningWithoutClaimingAllOldNodesWereKept() = runBlocking {
+        FakeHttpServer().use { server ->
+            server.responder = { FakeHttpResponse(200, ssLink + "\nss://broken") }
+            val h = harness(AppSettings(), subscription = baseSubscription.copy(url = server.baseUrl + "/sub"))
+            assertTrue(h.manager.update("s1") is SubscriptionUpdateResult.Updated)
+            assertEquals(1, h.warned.size)
+            assertTrue(h.warned.single().contains("解析失败"))
+            assertTrue(h.notified.isEmpty())
+            val notice = SubscriptionUpdateNotificationPolicy.buildWarningNotice("Main", h.warned.single(), UpdatePath.DIRECT)
+            assertTrue(notice.title.contains("需要注意"))
+            assertTrue(!notice.bigText.contains("旧节点已保留"))
+        }
+    }
+
+    @Test fun retrySuccessOr304ClearsFailureNoticeOnlyAfterCommit() = runBlocking {
+        FakeHttpServer().use { server ->
+            val h = harness(AppSettings(), subscription = baseSubscription.copy(url = server.baseUrl + "/sub"))
+            server.responder = { FakeHttpResponse(500, "upstream failed") }
+            assertTrue(h.manager.update("s1") is SubscriptionUpdateResult.Failed)
+            assertTrue(h.recovered.isEmpty())
+            server.responder = { FakeHttpResponse(200, ssLink) }
+            assertTrue(h.manager.update("s1") is SubscriptionUpdateResult.Updated)
+            assertEquals(listOf("s1"), h.recovered)
+            server.responder = { FakeHttpResponse(304, "") }
+            assertTrue(h.manager.update("s1") is SubscriptionUpdateResult.NotModified)
+            assertEquals(listOf("s1", "s1"), h.recovered)
+            h.store.beforeCommit = { h.store.subscriptions.clear() }
+            assertTrue(h.manager.update("s1") is SubscriptionUpdateResult.Failed)
+            assertEquals(listOf("s1", "s1"), h.recovered)
+        }
     }
 
     @Test

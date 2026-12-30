@@ -29,6 +29,9 @@ object GeoDataUpdatePolicy {
 
     fun route(settings: AppSettings, connected: Boolean): GeoDataProxyRoute {
         if (!settings.geoDataUpdateViaProxy) return GeoDataProxyRoute.Direct
+        if (settings.routeMode == com.yuybox.core.model.RouteMode.DIRECT) {
+            return GeoDataProxyRoute.Unavailable("已开启 geodata 经代理更新，但当前是直连模式；请先切换规则或全局代理模式（$NO_PROXY_FALLBACK_NOTE）")
+        }
         if (!settings.localMixedEnabled) {
             return GeoDataProxyRoute.Unavailable(
                 "已开启 GeoIP/GeoSite 经代理更新，但本地 SOCKS/HTTP 入站未开启；" +

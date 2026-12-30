@@ -107,10 +107,13 @@ class YuyBoxApp : Application() {
         subscriptionManager = SubscriptionManager(
             repository = repository,
             settingsProvider = { settingsRepository.current() },
+            http = com.yuybox.app.sub.SubscriptionHttpClients.direct(this),
             proxyConnected = { ServiceState.status.value == ConnectionStatus.STARTED },
             failureNotifier = SubscriptionUpdateFailureNotifier { id, name, reason, path, _ ->
                 SubscriptionNotifier.notifyFailure(this, id, name, reason, path)
             },
+            successNotifier = { id -> SubscriptionNotifier.clearFailure(this, id) },
+            warningNotifier = { id, name, warning, path -> SubscriptionNotifier.notifyWarning(this, id, name, warning, path) },
             logger = { level, message ->
                 val numericLevel = when (level) {
                     "ERROR" -> ServiceState.LEVEL_ERROR
@@ -131,9 +134,10 @@ class YuyBoxApp : Application() {
                 )
             },
         )
-        ruleSetUpdater = RuleSetUpdater(filesDir)
+        ruleSetUpdater = RuleSetUpdater(filesDir, http = com.yuybox.app.sub.SubscriptionHttpClients.direct(this))
         geoDataUpdater = GeoDataUpdater(
             filesDir = filesDir,
+            transport = com.yuybox.app.system.OkHttpGeoDataTransport(com.yuybox.app.sub.SubscriptionHttpClients.direct(this)),
             log = { level, message -> PersistentLog.append(level, message) },
             // 默认直连；设置里开启「geodata 更新经代理」后经当前代理本地 mixed 入站，
             // 未连接/本地入站未开启时明确失败（GeoDataUpdater 不回退直连）。
@@ -157,7 +161,15 @@ class YuyBoxApp : Application() {
         EngineRegistry.register(MihomoFactory)
         StartupTrace.mark("engines")
         PersistentLog.append("INFO", "[app] engine factories registered (lazy init); scheduling subscription worker")
-        SubscriptionScheduler.ensureScheduled(this, 24)
+        appScope.launch {
+            runCatching {
+                com.yuybox.app.sub.SubscriptionSchedulePolicy.apply(
+                    settingsRepository.current(),
+                    schedule = { SubscriptionScheduler.ensureScheduled(this@YuyBoxApp, it) },
+                    cancel = { SubscriptionScheduler.cancelSubscriptionUpdates(this@YuyBoxApp) },
+                )
+            }.onFailure { PersistentLog.append("WARN", "[app] cannot schedule updates: settings unavailable (${it.javaClass.simpleName})") }
+        }
         StartupTrace.mark("scheduler")
         PersistentLog.append("INFO", "[app] YuyBoxApp.onCreate complete")
         StartupTrace.logApplication()

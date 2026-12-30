@@ -8,6 +8,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GeoDataUpdatePolicyTest {
+    @Test fun proxyCannotClaimProxyPathInDirectMode() {
+        val result = GeoDataUpdatePolicy.route(AppSettings(localMixedEnabled = true,
+            geoDataUpdateViaProxy = true, routeMode = com.yuybox.core.model.RouteMode.DIRECT), connected = true)
+        assertTrue(result is GeoDataProxyRoute.Unavailable)
+        assertTrue((result as GeoDataProxyRoute.Unavailable).reason.contains("直连模式"))
+    }
+
     @Test
     fun defaultIsDirectEvenWhenConnected() {
         assertEquals(

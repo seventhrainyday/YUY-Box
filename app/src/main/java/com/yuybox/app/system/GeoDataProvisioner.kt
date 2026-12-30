@@ -144,7 +144,7 @@ object GeoDataProvisioner {
             GeoDataMarkerKind.KNOWN -> GeoDataRecovery.FAIL_CLOSED
         }
 
-    private val lock = Any()
+    private val lock = GeoDataTransaction.lock
 
     /**
      * 启动前 geodata 供应/校验（调用方只在配置引用了 geo 规则时调用，见 [configRequiresGeoData]）。
@@ -152,6 +152,7 @@ object GeoDataProvisioner {
      */
     fun ensure(context: Context, proxyRoute: (() -> GeoDataProxyRoute)? = null) {
         synchronized(lock) {
+            GeoDataTransaction.recover(context.filesDir) { level, message -> PersistentLog.append(level, message) }
             val assets = context.assets
             ensureWith(
                 filesDir = context.filesDir,
@@ -159,6 +160,7 @@ object GeoDataProvisioner {
                 onlineUpdate = { dir ->
                     GeoDataUpdater(
                         filesDir = dir,
+                        transport = OkHttpGeoDataTransport(com.yuybox.app.sub.SubscriptionHttpClients.direct(context)),
                         log = { level, message -> PersistentLog.append(level, message) },
                         proxyRoute = proxyRoute,
                     ).updateBlocking()
@@ -188,7 +190,8 @@ object GeoDataProvisioner {
         onProvisioned: (String) -> Unit = {},
         onFailed: (String) -> Unit = {},
         onLog: (String, String) -> Unit = { _, _ -> },
-    ) {
+    ) = synchronized(lock) {
+        GeoDataTransaction.recover(filesDir, onLog)
         val markerText = readMarkerText(filesDir)
         val meta = readMeta(filesDir)
         val recovery = recoveryFor(markerText, meta)
@@ -203,7 +206,7 @@ object GeoDataProvisioner {
                 onProvisioned = onProvisioned,
                 onFailed = onFailed,
             )
-            return
+            return@synchronized
         }
 
         val ignoreFailed: (String) -> Unit = {}
@@ -227,7 +230,7 @@ object GeoDataProvisioner {
                 // 只有在线更新也失败时才由下方统一记录并提示。
                 onFailed = if (recovery == GeoDataRecovery.FIRST_DOWNLOAD) ignoreFailed else onFailed,
             )
-            return
+            return@synchronized
         } catch (e: GeoDataUnknownMarkerException) {
             // 未知 marker（版本不识别且 meta 不匹配）：ensureLocked 原样抛出的专用异常 → 在线自愈。
             assetError = e
@@ -457,7 +460,16 @@ object GeoDataProvisioner {
     /** 设置页/状态展示（不联网、不做全量哈希）。 */
     fun status(context: Context): GeoDataStatus = status(context.filesDir, verifySha = false)
 
-    internal fun status(filesDir: File, verifySha: Boolean = false): GeoDataStatus {
+    internal fun status(filesDir: File, verifySha: Boolean = false): GeoDataStatus = synchronized(lock) {
+        try {
+            GeoDataTransaction.recover(filesDir)
+        } catch (_: Exception) {
+            return@synchronized GeoDataStatus(GeoDataState.INVALID, detail = "geodata 中断事务恢复失败，已保留备份，请重试更新")
+        }
+        statusLocked(filesDir, verifySha)
+    }
+
+    private fun statusLocked(filesDir: File, verifySha: Boolean): GeoDataStatus {
         val markerText = readMarkerText(filesDir)
         val meta = readMeta(filesDir)
         val targets = listOf(

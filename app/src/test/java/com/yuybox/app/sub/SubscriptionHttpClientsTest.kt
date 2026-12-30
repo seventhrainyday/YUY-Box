@@ -12,6 +12,17 @@ import java.net.ServerSocket
 
 /** 经代理订阅客户端：请求必须真的发给指定本地代理；入口不可用时抛 IOException 而不是回退直连。 */
 class SubscriptionHttpClientsTest {
+    @Test fun crossTlsRedirectIsRejectedBeforeSendingSecondRequest() {
+        FakeHttpServer().use { server ->
+            // 同一 TLS 边界策略控制 HTTPS→HTTP 和 HTTP→HTTPS；此处以真实 HTTP 入口验证
+            // 不发第二次请求，而不是等重定向终点的连接失败后再拦截。
+            server.responder = { FakeHttpResponse(302, "", mapOf("Location" to "https://127.0.0.1:1/must-not-request")) }
+            val request = Request.Builder().url(server.baseUrl + "/redirect").build()
+            SubscriptionHttpClients.direct().newCall(request).execute().use { assertEquals(302, it.code) }
+            assertEquals(1, server.requests.size)
+        }
+    }
+
     @Test
     fun viaProxyRoutesHttpRequestThroughSpecifiedProxy() {
         FakeHttpServer().use { proxy ->

@@ -155,11 +155,12 @@ class SubscriptionRefreshWarningFlowTest {
         return PipelineInput(oldProfiles, remapped, idMap, cleanupReports)
     }
 
-    private fun manager(store: SubscriptionUpdateStore): SubscriptionManager = SubscriptionManager(
+    private fun manager(store: SubscriptionUpdateStore, notifyWarning: (String, String, String, com.yuybox.core.model.UpdatePath) -> Unit = { _, _, _, _ -> }): SubscriptionManager = SubscriptionManager(
         repository = store,
         settingsProvider = { AppSettings() },
         http = SubscriptionHttpClients.direct(),
         proxyConnected = { false },
+        warningNotifier = notifyWarning,
     )
 
     @Test
@@ -270,13 +271,15 @@ class SubscriptionRefreshWarningFlowTest {
             assertTrue("服务端身份变化不得映射: ${input.idMap}", input.idMap.isEmpty())
             store.pipelineInputs[subId] = input
 
-            val result = manager(store).update(subId)
+            val notices = mutableListOf<String>()
+            val result = manager(store) { _, _, warning, _ -> notices += warning }.update(subId)
             assertTrue("应返回 Updated: $result", result is SubscriptionUpdateResult.Updated)
             val warning = (result as SubscriptionUpdateResult.Updated).warning
             assertNotNull("生产流水线必须生成服务端身份/引用清理 warning", warning)
             assertTrue("warning 必须含服务端身份: $warning", warning!!.contains("服务端身份"))
             assertTrue("warning 必须含 publicKey: $warning", warning.contains("publicKey"))
             assertTrue("warning 必须含引用清理报告: $warning", warning.contains("引用清理报告示例"))
+            assertEquals("后台身份变化报告必须发出通知", listOf(warning), notices)
 
             val stored = store.subscriptions.first { it.id == subId }
             assertEquals("warning 必须写入该订阅自己的 lastError", warning, stored.lastError)

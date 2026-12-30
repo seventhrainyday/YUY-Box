@@ -221,6 +221,7 @@ data class UiState(
     val serviceWarnings: List<String> = emptyList(),
     /** 1.0.16 #34：通知权限关闭时健康告警的替代提示（主页应用内横幅）；null=无。 */
     val healthAlertBanner: String? = null,
+    val subscriptionAlertBanners: Map<String, String> = emptyMap(),
     /** 1.0.16 第三轮：lanShare 通配监听未校验（/proc 不可读回退 loopback connect）的应用内横幅。 */
     val lanShareWildcardBanner: String? = null,
     val outboundDelays: Map<String, DelayInfo> = emptyMap(),
@@ -448,6 +449,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
+            ServiceState.subscriptionAlertBanners.collect { banners ->
+                _ui.update { it.copy(subscriptionAlertBanners = banners) }
+            }
+        }
+        viewModelScope.launch {
             ServiceState.lanShareWildcardBanner.collect { banner ->
                 _ui.update { it.copy(lanShareWildcardBanner = banner) }
             }
@@ -521,11 +527,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (lastScheduledAuto == s.subscriptionAutoUpdate && lastScheduledInterval == interval) return
         lastScheduledAuto = s.subscriptionAutoUpdate
         lastScheduledInterval = interval
-        if (s.subscriptionAutoUpdate) {
-            SubscriptionScheduler.ensureScheduled(app, interval)
-        } else {
-            SubscriptionScheduler.cancelSubscriptionUpdates(app)
-        }
+        com.yuybox.app.sub.SubscriptionSchedulePolicy.apply(s,
+            schedule = { SubscriptionScheduler.ensureScheduled(app, it) },
+            cancel = { SubscriptionScheduler.cancelSubscriptionUpdates(app) },
+        )
     }
 
     private fun collectDelayResults() {
@@ -870,7 +875,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             effectiveSettingsForHash, outcome.engine, outcome.xrayDisallowedPackages,
                         )
                         val tunFingerprint = com.yuybox.app.engine.TunFingerprint.of(outcome.engine, hashSettings)
-                        val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson, tunFingerprint)
+                        val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson, tunFingerprint,
+                            com.yuybox.app.util.ConfigDataFingerprint.of(app.filesDir))
                         if (hash == lastReloadHash) {
                             _ui.update { it.copy(configWarnings = outcome.warnings) }
                             return@withLock
@@ -1941,6 +1947,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val status = GeoDataProvisioner.status(app)
                 _ui.update { it.copy(geodataStatus = status, geodataBusy = false) }
                 if (result.success) {
+                    if (result.changed) reloadIfConnected()
                     val date = result.dataDate ?: status.dataDate ?: "-"
                     note(
                         if (result.changed) "GeoIP/GeoSite 更新完成：数据日期 $date"
@@ -2227,7 +2234,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     availableRuleSets = app.ruleSetUpdater.cachedTags(),
                     workingDir = app.filesDir.absolutePath,
                     // 与连接路径使用同一 IPv6 检测，AUTO 模式预览/实连配置一致。
-                    platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available),
+                    platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available,
+                        lanDnsServers = ConnectionManager.lanDnsServers(app)),
                     packageUidMap = packageUidMapForPreview(repository.snapshotRules()),
                     geoDataAvailable = GeoDataProvisioner.status(app.filesDir).state == GeoDataState.READY,
                 )

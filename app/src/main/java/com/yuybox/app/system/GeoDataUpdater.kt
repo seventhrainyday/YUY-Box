@@ -91,7 +91,7 @@ internal class GeoDataUpdater(
 ) {
     suspend fun update(): GeoDataUpdateResult = withContext(Dispatchers.IO) { updateBlocking() }
 
-    fun updateBlocking(): GeoDataUpdateResult = synchronized(updateLock) {
+    fun updateBlocking(): GeoDataUpdateResult = synchronized(GeoDataTransaction.lock) {
         // 路由解析失败也按“已要求经代理但不可用”处理，不静默回退直连。
         val route: GeoDataProxyRoute = runCatching { proxyRoute?.invoke() }.getOrElse { t ->
             GeoDataProxyRoute.Unavailable(
@@ -100,6 +100,7 @@ internal class GeoDataUpdater(
         } ?: GeoDataProxyRoute.Direct
         val pathLog = GeoDataUpdatePolicy.logPath(route)
         try {
+            GeoDataTransaction.recover(filesDir, log)
             if (route is GeoDataProxyRoute.Unavailable) {
                 // 已要求经代理但本地入口不可用：明确失败，绝不回退直连下载。
                 throw IOException(route.reason)
@@ -243,17 +244,8 @@ internal class GeoDataUpdater(
             val markerFile = File(filesDir, GeoDataProvisioner.MARKER_FILE)
             val backupPaths = targets.map { it.first } + listOf(metaFile, markerFile)
 
-            val existed = BooleanArray(backupPaths.size)
-            backupPaths.forEachIndexed { idx, path ->
-                if (path.isFile) {
-                    Files.copy(
-                        path.toPath(),
-                        File(backupDir, "b$idx").toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                    existed[idx] = true
-                }
-            }
+            val existed = BooleanArray(backupPaths.size) { backupPaths[it].isFile }
+            GeoDataTransaction.prepare(filesDir, backupDir, meta)
 
             try {
                 targets.forEachIndexed { idx, (target, source) ->
@@ -266,6 +258,7 @@ internal class GeoDataUpdater(
                 GeoDataProvisioner.writeMetaAtomically(filesDir, meta)
                 GeoDataProvisioner.writeMarkerAtomically(markerFile, version)
                 GeoDataProvisioner.verifyAll(filesDir, geositeSum, geoipSum)
+                GeoDataTransaction.complete(backupDir)
             } catch (t: Throwable) {
                 val failures = rollback(backupPaths, existed, backupDir)
                 if (failures.isNotEmpty()) {
@@ -277,6 +270,7 @@ internal class GeoDataUpdater(
                     log("ERROR", "[geodata] $message")
                     throw IOException(message, t)
                 }
+                GeoDataTransaction.complete(backupDir)
                 throw t
             }
 
@@ -294,7 +288,7 @@ internal class GeoDataUpdater(
             )
         } finally {
             runCatching { stagingDir.deleteRecursively() }
-            runCatching { if (!keepBackupDir) backupDir.deleteRecursively() }
+            runCatching { if (!keepBackupDir && !GeoDataTransaction.hasJournal(backupDir)) backupDir.deleteRecursively() }
         }
     }
 
@@ -401,7 +395,7 @@ internal class GeoDataUpdater(
                 runCatching { file.deleteRecursively() }
             } else if (name.startsWith(".geodata-backup-")) {
                 // 回滚失败保留的备份是取证现场：不在下次更新时立刻删掉，只清理超过保留期的旧备份。
-                if (nowMs() - file.lastModified() > BACKUP_RETENTION_MS) {
+                if (!GeoDataTransaction.hasJournal(file) && nowMs() - file.lastModified() > BACKUP_RETENTION_MS) {
                     runCatching { file.deleteRecursively() }
                 }
             }
@@ -409,8 +403,6 @@ internal class GeoDataUpdater(
     }
 
     companion object {
-        private val updateLock = Any()
-
         /** 回滚失败保留的备份目录保留期（7 天）；未过期不自动清理。 */
         internal const val BACKUP_RETENTION_MS: Long = 7L * 24 * 60 * 60 * 1000
     }
@@ -487,6 +479,7 @@ internal class OkHttpGeoDataTransport(
         .readTimeout(90, TimeUnit.SECONDS)
         .callTimeout(240, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(false)
         .build(),
 ) : GeoDataTransport {
     override fun get(url: String, maxBytes: Long): GeoDataHttpResponse {

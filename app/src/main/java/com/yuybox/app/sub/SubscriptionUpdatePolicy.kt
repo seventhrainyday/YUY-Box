@@ -39,6 +39,9 @@ object SubscriptionUpdatePolicy {
         }
 
     fun proxyEndpoint(settings: AppSettings, connected: Boolean): ProxyRouteResult {
+        if (settings.routeMode == com.yuybox.core.model.RouteMode.DIRECT) {
+            return ProxyRouteResult.Unavailable("已选择经代理更新，但当前是直连模式；请先切换规则或全局代理模式（不回退直连，旧节点已保留）")
+        }
         if (!settings.localMixedEnabled) {
             return ProxyRouteResult.Unavailable(
                 "已选择经代理更新，但本地 SOCKS/HTTP 入站未开启；请先在设置中开启本地入站并连接（不绕过，旧节点已保留）",
@@ -84,7 +87,7 @@ object SubscriptionUpdatePolicy {
         detail: String,
     ): String = when (path) {
         UpdatePath.DIRECT -> "直连 (direct) 请求失败：${redactSecrets(detail)}（$OLD_PROFILES_KEPT_ZH）"
-        UpdatePath.PROXY -> "经代理 (proxy) 请求失败（仍受本地代理规则/路由影响；${endpoint?.address ?: "本地入口未就绪"}）：${redactSecrets(detail)}（$OLD_PROFILES_KEPT_ZH）"
+        UpdatePath.PROXY -> "经代理 (proxy) 请求失败（选中代理入口 ${endpoint?.address ?: "本地入口未就绪"}）：${redactSecrets(detail)}（$OLD_PROFILES_KEPT_ZH）"
     }
 
     /** 先完整脱敏再截断，避免截断密钥后失去识别特征。 */

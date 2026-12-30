@@ -82,6 +82,8 @@ class SubscriptionManager(
     private val http: OkHttpClient = SubscriptionHttpClients.direct(),
     private val proxyConnected: () -> Boolean = { false },
     private val failureNotifier: SubscriptionUpdateFailureNotifier = SubscriptionUpdateFailureNotifier { _, _, _, _, _ -> },
+    private val successNotifier: (String) -> Unit = {},
+    private val warningNotifier: (String, String, String, UpdatePath) -> Unit = { _, _, _, _ -> },
     private val logger: (level: String, message: String) -> Unit = { _, _ -> },
 ) {
     fun newSubscription(name: String, url: String): Subscription {
@@ -312,6 +314,7 @@ class SubscriptionManager(
                 )
             }
             if (!committed) return discarded()
+            runCatching { successNotifier(subscriptionId) }.onFailure { logger("WARN", "[SUB] notification cleanup failed: ${it.javaClass.simpleName}") }
             logger("INFO", "[SUB] subscription ${sub.name} not modified (304): $pathLog")
             return SubscriptionUpdateResult.NotModified
         }
@@ -350,6 +353,14 @@ class SubscriptionManager(
                 )
             }
             if (!committed) return discarded()
+            runCatching { successNotifier(subscriptionId) }.onFailure { logger("WARN", "[SUB] notification cleanup failed: ${it.javaClass.simpleName}") }
+            val warning = refreshWarning ?: outcome.errors.firstOrNull()?.let { first ->
+                "有 ${outcome.errors.size} 条节点解析失败，已导入其余 ${outcome.profiles.size} 条（第 ${first.line} 行：${first.message}）"
+            }
+            if (warning != null && SubscriptionUpdateNotificationPolicy.shouldNotify(settings)) {
+                runCatching { warningNotifier(sub.id, sub.name, SubscriptionUpdatePolicy.redactSecrets(warning), path) }
+                    .onFailure { logger("WARN", "[SUB] warning notification failed: ${it.javaClass.simpleName}") }
+            }
             logger(
                 "INFO",
                 "[SUB] subscription ${sub.name} updated: ${outcome.profiles.size} nodes, ${outcome.errors.size} errors, format=${outcome.format}, $pathLog" +
@@ -391,6 +402,8 @@ class SubscriptionManager(
      * 后台任务用 [updated] 判断数据是否真的变化：只有变化才触发会话 reload（无连接只落盘）。
      */
     suspend fun updateAllDetailed(autoOnly: Boolean = true): UpdateAllSummary {
+        // WorkManager 任务可能在取消前已启动；在实际请求前复查持久化的全局开关。
+        if (autoOnly && !settingsProvider().subscriptionAutoUpdate) return UpdateAllSummary(0, 0, 0, 0)
         val subs = repository.snapshotSubscriptions().filter {
             it.enabled && (!autoOnly || it.autoUpdate)
         }

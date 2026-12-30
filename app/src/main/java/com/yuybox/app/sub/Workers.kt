@@ -30,6 +30,7 @@ class SubscriptionUpdateWorker(
                 app.repository.snapshotProfiles().firstOrNull { it.id == id }?.name
             }
             val summary = app.subscriptionManager.updateAllDetailed(autoOnly = true)
+            SubscriptionNotifier.clearFailure(app, "worker")
             Log.i(TAG, "subscription worker done: ok=${summary.ok} failed=${summary.failed} updated=${summary.updated} notModified=${summary.notModified}")
             PersistentLog.append(
                 "INFO",
@@ -46,7 +47,7 @@ class SubscriptionUpdateWorker(
             if (!app.settingsRepository.current().selectedProfileId.isNullOrBlank()) {
                 BackgroundUpdateReload.afterDataUpdate(app, "subscription-worker", dataChanged = summary.updated > 0)
             }
-            Result.success()
+            if (summary.failed > 0 || pendingReloadNeedsRetry(app)) Result.retry() else Result.success()
         }.getOrElse {
             val reason = "定时订阅更新异常：${it.message ?: it.javaClass.simpleName}（旧节点已保留）"
             // 1.0.16 第五轮追加审计 (d)：异常只记类名/脱敏消息，不把 Throwable 直接交给 Log.e（会打印原始 message/stack）。
@@ -82,7 +83,7 @@ class RuleSetUpdateWorker(
             Log.i(TAG, "ruleset worker: updated=${summary.updated} failed=${summary.failed}")
             // 规则集缓存实际更新（updated>0）才触发 reload；无连接只落盘（缓存已写入磁盘）。
             BackgroundUpdateReload.afterDataUpdate(app, "ruleset-worker", dataChanged = summary.updated > 0)
-            Result.success()
+            if (summary.failed > 0 || pendingReloadNeedsRetry(app)) Result.retry() else Result.success()
         }.getOrElse {
             Log.e(TAG, "ruleset worker error: ${LogRedactor.redactThrowable(it)}")
             Result.retry()
@@ -117,7 +118,7 @@ class GeoDataUpdateWorker(
             }
             val usable = !summary.success &&
                 GeoDataProvisioner.status(app.filesDir, verifySha = true).state == GeoDataState.READY
-            if (summary.success || usable) Result.success() else Result.retry()
+            if ((summary.success || usable) && !pendingReloadNeedsRetry(app)) Result.success() else Result.retry()
         }.getOrElse {
             Log.e(TAG, "geodata worker error: ${LogRedactor.redactThrowable(it)}")
             Result.retry()
@@ -129,6 +130,10 @@ class GeoDataUpdateWorker(
         const val UNIQUE_NAME = "yuybox_geodata_update"
     }
 }
+
+private fun pendingReloadNeedsRetry(app: YuyBoxApp): Boolean =
+    BackgroundUpdateReload.hasPending(app) &&
+        BackgroundUpdateReloadPolicy.isConnected(com.yuybox.app.service.ServiceState.status.value)
 
 object SubscriptionScheduler {
     fun ensureScheduled(context: Context, intervalHours: Int) {
