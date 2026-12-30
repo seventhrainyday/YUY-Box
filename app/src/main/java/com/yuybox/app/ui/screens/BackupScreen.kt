@@ -334,6 +334,14 @@ private fun RestorePreviewDialog(preview: RestorePreviewState, onConfirm: () -> 
                         Checkbox(checked = preview.importSensitive, onCheckedChange = onSensitiveToggle)
                         Text(tr("导入备份中的安全字段", "Import security fields"), style = MaterialTheme.typography.bodySmall)
                     }
+                    if (preview.invalidMirrorSelected) {
+                        Text(
+                            tr("备份中的 Geo 备用镜像地址无效。取消勾选可保留本机安全字段并继续恢复。",
+                                "The backup contains an invalid Geo mirror. Uncheck this option to keep local security fields and continue."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                     preview.sensitiveChanges.forEach { change ->
                         Text("${change.label}: ${change.oldDisplay} → ${change.newDisplay}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -347,7 +355,7 @@ private fun RestorePreviewDialog(preview: RestorePreviewState, onConfirm: () -> 
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(tr("确认恢复", "Restore"), color = MaterialTheme.colorScheme.primary) }
+            TextButton(onClick = onConfirm, enabled = !preview.invalidMirrorSelected) { Text(tr("确认恢复", "Restore")) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
     )

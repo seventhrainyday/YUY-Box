@@ -1,13 +1,22 @@
 package com.yuybox.app.data
 
+import com.yuybox.app.ui.state.restorePreview
+import com.yuybox.core.backup.BackupCodec
+import com.yuybox.core.backup.BackupPayload
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.GeoDataMode
 import com.yuybox.core.model.Subscription
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 审计第 7 项：恢复备份时安全字段默认不导入，显式勾选后才覆盖。 */
 class RestorePolicyTest {
     private val current = AppSettings(
+        geoDataUpdateViaProxy = true,
+        geoDataMirror = "https://current.example",
         appLockEnabled = true,
         appLockPinHash = "current-hash",
         appLockPinSalt = "current-salt",
@@ -19,6 +28,8 @@ class RestorePolicyTest {
         lanPassword = "current-lan-pass",
     )
     private val incoming = AppSettings(
+        geoDataForceDirect = true,
+        geoDataMirror = "https://incoming.example",
         appLockEnabled = false,
         appLockPinHash = "incoming-hash",
         appLockPinSalt = "incoming-salt",
@@ -34,6 +45,9 @@ class RestorePolicyTest {
     @Test
     fun sensitiveFieldsNotImportedByDefault() {
         val merged = RestorePolicy.mergeSettings(current, incoming, importSensitive = false)
+        assertEquals(GeoDataMode.PROXY, merged.geoDataMode)
+        assertFalse(merged.geoDataForceDirect)
+        assertEquals(current.geoDataMirror, merged.geoDataMirror)
         assertEquals(current.appLockEnabled, merged.appLockEnabled)
         assertEquals(current.appLockPinHash, merged.appLockPinHash)
         assertEquals(current.appLockPinSalt, merged.appLockPinSalt)
@@ -51,6 +65,55 @@ class RestorePolicyTest {
     fun sensitiveFieldsAppliedWhenExplicitlyChosen() {
         val merged = RestorePolicy.mergeSettings(current, incoming, importSensitive = true)
         assertEquals(incoming, merged)
+    }
+
+    @Test
+    fun localAndEncryptedBackupsPreviewTheMirrorWithoutOptingIn() {
+        for (password in listOf(null, "test-only".toCharArray())) {
+            val text = BackupCodec.encode(BackupPayload(settings = incoming), password)
+            if (password != null) assertFalse(incoming.geoDataMirror in text)
+            val backup = BackupCodec.decode(text, password)
+            val preview = restorePreview(BackupPayload(settings = current), backup)
+            assertFalse(preview.importSensitive)
+            assertTrue("geoDataMirror" in preview.diff.settingsChangedKeys)
+            val route = preview.sensitiveChanges.single { it.key == "geoDataMode" }
+            assertTrue("绕过 VPN" in route.newDisplay)
+            val change = preview.sensitiveChanges.single { it.key == "geoDataMirror" }
+            assertEquals(current.geoDataMirror, change.oldDisplay)
+            assertEquals(incoming.geoDataMirror, change.newDisplay)
+            assertFalse(incoming.webDavPassword in preview.sensitiveChanges.toString())
+            assertFalse(preview.copy(importSensitive = true).invalidMirrorSelected)
+            assertEquals("", RestorePolicy.mergeSettings(AppSettings(), backup.settings, false).geoDataMirror)
+            assertEquals(incoming.geoDataMirror, RestorePolicy.mergeSettings(current, backup.settings, true).geoDataMirror)
+        }
+    }
+
+    @Test
+    fun oldBackupCannotClearTheLocalMirrorWithoutConsent() {
+        val legacy = BackupCodec.decode(
+            """{"format":"yuybox-backup","version":1,"encrypted":false,"payload":{"settings":{"geoDataUpdateViaProxy":true}}}""",
+        ).settings
+        assertEquals(current.geoDataMirror, RestorePolicy.mergeSettings(current, legacy, false).geoDataMirror)
+        assertEquals("", RestorePolicy.mergeSettings(current, legacy, true).geoDataMirror)
+        assertTrue(RestorePolicy.mergeSettings(current, legacy, true).geoDataUpdateViaProxy)
+    }
+
+    @Test
+    fun onlyAValidatedHttpsOriginCanBeImportedAndInvalidTextIsNeverPreviewed() {
+        val mixedCase = incoming.copy(geoDataMirror = " HTTPS://MIRROR.EXAMPLE/ ")
+        assertEquals("https://mirror.example", RestorePolicy.mergeSettings(current, mixedCase, true).geoDataMirror)
+        for (bad in listOf("https://mirror.example/path", "https://user@mirror.example", "http://mirror.example")) {
+            val invalid = incoming.copy(geoDataMirror = bad)
+            val preview = restorePreview(BackupPayload(settings = current), BackupPayload(settings = invalid))
+            assertFalse("mirror.example" in preview.sensitiveChanges.toString())
+            assertFalse(preview.invalidMirrorSelected)
+            assertTrue(preview.copy(importSensitive = true).invalidMirrorSelected)
+            assertEquals(current.geoDataMirror, RestorePolicy.mergeSettings(current, invalid, false).geoDataMirror)
+            val error = assertThrows(IllegalArgumentException::class.java) {
+                RestorePolicy.mergeSettings(current, invalid, true)
+            }
+            assertFalse(bad in error.message.orEmpty())
+        }
     }
 
     @Test

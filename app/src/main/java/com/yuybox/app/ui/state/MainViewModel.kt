@@ -23,7 +23,6 @@ import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.security.PinHasher
 import com.yuybox.app.ui.theme.AppLanguage
-import com.yuybox.app.ui.theme.maskUrl
 import com.yuybox.app.ui.theme.resolveLanguage
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ConnectionStatus
@@ -57,7 +56,6 @@ import com.yuybox.app.util.UpdateCheckTrigger
 import com.yuybox.core.backup.BackupCodec
 import com.yuybox.core.backup.BackupException
 import com.yuybox.core.backup.BackupPayload
-import com.yuybox.core.backup.RestoreDiff
 import com.yuybox.core.backup.WebDavClient
 import com.yuybox.core.backup.WebDavConfig
 import com.yuybox.core.backup.WebDavException
@@ -155,23 +153,6 @@ data class ConfigPreviewState(
     val rawLength: Int = 0,
     val engine: KernelEngine? = null,
     val format: ConfigFormat? = null,
-)
-
-data class RestorePreviewState(
-    val diff: RestoreDiff,
-    val incoming: BackupPayload,
-    /** 是否导入安全字段（应用锁/WebDAV/局域网共享/订阅 URL）；默认 false，逐项勾选后才覆盖。 */
-    val importSensitive: Boolean = false,
-    /** 安全字段预览：旧值 → 新值（已脱敏显示）。 */
-    val sensitiveChanges: List<SensitiveFieldChange> = emptyList(),
-)
-
-data class SensitiveFieldChange(
-    val key: String,
-    val label: String,
-    val oldDisplay: String,
-    val newDisplay: String,
-    val enabled: Boolean = false,
 )
 
 data class UpdateState(
@@ -2431,9 +2412,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     BackupCodec.decode(text, password?.takeIf { it.isNotEmpty() }?.toCharArray())
                 }
                 val current = currentPayload()
-                val diff = withContext(Dispatchers.Default) { BackupCodec.preview(current, incoming) }
-                val changes = sensitiveChanges(current.settings, incoming.settings)
-                _ui.update { it.copy(restorePreview = RestorePreviewState(diff, incoming, importSensitive = false, sensitiveChanges = changes)) }
+                val preview = withContext(Dispatchers.Default) { restorePreview(current, incoming) }
+                _ui.update { it.copy(restorePreview = preview) }
                 if (sourceLabel.isNotBlank()) note("已读取$sourceLabel，请确认差异后决定是否恢复")
             } catch (t: Throwable) {
                 fail("读取备份失败：${describeBackupError(t)}")
@@ -2447,7 +2427,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(restorePreview = null) }
     }
 
-    /** 切换恢复时是否导入安全字段（默认不导入，避免备份覆盖本机应用锁/WebDAV/局域网共享/订阅 URL）。 */
+    /** 默认保留本机的应用锁、WebDAV、局域网共享、订阅 URL、Geo 通道与镜像。 */
     fun setRestoreImportSensitive(enabled: Boolean) {
         _ui.update { state ->
             val preview = state.restorePreview ?: return@update state
@@ -2455,23 +2435,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun sensitiveChanges(old: AppSettings, new: AppSettings): List<SensitiveFieldChange> {
-        fun mask(value: String): String = if (value.isBlank()) "（未设置）" else "••••••"
-        fun urlDisplay(value: String): String = if (value.isBlank()) "（未设置）" else maskUrl(value)
-        return listOf(
-            SensitiveFieldChange("appLockEnabled", "应用锁", old.appLockEnabled.toString(), new.appLockEnabled.toString()),
-            SensitiveFieldChange("appLockPin", "应用锁 PIN", mask(old.appLockPinHash), mask(new.appLockPinHash)),
-            SensitiveFieldChange("webDavUrl", "WebDAV 地址", urlDisplay(old.webDavUrl), urlDisplay(new.webDavUrl)),
-            SensitiveFieldChange("webDavUsername", "WebDAV 用户名", mask(old.webDavUsername), mask(new.webDavUsername)),
-            SensitiveFieldChange("webDavPassword", "WebDAV 密码", mask(old.webDavPassword), mask(new.webDavPassword)),
-            SensitiveFieldChange("lanShareEnabled", "局域网共享", old.lanShareEnabled.toString(), new.lanShareEnabled.toString()),
-            SensitiveFieldChange("lanUsername", "局域网用户名", mask(old.lanUsername), mask(new.lanUsername)),
-            SensitiveFieldChange("lanPassword", "局域网密码", mask(old.lanPassword), mask(new.lanPassword)),
-        )
-    }
-
     fun applyRestore() {
         val preview = _ui.value.restorePreview ?: return
+        // Validate before replacing any database rows, even if confirmation bypasses the dialog.
+        if (preview.invalidMirrorSelected) {
+            fail("备份中的 Geo 备用镜像地址无效，请取消导入安全字段后重试")
+            return
+        }
         viewModelScope.launch {
             _ui.update { it.copy(backupBusy = true) }
             val incoming = preview.incoming
@@ -2494,7 +2464,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ),
                     )
                     settingsRepository.update { current ->
-                        // 安全字段默认不导入，逐项勾选后才应用 incoming 设置。
+                        // 安全字段默认不导入，勾选后才应用备份中的设置。
                         com.yuybox.app.data.RestorePolicy.mergeSettings(current, incoming.settings, importSensitive)
                     }
                 }
@@ -2595,8 +2565,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     BackupCodec.decode(download.content, password?.takeIf { it.isNotEmpty() }?.toCharArray())
                 }
                 val current = currentPayload()
-                val diff = withContext(Dispatchers.Default) { BackupCodec.preview(current, incoming) }
-                _ui.update { it.copy(backupBusy = false, restorePreview = RestorePreviewState(diff, incoming)) }
+                val preview = withContext(Dispatchers.Default) { restorePreview(current, incoming) }
+                _ui.update { it.copy(backupBusy = false, restorePreview = preview) }
             } catch (t: Throwable) {
                 _ui.update { it.copy(backupBusy = false) }
                 fail("WebDAV 下载失败：${webDavError(t)}")
