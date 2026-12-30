@@ -2,6 +2,7 @@ package com.yuybox.app.data
 
 import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.migrateMixedConsent
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.jsonObject
 
@@ -47,15 +48,7 @@ internal class SettingsCodec(
         val stored = try {
             val element = AppJson.parseToJsonElement(raw)
             val decoded = AppJson.decodeFromJsonElement(AppSettings.serializer(), element)
-            // 旧版本 encodeDefaults=true，把默认开启和用户主动开启都写成 true，
-            // 无法可靠区分；首次升级关闭监听并保留可见提示，要求重新明确开启。
-            if ("localMixedConsentVersion" !in element.jsonObject || decoded.localMixedConsentVersion < 1) {
-                decoded.copy(
-                    localMixedEnabled = false,
-                    localMixedConsentVersion = 1,
-                    localMixedMigrationNotice = decoded.localMixedEnabled || decoded.localMixedMigrationNotice,
-                )
-            } else decoded
+            decoded.migrateMixedConsent(element.jsonObject)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             return Decoded(SettingsReadState(null, setOf(SettingsIssue.MALFORMED_JSON)))

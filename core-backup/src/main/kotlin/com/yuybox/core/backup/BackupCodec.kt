@@ -3,6 +3,7 @@ package com.yuybox.core.backup
 import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.PrettyJson
+import com.yuybox.core.model.migrateMixedConsent
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -339,7 +340,8 @@ object BackupCodec {
         if (payload.formatVersion != PAYLOAD_FORMAT_VERSION) {
             throw invalidBackup("Unsupported backup payload version.")
         }
-        return payload
+        val stored = obj["settings"] as? JsonObject ?: return payload
+        return payload.copy(settings = payload.settings.migrateMixedConsent(stored))
     }
 
     private fun requirePassword(password: CharArray?): CharArray {

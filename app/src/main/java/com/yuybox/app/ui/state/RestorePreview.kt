@@ -40,9 +40,12 @@ internal fun restorePreview(current: BackupPayload, incoming: BackupPayload): Re
     val changes = listOf(
         SensitiveFieldChange("geoDataMode", "Geo 下载通道", routeDisplay(old.geoDataMode), routeDisplay(new.geoDataMode)),
         SensitiveFieldChange("geoDataMirror", "Geo 备用镜像", mirrorDisplay(old.geoDataMirror), mirrorDisplay(new.geoDataMirror)),
+        SensitiveFieldChange("localMixedEnabled", "本地混合入站", old.localMixedEnabled.toString(), new.localMixedEnabled.toString()),
+        SensitiveFieldChange("localSocksPort", "本地入站端口", old.localSocksPort.toString(), new.localSocksPort.toString()),
         SensitiveFieldChange("appLockEnabled", "应用锁", old.appLockEnabled.toString(), new.appLockEnabled.toString()),
         SensitiveFieldChange("appLockPin", "应用锁 PIN", mask(old.appLockPinHash), mask(new.appLockPinHash)),
         SensitiveFieldChange("webDavUrl", "WebDAV 地址", urlDisplay(old.webDavUrl), urlDisplay(new.webDavUrl)),
+        SensitiveFieldChange("webDavPath", "WebDAV 路径", mask(old.webDavPath), mask(new.webDavPath)),
         SensitiveFieldChange("webDavUsername", "WebDAV 用户名", mask(old.webDavUsername), mask(new.webDavUsername)),
         SensitiveFieldChange("webDavPassword", "WebDAV 密码", mask(old.webDavPassword), mask(new.webDavPassword)),
         SensitiveFieldChange("lanShareEnabled", "局域网共享", old.lanShareEnabled.toString(), new.lanShareEnabled.toString()),

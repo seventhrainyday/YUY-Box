@@ -17,10 +17,13 @@ class RestorePolicyTest {
     private val current = AppSettings(
         geoDataUpdateViaProxy = true,
         geoDataMirror = "https://current.example",
+        localMixedEnabled = true,
+        localSocksPort = 9876,
         appLockEnabled = true,
         appLockPinHash = "current-hash",
         appLockPinSalt = "current-salt",
         webDavUrl = "https://dav.current.example/",
+        webDavPath = "/local/backup.json",
         webDavUsername = "current-user",
         webDavPassword = "current-pass",
         lanShareEnabled = true,
@@ -34,6 +37,7 @@ class RestorePolicyTest {
         appLockPinHash = "incoming-hash",
         appLockPinSalt = "incoming-salt",
         webDavUrl = "https://dav.incoming.example/",
+        webDavPath = "/incoming/backup.json",
         webDavUsername = "incoming-user",
         webDavPassword = "incoming-pass",
         lanShareEnabled = false,
@@ -48,10 +52,13 @@ class RestorePolicyTest {
         assertEquals(GeoDataMode.PROXY, merged.geoDataMode)
         assertFalse(merged.geoDataForceDirect)
         assertEquals(current.geoDataMirror, merged.geoDataMirror)
+        assertEquals(current.localMixedEnabled, merged.localMixedEnabled)
+        assertEquals(current.localSocksPort, merged.localSocksPort)
         assertEquals(current.appLockEnabled, merged.appLockEnabled)
         assertEquals(current.appLockPinHash, merged.appLockPinHash)
         assertEquals(current.appLockPinSalt, merged.appLockPinSalt)
         assertEquals(current.webDavUrl, merged.webDavUrl)
+        assertEquals(current.webDavPath, merged.webDavPath)
         assertEquals(current.webDavUsername, merged.webDavUsername)
         assertEquals(current.webDavPassword, merged.webDavPassword)
         assertEquals(current.lanShareEnabled, merged.lanShareEnabled)
@@ -82,9 +89,37 @@ class RestorePolicyTest {
             assertEquals(current.geoDataMirror, change.oldDisplay)
             assertEquals(incoming.geoDataMirror, change.newDisplay)
             assertFalse(incoming.webDavPassword in preview.sensitiveChanges.toString())
+            assertFalse(incoming.webDavPath in preview.sensitiveChanges.toString())
+            assertTrue(preview.sensitiveChanges.any { it.key == "webDavPath" })
+            assertTrue(preview.sensitiveChanges.any { it.key == "localMixedEnabled" && it.newDisplay == "false" })
             assertFalse(preview.copy(importSensitive = true).invalidMirrorSelected)
             assertEquals("", RestorePolicy.mergeSettings(AppSettings(), backup.settings, false).geoDataMirror)
             assertEquals(incoming.geoDataMirror, RestorePolicy.mergeSettings(current, backup.settings, true).geoDataMirror)
+        }
+    }
+
+    @Test
+    fun restoreCannotEnableALegacyListenerOrReplaceTheLocalDownloadEndpointByDefault() {
+        val local = AppSettings(localMixedMigrationNotice = true)
+        val foreign = current.copy(localMixedEnabled = true)
+        val retained = RestorePolicy.mergeSettings(local, foreign, false)
+        assertFalse(retained.localMixedEnabled)
+        assertTrue(retained.localMixedMigrationNotice)
+        assertEquals(local.localSocksPort, retained.localSocksPort)
+        assertEquals(local.geoDataMirror, retained.geoDataMirror)
+        assertEquals(local.geoDataMode, retained.geoDataMode)
+        val modern = BackupCodec.decode(BackupCodec.encode(BackupPayload(settings = foreign))).settings
+        assertEquals(foreign, RestorePolicy.mergeSettings(local, modern, true))
+
+        for (marker in listOf("", "\"localMixedConsentVersion\":0,")) {
+            val legacy = BackupCodec.decode(
+                """{"format":"yuybox-backup","version":1,"encrypted":false,"payload":{"settings":{
+                    ${marker}"localMixedEnabled":true,"geoDataUpdateViaProxy":true}}}""",
+            ).settings
+            val optedIn = RestorePolicy.mergeSettings(local, legacy, true)
+            assertFalse(optedIn.localMixedEnabled)
+            assertTrue(optedIn.localMixedMigrationNotice)
+            assertEquals(GeoDataMode.PROXY, optedIn.geoDataMode)
         }
     }
 
