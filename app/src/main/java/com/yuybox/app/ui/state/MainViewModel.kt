@@ -42,6 +42,7 @@ import com.yuybox.app.sub.SubscriptionUpdateResult
 import com.yuybox.app.sub.SubscriptionScheduler
 import com.yuybox.app.system.GeoDataFailure
 import com.yuybox.app.system.GeoDataProvisioner
+import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.system.GeoDataStatus
 import com.yuybox.app.system.GeoDataTransaction
@@ -108,6 +109,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
@@ -2074,9 +2076,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Recheck at dispatch. The selection may predate a profile edit or a subscription being disabled.
-    private suspend fun batchTargets(ids: List<String>): List<ProxyProfile>? = try {
+    private suspend fun batchTargets(requested: List<ProxyProfile>): List<ProxyProfile>? = try {
         withContext(Dispatchers.IO) {
-            batchTestProfiles(repository.snapshotProfiles(), repository.snapshotSubscriptions(), ids.toHashSet())
+            batchTestProfiles(repository.snapshotProfiles(), repository.snapshotSubscriptions(), requested)
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
@@ -2085,16 +2087,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         null
     }
 
-    fun testBatchTcp(ids: List<String>) {
+    fun testBatchTcp(requested: List<ProxyProfile>) {
         if (testJob?.isActive == true) return
         testJob = viewModelScope.launch {
-            val profiles = batchTargets(ids) ?: return@launch
+            val profiles = batchTargets(requested) ?: return@launch
             if (profiles.isEmpty()) {
-                fail("没有可测速的节点，请检查节点和订阅是否已启用")
+                fail("没有可测速的节点，请检查节点或订阅是否已变更或停用")
                 return@launch
             }
-            val skipped = ids.distinct().size - profiles.size
-            val skippedNote = if (skipped > 0) "，已跳过 $skipped 个不可用节点" else ""
+            val skipped = requested.size - profiles.size
+            val skippedNote = if (skipped > 0) "，已跳过 $skipped 个已变更或不可用节点" else ""
             val timeout = _ui.value.settings.testTimeoutMs.coerceIn(500, 30_000)
             val concurrency = _ui.value.settings.testConcurrency.coerceIn(1, 64)
             val semaphore = Semaphore(concurrency)
@@ -2169,37 +2171,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun testUrlAll(ids: List<String>) {
+    private fun currentBatchUrlSession(): BatchUrlSession? {
+        if (ServiceState.status.value != ConnectionStatus.STARTED) return null
+        // The local mixed endpoint and exit are published only after a successful start or reload.
+        val mixedExit = (ServiceState.geoProxyRoute() as? GeoDataProxyRoute.Ready)?.finalTag
+        return BatchUrlSession(ServiceState.engine.value, ServiceState.appliedGeneration.value, ServiceState.profileTags.value, mixedExit)
+    }
+
+    internal val batchUrlSession = combine(
+        ServiceState.status, ServiceState.engine, ServiceState.appliedGeneration, ServiceState.profileTags,
+    ) { _, _, _, _ -> currentBatchUrlSession() }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), null)
+
+    internal fun testUrlAll(requested: List<ProxyProfile>, session: BatchUrlSession) {
         viewModelScope.launch {
-            if (ServiceState.status.value != ConnectionStatus.STARTED) {
-                fail("URL 测速失败：请先连接后测速")
-                return@launch
-            }
-            val profiles = batchTargets(ids) ?: return@launch
+            val profiles = batchTargets(requested) ?: return@launch
             val settings = settingsRepository.current()
-            val tags = batchUrlTags(profiles, settings, ServiceState.engine.value, ServiceState.profileTags.value)
-            if (tags.isEmpty()) {
-                fail("URL 测速失败：没有可测速的节点（或所选节点与当前运行内核不一致）")
+            val targets = session.targets(profiles, settings)
+            if (targets.isEmpty()) {
+                fail("URL 测速失败：节点、订阅或内核设置已变更，请重新选择")
                 return@launch
             }
-            if (ServiceState.engine.value == KernelEngine.XRAY && tags.size > 1) {
-                fail("URL 测速失败：Xray 已连接时只能测当前链路，请切换到目标节点后单独测速")
-                return@launch
+            val skipped = requested.size - targets.size
+            val skippedNote = if (skipped > 0) "，已跳过 $skipped 个已变更或不可用节点" else ""
+            val errors = session.dispatch(targets, ::currentBatchUrlSession) { tag ->
+                EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs)
             }
-            val skipped = ids.distinct().size - tags.size
-            val skippedNote = if (skipped > 0) "，已跳过 $skipped 个不可用或与当前内核不匹配的节点" else ""
-            var errors = 0
-            for (tag in tags) {
-                if (EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs) != null) errors++
-            }
-            if (errors > 0) {
+            if (errors == null) {
+                fail("URL 测速时连接已变化，请重新测速")
+            } else if (errors > 0) {
                 fail("URL 测速失败：${errors} 个节点测速触发失败$skippedNote")
             } else {
                 note(
-                    if (ServiceState.engine.value == KernelEngine.XRAY) {
+                    if (session.engine == KernelEngine.XRAY) {
                         "已触发应用层 URL 测速（当前链路端到端），结果稍后显示$skippedNote"
                     } else {
-                        "已触发 ${tags.size} 个节点 URL 测速（不影响现有连接）$skippedNote"
+                        "已触发 ${targets.size} 个节点 URL 测速（不影响现有连接）$skippedNote"
                     },
                 )
             }

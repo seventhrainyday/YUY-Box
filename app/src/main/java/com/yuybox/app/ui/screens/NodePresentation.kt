@@ -58,9 +58,9 @@ internal data class NodeFilter(val profiles: List<ProxyProfile>, val query: Stri
 }
 
 internal data class NodeRows(val filter: NodeFilter, val rows: List<ProxyProfile>) {
-    fun batchIds(current: NodeFilter, eligible: Set<String>, selected: Set<String>? = null): List<String> {
+    fun batchProfiles(current: NodeFilter, eligible: Set<String>, selected: Set<String>? = null): List<ProxyProfile> {
         if (filter != current) return emptyList()
-        return rows.mapNotNull { row -> row.id.takeIf { it in eligible && (selected == null || it in selected) } }
+        return rows.filter { it.id in eligible && (selected == null || it.id in selected) }
     }
 }
 

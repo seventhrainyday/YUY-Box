@@ -1,14 +1,16 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.ui.state.BatchUrlSession
 import com.yuybox.app.ui.state.batchTestProfiles
-import com.yuybox.app.ui.state.batchUrlTags
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.Subscription
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -23,10 +25,10 @@ class NodeBatchTest {
     @Test fun searchAndGroupRestrictTheFloatingAndMultiSelectTargets() {
         val filter = NodeFilter(nodes, "remote", "work")
         val rows = NodeRows(filter, filter.matching())
-        assertEquals(listOf("remote"), rows.batchIds(filter, both))
-        assertEquals(listOf("remote"), rows.batchIds(filter, both, both))
-        assertTrue(rows.batchIds(filter, both, setOf("manual")).isEmpty())
-        assertTrue(rows.batchIds(filter, setOf("manual"), both).isEmpty())
+        assertEquals(listOf(remote), rows.batchProfiles(filter, both))
+        assertEquals(listOf(remote), rows.batchProfiles(filter, both, both))
+        assertTrue(rows.batchProfiles(filter, both, setOf("manual")).isEmpty())
+        assertTrue(rows.batchProfiles(filter, setOf("manual"), both).isEmpty())
         assertTrue(filter.copy(group = UNGROUPED).matching().isEmpty())
         assertEquals(listOf(manual), filter.copy(query = "", group = UNGROUPED).matching())
     }
@@ -36,19 +38,19 @@ class NodeBatchTest {
         val rows = NodeRows(filter, nodes)
         for (next in listOf(filter.copy(query = "new"), filter.copy(group = "work"),
             filter.copy(profiles = listOf(manual, remote.copy(name = "changed"))))) {
-            assertTrue(rows.batchIds(next, both).isEmpty())
-            assertTrue(rows.batchIds(next, both, both).isEmpty())
+            assertTrue(rows.batchProfiles(next, both).isEmpty())
+            assertTrue(rows.batchProfiles(next, both, both).isEmpty())
         }
     }
 
     @Test fun dispatchRechecksDisabledMissingAndUnreadableSubscriptionsEvenWithLiveTags() {
         val settings = AppSettings(defaultEngine = KernelEngine.SING_BOX)
         val tags = mapOf("manual" to "local", "remote" to "cached")
-        assertEquals(nodes, batchTestProfiles(nodes, listOf(sub), both))
+        assertEquals(nodes, batchTestProfiles(nodes, listOf(sub), nodes))
         for (current in listOf(listOf(sub.copy(enabled = false)), emptyList(), listOf(sub.copy(url = "")))) {
-            val targets = batchTestProfiles(nodes, current, both)
+            val targets = batchTestProfiles(nodes, current, nodes)
             assertEquals(listOf(manual), targets)
-            assertEquals(listOf("local"), batchUrlTags(targets, settings, KernelEngine.SING_BOX, tags))
+            assertEquals(listOf(manual), BatchUrlSession(KernelEngine.SING_BOX, 3, tags, null).targets(targets, settings))
         }
         assertTrue(batchTestProfiles(listOf(remote.copy(subscriptionId = null)), listOf(sub)).isEmpty())
     }
@@ -56,8 +58,8 @@ class NodeBatchTest {
     @Test fun dispatchNeverExpandsAnEmptyOrPartiallyUnavailableSelection() {
         val profiles = nodes + listOf(manual.copy(id = "disabled", enabled = false),
             manual.copy(id = "unsupported", unsupportedReason = "unsupported"), manual.copy(id = "bad", port = 0))
-        assertTrue(batchTestProfiles(profiles, listOf(sub), emptySet()).isEmpty())
-        val requested = setOf("remote", "gone", "disabled", "unsupported", "bad")
+        assertTrue(batchTestProfiles(profiles, listOf(sub), emptyList()).isEmpty())
+        val requested = profiles.drop(1) + remote.copy(id = "gone")
         assertEquals(listOf(remote), batchTestProfiles(profiles, listOf(sub), requested))
     }
 
@@ -66,7 +68,45 @@ class NodeBatchTest {
         val profiles = listOf(manual.copy(engineOverride = KernelEngine.XRAY), remote,
             remote.copy(id = "copy"), remote.copy(id = "blank"), remote.copy(id = "missing"))
         val tags = mapOf("manual" to "different", "remote" to "current", "copy" to "current", "blank" to " ")
-        assertEquals(listOf("current"), batchUrlTags(profiles, settings, KernelEngine.MIHOMO, tags))
-        assertEquals(listOf("different"), batchUrlTags(profiles, settings, KernelEngine.XRAY, tags))
+        val session = BatchUrlSession(KernelEngine.MIHOMO, 3, tags, null)
+        assertEquals(listOf(remote), session.targets(profiles, settings))
+        val xray = session.copy(engine = KernelEngine.XRAY, mixedExit = "different")
+        assertEquals(listOf(profiles.first()), xray.targets(profiles, settings))
+    }
+
+    @Test fun sameIdCannotSubstituteAChangedOrHiddenNodeAfterTheTap() {
+        val filter = NodeFilter(nodes, "remote", "work")
+        val selected = NodeRows(filter, filter.matching()).batchProfiles(filter, both, both)
+        for (replacement in listOf(remote.copy(groupId = null), remote.copy(server = "other.example"),
+            remote.copy(port = 8080), remote.copy(name = "replacement"), remote.copy(engineOverride = KernelEngine.XRAY))) {
+            assertTrue(batchTestProfiles(listOf(manual, replacement), listOf(sub), selected).isEmpty())
+        }
+        assertEquals(listOf(remote), batchTestProfiles(nodes, listOf(sub), selected))
+    }
+
+    @Test fun xrayMayOnlyProbeTheSelectedLiveExitWithAnActiveMixedInbound() {
+        val settings = AppSettings(defaultEngine = KernelEngine.XRAY, selectedProfileId = "remote")
+        val session = BatchUrlSession(KernelEngine.XRAY, 9, mapOf("manual" to "live", "remote" to "idle"), "live")
+        // Pending UI settings can already point to another node. Honor only the committed exit.
+        assertEquals(listOf(manual), session.targets(nodes, settings))
+        assertTrue(session.targets(listOf(remote), settings).isEmpty())
+        assertTrue(session.copy(mixedExit = null).targets(nodes, settings).isEmpty())
+        assertTrue(session.copy(mixedExit = "chain").targets(nodes, settings).isEmpty())
+    }
+
+    @Test fun connectionChangesStopQueuedTestsEvenIfTheNewSessionReusesTheSameTags() = runBlocking {
+        val session = BatchUrlSession(KernelEngine.MIHOMO, 9, mapOf("manual" to "first", "remote" to "second"), null)
+        for (replacement in listOf(null, session.copy(generation = 10), session.copy(engine = KernelEngine.SING_BOX))) {
+            var current: BatchUrlSession? = session
+            val called = mutableListOf<String>()
+            val result = session.dispatch(nodes, { current }) { tag ->
+                called += tag
+                current = replacement
+                null
+            }
+            assertNull(result)
+            assertEquals(listOf("first"), called)
+        }
+        assertEquals(1, session.dispatch(nodes, { session }) { if (it == "first") "failed" else null })
     }
 }

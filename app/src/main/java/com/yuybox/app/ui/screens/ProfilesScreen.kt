@@ -83,6 +83,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -231,8 +232,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     val eligible = remember(ui.profiles, ui.subscriptions) {
         batchTestProfiles(ui.profiles, ui.subscriptions).mapTo(hashSetOf()) { it.id }
     }
-    val batchIds = remember(result, filter, eligible) { result.batchIds(filter, eligible) }
-    val selectedBatchIds = remember(result, filter, eligible, selection) { result.batchIds(filter, eligible, selection) }
+    val batch = remember(result, filter, eligible) { result.batchProfiles(filter, eligible) }
     val online = eligible.filterTo(hashSetOf()) { nodeMeasuredLatency(ui, it) != null }
     val preferredIds = if (sortMode == ProfileSort.LATENCY) {
         filtered.asSequence().map { it.id }.filter { it in online }.take(3).toSet()
@@ -320,15 +320,23 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 )
             }
             if (selectionMode) {
+                val selected = remember(result, filter, eligible, selection) { result.batchProfiles(filter, eligible, selection) }
+                val session = viewModel.batchUrlSession.collectAsStateWithLifecycle().value
+                val urlTargets = remember(selected, session, ui.settings) { session?.targets(selected, ui.settings).orEmpty() }
                 YuyCard(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     selected = selection.isNotEmpty(),
                 ) {
                     Text(
-                        tr("已选 ${selection.size} · 当前可测速 ${selectedBatchIds.size}", "${selection.size} selected · ${selectedBatchIds.size} testable here"),
+                        tr("已选 ${selection.size} · 当前可测 TCP ${selected.size} / URL ${urlTargets.size}",
+                            "${selection.size} selected · TCP ${selected.size} / URL ${urlTargets.size} testable here"),
                         style = MaterialTheme.typography.titleSmall,
                     )
+                    if (session?.engine == KernelEngine.XRAY && selected.size > urlTargets.size) {
+                        Text(tr("Xray 仅能通过本地混合入站测试当前链路。", "Xray can only test the active route via the local mixed inbound."),
+                            style = MaterialTheme.typography.bodySmall)
+                    }
                     Spacer(Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -339,10 +347,10 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                             enabled = result.filter == filter && filtered.isNotEmpty()) {
                             Text(if (allVisibleSelected) tr("取消全选", "Clear") else tr("全选", "Select all"))
                         }
-                        OutlinedButton(onClick = { viewModel.testBatchTcp(selectedBatchIds) }, enabled = selectedBatchIds.isNotEmpty() && ui.testProgress == null) {
+                        OutlinedButton(onClick = { viewModel.testBatchTcp(selected) }, enabled = selected.isNotEmpty() && ui.testProgress == null) {
                             Text(tr("TCP 测速", "TCP test"))
                         }
-                        OutlinedButton(onClick = { viewModel.testUrlAll(selectedBatchIds) }, enabled = selectedBatchIds.isNotEmpty() && ui.serviceStatus == com.yuybox.app.service.ConnectionStatus.STARTED) {
+                        OutlinedButton(onClick = { if (session != null) viewModel.testUrlAll(urlTargets, session) }, enabled = urlTargets.isNotEmpty()) {
                             Text(tr("URL 测速", "URL test"))
                         }
                         OutlinedButton(onClick = { batchRenameOpen = true }, enabled = selection.isNotEmpty()) {
@@ -509,8 +517,8 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         }
         // Measure the floating action outside the scroll viewport so it cannot cover a row.
         GlassCapsule(Modifier.padding(vertical = 7.dp).testTag("node-latency-action")) {
-            Row(Modifier.clickable(enabled = batchIds.isNotEmpty() && ui.testProgress == null) {
-                viewModel.testBatchTcp(batchIds)
+            Row(Modifier.clickable(enabled = batch.isNotEmpty() && ui.testProgress == null) {
+                viewModel.testBatchTcp(batch)
             }.padding(horizontal = 18.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(YuyIcons.Speed, contentDescription = null, modifier = Modifier.size(20.dp))
                 Text(if (query.isBlank() && filterGroup == null) tr("测速 · 全部延迟", "Test · All latencies") else tr("测速 · 筛选结果", "Test · Filtered"), style = MaterialTheme.typography.labelLarge)
