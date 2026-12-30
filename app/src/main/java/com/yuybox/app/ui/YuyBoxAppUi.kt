@@ -25,7 +25,9 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.windowInsetsPadding
 import com.yuybox.app.ui.theme.FrostedGlass
+import com.yuybox.app.ui.theme.LocalWallpaper
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,10 +38,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -524,7 +528,7 @@ internal fun MainScaffold(
                     drawerShape = RoundedCornerShape(topEnd = glass.radius(28.dp), bottomEnd = glass.radius(28.dp)),
                     drawerContainerColor = glass.chrome(scheme, minimum = 0.96f),
                 ) {
-                    Column(Modifier.padding(horizontal = 12.dp)) {
+                    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
                         Spacer(Modifier.height(20.dp))
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp)) {
                             Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(44.dp)) {
@@ -595,7 +599,7 @@ internal fun MainScaffold(
                 containerColor = Color.Transparent,
                 contentColor = scheme.onBackground,
                 topBar = {
-                    if (ui.selectedScreen !in listOf(AppScreen.DASHBOARD, AppScreen.PROFILES, AppScreen.ROUTING, AppScreen.SETTINGS)) CenterAlignedTopAppBar(
+                    if (ui.selectedScreen != ui.selectedScreen.navigationTab) CenterAlignedTopAppBar(
                         title = {
                             GlassCapsule {
                                 Text(
@@ -629,7 +633,12 @@ internal fun MainScaffold(
                     )
                 },
                 bottomBar = {
-                    Column {
+                    Column(
+                        Modifier.fillMaxWidth().windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+                        ),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
                         appearance.preview?.let { preset ->
                             AppearancePreviewBar(preset, onCancel = appearance::cancelPreview) {
                                 appearance.selectPalette(preset)
@@ -638,7 +647,11 @@ internal fun MainScaffold(
                                 }
                             }
                         }
-                        FloatingNavigation(ui, viewModel)
+                        Column(Modifier.widthIn(max = 560.dp).fillMaxWidth()
+                            .padding(horizontal = 16.dp).padding(bottom = 8.dp)) {
+                            if (ui.selectedScreen != AppScreen.DASHBOARD) ConnectionBar(ui, viewModel)
+                            FloatingNavigation(ui.selectedScreen) { viewModel.selectScreen(it) }
+                        }
                     }
                 },
                 contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
@@ -823,42 +836,45 @@ private fun ConnectedButton(connected: Boolean, starting: Boolean, enabled: Bool
 }
 
 @Composable
-private fun FloatingNavigation(ui: UiState, viewModel: MainViewModel) {
-    val scheme=MaterialTheme.colorScheme
+private fun FloatingNavigation(current: AppScreen, onOpen: (AppScreen) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
-    val dark = glass.dark
-    val accent = glass.accent(scheme)
-    val secondary = glass.accent2(scheme)
-    val entries=listOf(
-        Triple(AppScreen.DASHBOARD,tr("首页","Home"),YuyIcons.Home),
-        Triple(AppScreen.PROFILES,tr("节点","Nodes"),YuyIcons.Globe),
-        Triple(AppScreen.ROUTING,tr("规则","Rules"),YuyIcons.Tune),
-        Triple(AppScreen.LOGS,tr("日志","Logs"),YuyIcons.Article),
-        Triple(AppScreen.SETTINGS,tr("我的","Mine"),YuyIcons.Person),
+    val tabs = listOf(
+        Triple(AppScreen.DASHBOARD, tr("首页", "Home"), YuyIcons.Home),
+        Triple(AppScreen.PROFILES, tr("节点", "Nodes"), YuyIcons.Globe),
+        Triple(AppScreen.ROUTING, tr("规则", "Rules"), YuyIcons.Tune),
+        Triple(AppScreen.SETTINGS, tr("我的", "Mine"), YuyIcons.Person),
     )
-    Column(Modifier.navigationBarsPadding().padding(horizontal=16.dp).padding(bottom=8.dp)) {
-        if (ui.selectedScreen != AppScreen.DASHBOARD) ConnectionBar(ui, viewModel)
-        FrostedGlass(Modifier.fillMaxWidth(),CircleShape) {
-            Row(Modifier.fillMaxWidth().selectableGroup().padding(5.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)) {
-                entries.forEach { (screen,label,icon) ->
-                    val selected=ui.selectedScreen==screen
-                    val shape = MaterialTheme.shapes.extraLarge
-                    val fill = if (dark) listOf(accent.copy(alpha = .19f), secondary.copy(alpha = .12f))
-                        else listOf(Color.White.copy(alpha = .69f), scheme.primaryContainer.copy(alpha = .52f))
-                    val highlight = if (selected) Modifier.background(Brush.linearGradient(fill), shape)
-                        .border(.8.dp, glass.outline(scheme, selected).copy(alpha = .68f), shape) else Modifier
-                    val glow = if (selected && dark) Modifier.drawBehind {
-                        val radius = size.width * .88f
-                        drawCircle(Brush.radialGradient(listOf(secondary.copy(alpha = .54f), Color.Transparent),
-                            center, radius), radius)
-                    } else Modifier
-                    val ink = if (selected) scheme.primary else scheme.onSurfaceVariant
-                    Column(Modifier.weight(1f).clip(shape).then(highlight).testTag("nav-" + screen.name)
-                        .selectable(selected, role = Role.Tab) { viewModel.selectScreen(screen) }.padding(vertical=5.dp),
-                        horizontalAlignment=Alignment.CenterHorizontally) {
-                        Icon(icon,null,Modifier.size(23.dp).then(glow),tint=ink)
-                        Text(label,fontSize=11.sp,lineHeight=15.sp,color=ink)
-                    }
+    // Keep icon contrast local to the capsule. The transparent wallpaper stays untouched.
+    val photoBacking = if (glass.clear && LocalWallpaper.current?.photo != null) glass.chrome(scheme)
+        else Color.Transparent
+    val shape = MaterialTheme.shapes.extraLarge
+    val highlight = Brush.linearGradient(listOf(scheme.primaryContainer, scheme.surfaceContainerHigh))
+    val glowColor = glass.accent2(scheme).copy(alpha = .28f)
+    FrostedGlass(Modifier.fillMaxWidth().testTag("navigation-capsule"), CircleShape) {
+        Row(
+            Modifier.fillMaxWidth().background(photoBacking).selectableGroup().padding(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            tabs.forEach { (screen, label, icon) ->
+                val selected = current.navigationTab == screen
+                val fill = if (selected) Modifier.background(highlight, shape)
+                    .border(1.dp, glass.outline(scheme, selected = true), shape) else Modifier
+                val glow = if (selected && glass.dark) Modifier.drawBehind {
+                    val radius = size.width * .82f
+                    drawCircle(Brush.radialGradient(listOf(glowColor, Color.Transparent), center, radius), radius)
+                } else Modifier
+                Column(
+                    Modifier.weight(1f).heightIn(min = 48.dp).clip(shape).then(fill).testTag("nav-" + screen.name)
+                        .selectable(selected, role = Role.Tab) { onOpen(screen) }.padding(vertical = 5.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Icon(icon, null, Modifier.size(23.dp).then(glow),
+                        tint = if (selected) scheme.primary else scheme.onSurfaceVariant)
+                    Text(label, fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant)
                 }
             }
         }

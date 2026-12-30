@@ -56,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -116,10 +117,23 @@ private fun AppearanceSettingsCard(
     Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             GlassCapsule { IconButton(onClick = { viewModel.selectScreen(AppScreen.DASHBOARD) }) { Text("‹", fontSize = 32.sp) } }
-            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(tr("外观与主题", "Appearance & themes"), style = MaterialTheme.typography.titleLarge)
-                Text(tr("个性化你的代理体验", "Make your proxy feel yours"), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                Text(tr("外观与主题", "Appearance & themes"), style = MaterialTheme.typography.titleMedium)
+                Text(tr("个性化你的代理体验", "Make your proxy feel yours"), style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, color = scheme.onSurfaceVariant)
             }
+            GlassCapsule {
+                TextButton(
+                    modifier = Modifier.testTag("open-logs"),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    onClick = { viewModel.selectScreen(AppScreen.LOGS) },
+                ) {
+                    Icon(YuyIcons.Article, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(tr("日志", "Logs"), maxLines = 1)
+                }
+            }
+            Spacer(Modifier.width(6.dp))
             Box {
                 GlassCapsule { IconButton(onClick = { moreOpen = true }) { Icon(YuyIcons.MoreVert, tr("更多外观设置", "More appearance settings")) } }
                 DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {

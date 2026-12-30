@@ -3,9 +3,18 @@ package com.yuybox.app.ui.screens
 import android.app.Application
 import android.graphics.Bitmap
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.onNodeWithTag
@@ -37,6 +46,7 @@ import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.SubscriptionInfo
 import com.yuybox.core.model.ThemeMode
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -61,9 +71,23 @@ class ScreenPreviewTest {
         val snapshot=mutableStateOf(UiState(settingsLoaded=true,settings=AppSettings(language="zh",themeMode=ThemeMode.DARK)))
         val folder=File(app.filesDir,"ui-screen-previews")
         assertTrue(folder.isDirectory || folder.mkdirs())
-        fun capture(name: String, screen: AppScreen) {
+        val tabs = mapOf(AppScreen.DASHBOARD to "首页", AppScreen.PROFILES to "节点",
+            AppScreen.ROUTING to "规则", AppScreen.SETTINGS to "我的")
+        var capsuleBounds: Rect? = null
+        fun checkNavigation(expected: AppScreen) {
             compose.waitForIdle()
-            compose.onNodeWithTag("nav-" + screen.name).assertIsDisplayed().assertIsSelected()
+            val bounds = compose.onNodeWithTag("navigation-capsule").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            if (capsuleBounds == null) capsuleBounds = bounds
+            assertEquals("The capsule moved on $expected", capsuleBounds, bounds)
+            compose.onAllNodes(hasAnyAncestor(hasTestTag("navigation-capsule")) and
+                SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).assertCountEquals(4)
+            tabs.forEach { (screen, label) ->
+                val item = compose.onNodeWithTag("nav-" + screen.name).assertIsDisplayed().assertTextEquals(label)
+                if (screen == expected) item.assertIsSelected() else item.assertIsNotSelected()
+            }
+        }
+        fun capture(name: String, screen: AppScreen) {
+            checkNavigation(screen)
             val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
             File(folder, "$name.png").outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
         }
@@ -84,6 +108,21 @@ class ScreenPreviewTest {
             for((name,screen,mode) in cases) {
                 compose.runOnIdle { snapshot.value=snapshot.value.copy(selectedScreen=screen,settings=snapshot.value.settings.copy(themeMode=mode)) }
                 capture(name, screen)
+            }
+
+            // Visit a secondary screen in preview mode without capturing any real log content.
+            compose.runOnIdle { appearance.previewPalette(AppearancePalette.TRANSPARENT) }
+            compose.onNodeWithTag("open-logs").assertIsDisplayed().assertTextEquals("日志").performClick()
+            compose.runOnIdle {
+                assertEquals(AppScreen.LOGS, model.ui.value.selectedScreen)
+                snapshot.value = snapshot.value.copy(selectedScreen = model.ui.value.selectedScreen)
+            }
+            checkNavigation(AppScreen.SETTINGS)
+            compose.onNodeWithTag("nav-SETTINGS").performClick()
+            compose.runOnIdle {
+                assertEquals(AppScreen.SETTINGS, model.ui.value.selectedScreen)
+                assertEquals(AppearancePalette.TRANSPARENT, appearance.preview)
+                appearance.cancelPreview()
             }
 
             val now = System.currentTimeMillis()
