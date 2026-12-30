@@ -1,7 +1,8 @@
 package com.yuybox.app.service
 
 import com.yuybox.core.config.ConfigFormat
-import com.yuybox.core.config.RouteProbeSource
+import com.yuybox.core.config.RouteProbeListener
+import kotlinx.serialization.Transient
 import com.yuybox.core.model.KernelEngine
 import kotlinx.serialization.Serializable
 
@@ -49,8 +50,10 @@ data class ActiveMeta(
     val appRouteUids: Map<String, Int> = emptyMap(),
     /** Xray：出站为 direct 的 PACKAGE/UID 规则翻译出的 VpnService disallowed 包名（旧 meta 缺省为空）。 */
     val xrayDisallowedPackages: List<String> = emptyList(),
-    /** Loopback selector used by this exact config, including after process restoration. */
+    /** Reject legacy configurations that allowed source-address exceptions on the shared proxy. */
     val routeProbeSource: String? = null,
+    /** Only the encrypted configuration envelope carries the listener across a process restart. */
+    @Transient val routeProbe: RouteProbeListener? = null,
 ) {
     companion object {
         /** 旧安装只有 meta.json 无新字段/无 meta 时使用的兜底元数据。 */
@@ -72,8 +75,8 @@ data class ActiveMeta(
          * - engine 与 format 不匹配：说明只写了其中一个新字段（缺关键字段）或文件被改写。
          */
         fun validate(meta: ActiveMeta): String? {
-            if (meta.routeProbeSource != null && !RouteProbeSource.valid(meta.routeProbeSource)) {
-                return "分流拨测地址无效，请重新连接以生成新配置"
+            if (meta.routeProbeSource != null) {
+                return "旧版分流拨测通道已停用，请重新连接以生成新配置"
             }
             if (meta.engine == KernelEngine.XRAY && meta.xrayDisallowedPackages.isNotEmpty()) {
                 return "旧版 Xray 按应用直连配置缺少隧道内规则，请重新连接以生成新配置"

@@ -5,10 +5,11 @@ import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.effectiveIpv6
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import java.security.SecureRandom
 
-/** An in-process route selector, never a substitute for mixed inbound authentication. */
+/** Short-lived socket identity used only to correlate probe evidence. */
 object RouteProbeSource {
     fun newAddress(): String {
         val random = SecureRandom()
@@ -24,6 +25,20 @@ object RouteProbeSource {
     }
 }
 
+/** Session-private credentials. Keep the password out of toString, errors and metadata. */
+class RouteProbeListener(val port: Int, val password: String) {
+    val username = "yuy-probe"
+
+    init {
+        require(port in 1..65535)
+        require(password.length == 64 && password.all { it in '0'..'9' || it in 'a'..'f' })
+    }
+
+    companion object {
+        const val TAG = "route-probe"
+    }
+}
+
 data class ConfigPlatform(
     val isAndroid: Boolean = true,
     val tunAvailable: Boolean = true,
@@ -35,13 +50,23 @@ data class ConfigPlatform(
     val androidProcessLookupAvailable: Boolean = false,
     /** 被本次 VPN 分应用策略或引擎自身排除策略挡在 TUN 外的目标 UID。 */
     val excludedAppUids: Set<Int> = emptySet(),
-    /** Host-selected loopback alias for TCP/443 probes through an already enabled mixed listener. */
-    val routeProbeSource: String? = null,
-) {
-    init {
-        require(routeProbeSource == null || RouteProbeSource.valid(routeProbeSource))
+    /** Optional, authenticated loopback HTTP listener for rule diagnostics. */
+    val routeProbe: RouteProbeListener? = null,
+)
+
+internal fun ConfigRequest.routeProbeListener(report: (ConfigMessage) -> Unit): RouteProbeListener? {
+    val probe = platform.routeProbe ?: return null
+    if (!settings.localMixedEnabled || settings.routeMode != RouteMode.RULE) return null
+    if (probe.port == settings.localSocksPort) {
+        report(ConfigMessage("INVALID_PORT_SETTING", "platform.routeProbe.port", "分流拨测与本地代理的端口冲突，请重新连接"))
+        return null
     }
+    return probe
 }
+
+/** A diagnostic HTTP request should match the same user INBOUND rules as a mixed HTTP request. */
+internal fun RouteProbeListener?.userInboundTags(tags: List<String>): List<String> =
+    if (this != null && "mixed-in" in tags) tags + RouteProbeListener.TAG else tags
 
 data class ConfigRequest(
     val profiles: List<ProxyProfile>,

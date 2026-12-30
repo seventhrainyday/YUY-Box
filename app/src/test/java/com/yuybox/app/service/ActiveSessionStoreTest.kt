@@ -2,6 +2,8 @@ package com.yuybox.app.service
 
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.RouteMode
 import com.yuybox.app.data.SecretCipher
 import com.yuybox.app.data.SecretCipherKeys
 import java.io.File
@@ -80,14 +82,44 @@ class ActiveSessionStoreTest {
     }
 
     @Test
-    fun probeSourceIsOptionalForOldSessionsAndMustStayOnLoopback() {
+    fun rejectOldAddressExceptionsAndProtectTheNewListenerAcrossReloads() {
         store.writeCommitted(oldMeta, "old")
-        assertEquals(null, (store.load() as ActiveLoadResult.Ready).meta.routeProbeSource)
-        val source = com.yuybox.core.config.RouteProbeSource.newAddress()
-        store.writeCommitted(newMeta.copy(routeProbeSource = source), "new")
-        assertEquals(source, (store.load() as ActiveLoadResult.Ready).meta.routeProbeSource)
-        store.writeCommitted(newMeta.copy(routeProbeSource = "example.org"), "invalid")
+        assertEquals(null, (store.load() as ActiveLoadResult.Ready).meta.routeProbe)
+        store.writeCommitted(newMeta.copy(routeProbeSource = "127.1.2.3"), "legacy")
         assertTrue(store.load() is ActiveLoadResult.Unavailable)
+        val probe = checkNotNull(sessionProbe(AppSettings(localMixedEnabled = true), null) { 20001 })
+        val config = "listener: " + probe.password + ":other:fields"
+        store.writeCommitted(newMeta.copy(routeProbe = probe), config)
+        val loaded = store.load() as ActiveLoadResult.Ready
+        assertEquals(config, loaded.config)
+        assertEquals(probe.port, loaded.meta.routeProbe?.port)
+        assertTrue(probe.password == loaded.meta.routeProbe?.password)
+        store.rewriteMeta { it.copy(profileName = "changed") }
+        val updated = (store.load() as ActiveLoadResult.Ready).meta
+        assertTrue(updated.routeProbe?.password == probe.password)
+        assertTrue(probe.password !in updated.toString())
+        assertTrue(dir.listFiles()!!.none { probe.password in it.readText() })
+        store.write(oldMeta, "old")
+        store.write(updated, config)
+        assertTrue((store.load() as ActiveLoadResult.Ready).meta.routeProbe?.password == probe.password)
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { store.write(updated, "mismatched") }
+    }
+
+    @Test
+    fun onlyCurrentAuthenticatedSessionsCanReuseAListener() {
+        val settings = AppSettings(localMixedEnabled = true, localSocksPort = 20000)
+        var port = settings.localSocksPort
+        val first = checkNotNull(sessionProbe(settings, null) { port++ })
+        assertEquals(20001, first.port)
+        assertTrue(first === sessionProbe(settings, first) { error("unexpected new port") })
+        val cold = checkNotNull(sessionProbe(settings, null) { port++ })
+        assertTrue(cold.password != first.password)
+        val changed = checkNotNull(sessionProbe(settings.copy(localSocksPort = first.port), first) { port++ })
+        assertTrue(changed.password != first.password && changed.port != first.port)
+        assertEquals(null, sessionProbe(settings.copy(localMixedEnabled = false), first))
+        for (mode in listOf(RouteMode.DIRECT, RouteMode.GLOBAL)) {
+            assertEquals(null, sessionProbe(settings.copy(routeMode = mode), first))
+        }
     }
 
     @Test

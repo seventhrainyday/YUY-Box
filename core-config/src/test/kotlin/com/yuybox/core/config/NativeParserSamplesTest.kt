@@ -53,7 +53,7 @@ class NativeParserSamplesTest {
                     settings = base.settings.copy(dns = base.settings.dns.copy(fakeIp = fakeIp)),
                     platform = base.platform.copy(
                         lanDnsServers = if (privateDns) listOf("192.168.1.53") else emptyList(),
-                        routeProbeSource = if (mode == RouteMode.RULE && privateDns) "127.1.2.3" else null,
+                        routeProbe = if (mode == RouteMode.RULE && privateDns) RouteProbeListener(2081, "a".repeat(64)) else null,
                     ),
                 )
                 sample("${mode.name.lowercase()}-fake$fakeIp-lan$privateDns", request, engine)

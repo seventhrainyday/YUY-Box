@@ -6,6 +6,7 @@ import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.ServiceState
 import com.yuybox.app.sub.LocalProxyEndpoint
 import com.yuybox.app.system.GeoDataProxyRoute
+import com.yuybox.core.config.RouteProbeListener
 import com.yuybox.core.config.RouteProbeSource
 import com.yuybox.core.config.RoutingCategory
 import com.yuybox.core.model.AppSettings
@@ -40,12 +41,12 @@ class RouteProbeTest {
         val host = "unit.example"
         val logs = mapOf(
             KernelEngine.SING_BOX to listOf(
-                "[12 3ms] inbound/mixed[mixed-in]: inbound connection from $source",
-                "[12 3ms] inbound/mixed[mixed-in]: inbound connection to $host:443",
+                "[12 3ms] inbound/http[route-probe]: inbound connection from $source",
+                "[12 3ms] inbound/http[route-probe]: inbound connection to $host:443",
                 "[13 3ms] outbound/direct[direct]: outbound connection to $host:443",
                 "[12 5ms] outbound/socks[p_a]: outbound connection to $host:443",
             ),
-            KernelEngine.XRAY to listOf("2026/12/30 from $source accepted //$host:443 [mixed-in -> p_a]"),
+            KernelEngine.XRAY to listOf("2026/12/30 from $source accepted //$host:443 [route-probe -> p_a]"),
             KernelEngine.MIHOMO to listOf("[TCP] $source --> $host:443 match Domain($host) using p_a"),
         )
         for ((engine, lines) in logs) {
@@ -60,8 +61,8 @@ class RouteProbeTest {
         val source = "127.1.2.3:53000"
         val host = "unit.example"
         val context = listOf(
-            "[7 1ms] inbound/mixed[mixed-in]: inbound connection from $source",
-            "[7 1ms] inbound/mixed[mixed-in]: [test] inbound connection to $host:443",
+            "[7 1ms] inbound/http[route-probe]: inbound connection from $source",
+            "[7 1ms] inbound/http[route-probe]: [test] inbound connection to $host:443",
         )
         fun sing(vararg lines: String) = RouteProbeEvidence.fromLogs(KernelEngine.SING_BOX, context + lines, source, host)
         val member = "[7 1ms] outbound/socks[p_one]: outbound connection to $host:443"
@@ -69,23 +70,23 @@ class RouteProbeTest {
         assertEquals(setOf("block"), sing(reject))
         assertTrue(sing(reject, member).isEmpty())
         assertTrue(sing("[7 1ms] router: connection closed: rejected").isEmpty())
-        assertTrue(sing(member, "[7 1ms] inbound/mixed[mixed-in]: inbound connection to other.example:443").isEmpty())
+        assertTrue(sing(member, "[7 1ms] inbound/http[route-probe]: inbound connection to other.example:443").isEmpty())
         assertEquals(setOf("g_pool"), sing("[7 1ms] router: match[4] domain=$host => route(g_pool)", member))
         val clash = listOf("[TCP] $source(uid=1234) --> $host:443 match Domain($host) using g_pool[p_one]")
         assertEquals(setOf("g_pool"), RouteProbeEvidence.fromLogs(KernelEngine.MIHOMO, clash, source, host))
     }
 
-    @Test fun connectionsMustBeFreshFromTheMixedListenerAndMatchPortAndSource() {
+    @Test fun connectionsMustBeFreshFromThePrivateListenerAndMatchPortAndSource() {
         val source = "127.1.2.3:53000"
         val host = "unit.example"
-        val view = ConnectionView("new", "tcp", source, "$host:443", "", host, "tls", "mixed-in", "p_one", "", "",
+        val view = ConnectionView("new", "tcp", source, "$host:443", "", host, "tls", "route-probe", "p_one", "", "",
             listOf("p_one", "g_pool"), -1, "", 0, 0, 0, 0, 0, 0)
         fun observed(vararg items: ConnectionView) = RouteProbeEvidence.fromConnections(
             KernelEngine.SING_BOX, items.toList(), setOf("old"), source, host,
         )
         assertEquals(setOf("g_pool"), observed(view))
         assertTrue(observed(view, view.copy(id = "also-new")).isEmpty())
-        assertTrue(observed(view.copy(id = "old"), view.copy(inbound = "tun-in"), view.copy(network = "udp"),
+        assertTrue(observed(view.copy(id = "old"), view.copy(inbound = "mixed-in"), view.copy(inbound = "tun-in"), view.copy(network = "udp"),
             view.copy(destination = "$host:8443"), view.copy(source = source.dropLast(1))).isEmpty())
         assertTrue(observed(view.copy(outbound = "p_other")).isEmpty())
     }
@@ -100,7 +101,7 @@ class RouteProbeTest {
             ServiceState.status.value = ConnectionStatus.STARTED
             ServiceState.routeMode.value = RouteMode.RULE
             ServiceState.engine.value = KernelEngine.MIHOMO
-            ServiceState.committedGeoProxy = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), "127.1.2.3")
+            ServiceState.committedGeoProxy = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), RouteProbeListener(20001, "a".repeat(64)))
             ServiceState.appliedConfigHash.value = "live"
             block(KernelEngine.MIHOMO)
         } finally {
@@ -136,31 +137,41 @@ class RouteProbeTest {
 
     @Test fun currentSessionNeedsAFreshSocketVerdictAndWritesOnlySafeAttribution() = withRunningEngine { engine ->
         val sample = RouteProbeSample.ADS
-        val address = RouteProbeSource.newAddress()
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
             listener.soTimeout = 5_000
-            ServiceState.committedGeoProxy = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = listener.localPort), address)
-            val accepted = FutureTask {
-                listener.accept().use { client ->
-                    client.soTimeout = 3_000
-                    val connect = client.getInputStream().bufferedReader().readLine()
-                    val source = client.inetAddress.hostAddress + ":" + client.port
-                    assertTrue(source.startsWith("$address:"))
-                    assertEquals("CONNECT " + sample.host + ":443 HTTP/1.1", connect)
-                    client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray())
-                    val line = "[TCP] $source --> " + sample.host + ":443 match Domain using REJECT"
-                    ServiceState.appendLogs(listOf(LogLine(1, ServiceState.LEVEL_INFO, "info", line)), force = true)
+            val probe = RouteProbeListener(listener.localPort, "a".repeat(64))
+            ServiceState.committedGeoProxy = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), probe)
+            val addresses = mutableSetOf<String>()
+            repeat(2) {
+                val accepted = FutureTask {
+                    listener.accept().use { client ->
+                        client.soTimeout = 3_000
+                        val lines = client.getInputStream().bufferedReader()
+                        val connect = lines.readLine()
+                        val headers = generateSequence { lines.readLine()?.takeIf(String::isNotEmpty) }.toList()
+                        val auth = okhttp3.Credentials.basic(probe.username, probe.password)
+                        assertTrue(headers.any { it == "Proxy-Authorization: $auth" })
+                        val address = checkNotNull(client.inetAddress.hostAddress)
+                        assertTrue(RouteProbeSource.valid(address))
+                        val source = address + ":" + client.port
+                        assertEquals("CONNECT " + sample.host + ":443 HTTP/1.1", connect)
+                        client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray())
+                        val line = "[TCP] $source --> " + sample.host + ":443 match Domain using REJECT"
+                        ServiceState.appendLogs(listOf(LogLine(1, ServiceState.LEVEL_INFO, "info", line)), force = true)
+                        address
+                    }
                 }
+                Thread(accepted).start()
+                val result = RouteProbes.run(engine, listOf(sample), "live") {
+                    RouteProbeExpected(OutboundRefs.BLOCK, 1, "REJECT")
+                }.single()
+                addresses.add(accepted.get(6, TimeUnit.SECONDS))
+                assertEquals(RouteProbeLevel.PASS, result.level)
             }
-            Thread(accepted).start()
-            val result = RouteProbes.run(engine, listOf(sample), "live") {
-                RouteProbeExpected(OutboundRefs.BLOCK, 1, "REJECT")
-            }.single()
-            accepted.get(6, TimeUnit.SECONDS)
-            assertEquals(RouteProbeLevel.PASS, result.level)
+            assertEquals(2, addresses.size)
             val report = ServiceState.logs.value.map { it.message }.filter { it.startsWith("[route-probe]") }
             assertTrue(report.any { "ADS=PASS" in it })
-            assertTrue(report.none { sample.host in it || address in it })
+            assertTrue(report.none { line -> sample.host in line || probe.password in line || addresses.any { it in line } })
         }
     }
 
@@ -216,7 +227,8 @@ class RouteProbeTest {
                 }
             }
             Thread(accepted).start()
-            val call = socket.call(LocalProxyEndpoint(port = listener.localPort), sample)
+            assertThrows(IllegalArgumentException::class.java) { socket.call(LocalProxyEndpoint(port = listener.localPort), sample) }
+            val call = socket.call(LocalProxyEndpoint(port = listener.localPort, username = "fixture", password = "a".repeat(64)), sample)
             assertThrows(IOException::class.java) { call.execute().close() }
             val (client, firstLine) = accepted.get(6, TimeUnit.SECONDS)
             assertEquals(socket.boundSource, client)

@@ -67,6 +67,7 @@ private class Generator(private val request: ConfigRequest) {
 
     private val errors = LinkedHashMap<String, ConfigMessage>()
     private val warnings = LinkedHashMap<String, ConfigMessage>()
+    private val probe = request.routeProbeListener { addError(it.code, it.path, it.message) }
     private val usedRuleSets = LinkedHashMap<String, RuleSetFile>()
 
     private val profileIndexById = HashMap<String, Int>()
@@ -1850,7 +1851,7 @@ private class Generator(private val request: ConfigRequest) {
                 }
                 buildJsonObject { putJsonArray("protocol") { allowed.forEach { add(JsonPrimitive(it)) } } }
             }
-            RuleType.INBOUND -> list("inbound")
+            RuleType.INBOUND -> list("inbound", probe.userInboundTags(values))
             RuleType.PACKAGE -> list("package_name")
             RuleType.UID -> {
                 val ids = ArrayList<Int>()
@@ -2004,25 +2005,22 @@ private class Generator(private val request: ConfigRequest) {
         // An explicit proxy client must not be redirected to DIRECT by LAN/user bypass rules.
         if (settings.localMixedEnabled && !isDirectMode && finalTag.isNotBlank()) {
             jsonRules += buildJsonObject {
-                val probe = request.platform.routeProbeSource?.takeIf { isRuleMode }
-                if (probe == null) {
-                    putJsonArray("inbound") { add(JsonPrimitive("mixed-in")) }
-                } else {
-                    // Only diagnostic HTTPS sockets use normal rules. No additional listener.
-                    put("type", "logical")
-                    put("mode", "and")
-                    putJsonArray("rules") {
-                        add(buildJsonObject { put("inbound", "mixed-in") })
-                        add(buildJsonObject {
-                            put("source_ip_cidr", "$probe/32")
-                            put("network", "tcp")
-                            put("port", 443)
-                            put("invert", true)
-                        })
-                    }
-                }
+                putJsonArray("inbound") { add(JsonPrimitive("mixed-in")) }
                 put("action", "route")
                 put("outbound", finalTag)
+            }
+            if (probe != null) jsonRules += buildJsonObject {
+                put("type", "logical")
+                put("mode", "and")
+                putJsonArray("rules") {
+                    add(buildJsonObject { put("inbound", RouteProbeListener.TAG) })
+                    add(buildJsonObject {
+                        put("network", "tcp")
+                        put("port", 443)
+                        put("invert", true)
+                    })
+                }
+                put("action", "reject")
             }
         }
         // 局域网域名三内核常驻过滤（规则/全局/直连三种模式都生成）：
@@ -2629,6 +2627,19 @@ private class Generator(private val request: ConfigRequest) {
                         })
                     }
                 }
+            }
+        }
+        if (probe != null) inbounds += buildJsonObject {
+            put("type", "http")
+            put("tag", RouteProbeListener.TAG)
+            put("listen", "127.0.0.1")
+            put("listen_port", probe.port)
+            put("set_system_proxy", false)
+            putJsonArray("users") {
+                add(buildJsonObject {
+                    put("username", probe.username)
+                    put("password", probe.password)
+                })
             }
         }
         return buildJsonArray { inbounds.forEach { add(it) } }

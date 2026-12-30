@@ -26,7 +26,7 @@ class RouteConfigIdentityTest {
     private val rule = RouteRule("sample", RuleType.DOMAIN, "media.example.org", outbound = OutboundRefs.BLOCK)
     private val request = ConfigRequest(listOf(node), emptyList(), listOf(rule), node.id,
         AppSettings(selectedProfileId = node.id, localMixedEnabled = true),
-        platform = ConfigPlatform(ipv6Available = false, routeProbeSource = "127.1.2.3"))
+        platform = ConfigPlatform(ipv6Available = false, routeProbe = com.yuybox.core.config.RouteProbeListener(20001, "c".repeat(64))))
 
     @Test fun probeIdentityMatchesCommittedConfigurationAndRejectsStaleRulesOrData() {
         val resolved = request.settings.resolvedIpv6(request.platform.ipv6Available)
@@ -36,7 +36,7 @@ class RouteConfigIdentityTest {
             assertEquals(active, routeConfigHash(request, engine, "old"))
             assertNotEquals(active, routeConfigHash(request, engine, "new"))
             assertNotEquals(active, routeConfigHash(request.copy(rules = emptyList()), engine, "old"))
-            assertNotEquals(active, routeConfigHash(request.copy(platform = request.platform.copy(routeProbeSource = null)), engine, "old"))
+            assertNotEquals(active, routeConfigHash(request.copy(platform = request.platform.copy(routeProbe = null)), engine, "old"))
             assertNull(routeConfigHash(request.copy(rules = listOf(rule.copy(unreadable = true))), engine, "old"))
         }
     }

@@ -175,6 +175,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
 
         val isDirect = settings.routeMode == RouteMode.DIRECT
         val isRule = settings.routeMode == RouteMode.RULE
+        val probe = request.routeProbeListener { errors += it }
         // 1.0.10 起直连模式与 sing-box/Mihomo 保持一致：保留 FakeIP 映射/嗅探（切直连后旧假 IP 可还原域名，
         // 无映射假 IP 由路由 blackhole 兜底快速失败）；Xray FakeIP 依赖 sniffing 还原域名，开启 FakeIP 时强制嗅探。
         val fakeIpActive = settings.dns.fakeIp
@@ -1097,22 +1098,18 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }, outboundTag = "block", balancerTag = null)
         }
         if (settings.localMixedEnabled && !isDirect && finalTag.isNotBlank()) {
-            // Xray field rules are conjunctive. Force the complement of the probe tuple
-            // (source, TCP, 443) with three ordered rules rather than widening any user rule.
-            fun forceMixed(condition: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) {
-                routeRules += ruleObj({
-                    putJsonArray("inboundTag") { add(JsonPrimitive("mixed-in")) }
-                    condition()
-                }, outboundTag = if (finalIsBalancer) null else finalTag,
-                    balancerTag = if (finalIsBalancer) finalTag else null)
-            }
-            val probe = request.platform.routeProbeSource?.takeIf { isRule }
-            if (probe == null) {
-                forceMixed { }
-            } else {
-                forceMixed { putJsonArray("sourceIP") { add(JsonPrimitive("!$probe/32")) } }
-                forceMixed { put("network", "udp") }
-                forceMixed { put("port", "1-442,444-65535") }
+            routeRules += ruleObj({
+                putJsonArray("inboundTag") { add(JsonPrimitive("mixed-in")) }
+            }, outboundTag = if (finalIsBalancer) null else finalTag,
+                balancerTag = if (finalIsBalancer) finalTag else null)
+            if (probe != null) {
+                // Xray field conditions are conjunctive. Reject UDP and non-443 traffic separately.
+                for ((key, value) in listOf("network" to "udp", "port" to "1-442,444-65535")) {
+                    routeRules += ruleObj({
+                        putJsonArray("inboundTag") { add(JsonPrimitive(RouteProbeListener.TAG)) }
+                        put(key, value)
+                    }, outboundTag = "block", balancerTag = null)
+                }
             }
         }
         // hijack-dns 收窄范围：发往局域网路由器/私有 IP 的 53 查询不劫持，直接直连（在 port 53 劫持之前）。
@@ -1298,7 +1295,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                             if (absent.isNotEmpty()) {
                                 warn("XRAY_RULE_NEVER_MATCH", "$path.value", "未生成 Xray 入站 ${absent.joinToString()}，这些 INBOUND 值无法命中")
                             }
-                            ({ putJsonArray("inboundTag") { values.forEach { add(JsonPrimitive(it)) } } })
+                            ({ putJsonArray("inboundTag") { probe.userInboundTags(values).forEach { add(JsonPrimitive(it)) } } })
                         }
                     }
                     RuleType.GEOSITE -> {
@@ -1638,6 +1635,12 @@ object XrayConfigGenerator : EngineConfigGenerator {
             if (settings.lanShareEnabled && (settings.lanUsername.isBlank() || settings.lanPassword.isBlank())) {
                 err("LAN_NO_AUTH", "settings.lanShareEnabled", "局域网共享需要设置用户名和密码", "填写局域网用户名/密码，或关闭局域网共享")
             }
+            val proxySniffing = if (sniffingEnabled) buildJsonObject {
+                put("enabled", true)
+                put("destOverride", destOverride)
+                put("metadataOnly", false)
+                put("routeOnly", false)
+            } else null
             inbounds += buildJsonObject {
                 put("tag", "mixed-in")
                 put("protocol", "mixed")
@@ -1657,14 +1660,22 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     }
                     put("udp", true)
                 }
-                if (sniffingEnabled) putJsonObject("sniffing") {
-                    put("enabled", true)
-                    put("destOverride", destOverride)
-                    // metadataOnly=false：Xray 仍会读取 payload 嗅探 TLS/HTTP 后执行 override；
-                    // fakedns 元数据嗅探先命中，FakeDNS 记录缺失时也能靠内容嗅探还原域名。
-                    put("metadataOnly", false)
-                    put("routeOnly", false)
+                if (proxySniffing != null) put("sniffing", proxySniffing)
+            }
+            if (probe != null) inbounds += buildJsonObject {
+                put("tag", RouteProbeListener.TAG)
+                put("protocol", "http")
+                put("listen", "127.0.0.1")
+                put("port", probe.port)
+                putJsonObject("settings") {
+                    putJsonArray("accounts") {
+                        add(buildJsonObject {
+                            put("user", probe.username)
+                            put("pass", probe.password)
+                        })
+                    }
                 }
+                if (proxySniffing != null) put("sniffing", proxySniffing)
             }
         }
 

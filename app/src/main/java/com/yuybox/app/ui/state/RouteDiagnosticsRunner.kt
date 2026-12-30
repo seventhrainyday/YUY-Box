@@ -124,7 +124,7 @@ internal suspend fun MainViewModel.testRoutes(
         settings = settings.resolvedIpv6(ipv6),
         platform = host.platform.copy(
             ipv6Available = ipv6, lanDnsServers = ConnectionManager.lanDnsServers(app),
-            routeProbeSource = activeProxy?.routeProbeSource?.takeIf { selfCheck },
+            routeProbe = activeProxy?.routeProbe?.takeIf { selfCheck },
         ),
         packageUidMap = host.packageUids,
     )

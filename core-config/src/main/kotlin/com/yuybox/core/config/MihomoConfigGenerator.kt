@@ -134,6 +134,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
 
         val isDirect = settings.routeMode == RouteMode.DIRECT
         val isRule = settings.routeMode == RouteMode.RULE
+        val probe = request.routeProbeListener { errors += it }
         val fakeIpActive = settings.dns.fakeIp
         warn("BUILTIN_SAFETY_RULE_PRIORITY", "rules", "假 IP 拒绝与 LAN 名称保护先于用户规则；规则模式 FakeIP 开启时还会优先拒绝 DoT 853，TUN DNS 劫持覆盖 53")
         val selectedId = request.selectedProfileId?.trim().orEmpty()
@@ -925,11 +926,10 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         if (settings.ipv6Mode == Ipv6Mode.DISABLED) ruleLines += "IP-CIDR6,::/0,REJECT,no-resolve"
         // An explicit local proxy client must not fall through to user DIRECT/bypass rules.
         if (settings.localMixedEnabled && !isDirect && finalTag.isNotBlank()) {
-            val probe = request.platform.routeProbeSource?.takeIf { isRule }
             ruleLines += if (probe == null) {
                 "IN-TYPE,HTTP/HTTPS/SOCKS,$finalTag"
             } else {
-                val diagnostic = "AND,((SRC-IP-CIDR,$probe/32),(NETWORK,tcp),(DST-PORT,443))"
+                val diagnostic = "AND,((IN-NAME,${RouteProbeListener.TAG}),(NETWORK,tcp),(DST-PORT,443))"
                 "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,(($diagnostic)))),$finalTag"
             }
         }
@@ -1412,6 +1412,15 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 root["allow-lan"] = false
                 root["bind-address"] = "127.0.0.1"
             }
+        }
+        if (probe != null) {
+            root["listeners"] = listOf(linkedMapOf(
+                "name" to RouteProbeListener.TAG,
+                "type" to "http",
+                "listen" to "127.0.0.1",
+                "port" to probe.port,
+                "users" to listOf(linkedMapOf("username" to probe.username, "password" to probe.password)),
+            ))
         }
         if (dnsMap != null) root["dns"] = dnsMap
         root["proxies"] = proxies

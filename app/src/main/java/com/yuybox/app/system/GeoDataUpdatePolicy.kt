@@ -1,6 +1,7 @@
 package com.yuybox.app.system
 
 import com.yuybox.app.sub.LocalProxyEndpoint
+import com.yuybox.core.config.RouteProbeListener
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.RouteMode
 
@@ -9,7 +10,7 @@ internal sealed interface GeoDataProxyRoute {
     data object Disconnected : GeoDataProxyRoute
     class Ready(
         val endpoint: LocalProxyEndpoint,
-        val routeProbeSource: String? = null,
+        val routeProbe: RouteProbeListener? = null,
         val finalTag: String = "",
     ) : GeoDataProxyRoute
     data class Unavailable(val reason: String, val issue: GeoDataIssue = GeoDataIssue.INBOUND) : GeoDataProxyRoute
@@ -18,7 +19,7 @@ internal sealed interface GeoDataProxyRoute {
 enum class GeoDataPath { SYSTEM, DIRECT, PROXY, SYSTEM_THEN_PROXY }
 
 internal object GeoDataUpdatePolicy {
-    fun proxy(settings: AppSettings, routeProbeSource: String? = null, finalTag: String = ""): GeoDataProxyRoute {
+    fun proxy(settings: AppSettings, routeProbe: RouteProbeListener? = null, finalTag: String = ""): GeoDataProxyRoute {
         if (settings.routeMode == RouteMode.DIRECT) {
             return GeoDataProxyRoute.Unavailable("当前是直连模式，请切换规则或全局代理模式", GeoDataIssue.DIRECT_MODE)
         }
@@ -37,7 +38,7 @@ internal object GeoDataUpdatePolicy {
                 username = settings.lanUsername.takeIf { settings.lanShareEnabled },
                 password = settings.lanPassword.takeIf { settings.lanShareEnabled },
             ),
-            routeProbeSource = routeProbeSource,
+            routeProbe = routeProbe?.takeIf { settings.routeMode == RouteMode.RULE && it.port != settings.localSocksPort },
             finalTag = finalTag,
         )
     }

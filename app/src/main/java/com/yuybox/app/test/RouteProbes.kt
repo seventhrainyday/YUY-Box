@@ -63,13 +63,16 @@ internal object RouteProbes {
             ServiceState.appliedConfigHash.value == expectedConfigHash && ServiceState.groups.value == groups
         // The simulator and its Geo readers may have per-batch caches. Call it serially, before I/O.
         val predictions = targets.associateWith { expected(it.host) }
+        val address = RouteProbeSource.newAddress()
+        val listener = checkNotNull(route.routeProbe)
+        val endpoint = LocalProxyEndpoint(port = listener.port, username = listener.username, password = listener.password)
         val results = targets.map { sample ->
             async {
                 slots.withPermit {
                     if (!current()) return@withPermit changed(sample)
                     val prediction = predictions[sample]
                     val liveTag = resolveTag(engine, route, prediction)
-                    probe(engine, route, sample, prediction, liveTag, ::current)
+                    probe(engine, endpoint, address, sample, prediction, liveTag, ::current)
                 }
             }
         }.awaitAll()
@@ -83,7 +86,7 @@ internal object RouteProbes {
         ServiceState.engine.value != engine -> "当前内核与检查配置不同，请重连"
         ServiceState.routeMode.value != RouteMode.RULE -> "请切换到规则模式并重连后拨测"
         route !is GeoDataProxyRoute.Ready -> "请在设置中开启本地 SOCKS/HTTP 入站并重连后拨测"
-        route.routeProbeSource?.let(RouteProbeSource::valid) != true -> "当前连接没有分流拨测通道，请重新连接"
+        route.routeProbe == null || route.routeProbe.port == route.endpoint.port -> "当前连接没有分流拨测通道，请重新连接"
         expectedConfigHash.isNullOrBlank() || ServiceState.appliedConfigHash.value != expectedConfigHash ->
             "当前配置与运行中的连接不一致，未发送拨测请求，请先重连"
         else -> null
@@ -106,7 +109,8 @@ internal object RouteProbes {
 
     private suspend fun probe(
         engine: KernelEngine,
-        route: GeoDataProxyRoute.Ready,
+        endpoint: LocalProxyEndpoint,
+        address: String,
         sample: RouteProbeSample,
         prediction: RouteProbeExpected?,
         liveTag: String?,
@@ -114,8 +118,8 @@ internal object RouteProbes {
     ): RouteProbeResult = coroutineScope {
         val baseline = ServiceState.logs.value.lastOrNull()?.id ?: 0L
         val active = ServiceState.connections.value.keys.toSet()
-        val socket = ProbeLoopbackSockets(checkNotNull(route.routeProbeSource), current)
-        val call = socket.call(route.endpoint, sample)
+        val socket = ProbeLoopbackSockets(address, current)
+        val call = socket.call(endpoint, sample)
         val response = async(Dispatchers.IO) {
             try {
                 call.execute().use { reply ->
@@ -180,7 +184,7 @@ internal object RouteProbes {
     }
 }
 
-/** The only socket opened is to the authenticated (when configured) in-process HTTP proxy. */
+/** Use only the authenticated loopback HTTP listener committed for this session. */
 internal class ProbeLoopbackSockets(private val address: String, private val current: () -> Boolean) : SocketFactory() {
     init { require(RouteProbeSource.valid(address)) }
 
@@ -191,6 +195,7 @@ internal class ProbeLoopbackSockets(private val address: String, private val cur
 
     fun call(endpoint: LocalProxyEndpoint, sample: RouteProbeSample): Call {
         require(endpoint.host == "127.0.0.1" && endpoint.port in 1..65535)
+        require(!endpoint.username.isNullOrBlank() && !endpoint.password.isNullOrBlank())
         val client = SubscriptionHttpClients.viaProxy(endpoint).newBuilder()
             .socketFactory(this)
             .followRedirects(false)

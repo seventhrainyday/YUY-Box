@@ -41,12 +41,17 @@ class GeoDataUpdatePolicyTest {
         assertFalse(authed.toString().contains(settings.lanUsername))
     }
 
-    @Test fun diagnosticsOnlyReceiveTheSourceAndDefaultOfTheCommittedConnection() {
-        val source = com.yuybox.core.config.RouteProbeSource.newAddress()
+    @Test fun diagnosticsUseOnlyThePrivateListenerOfTheCommittedRuleSession() {
+        val source = com.yuybox.core.config.RouteProbeListener(20001, "b".repeat(64))
         val ready = GeoDataUpdatePolicy.proxy(enabled, source, "p_default") as GeoDataProxyRoute.Ready
-        assertEquals(source, ready.routeProbeSource)
+        assertEquals(source, ready.routeProbe)
         assertEquals("p_default", ready.finalTag)
-        assertEquals(null, (GeoDataUpdatePolicy.proxy(enabled) as GeoDataProxyRoute.Ready).routeProbeSource)
+        assertEquals(null, ready.endpoint.password)
+        assertFalse(ready.toString().contains(source.password))
+        for (other in listOf(enabled.copy(routeMode = RouteMode.GLOBAL), enabled.copy(localSocksPort = source.port))) {
+            assertEquals(null, (GeoDataUpdatePolicy.proxy(other, source) as GeoDataProxyRoute.Ready).routeProbe)
+        }
+        assertEquals(null, (GeoDataUpdatePolicy.proxy(enabled) as GeoDataProxyRoute.Ready).routeProbe)
         assertTrue(GeoDataUpdatePolicy.proxy(AppSettings(), source, "p_default") is GeoDataProxyRoute.Unavailable)
     }
 }

@@ -473,7 +473,10 @@ private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: Settings
                 Spacer(Modifier.height(8.dp))
                 SwitchRow(
                     title = tr("本地 SOCKS/HTTP 混合入站", "Local SOCKS/HTTP mixed inbound"),
-                    subtitle = tr("默认关闭；开启后其他本机应用可经此入站绕过分应用 VPN 限制", "Off by default. Enabling lets other local apps bypass per-app VPN restrictions through this inbound."),
+                    subtitle = tr(
+                        "默认关闭。开启后其他本机应用可经此入站绕过分应用 VPN 限制。规则模式还会开启独立认证的本机拨测端口。",
+                        "Off by default. Local apps can bypass per-app VPN restrictions through this inbound. Rule mode also opens an authenticated loopback port for diagnostics.",
+                    ),
                     checked = ui.settings.localMixedEnabled,
                     onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(localMixedEnabled = checked, localMixedMigrationNotice = false) } },
                 )

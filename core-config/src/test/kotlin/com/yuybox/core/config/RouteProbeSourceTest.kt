@@ -7,6 +7,7 @@ import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RuleType
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -14,57 +15,110 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RouteProbeSourceTest {
-    private val source = "127.1.2.3"
+    private val probe = RouteProbeListener(2081, "0123456789abcdef".repeat(4))
+    private val node = EngineFixtures.profile("node", Protocols.VLESS, fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID))
+    private val base = EngineFixtures.request(listOf(node), rules = listOf(
+        EngineFixtures.rule("deny", RuleType.DOMAIN, "unit.example", OutboundRefs.BLOCK),
+        EngineFixtures.rule("mixed", RuleType.INBOUND, "mixed-in", OutboundRefs.DIRECT),
+    ))
 
-    @Test fun platformRejectsWildcardsDefaultLoopbackAndMalformedLiterals() {
+    @Test fun sourceIdentifiesConnectionsOnlyAndPrivateListenerValidatesItsOwnCredentials() {
         for (invalid in listOf("127.0.0.1", "127.0.1.5", "::1", "0.0.0.0/0", "192.0.2.1", "127.1.2.256", "127.01.2.3", "127.1.2.3,any")) {
-            assertThrows(IllegalArgumentException::class.java) { ConfigPlatform(routeProbeSource = invalid) }
+            assertFalse(RouteProbeSource.valid(invalid))
         }
         repeat(20) { assertTrue(RouteProbeSource.valid(RouteProbeSource.newAddress())) }
+        for (invalid in listOf("", "a".repeat(63), "a".repeat(65), "A".repeat(64), "z".repeat(64), "a".repeat(63) + "\n")) {
+            assertThrows(IllegalArgumentException::class.java) { RouteProbeListener(probe.port, invalid) }
+        }
+        for (invalid in listOf(0, 65536)) {
+            assertThrows(IllegalArgumentException::class.java) { RouteProbeListener(invalid, probe.password) }
+        }
+        assertFalse(probe.password in ConfigPlatform(routeProbe = probe).toString())
     }
 
-    @Test fun onlyDiagnosticHttpsCanReachUserRulesFromTheExistingMixedListener() {
-        val node = EngineFixtures.profile("node", Protocols.VLESS, fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID))
-        val rule = EngineFixtures.rule("deny", RuleType.DOMAIN, "unit.example", OutboundRefs.BLOCK)
-        val base = EngineFixtures.request(listOf(node), rules = listOf(rule))
-        for (engine in KernelEngine.entries) for (mode in RouteMode.entries) for (enabled in listOf(false, true)) {
+    @Test fun rejectsConflictingMixedAndProbePortsWithoutExposingThePassword() {
+        val conflict = RouteProbeListener(base.settings.localSocksPort, probe.password)
+        val request = base.copy(platform = base.platform.copy(routeProbe = conflict))
+        for (engine in KernelEngine.entries) {
+            val result = EngineConfigs.generate(request, engine) as EngineConfigResult.Failure
+            assertTrue(result.errors.any { it.path == "platform.routeProbe.port" })
+            assertFalse(probe.password in result.toString())
+        }
+    }
+
+    @Test fun onlyAnAuthenticatedLoopbackListenerCanReachUserRulesAndOnlyForHttps() {
+        for (engine in KernelEngine.entries) for (mode in RouteMode.entries) for (shared in listOf(null, false, true)) {
             val request = base.copy(
-                platform = base.platform.copy(routeProbeSource = source),
-                settings = base.settings.copy(localMixedEnabled = enabled, routeMode = mode),
+                platform = base.platform.copy(routeProbe = probe),
+                settings = base.settings.copy(
+                    localMixedEnabled = shared != null, routeMode = mode, lanShareEnabled = shared == true,
+                    lanUsername = "lan-user", lanPassword = EngineFixtures.FAKE_PASSWORD,
+                ),
             )
             val result = EngineConfigs.generate(request, engine) as EngineConfigResult.Success
             val baseline = EngineConfigs.generate(request.copy(platform = base.platform), engine) as EngineConfigResult.Success
-            if (mode != RouteMode.RULE || !enabled) {
+            assertFalse(RouteProbeListener.TAG in baseline.content)
+            if (mode != RouteMode.RULE || shared == null) {
                 assertEquals(baseline.content, result.content)
                 continue
             }
             val text = result.content
-            assertTrue(text.indexOf("$source/32") in 0 until text.lastIndexOf("unit.example"))
+            assertEquals(shared, EngineFixtures.FAKE_PASSWORD in text)
+            assertTrue(probe.password in text)
+            assertFalse(probe.password in ConfigRedactor.redactJson(text))
             if (engine == KernelEngine.MIHOMO) {
-                val expected = "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,((AND,((SRC-IP-CIDR,$source/32),(NETWORK,tcp),(DST-PORT,443))))))," + result.finalTag
-                assertTrue(text.contains(expected))
-                assertEquals(baseline.content, text.replace(expected, "IN-TYPE,HTTP/HTTPS/SOCKS," + result.finalTag))
+                assertFalse("SRC-IP-CIDR" in text)
+                val expected = "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,((AND,((IN-NAME,route-probe),(NETWORK,tcp),(DST-PORT,443))))))," + result.finalTag
+                assertTrue(text.indexOf(expected) in 0 until text.indexOf("unit.example"))
+                assertTrue("IN-TYPE,HTTP/HTTPS/SOCKS,DIRECT" in text)
+                assertTrue("""
+                    listeners:
+                      - name: "route-probe"
+                        type: "http"
+                        listen: "127.0.0.1"
+                        port: 2081
+                        users:
+                          - username: "yuy-probe"
+                            password: "${probe.password}"
+                """.trimIndent() in text)
                 continue
             }
             val json = Json.parseToJsonElement(text).jsonObject
-            assertEquals(Json.parseToJsonElement(baseline.content).jsonObject["inbounds"], json["inbounds"])
-            if (engine == KernelEngine.SING_BOX) {
-                val guard = json.getValue("route").jsonObject.getValue("rules").jsonArray.first { "$source/32" in it.toString() }.jsonObject
-                assertEquals(result.finalTag, guard.getValue("outbound").jsonPrimitive.content)
-                assertEquals("and", guard.getValue("mode").jsonPrimitive.content)
-                val conditions = guard.getValue("rules").jsonArray
-                assertEquals("mixed-in", conditions[0].jsonObject.getValue("inbound").jsonPrimitive.content)
-                assertEquals(Json.parseToJsonElement("""{"source_ip_cidr":"$source/32","network":"tcp","port":443,"invert":true}"""), conditions[1])
+            val inbounds = json.getValue("inbounds").jsonArray
+            assertEquals(Json.parseToJsonElement(baseline.content).jsonObject["inbounds"], inbounds.dropLast(1))
+            val listener = inbounds.last().jsonObject
+            assertEquals("route-probe", listener.text("tag"))
+            assertEquals("127.0.0.1", listener.text("listen"))
+            val sing = engine == KernelEngine.SING_BOX
+            assertEquals("http", listener.text(if (sing) "type" else "protocol"))
+            assertEquals(probe.port.toString(), listener.text(if (sing) "listen_port" else "port"))
+            val auth = if (sing) listener.getValue("users") else listener.getValue("settings").jsonObject.getValue("accounts")
+            val user = auth.jsonArray.single().jsonObject
+            assertEquals(probe.username, user.text(if (sing) "username" else "user"))
+            assertEquals(probe.password, user.text(if (sing) "password" else "pass"))
+            val inbound = if (sing) "inbound" else "inboundTag"
+            val routes = json.getValue(if (sing) "route" else "routing").jsonObject.getValue("rules").jsonArray.map { it.jsonObject }
+            val force = routes.single { it[inbound] == Json.parseToJsonElement("""["mixed-in"]""") }
+            assertEquals(result.finalTag, force.text(if (sing) "outbound" else "outboundTag"))
+            assertEquals(if (sing) setOf("inbound", "action", "outbound") else setOf("type", "inboundTag", "outboundTag"), force.keys)
+            val userRule = routes.single { it[inbound] == Json.parseToJsonElement("""["mixed-in","route-probe"]""") }
+            assertEquals("direct", userRule.text(if (sing) "outbound" else "outboundTag"))
+            val guards = routes.takeWhile { "unit.example" !in it.toString() }
+            assertTrue(force in guards)
+            if (sing) {
+                val guard = guards.single { "route-probe" in it.toString() }
+                assertEquals("reject", guard.text("action"))
+                assertEquals("and", guard.text("mode"))
+                assertEquals(Json.parseToJsonElement("""[{"inbound":"route-probe"},{"network":"tcp","port":443,"invert":true}]"""), guard["rules"])
             } else {
-                val guards = json.getValue("routing").jsonObject.getValue("rules").jsonArray.map { it.jsonObject }.filter {
-                    it["inboundTag"]?.jsonArray?.singleOrNull()?.jsonPrimitive?.content == "mixed-in"
-                }
-                assertEquals(3, guards.size)
-                assertTrue(guards.all { it.getValue("outboundTag").jsonPrimitive.content == result.finalTag })
-                assertEquals("!$source/32", guards[0].getValue("sourceIP").jsonArray.single().jsonPrimitive.content)
-                assertEquals("udp", guards[1].getValue("network").jsonPrimitive.content)
-                assertEquals("1-442,444-65535", guards[2].getValue("port").jsonPrimitive.content)
+                val restrictions = guards.filter { it[inbound] == Json.parseToJsonElement("""["route-probe"]""") }
+                assertEquals(2, restrictions.size)
+                assertTrue(restrictions.all { it.text("outboundTag") == "block" })
+                assertEquals("udp", restrictions[0].text("network"))
+                assertEquals("1-442,444-65535", restrictions[1].text("port"))
             }
         }
     }
+
+    private fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
 }

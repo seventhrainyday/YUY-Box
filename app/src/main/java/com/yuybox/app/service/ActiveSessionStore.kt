@@ -3,6 +3,7 @@ package com.yuybox.app.service
 import com.yuybox.app.data.SecretCipher
 import com.yuybox.app.util.Hashes
 import com.yuybox.core.model.AppJson
+import com.yuybox.core.config.RouteProbeListener
 import java.io.File
 
 /** 读取 active 会话的结果：损坏/缺失必须显式失败，不提供静默回退。 */
@@ -24,8 +25,24 @@ class ActiveSessionStore internal constructor(
     constructor(dir: File, cipher: SecretCipher) : this(dir, cipher::encrypt, cipher::decrypt)
 
     // 前缀放在加密内容内部，避免 SecretCipher 将以 enc1: 开头的输入误判为已有密文。
-    private fun seal(config: String): String = encrypt(CONFIG_DOMAIN + config).also {
-        check(it.startsWith("enc1:")) { "Active configuration encryption failed" }
+    private fun seal(config: String, probe: RouteProbeListener? = null): String {
+        val header = if (probe == null) CONFIG_DOMAIN else {
+            require(probe.password in config) { "Missing probe credentials in configuration" }
+            PROBE_DOMAIN + probe.port + ":" + probe.password + ":"
+        }
+        return encrypt(header + config).also {
+            check(it.startsWith("enc1:")) { "Active configuration encryption failed" }
+        }
+    }
+
+    private fun unseal(stored: String): Pair<String, RouteProbeListener?> {
+        val plain = decrypt(stored)
+        if (plain.startsWith(CONFIG_DOMAIN)) return plain.removePrefix(CONFIG_DOMAIN) to null
+        check(plain.startsWith(PROBE_DOMAIN))
+        val parts = plain.removePrefix(PROBE_DOMAIN).split(':', limit = 3)
+        val probe = RouteProbeListener(parts[0].toInt(), parts[1])
+        check(probe.password in parts[2])
+        return parts[2] to probe
     }
 
     /** 升级时同时处理两种格式的旧文件及中断写入遗留的临时文件。 */
@@ -76,16 +93,14 @@ class ActiveSessionStore internal constructor(
                     "已拒绝启动，请重新选择节点并连接。",
             )
         }
-        val config = runCatching {
+        val (config, probe) = runCatching {
             val stored = configFile.readText()
             if (stored.startsWith("enc1:")) {
-                val plain = decrypt(stored)
-                check(plain.startsWith(CONFIG_DOMAIN))
-                plain.removePrefix(CONFIG_DOMAIN)
+                unseal(stored)
             } else {
                 // 可能先于启动迁移任务读取旧包；只在密文已原子替换后返回配置。
                 writeAtomic(configFile, seal(stored))
-                stored
+                stored to null
             }
         }.getOrElse { t ->
             return ActiveLoadResult.Unavailable(
@@ -112,12 +127,12 @@ class ActiveSessionStore internal constructor(
                 )
             }
         }
-        return ActiveLoadResult.Ready(meta, config)
+        return ActiveLoadResult.Ready(meta.copy(routeProbe = probe), config)
     }
 
     /** 先写配置再写 meta（meta 是提交点）；同时用于正常持久化与失败回滚。 */
     fun write(meta: ActiveMeta, config: String) = synchronized(diskLock) {
-        writeAtomic(configFile(meta), seal(config))
+        writeAtomic(configFile(meta), seal(config, meta.routeProbe))
         if (meta.generation > 0L) writeAtomic(generationFile(), meta.generation.toString())
         writeAtomic(metaFile(), AppJson.encodeToString(ActiveMeta.serializer(), meta))
     }
@@ -174,6 +189,7 @@ class ActiveSessionStore internal constructor(
     companion object {
         private val diskLock = Any()
         private const val CONFIG_DOMAIN = "yuybox-active:v1:"
+        private const val PROBE_DOMAIN = "yuybox-active:probe:v2:"
         const val GENERATION_FILE = "active.generation"
         private val seq = java.util.concurrent.atomic.AtomicLong(0L)
     }

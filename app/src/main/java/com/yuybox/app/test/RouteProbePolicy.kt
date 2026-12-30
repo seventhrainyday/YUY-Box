@@ -133,8 +133,7 @@ internal object RouteProbeEvidence {
         engine: KernelEngine, connections: Collection<ConnectionView>, previous: Set<String>, source: String, host: String,
     ): Set<String> {
         val inbound = when (engine) {
-            KernelEngine.SING_BOX -> "mixed-in"
-            KernelEngine.MIHOMO -> "DEFAULT-MIXED"
+            KernelEngine.SING_BOX, KernelEngine.MIHOMO -> "route-probe"
             KernelEngine.XRAY -> return emptySet() // Only the access file has per-socket evidence.
         }
         val match = connections.singleOrNull {
@@ -150,7 +149,7 @@ internal object RouteProbeEvidence {
         val target = "$host:443"
         return when (engine) {
             KernelEngine.XRAY -> lines.mapNotNull { line ->
-                val after = line.substringAfter("from $source accepted //$target [mixed-in ", "")
+                val after = line.substringAfter("from $source accepted //$target [route-probe ", "")
                 if (!after.startsWith("-> ") && !after.startsWith(">> ")) null
                 else after.drop(3).substringBefore(']', "").ifBlank { null }
             }.distinct().singleOrNull()?.let(::setOf).orEmpty()
@@ -162,10 +161,10 @@ internal object RouteProbeEvidence {
             }.distinct().singleOrNull()?.substringBefore('[')?.let(::setOf).orEmpty()
             KernelEngine.SING_BOX -> {
                 fun id(line: String) = singId.find(line)?.groupValues?.get(1)
-                val session = lines.filter { it.endsWith("inbound/mixed[mixed-in]: inbound connection from $source") }
+                val session = lines.filter { it.endsWith("inbound/http[route-probe]: inbound connection from $source") }
                     .mapNotNull(::id).distinct().singleOrNull() ?: return emptySet()
                 val related = lines.filter { id(it) == session }
-                val destinations = related.filter { "inbound/mixed[mixed-in]: " in it }
+                val destinations = related.filter { "inbound/http[route-probe]: " in it }
                     .mapNotNull { it.substringAfter(" inbound connection to ", "").ifBlank { null } }.distinct()
                 if (destinations.singleOrNull() != target) return emptySet()
                 val outbound = related.filter { " outbound/" in it && it.endsWith("]: outbound connection to $target") }

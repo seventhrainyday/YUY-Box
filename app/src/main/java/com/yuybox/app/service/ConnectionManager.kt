@@ -21,7 +21,8 @@ import com.yuybox.core.config.EngineConfigResult
 import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.config.LogRedactor
-import com.yuybox.core.config.RouteProbeSource
+import com.yuybox.core.config.RouteProbeListener
+import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.core.config.resolvedIpv6
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
@@ -41,8 +42,6 @@ import java.net.Inet6Address
  */
 object ConnectionManager {
     private val serviceDispatchSequence = java.util.concurrent.atomic.AtomicLong(0L)
-    // Stable while building/comparing configs in this process. On restart the committed meta wins.
-    private val probeSource by lazy { RouteProbeSource.newAddress() }
     fun lanDnsServers(context: Context): List<String> = LanDnsNetworkPolicy.read(context)
 
     /**
@@ -80,7 +79,7 @@ object ConnectionManager {
             val configuredIpv6Mode: String? = null,
             val effectiveIpv6Mode: String? = null,
             val appRouteUids: Map<String, Int> = emptyMap(),
-            val routeProbeSource: String? = null,
+            val routeProbe: RouteProbeListener? = null,
         ) : BuildOutcome
 
         data class Failure(val errors: List<ConfigMessage>) : BuildOutcome
@@ -266,6 +265,15 @@ object ConnectionManager {
             cached = app.ruleSetUpdater::cachedTags,
         )
         val host = AppRouteHost.read(app, rules, effectiveSettings, excludeSelf = engine != KernelEngine.SING_BOX)
+        val probe = try {
+            val active = (ServiceState.geoProxyRoute() as? GeoDataProxyRoute.Ready)
+                ?.takeIf { ServiceState.engine.value == engine }
+            sessionProbe(settings, active?.routeProbe)
+        } catch (_: Exception) {
+            return@withContext BuildOutcome.Failure(listOf(ConfigMessage(
+                "PROBE_INBOUND_UNAVAILABLE", "platform.routeProbe", "无法准备本地分流拨测通道，请检查回环网络和端口后重试",
+            )))
+        }
         val request = baseRequest.copy(
             availableRuleSets = availableSrs,
             geoDataAvailable = engine != KernelEngine.SING_BOX && runCatching {
@@ -274,7 +282,7 @@ object ConnectionManager {
             platform = host.platform.copy(
                 ipv6Available = ipv6Available,
                 lanDnsServers = lanDnsServers(app),
-                routeProbeSource = if (settings.localMixedEnabled && settings.routeMode == com.yuybox.core.model.RouteMode.RULE) probeSource else null,
+                routeProbe = probe,
             ),
             packageUidMap = host.packageUids,
         )
@@ -345,7 +353,7 @@ object ConnectionManager {
                     configuredIpv6Mode = settings.ipv6Mode.name,
                     effectiveIpv6Mode = effectiveSettings.ipv6Mode.name,
                     appRouteUids = if (settings.routeMode == com.yuybox.core.model.RouteMode.RULE) request.packageUidMap else emptyMap(),
-                    routeProbeSource = request.platform.routeProbeSource,
+                    routeProbe = request.platform.routeProbe,
                 )
             }
         }
@@ -372,7 +380,7 @@ object ConnectionManager {
             configuredIpv6Mode = outcome.configuredIpv6Mode,
             effectiveIpv6Mode = outcome.effectiveIpv6Mode,
             appRouteUids = outcome.appRouteUids,
-            routeProbeSource = outcome.routeProbeSource,
+            routeProbe = outcome.routeProbe,
         )
         PersistentLog.append(
             "INFO",

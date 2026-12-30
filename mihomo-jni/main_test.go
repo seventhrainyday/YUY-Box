@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/listener"
+	"github.com/metacubex/mihomo/listener/inbound"
 	"github.com/metacubex/mihomo/tunnel"
 )
 
@@ -242,5 +243,46 @@ func TestWaitConfiguredProxyPortsListeningDetectsMissingListener(t *testing.T) {
 	}
 	if err := waitConfiguredProxyPortsListening(config, time.Second); err != nil {
 		t.Fatalf("listening port should pass post-start check: %v", err)
+	}
+}
+
+func TestAppRoutePrivateListenerRequiresAuthAndActualBind(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	makeListener := func(host string, users inbound.AuthUsers) *inbound.HTTP {
+		t.Helper()
+		p, err := inbound.NewHTTP(&inbound.HTTPOption{
+			BaseOption: inbound.BaseOption{NameStr: "route-probe", Listen: host, Port: strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)},
+			Users:      users,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	users := inbound.AuthUsers{{Username: "yuy-probe", Password: strings.Repeat("a", 64)}}
+	if validateProbeListener(nil) != nil || validateProbeListener(makeListener("127.0.0.1", nil)) == nil ||
+		validateProbeListener(makeListener("0.0.0.0", users)) == nil {
+		t.Fatal("private probe policy accepted an unsafe listener or rejected disabled probes")
+	}
+	probe := makeListener("127.0.0.1", users)
+	if err := validateProbeListener(probe); err != nil {
+		t.Fatal(err)
+	}
+	if err := probe.Listen(tunnel.Tunnel); err == nil || verifyProbeBinding(probe) == nil {
+		t.Fatal("accepted an occupied probe port")
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := probe.Listen(tunnel.Tunnel); err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if err := verifyProbeBinding(probe); err != nil {
+		t.Fatal(err)
 	}
 }

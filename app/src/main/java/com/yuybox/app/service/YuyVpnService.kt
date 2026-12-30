@@ -2017,7 +2017,7 @@ class YuyVpnService : VpnService(), EngineHost {
     private fun commitSessionSettings(settings: AppSettings) {
         ServiceState.committedAppUids = currentMeta.appRouteUids
         ServiceState.committedGeoProxy = com.yuybox.app.system.GeoDataUpdatePolicy.proxy(
-            settings, currentMeta.routeProbeSource, currentMeta.finalTag,
+            settings, currentMeta.routeProbe, currentMeta.finalTag,
         )
         ServiceState.routeMode.value = settings.routeMode
         ServiceState.bypassCn.value = settings.bypassCn
