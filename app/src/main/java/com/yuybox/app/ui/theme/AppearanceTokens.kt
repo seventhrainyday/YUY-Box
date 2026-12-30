@@ -78,9 +78,9 @@ internal fun contrastRatio(foreground: Color, background: Color): Float {
 /** Preserve the semantic cue but darken/lighten it against the chrome before drawing the status dot. */
 internal fun connectionDotColor(dark: Boolean, starting: Boolean): Color = when {
     starting && dark -> Color(0xFFFFDA7D)
-    starting -> Color(0xFF805500)
+    starting -> Color(0xFF603B00)
     dark -> Color(0xFF8BEDAC)
-    else -> Color(0xFF146438)
+    else -> Color(0xFF0A4D29)
 }
 
 private data class PaletteColors(
