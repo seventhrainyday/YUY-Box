@@ -58,7 +58,7 @@ class AppRouteVpnTest {
         }
         val marker = "[app-route] engine=${engine.wire} package=$pkg uid=$uid rule="
         fun log() = ServiceState.logs.value.firstOrNull { line ->
-            line.id > before && marker in line.message && " outbound=" in line.message
+            line.id > before && marker in line.message && " outbound=" in line.message && " status=dial_failed" !in line.message
         }?.message
         await("$engine $scenario $pkg peer=$expected, waiting for route decision") { log() != null }
         val line = checkNotNull(log()).substringAfter("[app-route] ")

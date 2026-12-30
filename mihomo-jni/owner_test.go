@@ -3,7 +3,10 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"github.com/metacubex/mihomo/component/dialer"
 	"io"
 	"net"
 	"net/netip"
@@ -215,7 +218,10 @@ func TestAppRouteCMFA(t *testing.T) {
 			return tc.uid
 		}
 		observed := make(chan string, 2)
-		s.report = func(epoch uint64, uid int, rule, tag string) {
+		s.report = func(epoch uint64, uid int, rule, tag string, failure int) {
+			if failure != 0 {
+				t.Error("spurious dial failure")
+			}
 			observed <- fmt.Sprintf("[app-route] mihomo uid=%d rule=%s outbound=%s", uid, rule, tag)
 		}
 		currentRoute.Store(s)
@@ -328,7 +334,10 @@ func TestAppRouteUDP(t *testing.T) {
 			return tc.uid
 		}
 		observed := make(chan string, 1)
-		s.report = func(epoch uint64, uid int, rule, tag string) {
+		s.report = func(epoch uint64, uid int, rule, tag string, failure int) {
+			if failure != 0 {
+				t.Error("spurious dial failure")
+			}
 			observed <- fmt.Sprintf("[app-route] mihomo uid=%d rule=%s outbound=%s", uid, rule, tag)
 		}
 		currentRoute.Store(s)
@@ -387,6 +396,71 @@ func TestAppRouteRequiresExactUID(t *testing.T) {
 		session, err := makeRouteSession(cfg, true, 1)
 		if tc.valid && (err != nil || !session.required) || !tc.valid && err == nil {
 			t.Fatalf("unexpected result for %s: %v", tc.rule, err)
+		}
+	}
+}
+
+type failedRealityProxy struct {
+	M.Proxy
+	attempts chan M.NetWork
+}
+
+func (p failedRealityProxy) DialContext(context.Context, *M.Metadata, ...dialer.Option) (M.Conn, error) {
+	p.attempts <- M.TCP
+	return nil, errors.New("connect error: REALITY authentication failed")
+}
+
+func (p failedRealityProxy) ListenPacketContext(context.Context, *M.Metadata, ...dialer.Option) (M.PacketConn, error) {
+	p.attempts <- M.UDP
+	return nil, errors.New("REALITY authentication failed")
+}
+
+func TestAppRouteFailedRealityDial(t *testing.T) {
+	cfg, err := config.Parse([]byte("mode: rule\nfind-process-mode: always\nproxies:\n" +
+		"  - {name: p_selected, type: socks5, server: 127.0.0.1, port: 10080, udp: true}\n" +
+		"rules:\n  - UID,10123,p_selected\n  - MATCH,REJECT\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := makeRouteSession(cfg, true, 41)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := make(chan M.NetWork, 20)
+	cfg.Proxies["p_selected"] = failedRealityProxy{cfg.Proxies["p_selected"], attempts}
+	session.lookup = func(uint64, int, netip.AddrPort, netip.AddrPort) int { return 10123 }
+	reports := make(chan string, 20)
+	session.report = func(epoch uint64, uid int, rule, tag string, failure int) {
+		reports <- fmt.Sprintf("%d %d %s %s %d", epoch, uid, rule, tag, failure)
+	}
+	t.Cleanup(func() { currentRoute.Store(nil); tunnel.OnSuspend() })
+	currentRoute.Store(session)
+	tunnel.UpdateProxies(cfg.Proxies, cfg.Providers)
+	tunnel.UpdateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+	tunnel.SetFindProcessMode(cfg.General.FindProcessMode)
+	tunnel.OnRunning()
+	src, dst := netip.MustParseAddrPort("127.0.0.1:41234"), netip.MustParseAddrPort("127.0.0.2:443")
+	for _, network := range []M.NetWork{M.TCP, M.UDP} {
+		m := &M.Metadata{Type: M.TUN, NetWork: network, SrcIP: src.Addr(), SrcPort: src.Port(), DstIP: dst.Addr(), DstPort: dst.Port()}
+		done := make(chan struct{})
+		if network == M.TCP {
+			local, remote := net.Pipe()
+			defer local.Close()
+			go func() { defer close(done); tunnel.Tunnel.HandleTCPConn(remote, m) }()
+		} else {
+			m.RawDstAddr = net.UDPAddrFromAddrPort(dst)
+			tunnel.Tunnel.HandleUDPPacket(routePacket{net.UDPAddrFromAddrPort(src), done}, m)
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("authentication was retried")
+		}
+		if len(attempts) != 1 || <-attempts != network {
+			t.Fatalf("expected one %v dial", network)
+		}
+		if len(reports) != 1 || <-reports != "41 10123 UID[0] p_selected 2" {
+			t.Fatalf("missing or incorrect failure for %v", network)
 		}
 	}
 }

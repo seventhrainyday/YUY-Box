@@ -3,7 +3,7 @@ package main
 /*
 #include <stdlib.h>
 int lookupUid(long long epoch, int protocol, char *src, int sport, char *dst, int dport);
-void reportRoute(long long epoch, int uid, char *rule, char *outbound);
+void reportRoute(long long epoch, int uid, char *rule, char *outbound, int failure);
 */
 import "C"
 
@@ -31,7 +31,7 @@ type routeSession struct {
 	// on payload or outbound alone would conflate duplicates and inversions.
 	appRules map[M.Rule]string
 	lookup   func(uint64, int, netip.AddrPort, netip.AddrPort) int
-	report   func(uint64, int, string, string)
+	report   func(uint64, int, string, string, int)
 }
 
 var currentRoute atomic.Pointer[routeSession]
@@ -96,7 +96,7 @@ func findAndroidOwner(m *M.Metadata) (string, error) {
 		uid = s.lookup(s.epoch, protocol, src, dst)
 	}
 	if uid <= 0 || currentRoute.Load() != s {
-		s.report(s.epoch, -1, "OWNER_UNAVAILABLE", "REJECT")
+		s.report(s.epoch, -1, "OWNER_UNAVAILABLE", "REJECT", 0)
 		return "", process.ErrNotFound
 	}
 	// The CMFA resolver itself must populate Uid. Android PACKAGE rules are
@@ -105,7 +105,7 @@ func findAndroidOwner(m *M.Metadata) (string, error) {
 	return "", nil
 }
 
-func reportAndroidRoute(m *M.Metadata, rule M.Rule, outbound string) {
+func reportAndroidRoute(m *M.Metadata, rule M.Rule, outbound string, dialErr error) {
 	s := currentRoute.Load()
 	if s == nil || !s.required || m.OwnerSession != s.epoch {
 		return
@@ -122,7 +122,15 @@ func reportAndroidRoute(m *M.Metadata, rule M.Rule, outbound string) {
 	if outbound == "" {
 		name, outbound = name+":OUTBOUND_UNAVAILABLE", "REJECT"
 	}
-	s.report(s.epoch, int(m.Uid), name, outbound)
+	// Pass only fixed categories to Android, never a raw error containing endpoints.
+	failure := 0
+	if dialErr != nil {
+		failure = 1
+		if strings.HasSuffix(dialErr.Error(), "REALITY authentication failed") {
+			failure = 2
+		}
+	}
+	s.report(s.epoch, int(m.Uid), name, outbound, failure)
 }
 
 func lookupUid(epoch uint64, protocol int, src, dst netip.AddrPort) int {
@@ -132,9 +140,9 @@ func lookupUid(epoch uint64, protocol int, src, dst netip.AddrPort) int {
 	return int(C.lookupUid(C.longlong(epoch), C.int(protocol), local, C.int(src.Port()), remote, C.int(dst.Port())))
 }
 
-func reportRoute(epoch uint64, uid int, rule, outbound string) {
+func reportRoute(epoch uint64, uid int, rule, outbound string, failure int) {
 	name, tag := C.CString(rule), cError(outbound)
 	defer C.free(unsafe.Pointer(name))
 	defer C.free(unsafe.Pointer(tag))
-	C.reportRoute(C.longlong(epoch), C.int(uid), name, tag)
+	C.reportRoute(C.longlong(epoch), C.int(uid), name, tag, C.int(failure))
 }

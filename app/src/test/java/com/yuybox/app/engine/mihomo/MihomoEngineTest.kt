@@ -166,6 +166,22 @@ class MihomoEngineTest {
     }
 
     @Test
+    fun failedDialsReportSelectedRuleWithoutSuppressingImmediateRecovery() {
+        val host = FakeHost().apply { owner = SocketOwner(10123, packages = listOf("com.example.target")) }
+        val logs = mutableListOf<Pair<EngineLogLevel, String>>()
+        val routes = MihomoAppRoutes(host) { level, line -> logs += level to line }
+        routes.record(10123, "UID[2]", "p_exit", 2)
+        routes.record(10123, "UID[2]", "p_exit", 1)
+        routes.record(10123, "UID[2]", "p_exit")
+        val prefix = "[app-route] engine=mihomo package=com.example.target uid=10123 rule=UID[2] outbound=p_exit"
+        assertEquals(listOf(
+            EngineLogLevel.ERROR to "$prefix status=dial_failed reason=REALITY_AUTH",
+            EngineLogLevel.ERROR to "$prefix status=dial_failed reason=DIAL_ERROR",
+            EngineLogLevel.INFO to prefix,
+        ), logs)
+    }
+
+    @Test
     fun appRoutingForwardsTheOriginalSocketTupleAndOnlyReportsActualDecisions() {
         val host = FakeHost()
         val logs = mutableListOf<Pair<EngineLogLevel, String>>()

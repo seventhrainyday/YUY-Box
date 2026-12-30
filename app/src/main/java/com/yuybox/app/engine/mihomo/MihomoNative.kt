@@ -41,8 +41,8 @@ object MihomoNative {
 
     @Keep
     @JvmStatic
-    fun routeResult(epoch: Long, uid: Int, rule: String, outbound: String) {
-        RealMihomoNativeBridge.routes(epoch)?.record(uid, rule, outbound)
+    fun routeResult(epoch: Long, uid: Int, rule: String, outbound: String, failure: Int) {
+        RealMihomoNativeBridge.routes(epoch)?.record(uid, rule, outbound, failure)
     }
 
     @Keep
@@ -112,19 +112,24 @@ internal class MihomoAppRoutes(
         -1
     }
 
-    fun record(uid: Int, rule: String, outbound: String) {
-        val message = "[app-route] engine=mihomo package=${host.routePackage(uid)} uid=$uid rule=$rule outbound=$outbound"
-        recordOnce(message, rule)
+    fun record(uid: Int, rule: String, outbound: String, failure: Int = 0) {
+        val suffix = when (failure) {
+            0 -> ""
+            2 -> " status=dial_failed reason=REALITY_AUTH"
+            else -> " status=dial_failed reason=DIAL_ERROR"
+        }
+        val message = "[app-route] engine=mihomo package=${host.routePackage(uid)} uid=$uid rule=$rule outbound=$outbound$suffix"
+        recordOnce(message, failure != 0 || rule.endsWith("_UNAVAILABLE"))
     }
 
     @Synchronized
-    private fun recordOnce(message: String, rule: String) {
+    private fun recordOnce(message: String, failed: Boolean) {
         // Per-datagram lookup failures must not flood the engine's event queue.
         val now = System.nanoTime()
         recent[message]?.let { if (now - it < 1_000_000_000L) return }
         if (recent.size >= 128) recent.remove(recent.keys.first())
         recent[message] = now
-        val level = if (rule.endsWith("_UNAVAILABLE")) EngineLogLevel.ERROR else EngineLogLevel.INFO
+        val level = if (failed) EngineLogLevel.ERROR else EngineLogLevel.INFO
         log(level, message)
     }
 

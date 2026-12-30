@@ -188,6 +188,7 @@ log "mihomo source: $MIHOMO_TAG -> $ACTUAL_COMMIT"
 [ "$ACTUAL_COMMIT" = "$MIHOMO_V1_19_0_COMMIT" ] || die "Android owner patch requires pinned v1.19.0"
 git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/android-owner.patch"
 git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/reality-compat.patch"
+git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/dial-failure.patch"
 
 # --- 复制 wrapper 到 WORK，并把 mihomo 模块指向校验过的源码 ---
 BUILD_DIR="$WORK/wrapper"
