@@ -49,6 +49,7 @@ import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.RestorePreviewState
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.tr
+import com.yuybox.core.backup.BackupCrypto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -161,7 +162,7 @@ fun BackupScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mod
                     )
                 } else {
                     InfoBanner(
-                        tr("使用 PBKDF2-HMAC-SHA256（12 万次迭代）+ AES-256-GCM 加密；口令本身不写入文件，忘记口令将无法恢复。", "Encrypted with PBKDF2-HMAC-SHA256 (120k iterations) + AES-256-GCM. The passphrase is not stored; losing it means losing the backup."),
+                        tr("使用 PBKDF2-HMAC-SHA256（${BackupCrypto.DEFAULT_ITERATIONS} 次迭代）+ AES-256-GCM 加密；口令本身不写入文件，忘记口令将无法恢复。", "Encrypted with PBKDF2-HMAC-SHA256 (${BackupCrypto.DEFAULT_ITERATIONS} iterations) + AES-256-GCM. The passphrase is not stored; losing it means losing the backup."),
                         tone = BannerTone.INFO,
                     )
                 }

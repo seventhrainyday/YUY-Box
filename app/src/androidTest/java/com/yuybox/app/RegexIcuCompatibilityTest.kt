@@ -4,6 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.yuybox.app.logging.LogReplayDeduplicator
 import com.yuybox.app.logging.LogReplayPatterns
+import com.yuybox.app.logging.NetworkLogPatterns
 import com.yuybox.core.config.ConfigRedactor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -40,6 +41,13 @@ class RegexIcuCompatibilityTest {
             compileAndRecord("LogReplayPatterns", failures) { Regex(pattern, option) }
         }
         assertAllRegexFieldsUseCompiler(LogReplayPatterns::class.java, replayAttempts.size)
+
+        val networkAttempts = ArrayList<String>()
+        NetworkLogPatterns { pattern ->
+            networkAttempts += pattern
+            compileAndRecord("NetworkLogPatterns", failures) { Regex(pattern) }
+        }
+        assertAllRegexFieldsUseCompiler(NetworkLogPatterns::class.java, networkAttempts.size)
 
         // ConfigRedactorPatterns is internal to another Gradle module. Use its existing injection
         // constructor rather than exposing a testing API or duplicating sensitive patterns here.
@@ -99,7 +107,7 @@ class RegexIcuCompatibilityTest {
     }
 
     companion object {
-        // Kept for sources outside the two live logging holders. Not a whole-repo discovery test.
+        // Supplementary snapshot outside live holders; not a whole-repository discovery test.
         private val LEGACY_PATTERN_SNAPSHOT: List<Pair<String, String>> = listOf(
             "app/src/main/java/com/yuybox/app/engine/LocalMixedPostcheck.kt:76" to "(?m)^mixed-port\\s*:\\s*[\"']?(\\d+)[\"']?\\s*(?:#.*)?\$",
             "app/src/main/java/com/yuybox/app/engine/mihomo/LocalListenProbe.kt:135" to "\\s+",

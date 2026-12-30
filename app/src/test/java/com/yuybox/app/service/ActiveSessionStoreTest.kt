@@ -2,6 +2,8 @@ package com.yuybox.app.service
 
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.app.data.SecretCipher
+import com.yuybox.app.data.SecretCipherKeys
 import java.io.File
 import java.nio.file.Files
 import org.junit.After
@@ -10,11 +12,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-// JVM 无 Android Keystore，使用可逆替身验证存储层仅写入编码后的内容。
+// The production cipher runs with JVM AES-GCM; only the Android key provider is supplied here.
 internal fun testActiveStore(dir: File) = ActiveSessionStore(
     dir,
-    encrypt = { "enc1:" + java.util.Base64.getEncoder().encodeToString(it.toByteArray()) },
-    decrypt = { java.util.Base64.getDecoder().decode(it.removePrefix("enc1:")).decodeToString() },
+    SecretCipher(SecretCipherKeys(
+        readFallback = { null }, persistFallback = { error("unexpected fallback") },
+        loadOrCreateKeystore = { javax.crypto.spec.SecretKeySpec(ByteArray(32) { 7 }, "AES") },
+        loadExistingKeystore = { null },
+    )),
 )
 
 /** active 会话落盘/读取：损坏或缺失必须显式失败（不静默回退），写回旧 meta/config 即完成磁盘回滚。 */
