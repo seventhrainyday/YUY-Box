@@ -81,6 +81,7 @@ object ConnectionManager {
             val effectiveIpv6Mode: String? = null,
             val appRouteUids: Map<String, Int> = emptyMap(),
             val routeProbe: RouteProbeListener? = null,
+            val network: SessionNetwork? = null,
         ) : BuildOutcome
 
         data class Failure(val errors: List<ConfigMessage>) : BuildOutcome
@@ -191,8 +192,8 @@ object ConnectionManager {
                 ),
             )
         }
-        val ipv6Available = hasGlobalIpv6(app)
-        val effectiveSettings = settings.resolvedIpv6(ipv6Available)
+        val network = SessionNetwork(hasGlobalIpv6(app), lanDnsServers(app))
+        val effectiveSettings = settings.resolvedIpv6(network.ipv6Available)
         val autoIpv6Warnings = if (settings.ipv6Mode == Ipv6Mode.AUTO) {
             listOf(
                 if (effectiveSettings.ipv6Mode == Ipv6Mode.ENABLED) {
@@ -275,18 +276,14 @@ object ConnectionManager {
                 "PROBE_INBOUND_UNAVAILABLE", "platform.routeProbe", "无法准备本地分流拨测通道，请检查回环网络和端口后重试",
             )))
         }
-        val request = baseRequest.copy(
+        val request = network.bind(baseRequest.copy(
             availableRuleSets = availableSrs,
             geoDataAvailable = engine != KernelEngine.SING_BOX && runCatching {
                 com.yuybox.app.system.GeoDataProvisioner.status(app.filesDir).state == com.yuybox.app.system.GeoDataState.READY
             }.getOrDefault(false),
-            platform = host.platform.copy(
-                ipv6Available = ipv6Available,
-                lanDnsServers = lanDnsServers(app),
-                routeProbe = probe,
-            ),
+            platform = host.platform,
             packageUidMap = host.packageUids,
-        )
+        ), probe)
         // 本进程已加载另一个内核原生库时不能在此加载新内核（会触发多 Go runtime 崩溃）；
         // 构建阶段只做生成校验，真正的内核初始化留给新进程的 service（切内核走进程重启）。
         val restartRequired = EngineRegistry.requiresProcessRestart(engine)
@@ -357,6 +354,7 @@ object ConnectionManager {
                     effectiveIpv6Mode = effectiveSettings.ipv6Mode.name,
                     appRouteUids = if (settings.routeMode == com.yuybox.core.model.RouteMode.RULE) request.packageUidMap else emptyMap(),
                     routeProbe = request.platform.routeProbe,
+                    network = network,
                 )
             }
         }
@@ -384,6 +382,7 @@ object ConnectionManager {
             effectiveIpv6Mode = outcome.effectiveIpv6Mode,
             appRouteUids = outcome.appRouteUids,
             routeProbe = outcome.routeProbe,
+            network = outcome.network,
         )
         PersistentLog.append(
             "INFO",

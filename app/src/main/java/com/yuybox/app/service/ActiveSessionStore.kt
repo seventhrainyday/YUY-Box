@@ -25,24 +25,37 @@ class ActiveSessionStore internal constructor(
     constructor(dir: File, cipher: SecretCipher) : this(dir, cipher::encrypt, cipher::decrypt)
 
     // 前缀放在加密内容内部，避免 SecretCipher 将以 enc1: 开头的输入误判为已有密文。
-    private fun seal(config: String, probe: RouteProbeListener? = null): String {
+    private fun seal(config: String, meta: ActiveMeta? = null): String {
+        val probe = meta?.routeProbe
         val header = if (probe == null) CONFIG_DOMAIN else {
             require(probe.password in config) { "Missing probe credentials in configuration" }
             PROBE_DOMAIN + probe.port + ":" + probe.password + ":"
         }
-        return encrypt(header + config).also {
+        val networkHeader = meta?.network?.let { network ->
+            NETWORK_DOMAIN + meta.generation + ":" + AppJson.encodeToString(SessionNetwork.serializer(), network) + "\n"
+        }.orEmpty()
+        return encrypt(networkHeader + header + config).also {
             check(it.startsWith("enc1:")) { "Active configuration encryption failed" }
         }
     }
 
-    private fun unseal(stored: String): Pair<String, RouteProbeListener?> {
+    private fun unseal(stored: String, meta: ActiveMeta): ActiveLoadResult.Ready {
         val plain = decrypt(stored)
-        if (plain.startsWith(CONFIG_DOMAIN)) return plain.removePrefix(CONFIG_DOMAIN) to null
-        check(plain.startsWith(PROBE_DOMAIN))
-        val parts = plain.removePrefix(PROBE_DOMAIN).split(':', limit = 3)
+        // v1/v2 configurations can still start. They have no trusted network snapshot for a probe.
+        val network = if (plain.startsWith(NETWORK_DOMAIN)) {
+            val header = plain.substringBefore('\n').removePrefix(NETWORK_DOMAIN)
+            check(header.substringBefore(':').toLong() == meta.generation)
+            AppJson.decodeFromString(SessionNetwork.serializer(), header.substringAfter(':'))
+        } else null
+        val payload = if (network == null) plain else plain.substringAfter('\n')
+        if (payload.startsWith(CONFIG_DOMAIN)) {
+            return ActiveLoadResult.Ready(meta.copy(network = network), payload.removePrefix(CONFIG_DOMAIN))
+        }
+        check(payload.startsWith(PROBE_DOMAIN))
+        val parts = payload.removePrefix(PROBE_DOMAIN).split(':', limit = 3)
         val probe = RouteProbeListener(parts[0].toInt(), parts[1])
         check(probe.password in parts[2])
-        return parts[2] to probe
+        return ActiveLoadResult.Ready(meta.copy(network = network, routeProbe = probe), parts[2])
     }
 
     /** 升级时同时处理两种格式的旧文件及中断写入遗留的临时文件。 */
@@ -93,20 +106,21 @@ class ActiveSessionStore internal constructor(
                     "已拒绝启动，请重新选择节点并连接。",
             )
         }
-        val (config, probe) = runCatching {
+        val ready = runCatching {
             val stored = configFile.readText()
             if (stored.startsWith("enc1:")) {
-                unseal(stored)
+                unseal(stored, meta)
             } else {
                 // 可能先于启动迁移任务读取旧包；只在密文已原子替换后返回配置。
                 writeAtomic(configFile, seal(stored))
-                stored to null
+                ActiveLoadResult.Ready(meta, stored)
             }
         }.getOrElse { t ->
             return ActiveLoadResult.Unavailable(
                 "无法读取当前内核配置 ${configFile.name}：${t.javaClass.simpleName}；已拒绝启动。",
             )
         }
+        val config = ready.config
         if (config.isBlank()) {
             return ActiveLoadResult.Unavailable(
                 "当前内核配置 ${configFile.name} 为空；已拒绝启动，请重新选择节点并连接。",
@@ -127,12 +141,12 @@ class ActiveSessionStore internal constructor(
                 )
             }
         }
-        return ActiveLoadResult.Ready(meta.copy(routeProbe = probe), config)
+        return ready
     }
 
     /** 先写配置再写 meta（meta 是提交点）；同时用于正常持久化与失败回滚。 */
     fun write(meta: ActiveMeta, config: String) = synchronized(diskLock) {
-        writeAtomic(configFile(meta), seal(config, meta.routeProbe))
+        writeAtomic(configFile(meta), seal(config, meta))
         if (meta.generation > 0L) writeAtomic(generationFile(), meta.generation.toString())
         writeAtomic(metaFile(), AppJson.encodeToString(ActiveMeta.serializer(), meta))
     }
@@ -190,6 +204,7 @@ class ActiveSessionStore internal constructor(
         private val diskLock = Any()
         private const val CONFIG_DOMAIN = "yuybox-active:v1:"
         private const val PROBE_DOMAIN = "yuybox-active:probe:v2:"
+        private const val NETWORK_DOMAIN = "yuybox-active:network:v3:"
         const val GENERATION_FILE = "active.generation"
         private val seq = java.util.concurrent.atomic.AtomicLong(0L)
     }

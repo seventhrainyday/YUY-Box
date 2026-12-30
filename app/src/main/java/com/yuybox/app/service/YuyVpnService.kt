@@ -2016,10 +2016,7 @@ class YuyVpnService : VpnService(), EngineHost {
 
     /** 25：会话成功提交后才同步当前生效的 routeMode/bypassCn（界面与运行一致，失败不提前改显示）。 */
     private fun commitSessionSettings(settings: AppSettings, fingerprint: ConfigFingerprint) {
-        ServiceState.committedAppUids = currentMeta.appRouteUids
-        ServiceState.committedGeoProxy = com.yuybox.app.system.GeoDataUpdatePolicy.proxy(
-            settings, currentMeta.routeProbe, currentMeta.finalTag,
-        )
+        ServiceState.commitRouting(settings, currentMeta)
         ServiceState.routeMode.value = settings.routeMode
         ServiceState.bypassCn.value = settings.bypassCn
         serviceLog(ServiceState.LEVEL_INFO, fingerprint.applied(ServiceState.appliedGeneration.value))
@@ -2562,15 +2559,7 @@ class YuyVpnService : VpnService(), EngineHost {
             return
         }
         // ACTION_START 幂等检查必须在 sessionMutex 锁内复查，避免并发 start/reload 竞态；hash 含 engine+format。
-        val fingerprint = ConfigFingerprint(
-            meta.engine,
-            meta.format,
-            config,
-            com.yuybox.app.engine.TunFingerprint.of(meta.engine, resolveSessionSettings(settings, meta)),
-            com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
-        )
-        val startHash = fingerprint.hash
-        if (startHash == currentConfigHash) {
+        if (currentConfigHash.isNotEmpty() && sessionFingerprint(config, settings, meta).hash == currentConfigHash) {
             val skipState = ReloadSkipState(
                 hashMatches = true,
                 status = ServiceState.status.value,
@@ -2583,6 +2572,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 23：同 hash 跳过仍然提交新 meta（节点名/分组名/标签），不能只记 debug 日志。
                 if (ReloadSkipPolicy.COMMIT_META_ON_SKIP) {
                     currentMeta = meta
+                    ServiceState.commitRouting(settings, meta)
                     SessionRollback.applyMetaToState(meta)
                 }
                 if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) ipv6AutoFollowPolicy.onReloadSucceeded()
@@ -2628,7 +2618,7 @@ class YuyVpnService : VpnService(), EngineHost {
         currentSettings = settings
         try {
             ensureSessionGeneration(token, "start-before-engine", source)
-            startEngine(config, settings, meta, source)
+            val fingerprint = startEngine(config, settings, meta, source)
             // 1.0.10 C2：VPN 模式引擎已起来但没建立 TUN，绝不能报 STARTED/已连接：
             // 置 FAILED+通知；守卫保持阻断（onEngineFailure 根据现有守卫/TUN 决定接管方式）。
             if (settings.serviceMode == ServiceMode.VPN && tunPfd == null) {
@@ -2647,9 +2637,9 @@ class YuyVpnService : VpnService(), EngineHost {
                 SessionGatePolicy.CommitDecision.DISCARD_SUPERSEDED ->
                     throw SessionSupersededException("start commit discarded: stale generation=$token current=${sessionGeneration.current()} (source=$source)")
             }
-            currentConfigHash = startHash
+            currentConfigHash = fingerprint.hash
             // 23：只有服务确认启动成功才回写 applied hash/generation（VM 只认这个值）。
-            ServiceState.appliedConfigHash.value = startHash
+            ServiceState.appliedConfigHash.value = fingerprint.hash
             ServiceState.appliedGeneration.value = token
             commitSessionSettings(settings, fingerprint)
             // 引擎启动成功后才提交会话元数据（engine/version/tags/profileName）。
@@ -2700,6 +2690,12 @@ class YuyVpnService : VpnService(), EngineHost {
         return resolved
     }
 
+    private fun sessionFingerprint(config: String, settings: AppSettings, meta: ActiveMeta) = ConfigFingerprint(
+        meta.engine, meta.format, config,
+        com.yuybox.app.engine.TunFingerprint.of(meta.engine, resolveSessionSettings(settings, meta)),
+        com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
+    )
+
     private fun logSessionSettings(settings: AppSettings, meta: ActiveMeta) {
         val configured = meta.configuredIpv6Mode?.let { runCatching { com.yuybox.core.model.Ipv6Mode.valueOf(it) }.getOrNull() }
             ?: settings.ipv6Mode
@@ -2729,7 +2725,7 @@ class YuyVpnService : VpnService(), EngineHost {
      * 冷启动恢复（系统重建服务/BootReceiver）也必须先 ensureInitialized：此前只依赖 UI/预览触发初始化，
      * 直接冷启动会报「内核尚未初始化」。
      */
-    private suspend fun startEngine(config: String, settings: AppSettings, meta: ActiveMeta, source: String) {
+    private suspend fun startEngine(config: String, settings: AppSettings, meta: ActiveMeta, source: String): ConfigFingerprint {
         val engineTrace = "service"
         val vpnMode = settings.serviceMode == ServiceMode.VPN
         // 关键：必须在停止旧引擎/创建新引擎之前就设置延迟关闭 TUN。
@@ -2787,6 +2783,9 @@ class YuyVpnService : VpnService(), EngineHost {
             EngineTrace.error(engineTrace, "engine init failed", "engine=${meta.engine.wire} error=${t.message ?: t.javaClass.name}")
             throw t
         }
+        // Provisioning can install or repair Geo files. Capture their identity after provisioning
+        // and before the engine reads them, never from a later self-check or pending active file.
+        val fingerprint = sessionFingerprint(config, settings, meta)
         EngineTrace.step(engineTrace, "create engine", "engine=${meta.engine.wire}")
         val engine = com.yuybox.app.engine.EngineStartup.createForStart(meta.engine, this)
         // 与 tunLock 同步：EngineScopedHost 的 openTun/closeTun/protectSocket 在同一把锁内
@@ -2830,6 +2829,7 @@ class YuyVpnService : VpnService(), EngineHost {
             deferTunCloseForFailure = false
             EngineTrace.step(engineTrace, "engine.start ok", "engine=${meta.engine.wire}")
             logSessionSettings(settings, meta)
+            return fingerprint
         } catch (t: Throwable) {
             EngineTrace.error(engineTrace, "engine.start failed", "engine=${meta.engine.wire} reason=${t.message ?: t.javaClass.name}")
             throw t
@@ -2898,13 +2898,7 @@ class YuyVpnService : VpnService(), EngineHost {
         val oldConfig = currentConfig
         val oldMeta = currentMeta
         val oldSettings = currentSettings
-        val fingerprint = ConfigFingerprint(
-            meta.engine,
-            meta.format,
-            newConfig,
-            com.yuybox.app.engine.TunFingerprint.of(meta.engine, resolveSessionSettings(settings, meta)),
-            com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
-        )
+        val fingerprint = sessionFingerprint(newConfig, settings, meta)
         val hash = fingerprint.hash
         // 同 hash 幂等：hash 含 TUN 参数指纹，per-app/allowBypass/MTU/IPv6 变化会改变 hash，
         // 不会被这里静默跳过；随后引擎指纹校验会明确拒绝并要求断开重连。
@@ -2922,6 +2916,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 // 23：同 hash 跳过仍提交新 meta（节点名/分组名/标签）；健康门控保证不会把守卫黑洞报成已连接。
                 if (ReloadSkipPolicy.COMMIT_META_ON_SKIP) {
                     currentMeta = meta
+                    ServiceState.commitRouting(settings, meta)
                     SessionRollback.applyMetaToState(meta)
                 }
                 if (source.contains(SOURCE_IPV6_AUTO_FOLLOW)) ipv6AutoFollowPolicy.onReloadSucceeded()
@@ -3094,7 +3089,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 deferTunCloseForFailure = EngineSwitchGuardPolicy.deferTunCloseForEngineStart(keepDeferred)
                 stopEngineInternal(closeTun = false)
                 EngineSwitchPolicy.prepareEngineSwitch(logSeqGate)
-                startEngine(newConfig, settings, meta, source)
+                val started = startEngine(newConfig, settings, meta, source)
                 if (settings.serviceMode == ServiceMode.VPN && tunPfd == null) {
                     throw IllegalStateException("新引擎已启动但未建立 VPN TUN")
                 }
@@ -3113,11 +3108,11 @@ class YuyVpnService : VpnService(), EngineHost {
                 currentConfig = newConfig
                 currentMeta = meta
                 currentSettings = settings
-                currentConfigHash = hash
+                currentConfigHash = started.hash
                 // 23：服务确认 applied hash/generation；VM 只认这个回写值。
-                ServiceState.appliedConfigHash.value = hash
+                ServiceState.appliedConfigHash.value = started.hash
                 ServiceState.appliedGeneration.value = token
-                commitSessionSettings(settings, fingerprint)
+                commitSessionSettings(settings, started)
                 // 1.0.16 第二轮追加审计：reload/切内核路径同样先停守卫并确认 TUN 真消失（代理模式也不得留黑洞），
                 // 确认后才允许把状态报成 STARTED。
                 if (!stopGuardAfterSessionEstablished(token, settings, source, restore)) return

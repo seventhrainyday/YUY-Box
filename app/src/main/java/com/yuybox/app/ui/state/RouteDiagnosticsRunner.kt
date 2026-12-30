@@ -8,8 +8,8 @@ import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.ServiceState
+import com.yuybox.app.service.SessionNetwork
 import com.yuybox.app.service.YuyVpnService
-import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.app.system.GeoDataProvisioner
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.system.GeoDataTransaction
@@ -25,7 +25,6 @@ import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.FakeIpRangeGuard
 import com.yuybox.core.config.RoutingDiagnostics
 import com.yuybox.core.config.RoutingGeoMatcher
-import com.yuybox.core.config.resolvedIpv6
 import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteRule
@@ -67,6 +66,7 @@ internal suspend fun MainViewModel.testRoutes(
     // All live samples are domain names. Validate GeoIP ranges offline with a documentation address.
     val ips = if (selfCheck) listOf("192.0.2.1") else (ipInputs + answers.values.flatten()).distinct()
     val files = app.filesDir
+    val session = ServiceState.activeRouting()
     val generation = ServiceState.appliedGeneration.value
     val appliedHash = ServiceState.appliedConfigHash.value
     val activeEngine = ServiceState.engine.value
@@ -113,18 +113,14 @@ internal suspend fun MainViewModel.testRoutes(
     }
     val lookup = if (manualApp == null) rules else rules + RouteRule("test", RuleType.PACKAGE, manualApp)
     val host = AppRouteHost.read(app, lookup, settings, excludeSelf = false)
-    val ipv6 = ConnectionManager.hasGlobalIpv6(app)
-    val activeProxy = ServiceState.geoProxyRoute() as? GeoDataProxyRoute.Ready
     val request = base.copy(
         availableRuleSets = cached,
         geoDataAvailable = assets.geoStatus?.state == GeoDataState.READY && missingDat.isEmpty(),
-        settings = settings.resolvedIpv6(ipv6),
-        platform = host.platform.copy(
-            ipv6Available = ipv6, lanDnsServers = ConnectionManager.lanDnsServers(app),
-            routeProbe = activeProxy?.routeProbe?.takeIf { selfCheck },
-        ),
+        platform = host.platform,
         packageUidMap = host.packageUids,
-    )
+    ).forDiagnostics(session?.takeIf { selfCheck }) {
+        SessionNetwork(ConnectionManager.hasGlobalIpv6(app), ConnectionManager.lanDnsServers(app))
+    }
     val diagnostic = RoutingDiagnostics(request, matcher)
     // The native Mihomo and Xray TUNs exclude the host application itself.
     val self = app.applicationInfo.uid
@@ -158,7 +154,7 @@ internal suspend fun MainViewModel.testRoutes(
     }
     if (rules.any { it.enabled && it.type == RuleType.PACKAGE }) {
         val previous = when (ServiceState.status.value) {
-            ConnectionStatus.STARTED -> ServiceState.committedAppUids
+            ConnectionStatus.STARTED -> session?.appUids.orEmpty()
             ConnectionStatus.STOPPED -> previousBindings(File(files, YuyVpnService.ACTIVE_DIR))
             else -> emptyMap()
         }
@@ -183,12 +179,17 @@ internal suspend fun MainViewModel.testRoutes(
     // Recreate the service fingerprint without publishing, downloading or initializing a native engine.
     val probeRequest = if (useSrs) request else nativeRequest
     val blocked = when {
+        session != null && session.network == null -> FingerprintBlock.NO_NETWORK_SNAPSHOT
         fingerprint != ConfigDataFingerprint.of(files) -> FingerprintBlock.DATA_CHANGED
         checks.any { it.level == RouteProbeLevel.FAILED && it.fix == dataFix } -> FingerprintBlock.DATA_INVALID
         checks.any { it.level == RouteProbeLevel.FAILED && it.kind == CheckKind.APP } -> FingerprintBlock.APP_BINDING
         else -> null
     }
     val identity = RouteConfigIdentity.generate(probeRequest, engine, checkNotNull(fingerprint), blocked)
+    if (identity.blocked == FingerprintBlock.NO_NETWORK_SNAPSHOT) {
+        checks += RouteCheck(CheckKind.CONFIG, RouteProbeLevel.WARNING,
+            "旧连接缺少网络快照，请断开后重新连接再自检", RouteFix.CONNECT)
+    }
     val expectedHash = identity.hash
     val level = if (expectedHash == appliedHash) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN
     ServiceState.appendLogs(listOf(LogLine(System.currentTimeMillis(), level, ServiceState.levelName(level),
@@ -198,8 +199,8 @@ internal suspend fun MainViewModel.testRoutes(
     }
     fun ensureCurrent() {
         val now = ui.value
-        check(generation == ServiceState.appliedGeneration.value && appliedHash == ServiceState.appliedConfigHash.value &&
-            activeEngine == ServiceState.engine.value) { "连接已更改，请重新自检" }
+        check(session === ServiceState.activeRouting() && generation == ServiceState.appliedGeneration.value &&
+            appliedHash == ServiceState.appliedConfigHash.value && activeEngine == ServiceState.engine.value) { "连接已更改，请重新自检" }
         check(!now.locked && now.settingsLoaded && !now.settingsUnreadable && now.settings == settings &&
             now.routingSnapshot() == state.routingSnapshot() && !now.geodataBusy && !now.ruleSetsBusy &&
             now.geodataRevision == state.geodataRevision) { "配置或数据已更改，请重新自检" }

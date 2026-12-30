@@ -95,6 +95,7 @@ object SessionRollback {
     /** 回滚 ServiceState 的 engine/engineVersion/tags/profileName 到旧快照。 */
     fun restoreState(snapshot: SessionRollbackSnapshot) {
         snapshot.state.restore()
+        ServiceState.commitRouting(snapshot.settings, snapshot.meta)
         ServiceState.appliedConfigHash.value = snapshot.appliedConfigHash
         ServiceState.appliedGeneration.value = snapshot.appliedGeneration
     }

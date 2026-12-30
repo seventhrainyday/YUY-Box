@@ -3,6 +3,8 @@ package com.yuybox.app.service
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.system.GeoDataProxyRoute
+import com.yuybox.app.system.GeoDataUpdatePolicy
+import com.yuybox.core.model.AppSettings
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
@@ -147,11 +149,18 @@ object ServiceState {
     val serviceMode = MutableStateFlow(ServiceMode.VPN)
     /** 当前生效的路由模式/绕过大陆（供通知栏展示；由服务在读取设置时同步）。 */
     val routeMode = MutableStateFlow(RouteMode.RULE)
-    @Volatile internal var committedGeoProxy: GeoDataProxyRoute = GeoDataProxyRoute.Disconnected
-    // A pending reload can already have replaced active/meta.json. Only use confirmed UIDs while connected.
-    @Volatile internal var committedAppUids: Map<String, Int> = emptyMap()
-    internal fun geoProxyRoute(): GeoDataProxyRoute =
-        if (status.value == ConnectionStatus.STARTED) committedGeoProxy else GeoDataProxyRoute.Disconnected
+    // Publish the resolver snapshot, listener and UID bindings as one unit. Disk may already
+    // hold a pending reload and cannot establish which configuration the engine is running.
+    internal class RoutingSession(val network: SessionNetwork?, val proxy: GeoDataProxyRoute, val appUids: Map<String, Int>)
+    @Volatile internal var committedRouting: RoutingSession? = null
+
+    internal fun commitRouting(settings: AppSettings, meta: ActiveMeta) {
+        committedRouting = RoutingSession(meta.network,
+            GeoDataUpdatePolicy.proxy(settings, meta.routeProbe, meta.finalTag), meta.appRouteUids)
+    }
+
+    internal fun activeRouting(): RoutingSession? = if (status.value == ConnectionStatus.STARTED) committedRouting else null
+    internal fun geoProxyRoute(): GeoDataProxyRoute = activeRouting()?.proxy ?: GeoDataProxyRoute.Disconnected
 
     val bypassCn = MutableStateFlow(false)
     /** 当前运行内核（默认 sing-box）；由引擎层在启动/切换内核时写入，UI 与日志只读。 */
@@ -316,8 +325,7 @@ object ServiceState {
 
     /** 清空会话元数据（连接失败/停止后不留半状态；下一次成功启动再提交）。 */
     fun resetSessionMetadata() {
-        committedGeoProxy = GeoDataProxyRoute.Disconnected
-        committedAppUids = emptyMap()
+        committedRouting = null
         profileTags.value = emptyMap()
         tagProfiles.value = emptyMap()
         groupTags.value = emptyMap()

@@ -53,6 +53,21 @@ class ActiveSessionStoreConsistencyTest {
         assertEquals(config, loaded.config)
     }
 
+    @Test fun networkIsSealedAndBoundToTheSamePublicationEvenWhenConfigBytesMatch() {
+        val dns = "192.168.42.1"
+        val first = SessionNetwork(true, listOf(dns, "fd00::53"))
+        val second = SessionNetwork(false, emptyList())
+        store.writeCommitted(meta.copy(network = first), config, generation = 41)
+        val old = store.configFile(meta).readText()
+        assertTrue(dns !in old && dns !in store.metaFile().readText() && dns !in first.toString())
+        store.rewriteMeta { it.copy(profileName = "edited") }
+        assertEquals(first, (store.load() as ActiveLoadResult.Ready).meta.network)
+        store.writeCommitted(meta.copy(network = second), config, generation = 42)
+        assertEquals(second, (store.load() as ActiveLoadResult.Ready).meta.network)
+        store.configFile(meta).writeText(old)
+        assertTrue(store.load() is ActiveLoadResult.Unavailable)
+    }
+
     @Test
     fun configHashMismatchIsRejectedAsMixedOldAndNewFiles() {
         val committed = store.writeCommitted(meta, config, generation = 42L)

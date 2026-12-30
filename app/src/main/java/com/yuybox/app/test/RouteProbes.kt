@@ -87,7 +87,9 @@ internal object RouteProbes {
         ServiceState.routeMode.value != RouteMode.RULE -> "请切换到规则模式并重连后拨测"
         route !is GeoDataProxyRoute.Ready -> "请在设置中开启本地 SOCKS/HTTP 入站并重连后拨测"
         route.routeProbe == null || route.routeProbe.port == route.endpoint.port -> "当前连接没有分流拨测通道，请重新连接"
-        expectedConfigHash.isNullOrBlank() || ServiceState.appliedConfigHash.value != expectedConfigHash ->
+        expectedConfigHash.isNullOrBlank() -> "无法生成自检配置指纹，未发送拨测请求，请查看自检结果和日志"
+        ServiceState.appliedConfigHash.value.isBlank() -> "连接尚未确认生效，未发送拨测请求，请稍后重试"
+        ServiceState.appliedConfigHash.value != expectedConfigHash ->
             "当前配置与运行中的连接不一致，未发送拨测请求，请先重连"
         else -> null
     }

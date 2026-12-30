@@ -47,7 +47,12 @@ internal object RouteNodeChecks {
             ServiceState.engine.value == engine && !expectedConfigHash.isNullOrBlank() &&
             ServiceState.appliedConfigHash.value == expectedConfigHash && ServiceState.groups.value == live
         val results = if (!current()) {
-            listOf(RouteNodeCheck("", RouteProbeLevel.WARNING, "当前配置与运行中的连接不一致，未探测节点，请先重连"))
+            val reason = when {
+                expectedConfigHash.isNullOrBlank() -> "无法生成自检配置指纹，未探测节点，请查看自检结果和日志"
+                ServiceState.appliedConfigHash.value.isBlank() -> "连接尚未确认生效，未探测节点，请稍后重试"
+                else -> "当前配置与运行中的连接不一致，未探测节点，请先重连"
+            }
+            listOf(RouteNodeCheck("", RouteProbeLevel.WARNING, reason))
         } else {
             check(profiles, groups, rules, settings, tags.keys, selected, ::current) { profile, timeout ->
                 TcpTester.testDetailed(profile.server, profile.port, timeout)

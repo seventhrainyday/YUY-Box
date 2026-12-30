@@ -94,20 +94,20 @@ class RouteProbeTest {
     private fun withRunningEngine(block: suspend (KernelEngine) -> Unit) = runBlocking {
         val oldStatus = ServiceState.status.value
         val oldMode = ServiceState.routeMode.value
-        val oldProxy = ServiceState.committedGeoProxy
+        val oldProxy = ServiceState.committedRouting
         val oldHash = ServiceState.appliedConfigHash.value
         val oldEngine = ServiceState.engine.value
         try {
             ServiceState.status.value = ConnectionStatus.STARTED
             ServiceState.routeMode.value = RouteMode.RULE
             ServiceState.engine.value = KernelEngine.MIHOMO
-            ServiceState.committedGeoProxy = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), RouteProbeListener(20001, "a".repeat(64)))
+            ServiceState.committedRouting = ServiceState.RoutingSession(null, GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), RouteProbeListener(20001, "a".repeat(64))), emptyMap())
             ServiceState.appliedConfigHash.value = "live"
             block(KernelEngine.MIHOMO)
         } finally {
             ServiceState.status.value = oldStatus
             ServiceState.routeMode.value = oldMode
-            ServiceState.committedGeoProxy = oldProxy
+            ServiceState.committedRouting = oldProxy
             ServiceState.appliedConfigHash.value = oldHash
             ServiceState.engine.value = oldEngine
             ServiceState.clearLogs()
@@ -122,6 +122,10 @@ class RouteProbeTest {
             val node = RouteNodeChecks.run(emptyList(), emptyList(), emptyList(), AppSettings(defaultEngine = engine), hash).single()
             assertEquals(RouteProbeLevel.WARNING, node.level)
             assertTrue("未探测" in node.reason)
+            for (message in listOf(result.reason, node.reason)) {
+                assertEquals(hash.isNullOrBlank(), "无法生成自检配置指纹" in message)
+                assertEquals(!hash.isNullOrBlank(), "不一致" in message)
+            }
         }
         val changed = RouteProbes.run(engine, listOf(RouteProbeSample.EXIT), "live") {
             ServiceState.appliedConfigHash.value = "reloaded"
@@ -129,7 +133,7 @@ class RouteProbeTest {
         }.single()
         assertEquals(RouteProbeLevel.WARNING, changed.level)
         assertTrue("作废" in changed.reason)
-        ServiceState.committedGeoProxy = GeoDataProxyRoute.Unavailable("disabled")
+        ServiceState.committedRouting = ServiceState.RoutingSession(null, GeoDataProxyRoute.Unavailable("disabled"), emptyMap())
         val unavailable = RouteProbes.run(engine, listOf(RouteProbeSample.EXIT), "live") { error("unavailable") }.single()
         assertTrue(unavailable.needsInbound)
         assertEquals(RouteProbeLevel.WARNING, unavailable.level)
@@ -140,7 +144,7 @@ class RouteProbeTest {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
             listener.soTimeout = 5_000
             val probe = RouteProbeListener(listener.localPort, "a".repeat(64))
-            ServiceState.committedGeoProxy = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), probe)
+            ServiceState.committedRouting = ServiceState.RoutingSession(null, GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), probe), emptyMap())
             val addresses = mutableSetOf<String>()
             repeat(2) {
                 val accepted = FutureTask {

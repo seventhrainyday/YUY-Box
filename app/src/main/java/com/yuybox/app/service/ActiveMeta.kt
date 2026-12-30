@@ -54,6 +54,8 @@ data class ActiveMeta(
     val routeProbeSource: String? = null,
     /** Only the encrypted configuration envelope carries the listener across a process restart. */
     @Transient val routeProbe: RouteProbeListener? = null,
+    /** LAN resolvers are private. Keep the network snapshot in the same sealed envelope. */
+    @Transient val network: SessionNetwork? = null,
 ) {
     companion object {
         /** 旧安装只有 meta.json 无新字段/无 meta 时使用的兜底元数据。 */

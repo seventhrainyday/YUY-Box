@@ -95,6 +95,25 @@ class SessionRollbackTest {
         assertEquals(mapOf("c1" to listOf("c_c1_0", "c_c1_1")), ServiceState.chainHopTags.value)
     }
 
+    @Test fun rollbackRestoresNetworkProbeAndAppBindingsTogether() {
+        val settings = AppSettings(localMixedEnabled = true)
+        val probe = checkNotNull(sessionProbe(settings, null) { 20001 })
+        val meta = oldMeta.copy(network = SessionNetwork(true, listOf("192.168.42.1")),
+            routeProbe = probe, appRouteUids = mapOf("test.package" to 10001))
+        val snapshot = SessionRollbackSnapshot(meta, "config", settings, "old", SessionStateSnapshot.capture(),
+            appliedConfigHash = "old", appliedGeneration = 3)
+        ServiceState.commitRouting(settings, newMeta)
+        SessionRollback.restoreState(snapshot)
+        val restored = checkNotNull(ServiceState.committedRouting)
+        assertEquals(meta.network, restored.network)
+        assertEquals(meta.appRouteUids, restored.appUids)
+        assertTrue((restored.proxy as com.yuybox.app.system.GeoDataProxyRoute.Ready).routeProbe === probe)
+        assertEquals("old", ServiceState.appliedConfigHash.value)
+        assertEquals(3L, ServiceState.appliedGeneration.value)
+        ServiceState.resetSessionMetadata()
+        assertNull(ServiceState.committedRouting)
+    }
+
     @Test
     fun failedSwitchRollsBackDiskStateAndServiceStateTogether() {
         // 旧会话已提交到磁盘与 ServiceState
