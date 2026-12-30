@@ -241,6 +241,7 @@ data class UiState(
     val locked: Boolean = false,
     val lockError: String? = null,
     val busy: Boolean = false,
+    val refreshingSubscriptions: Boolean = false,
     val actionError: String? = null,
     val actionMessage: String? = null,
     val configErrors: List<ConfigMessage> = emptyList(),
@@ -264,6 +265,20 @@ data class UiState(
     /** 不支持规则降级三选一弹窗（跳过本次 / 自动禁用 / 取消阻断）。 */
     val ruleDegradePrompt: RuleDegradePrompt? = null,
 )
+
+/** Both the nodes and subscriptions screens share this gate. Drop duplicate taps instead of queuing refreshes. */
+internal suspend fun MutableStateFlow<UiState>.runSubscriptionRefresh(refresh: suspend () -> Unit) {
+    while (true) {
+        val current = value
+        if (current.busy || current.refreshingSubscriptions) return
+        if (compareAndSet(current, current.copy(refreshingSubscriptions = true))) break
+    }
+    try {
+        refresh()
+    } finally {
+        update { it.copy(refreshingSubscriptions = false) }
+    }
+}
 
 /**
  * 应用唯一 ViewModel：持有仓库/服务状态的组合视图，并把所有用户操作编排为可测试的意图。
@@ -1755,8 +1770,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateSubscription(id: String) {
+    private fun launchSubscriptionRefresh(refresh: suspend () -> Unit) {
         viewModelScope.launch {
+            try {
+                _ui.runSubscriptionRefresh(refresh)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _ui.update { it.copy(actionError = LogRedactor.redact("订阅更新异常：" + (error.message ?: error.javaClass.simpleName))) }
+            }
+        }
+    }
+
+    fun updateSubscription(id: String) {
+        launchSubscriptionRefresh {
             // 1.0.16 第三轮：手动更新同样记录更新前的选中节点；被删改选必须与后台共用同一 policy/通知，不静默。
             val previousSelectedId = settingsRepository.current().selectedProfileId
             val previousSelectedName = previousSelectedId?.let { sid ->
@@ -1780,20 +1807,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (!settingsRepository.current().selectedProfileId.isNullOrBlank()) reloadIfConnected()
                 }
                 SubscriptionUpdateResult.NotModified -> note("订阅未变化（304），旧节点保留")
-                is SubscriptionUpdateResult.Failed -> fail(result.message)
+                is SubscriptionUpdateResult.Failed -> _ui.update { it.copy(actionError = LogRedactor.redact(result.message)) }
             }
         }
     }
 
     fun updateAllSubscriptions() {
-        viewModelScope.launch {
+        launchSubscriptionRefresh {
             val previousSelectedId = settingsRepository.current().selectedProfileId
             val previousSelectedName = previousSelectedId?.let { sid ->
                 repository.snapshotProfiles().firstOrNull { it.id == sid }?.name
             }
-            _ui.update { it.copy(busy = true) }
             val (ok, failed) = app.subscriptionManager.updateAll(autoOnly = false)
-            _ui.update { it.copy(busy = false) }
             // 1.0.16 第八轮：全部更新后把各订阅自己的 warning 汇总提示（每订阅独立 lastError，互不覆盖）。
             // 只汇总刷新成功（lastUpdatedAt >= lastAttemptAt）的 warning；失败原因已由 failed 计数与订阅卡片展示。
             val warnings = repository.snapshotSubscriptions()

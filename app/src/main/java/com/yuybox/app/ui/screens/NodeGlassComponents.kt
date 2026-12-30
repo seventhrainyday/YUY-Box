@@ -1,5 +1,6 @@
 package com.yuybox.app.ui.screens
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,9 +26,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +42,7 @@ import com.yuybox.app.ui.icons.YuyIcons
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.formatBytes
+import com.yuybox.app.ui.theme.formatDateTime
 import com.yuybox.app.ui.theme.latencyColor
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.Subscription
@@ -64,12 +68,12 @@ internal fun NodePill(text: String, accented: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
     val brush = if (accented) Brush.horizontalGradient(listOf(scheme.primary.copy(alpha = 0.75f), Color(0xFF21D6DC).copy(alpha = 0.65f)))
     else Brush.horizontalGradient(listOf(scheme.primary.copy(alpha = 0.17f), scheme.secondary.copy(alpha = 0.13f)))
-    Text(text, color = if (accented) scheme.onPrimary else scheme.primary, style = MaterialTheme.typography.labelMedium,
-        modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(brush).padding(horizontal = 7.dp, vertical = 3.dp), maxLines = 1)
+    Text(text, color = if (accented) scheme.onPrimary else scheme.primary, style = MaterialTheme.typography.labelSmall,
+        modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(brush).padding(horizontal = 6.dp, vertical = 1.dp), maxLines = 1)
 }
 
 @Composable
-internal fun NodeOrb(text: String, size: Int) {
+internal fun NodeOrb(text: String?, size: Int) {
     val dark = LocalGlass.current.dark
     val scheme = MaterialTheme.colorScheme
     Box(
@@ -77,14 +81,35 @@ internal fun NodeOrb(text: String, size: Int) {
             .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape).padding(4.dp)
             .background(Brush.linearGradient(listOf(scheme.surface.copy(alpha = 0.25f), scheme.primary.copy(alpha = 0.14f))), CircleShape),
         contentAlignment = Alignment.Center,
-    ) { Text(text, fontSize = (size * 0.53f).sp, color = scheme.primary) }
+    ) {
+        if (text != null) {
+            Text(text, fontSize = (size * 0.54f).sp, color = scheme.primary)
+        } else {
+            Canvas(Modifier.size((size * 0.62f).dp)) {
+                val width = this.size.width
+                val height = this.size.height
+                repeat(3) { layer ->
+                    val y = height * (0.42f - layer * 0.19f)
+                    val tile = Path().apply {
+                        moveTo(0f, y + height * 0.27f)
+                        lineTo(width / 2f, y)
+                        lineTo(width, y + height * 0.27f)
+                        lineTo(width / 2f, y + height * 0.54f)
+                        close()
+                    }
+                    drawPath(tile, Brush.horizontalGradient(listOf(Color(0xFF6553FF), Color(0xFF18EAF4))))
+                    drawPath(tile, Color.White.copy(alpha = 0.78f), style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+                }
+            }
+        }
+    }
 }
 
 @Composable
 internal fun NodeSectionHeading(title: String, action: String, onAction: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-        Text(action, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable(onClick = onAction).padding(8.dp))
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Text(action, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surface.copy(alpha = 0.34f)).clickable(onClick = onAction).padding(horizontal = 10.dp, vertical = 5.dp))
     }
 }
 
@@ -92,12 +117,12 @@ internal fun NodeSectionHeading(title: String, action: String, onAction: () -> U
 internal fun NodeLatencyPill(delay: Int?) {
     val tint = latencyColor(delay)
     Text(delay?.let { "ϟ " + it + "ms" } ?: "—", color = tint, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge,
-        modifier = Modifier.background(tint.copy(alpha = 0.17f), RoundedCornerShape(9.dp)).padding(horizontal = 9.dp, vertical = 3.dp))
+        modifier = Modifier.background(tint.copy(alpha = 0.17f), RoundedCornerShape(9.dp)).padding(horizontal = 8.dp, vertical = 1.dp))
 }
 
 @Composable
 internal fun NodeSignalBars(delay: Int?) {
-    val strength = when { delay == null -> 0; delay <= 150 -> 3; delay <= 400 -> 2; else -> 1 }
+    val strength = nodeLatencyBars(delay)
     val tint = if (LocalGlass.current.dark) Color(0xFF4FEAFF) else Color(0xFF00AFC4)
     Row(Modifier.height(15.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         repeat(3) { index -> Box(Modifier.width(3.dp).height((6 + index * 4).dp).background(tint.copy(alpha = if (index < strength) 0.95f else 0.22f), RoundedCornerShape(2.dp))) }
@@ -110,27 +135,41 @@ internal fun NodeSubscriptionCard(subscription: Subscription, busy: Boolean, onM
     val info = subscription.info
     val days = subscriptionRemainingDays(info?.expireEpochSeconds, now)
     val scheme = MaterialTheme.colorScheme
-    YuyCard(Modifier.fillMaxWidth(), onClick = onManage, contentPadding = PaddingValues(14.dp)) {
+    YuyCard(Modifier.fillMaxWidth(), onClick = onManage, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            NodeOrb("◇", 48)
+            NodeOrb(null, 46)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("我的订阅", "My subscriptions"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Column(Modifier.weight(1f)) {
+                        Text(subscription.name.ifBlank { tr("我的订阅", "My subscriptions") }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val countdown = when (days) {
+                            null -> tr("有效期未知", "Expiry unknown")
+                            0L -> tr("已到期", "Expired")
+                            else -> tr("剩余 $days 天", "$days days left")
+                        }
+                        Text(countdown, style = MaterialTheme.typography.labelSmall, color = if (days == 0L) scheme.error else scheme.onSurfaceVariant)
+                    }
                     GlassCapsule {
-                        Row(Modifier.clickable(enabled = !busy, onClick = onUpdate).padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.alpha(if (busy) 0.55f else 1f).clickable(enabled = !busy, onClick = onUpdate).padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             Icon(YuyIcons.Refresh, null, Modifier.size(15.dp))
                             Text(tr("更新", "Update"), style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
-                Text(subscription.name + (days?.let { tr(" · 剩余 $it 天", " · $it days left") } ?: ""), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (info?.hasQuota == true) {
                     val usedFraction = (info.used.toDouble() / info.total).toFloat().coerceIn(0f, 1f)
                     Box(Modifier.fillMaxWidth().height(6.dp).background(scheme.primary.copy(alpha = 0.15f), CircleShape)) {
                         if (usedFraction > 0) Box(Modifier.fillMaxWidth(usedFraction).height(6.dp).background(Brush.horizontalGradient(listOf(Color(0xFF4855FF), Color(0xFF31E4DA))), CircleShape))
                     }
-                    Text(tr("已用 ", "Used ") + formatBytes(info.used) + " / " + formatBytes(info.total), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
-                } else Text(tr("流量额度 —", "Quota —"), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val usage = if (info?.hasQuota == true) tr("已用 ", "Used ") + formatBytes(info.used) + " / " + formatBytes(info.total)
+                        else tr("流量额度 —", "Quota —")
+                    Text(usage, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                    subscriptionExpiryMillis(info?.expireEpochSeconds)?.let { expiry ->
+                        Text(formatDateTime(expiry).substringBefore(' '), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                    }
+                }
                 if (!subscription.enabled) Text(tr("已禁用", "Disabled"), color = scheme.error, style = MaterialTheme.typography.labelSmall)
                 subscription.lastError?.takeIf { it.isNotBlank() }?.let { Text(it, color = scheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall) }
             }

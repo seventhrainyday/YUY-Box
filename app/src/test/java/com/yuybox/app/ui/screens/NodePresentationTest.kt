@@ -29,4 +29,34 @@ class NodePresentationTest {
         assertEquals(1L, subscriptionRemainingDays(2, 1_000))
         assertEquals(2L, subscriptionRemainingDays(86_402, 1_000))
     }
+
+    @Test fun barsStayEmptyWithoutASuccessfulProbeAndRespectLatencyBoundaries() {
+        assertEquals(listOf(0, 0, 0, 3, 3, 2, 2, 1),
+            listOf(null, -1, 0, 1, 150, 151, 400, 401).map(::nodeLatencyBars))
+    }
+
+    @Test fun avatarRemovesOnlyTheImportedFlagAndNeverEmptiesTheTitle() {
+        assertEquals("HK-01", nodeDisplayName("🇭🇰 HK-01", "🇭🇰"))
+        assertEquals("🇭🇰", nodeDisplayName("🇭🇰", "🇭🇰"))
+        assertEquals("◎ node", nodeDisplayName("◎ node", "◎"))
+    }
+
+    @Test fun expiryDateAndCountdownRejectOutOfRangeTimestampsTogether() {
+        assertEquals(42_000L, subscriptionExpiryMillis(42L))
+        for (invalid in listOf(null, -1L, 0L, Long.MAX_VALUE)) {
+            assertNull(subscriptionExpiryMillis(invalid))
+            assertNull(subscriptionRemainingDays(invalid, 1_000L))
+        }
+    }
+
+    @Test fun droppingOnEitherHeaderMovesToFirstVisibleSlotAndLeavesOtherGroupsInPlace() {
+        val all = listOf("hidden", "a", "other", "b", "c")
+        val visible = listOf("a", "b", "c")
+        for (target in 0..2) {
+            assertEquals(listOf("hidden", "c", "other", "a", "b"), reorderVisibleNodes(all, visible, 4, target))
+        }
+        assertEquals(all, reorderVisibleNodes(all, visible, 0, 3))
+        assertEquals(all, reorderVisibleNodes(all, visible.reversed(), 4, 0))
+        assertEquals(all, reorderVisibleNodes(all, visible, 4, -1))
+    }
 }

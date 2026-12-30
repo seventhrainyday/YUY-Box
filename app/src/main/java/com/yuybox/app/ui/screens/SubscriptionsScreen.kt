@@ -86,7 +86,7 @@ fun SubscriptionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifie
                         Spacer(Modifier.width(4.dp))
                         Text(tr("添加订阅", "Add subscription"))
                     }
-                    OutlinedButton(onClick = { viewModel.updateAllSubscriptions() }, modifier = Modifier.weight(1f), enabled = !ui.busy) {
+                    OutlinedButton(onClick = { viewModel.updateAllSubscriptions() }, modifier = Modifier.weight(1f), enabled = !ui.busy && !ui.refreshingSubscriptions && ui.subscriptions.any { it.enabled }) {
                         Icon(YuyIcons.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(tr("全部更新", "Update all"))
@@ -120,6 +120,7 @@ fun SubscriptionsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifie
                 subscription = sub,
                 nodeCount = subscriptionCounts[sub.id] ?: 0,
                 configuredPath = SubscriptionUpdatePolicy.pathFor(sub, ui.settings),
+                updateEnabled = !ui.busy && !ui.refreshingSubscriptions && sub.enabled,
                 onUpdate = { viewModel.updateSubscription(sub.id) },
                 onEdit = { editing = sub },
                 onDelete = { deleteTarget = sub },
@@ -176,6 +177,7 @@ private fun SubscriptionCard(
     subscription: Subscription,
     nodeCount: Int,
     configuredPath: UpdatePath,
+    updateEnabled: Boolean,
     onUpdate: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -272,7 +274,7 @@ private fun SubscriptionCard(
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Button(onClick = onUpdate, enabled = subscription.enabled) {
+            Button(onClick = onUpdate, enabled = updateEnabled) {
                 Icon(YuyIcons.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
                 Text(tr("立即更新", "Update now"))
