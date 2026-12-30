@@ -5,6 +5,7 @@ import com.yuybox.app.data.RepoSnapshot
 import com.yuybox.app.service.AppRouteHost
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.NodeHealthPolicy
+import com.yuybox.app.system.GeoDataStatus
 import com.yuybox.app.system.availableGeoTags
 import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineConfigResult
@@ -24,7 +25,11 @@ import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
 import java.net.URI
 
-internal data class RoutingAssets(val geoTags: Set<String>, val cachedSrs: Set<String>)
+internal data class RoutingAssets(
+    val geoTags: Set<String>,
+    val cachedSrs: Set<String>,
+    val geoStatus: GeoDataStatus? = null,
+)
 
 internal fun UiState.routingSnapshot() = RepoSnapshot(profiles, groups, rules, subscriptions)
 

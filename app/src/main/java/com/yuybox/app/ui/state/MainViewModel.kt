@@ -22,7 +22,9 @@ import com.yuybox.app.data.SettingsUnavailableException
 import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.security.PinHasher
+import com.yuybox.app.ui.theme.AppLanguage
 import com.yuybox.app.ui.theme.maskUrl
+import com.yuybox.app.ui.theme.resolveLanguage
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.ConnectionView
@@ -42,6 +44,9 @@ import com.yuybox.app.sub.SubscriptionScheduler
 import com.yuybox.app.system.GeoDataProvisioner
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.system.GeoDataStatus
+import com.yuybox.app.system.GeoDataTransaction
+import com.yuybox.app.system.GeoDataUpdateResult
+import com.yuybox.app.system.availableGeoTags
 import com.yuybox.app.test.TcpProbeOutcome
 import com.yuybox.app.test.TcpTester
 import com.yuybox.app.util.ConfigHash
@@ -254,6 +259,9 @@ data class UiState(
     /** GeoIP/GeoSite 数据状态（设置页显示数据日期；不触发网络）。 */
     val geodataStatus: GeoDataStatus = GeoDataStatus(GeoDataState.MISSING, detail = "尚未读取"),
     val geodataBusy: Boolean = false,
+    val geodataUpdateError: String? = null,
+    // A fast retry may finish between frames, so a busy flag alone cannot invalidate the index.
+    val geodataRevision: Long = 0,
     val updateState: UpdateState = UpdateState(),
     val about: AboutInfo? = null,
     /** 等待用户确认的深链接动作（toggle/on/off/import/subscription/profile）。 */
@@ -274,6 +282,35 @@ internal suspend fun MutableStateFlow<UiState>.runSubscriptionRefresh(refresh: s
     } finally {
         update { it.copy(refreshingSubscriptions = false) }
     }
+}
+
+/** Keep diagnostics out of global errors and leave any unrelated connection operation alone. */
+internal suspend fun MutableStateFlow<UiState>.runGeoUpdate(
+    refresh: suspend () -> Pair<GeoDataUpdateResult, GeoDataStatus>,
+): GeoDataUpdateResult? {
+    while (true) {
+        val current = value
+        if (current.geodataBusy) return null
+        if (compareAndSet(current, current.copy(geodataBusy = true, geodataUpdateError = null))) break
+    }
+    var status: GeoDataStatus? = null
+    var detail: String? = null
+    try {
+        val (result, installed) = refresh()
+        status = installed
+        if (result.success && installed.state == GeoDataState.READY) return result
+        detail = LogRedactor.redact(if (result.success) installed.detail.orEmpty() else result.message)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        detail = LogRedactor.redactThrowable(e)
+    } finally {
+        update { it.copy(
+            geodataStatus = status ?: it.geodataStatus,
+            geodataBusy = false, geodataUpdateError = detail, geodataRevision = it.geodataRevision + 1,
+        ) }
+    }
+    return GeoDataUpdateResult(success = false, message = detail.orEmpty())
 }
 
 /**
@@ -571,7 +608,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedScreen = screen,
                 openTunSettings = screen == AppScreen.SETTINGS && openTunSettings,
                 // 进入设置页时刷新 geodata 日期/可用状态（只读文件，不联网、不做全量哈希）。
-                geodataStatus = if (screen == AppScreen.SETTINGS) GeoDataProvisioner.status(app) else it.geodataStatus,
+                geodataStatus = if (screen == AppScreen.SETTINGS && !it.geodataBusy) GeoDataProvisioner.status(app) else it.geodataStatus,
             )
         }
     }
@@ -1375,14 +1412,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal suspend fun routingAssets(): RoutingAssets = withContext(Dispatchers.IO) {
-        val geo = try {
-            com.yuybox.app.system.availableGeoTags(app.filesDir)
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            emptySet()
+        val cached = app.ruleSetUpdater.cachedTags()
+        // Read the date and the verified tags under one lock, including after scheduled updates.
+        synchronized(GeoDataTransaction.lock) {
+            val status = GeoDataProvisioner.status(app)
+            if (status.state != GeoDataState.READY) return@synchronized RoutingAssets(emptySet(), cached, status)
+            try {
+                RoutingAssets(availableGeoTags(app.filesDir), cached, status)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                RoutingAssets(emptySet(), cached, status.copy(state = GeoDataState.INVALID, detail = LogRedactor.redactThrowable(e)))
+            }
         }
-        RoutingAssets(geo, app.ruleSetUpdater.cachedTags())
     }
 
     internal suspend fun undoRoutingPreview(): RoutingBatch = withContext(Dispatchers.IO) {
@@ -1980,32 +2022,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cachedRuleSetTags(): Set<String> = app.ruleSetUpdater.cachedTags()
 
     // ======================= GeoIP/GeoSite 数据 =======================
-    /** 设置页手动更新：下载→SHA256/结构校验→原子替换；失败保留旧数据并显示错误。 */
-    fun updateGeoData(includeGfw: Boolean = false) {
-        if (_ui.value.geodataBusy) return
+    /** The routing editor shows its own status row. Other entry points still need a notice. */
+    fun updateGeoData(includeGfw: Boolean = false, showFeedback: Boolean = true) {
         viewModelScope.launch {
-            _ui.update { it.copy(geodataBusy = true) }
-            try {
-                val result = withContext(Dispatchers.IO) {
+            val result = _ui.runGeoUpdate {
+                withContext(Dispatchers.IO) {
                     val needsGfw = includeGfw || RuleSets.requiresGfw(settingsRepository.current(), repository.snapshotRules())
-                    app.geoDataUpdater.update(includeGfw = needsGfw)
+                    app.geoDataUpdater.update(includeGfw = needsGfw) to GeoDataProvisioner.status(app)
                 }
-                val status = GeoDataProvisioner.status(app)
-                _ui.update { it.copy(geodataStatus = status, geodataBusy = false) }
-                if (result.success) {
-                    if (result.changed) reloadIfConnected()
-                    val date = result.dataDate ?: status.dataDate ?: "-"
-                    note(
-                        if (result.changed) "GeoIP/GeoSite 更新完成：数据日期 $date"
-                        else "GeoIP/GeoSite 已是最新：数据日期 $date",
-                    )
-                } else {
-                    fail("GeoIP/GeoSite 更新失败（继续使用旧数据）：${result.message}")
-                }
-            } catch (t: Throwable) {
-                _ui.update { it.copy(geodataBusy = false) }
-                fail("GeoIP/GeoSite 更新失败：${t.message ?: t.javaClass.simpleName}")
-            }
+            } ?: return@launch
+            if (result.success && result.changed) reloadIfConnected()
+            if (!showFeedback) return@launch
+            val en = resolveLanguage(_ui.value.settings.language) == AppLanguage.EN
+            val date = (result.dataDate ?: _ui.value.geodataStatus.dataDate)?.let {
+                if (en) " · Data date $it" else " · 数据日期 $it"
+            }.orEmpty()
+            note(when {
+                !result.success -> if (en) "GeoIP / GeoSite update failed. Check your network and update settings, then retry."
+                    else "GeoIP / GeoSite 更新失败，请检查网络和更新设置后重试"
+                result.changed -> if (en) "GeoIP / GeoSite updated$date" else "GeoIP / GeoSite 已更新$date"
+                else -> if (en) "GeoIP / GeoSite is up to date$date" else "GeoIP / GeoSite 已是最新$date"
+            })
         }
     }
 

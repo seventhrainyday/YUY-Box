@@ -37,6 +37,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.yuybox.app.system.GeoDataState
+import com.yuybox.app.system.GeoDataStatus
 import com.yuybox.app.ui.components.BannerTone
 import com.yuybox.app.ui.components.DropdownField
 import com.yuybox.app.ui.components.InfoBanner
@@ -50,6 +52,7 @@ import com.yuybox.app.ui.state.routingSnapshot
 import com.yuybox.app.ui.theme.AppLanguage
 import com.yuybox.app.ui.theme.LocalAppLanguage
 import com.yuybox.app.ui.theme.tr
+import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.config.RoutingCategory
 import com.yuybox.core.config.RoutingTemplate
 import com.yuybox.core.config.TemplatePlacement
@@ -80,22 +83,24 @@ private data class TemplateDraft(
 internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: Boolean, onDismiss: () -> Unit) {
     val english = LocalAppLanguage.current == AppLanguage.EN
     var draft by remember { mutableStateOf(TemplateDraft()) }
-    var assets by remember { mutableStateOf<RoutingAssets?>(null) }
+    var assets by remember(ui.geodataBusy, ui.geodataRevision) { mutableStateOf<RoutingAssets?>(null) }
     var preview by remember { mutableStateOf<RoutingBatch?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     val batch = preview
     val busy = ui.ruleBatchSaving
-    LaunchedEffect(undo, ui.geodataBusy) {
-        if (!undo) {
-            assets = null
-            if (ui.geodataBusy) return@LaunchedEffect
-        }
+    LaunchedEffect(undo, ui.geodataBusy, ui.geodataRevision) {
+        if (!undo && ui.geodataBusy) return@LaunchedEffect
         try {
             if (undo) preview = viewModel.undoRoutingPreview() else assets = viewModel.routingAssets()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            problem = if (undo) "无法解密或读取恢复点，未更改规则" else "规则集读取失败，请检查本地存储"
+        } catch (e: Exception) {
+            if (undo) {
+                problem = if (english) "Cannot read the saved rules. No changes made." else "无法解密或读取恢复点，未更改规则"
+            } else {
+                val invalid = GeoDataStatus(GeoDataState.INVALID, detail = LogRedactor.redactThrowable(e))
+                assets = RoutingAssets(emptySet(), emptySet(), invalid)
+            }
         }
     }
     val data = assets
@@ -121,7 +126,7 @@ internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: 
                     batch != null -> RulePreviewList(ui, batch, data, Modifier.weight(1f))
                     undo -> Spacer(Modifier.weight(1f))
                     else -> TemplateEditor(ui, draft, data, Modifier.weight(1f),
-                        onUpdateGeo = { viewModel.updateGeoData(includeGfw = draft.template == RoutingTemplate.GFW) },
+                        onUpdateGeo = { viewModel.updateGeoData(includeGfw = draft.template == RoutingTemplate.GFW, showFeedback = false) },
                         onToggleHealth = { checked -> viewModel.updateSettings { it.copy(nodeHealthCheckEnabled = checked) } },
                         onChange = { draft = it; problem = null })
                 }
@@ -169,7 +174,6 @@ private fun TemplateEditor(
     val en = LocalAppLanguage.current == AppLanguage.EN
     val chosen = draft.template
     val geo = assets?.geoTags.orEmpty()
-    val missing = draft.tags - geo
     val policy = chosen?.policy
     val profiles = remember(ui.profiles, ui.subscriptions) { ui.routingSnapshot().enabledProfiles().filter { it.usable } }
     val active = profiles.find { it.id == ui.settings.selectedProfileId }
@@ -181,6 +185,7 @@ private fun TemplateEditor(
         profiles.forEach { add(OutboundRefs.profile(it.id) to (tr("手动 · ", "Manual · ") + it.name.ifBlank { it.id })) }
     }
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        RoutingGeoStatus(ui, assets, draft.tags, chosen == RoutingTemplate.GFW, onUpdateGeo)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(chosen != null, onClick = { onChange(TemplateDraft(placement = draft.placement)) },
                 label = { Text(tr("模板 · ${RoutingTemplate.entries.size}", "Templates · ${RoutingTemplate.entries.size}")) })
@@ -220,20 +225,6 @@ private fun TemplateEditor(
                     })
                 }
             }
-        }
-        if (assets == null || ui.geodataBusy) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-        } else {
-            if (geo.isEmpty() || missing.isNotEmpty()) {
-                val detail = if (geo.isEmpty()) tr("Geo 数据未安装或校验失败。", "Geo data is missing or invalid.") else
-                    tr("当前数据不含以下规则集，无法跨内核使用。", "These rule sets are unavailable across engines. ") + missing.joinToString()
-                InfoBanner(detail, tone = BannerTone.WARN)
-            }
-            TextButton(onClick = onUpdateGeo) {
-                val label = tr("下载或更新 GeoIP / GeoSite", "Download or update GeoIP / GeoSite")
-                Text(if (chosen == RoutingTemplate.GFW) "$label + GFW" else label)
-            }
-            ui.actionError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         }
         if (policy == TemplatePolicy.NO_PROBES || policy == TemplatePolicy.FAILOVER) {
             val required = policy == TemplatePolicy.FAILOVER

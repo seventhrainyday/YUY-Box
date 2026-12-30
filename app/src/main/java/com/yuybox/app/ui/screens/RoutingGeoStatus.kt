@@ -1,0 +1,138 @@
+package com.yuybox.app.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.yuybox.app.system.GeoDataState
+import com.yuybox.app.ui.icons.YuyIcons
+import com.yuybox.app.ui.state.RoutingAssets
+import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.FrostedGlass
+import com.yuybox.app.ui.theme.formatDateTime
+import com.yuybox.app.ui.theme.tr
+import com.yuybox.core.config.LogRedactor
+
+internal enum class GeoPhase { READING, UPDATING, NOT_INSTALLED, INVALID, INCOMPLETE, READY, FAILED }
+
+internal fun geoPhase(ui: UiState, assets: RoutingAssets?, requiredTags: Set<String>): GeoPhase = when {
+    ui.geodataBusy -> GeoPhase.UPDATING
+    assets == null -> GeoPhase.READING
+    ui.geodataUpdateError != null -> GeoPhase.FAILED
+    assets.geoTags.isEmpty() -> if ((assets.geoStatus ?: ui.geodataStatus).state == GeoDataState.MISSING) {
+        GeoPhase.NOT_INSTALLED
+    } else GeoPhase.INVALID
+    !assets.geoTags.containsAll(requiredTags) -> GeoPhase.INCOMPLETE
+    else -> GeoPhase.READY
+}
+
+@Composable
+internal fun RoutingGeoStatus(
+    ui: UiState,
+    assets: RoutingAssets?,
+    requiredTags: Set<String>,
+    includeGfw: Boolean,
+    onUpdate: () -> Unit,
+) {
+    val phase = geoPhase(ui, assets, requiredTags)
+    val pending = phase == GeoPhase.READING || phase == GeoPhase.UPDATING
+    val retry = phase == GeoPhase.FAILED || phase == GeoPhase.INVALID
+    val status = assets?.geoStatus ?: ui.geodataStatus
+    val time = status.updatedAtMs?.takeIf { it > 0 }?.let(::formatDateTime)
+    val date = when {
+        time != null -> tr("上次更新 $time", "Updated $time")
+        !status.dataDate.isNullOrBlank() -> tr("数据日期 ${status.dataDate}", "Data date ${status.dataDate}")
+        else -> null
+    }
+    val missing = requiredTags - assets?.geoTags.orEmpty()
+    val message = when (phase) {
+        GeoPhase.READING -> tr("正在校验本地数据…", "Checking local data…")
+        GeoPhase.UPDATING -> tr("正在下载并校验…", "Downloading and verifying…")
+        GeoPhase.NOT_INSTALLED -> tr("尚未下载分流数据", "Routing data not downloaded")
+        GeoPhase.INVALID -> tr("数据校验失败，请重新下载", "Verification failed. Download again.")
+        GeoPhase.INCOMPLETE -> tr("缺少 ${missing.size} 个规则集", "Missing ${missing.size} rule sets")
+        GeoPhase.READY -> date ?: tr("数据已就绪", "Data ready")
+        GeoPhase.FAILED -> tr("更新失败，请检查网络和更新设置", "Update failed. Check your network and update settings.")
+    }
+    val detail = when (phase) {
+        GeoPhase.FAILED -> ui.geodataUpdateError
+        GeoPhase.INVALID -> status.detail
+        GeoPhase.INCOMPLETE -> missing.joinToString()
+        else -> null
+    }?.takeIf { it.isNotBlank() }
+    val hint = when {
+        pending -> null
+        includeGfw && "geosite-gfw" in missing -> tr("更新时将从 MetaCubeX 补充 GFW", "Update to add GFW from MetaCubeX")
+        retry && assets?.geoTags?.isEmpty() == true -> tr("暂无可用数据", "No usable data")
+        retry || phase == GeoPhase.INCOMPLETE -> date
+        else -> null
+    }
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember(detail, ui.geodataRevision) { mutableStateOf(false) }
+    FrostedGlass(Modifier.fillMaxWidth().testTag("routing-geo-status"), shape = MaterialTheme.shapes.large) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.size(36.dp).background(if (retry) colors.errorContainer else colors.primaryContainer, CircleShape),
+                    contentAlignment = Alignment.Center) {
+                    Icon(if (retry) YuyIcons.Warning else YuyIcons.Globe, null, Modifier.size(21.dp),
+                        tint = if (retry) colors.onErrorContainer else colors.onPrimaryContainer)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(if (includeGfw) "GeoIP / GeoSite + GFW" else "GeoIP / GeoSite", style = MaterialTheme.typography.titleSmall)
+                    Text(message, style = MaterialTheme.typography.bodySmall, color = if (retry) colors.error else colors.onSurfaceVariant)
+                }
+                if (pending) {
+                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                } else {
+                    FilledTonalButton(onClick = onUpdate, modifier = Modifier.testTag("routing-geo-update"),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                        Icon(YuyIcons.Refresh, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(when {
+                            retry -> tr("重试", "Retry")
+                            phase == GeoPhase.NOT_INSTALLED -> tr("下载", "Download")
+                            else -> tr("更新", "Update")
+                        })
+                    }
+                }
+            }
+            if (hint != null || detail != null) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(hint.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    if (detail != null) {
+                        TextButton(onClick = { expanded = !expanded }, modifier = Modifier.testTag("routing-geo-details")) {
+                            Text(if (expanded) tr("收起", "Hide") else tr("详情", "Details"))
+                        }
+                    }
+                }
+            }
+            if (expanded && detail != null) {
+                Text(remember(detail) { LogRedactor.redact(detail) }, Modifier.testTag("routing-geo-detail-text"),
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+        }
+    }
+}
