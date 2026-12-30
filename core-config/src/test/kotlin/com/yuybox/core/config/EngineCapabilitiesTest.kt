@@ -121,6 +121,21 @@ class EngineCapabilitiesTest {
         assertEquals(expected, actual.status)
     }
 
+    @Test
+    fun androidAppRuleEntriesAndRuntimeCapabilitiesStayInSync() {
+        for (engine in KernelEngine.entries) {
+            for (type in listOf(RuleType.PACKAGE, RuleType.UID)) {
+                val key = type.name.lowercase()
+                val entry = EngineCapabilities.capability(engine, "rule.$key")
+                assertStatus(CapabilityStatus.SUPPORTED, entry)
+                assertEquals(entry, EngineCapabilities.capability(engine, "feature.per_app_rule_$key"))
+                assertEquals(entry, EngineCapabilities.perAppRule(engine, type))
+                assertEquals(entry, EngineCapabilities.ruleType(engine, type))
+                assertEquals(entry, EngineCapabilities.rule(engine, rule("probe", type, if (type == RuleType.PACKAGE) "com.example.app" else "10123")))
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ 协议矩阵
     @Test
     fun protocolMatrixMatchesPinnedUpstreamVersions() {

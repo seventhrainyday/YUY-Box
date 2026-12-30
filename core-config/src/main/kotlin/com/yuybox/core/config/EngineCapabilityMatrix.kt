@@ -52,6 +52,20 @@ internal object EngineMatrix {
 
     private val v2rayNetworks = listOf("tcp", "ws", "grpc", "http", "httpupgrade", "quic", "xhttp", "kcp")
 
+    // 规则列表、功能表和编辑器共用同一份 Android 宿主能力。运行前仍须校验 VPN 范围和连接归属。
+    private val packageRule = row(
+        CapabilityCategory.RULE, "rule.package", "PACKAGE（Android 包名）规则",
+        ok("Android TUN 按唯一包名匹配 package_name", "scripts/libbox/app_route.go"),
+        ok("Android TUN 由 CMFA 匹配包名对应的唯一 UID", "mihomo-jni/owner.go"),
+        ok("Android TUN 守卫把包名对应的唯一 UID 绑定至内部 user", "xray-jni/owner.go"),
+    )
+    private val uidRule = row(
+        CapabilityCategory.RULE, "rule.uid", "UID 规则",
+        ok("Android TUN 匹配 user_id", "scripts/libbox/app_route.go"),
+        ok("Android TUN 由 CMFA 匹配 UID", "mihomo-jni/owner.go"),
+        ok("Android TUN 守卫查询 UID 并绑定内部 user", "xray-jni/owner.go"),
+    )
+
     /** 矩阵。key 约定：`protocol.*`、`feature.*`、`rule.*`、`rule_set.*`、`dns.*`。 */
     val entries: List<CapabilityEntry> = listOf(
         // ------------------------------------------------------------------ 协议
@@ -260,16 +274,8 @@ internal object EngineMatrix {
             ok("本地 .srs rule_set", SB), ok("GEOIP 规则使用随 APK 打包的离线 geoip.dat（geodata-mode:true），不能直接读取 .srs 缓存", MH),
             ok("geoip: 规则使用随 APK 打包的离线 geoip.dat，不能直接读取 .srs 缓存", XR),
         ),
-        row(
-            CapabilityCategory.RULE, "rule.package", "PACKAGE（Android 包名）规则",
-            ok("package_name", SB), part("映射为 PROCESS-NAME（Android 包名），依赖进程查找", MH),
-            no("Xray 路由无 Android 包名匹配；分应用只能走 VpnService 层", XR),
-        ),
-        row(
-            CapabilityCategory.RULE, "rule.uid", "UID 规则",
-            ok("user_id（Android）", SB), ok("UID（Android）", MH),
-            no("Xray 路由无 Android UID 匹配；分应用只能走 VpnService 层", XR),
-        ),
+        packageRule,
+        uidRule,
         row(
             CapabilityCategory.RULE, "rule.invert", "规则取反 invert",
             ok("invert: true", SB), ok("用 NOT 逻辑规则包裹", MH), no("Xray routing 规则无取反", XR),
@@ -297,16 +303,8 @@ internal object EngineMatrix {
             ok("VpnService 层（Android addAllowed/DisallowedApplication），与内核无关", SB),
             ok("VpnService 层，与内核无关", MH), ok("VpnService 层，与内核无关", XR),
         ),
-        row(
-            CapabilityCategory.FEATURE, "feature.per_app_rule_package", "按应用路由规则 PACKAGE",
-            ok("route rule package_name", SB), ok("Android TUN 包名解析为唯一 UID", MH),
-            ok("Android TUN 守卫绑定包名对应 UID", XR),
-        ),
-        row(
-            CapabilityCategory.FEATURE, "feature.per_app_rule_uid", "按应用路由规则 UID",
-            ok("route rule user_id", SB), ok("UID 规则", MH),
-            ok("Android TUN 守卫传递 UID 到有序路由", XR),
-        ),
+        packageRule.copy(CapabilityCategory.FEATURE, "feature.per_app_rule_package", "按应用路由规则 PACKAGE"),
+        uidRule.copy(CapabilityCategory.FEATURE, "feature.per_app_rule_uid", "按应用路由规则 UID"),
         row(
             CapabilityCategory.FEATURE, "feature.chain", "链式代理（节点 detour）",
             ok("outbound detour", SB), ok("proxy dialer-proxy", MH),
@@ -578,16 +576,8 @@ internal object EngineMatrix {
             KernelEngine.MIHOMO -> ok("GEOSITE/GEOIP 使用随 APK 打包的离线 geosite.dat/geoip.dat（geodata-mode:true），不能直接读取 .srs 缓存", "rules/parser.go, docs/config.yaml")
             KernelEngine.XRAY -> ok("geosite:/geoip: 使用随 APK 打包的离线 geosite.dat/geoip.dat，不能直接读取 .srs 缓存", "infra/conf/router.go geodata")
         }
-        RuleType.PACKAGE -> when (engine) {
-            KernelEngine.SING_BOX -> ok("route rule package_name（Android）", "sing-box route rule")
-            KernelEngine.MIHOMO -> ok("Android TUN 按包名对应的唯一 UID 匹配", "component/process, rules/common/uid.go")
-            KernelEngine.XRAY -> ok("Android TUN 守卫将包名对应的 UID 绑定至内部 user", "proxy/tun, xray-jni")
-        }
-        RuleType.UID -> when (engine) {
-            KernelEngine.SING_BOX -> ok("route rule user_id（Android）", "sing-box route rule")
-            KernelEngine.MIHOMO -> ok("UID 规则（Android）", "rules/parser.go")
-            KernelEngine.XRAY -> ok("Android TUN 守卫查询 UID 并绑定内部 user", "proxy/tun, xray-jni")
-        }
+        RuleType.PACKAGE -> packageRule.forEngine(engine)
+        RuleType.UID -> uidRule.forEngine(engine)
     }
 
     fun ruleCapability(engine: KernelEngine, type: RouteRule): Capability = ruleCapability(engine, type.type)

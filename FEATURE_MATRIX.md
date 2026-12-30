@@ -245,6 +245,8 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 
 ## F. 按应用代理（两套，界面区分）
 
+上表的 PACKAGE、UID 支持范围为 Android VPN 规则模式。代码能力与当前版本真机结果分别记录。真机结果见 R1 和 R14。
+
 | # | 功能 | 状态 | 说明 |
 |---|---|---|---|
 | F1 | VPN 分应用（白名单/黑名单） | 完成（VpnService 层，三内核通用；真机未实测） | `VpnService.Builder addAllowed/DisallowedApplication`，与内核无关；三内核均可复用；真机新数据面未实测 |
@@ -386,7 +388,7 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 
 | # | 功能 | 状态 | 证据 |
 |---|---|---|---|
-| R1 | 按应用规则真命中 | 完成 | 真机日志 `router: found package name: …`（661 行） |
+| R1 | 三核按应用规则命中 | 真机待验 | 历史 sing-box 日志只记录包名查询。按 ACCEPTANCE 3.6 分别核对三核的包名、UID、规则、出站及双应用实际出口和阻断结果。 |
 | R2 | 全局模式不静默吞规则 | 完成 | UI 提示 + 内置 ip_is_private/hijack-dns；单测覆盖 |
 | R3 | Reality 连 Xray ≥26.9.8 | 未验证 | 无 Reality 服务端 |
 | R4 | 链接解析逐协议单测 | 完成 | core-link 全部单测 |

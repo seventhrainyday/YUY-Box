@@ -246,17 +246,15 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 
 ### 3.6 分应用 / FakeIP 域名规则 / 绕过局域网（三内核各验一次）
 
-**共同前置**：准备测试用包名（如本应用或测试 App）与测试局域网主机（如路由器/受控 `http://192.168.x.x` 或 `10.x` 主机）。
+准备两个不同 UID 的外部应用，确保两者都在 VPN 范围内，另备可区分出口的默认节点 A、指定节点 B 和受控局域网主机。VPN 分应用名单（PV）决定哪些应用进入隧道，按应用规则（PA）决定进入隧道后的出站。
 
-**按内核能力说明**：按应用路由规则（PACKAGE/UID）并非三内核都支持——sing-box 两者支持；当前 Android Mihomo 宿主无 owner 查询，PACKAGE/UID 规则须明确报错；
-**Xray 不支持 PACKAGE/UID 路由规则（仅 VpnService 分应用白名单/黑名单可用）**。Xray 的 PA-XR 验收应验证“不支持组合明确报错不启动”，
-而不是期待 PACKAGE/UID 分流成功；VPN 分应用（PV）三内核通用。
+三核均用 VPN 规则模式，关闭系统代理与本地 mixed。将目标包的 PACKAGE 规则置顶，依次指定 B、直连、拒绝，每次重载后用两个应用分别新建连接。目标应依次收到 B 的响应、直连响应和拒绝，控制应用始终经 A。再用 UID 规则重复。每次保存同一时段的实际出口或阻断结果及 `[app-route]` 日志，逐行核对 engine、package、uid、rule、outbound。不存在的出站须明确报错，无法确认连接归属时须阻断。注入 UID 的宿主测试与 Android 模拟器证据各自记账，真机状态须以同版本设备结果为准。详见 [三核按应用真机复验](docs/1.0.18-validation.md#三核按应用真机复验)。
 
 | item-id | 项目 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
 |---|---|---|---|---|---|---|---|
-| PA-SB | sing-box 按应用路由规则 | 1) 规则模式添加 `PACKAGE`/`UID` 规则，指定测试包名到明确出站；2) 分别用命中包与未命中包访问出口 IP 检测（或看日志/连接列表进程）；3) 核对命中包走指定出站、未命中走默认；4) 导出日志定位包名命中/出站行 | 规则命中包出站正确，未命中走默认；日志可定位包名/UID 规则命中 | 两个应用出口对比截图 + 日志 + 配置预览 | 未实测 | `evidence/TBD/PA-SB/` | 单测（PACKAGE/UID 规则生成）；旧真机日志仅 sing-box 包名命中 |
-| PA-MH | Mihomo 按应用路由规则（负向） | 1) 当前 Android Mihomo 添加 PACKAGE/UID 规则并尝试连接；2) 记录 owner 查询不可用的明确错误；3) 确认不启动、不静默丢弃规则；4) 分应用需求改验 PV-MH | PACKAGE/UID 明确报错；不把 UID/PROCESS-NAME 近似宣称为已生效；VPN 分应用单独验收 | 错误截图/文本 + 日志无启动 | 未实测 | `evidence/TBD/PA-MH/` | VpnTunPolicyTest；当前版本真机未测 |
-| PA-XR | Xray 按应用路由规则（负向） | 1) 在 Xray 内核下添加 PACKAGE/UID 规则并尝试连接；2) 记录生成期明确错误（矩阵 `rule.package`/`rule.uid` 不支持）；3) 确认不启动、不回退直连；4) 分应用需求改用 PV-XR 的 VpnService 分应用验证 | Xray PACKAGE/UID 规则生成期明确报错、不启动；不得静默丢弃规则；VPN 分应用另行验证 | 错误截图/文本 + 日志无启动 + 配置预览 | 未实测 | `evidence/TBD/PA-XR/` | 矩阵单测；Xray 生成器单测；真机未测 |
+| PA-SB | sing-box 按应用路由 | 执行 PA 全流程 | PACKAGE[n] 或 UID[n] 命中对应出站，控制应用不误命中 | 双应用实际出口、阻断及日志 | 未实测 | `evidence/TBD/PA-SB/` | 历史包名查询记录不足以判定本版通过 |
+| PA-MH | Mihomo 按应用路由 | 执行 PA 全流程，另设两条指向同一出站的规则 | 包名映射唯一 UID，日志 UID[n] 能区分编译后规则序号 | 双应用实际出口、阻断及日志 | 未实测 | `evidence/TBD/PA-MH/` | 另验取反 NOT-UID[n] |
+| PA-XR | Xray 按应用路由 | 执行 PA 全流程 | TUN 守卫的 PACKAGE-n 或 UID-n 命中对应出站，直连不修改系统名单 | 双应用实际出口、阻断及日志 | 未实测 | `evidence/TBD/PA-XR/` | 另验 mixed-in 和内部 DNS 选路失败无直连 |
 | PV-SB / PV-MH / PV-XR | VPN 分应用白名单/黑名单（三内核各一次） | 1) 设置→分应用 VPN 选白名单或黑名单，勾选测试 App；2) 连接并分别验证勾选/未勾选 App 是否进入隧道（出口 IP 或日志有无该 UID/包名流量）；3) 各内核重复 | 白名单仅勾选 App 进隧道；黑名单勾选 App 绕过；与“按应用路由规则”互不混淆（VpnService 层，与内核无关） | 设置页截图 + 两 App 出口对比/日志 | 未实测 | `evidence/TBD/PV-SB/`、`PV-MH/`、`PV-XR/` | 单测/清单检查；三内核真机未测 |
 | FK-SB / FK-MH / FK-XR | FakeIP 域名规则（三内核各一次） | 1) 开启 FakeIP（sing-box dns fakeip / Mihomo enhanced-mode fake-ip / Xray fakeDns+sniffing destOverride）；2) 添加域名规则（如 `DOMAIN-SUFFIX example.com` 指定出站）并确保该域名需经 FakeIP 解析；3) 访问该域名，核对规则按域名命中而非按假 IP 落入 `ip_is_private`/错误出站；4) 导出日志定位 fakeip/域名规则命中（如 `198.18.x.x`、fakeip domain 还原） | 域名规则生效；FakeIP 地址不导致规则误判/绕过；解析与出站符合预期 | 访问结果 + 日志 fakeip/规则行 + 配置预览 | 未实测 | `evidence/TBD/FK-SB/`、`FK-MH/`、`FK-XR/` | 单测（FakeIP 豁免顺序/配置生成）；真机未测 |
 | BL-SB / BL-MH / BL-XR | 绕过局域网（三内核各一次） | 1) 开启“绕过局域网”（bypassLan）并保持代理连接；2) 从设备访问局域网受控主机（私有 IP），确认直连成功且不走代理；3) 对照关闭 bypassLan 时行为；4) 日志定位私有地址直连规则（sing-box `ip_cidr` 私网段 / Mihomo `IP-CIDR` / Xray `ip` 列表，三核同一 `LanBypassRules`：RFC1918 + 链路本地） | 私有地址直连成功、不经过代理节点；**仅规则模式生效**（全局/直连不生成 bypassLan） | 局域网访问结果截图/输出 + 日志 + 配置预览 | 未实测 | `evidence/TBD/BL-SB/`、`BL-MH/`、`BL-XR/` | 单测（私网段生成/顺序）；真机未测 |
@@ -279,7 +277,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | UN-SB-VLESSENC | sing-box + VLESS Encryption 节点 | 选择 VLESS encryption 非 none 节点并以 sing-box 连接 | 明确报错，不启动，不静默把 encryption 当 none | 错误截图 + 日志 | 未实测 | `evidence/TBD/UN-SB-VLESSENC/` | core-link 单测；矩阵 sing-box ❌ |
 | UN-SB-TSUBASA | sing-box + tsubasa 预留节点 | 选择 tsubasa 节点并连接 | 明确报错（预留协议不支持），不启动 | 错误截图 + 日志 | 未实测 | `evidence/TBD/UN-SB-TSUBASA/` | 单测；`EngineGoldenTest` 三内核拒绝用例 |
 | UN-MH-MATRIX | Mihomo + 矩阵不支持的组合（例：AnyTLS/Naive/XHTTP/ECH、PROTOCOL 规则、`.srs` 规则集、链式组跳等） | 按 `EngineCapabilities` 矩阵逐条构造 Mihomo 不支持项，逐条连接/生成 | 每条都返回带 path 的明确错误；不启动；不静默丢弃/改语义/回退直连；错误不泄凭据 | 每条错误截图/文本 + 日志 + 矩阵对照清单 | 未实测 | `evidence/TBD/UN-MH-MATRIX/` | `EngineCapabilitiesTest`（已合并）；Mihomo 生成器单测；真机未测 |
-| UN-XR-MATRIX | Xray + 矩阵不支持的组合（例：Hysteria1/TUIC/AnyTLS/Naive/SSH、PACKAGE/UID、invert、`.srs` 规则集、链式组跳、HTTP/H2/QUIC 传输等） | 同 UN-MH-MATRIX（Xray 列） | 同上 | 同上 | 未实测 | `evidence/TBD/UN-XR-MATRIX/` | `EngineCapabilitiesTest`；Xray 生成器单测；真机未测 |
+| UN-XR-MATRIX | Xray + 矩阵不支持的组合（例：Hysteria1/TUIC/AnyTLS/Naive/SSH、invert、`.srs` 规则集、链式组跳、HTTP/H2/QUIC 传输等） | 同 UN-MH-MATRIX（Xray 列） | 同上 | 同上 | 未实测 | `evidence/TBD/UN-XR-MATRIX/` | `EngineCapabilitiesTest`；Xray 生成器单测；真机未测 |
 | UN-ANY-CHAIN | 三内核链式非法组合：少于两跳 / 缺失跳 / 重复跳 / 自引用 / 环 / 分组跳位置非法 / 节点禁用 / 节点 detour 冲突 | 分别构造并选中/引用该链式组连接 | 生成期报错（`CHAIN_*`、`DETOUR_*` 等），不启动，不回退直连/不截断链 | 每种错误截图/文本 + 日志 | 未实测 | `evidence/TBD/UN-ANY-CHAIN/` | A 线 + 三内核生成器单测（已合并）；真机未测 |
 | UN-ANY-RULESET | 三内核规则集缺失 / 非法规则值（CIDR/端口/UID/协议/正则/空值等）/ `.srs` 在不支持内核上 | 配置引用未缓存 `.srs`（sing-box）或 `.srs`（Mihomo/Xray 应报不支持）、非法规则值并连接；Mihomo/Xray 内置 GEOSITE/GEOIP 场景按 3.4 单独验证 | 生成期明确报错（`RULESET_MISSING`/`INVALID_RULE`/`ERROR_UNSUPPORTED_*` 等），不启动；不静默跳过规则 | 错误截图/文本 + 日志 | 未实测 | `evidence/TBD/UN-ANY-RULESET/` | 单测（三内核生成器与矩阵已合并）；真机未测 |
 | UN-ANY-OUTBOUND | 三内核规则引用不存在/被禁用节点或分组、文件夹组作规则出站、标签冲突 | 配置后连接 | 生成期明确报错（`MISSING_OUTBOUND`/`GROUP_NOT_OUTBOUND`/`DUPLICATE_TAG` 等），不启动 | 错误截图/文本 + 日志 | 未实测 | `evidence/TBD/UN-ANY-OUTBOUND/` | 单测 |
@@ -318,7 +316,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | 3. 国内直连 / 国外代理 | 开启 bypassCn，分别用国内直连域名和国外域名对比出口 IP（ipwho.is/受控探测）；记录日志出站 | 国内目标出口=本地直连、国外目标出口=节点；规则命中/出站行可定位；配置预览没有把 FakeIP 或国内域名误送代理 |
 | 4. DNS 不泄漏 | 开启 FakeIP 与 bypassCn，访问国外域名与国内域名；导出日志与配置预览 | 国外域名经代理 DNS/按配置，国内域名走直连 DNS；直接域名 DNS 不出现走代理泄漏；Mihomo 无 `DNS_BOOTSTRAP_INVALID`，`default-nameserver` 为纯 IP UDP/TCP；Xray FakeIP 配置有 `sniffing`、`metadataOnly=false`、`routeOnly=false`；出现 `route(dns-fakeip)` 属正常，缺失 FakeIP 不应把 `198.18/2001:2` 发给节点 |
 | 5. UDP | 经 VPN 做 QUIC/HTTP3 或 DNS over UDP 探测；导出日志 | UDP 转发/直连成功；有对应 UDP 入站与出站日志；Xray 原生 `tun` inbound 路径下仍可用 |
-| 6. 按应用路由 | sing-box 配置 PACKAGE/UID 并对比出口；当前 Android Mihomo 验证 owner 查询不可用时明确拒绝；Xray 按能力验证错误/降级提示；三核 VPN 分应用名单另验 | sing-box 日志 `found package name`/命中出站正确；Mihomo PACKAGE/UID 明确报错且不启动；Xray 不静默丢规则；未取得真机命中与出口证据的能力不得写成通过 |
+| 6. 按应用路由 | 三核逐一执行 3.6 的 PA 流程，另验 VPN 分应用名单 | 同时核对包名、UID、规则、出站和两款应用实际结果，缺一项保持待验 |
 
 **18 格清单（逐格状态均为待用户真机验收）**：
 
@@ -347,7 +345,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | GEO-OFFLINE | 断网/飞行模式无 geodata 下载 | 飞行模式下（或阻断网络）冷启动/重载 Mihomo/Xray 并开 bypassCn；另检查配置预览 | 不尝试在线下载 geodata；首次日志 `[geodata] provisioned offline geodata`，后续不再需要下载；配置含 `geo-auto-update: false`；若资产损坏则 `[geodata] failed to provision bundled geodata` 并拒绝启动、不静默直连 | 待用户真机验收 |
 | GEO-WRONG | geodata 损坏 fail-closed | 在开发构建/受控环境篡改 `files/geosite.dat` 后启动 | 日志 `离线 geodata SHA256 校验失败：...拒绝以损坏数据启动...`；Mihomo/Xray 不启动；不得回退直连 | 待用户真机验收 |
 | XR-FAKEIP | Xray FakeIP 与缺失记录 | 开启 FakeIP 连续连接；再切到其他内核/重启后观察旧 fakeIP 域名访问；导出日志 | 配置：`fakeDns` 的 `ipPool/poolSize`、sniffing、`metadataOnly=false`、fakeIP 段 blackhole；缺记录日志限频（5 秒）；用户 IP-CIDR 指 FakeIP 段 DIRECT 应被 `FAKEIP_RANGE_DIRECT` 拦截；Mihomo 开启 FakeIP 时记录缺失不保证不发假 IP；无 `invalid fakeDNS setting`；**未证实项不得写通过** | 待用户真机验收 |
-| F-PROCFS | procfs 能力未证实 | 在目标 Android 版本上启用 sing-box 按应用规则，制造 getConnectionOwnerUid 失败；观察 owner 日志与路由命中 | 有 `[owner] procfs fallback matched uid=...` 或明确未命中；按应用命中与日志一致；若 /proc 受限则记为“能力未证实/环境限制”，不得据此宣称通过 | 待用户真机验收 |
+| F-PROCFS | 系统连接归属 | API 26–28 检查可读的 /proc/net 原始元组，API 29 及以上检查活动 VPN 的 getConnectionOwnerUid。分别制造归属不可用 | 归属不明时阻断。API 29 及以上不回退到 procfs。已知归属须核对包名、UID、规则与实际出站 | 待用户真机验收 |
 | F-FAKEIP-X | FakeIP 跨内核限制 | FakeIP 开启下 Xray→sing-box/Mihomo 切换后访问旧域名，导出日志 | 旧 fakeIP 缺记录日志 5 秒限频（带 `suppressed=`），不静默改走错误出站、不直连；连接失败可重试；Xray 无持久化如实记录 | 待用户真机验收 |
 | G-IPV6 | IPv6 关/自动/开 | 分别在 IPv6 关、自动（在仅有 IPv4 的 Wi-Fi 与有全局 IPv6 的网络各一次）、开三档连接并导出日志/配置预览 | 关闭：`IPv6 mode=disabled by setting...AAAA queries return empty NOERROR`；自动：`IPv6 mode=auto (configured, effective=enabled 或 disabled...)`，`[ENGINE] active config prepared: ... ipv6Configured=auto ipv6Effective=...`；开启：`IPv6 mode=enabled by setting...`；TUN 地址/路由与 effective 一致 | 待用户真机验收 |
 | E-STORE | GLOBAL/store-selected 提示 | 在 Mihomo 模式下切全局/规则，组内手动选节点后 reload/重启；导出日志与 UI 提示 | GLOBAL 首启日志 `Mihomo GLOBAL 模式已落地选中出站：...`；规则模式 `Mihomo 规则/直连模式已生效...`；UI 出现 `store-selected=false：reload/重启后组内手动选择会回到配置顺序首节点` 提示；组内选择行为与提示一致 | 待用户真机验收 |
@@ -444,7 +442,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | IP6-1015 | IPv6 AUTO 跟随 | AUTO 模式切 Wi-Fi/移动网络 IPv6 能力变化→自动重建 TUN；日志 `IPV6_AUTO_FOLLOW`/reload 结果；失败旧会话保留并报错；非 AUTO 不重建 | 待用户真机验收 |
 | UP-1015 | App 检查更新 | 低版本包提示发现 1.0.15 并显示更新日志/下载按钮；当前版不提示；断开网络手动检查显示失败原因、自动检查静默 | 待用户真机验收 |
 | GD-1015 | geodata 更新/首启下载 | 全新安装无 geodata 首启 Mihomo/Xray 自动下载或离线明确提示 fail-closed；设置显示日期/手动更新；模拟失败旧数据保留；12h Worker；APK 实测 56.9MB；未知 marker 可分类/自愈，已知 marker 损坏仍 fail-closed | 待用户真机验收 |
-| SR-1015 | 节点拖拽/应用选择器 | 手动排序长按拖拽松手落盘重启保持；规则选 PACKAGE/UID 从应用列表勾选保存；连接后该应用命中日志 `found package name`/`match`；VPN 分应用搜索多选/清除 | 待用户真机验收 |
+| SR-1015 | 节点拖拽/应用选择器 | 手动排序长按拖拽松手落盘重启保持；规则选 PACKAGE/UID 从应用列表勾选保存；连接后核对该应用的 `[app-route]` 决策和实际出口；VPN 分应用搜索多选/清除 | 待用户真机验收 |
 | SB-1015 | 订阅失败通知/经代理 | 断网更新失败通知+点击进订阅页+旧节点保留；设置经代理更新需连接+本地入站，关闭时明确失败不回退直连；日志标注 direct/proxy | 待用户真机验收 |
 | UP2-1015 | 1.0.14→1.0.15 覆盖安装 | 同签名覆盖安装 v1.0.15，数据/节点/设置/累计流量保留、可连接；已有 geodata 仍可用（1.0.15 已发 Release：https://github.com/seventhrainyday/YUY-Box/releases/tag/v1.0.15 ，可下载 CI 构建的签名 Release 包） | 待用户真机验收 |
 
@@ -465,9 +463,9 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 
 | # | 项目 | 步骤/期望（日志关键字） | 状态 |
 |---|---|---|---|
-| 1 | 三核 PACKAGE 规则命中 | 规则模式加 PACKAGE/UID 规则到指定出站，用命中/未命中包分别验证；sing-box 日志 `found package`、Mihomo 进程命中（`find-process-mode: always`，fallback 时警告）、Xray DIRECT 规则翻译为 disallowed 或三选一弹窗 | 待用户真机验收 |
+| 1 | 三核 PACKAGE 规则命中 | 执行 3.6 的 PA-SB、PA-MH、PA-XR，用两款应用的新连接验证指定节点、直连和拒绝，并对照 `[app-route]` 决策 | 待用户真机验收 |
 | 2 | bypassCn 开启时分应用不被截胡 | bypassCn 开 + 分应用代理规则：用户规则先于 bypassLan/bypassCn 命中，日志可见规则命中顺序 | 待用户真机验收 |
-| 3 | Xray 带 PACKAGE 代理规则降级 | Xray 下 PACKAGE→代理规则：弹三选一降级弹窗（不整份失败），按所选策略生效；取消/不降级应明确报错不启动 | 待用户真机验收 |
+| 3 | Xray 按应用指定节点 | 目标应用命中指定节点，控制应用走默认节点。再删除目标节点，确认明确报错且规则未被自动跳过或停用 | 待用户真机验收 |
 | 4 | 规则拖拽排序三核生效 | 规则页拖拽重排落盘（`reorderRules` 双写），重开/重启保持；新规则默认在顶部；三核生成的规则顺序与界面一致 | 待用户真机验收 |
 | 5 | 局域网域名可达 / 国内域名直连解析 | LAN 域常驻 + `geosite-cn`→直连 DNS：局域网域名可达，国内域名直连解析（不走代理 DNS） | 待用户真机验收 |
 | 6 | IPv6 禁用不泄漏 | IPv6 DISABLED：`::/0 REJECT`、AAAA 空答（HTTPS/SVCB 亦空）、FakeIP range6 不分配/不泄漏 | 待用户真机验收 |
