@@ -234,7 +234,8 @@ object UpdateChecker {
         is SocketTimeoutException, is InterruptedIOException -> "检查更新超时，请检查网络后重试"
         is UnknownHostException -> "检查更新失败：无法解析 GitHub 地址，请检查网络"
         is ConnectException -> "检查更新失败：无法连接 GitHub，请检查网络"
-        else -> "检查更新失败：${t.message?.take(120) ?: t.javaClass.simpleName}"
+        // Platform errors can contain a URL, proxy credentials or a private endpoint.
+        else -> "检查更新失败，请检查网络后重试"
     }
 
     /**
@@ -393,5 +394,31 @@ object UpdateChecker {
     private fun compareNumeric(a: String, b: String): Int {
         if (a.length != b.length) return a.length.compareTo(b.length)
         return a.compareTo(b)
+    }
+}
+
+/** Called on the ViewModel's main dispatcher. A tap during a startup check must show its
+ * outcome, including an error or an up-to-date result, without sending a second request. */
+internal class UpdateCheckRequests {
+    private var pending: UpdateCheckTrigger? = null
+
+    suspend fun run(manual: Boolean, fetch: suspend () -> UpdateInfo): Pair<UpdateCheckTrigger, Result<UpdateInfo>>? {
+        if (pending != null) {
+            if (manual) pending = UpdateCheckTrigger.MANUAL
+            return null
+        }
+        pending = if (manual) UpdateCheckTrigger.MANUAL else UpdateCheckTrigger.AUTOMATIC
+        try {
+            val result = try {
+                Result.success(fetch())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            return checkNotNull(pending) to result
+        } finally {
+            pending = null
+        }
     }
 }

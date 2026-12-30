@@ -52,8 +52,9 @@ import com.yuybox.app.test.TcpProbeOutcome
 import com.yuybox.app.test.TcpTester
 import com.yuybox.app.util.ConfigHash
 import com.yuybox.app.util.UpdateChecker
+import com.yuybox.app.util.UpdateCheckException
 import com.yuybox.app.util.UpdateCheckPolicy
-import com.yuybox.app.util.UpdateCheckTrigger
+import com.yuybox.app.util.UpdateCheckRequests
 import com.yuybox.core.backup.BackupCodec
 import com.yuybox.core.backup.BackupException
 import com.yuybox.core.backup.BackupPayload
@@ -335,7 +336,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var stopRequested = false
     private var unlockedInSession = false
     private var testJob: Job? = null
-    private var updateCheckJob: Job? = null
+    private val updateChecks = UpdateCheckRequests()
     private val processedDelays = LinkedHashSet<String>()
     private var lastScheduledAuto: Boolean? = null
     private var lastScheduledInterval: Int? = null
@@ -2659,31 +2660,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 自动检查只在发现严格更新的正式版时展示；失败/无更新静默，仅恢复原状态并写日志。
      */
     fun checkForUpdates(manual: Boolean = true) {
-        if (updateCheckJob?.isActive == true) return
-        val trigger = if (manual) UpdateCheckTrigger.MANUAL else UpdateCheckTrigger.AUTOMATIC
-        val previous = _ui.value.updateState
-        _ui.update { state ->
-            state.copy(
-                updateState = if (manual) {
-                    UpdateState(checking = true)
-                } else {
-                    previous.copy(checking = true)
-                },
-            )
-        }
-        updateCheckJob = viewModelScope.launch {
-            val result = try {
-                Result.success(
-                    UpdateChecker.check(
-                        repo = BuildConfig.UPDATE_REPO,
-                        currentVersion = BuildConfig.VERSION_NAME,
-                        preferredAbi = Build.SUPPORTED_ABIS.firstOrNull(),
-                    ),
+        viewModelScope.launch {
+            val previous = _ui.value.updateState
+            val (trigger, result) = updateChecks.run(manual) {
+                _ui.update { state ->
+                    val initial = if (manual) UpdateState() else previous
+                    state.copy(updateState = initial.copy(checking = true))
+                }
+                UpdateChecker.check(
+                    repo = BuildConfig.UPDATE_REPO,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    preferredAbi = Build.SUPPORTED_ABIS.firstOrNull(),
                 )
-            } catch (t: Throwable) {
-                if (t is kotlinx.coroutines.CancellationException) throw t
-                Result.failure<com.yuybox.app.util.UpdateInfo>(t)
-            }
+            } ?: return@launch
             _ui.update { state ->
                 result.fold(
                     onSuccess = { info ->
@@ -2706,7 +2695,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     },
                     onFailure = { t ->
-                        val message = t.message ?: "检查更新失败"
+                        val message = if (t is UpdateCheckException) LogRedactor.redact(t.message ?: "检查更新失败")
+                            else UpdateChecker.describeNetworkFailure(t)
                         if (UpdateCheckPolicy.shouldShowFailure(trigger)) {
                             PersistentLog.append("WARN", "[UPDATE] manual check failed: $message")
                             state.copy(updateState = UpdateState(error = message))
