@@ -5,12 +5,16 @@ import androidx.room.Query
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
+// Connection snapshots and the diagnostics UI must feed the generators in identical order.
+private const val PROFILE_LIST_QUERY = "SELECT * FROM profiles ORDER BY sortOrder ASC, name COLLATE NOCASE ASC, id ASC"
+private const val GROUP_LIST_QUERY = "SELECT * FROM groups ORDER BY sortOrder ASC, name COLLATE NOCASE ASC, id ASC"
+
 @Dao
 interface ProfileDao {
-    @Query("SELECT * FROM profiles ORDER BY sortOrder ASC, name COLLATE NOCASE ASC")
+    @Query(PROFILE_LIST_QUERY)
     fun observeAll(): Flow<List<ProfileEntity>>
 
-    @Query("SELECT * FROM profiles")
+    @Query(PROFILE_LIST_QUERY)
     suspend fun getAll(): List<ProfileEntity>
 
     @Query("SELECT * FROM profiles WHERE id = :id")
@@ -43,10 +47,10 @@ interface ProfileDao {
 
 @Dao
 interface GroupDao {
-    @Query("SELECT * FROM groups ORDER BY sortOrder ASC, name COLLATE NOCASE ASC")
+    @Query(GROUP_LIST_QUERY)
     fun observeAll(): Flow<List<GroupEntity>>
 
-    @Query("SELECT * FROM groups")
+    @Query(GROUP_LIST_QUERY)
     suspend fun getAll(): List<GroupEntity>
 
     @Upsert
