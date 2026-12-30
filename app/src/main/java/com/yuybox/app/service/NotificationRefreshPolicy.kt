@@ -10,7 +10,8 @@ package com.yuybox.app.service
  * - 亮屏后 [interactive] 代回 true，下一次 [intervalMs] 立刻回到 1s；服务层同时用
  *   ACTION_SCREEN_ON 广播立即唤醒刷新循环（不需要轮询频谱就能恢复实时速度）。
  *
- * 进程/服务侧只做「等多久」判断；是否重建通知仍由服务按 foregroundStarted/stopping 决定。
+ * [NotificationRefreshDriver] 仅在 STARTED 时使用周期策略；其余状态取消周期等待，
+ * 由独立的状态变化收集器立即通知。是否重建通知仍由服务按 foregroundStarted/stopping 决定。
  */
 class NotificationRefreshPolicy(
     private val interactive: () -> Boolean,

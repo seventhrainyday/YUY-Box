@@ -548,46 +548,36 @@ class YuyVpnService : VpnService(), EngineHost {
                 if (status == ConnectionStatus.STARTED) scheduleIpv6AutoFollowEvaluation()
             }
         }
-        // 速度/总量通知刷新：亮屏 1s，息屏 10s（NotificationRefreshPolicy）。
+        // 仅 STARTED 时周期刷新速度/总量通知：亮屏 1s，息屏 10s；其余状态挂起，不轮询。
         // 不持 WakeLock、不用 AlarmManager；息屏时不做 1s 级重建通知。屏幕 ON/OFF 广播会立刻
         // 唤醒本循环，因此亮屏后立即恢复 1s 实时速度。状态/节点/模式/错误变化由下方独立收集器立即刷新。
         ioScope.launch {
             val policy = NotificationRefreshPolicy(
                 interactive = { runCatching { powerManager.isInteractive }.getOrDefault(true) },
             )
-            var lastLoggedIntervalMs = -1L
-            var nextRefreshAtMs = SystemClock.elapsedRealtime()
-            while (isActive) {
-                val intervalMs = policy.intervalMs()
-                if (intervalMs != lastLoggedIntervalMs) {
-                    lastLoggedIntervalMs = intervalMs
+            NotificationRefreshDriver(policy).run(
+                status = ServiceState.status,
+                screenWakeups = screenStateWakeups,
+                onIntervalChanged = { intervalMs ->
                     serviceLog(
                         ServiceState.LEVEL_INFO,
                         "power: notification refresh interval=${intervalMs}ms interactive=${policy.isInteractive()} (no wakelock)",
                     )
-                }
-                val waitMs = (nextRefreshAtMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-                val woken = if (waitMs <= 0L) {
-                    false
-                } else {
-                    withTimeoutOrNull(waitMs) { screenStateWakeups.receive() } != null
-                }
-                if (woken) {
-                    // 亮屏/息屏切换：立即按新间隔刷新一次（亮屏恢复 1s 实时速度）。
-                    nextRefreshAtMs = SystemClock.elapsedRealtime()
-                } else {
-                    refreshTrafficSplit()
-                    if (foregroundStarted && !stopping) {
-                        runCatching {
-                            notificationManager.notify(
-                                YuyNotifications.NOTIFICATION_ID,
-                                YuyNotifications.buildStatusNotification(this@YuyVpnService),
-                            )
+                },
+                refresh = {
+                    if (ServiceState.status.value == ConnectionStatus.STARTED) {
+                        refreshTrafficSplit()
+                        if (foregroundStarted && !stopping) {
+                            runCatching {
+                                notificationManager.notify(
+                                    YuyNotifications.NOTIFICATION_ID,
+                                    YuyNotifications.buildStatusNotification(this@YuyVpnService),
+                                )
+                            }
                         }
                     }
-                    nextRefreshAtMs = SystemClock.elapsedRealtime() + intervalMs
-                }
-            }
+                },
+            )
         }
         // 引擎/路由/绕过大陆/状态/节点/错误摘要变化时立即刷新通知（不等下一个速度 tick，息屏同样立即）。
         ioScope.launch {
