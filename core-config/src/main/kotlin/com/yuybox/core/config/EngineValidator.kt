@@ -400,7 +400,7 @@ internal class EngineValidator(
             val muxNormalized = muxRaw.lowercase()
             val off = muxNormalized in setOf("none", "off", "false", "0")
             if (!off) {
-                if (muxNormalized !in setOf("true", "1", "smux", "yamux", "h2mux")) {
+                if (muxNormalized !in setOf("true", "on", "1", "smux", "yamux", "h2mux")) {
                     error("INVALID_FIELD", "fields.${FieldKeys.MUX}", "多路复用协议不受支持：$muxRaw", "可用值：smux、yamux、h2mux，留空或 none 关闭")
                 }
             }

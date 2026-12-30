@@ -25,6 +25,19 @@ class GeneratorSafetyRegressionTest {
     }
 
     @Test
+    fun paddedRealityAliasCannotBypassRequiredKeyValidation() {
+        val profile = node().copy(fields = node().fields + mapOf(
+            FieldKeys.SECURITY to " ReAlItY ",
+            FieldKeys.SNI to "example.com",
+        ))
+        for (engine in KernelEngine.entries) {
+            val result = EngineConfigs.generate(EngineFixtures.request(listOf(profile)), engine)
+            assertTrue("$engine must reject Reality without a key: $result", result is EngineConfigResult.Failure)
+            assertTrue((result as EngineConfigResult.Failure).errors.any { it.path.endsWith("fields.${FieldKeys.PUBLIC_KEY}") })
+        }
+    }
+
+    @Test
     fun mihomoRejectsCommaRegexInsteadOfWritingBrokenCsv() {
         val base = request()
         val req = base.copy(rules = listOf(EngineFixtures.rule("regex", RuleType.DOMAIN_REGEX, "a{1,3}.*", OutboundRefs.DIRECT)))

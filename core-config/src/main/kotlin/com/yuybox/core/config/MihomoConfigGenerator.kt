@@ -375,7 +375,8 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             if (g.type == GroupType.CHAIN) resolveChain(g)?.let { chainHops[g.id] = it; chainHopTags[g.id] = ChainTags.hopTags(g.id, it.size) }
         }
 
-        val validIds = profiles.withIndex().filter { (i, p) -> usable(p, i) && p.id !in invalidIds }.map { it.value.id }.toSet()
+        val validIds = if (isDirect) emptySet() else profiles.withIndex()
+            .filter { (i, p) -> usable(p, i) && p.id !in invalidIds }.map { it.value.id }.toSet()
 
         // 构建 proxies
         val proxies = ArrayList<Map<String, Any?>>()
@@ -703,6 +704,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         if (isRule) rules.filter { it.enabled }.forEach { r -> if (OutboundRefs.isGroup(r.outbound)) referencedGroupIds += OutboundRefs.groupId(r.outbound) }
         selectedGroup?.let { referencedGroupIds += it.id }
         for (g in groups) {
+            if (isDirect) continue
             if (g.type == GroupType.FOLDER || g.type == GroupType.CHAIN) continue
             val members = groupMembers(g)
             val memberIds = members.map { it.id }

@@ -666,7 +666,7 @@ private class Generator(private val request: ConfigRequest) {
         }
         val publicKey = profile.field(FieldKeys.PUBLIC_KEY).trim()
         val shortId = profile.field(FieldKeys.SHORT_ID).trim()
-        val reality = profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).equals("reality", ignoreCase = true)
+        val reality = profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).trim().equals("reality", ignoreCase = true)
         if ((reality || publicKey.isNotEmpty()) && publicKey.isNotEmpty() &&
             decodeBase64Lenient(publicKey)?.size != 32
         ) {

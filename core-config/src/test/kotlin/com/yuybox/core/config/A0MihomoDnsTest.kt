@@ -222,11 +222,12 @@ class A0MihomoDnsTest {
                 safety + lanRules + "MATCH,DIRECT",
                 ruleValues(directYaml),
             )
-            val globalYaml = success(scenario(RouteMode.GLOBAL, bypassCn = true, fakeIp = fakeIp, rules = userRules)).content
+            val global = success(scenario(RouteMode.GLOBAL, bypassCn = true, fakeIp = fakeIp, rules = userRules))
+            val globalYaml = global.content
             assertTrue("$label global 顶层必须为 mode: rule:\n$globalYaml", globalYaml.contains("mode: \"rule\""))
             assertEquals(
                 "$label global 只能有 FakeIP 安全规则 + 局域网域名常驻直连 + MATCH,GLOBAL（显式 GLOBAL 组选中语义）",
-                safety + lanRules + "MATCH,GLOBAL",
+                safety + "IN-TYPE,HTTP/HTTPS/SOCKS,${global.finalTag}" + lanRules + "MATCH,GLOBAL",
                 ruleValues(globalYaml),
             )
             assertTrue("$label global 必须保留显式 GLOBAL 组:\n$globalYaml", globalYaml.contains("name: \"GLOBAL\""))
