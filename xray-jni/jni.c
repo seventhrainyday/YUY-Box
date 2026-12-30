@@ -6,8 +6,8 @@
 //
 //   object XrayNative {
 //       init { System.loadLibrary("xray") }
-//       external fun start(configJson: String, tunFd: Int, homeDir: String): String?
-//       external fun stop(): String?
+//       external fun nativeStart(configJson: String, tunFd: Int, homeDir: String, generation: Long): String?
+//       external fun nativeStop(): String?
 //       external fun version(): String
 //       external fun queryStats(): String
 //   }
@@ -17,8 +17,8 @@
 //   queryStats(): {"<outboundTag>":{"uplink":<bytes>,"downlink":<bytes>}} or "{}".
 //
 // JNI entry points (Go //export symbols from main.go):
-//   Java_com_yuybox_app_engine_xray_XrayNative_start
-//   Java_com_yuybox_app_engine_xray_XrayNative_stop
+//   Java_com_yuybox_app_engine_xray_XrayNative_nativeStart
+//   Java_com_yuybox_app_engine_xray_XrayNative_nativeStop
 //   Java_com_yuybox_app_engine_xray_XrayNative_version
 //   Java_com_yuybox_app_engine_xray_XrayNative_queryStats
 //
@@ -30,14 +30,88 @@
 // freed with free() after NewStringUTF copies it into the JVM heap. Java strings are
 // copied and their UTF chars released before calling into Go, so no JNI charset
 // pointer or local reference outlives the call. Only the returned jstring is a new
-// local reference; it is returned to the JVM and freed automatically on return to
-// Java. No DeleteLocalRef is needed because no other local refs are created.
+// local reference. Native worker callbacks use a fresh JNI frame for each call.
 
 #include <jni.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "_cgo_export.h"
+
+// Resolve in the app class loader at library load time. Never pin a service or
+// JNIEnv globally. gVisor invokes us from arbitrary native threads.
+static JavaVM *vm;
+static jclass bridge;
+static jmethodID lookup_uid, report_route;
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved) {
+    JNIEnv *env;
+    if ((*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+    jclass cls = (*env)->FindClass(env, "com/yuybox/app/engine/xray/XrayNative");
+    if (!cls) return JNI_ERR;
+    lookup_uid = (*env)->GetStaticMethodID(env, cls, "lookupUid", "(JILjava/lang/String;ILjava/lang/String;I)I");
+    if (!lookup_uid) return JNI_ERR;
+    report_route = (*env)->GetStaticMethodID(env, cls, "reportRoute", "(JILjava/lang/String;Ljava/lang/String;)V");
+    if (!report_route) return JNI_ERR;
+    bridge = (*env)->NewGlobalRef(env, cls);
+    if (!bridge) return JNI_ERR;
+    vm = jvm;
+    return JNI_VERSION_1_6;
+}
+
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *jvm, void *reserved) {
+    JNIEnv *env;
+    if ((*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
+        (*env)->DeleteGlobalRef(env, bridge);
+    }
+}
+
+static JNIEnv *begin_callback(int *attached) {
+    JNIEnv *env = NULL;
+    if (!vm) return NULL;
+    jint status = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+    if (status == JNI_EDETACHED) {
+        if ((*vm)->AttachCurrentThread(vm, (void *)&env, NULL) != JNI_OK) return NULL;
+        *attached = 1;
+    } else if (status != JNI_OK) {
+        return NULL;
+    }
+    if ((*env)->PushLocalFrame(env, 4) < 0) {
+        (*env)->ExceptionClear(env);
+        if (*attached) (*vm)->DetachCurrentThread(vm);
+        return NULL;
+    }
+    return env;
+}
+
+static int end_callback(JNIEnv *env, int attached) {
+    int failed = (*env)->ExceptionCheck(env);
+    if (failed) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    if (attached) (*vm)->DetachCurrentThread(vm);
+    return failed;
+}
+
+int xrayLookupUid(long long generation, int protocol, char *src, int src_port, char *dst, int dst_port) {
+    int attached = 0;
+    JNIEnv *env = begin_callback(&attached);
+    if (!env) return -1;
+    jstring source = (*env)->NewStringUTF(env, src);
+    jstring destination = source ? (*env)->NewStringUTF(env, dst) : NULL;
+    jint uid = destination ? (*env)->CallStaticIntMethod(env, bridge, lookup_uid, (jlong)generation,
+                                                         protocol, source, src_port, destination, dst_port) : -1;
+    return end_callback(env, attached) ? -1 : uid;
+}
+
+void xrayReportRoute(long long generation, int uid, char *rule, char *outbound) {
+    int attached = 0;
+    JNIEnv *env = begin_callback(&attached);
+    if (!env) return;
+    jstring name = (*env)->NewStringUTF(env, rule);
+    jstring tag = name ? (*env)->NewStringUTF(env, outbound) : NULL;
+    if (tag) (*env)->CallStaticVoidMethod(env, bridge, report_route, (jlong)generation, uid, name, tag);
+    end_callback(env, attached);
+}
 
 // Copies a Java string to a NUL-terminated UTF-8 C string. The JNI UTF chars are
 // released immediately after copying. Returns NULL for a NULL jstring or when
@@ -78,9 +152,9 @@ static jstring take_jstring(JNIEnv *env, char *text) {
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_yuybox_app_engine_xray_XrayNative_start(JNIEnv *env, jclass clazz,
+Java_com_yuybox_app_engine_xray_XrayNative_nativeStart(JNIEnv *env, jclass clazz,
                                                  jstring configJson, jint tunFd,
-                                                 jstring homeDir) {
+                                                 jstring homeDir, jlong generation) {
     char *config = NULL;
     char *home = NULL;
     char *error = NULL;
@@ -92,25 +166,23 @@ Java_com_yuybox_app_engine_xray_XrayNative_start(JNIEnv *env, jclass clazz,
     }
     config = copy_jstring_utf(env, configJson);
     if (config == NULL) {
-        // OutOfMemoryError is pending; NULL lets the JVM throw it instead of
-        // reporting a successful start.
-        return NULL;
+        return (*env)->ExceptionCheck(env) ? NULL : (*env)->NewStringUTF(env, "xray: config allocation failed");
     }
     if (homeDir != NULL) {
         home = copy_jstring_utf(env, homeDir);
         if (home == NULL) {
             free(config);
-            return NULL;
+            return (*env)->ExceptionCheck(env) ? NULL : (*env)->NewStringUTF(env, "xray: home allocation failed");
         }
     }
-    error = goXrayStart(config, (int)tunFd, home);
+    error = goXrayStart(config, (int)tunFd, home, generation);
     free(config);
     free(home);
     return take_jstring(env, error);
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_yuybox_app_engine_xray_XrayNative_stop(JNIEnv *env, jclass clazz) {
+Java_com_yuybox_app_engine_xray_XrayNative_nativeStop(JNIEnv *env, jclass clazz) {
     (void)clazz;
     return take_jstring(env, goXrayStop());
 }

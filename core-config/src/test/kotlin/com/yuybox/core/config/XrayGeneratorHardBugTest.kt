@@ -69,6 +69,34 @@ class XrayGeneratorHardBugTest {
     )
 
     @Test
+    fun guardedAppRulesPreserveSortOrderAndRestrictIdentityToTun() {
+        val request = EngineFixtures.request(
+            profiles = listOf(vless, vless.copy(id = "selected", name = "selected")),
+            rules = listOf(
+                EngineFixtures.rule("package", RuleType.PACKAGE, "org.example.one, org.example.two", OutboundRefs.profile("selected"), sortOrder = 2),
+                EngineFixtures.rule("uid", RuleType.UID, "10125", OutboundRefs.DIRECT, sortOrder = 3),
+                EngineFixtures.rule("port", RuleType.PORT, "5333", OutboundRefs.BLOCK, sortOrder = 1),
+                EngineFixtures.rule("deny", RuleType.UID, "10126", OutboundRefs.BLOCK, sortOrder = 4),
+            ),
+        ).copy(packageUidMap = mapOf("org.example.one" to 10123, "org.example.two" to 10124))
+        val result = success(request)
+        val routes = rules(root(result))
+        val apps = routes.filter { "user" in it }
+        assertEquals(listOf("yuy-app-PACKAGE-0", "yuy-app-UID-1", "yuy-app-UID-3"), apps.map { it["ruleTag"]!!.jsonPrimitive.content })
+        assertEquals(listOf("p_selected", "direct", "block"), apps.map { it["outboundTag"]!!.jsonPrimitive.content })
+        assertEquals(listOf("yuy-uid-10123", "yuy-uid-10124", "yuy-uid-10125", "yuy-uid-10126"),
+            apps.flatMap { r -> r["user"]!!.jsonArray.map { it.jsonPrimitive.content } })
+        assertTrue(apps.all { it["inboundTag"]!!.jsonArray.single().jsonPrimitive.content == "tun-in" })
+        assertEquals("5333", routes[routes.indexOf(apps.first()) - 1]["port"]!!.jsonPrimitive.content)
+        assertFalse(result.warnings.any { it.code == "XRAY_APP_RULE_TO_VPN" })
+
+        val unresolved = request.copy(packageUidMap = mapOf("org.example.one" to 10123))
+        assertTrue(failure(unresolved).errors.any { it.path == "rules[0].value" })
+        val missing = request.rules.first().copy(outbound = OutboundRefs.profile("missing"))
+        assertTrue(failure(request.copy(rules = listOf(missing))).errors.any { it.path == "rules[0].outbound" })
+    }
+
+    @Test
     fun protocolRuleWritesProtocolArrayInsteadOfNetwork() {
         val request = EngineFixtures.request(
             profiles = listOf(vless),

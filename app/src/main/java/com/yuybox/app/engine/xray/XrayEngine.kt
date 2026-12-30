@@ -51,15 +51,15 @@ import kotlinx.coroutines.withContext
  * 方法语义与 [XrayNative] 完全一致。
  */
 interface XrayBridge {
-    fun start(configJson: String, tunFd: Int, homeDir: String): String?
+    fun start(configJson: String, tunFd: Int, homeDir: String, owner: XrayOwnerCallback): String?
     fun stop(): String?
     fun version(): String
     fun queryStats(): String
 }
 
 private object JniXrayBridge : XrayBridge {
-    override fun start(configJson: String, tunFd: Int, homeDir: String): String? =
-        XrayNative.start(configJson, tunFd, homeDir)
+    override fun start(configJson: String, tunFd: Int, homeDir: String, owner: XrayOwnerCallback): String? =
+        XrayNative.start(configJson, tunFd, homeDir, owner)
 
     override fun stop(): String? = XrayNative.stop()
 
@@ -75,7 +75,7 @@ private object JniXrayBridge : XrayBridge {
  * - Xray 无 CommandServer/CommandClient，没有分组选择、连接列表、内核 URL 测速；
  *   出站切换/连接列表明确抛 [EngineException]；URL 测速走应用层 HEAD（经本地 mixed 入口），
  *   未连接或非当前链路明确失败，绝不伪造成功或假数据；
- * - access/error 日志由 Xray 写入配置指定的文件，JNI 不回调 Kotlin；本引擎除少量生命周期日志外，
+ * - 应用路由决策由 JNI 回传。access/error 日志由 Xray 写入配置指定的文件，本引擎除少量生命周期日志外，
  *   还 tail 这两个源文件（不含 DNS 查询明细，Xray access/error 不记录每次 DNS 解析）；
  * - 流量统计靠周期 [XrayBridge.queryStats]（依赖配置里的 stats/policy），
  *   轮询失败只降级遥测，不停止/重启内核，也不发 [EngineEvent.Failed]；
@@ -187,6 +187,11 @@ class XrayEngine internal constructor(
         eventChannel.trySend(event)
     }
 
+    private fun ownerCallback(host: EngineHost) = XrayOwnerCallback(host) { level, message ->
+        val log = EngineLog(level, LogRedactor.redact(message), logSeq.incrementAndGet(), clock())
+        emit(EngineEvent.Logs(listOf(log)))
+    }
+
     private fun emitPinnedLog(level: EngineLogLevel, message: String) {
         emit(
             EngineEvent.Logs(
@@ -230,7 +235,7 @@ class XrayEngine internal constructor(
                 // 启动前先清空源日志并从 offset=0 挂 tail，避免 Xray 启动最初几行在 tail 建立前写入而丢失。
                 prepareFreshLogTail(session)
                 EngineTrace.step("xray", "native start before", "fd=$fd home=${session.workingDir}")
-                val error = bridge.start(session.config, fd, session.workingDir)
+                val error = bridge.start(session.config, fd, session.workingDir, ownerCallback(host))
                 EngineTrace.step("xray", "native start after", "error=${error ?: "null"}")
                 if (error != null) throw EngineException(classifyStartError(error))
                 nativeStarted = true
@@ -331,7 +336,7 @@ class XrayEngine internal constructor(
                 // 新内核实例的连接 ID 可能从 1 重新计数：清掉上一次实例的重放去重表，
                 // 避免把新连接的同 ID/同内容日志误判为旧日志重放。
                 synchronized(logFileLock) { logReplayDedup.reset() }
-                val error = bridge.start(session.config, fd, session.workingDir)
+                val error = bridge.start(session.config, fd, session.workingDir, ownerCallback(attachedHost))
                 if (error != null) throw EngineException("Xray 配置重载失败：$error")
                 nativeStarted = true
                 // 27：reload 后同样做本地 mixed 入站监听后验，失败抛错由服务层回滚旧配置。

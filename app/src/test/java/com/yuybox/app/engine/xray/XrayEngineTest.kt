@@ -25,6 +25,7 @@ import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
@@ -49,7 +50,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 降级、停止、reload 与不支持操作；不加载 libxray，不触碰 Android API。
  */
 class XrayEngineTest {
-    private data class StartCall(val config: String, val tunFd: Int, val homeDir: String)
+    private data class StartCall(val config: String, val tunFd: Int, val homeDir: String, val owner: XrayOwnerCallback)
 
     private class FakeBridge : XrayBridge {
         val startCalls = ArrayList<StartCall>()
@@ -62,8 +63,8 @@ class XrayEngineTest {
         var onStart: (() -> Unit)? = null
 
         @Synchronized
-        override fun start(configJson: String, tunFd: Int, homeDir: String): String? {
-            startCalls += StartCall(configJson, tunFd, homeDir)
+        override fun start(configJson: String, tunFd: Int, homeDir: String, owner: XrayOwnerCallback): String? {
+            startCalls += StartCall(configJson, tunFd, homeDir, owner)
             onStart?.invoke()
             return startError
         }
@@ -89,6 +90,9 @@ class XrayEngineTest {
         var active = false
         var nextFd = 42
         var lastRequest: TunRequest? = null
+        var owner: SocketOwner? = null
+        var lookupFails = false
+        var tuple: List<Any> = emptyList()
 
         override fun openTun(request: TunRequest): Int {
             check(!active) { "同一时刻只允许一个 TUN" }
@@ -111,7 +115,11 @@ class XrayEngineTest {
             sourcePort: Int,
             destinationAddress: String,
             destinationPort: Int,
-        ): SocketOwner? = null
+        ): SocketOwner? {
+            tuple = listOf(ipProtocol, sourceAddress, sourcePort, destinationAddress, destinationPort)
+            if (lookupFails) throw SecurityException("unavailable owner")
+            return owner
+        }
 
         override fun interfaces(): List<HostInterface> = emptyList()
         override fun startDefaultInterfaceMonitor(listener: DefaultInterfaceListener) = Unit
@@ -143,6 +151,42 @@ class XrayEngineTest {
         assertTrue("$operation 应抛 EngineException，实际=$thrown", thrown is EngineException)
         val message = thrown?.message.orEmpty()
         assertTrue("$operation 应明确说明 Xray 不支持：$message", message.contains("Xray 不支持"))
+    }
+
+    @Test
+    fun ownerCallbackUsesOriginalTupleAndEmitsOnlyReportedDecisionsAcrossReload() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
+        try {
+            engine.start(session(), host)
+            val callback = bridge.startCalls.single().owner
+            fun uid() = callback.lookup(17, "2001:db8::2", 42222, "2001:db8::3", 443)
+            assertEquals(-1, uid())
+            host.owner = SocketOwner(userId = 0)
+            assertEquals(-1, uid())
+            host.owner = SocketOwner(userId = 10123)
+            host.lookupFails = true
+            assertEquals(-1, uid())
+            host.lookupFails = false
+            assertEquals(10123, uid())
+            assertEquals(listOf(17, "2001:db8::2", 42222, "2001:db8::3", 443), host.tuple)
+            callback.report(10123, "yuy-app-PACKAGE-0", "p_selected")
+            engine.reload(session())
+            val next = bridge.startCalls.last().owner
+            assertTrue(callback !== next)
+            next.report(-1, "owner-unavailable", "reject")
+            val logs = withTimeout(2_000) {
+                engine.events.filterIsInstance<EngineEvent.Logs>()
+                    .filter { event -> event.entries.any { it.message.startsWith("[app-route]") } }
+                    .take(2).toList().flatMap { it.entries }
+            }
+            assertEquals("[app-route] Xray uid=10123 rule=PACKAGE-0 outbound=p_selected", logs.first().message)
+            assertEquals("[app-route] Xray uid=-1 rule=owner-unavailable outbound=reject", logs.last().message)
+            assertEquals(EngineLogLevel.ERROR, logs.last().level)
+        } finally {
+            engine.stop()
+        }
     }
 
     @Test

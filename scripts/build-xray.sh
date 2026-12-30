@@ -155,6 +155,31 @@ else
 fi
 SRC_DIR="$(cd "$SRC_DIR" && pwd)"
 
+# 仅修改独立副本。零上下文补丁必须和已核对的 v26.9.30 文件逐字节一致，
+# 包括 XRAY_SRC 指向无 .git 的预取源码时。上游漂移就中止，不构建无 UID 守卫的库。
+PATCHED_DIR="$(mktemp -d "$WORK/xray-owner.XXXXXXXX")"
+trap 'rm -rf "$PATCHED_DIR"' EXIT
+if [ -e "$SRC_DIR/.git" ]; then
+  [ "$(git -C "$SRC_DIR" rev-parse HEAD)" = b26a91de4f3294e26a0ad0a970b81a386a41f789 ] || fail "unexpected Xray source revision"
+  git -C "$SRC_DIR" archive HEAD | tar -xC "$PATCHED_DIR"
+else
+  cp -R "$SRC_DIR/." "$PATCHED_DIR/"
+fi
+SRC_DIR="$PATCHED_DIR"
+(
+  cd "$SRC_DIR"
+  sha256sum --check --strict <<'EOF'
+d7e095dc32594f860d01ddbb564a4560150de0a95982fc64f1f293c668c01122  app/dispatcher/default.go
+f40f2b767d652117804dc1426eadf0af85af3a16ec8772e458cf9312e4fa740c  common/session/session.go
+f75a647c784144a7e6d62aa7bdca2c72fa742e0a10795f6a076debbf7d4ac67c  proxy/tun/handler.go
+7a4150410943102d9b5884f86653f36d40e08a9a02cde0c26890a5fabdf9a8cb  proxy/tun/stack_gvisor.go
+b4194d5348c550cd8a2d8a5cdb1839633e75f618534e2205476daeac9398ac56  proxy/tun/udp_fullcone.go
+EOF
+  git init -q
+  git apply --unidiff-zero "$ROOT/xray-jni/android-owner.patch"
+  cp "$ROOT/xray-jni/testdata/owner_udp_test.go" proxy/tun/
+)
+
 # --- 临时 module：复制 wrapper，生成 go.mod（replace 指到源码）/go.sum ---
 MODULE_DIR="$WORK/xray-jni-module"
 rm -rf "$MODULE_DIR"
@@ -171,6 +196,19 @@ require github.com/xtls/xray-core v0.0.0-20261227000000-000000000000
 replace github.com/xtls/xray-core => $SRC_DIR
 EOF
 cp "$SRC_DIR/go.sum" "$MODULE_DIR/go.sum"
+
+# 宿主回归走实际 TUN handler → 路由器 → SOCKS/直连/blackhole，回环端点独立确认指定出口。
+if [ -n "$JDK_HOME_FOR_INCLUDE" ]; then
+  (
+    cd "$MODULE_DIR"
+    CGO_ENABLED=1 CGO_CFLAGS="$CGO_CFLAGS_VALUE" go test -mod=mod -count=1 -ldflags=-checklinkname=0 \
+      -v -run '^TestAndroidOwner' . github.com/xtls/xray-core/proxy/tun
+  )
+elif [ "${CI:-}" = true ]; then
+  fail "JDK headers required for Xray owner tests in CI"
+else
+  log "JDK headers absent, local host-side Xray owner tests unavailable"
+fi
 
 # --- 逐 ABI 构建 libxray.so ---
 rm -f "$OUT_AAR"

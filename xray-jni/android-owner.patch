@@ -1,0 +1,123 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index 2717df5..56192f6 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -438,0 +439,4 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
++	var report func(string, string)
++	if inbound := session.InboundFromContext(ctx); inbound != nil {
++		report = inbound.AppRoute
++	}
+@@ -459,0 +464,3 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
++				if report != nil {
++					report(route.GetRuleTag(), h.Tag())
++				}
+@@ -466,0 +474,3 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
++				if report != nil {
++					report("missing-outbound", "reject")
++				}
+@@ -472,0 +483,8 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
++			if report != nil {
++				// Generated configs have an explicit final rule. A selection
++				// error (e.g. an unavailable balancer) must never bypass it.
++				report("route-unavailable", "reject")
++				common.Close(link.Writer)
++				common.Interrupt(link.Reader)
++				return
++			}
+diff --git a/common/session/session.go b/common/session/session.go
+index 8d47bd7..d0a0620 100644
+--- a/common/session/session.go
++++ b/common/session/session.go
+@@ -35,0 +36,9 @@ func ExportIDToError(ctx context.Context) errors.ExportOption {
++// AndroidOwnerGuard is installed on the instance context only for app routing.
++// Lookup receives the original TUN tuple, before sniffing or FakeDNS rewriting.
++type AndroidOwnerGuard struct {
++	Lookup func(src, dst net.Destination) int
++	Report func(uid int, rule, outbound string)
++}
++
++type AndroidOwnerKey struct{}
++
+@@ -37,0 +47,2 @@ type Inbound struct {
++	// Set only on a guarded TUN session, never on mixed or internal inbounds.
++	AppRoute func(rule, outbound string)
+diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
+index c13625b..56a6197 100644
+--- a/proxy/tun/handler.go
++++ b/proxy/tun/handler.go
+@@ -5,0 +6 @@ import (
++	"strconv"
+@@ -27,0 +29 @@ type Handler struct {
++	ownerGuard      *session.AndroidOwnerGuard
+@@ -79,0 +82 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
++	t.ownerGuard, _ = ctx.Value(session.AndroidOwnerKey{}).(*session.AndroidOwnerGuard)
+@@ -223,0 +227,15 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
++	if guard := t.ownerGuard; guard != nil {
++		var uid int
++		if udp, ok := conn.(*udpConn); ok {
++			uid = udp.key.uid
++		} else {
++			uid = guard.Lookup(source, destination)
++		}
++		if uid <= 0 {
++			guard.Report(uid, "owner-unavailable", "reject")
++			return
++		}
++		inbound.User.Email = "yuy-uid-" + strconv.Itoa(uid)
++		inbound.AppRoute = func(rule, outbound string) { guard.Report(uid, rule, outbound) }
++	}
++
+diff --git a/proxy/tun/stack_gvisor.go b/proxy/tun/stack_gvisor.go
+index 8584616..865da52 100644
+--- a/proxy/tun/stack_gvisor.go
++++ b/proxy/tun/stack_gvisor.go
+@@ -102,0 +103 @@ func (t *stackGVisor) Start() error {
++	udpForwarder.ownerGuard = t.handler.ownerGuard
+diff --git a/proxy/tun/udp_fullcone.go b/proxy/tun/udp_fullcone.go
+index 480bb4b..1c14c2f 100644
+--- a/proxy/tun/udp_fullcone.go
++++ b/proxy/tun/udp_fullcone.go
+@@ -11,0 +12 @@ import (
++	"github.com/xtls/xray-core/common/session"
+@@ -18,0 +20,5 @@ type packet struct {
++type udpFlowKey struct {
++	src, dst net.Destination
++	uid      int
++}
++
+@@ -23 +29,2 @@ type udpConnectionHandler struct {
+-	udpConns map[net.Destination]*udpConn
++	ownerGuard *session.AndroidOwnerGuard
++	udpConns   map[udpFlowKey]*udpConn
+@@ -31 +38 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
+-		udpConns:         make(map[net.Destination]*udpConn),
++		udpConns:         make(map[udpFlowKey]*udpConn),
+@@ -41,0 +49,10 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
++	key := udpFlowKey{src: src}
++	if guard := u.ownerGuard; guard != nil {
++		// FullCone normally keys only on src. Check ownership before reuse so
++		// another app taking over that port cannot inherit the previous route.
++		key.dst, key.uid = dst, guard.Lookup(src, dst)
++		if key.uid <= 0 {
++			guard.Report(key.uid, "owner-unavailable", "reject")
++			return
++		}
++	}
+@@ -43 +60 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
+-	conn, found := u.udpConns[src]
++	conn, found := u.udpConns[key]
+@@ -61 +78 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
+-	conn, found = u.udpConns[src]
++	conn, found = u.udpConns[key]
+@@ -64,2 +81,2 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
+-		conn = &udpConn{handler: u, egress: egress, src: src, dst: dst}
+-		u.udpConns[src] = conn
++		conn = &udpConn{key: key, handler: u, egress: egress, src: src, dst: dst}
++		u.udpConns[key] = conn
+@@ -84,2 +101,2 @@ func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
+-	if u.udpConns[conn.src] == conn {
+-		delete(u.udpConns, conn.src)
++	if u.udpConns[conn.key] == conn {
++		delete(u.udpConns, conn.key)
+@@ -92,0 +110 @@ type udpConn struct {
++	key     udpFlowKey

@@ -27,8 +27,8 @@ import (
 //
 //	object XrayNative {
 //	    init { System.loadLibrary("xray") }
-//	    external fun start(configJson: String, tunFd: Int, homeDir: String): String?
-//	    external fun stop(): String?
+//	    external fun nativeStart(configJson: String, tunFd: Int, homeDir: String, generation: Long): String?
+//	    external fun nativeStop(): String?
 //	    external fun version(): String
 //	    external fun queryStats(): String
 //	}
@@ -62,7 +62,7 @@ var (
 // tunFd <= 0 时不设置 fd（非 TUN 配置用）；tunFd < 0 视为调用错误。
 //
 // 失败时不会留下半启动实例；返回 error 供 JNI 转成非 null 字符串。
-func Start(configJSON string, tunFd int, homeDir string) error {
+func Start(configJSON string, tunFd int, homeDir string, generation int64) error {
 	stateMu.Lock()
 	defer stateMu.Unlock()
 
@@ -107,7 +107,11 @@ func Start(configJSON string, tunFd int, homeDir string) error {
 	if err != nil {
 		return fmt.Errorf("xray: load config: %w", err)
 	}
-	inst, err := core.New(config)
+	ctx, err := ownerContext(config, tunFd, jniOwnerGuard(generation))
+	if err != nil {
+		return err
+	}
+	inst, err := core.NewWithContext(ctx, config)
 	if err != nil {
 		return fmt.Errorf("xray: create instance: %w", err)
 	}
@@ -248,13 +252,13 @@ func cErrorMessage(err error) *C.char {
 }
 
 //export goXrayStart
-func goXrayStart(configJSON *C.char, tunFd C.int, homeDir *C.char) (result *C.char) {
+func goXrayStart(configJSON *C.char, tunFd C.int, homeDir *C.char, generation C.longlong) (result *C.char) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			result = C.CString(jniSafeText(fmt.Sprintf("xray: panic: %v", recovered)))
 		}
 	}()
-	return cErrorMessage(Start(cString(configJSON), int(tunFd), cString(homeDir)))
+	return cErrorMessage(Start(cString(configJSON), int(tunFd), cString(homeDir), int64(generation)))
 }
 
 //export goXrayStop

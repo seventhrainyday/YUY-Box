@@ -1335,16 +1335,22 @@ object XrayConfigGenerator : EngineConfigGenerator {
                         { putJsonArray("ip") { values.forEach { add(JsonPrimitive("geoip:$it")) } } }
                     }
                     RuleType.PACKAGE, RuleType.UID -> {
-                        if (rule.outbound.trim() == OutboundRefs.DIRECT) {
-                            // 已由 EngineValidator 翻译为 VpnService disallowed 名单（应用绕过 VPN 直连），不写入 Xray 配置
+                        // TUN 在嗅探前按原始五元组取得 UID。仅允许 tun-in 内部身份，
+                        // mixed-in 的用户名不能伪造。与其他规则共用原生首命中顺序和出口。
+                        val uids = values.map { value ->
+                            if (rule.type == RuleType.PACKAGE) request.packageUidMap[value] else value.toIntOrNull()
+                        }
+                        if (uids.any { it == null || it <= 0 }) {
+                            if (errors.none { it.path == "$path.value" }) {
+                                err("INVALID_RULE", "$path.value", "按应用规则无法确定有效的 Android UID")
+                            }
                             null
                         } else {
-                            err(
-                                EngineCapabilities.CODE_UNSUPPORTED_RULE, "$path.type",
-                                "Xray 无法按应用指定出站：${rule.type} 规则只能把出站设为 direct（翻译为 VpnService disallowed 名单），不能指向代理/分组/节点",
-                                "改用 sing-box / Mihomo，或把该规则出站改为 direct",
-                            )
-                            null
+                            {
+                                put("ruleTag", "yuy-app-${rule.type.name}-$index")
+                                putJsonArray("inboundTag") { add(JsonPrimitive("tun-in")) }
+                                putJsonArray("user") { uids.distinct().forEach { add(JsonPrimitive("yuy-uid-$it")) } }
+                            }
                         }
                     }
                 }
