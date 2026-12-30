@@ -8,15 +8,17 @@ import org.junit.Test
 
 class AppearanceContrastTest {
     @Test
-    fun `every preset keeps text and indicators legible at both opacity limits over photos`() {
-        assertEquals(5, AppearancePalette.entries.map { it.wire }.toSet().size)
-        for (palette in AppearancePalette.entries) {
+    fun `scrim presets keep text and indicators legible at both opacity limits over photos`() {
+        assertEquals(6, AppearancePalette.entries.map { it.wire }.toSet().size)
+        // The transparent preset uses a local ink halo, verified separately. It intentionally
+        // has no global scrim to place between the photo and the user.
+        for (palette in AppearancePalette.entries - AppearancePalette.TRANSPARENT) {
             assertEquals(palette, AppearancePalette.fromWire(palette.wire))
             for (dark in listOf(false, true)) {
                 val scheme = presetColorScheme(palette, dark)
                 for (source in listOf(Color.Black, Color.White, Color.Red, Color.Green, Color.Blue)) {
                     for (opacity in listOf(MIN_GLASS_OPACITY, DEFAULT_GLASS_OPACITY, MAX_GLASS_OPACITY)) {
-                        val glass = GlassTokens(opacity, dark)
+                        val glass = GlassTokens(opacity, dark, palette)
                         val backdrop = glass.photoScrim(scheme).compositeOver(source)
                         val card = glass.card(scheme, selected = false).compositeOver(backdrop)
                         val feature = glass.card(scheme, selected = false, tint = scheme.primary).compositeOver(backdrop)

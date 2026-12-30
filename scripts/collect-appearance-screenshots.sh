@@ -18,6 +18,6 @@ while IFS= read -r filename; do
   [[ "$signature" == '89504e470d0a1a0a' ]] || { echo 'Invalid screenshot PNG' >&2; exit 1; }
   count=$((count + 1))
 done < "$output_dir/manifest.txt"
-[[ "$count" -eq 12 ]] || { echo "Expected 12 screenshots, got $count" >&2; exit 1; }
+[[ "$count" -eq 14 ]] || { echo "Expected 14 screenshots, got $count" >&2; exit 1; }
 printf '%s\n' "${GITHUB_SHA:-local-unbound}" > "$output_dir/commit.txt"
 echo "Collected $count component screenshots"

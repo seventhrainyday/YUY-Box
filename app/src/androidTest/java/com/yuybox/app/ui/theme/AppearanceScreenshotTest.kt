@@ -49,7 +49,7 @@ class AppearanceScreenshotTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun captureFivePresetsInLightAndDarkAndPreserveCardAction() {
+    fun captureSixPresetsInLightAndDarkAndPreserveCardAction() {
         val palette = mutableStateOf(AppearancePalette.LIQUID_GLASS)
         val mode = mutableStateOf(ThemeMode.LIGHT)
         val opacity = mutableStateOf(DEFAULT_GLASS_OPACITY)
@@ -99,13 +99,21 @@ class AppearanceScreenshotTest {
         }
         for (preset in AppearancePalette.entries) {
             for (theme in listOf(ThemeMode.LIGHT, ThemeMode.DARK)) {
-                compose.runOnIdle { palette.value = preset; mode.value = theme }
+                compose.runOnIdle {
+                    palette.value = preset
+                    opacity.value = AppearanceOptions.defaults(preset == AppearancePalette.TRANSPARENT).opacity
+                    mode.value = theme
+                }
                 compose.onNodeWithText("Active node").assertIsDisplayed()
                 capture("${preset.wire}-${theme.name.lowercase()}")
             }
         }
         for (endpoint in listOf(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY)) {
-            compose.runOnIdle { opacity.value = endpoint }
+            compose.runOnIdle {
+                palette.value = AppearancePalette.SAKURA
+                mode.value = ThemeMode.DARK
+                opacity.value = endpoint
+            }
             capture("sakura-dark-opacity-$endpoint")
         }
         compose.onNodeWithText("Node A").performClick()

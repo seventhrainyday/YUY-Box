@@ -2,6 +2,7 @@ package com.yuybox.app.ui
 
 import com.yuybox.app.ui.icons.YuyIcons
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.LocalActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -99,6 +100,7 @@ import com.yuybox.app.R
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.ui.components.GlassCapsule
 import com.yuybox.app.ui.screens.AboutScreen
+import com.yuybox.app.ui.screens.AppearancePreviewBar
 import com.yuybox.app.ui.screens.BackupScreen
 import com.yuybox.app.ui.screens.ChainBuilderScreen
 import com.yuybox.app.ui.screens.ConfigPreviewScreen
@@ -180,7 +182,12 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
             notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    YuyBoxTheme(ui.settings, appearance.palette, appearance.opacity, dynamicBase = appearance.activePalette) {
+    val previewSettings = appearance.preview?.let { preset ->
+        ui.settings.copy(dynamicColor = false, themeMode = preset.themeModeOnSelect(ui.settings.themeMode))
+    } ?: ui.settings
+    val options = appearance.options
+    YuyBoxTheme(previewSettings, appearance.palette, options.opacity, options.corners,
+        options.compactNodes, options.accent, dynamicBase = appearance.activePalette) {
         MatchSystemBarIcons()
         when {
             ui.settingsUnreadable -> SettingsRecoveryScreen(ui, viewModel)
@@ -506,6 +513,7 @@ internal fun MainScaffold(
     }
     val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
+    BackHandler(enabled = appearance.preview != null && !drawerState.isOpen, onBack = appearance::cancelPreview)
     AppearanceBackdrop(appearance) { hasPhoto ->
         ModalNavigationDrawer(
             drawerState = drawerState,
@@ -620,7 +628,19 @@ internal fun MainScaffold(
                         ),
                     )
                 },
-                bottomBar = { FloatingNavigation(ui, viewModel) },
+                bottomBar = {
+                    Column {
+                        appearance.preview?.let { preset ->
+                            AppearancePreviewBar(preset, onCancel = appearance::cancelPreview) {
+                                appearance.selectPalette(preset)
+                                viewModel.updateSettings { s ->
+                                    s.copy(dynamicColor = false, themeMode = preset.themeModeOnSelect(s.themeMode))
+                                }
+                            }
+                        }
+                        FloatingNavigation(ui, viewModel)
+                    }
+                },
                 contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 snackbarHost = { SnackbarHost(snackbarHostState) },
             ) { padding ->

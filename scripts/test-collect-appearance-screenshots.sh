@@ -14,7 +14,7 @@ SH
 chmod +x "$test_root/bin/adb"
 export PATH="$test_root/bin:$PATH"
 manifest="$test_root/files/appearance-screenshots/manifest.txt"
-for index in {1..12}; do
+for index in {1..14}; do
   printf 'theme-%s.png\n' "$index" >> "$manifest"
   printf '\211PNG\r\n\032\nfixture' > "$test_root/files/appearance-screenshots/theme-$index.png"
 done

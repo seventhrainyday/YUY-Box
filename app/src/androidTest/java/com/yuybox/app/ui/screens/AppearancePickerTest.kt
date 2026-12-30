@@ -22,7 +22,7 @@ class AppearancePickerTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun allFivePreviewsRemainSelectableAndSelectionTracksTheChosenPalette() {
+    fun allSixPreviewsRemainSelectableAndSelectionTracksTheChosenPalette() {
         val selected = mutableStateOf(AppearancePalette.LIQUID_GLASS)
         compose.setContent {
             YuyBoxTheme(AppSettings(themeMode = ThemeMode.LIGHT, dynamicColor = false, language = "en"), selected.value) {

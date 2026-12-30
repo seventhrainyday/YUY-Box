@@ -90,8 +90,17 @@ class CiEvidenceTest(unittest.TestCase):
         result = module.verify(self.root, SHA)
         self.assertEqual(5, result['unit']['passed'])
         self.assertEqual(1, result['api26']['totals']['passed'])
-        self.assertEqual(12, result['api34']['component_pngs'])
+        self.assertEqual(14, result['api34']['component_pngs'])
         self.assertEqual(47, result['parser_pass'])
+
+    def test_legacy_five_themes_cannot_satisfy_transparent_evidence(self):
+        folder = self.api34 / 'appearance-screenshots'
+        names = module.SCREENSHOTS - {'transparent-light.png', 'transparent-dark.png'}
+        self.assertEqual(12, len(names))
+        for name in module.SCREENSHOTS - names:
+            (folder / name).unlink()
+        (folder / 'manifest.txt').write_text(chr(10).join(sorted(names)) + chr(10))
+        self.rejected()
 
     def test_vpn_evidence_requires_real_distinct_probes_and_matching_peers(self):
         path = self.api34 / 'app-route.txt'

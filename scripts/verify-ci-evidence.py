@@ -17,7 +17,7 @@ UNIT_ROOTS = tuple(f'{name}/build/test-results/{task}' for name, task in (
     ('core-backup', 'test'), ('app', 'testDebugUnitTest')))
 SCREENSHOTS = frozenset(
     f'{theme}-{mode}.png'
-    for theme in ('liquid-glass', 'pure-white', 'dark-glass', 'mint', 'sakura')
+    for theme in ('liquid-glass', 'pure-white', 'dark-glass', 'mint', 'sakura', 'transparent')
     for mode in ('light', 'dark')
 ) | {'sakura-dark-opacity-45.png', 'sakura-dark-opacity-100.png'}
 PARSER_ROOT = Path('core-config/build/native-parser-configs')
@@ -186,7 +186,7 @@ def verify(root, commit):
                 [f'api={api}', 'abi=x86_64'], f'API{api}: device mismatch')
         images = directory / 'appearance-screenshots'
         names = (images / 'manifest.txt').read_text().splitlines()
-        require(len(names) == len(set(names)) == 12, f'API{api}: expected 12 unique screenshots')
+        require(len(names) == len(set(names)) == len(SCREENSHOTS), f'API{api}: expected {len(SCREENSHOTS)} unique screenshots')
         require(all(re.fullmatch(r'[a-z0-9-]+\.png', name) for name in names), 'Invalid screenshot name')
         require(set(names) == SCREENSHOTS, f'API{api}: missing/unexpected screenshot scenes')
         require(set(names) == {p.name for p in images.glob('*.png')}, 'Screenshot manifest mismatch')

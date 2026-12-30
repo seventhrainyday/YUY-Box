@@ -16,7 +16,8 @@ internal enum class AppearancePalette(val wire: String, val zh: String, val en: 
     PURE_WHITE("pure-white", "纯白", "Pure white"),
     DARK_GLASS("dark-glass", "深色玻璃", "Dark glass"),
     MINT("mint", "薄荷绿", "Mint"),
-    SAKURA("sakura", "樱花粉", "Sakura");
+    SAKURA("sakura", "樱花粉", "Sakura"),
+    TRANSPARENT("transparent", "透明主题", "Transparent");
 
     /** Selecting white/dark chooses its matching mode; the mode picker can still follow the system. */
     fun themeModeOnSelect(current: ThemeMode): ThemeMode = if (current == ThemeMode.SCHEDULED) current else when (this) {
@@ -56,31 +57,35 @@ internal data class GlassTokens(
     val compactNodes: Boolean = false,
     val accents: AccentPair? = null,
 ) {
+    val clear: Boolean get() = palette == AppearancePalette.TRANSPARENT
     fun radius(base: Dp) = corners.radius(base)
 
     fun accent(scheme: ColorScheme): Color = accents?.primary ?: when (palette) {
-        AppearancePalette.LIQUID_GLASS -> if (dark) Color(0xFF43E8FF) else Color(0xFF05AFCF)
+        AppearancePalette.LIQUID_GLASS, AppearancePalette.TRANSPARENT -> if (dark) Color(0xFF43E8FF) else Color(0xFF05AFCF)
         AppearancePalette.MINT -> if (dark) scheme.primary else Color(0xFF008661)
         AppearancePalette.SAKURA -> if (dark) scheme.primary else Color(0xFFC23D78)
         else -> scheme.primary
     }
 
     fun accent2(scheme: ColorScheme): Color = accents?.secondary ?: when (palette) {
-        AppearancePalette.LIQUID_GLASS -> if (dark) Color(0xFFB877FF) else Color(0xFF795BF1)
+        AppearancePalette.LIQUID_GLASS, AppearancePalette.TRANSPARENT -> if (dark) Color(0xFFB877FF) else Color(0xFF795BF1)
         else -> scheme.tertiary
     }
 
-    val alpha = opacity.coerceIn(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY) / 100f
+    val alpha = opacity.coerceIn(if (clear) MIN_CLEAR_OPACITY else MIN_GLASS_OPACITY, MAX_GLASS_OPACITY) / 100f
 
     /** Physical fill used by FrostedGlass and the contrast checks. Selection is a border cue. */
     fun card(scheme: ColorScheme, selected: Boolean, tint: Color? = null): Color {
+        if (clear) return scheme.surfaceContainerHigh.copy(alpha = alpha)
         val fraction = ((alpha - .45f) / .55f).coerceIn(0f, 1f)
         return scheme.surfaceContainerHigh.copy(alpha = if (dark) .27f + fraction * .55f else .14f + fraction * .65f)
     }
 
     fun chrome(scheme: ColorScheme, minimum: Float = 0.82f) = scheme.surface.copy(alpha = max(alpha, minimum))
 
-    fun photoScrim(scheme: ColorScheme) = scheme.background.copy(alpha = BACKDROP_SCRIM_OPACITY)
+    fun photoScrim(scheme: ColorScheme) = if (clear) Color.Transparent else scheme.background.copy(alpha = BACKDROP_SCRIM_OPACITY)
+
+    fun photoInkHalo() = if (dark) Color.Black else Color.White
 
     // One border only, independent of slider and selected state thickness.
     fun outline(scheme: ColorScheme, selected: Boolean) = if (selected) {
@@ -132,7 +137,7 @@ private val presetColors = mapOf(
 /** The same background and glass components serve every preset, including the photograph layer. */
 internal fun appearanceBackdropColors(palette: AppearancePalette?, scheme: ColorScheme, dark: Boolean): List<Color> =
     when (palette) {
-        AppearancePalette.LIQUID_GLASS -> if (dark) {
+        AppearancePalette.LIQUID_GLASS, AppearancePalette.TRANSPARENT -> if (dark) {
             listOf(Color(0xFF020619), Color(0xFF071331), Color(0xFF080321))
         } else {
             listOf(Color(0xFF7CBFF3), Color(0xFFB3AAF1), Color(0xFF75B5EF))
@@ -143,7 +148,8 @@ internal fun appearanceBackdropColors(palette: AppearancePalette?, scheme: Color
 
 internal fun presetColorScheme(palette: AppearancePalette, dark: Boolean): ColorScheme {
     val base = if (dark) DarkColors else LightColors
-    val p = presetColors[palette] ?: return base
+    val p = presetColors[if (palette == AppearancePalette.TRANSPARENT) AppearancePalette.LIQUID_GLASS else palette]
+        ?: return base
     val accent = if (dark) p.darkAccent else p.lightAccent
     val selected = if (dark) p.darkSelected else p.lightSelected
     val background = if (dark) p.darkBackground else p.lightBackground
@@ -193,6 +199,7 @@ internal fun themePreviewColors(preset: AppearancePalette): List<Color> {
     val scheme = presetColorScheme(preset, dark)
     val base = appearanceBackdropColors(preset, scheme, dark)
     return when (preset) {
+        AppearancePalette.TRANSPARENT -> listOf(Color(0xFFCDF8FF), Color(0xFFECDFFF), Color(0xFFFFDBEB))
         AppearancePalette.MINT, AppearancePalette.SAKURA ->
             listOf(scheme.primaryContainer, scheme.background, scheme.primaryContainer)
         else -> base

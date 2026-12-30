@@ -9,8 +9,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppearancePresetTest {
-    @Test fun thumbnailsKeepFiveDistinctPalettes() {
-        assertEquals(5, AppearancePalette.entries.map(::themePreviewColors).distinct().size)
+    @Test fun thumbnailsKeepSixDistinctPalettes() {
+        assertEquals(6, AppearancePalette.entries.map(::themePreviewColors).distinct().size)
         assertTrue(themePreviewColors(AppearancePalette.PURE_WHITE).all { it == Color.White })
         val mint = themePreviewColors(AppearancePalette.MINT).first()
         val pink = themePreviewColors(AppearancePalette.SAKURA).first()
@@ -19,8 +19,8 @@ class AppearancePresetTest {
     }
 
     @Test
-    fun exactFivePresetsAndBluePurpleDefaultAreStable() {
-        assertEquals(listOf("液态玻璃", "纯白", "深色玻璃", "薄荷绿", "樱花粉"), AppearancePalette.entries.map { it.zh })
+    fun exactSixPresetsAndBluePurpleDefaultAreStable() {
+        assertEquals(listOf("液态玻璃", "纯白", "深色玻璃", "薄荷绿", "樱花粉", "透明主题"), AppearancePalette.entries.map { it.zh })
         assertEquals(AppearancePalette.LIQUID_GLASS, AppearancePalette.fromStoredPreference(null))
         assertEquals(AppearancePalette.LIQUID_GLASS, AppearancePalette.fromStoredPreference("unknown-legacy-value"))
         val scheme = presetColorScheme(AppearancePalette.LIQUID_GLASS, false)
@@ -66,8 +66,10 @@ class AppearancePresetTest {
             val scheme = presetColorScheme(palette, dark)
             for (background in appearanceBackdropColors(palette, scheme, dark)) {
                 assertTrue("$palette page dark=$dark", contrastRatio(scheme.onBackground, background) >= 4.5f)
-                for (opacity in listOf(MIN_GLASS_OPACITY, DEFAULT_GLASS_OPACITY, MAX_GLASS_OPACITY)) {
-                    val glass = GlassTokens(opacity, dark)
+                val clear = palette == AppearancePalette.TRANSPARENT
+                val minimum = if (clear) MIN_CLEAR_OPACITY else MIN_GLASS_OPACITY
+                for (opacity in listOf(minimum, AppearanceOptions.defaults(clear).opacity, MAX_GLASS_OPACITY)) {
+                    val glass = GlassTokens(opacity, dark, palette)
                     val card = glass.card(scheme, selected = false).compositeOver(background)
                     assertTrue("$palette text dark=$dark opacity=$opacity", contrastRatio(scheme.onSurface, card) >= 4.5f)
                     assertTrue("$palette metadata dark=$dark opacity=$opacity", contrastRatio(scheme.onSurfaceVariant, card) >= 4.5f)

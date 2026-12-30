@@ -16,6 +16,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -130,6 +132,21 @@ private val YuyTypography = baseTypography.copy(
     bodyMedium = baseTypography.bodyMedium.copy(lineHeight = 20.sp),
     labelLarge = baseTypography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
 )
+
+/** Protect labels over detailed photos locally, including text outside the glass cards. */
+internal fun Typography.withPhotoHalo(color: Color, density: Float): Typography {
+    val halo = Shadow(color, offset = Offset(0f, .35f * density), blurRadius = 1.6f * density)
+    return copy(
+        displayLarge = displayLarge.copy(shadow = halo), displayMedium = displayMedium.copy(shadow = halo),
+        displaySmall = displaySmall.copy(shadow = halo), headlineLarge = headlineLarge.copy(shadow = halo),
+        headlineMedium = headlineMedium.copy(shadow = halo), headlineSmall = headlineSmall.copy(shadow = halo),
+        titleLarge = titleLarge.copy(shadow = halo), titleMedium = titleMedium.copy(shadow = halo),
+        titleSmall = titleSmall.copy(shadow = halo), bodyLarge = bodyLarge.copy(shadow = halo),
+        bodyMedium = bodyMedium.copy(shadow = halo), bodySmall = bodySmall.copy(shadow = halo),
+        labelLarge = labelLarge.copy(shadow = halo), labelMedium = labelMedium.copy(shadow = halo),
+        labelSmall = labelSmall.copy(shadow = halo),
+    )
+}
 
 @Composable
 internal fun YuyBoxTheme(

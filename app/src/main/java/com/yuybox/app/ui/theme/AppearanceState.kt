@@ -1,22 +1,23 @@
 package com.yuybox.app.ui.theme
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.util.AtomicFile
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.foundation.Canvas
@@ -26,10 +27,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -39,20 +40,25 @@ import java.io.IOException
 import kotlin.math.roundToInt
 
 /** Device-local file, never included in the application's export/sync payload. */
-internal class AppearanceState(context: Context) {
+internal class AppearanceState(
+    context: Context,
+    private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences("yuybox_appearance", Context.MODE_PRIVATE),
+) {
     private val app = context.applicationContext
-    private val prefs = app.getSharedPreferences("yuybox_appearance", Context.MODE_PRIVATE)
     private val photo = AtomicFile(File(app.noBackupFilesDir, "appearance-background.jpg"))
 
-    var palette by mutableStateOf(AppearancePalette.fromStoredPreference(prefs.getString("palette", null)))
-        private set
+    private var storedPalette by mutableStateOf(AppearancePalette.fromStoredPreference(prefs.getString("palette", null)))
     private var dynamicBase by mutableStateOf(AppearancePalette.fromWire(prefs.getString("dynamic_base", null))
         ?: AppearancePalette.LIQUID_GLASS)
+    var preview by mutableStateOf<AppearancePalette?>(null)
+        private set
+    val palette: AppearancePalette? get() = preview ?: storedPalette
     val activePalette: AppearancePalette get() = palette ?: dynamicBase
-    private var committedOpacity by mutableIntStateOf(prefs.getInt("opacity", DEFAULT_GLASS_OPACITY)
-        .coerceIn(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY))
-    private var previewOpacity by mutableStateOf<Int?>(null)
-    val opacity: Int get() = previewOpacity ?: committedOpacity
+    private val clear get() = activePalette == AppearancePalette.TRANSPARENT
+    private val keyPrefix get() = if (clear) "transparent_" else ""
+    var options by mutableStateOf(readOptions())
+        private set
+    val opacity: Int get() = options.opacity
     var photoVersion by mutableIntStateOf(0)
         private set
     var changingPhoto by mutableStateOf(false)
@@ -60,26 +66,62 @@ internal class AppearanceState(context: Context) {
     var photoError by mutableStateOf(false)
         private set
 
+    private fun readOptions(): AppearanceOptions {
+        val defaults = AppearanceOptions.defaults(clear)
+        val argb = prefs.getInt("accent", 0)
+        return AppearanceOptions(
+            opacity = prefs.getInt(keyPrefix + "opacity", defaults.opacity),
+            photoBlur = prefs.getInt(keyPrefix + "photo_blur", defaults.photoBlur),
+            dim = prefs.getInt(keyPrefix + "photo_dim", defaults.dim),
+            cardBlur = prefs.getInt(keyPrefix + "card_blur", defaults.cardBlur),
+            corners = CornerSize.fromWire(prefs.getString("corners", null)),
+            compactNodes = prefs.getBoolean("compact_nodes", false),
+            accent = if (argb ushr 24 == 255) Color(argb) else null,
+        ).clamped(clear)
+    }
+
+    private fun SharedPreferences.Editor.writeOptions() =
+        putInt(keyPrefix + "opacity", options.opacity)
+            .putInt(keyPrefix + "photo_blur", options.photoBlur)
+            .putInt(keyPrefix + "photo_dim", options.dim)
+            .putInt(keyPrefix + "card_blur", options.cardBlur)
+            .putString("corners", options.corners.wire)
+            .putBoolean("compact_nodes", options.compactNodes)
+            .putInt("accent", options.accent?.toArgb() ?: 0)
+
+    fun updateOptions(value: AppearanceOptions, finished: Boolean = true) {
+        options = value.clamped(clear)
+        if (finished && preview == null) prefs.edit().writeOptions().apply()
+    }
+
+    fun previewPalette(value: AppearancePalette) {
+        val previousClear = clear
+        preview = value
+        if (clear != previousClear) {
+            options = readOptions().copy(corners = options.corners, compactNodes = options.compactNodes, accent = options.accent)
+        }
+    }
+
+    fun cancelPreview() {
+        preview = null
+        options = readOptions()
+    }
+
     fun selectPalette(value: AppearancePalette) {
-        palette = value
-        prefs.edit().putString("palette", value.wire).apply()
+        val useDraft = preview == value
+        storedPalette = value
+        preview = null
+        val edit = prefs.edit().putString("palette", value.wire)
+        if (useDraft) edit.writeOptions() else options = readOptions()
+        edit.apply()
     }
 
     fun followSystemPalette() {
         dynamicBase = activePalette
-        palette = null
+        storedPalette = null
+        preview = null
+        options = readOptions()
         prefs.edit().putString("palette", "dynamic").putString("dynamic_base", dynamicBase.wire).apply()
-    }
-
-    fun previewOpacity(value: Int) {
-        previewOpacity = value.coerceIn(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY)
-    }
-
-    fun commitOpacity() {
-        val next = previewOpacity ?: return
-        committedOpacity = next
-        previewOpacity = null
-        prefs.edit().putInt("opacity", next).apply()
     }
 
     suspend fun readPhoto(): ImageBitmap? = withContext(Dispatchers.IO) {
@@ -176,7 +218,8 @@ internal class AppearanceState(context: Context) {
 @Composable
 internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composable (hasPhoto: Boolean) -> Unit) {
     val version = appearance.photoVersion
-    val photo by produceState<ImageBitmap?>(null, appearance, version) { value = appearance.readPhoto() }
+    val photo = key(appearance, version) { produceState<ImageBitmap?>(null) { value = appearance.readPhoto() }.value }
+    val options = appearance.options
     val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
     var dimensions by remember { mutableStateOf(IntSize.Zero) }
@@ -185,15 +228,37 @@ internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composabl
         appearanceBackdropColors(appearance.activePalette, scheme, glass.dark), glass.dark,
         appearance.activePalette == AppearancePalette.PURE_WHITE,
         photo, glass.photoScrim(scheme), dimensions, origin,
-        scheme.primary, scheme.tertiary,
+        scheme.primary, scheme.tertiary, dim = if (photo == null) 0 else options.dim,
     )
-    val density = androidx.compose.ui.platform.LocalDensity.current.density
-    // A new theme or photo must never show a sample of the previous one, even during decoding.
-    val sample = androidx.compose.runtime.key(scene, density) {
-        produceState<ImageBitmap?>(null) { value = frostedSample(scene, density) }.value
+    val density = LocalDensity.current.density
+    val backdropBlur = if (photo == null) 0 else options.photoBlur
+    val backdrop = rememberBlurredScene(scene, density, backdropBlur)
+    // An extra local blur must never reveal a sharper copy than the intentionally blurred photo.
+    val frost = if (options.cardBlur == 0) 0 else backdropBlur + options.cardBlur
+    val sample = rememberBlurredScene(scene, density, frost)
+    val typography = MaterialTheme.typography
+    val photoType = remember(typography, glass.dark, density, glass.clear, photo != null) {
+        if (glass.clear && photo != null) typography.withPhotoHalo(glass.photoInkHalo(), density) else typography
     }
-    Box(Modifier.fillMaxSize().onGloballyPositioned { dimensions=it.size; origin=it.positionInRoot() }) {
-        Canvas(Modifier.matchParentSize()) { paintWallpaper(scene) }
-        CompositionLocalProvider(LocalWallpaper provides scene, LocalFrostedSample provides sample) { content(photo != null) }
+    Box(Modifier.fillMaxSize().onGloballyPositioned { dimensions = it.size; origin = it.positionInRoot() }) {
+        Canvas(Modifier.matchParentSize()) {
+            when {
+                backdropBlur == 0 -> paintWallpaper(scene)
+                backdrop != null -> drawImage(backdrop, dstSize = scene.size)
+                else -> paintWallpaper(scene.copy(photo = null))
+            }
+        }
+        CompositionLocalProvider(LocalWallpaper provides scene, LocalFrostedSample provides sample) {
+            MaterialTheme(typography = photoType) { content(photo != null) }
+        }
+    }
+}
+
+@Composable
+private fun rememberBlurredScene(scene: WallpaperScene, density: Float, blur: Int): ImageBitmap? {
+    if (blur == 0) return null
+    // Never reuse a sample from a different image, color scheme or display size.
+    return key(scene, density) {
+        produceState<ImageBitmap?>(null, blur) { value = frostedSample(scene, density, blur) }.value
     }
 }

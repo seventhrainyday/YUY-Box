@@ -3,9 +3,12 @@ package com.yuybox.app.ui.screens
 import com.yuybox.app.ui.icons.YuyIcons
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
+import androidx.compose.ui.layout.ContentScale
+import com.yuybox.app.ui.theme.LocalWallpaper
+import com.yuybox.app.ui.theme.LocalGlass
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -14,7 +17,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.yuybox.app.ui.components.GlassCapsule
 import android.content.Intent
@@ -42,7 +44,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -55,8 +56,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,8 +78,6 @@ import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.AppearanceState
-import com.yuybox.app.ui.theme.MAX_GLASS_OPACITY
-import com.yuybox.app.ui.theme.MIN_GLASS_OPACITY
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.app.util.UpdateDownload
 import com.yuybox.core.model.Ipv6Mode
@@ -92,7 +89,6 @@ import com.yuybox.core.model.TunStack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlin.math.roundToInt
 
 @Composable
 private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
@@ -115,6 +111,7 @@ private fun AppearanceSettingsCard(
     val scheme = MaterialTheme.colorScheme
     var moreOpen by remember { mutableStateOf(false) }
     var confirmSystemAccent by remember { mutableStateOf(false) }
+    val previewing = appearance.preview != null
     val dynamic = appearance.palette == null && ui.settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -128,7 +125,7 @@ private fun AppearanceSettingsCard(
                 DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
                     DropdownMenuItem(
                         text = { Text(tr("动态取色：", "Dynamic color: ") + if (dynamic) tr("已开启", "On") else tr("已关闭", "Off")) },
-                        enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+                        enabled = !previewing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
                         onClick = {
                             moreOpen = false
                             if (dynamic) {
@@ -137,7 +134,7 @@ private fun AppearanceSettingsCard(
                             } else confirmSystemAccent = true
                         },
                     )
-                    if (hasPhoto) DropdownMenuItem(text = { Text(tr("恢复默认背景", "Reset background")) }, enabled = !appearance.changingPhoto, onClick = { onClearPhoto(); moreOpen = false })
+                    if (hasPhoto) DropdownMenuItem(text = { Text(tr("恢复默认背景", "Reset background")) }, enabled = !previewing && !appearance.changingPhoto, onClick = { onClearPhoto(); moreOpen = false })
                     DropdownMenuItem(text = { Text(tr("关于 YUY-Box", "About YUY-Box")) }, onClick = { viewModel.selectScreen(AppScreen.ABOUT); moreOpen = false })
                 }
             }
@@ -155,11 +152,11 @@ private fun AppearanceSettingsCard(
             dismissButton = { TextButton(onClick = { confirmSystemAccent = false }) { Text(tr("取消", "Cancel")) } },
         )
         if (dynamic) Text(tr("动态取色已开启，仅使用系统强调色。", "Dynamic accents are on. Your theme surfaces are unchanged."), style = MaterialTheme.typography.bodySmall)
-        ThemePalettePicker(appearance.activePalette) { preset ->
-            appearance.selectPalette(preset)
-            viewModel.updateSettings { s -> s.copy(dynamicColor = false, themeMode = preset.themeModeOnSelect(s.themeMode)) }
-        }
-        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)) {
+        ThemePalettePicker(appearance.activePalette, onSelect = appearance::previewPalette)
+        if (previewing) Text(tr("可切换页面预览。请先应用或取消，再更换图片、动态取色或深浅模式。",
+            "Visit other screens to preview. Apply or cancel before changing the image, dynamic accents or light mode."),
+            style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        if (!previewing) YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)) {
             AppearanceOptionRow(YuyIcons.Tune, Color(0xFF559BDB), tr("跟随系统深色", "Follow system appearance"), tr("开启后将跟随系统外观自动切换", "Automatically switch with system appearance")) {
                 Switch(checked = ui.settings.themeMode == ThemeMode.SYSTEM, onCheckedChange = { checked -> viewModel.updateSettings { it.copy(themeMode = if (checked) ThemeMode.SYSTEM else ThemeMode.DARK) } })
             }
@@ -176,28 +173,23 @@ private fun AppearanceSettingsCard(
                 if (ui.settings.themeMode == ThemeMode.SCHEDULED) ThemeScheduleControls()
             }
         }
-        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp), onClick = if (appearance.changingPhoto) null else onChoosePhoto) {
+        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp), onClick = if (previewing || appearance.changingPhoto) null else onChoosePhoto) {
             AppearanceOptionRow(YuyIcons.Article, Color(0xFF9464E9), tr("自定义背景图片", "Custom background image"), tr("使用自己的图片作为界面背景", "Use your own image as the background")) {
-                Box(Modifier.size(width = 56.dp, height = 40.dp).clip(RoundedCornerShape(10.dp)).background(Brush.linearGradient(listOf(Color(0xFF6FD7F3), Color(0xFF9294EE), Color(0xFFF0B6DF)))), contentAlignment = Alignment.Center) {
-                    Icon(YuyIcons.Article, null, tint = Color.White.copy(alpha = .85f))
+                val photo = LocalWallpaper.current?.photo
+                Box(Modifier.size(width = 56.dp, height = 40.dp).clip(MaterialTheme.shapes.small)
+                    .background(Brush.linearGradient(listOf(scheme.primaryContainer, scheme.tertiaryContainer))), contentAlignment = Alignment.Center) {
+                    if (photo != null) Image(photo, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                    else Icon(YuyIcons.Article, null, tint = scheme.primary)
                 }
                 Text(" ›", fontSize = 26.sp, color = scheme.onSurfaceVariant)
             }
-            if (hasPhoto) TextButton(onClick = onClearPhoto, enabled = !appearance.changingPhoto) { Text(tr("恢复默认背景", "Reset background")) }
+            if (!hasPhoto && LocalGlass.current.clear) Text(tr("未设置图片，使用默认渐变。", "Using the default gradient until you choose a photo."),
+                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            if (hasPhoto) TextButton(onClick = onClearPhoto, enabled = !previewing && !appearance.changingPhoto) { Text(tr("恢复默认背景", "Reset background")) }
             if (appearance.changingPhoto) Text(tr("正在应用背景…", "Applying background…"), style = MaterialTheme.typography.bodySmall)
             if (appearance.photoError) InfoBanner(tr("图片无法读取，已保留当前背景。", "Could not read that image. The current background was kept."), tone = BannerTone.ERROR)
         }
-        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)) {
-            AppearanceOptionRow(YuyIcons.Cloud, Color(0xFFD985C5), tr("卡片透明度", "Card opacity"), tr("调整界面卡片的磨砂与透明程度", "Adjust the frosted glass panel fill")) {
-                Text("${appearance.opacity}%", color = scheme.primary, fontWeight = FontWeight.SemiBold)
-            }
-            val opacityLabel = tr("玻璃不透明度", "Glass opacity")
-            Slider(value = appearance.opacity.toFloat(), onValueChange = { appearance.previewOpacity(it.roundToInt()) }, onValueChangeFinished = appearance::commitOpacity, valueRange = MIN_GLASS_OPACITY.toFloat()..MAX_GLASS_OPACITY.toFloat(), modifier = Modifier.fillMaxWidth().semantics { contentDescription = opacityLabel })
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(tr("更透明", "Clearer"), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-                Text(tr("更磨砂", "More frosted"), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-            }
-        }
+        AppearanceControls(appearance, hasPhoto, dynamic)
         Text(tr("更多设置", "More settings"), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleSmall)
     }
 }

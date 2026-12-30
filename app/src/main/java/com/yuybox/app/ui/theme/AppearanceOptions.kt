@@ -59,3 +59,30 @@ internal fun ColorScheme.withAccents(palette: AppearancePalette, dark: Boolean, 
         surfaceContainerHighest = ink.copy(alpha = if (dark) .13f else .06f).compositeOver(surfaceContainerHigh),
     )
 }
+
+internal const val MAX_PHOTO_BLUR_DP = 32
+internal const val MAX_CARD_BLUR_DP = 32
+internal const val MIN_CLEAR_OPACITY = 6
+
+/** The clear preset has independent image controls. Switching from a frosted backdrop must not
+ * carry the previous blur into the first clear preview. Corners, density and accents are shared. */
+internal data class AppearanceOptions(
+    val opacity: Int = DEFAULT_GLASS_OPACITY,
+    val photoBlur: Int = 0,
+    val dim: Int = 0,
+    val cardBlur: Int = 18,
+    val corners: CornerSize = CornerSize.LARGE,
+    val compactNodes: Boolean = false,
+    val accent: Color? = null,
+) {
+    fun clamped(clear: Boolean) = copy(
+        opacity = opacity.coerceIn(if (clear) MIN_CLEAR_OPACITY else MIN_GLASS_OPACITY, MAX_GLASS_OPACITY),
+        photoBlur = photoBlur.coerceIn(0, MAX_PHOTO_BLUR_DP),
+        dim = dim.coerceIn(0, 100),
+        cardBlur = cardBlur.coerceIn(0, MAX_CARD_BLUR_DP),
+    )
+
+    companion object {
+        fun defaults(clear: Boolean) = if (clear) AppearanceOptions(opacity = 16, cardBlur = 3) else AppearanceOptions()
+    }
+}

@@ -33,6 +33,7 @@ internal data class WallpaperScene(
     val photo: ImageBitmap? = null, val scrim: Color = Color.Transparent,
     val size: IntSize = IntSize.Zero, val origin: Offset = Offset.Zero,
     val accent: Color = Color(0xFF36D9FF), val accent2: Color = Color(0xFF8A51F5),
+    val dim: Int = 0,
 )
 internal val LocalWallpaper = staticCompositionLocalOf<WallpaperScene?> { null }
 
@@ -41,6 +42,16 @@ internal fun DrawScope.paintWallpaper(scene: WallpaperScene) {
     val w = scene.size.width.toFloat().coerceAtLeast(1f)
     val h = scene.size.height.toFloat().coerceAtLeast(1f)
     val bounds = Size(w, h)
+    // Imported photos are opaque JPEGs. Draw the full resolution source unless the user has
+    // explicitly requested a blurred background. The card sample is separate and clipped.
+    scene.photo?.let { bitmap ->
+        val scale = maxOf(w / bitmap.width, h / bitmap.height)
+        val target = IntSize((bitmap.width * scale).roundToInt(), (bitmap.height * scale).roundToInt())
+        drawImage(bitmap, dstOffset = IntOffset(((w - target.width) / 2).roundToInt(), ((h - target.height) / 2).roundToInt()), dstSize = target)
+        if (scene.dim > 0) drawRect(Color.Black.copy(alpha = scene.dim.coerceIn(0, 100) / 100f), size = bounds)
+        drawRect(scene.scrim, size = bounds)
+        return
+    }
     drawRect(Brush.verticalGradient(scene.colors, endY = h), size = bounds)
     if (!scene.plain) {
         fun orb(x: Float, y: Float, r: Float, color: Color) {
@@ -77,16 +88,11 @@ internal fun DrawScope.paintWallpaper(scene: WallpaperScene) {
             lens(-.20f, .74f, .64f, .52f)
         }
     }
-    scene.photo?.let { bitmap ->
-        val scale = maxOf(w/bitmap.width, h/bitmap.height)
-        val target = IntSize((bitmap.width*scale).roundToInt(), (bitmap.height*scale).roundToInt())
-        drawImage(bitmap, dstOffset=IntOffset(((w-target.width)/2).roundToInt(), ((h-target.height)/2).roundToInt()), dstSize=target)
-        drawRect(scene.scrim, size=bounds)
-    }
 }
 
 /** Render and blur once per scene off the UI thread. Scrolling only changes sample coordinates. */
-internal suspend fun frostedSample(scene: WallpaperScene, density: Float): ImageBitmap? = withContext(Dispatchers.Default) {
+internal suspend fun frostedSample(scene: WallpaperScene, density: Float, blurDp: Int): ImageBitmap? = withContext(Dispatchers.Default) {
+    if (blurDp <= 0) return@withContext null
     val sample = wallpaperSampleSize(scene.size)
     if (sample == IntSize.Zero) return@withContext null
     val (width, height) = sample
@@ -98,7 +104,7 @@ internal suspend fun frostedSample(scene: WallpaperScene, density: Float): Image
     }
     val pixels = IntArray(width * height)
     bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-    val radius = (18f * density * width / scene.size.width).roundToInt().coerceIn(1, 64)
+    val radius = (blurDp * density * width / scene.size.width).roundToInt().coerceIn(1, 64)
     blurWallpaper(pixels, sample, radius)
     bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
     image
@@ -132,7 +138,14 @@ internal fun FrostedGlass(
                 drawImage(sample, dstOffset = IntOffset(offset.x.roundToInt(), offset.y.roundToInt()), dstSize = scene.size)
             }
         }
-        Box(Modifier.matchParentSize().background(fill).background(Brush.linearGradient(listOf(Color.White.copy(alpha=if(glass.dark) .045f else .19f),Color.Transparent,Color.White.copy(alpha=.04f)))))
+        val highlight = when {
+            glass.clear -> .035f
+            glass.dark -> .045f
+            else -> .19f
+        }
+        Box(Modifier.matchParentSize().background(fill).background(Brush.linearGradient(listOf(
+            Color.White.copy(alpha = highlight), Color.Transparent, Color.White.copy(alpha = .04f),
+        ))))
         content()
     }
 }

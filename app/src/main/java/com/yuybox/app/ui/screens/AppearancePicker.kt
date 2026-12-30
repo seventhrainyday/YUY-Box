@@ -1,6 +1,9 @@
 package com.yuybox.app.ui.screens
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.ui.layout.ContentScale
+import com.yuybox.app.ui.theme.LocalWallpaper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -54,7 +57,8 @@ internal fun ThemePalettePicker(palette: AppearancePalette?, onSelect: (Appearan
     YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(tr("选择主题", "Choose theme"), style = MaterialTheme.typography.titleMedium)
-            PillText(tr("✦ 5 款主题", "✦ 5 themes"))
+            val count = AppearancePalette.entries.size
+            PillText(tr("✦ $count 款主题", "✦ $count themes"))
         }
         Spacer(Modifier.height(6.dp))
         AppearancePalette.entries.chunked(3).forEach { row ->
@@ -85,6 +89,9 @@ private fun ThemePhonePreview(preset: AppearancePalette, selected: Boolean, modi
     Column(modifier.semantics { this.selected = selected; contentDescription = label }.clickable(role = Role.RadioButton, onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.widthIn(max = maxWidth).fillMaxWidth().border(if (selected) 2.dp else 0.dp, if (selected) selectedRim else Color.Transparent, RoundedCornerShape(glass.radius(14.dp))).padding(4.dp)) {
             Box(Modifier.fillMaxWidth().aspectRatio(.52f).shadow(6.dp, MaterialTheme.shapes.small).clip(MaterialTheme.shapes.small).background(Brush.linearGradient(colors))) {
+                if (preset == AppearancePalette.TRANSPARENT) LocalWallpaper.current?.photo?.let {
+                    Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alpha = .72f)
+                }
                 Canvas(Modifier.fillMaxSize()) {
                     val cy = size.height * .35f
                     val r = size.width * .24f
