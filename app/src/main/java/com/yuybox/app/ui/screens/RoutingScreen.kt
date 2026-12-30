@@ -1,6 +1,21 @@
 package com.yuybox.app.ui.screens
 
 import com.yuybox.app.ui.icons.YuyIcons
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import com.yuybox.app.ui.components.GlassCapsule
+import com.yuybox.app.ui.state.AppScreen
+import com.yuybox.core.model.Ipv6Mode
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -147,6 +162,11 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
     var editingRule by remember { mutableStateOf<RouteRule?>(null) }
     var pendingDeleteRule by remember { mutableStateOf<RouteRule?>(null) }
     var appPickerOpen by remember { mutableStateOf(false) }
+    var ruleFilter by remember { mutableStateOf("all") }
+    var moreOpen by remember { mutableStateOf(false) }
+    var showHelp by remember { mutableStateOf(false) }
+    var showVpnSettings by remember { mutableStateOf(false) }
+    var ipv6Open by remember { mutableStateOf(false) }
     // 已安装应用列表：规则列表显示、规则选择器、VPN 分应用选择器共用一次读取结果。
     var installedApps by remember { mutableStateOf<List<InstalledApp>?>(null) }
     var appsLoadFailed by remember { mutableStateOf(false) }
@@ -158,14 +178,15 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         appsLoadFailed = loaded == null
     }
     val sortedRules = remember(ui.rules) { ui.rules.sortedWith(compareBy({ it.sortOrder }, { it.id })) }
+    val visibleRules = remember(sortedRules, ruleFilter) { filterRoutingRules(sortedRules, ruleFilter) }
     val listState = rememberLazyListState()
     val ignoredRulesBanner = ui.settings.routeMode != RouteMode.RULE && ui.rules.isNotEmpty()
     // 规则卡片在 LazyColumn 中的起始 item 下标（复用 Reorderable 需要绝对 LazyList 下标）。
-    val ruleStartIndex = 1 + (if (ignoredRulesBanner) 1 else 0) + 2
+    val ruleStartIndex = 2 + (if (ignoredRulesBanner) 1 else 0)
     val ruleReorderState = rememberReorderState { from, to ->
         val f = from - ruleStartIndex
         val t = to - ruleStartIndex
-        if (f in sortedRules.indices && t in sortedRules.indices && f != t) {
+        if (ruleFilter == "all" && f in sortedRules.indices && t in sortedRules.indices && f != t) {
             val ids = sortedRules.map { it.id }.toMutableList()
             val moved = ids.removeAt(f)
             ids.add(t, moved)
@@ -179,6 +200,113 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        item(key = "routing-header") {
+            Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(tr("路由规则", "Routing rules"), fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(tr("共 ${ui.rules.size} 条规则 · 按顺序匹配", "${ui.rules.size} rules · matched in order"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                GlassCapsule { IconButton(onClick = { addRuleOpen = true }, modifier = Modifier.size(48.dp)) { Icon(YuyIcons.Add, tr("添加路由规则", "Add routing rule"), Modifier.size(28.dp)) } }
+                Spacer(Modifier.width(10.dp))
+                Box {
+                    GlassCapsule { IconButton(onClick = { moreOpen = true }) { Icon(YuyIcons.MoreVert, tr("更多路由选项", "More routing options")) } }
+                    DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
+                        DropdownMenuItem(text = { Text(tr("规则兼容性说明", "Rule compatibility")) }, onClick = { showHelp = true; moreOpen = false })
+                        DropdownMenuItem(text = { Text(tr("VPN 分应用设置", "Per-app VPN settings")) }, onClick = { showVpnSettings = !showVpnSettings; moreOpen = false })
+                        DropdownMenuItem(text = { Text(tr("DNS 设置", "DNS settings")) }, onClick = { viewModel.selectScreen(AppScreen.DNS); moreOpen = false })
+                    }
+                }
+            }
+        }
+        item(key = "rule-filters") {
+            Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                GlassCapsule(Modifier.weight(1f)) {
+                    Row(Modifier.padding(3.dp)) {
+                        listOf("all" to tr("全部", "All"), "proxy" to tr("代理", "Proxy"), "direct" to tr("直连", "Direct")).forEach { (key, label) ->
+                            val count = filterRoutingRules(sortedRules, key).size
+                            val selected = ruleFilter == key
+                            Surface(onClick = { ruleFilter = key }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(18.dp), color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = .18f) else Color.Transparent) {
+                                Text("$label $count", Modifier.padding(horizontal = 8.dp, vertical = 10.dp), fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, maxLines = 1, color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                GlassCapsule { IconButton(onClick = { ruleFilter = if (ruleFilter == "other") "all" else "other" }) { Icon(YuyIcons.Tune, tr("其他出站规则", "Other outbound rules")) } }
+            }
+        }
+        if (ui.settings.routeMode != RouteMode.RULE && ui.rules.isNotEmpty()) {
+            item(key = "ignored-rules") {
+                InfoBanner(
+                    tr(
+                        "当前是${if (ui.settings.routeMode == RouteMode.GLOBAL) "全局" else "直连"}模式：下面保存的 ${ui.rules.size} 条自定义规则本次不会生效，切换到「规则」模式后才会参与匹配。",
+                        "Rules are inactive in this mode; switch to Rule mode to use the ${ui.rules.size} saved rules.",
+                    ),
+                    tone = BannerTone.WARN,
+                )
+            }
+        }
+        itemsIndexed(visibleRules, key = { _, rule -> "rule-${rule.id}" }) { index, rule ->
+            val dragIndex = ruleStartIndex + index
+            val isDragging = ruleReorderState.isDraggingIndex(dragIndex)
+            val isTarget = ruleReorderState.isTargetIndex(dragIndex)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { translationY = if (isDragging) ruleReorderState.offsetY else 0f }
+                    .zIndex(if (isDragging) 1f else 0f),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.weight(1f)) {
+                    RuleCard(
+                        rule = rule,
+                        ui = ui,
+                        apps = installedApps.orEmpty(),
+                        dragHighlighted = isTarget || isDragging,
+                        onEdit = { editingRule = rule },
+                        onDelete = { pendingDeleteRule = rule },
+                        onToggle = { enabled -> viewModel.setRuleEnabled(rule, enabled) },
+                        onUp = { viewModel.moveRule(rule.id, true) },
+                        onDown = { viewModel.moveRule(rule.id, false) },
+                        dragModifier = if (ruleFilter == "all") Modifier.reorderHandle(ruleReorderState, dragIndex, listState) else Modifier,
+                    )
+                }
+            }
+        }
+        if (visibleRules.isEmpty()) {
+            item(key = "empty-rules") {
+                YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
+                    Text(tr("暂无规则", "No rules"), style = MaterialTheme.typography.titleMedium)
+                    Text(tr("点击右上角 + 添加路由规则", "Tap + above to add a routing rule"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        item(key = "global-settings-title") { SectionTitle(tr("全局设置", "Global settings"), Modifier.padding(top = 12.dp)) }
+        item(key = "global-settings") {
+            YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+                RoutingSettingRow(YuyIcons.Cloud, tr("绕过大陆", "Bypass mainland China"), tr("中国大陆 IP / 域名直连", "Mainland China IPs / domains go direct"), Color(0xFF278AF1)) {
+                    Switch(checked = ui.settings.bypassCn, onCheckedChange = { checked -> viewModel.updateSettings { it.copy(bypassCn = checked) } }, colors = routingSwitchColors())
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .10f))
+                RoutingSettingRow(YuyIcons.Tune, tr("IPv6 模式", "IPv6 mode"), tr("双栈网络处理方式", "Dual-stack networking"), Color(0xFF9863E9)) {
+                    Box {
+                        TextButton(onClick = { ipv6Open = true }) { Text(ui.settings.ipv6Mode.name + "  ›", maxLines = 1) }
+                        DropdownMenu(expanded = ipv6Open, onDismissRequest = { ipv6Open = false }) {
+                            Ipv6Mode.entries.forEach { mode -> DropdownMenuItem(text = { Text(mode.name) }, onClick = { viewModel.updateSettings { it.copy(ipv6Mode = mode) }; ipv6Open = false }) }
+                        }
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .10f))
+                RoutingSettingRow(YuyIcons.List, tr("分应用代理", "Per-app VPN"), tr("选择需要代理的应用", "Choose apps that enter the VPN"), Color(0xFF1BB9C6), onClick = { showVpnSettings = !showVpnSettings }) {
+                    IconButton(onClick = { showVpnSettings = !showVpnSettings }) { Text(if (showVpnSettings) "⌄" else "›", fontSize = 25.sp) }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .10f))
+                RoutingSettingRow(YuyIcons.Dns, tr("DNS 设置", "DNS settings"), ui.settings.dns.remote.host, Color(0xFFEF8BA7), onClick = { viewModel.selectScreen(AppScreen.DNS) }) {
+                    IconButton(onClick = { viewModel.selectScreen(AppScreen.DNS) }) { Text("›", fontSize = 25.sp) }
+                }
+            }
+        }
         item(key = "mode") {
             YuyCard(Modifier.fillMaxWidth()) {
                 Text(tr("路由模式", "Route mode"), style = MaterialTheme.typography.titleSmall)
@@ -233,83 +361,9 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                     checked = ui.settings.bypassLan,
                     onCheckedChange = { checked -> viewModel.updateSettings { it.copy(bypassLan = checked) } },
                 )
-                SwitchRow(
-                    title = tr("绕过大陆（geosite-cn / geoip-cn）", "Bypass mainland China"),
-                    subtitle = tr("需要已缓存的 geosite-cn 与 geoip-cn 规则集", "Requires cached geosite-cn and geoip-cn rule-sets"),
-                    checked = ui.settings.bypassCn,
-                    onCheckedChange = { checked -> viewModel.updateSettings { it.copy(bypassCn = checked) } },
-                )
             }
         }
-        if (ui.settings.routeMode != RouteMode.RULE && ui.rules.isNotEmpty()) {
-            item(key = "ignored-rules") {
-                InfoBanner(
-                    tr(
-                        "当前是${if (ui.settings.routeMode == RouteMode.GLOBAL) "全局" else "直连"}模式：下面保存的 ${ui.rules.size} 条自定义规则本次不会生效，切换到「规则」模式后才会参与匹配。",
-                        "Rules are inactive in this mode; switch to Rule mode to use the ${ui.rules.size} saved rules.",
-                    ),
-                    tone = BannerTone.WARN,
-                )
-            }
-        }
-        item(key = "app-routing-title") {
-            SectionTitle(tr("按应用路由（连接层出站）", "Route by app (connection layer)"))
-        }
-        item(key = "app-routing-hint") {
-            InfoBanner(
-                tr(
-                    "这里的 PACKAGE / UID 规则决定「已经进入隧道的流量」走哪个出站。sing-box 使用 Android 连接归属查询；当前 Mihomo Android 宿主尚未接通该能力，规则模式下会拒绝 PACKAGE / UID 规则，请改用 sing-box 或 VPN 分应用名单。Xray 的 direct 应用规则会翻译为绕过 VPN 的名单，代理/分组/节点出站规则会被拦截。共享 UID 的应用及多用户环境可能近似匹配，请在真机核对。",
-                    "PACKAGE / UID rules choose an outbound for traffic inside the tunnel. sing-box uses Android connection-owner lookup. This Mihomo Android host does not provide that lookup and rejects these rules in Rule mode; use sing-box or the VPN app list. Xray translates direct app rules into a VPN bypass list and rejects proxy/group/node app rules. Verify shared-UID and multi-user matching on-device.",
-                ),
-                tone = BannerTone.INFO,
-            )
-        }
-        itemsIndexed(sortedRules, key = { _, rule -> "rule-${rule.id}" }) { index, rule ->
-            val dragIndex = ruleStartIndex + index
-            val isDragging = ruleReorderState.isDraggingIndex(dragIndex)
-            val isTarget = ruleReorderState.isTargetIndex(dragIndex)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .graphicsLayer { translationY = if (isDragging) ruleReorderState.offsetY else 0f }
-                    .zIndex(if (isDragging) 1f else 0f),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .reorderHandle(ruleReorderState, dragIndex, listState),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        YuyIcons.SwapVert,
-                        contentDescription = tr("长按拖动排序", "Long-press to reorder"),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(2.dp))
-                Box(Modifier.weight(1f)) {
-                    RuleCard(
-                        rule = rule,
-                        ui = ui,
-                        apps = installedApps.orEmpty(),
-                        dragHighlighted = isTarget || isDragging,
-                        onEdit = { editingRule = rule },
-                        onDelete = { pendingDeleteRule = rule },
-                        onToggle = { enabled -> viewModel.setRuleEnabled(rule, enabled) },
-                        onUp = { viewModel.moveRule(rule.id, true) },
-                        onDown = { viewModel.moveRule(rule.id, false) },
-                    )
-                }
-            }
-        }
-        item(key = "add-rule") {
-            OutlinedButton(onClick = { addRuleOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                Icon(YuyIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(tr("添加路由规则", "Add routing rule"))
-            }
-        }
+        if (showVpnSettings) {
         item(key = "vpn-per-app-title") {
             SectionTitle(tr("VPN 分应用（隧道入口层）", "Per-app VPN (tunnel entry)"))
         }
@@ -414,6 +468,7 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                 }
             }
         }
+        }
         if (ui.settings.serviceMode == com.yuybox.core.model.ServiceMode.PROXY_ONLY) {
             item(key = "proxy-only-note") {
                 InfoBanner(
@@ -425,6 +480,20 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                 )
             }
         }
+    }
+
+    if (showHelp) {
+        AlertDialog(onDismissRequest = { showHelp = false }, title = { Text(tr("规则兼容性说明", "Rule compatibility")) }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+            InfoBanner(
+                tr(
+                    "这里的 PACKAGE / UID 规则决定「已经进入隧道的流量」走哪个出站。sing-box 使用 Android 连接归属查询；当前 Mihomo Android 宿主尚未接通该能力，规则模式下会拒绝 PACKAGE / UID 规则，请改用 sing-box 或 VPN 分应用名单。Xray 的 direct 应用规则会翻译为绕过 VPN 的名单，代理/分组/节点出站规则会被拦截。共享 UID 的应用及多用户环境可能近似匹配，请在真机核对。",
+                    "PACKAGE / UID rules choose an outbound for traffic inside the tunnel. sing-box uses Android connection-owner lookup. This Mihomo Android host does not provide that lookup and rejects these rules in Rule mode; use sing-box or the VPN app list. Xray translates direct app rules into a VPN bypass list and rejects proxy/group/node app rules. Verify shared-UID and multi-user matching on-device.",
+                ),
+                tone = BannerTone.INFO,
+            )
+            }
+        }, confirmButton = { TextButton(onClick = { showHelp = false }) { Text(tr("知道了", "OK")) } })
     }
 
     if (addRuleOpen || editingRule != null) {
@@ -490,6 +559,44 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
     }
 }
 
+/** Filtering changes presentation only; persisted match priority remains unchanged. */
+internal fun filterRoutingRules(rules: List<RouteRule>, filter: String): List<RouteRule> = when (filter) {
+    "proxy" -> rules.filter { it.outbound == OutboundRefs.PROXY || OutboundRefs.isProfile(it.outbound) || OutboundRefs.isGroup(it.outbound) }
+    "direct" -> rules.filter { it.outbound == OutboundRefs.DIRECT }
+    "other" -> rules.filter { it.outbound != OutboundRefs.PROXY && it.outbound != OutboundRefs.DIRECT && !OutboundRefs.isProfile(it.outbound) && !OutboundRefs.isGroup(it.outbound) }
+    else -> rules
+}
+
+@Composable
+private fun routingSwitchColors() = SwitchDefaults.colors(
+    checkedThumbColor = Color.White,
+    checkedTrackColor = Color(0xFF16D4DF),
+    checkedBorderColor = Color(0xFF73F4FF),
+    uncheckedThumbColor = Color.White,
+    uncheckedTrackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .18f),
+    uncheckedBorderColor = Color.Transparent,
+)
+
+@Composable
+private fun RoutingSettingRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    tint: Color,
+    onClick: (() -> Unit)? = null,
+    trailing: @Composable () -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(42.dp).background(Brush.linearGradient(listOf(tint.copy(alpha = .40f), tint)), RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) { Icon(icon, null, tint = Color.White, modifier = Modifier.size(25.dp)) }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        trailing()
+    }
+}
+
 @Composable
 private fun RuleCard(
     rule: RouteRule,
@@ -501,107 +608,46 @@ private fun RuleCard(
     onToggle: (Boolean) -> Unit,
     onUp: () -> Unit,
     onDown: () -> Unit,
+    dragModifier: Modifier = Modifier,
 ) {
-    YuyCard(
-        Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(12.dp),
-        selected = dragHighlighted,
-        tone = GlassCardTone.RULE,
-    ) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val appRule = rule.type == RuleType.PACKAGE || rule.type == RuleType.UID
+    val appDisplays = remember(rule.value, rule.type, apps) { if (appRule) AppRuleLogic.ruleDisplays(rule.value, rule.type, apps) else emptyList() }
+    val firstApp = appDisplays.firstOrNull()
+    val direct = rule.outbound == OutboundRefs.DIRECT
+    val scheme = MaterialTheme.colorScheme
+    YuyCard(Modifier.fillMaxWidth(), onClick = if (rule.unreadable) null else onEdit, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 16.dp), selected = dragHighlighted, tone = GlassCardTone.RULE) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    PillText(
-                        ruleTypeLabel(rule.type),
-                        container = MaterialTheme.colorScheme.primaryContainer,
-                        content = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
-                    if (rule.name.isNotBlank()) {
-                        Spacer(Modifier.width(6.dp))
-                        Text(rule.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    if (rule.invert) {
-                        Spacer(Modifier.width(6.dp))
-                        Text("NOT", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-                    }
-                    if (!rule.enabled) {
-                        Spacer(Modifier.width(6.dp))
-                        Text(tr("已禁用", "Disabled"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
-                    }
-                    if (rule.unreadable) {
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            tr("⚠ 数据无法解密（已保留占位）", "⚠ unreadable (placeholder kept)"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-                val appRule = rule.type == RuleType.PACKAGE || rule.type == RuleType.UID
-                val appDisplays: List<AppRuleLogic.AppDisplay> = remember(rule.value, rule.type, apps) {
-                    if (appRule) AppRuleLogic.ruleDisplays(rule.value, rule.type, apps) else emptyList()
-                }
-                if (appRule && appDisplays.isNotEmpty()) {
-                    appDisplays.take(5).forEach { display ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            display.app?.let { app ->
-                                AppIcon(
-                                    packageName = app.packageName,
-                                    label = display.primary,
-                                    modifier = Modifier.padding(end = 6.dp),
-                                    size = 22.dp,
-                                )
-                            }
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    display.primary,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val secondary = display.secondary
-                                if (secondary != null && secondary != display.primary) {
-                                    Text(
-                                        if (rule.type == RuleType.UID) "$secondary · UID ${display.token}" else secondary,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (appDisplays.size > 5) {
-                        Text(
-                            "… +${appDisplays.size - 5}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                } else {
-                    Text(
-                        rule.value.ifBlank { tr("（空值）", "(empty)") },
-                        style = MaterialTheme.typography.bodyLarge,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Text(
-                    "→ " + outboundLabel(rule.outbound, ui),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            val app = firstApp?.app
+            if (app != null) {
+                AppIcon(app.packageName, firstApp?.primary ?: app.packageName, size = 46.dp)
+            } else {
+                Box(Modifier.size(46.dp).background(Brush.linearGradient(listOf(scheme.primary.copy(alpha = .65f), scheme.primary)), RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) { Icon(if (appRule) YuyIcons.List else YuyIcons.Tune, null, tint = scheme.onPrimary, modifier = Modifier.size(28.dp)) }
             }
-            Switch(checked = rule.enabled && !rule.unreadable, onCheckedChange = onToggle, enabled = !rule.unreadable)
-        }
-        Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onUp, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowUpward, contentDescription = tr("上移", "Move up")) }
-            IconButton(onClick = onDown, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowDownward, contentDescription = tr("下移", "Move down")) }
-            IconButton(onClick = onEdit, enabled = !rule.unreadable, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Edit, contentDescription = tr("编辑规则", "Edit rule")) }
-            IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Delete, contentDescription = tr("删除规则", "Delete rule"), tint = MaterialTheme.colorScheme.error) }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(rule.name.ifBlank { firstApp?.primary ?: rule.value.ifBlank { rule.type.name } }, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(7.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    PillText(rule.type.name, container = scheme.primary.copy(alpha = .15f), content = scheme.primary)
+                    Box(Modifier.weight(1f)) { PillText((if (direct) "↗ " else "◎ ") + outboundLabel(rule.outbound, ui), container = if (direct) Color(0xFF20C7A2).copy(alpha = .25f) else scheme.primary.copy(alpha = .80f), content = if (direct) scheme.onSurface else scheme.onPrimary) }
+                }
+                if (rule.invert || rule.unreadable || !rule.enabled) {
+                    Text(when { rule.unreadable -> tr("数据无法解密 · 已保留", "Unreadable data · preserved"); rule.invert -> "NOT · ${rule.value}"; else -> tr("已禁用", "Disabled") }, color = if (rule.unreadable) scheme.error else scheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                if (appDisplays.size > 1) Text(tr("另 ${appDisplays.size - 1} 个应用", "+${appDisplays.size - 1} apps"), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+            }
+            Spacer(Modifier.width(4.dp))
+            Switch(checked = rule.enabled && !rule.unreadable, onCheckedChange = onToggle, enabled = !rule.unreadable, colors = routingSwitchColors())
+            Box {
+                IconButton(onClick = { menuOpen = true }, modifier = dragModifier.width(28.dp)) { Icon(YuyIcons.MoreVert, tr("规则操作；长按拖动排序", "Rule actions; long-press to reorder"), tint = scheme.onSurfaceVariant) }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text(tr("编辑规则", "Edit rule")) }, enabled = !rule.unreadable, onClick = { menuOpen = false; onEdit() })
+                    DropdownMenuItem(text = { Text(tr("上移", "Move up")) }, onClick = { menuOpen = false; onUp() })
+                    DropdownMenuItem(text = { Text(tr("下移", "Move down")) }, onClick = { menuOpen = false; onDown() })
+                    DropdownMenuItem(text = { Text(tr("删除规则", "Delete rule"), color = scheme.error) }, onClick = { menuOpen = false; onDelete() })
+                }
+            }
         }
     }
 }
