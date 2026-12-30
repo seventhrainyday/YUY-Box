@@ -57,6 +57,11 @@ jobs:
     needs: redaction
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [26, 34]
+    name: instrumented (API${{ matrix.api }})
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -83,7 +88,7 @@ jobs:
           SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort | tail -1)"
           test -n "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;$NDK_VERSION" "emulator" "system-images;android-34;google_apis;x86_64"
+          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;$NDK_VERSION" "emulator" "system-images;android-${{ matrix.api }};google_apis;x86_64"
           echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
@@ -148,19 +153,20 @@ jobs:
         id: emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
-          api-level: 34
+          api-level: ${{ matrix.api }}
           arch: x86_64
           profile: pixel_6
           target: google_apis
           disable-animations: true
           script: |
+            bash scripts/assert-emulator-api.sh ${{ matrix.api }} instrumented-device.txt
             bash scripts/run-instrumented-evidence.sh ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }}
 
       - name: Export dependency metadata from emulator configuration
         if: always() && inputs.record_dependency_hashes
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: dependency-verification-instrumented-${{ github.sha }}
+          name: dependency-verification-instrumented-${{ github.sha }}-api${{ matrix.api }}
           path: gradle/verification-metadata.xml
           if-no-files-found: error
 
@@ -172,9 +178,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: instrumented-evidence-${{ github.sha }}
+          name: instrumented-evidence-${{ github.sha }}-api${{ matrix.api }}
           path: |
             instrumented-results.json
+            instrumented-device.txt
             app/build/outputs/androidTest-results/connected/
             appearance-screenshots/
           if-no-files-found: error
