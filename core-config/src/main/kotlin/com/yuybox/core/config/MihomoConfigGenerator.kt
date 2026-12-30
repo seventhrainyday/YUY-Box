@@ -61,6 +61,14 @@ object MihomoConfigGenerator : EngineConfigGenerator {
 
     private fun isIp(value: String) = MihomoFormats.isIpLiteral(value)
 
+    // The native decoder accepts unpadded base64url only. Validate and emit the same bytes.
+    private fun realityPublicKey(value: String): String? {
+        val raw = value.trim()
+        val bytes = runCatching { Base64.getUrlDecoder().decode(raw) }.getOrNull()
+            ?: runCatching { Base64.getDecoder().decode(raw) }.getOrNull()
+        return bytes?.takeIf { it.size == 32 }?.let { Base64.getUrlEncoder().withoutPadding().encodeToString(it) }
+    }
+
     private fun realityEnabled(profile: ProxyProfile): Boolean =
         profile.fieldBool(FieldKeys.REALITY) ||
             profile.field(FieldKeys.SECURITY).trim().equals("reality", ignoreCase = true)
@@ -220,9 +228,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         fun fieldProblem(p: ProxyProfile, code: String, field: String, message: String, hint: String = "") {
             val idx = profileIndex[p.id] ?: return
             val path = "profiles[$idx].fields.$field"
+            invalidIds += p.id
             if (p.id in hardProfileIds) err(code, path, message, hint)
             else {
-                invalidIds += p.id
                 warn("PROFILE_SKIPPED", "profiles[$idx]", "节点「${p.name}」已跳过：$message", hint)
             }
         }
@@ -303,12 +311,17 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 val publicKey = p.field(FieldKeys.PUBLIC_KEY).trim()
                 if (publicKey.isEmpty()) {
                     fieldProblem(p, "MISSING_FIELD", FieldKeys.PUBLIC_KEY, "Reality 需要 X25519 公钥，不能降级为普通 TLS")
-                } else {
-                    val keyBytes = runCatching { Base64.getUrlDecoder().decode(publicKey) }.getOrNull()
-                        ?: runCatching { Base64.getDecoder().decode(publicKey) }.getOrNull()
-                    if (keyBytes?.size != 32) {
-                        fieldProblem(p, "INVALID_FIELD", FieldKeys.PUBLIC_KEY, "Reality 公钥必须是 base64 或 base64url 编码的 32 字节 X25519 公钥")
-                    }
+                } else if (realityPublicKey(publicKey) == null) {
+                    fieldProblem(p, "INVALID_FIELD", FieldKeys.PUBLIC_KEY, "Reality 公钥必须是 base64 或 base64url 编码的 32 字节 X25519 公钥")
+                }
+                val fingerprint = p.field(FieldKeys.FINGERPRINT).trim().lowercase()
+                if (fingerprint.isNotEmpty() && fingerprint != "chrome") {
+                    warn("REALITY_FINGERPRINT_COMPATIBILITY", "profiles[$index].fields.fingerprint",
+                        "已保留指定指纹。要求 X25519MLKEM768 的 REALITY 服务端可能拒绝该指纹", "可使用 chrome 指纹")
+                }
+                if (p.field(FieldKeys.SPIDER_X).isNotBlank()) {
+                    warn("REALITY_SPIDER_X_UNUSED", "profiles[$index].fields.spiderX",
+                        "spiderX 仅供 Xray 在认证失败后使用。Mihomo 认证失败时关闭连接，不发送额外请求")
                 }
                 val shortId = p.field(FieldKeys.SHORT_ID).trim()
                 if (shortId.isNotEmpty() && (shortId.length > 16 || shortId.length % 2 != 0 || !shortId.matches(Regex("[0-9a-fA-F]+")))) {
@@ -322,7 +335,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 }
             }
             if (p.field("mldsa65Verify").isNotBlank()) {
-                fieldProblem(p, "UNSUPPORTED_FEATURE", "mldsa65Verify", "Mihomo v1.19.0 REALITY 仅支持 X25519，不支持 ML-DSA/ML-KEM")
+                fieldProblem(p, "UNSUPPORTED_FEATURE", "mldsa65Verify", "Mihomo Android 版支持混合密钥交换，不支持 ML-DSA-65 证书验证")
             }
             val muxRaw = p.field(FieldKeys.MUX).trim().lowercase()
             if (muxRaw.isNotBlank() && muxRaw !in setOf("none", "off", "false", "0", "true", "on", "1", "smux", "h2mux", "yamux")) {
@@ -414,7 +427,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             val reality = realityEnabled(p)
             val tls = tlsEnabled(p, type)
             if (tls && type in setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)) m["tls"] = true
-            val sni = p.field(FieldKeys.SNI).ifBlank { if (isIp(p.server)) "" else p.server.trim() }
+            val sni = p.field(FieldKeys.SNI).trim().ifBlank { if (isIp(p.server)) "" else p.server.trim() }
             if (sni.isNotBlank()) m[if (type == Protocols.TROJAN || type == Protocols.HYSTERIA || type == Protocols.HYSTERIA2 || type == Protocols.TUIC || type == Protocols.SOCKS || type == Protocols.HTTP) "sni" else "servername"] = sni
             if (p.fieldBool(FieldKeys.INSECURE) || p.fieldBool(FieldKeys.ALLOW_INSECURE)) m["skip-cert-verify"] = true
             val alpn = split(p.field(FieldKeys.ALPN))
@@ -424,7 +437,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             if (reality) {
                 if (type == Protocols.TROJAN || type == Protocols.VMESS || type == Protocols.VLESS) {
                     m["reality-opts"] = linkedMapOf(
-                        "public-key" to p.field(FieldKeys.PUBLIC_KEY).trim(),
+                        "public-key" to checkNotNull(realityPublicKey(p.field(FieldKeys.PUBLIC_KEY))),
                         "short-id" to p.field(FieldKeys.SHORT_ID).trim(),
                     )
                 }
@@ -483,6 +496,8 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         }
 
         fun addProxy(p: ProxyProfile, tag: String, dialerProxy: String?): Map<String, Any?>? {
+            // Keep collecting validation errors without serializing a failed profile, including chain hops.
+            if (p.id in invalidIds) return null
             val type = p.type.lowercase()
             val server = p.server.trim().removePrefix("[").removeSuffix("]")
             val port = p.port

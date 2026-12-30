@@ -71,7 +71,7 @@ class LinkBuilderTest {
     @Test
     fun vlessRoundTripKeepsIpv6NameRealityAndTransport() {
         val line = "vless://$uuid@[2001:db8::1]:443?security=reality&sni=example.com&fp=chrome" +
-            "&pbk=TEST-PUBLIC-KEY&sid=abcd&flow=xtls-rprx-vision&type=ws&host=example.com" +
+            "&pbk=TEST-PUBLIC-KEY&sid=abcd&spx=%2Fcheck%3Fx%3D1&flow=xtls-rprx-vision&type=ws&host=example.com" +
             "&path=%2Fws%3Fed%3D2048&alpn=h2%2Chttp%2F1.1&allowInsecure=1" +
             "#Special%20%E4%B8%AD%E6%96%87%20%23%26"
         val (original, reparsed) = roundTrip(line)
@@ -86,6 +86,7 @@ class LinkBuilderTest {
         assertEquals("true", reparsed.field(FieldKeys.REALITY))
         assertEquals("TEST-PUBLIC-KEY", reparsed.field(FieldKeys.PUBLIC_KEY))
         assertEquals("abcd", reparsed.field(FieldKeys.SHORT_ID))
+        assertEquals("/check?x=1", reparsed.field(FieldKeys.SPIDER_X))
         assertEquals("xtls-rprx-vision", reparsed.field(FieldKeys.FLOW))
         assertEquals("chrome", reparsed.field(FieldKeys.FINGERPRINT))
         assertEquals("example.com", reparsed.field(FieldKeys.SNI))

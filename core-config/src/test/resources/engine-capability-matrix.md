@@ -48,7 +48,7 @@
 | mKCP | ❌ | ❌ | ✅ |
 | TLS | ✅ | ✅ | ✅ |
 | REALITY | ✅ | ✅（仅 X25519；VLESS/VMess 不支持 ws） | ✅（仅 RAW/XHTTP/gRPC） |
-| REALITY 后量子（X25519MLKEM768 / ML-DSA-65） | 🟡 曲线与 chrome_pq 指纹有；无 mldsa65Verify | ❌ | ✅（X25519MLKEM768 + mldsa65Verify） |
+| REALITY 后量子（X25519MLKEM768 / ML-DSA-65） | 🟡 曲线与 chrome_pq 指纹有；无 mldsa65Verify | 🟡 Android 默认 chrome 支持混合握手，无 mldsa65Verify | ✅（X25519MLKEM768 + mldsa65Verify） |
 | uTLS 指纹 | ✅ | ✅ | ✅ |
 | ECH | ✅ | ❌ | ✅ |
 | 证书 pin | ✅（SPKI SHA-256） | ❌ 节点模型是 SPKI pin，Mihomo 接受的是证书 DER SHA-256，无法安全转换；生成期报错 | ❌ 节点模型是 SPKI pin，Xray 接受的是 DER SHA-256，无法安全转换；生成期报错 |

@@ -4,6 +4,7 @@ go 1.20
 
 require (
 	github.com/metacubex/mihomo v1.19.0
+	github.com/metacubex/utls v1.8.8
 	gopkg.in/yaml.v3 v3.0.1
 )
 

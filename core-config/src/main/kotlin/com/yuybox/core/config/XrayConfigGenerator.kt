@@ -877,7 +877,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                             put("fingerprint", f(FieldKeys.FINGERPRINT).ifBlank { "chrome" }.lowercase())
                             put("publicKey", f(FieldKeys.PUBLIC_KEY))
                             put("shortId", f(FieldKeys.SHORT_ID))
-                            f("spiderX").takeIf { it.isNotBlank() }?.let { put("spiderX", it) }
+                            f(FieldKeys.SPIDER_X).takeIf { it.isNotBlank() }?.let { put("spiderX", it) }
                             f("mldsa65Verify").takeIf { it.isNotBlank() }?.let { put("mldsa65Verify", it) }
                         }
                     } else if (tlsEnabled) {

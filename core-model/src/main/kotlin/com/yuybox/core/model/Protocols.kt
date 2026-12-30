@@ -94,6 +94,7 @@ object FieldKeys {
     const val REALITY = "reality"
     const val PUBLIC_KEY = "publicKey"
     const val SHORT_ID = "shortId"
+    const val SPIDER_X = "spiderX"
     const val ECH_CONFIG = "echConfig"
     const val ECH_QUERY_SERVER_NAME = "echQueryServerName"
     const val PLUGIN = "plugin"

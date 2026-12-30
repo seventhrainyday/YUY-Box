@@ -191,7 +191,7 @@ class EngineCapabilitiesTest {
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.ech(KernelEngine.XRAY))
 
         assertStatus(CapabilityStatus.PARTIAL, EngineCapabilities.realityMlkem(KernelEngine.SING_BOX))
-        assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.realityMlkem(KernelEngine.MIHOMO))
+        assertStatus(CapabilityStatus.PARTIAL, EngineCapabilities.realityMlkem(KernelEngine.MIHOMO))
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.realityMlkem(KernelEngine.XRAY))
 
         assertStatus(CapabilityStatus.PARTIAL, EngineCapabilities.mux(KernelEngine.XRAY))

@@ -95,6 +95,7 @@ object LinkBuilder {
             }
             if (reality) {
                 put("pbk", JsonPrimitive(profile.field(FieldKeys.PUBLIC_KEY)))
+                profile.field(FieldKeys.SPIDER_X).takeIf { it.isNotBlank() }?.let { put("spx", JsonPrimitive(it)) }
                 if (profile.field(FieldKeys.SHORT_ID).isNotBlank()) {
                     put("sid", JsonPrimitive(profile.field(FieldKeys.SHORT_ID)))
                 }
@@ -118,6 +119,7 @@ object LinkBuilder {
             if (publicKey.isBlank()) return null
             params.add("pbk" to publicKey)
             params.add("sid" to profile.field(FieldKeys.SHORT_ID))
+            params.add("spx" to profile.field(FieldKeys.SPIDER_X))
         }
         params.add("sni" to profile.field(FieldKeys.SNI))
         params.add("alpn" to profile.field(FieldKeys.ALPN))
@@ -162,6 +164,7 @@ object LinkBuilder {
             if (publicKey.isBlank()) return null
             params.add("pbk" to publicKey)
             params.add("sid" to profile.field(FieldKeys.SHORT_ID))
+            params.add("spx" to profile.field(FieldKeys.SPIDER_X))
         }
         params.add("sni" to profile.field(FieldKeys.SNI))
         params.add("alpn" to profile.field(FieldKeys.ALPN))

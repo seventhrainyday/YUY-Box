@@ -370,6 +370,7 @@ object LinkParser {
             fields[FieldKeys.REALITY] = "true"
             fields[FieldKeys.PUBLIC_KEY] = publicKey!!
             putField(fields, FieldKeys.SHORT_ID, obj.stringValue("sid") ?: obj.stringValue("shortId"))
+            putField(fields, FieldKeys.SPIDER_X, obj.stringValue("spx") ?: obj.stringValue("spiderX"))
         }
         putField(
             fields,
@@ -434,6 +435,7 @@ object LinkParser {
             fields[FieldKeys.REALITY] = "true"
             fields[FieldKeys.PUBLIC_KEY] = publicKey!!
             if (shortId != null) fields[FieldKeys.SHORT_ID] = shortId
+            putField(fields, FieldKeys.SPIDER_X, queryValue(query, "spx", "spiderX"))
         }
         putField(fields, FieldKeys.FLOW, queryValue(query, "flow"))
         putField(
@@ -507,6 +509,7 @@ object LinkParser {
             fields[FieldKeys.REALITY] = "true"
             fields[FieldKeys.PUBLIC_KEY] = publicKey!!
             putField(fields, FieldKeys.SHORT_ID, queryValue(query, "sid", "shortId", "short_id"))
+            putField(fields, FieldKeys.SPIDER_X, queryValue(query, "spx", "spiderX"))
         }
         putField(
             fields,

@@ -186,6 +186,26 @@ class MihomoGeneratorHardBugTest {
     }
 
     @Test
+    fun realityCanonicalizesPublicKeyWithoutChangingShortIdOrExplicitFingerprint() {
+        val key = ByteArray(32) { (it * 31).toByte() }
+        val canonical = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(key)
+        for (encoded in listOf(canonical, java.util.Base64.getEncoder().encodeToString(key))) {
+            val profile = node().copy(fields = node().fields + mapOf(
+                FieldKeys.REALITY to "true", FieldKeys.PUBLIC_KEY to encoded, FieldKeys.SHORT_ID to "0023Ab",
+                FieldKeys.SNI to " example.org ", FieldKeys.FINGERPRINT to " Firefox ", FieldKeys.SPIDER_X to "/check",
+            ))
+            val result = success(request(profiles = listOf(profile)))
+            assertTrue(result.content.contains("public-key: \"$canonical\""))
+            assertTrue(result.content.contains("short-id: \"0023Ab\""))
+            assertTrue(result.content.contains("servername: \"example.org\""))
+            assertTrue(result.content.contains("client-fingerprint: \"firefox\""))
+            assertFalse(result.content.contains("/check"))
+            assertTrue(result.warnings.any { it.code == "REALITY_FINGERPRINT_COMPATIBILITY" })
+            assertTrue(result.warnings.any { it.code == "REALITY_SPIDER_X_UNUSED" })
+        }
+    }
+
+    @Test
     fun realityParametersWithoutExplicitEnablementFailInsteadOfGeneratingOrdinaryTls() {
         for (type in listOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)) {
             for (switch in listOf(

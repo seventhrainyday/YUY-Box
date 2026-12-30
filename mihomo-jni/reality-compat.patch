@@ -1,0 +1,98 @@
+diff --git a/component/tls/reality.go b/component/tls/reality.go
+index ff02825..6045db1 100644
+--- a/component/tls/reality.go
++++ b/component/tls/reality.go
+@@ -18,3 +17,0 @@ import (
+-	"net/http"
+-	"strings"
+-	"time"
+@@ -25 +21,0 @@ import (
+-	"github.com/metacubex/randv2"
+@@ -27 +22,0 @@ import (
+-	"golang.org/x/crypto/chacha20poly1305"
+@@ -29 +23,0 @@ import (
+-	"golang.org/x/net/http2"
+@@ -40,2 +34 @@ func GetRealityConn(ctx context.Context, conn net.Conn, ClientFingerprint string
+-	retry := 0
+-	for fingerprint, exists := GetFingerprint(ClientFingerprint); exists; retry++ {
++	if fingerprint, exists := GetFingerprint(ClientFingerprint); exists {
+@@ -51,6 +44 @@ func GetRealityConn(ctx context.Context, conn net.Conn, ClientFingerprint string
+-		clientID := utls.ClientHelloID{
+-			Client:  fingerprint.Client,
+-			Version: fingerprint.Version,
+-			Seed:    fingerprint.Seed,
+-		}
+-		uConn := utls.UClient(conn, uConfig, clientID)
++		uConn := utls.UClient(conn, uConfig, *fingerprint.ClientHelloID)
+@@ -63,0 +52,3 @@ func GetRealityConn(ctx context.Context, conn net.Conn, ClientFingerprint string
++		if hello == nil || len(hello.Raw) < 71 || len(hello.SessionId) != 32 || len(hello.Random) != 32 {
++			return nil, errors.New("REALITY requires a compatible TLS 1.3 client fingerprint")
++		}
+@@ -78 +69,6 @@ func GetRealityConn(ctx context.Context, conn net.Conn, ClientFingerprint string
+-		ecdheKey := uConn.HandshakeState.State13.EcdheKey
++		// Match the Xray REALITY client. uTLS generates and owns both key shares.
++		keys := uConn.HandshakeState.State13.KeyShareKeys
++		if keys == nil || (keys.Ecdhe == nil && keys.MlkemEcdhe == nil) {
++			return nil, errors.New("REALITY fingerprint has no TLS 1.3 key share")
++		}
++		ecdheKey := keys.Ecdhe
+@@ -80,5 +76 @@ func GetRealityConn(ctx context.Context, conn net.Conn, ClientFingerprint string
+-			// WTF???
+-			if retry > 2 {
+-				return nil, errors.New("nil ecdheKey")
+-			}
+-			continue // retry
++			ecdheKey = keys.MlkemEcdhe
+@@ -98,6 +90,8 @@ func GetRealityConn(ctx context.Context, conn net.Conn, ClientFingerprint string
+-		var aeadCipher cipher.AEAD
+-		if utls.AesgcmPreferred(hello.CipherSuites) {
+-			aesBlock, _ := aes.NewCipher(authKey)
+-			aeadCipher, _ = cipher.NewGCM(aesBlock)
+-		} else {
+-			aeadCipher, _ = chacha20poly1305.New(authKey)
++		// XTLS uses AES-GCM for the REALITY session ID regardless of TLS cipher order.
++		aesBlock, err := aes.NewCipher(authKey)
++		if err != nil {
++			return nil, err
++		}
++		aeadCipher, err := cipher.NewGCM(aesBlock)
++		if err != nil {
++			return nil, err
+@@ -118 +112 @@ func GetRealityConn(ctx context.Context, conn net.Conn, ClientFingerprint string
+-			go realityClientFallback(uConn, uConfig.ServerName, clientID)
++			_ = uConn.Close()
+@@ -127,25 +120,0 @@ func GetRealityConn(ctx context.Context, conn net.Conn, ClientFingerprint string
+-func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
+-	defer uConn.Close()
+-	client := http.Client{
+-		Transport: &http2.Transport{
+-			DialTLSContext: func(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
+-				return uConn, nil
+-			},
+-		},
+-	}
+-	request, err := http.NewRequest("GET", "https://"+serverName, nil)
+-	if err != nil {
+-		return
+-	}
+-	request.Header.Set("User-Agent", fingerprint.Client)
+-	request.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", randv2.IntN(32)+30)})
+-	response, err := client.Do(request)
+-	if err != nil {
+-		return
+-	}
+-	//_, _ = io.Copy(io.Discard, response.Body)
+-	time.Sleep(time.Duration(5+randv2.IntN(10)) * time.Second)
+-	response.Body.Close()
+-	client.CloseIdleConnections()
+-}
+-
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 6992e0d..7e7c683 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -755,0 +756,4 @@ func shouldStopRetry(err error) bool {
++	// Some adapters flatten the inner error. A failed authentication is terminal.
++	if features.CMFA && strings.HasSuffix(err.Error(), "REALITY authentication failed") {
++		return true
++	}

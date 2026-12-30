@@ -187,6 +187,7 @@ log "mihomo source: $MIHOMO_TAG -> $ACTUAL_COMMIT"
 # owners. Apply only to this verified temporary checkout; drift is fatal.
 [ "$ACTUAL_COMMIT" = "$MIHOMO_V1_19_0_COMMIT" ] || die "Android owner patch requires pinned v1.19.0"
 git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/android-owner.patch"
+git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/reality-compat.patch"
 
 # --- 复制 wrapper 到 WORK，并把 mihomo 模块指向校验过的源码 ---
 BUILD_DIR="$WORK/wrapper"
@@ -198,7 +199,9 @@ rm -f "$BUILD_DIR/go.sum"
   cd "$BUILD_DIR"
   go mod edit -replace="github.com/metacubex/mihomo=$SRC"
   log "go mod tidy"
-  go mod tidy
+  go mod tidy || die "go mod tidy failed"
+  grep -Fxq 'github.com/metacubex/utls v1.8.8 h1:7fiMYahL+tT1I/vG1MWidv88r/3A5NnPrurjzApZGyQ=' go.sum || die "unexpected uTLS module checksum"
+  [ "$(go list -m -f '{{.Version}}' github.com/metacubex/utls)" = v1.8.8 ] || die "unexpected uTLS version"
 ) || die "go mod tidy failed"
 
 # A nil dispatcher must reach the underlying gVisor endpoint on shutdown.
@@ -226,6 +229,17 @@ rm -f "$BUILD_DIR/go.sum"
     go test -count=1 -p "$GO_BUILD_P" -v -tags 'with_gvisor,cmfa' \
       -ldflags '-checklinkname=0' -run '^TestAppRoute' .
 ) || die "Mihomo app routing tests failed"
+
+# Exercise the patched client against the same REALITY server as pinned Xray.
+# Keep all peer-only dependencies out of the Android module graph.
+(
+  set -e
+  cd "$BUILD_DIR"
+  cp go.mod interop.mod
+  cp go.sum interop.sum
+  go mod edit -modfile=interop.mod -require=github.com/xtls/reality@v0.0.0-20260908062103-8cdf7bf9c7f0
+  go test -mod=mod -modfile=interop.mod -count=1 -p "$GO_BUILD_P" -ldflags '-checklinkname=0' -v testdata/reality_test.go
+)
 
 # --- AAR staging ---
 STAGE="$WORK/aar-stage"

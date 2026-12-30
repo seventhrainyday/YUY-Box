@@ -181,7 +181,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.TRANSPORT, "feature.reality_mlkem", "REALITY 后量子（ML-KEM / ML-DSA）",
             part("TLS curve_preferences 支持 X25519MLKEM768、uTLS 有 chrome_pq 指纹；REALITY 选项无 mldsa65Verify", SB),
-            no("v1.19.0 REALITY 只解析 X25519 public-key/short-id，无 ML-KEM/ML-DSA-65 选项", MH),
+            part("Android 版默认 chrome 指纹支持 X25519MLKEM768 握手，无 mldsa65Verify", MH),
             ok("REALITY 支持 X25519MLKEM768 握手与 mldsa65Verify（ML-DSA-65 证书签名验证）", XR),
         ),
         row(
