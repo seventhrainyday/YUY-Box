@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextReplacement
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.system.GeoDataStatus
 import com.yuybox.app.ui.state.RoutingAssets
@@ -51,6 +52,26 @@ class RoutingTemplateEditorTest {
         compose.onNodeWithTag("geo-mode-AUTO").performClick().assertIsSelected()
         compose.runOnIdle { busy.value = true }
         GeoDataMode.entries.forEach { compose.onNodeWithTag("geo-mode-${it.name}").assertIsNotEnabled() }
+    }
+
+    @Test fun optionalMirrorRejectsInvalidInputThenSavesAndClearsTheOrigin() {
+        val saved = mutableStateOf("")
+        compose.setContent {
+            YuyBoxTheme(AppSettings(language = "zh"), AppearancePalette.MINT) {
+                GeoDataMirrorEditor(saved.value, false) { saved.value = it }
+            }
+        }
+        compose.onNodeWithTag("geo-mirror-edit").performClick()
+        val field = compose.onNodeWithTag("geo-mirror-address")
+        field.performTextReplacement("http://mirror.example")
+        compose.onNodeWithTag("geo-mirror-save").assertIsNotEnabled()
+        field.performTextReplacement("https://mirror.example/")
+        compose.onNodeWithTag("geo-mirror-save").performClick()
+        compose.runOnIdle { assertEquals("https://mirror.example", saved.value) }
+        compose.onNodeWithTag("geo-mirror-edit").performClick()
+        field.performTextReplacement("")
+        compose.onNodeWithTag("geo-mirror-save").performClick()
+        compose.runOnIdle { assertEquals("", saved.value) }
     }
 
     @Test fun availableCategoriesAndCompactChoicesUseTheSameDraft() {

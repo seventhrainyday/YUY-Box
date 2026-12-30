@@ -403,6 +403,8 @@ data class AppSettings(
     // 保留旧字段，已要求经代理的安装和备份升级后仍然禁止直连。
     val geoDataUpdateViaProxy: Boolean = false,
     val geoDataForceDirect: Boolean = false,
+    /** Optional HTTPS origin for GitHub release file transport. Never supplies digests. */
+    val geoDataMirror: String = "",
     // 订阅
     val subscriptionAutoUpdate: Boolean = true,
     val subscriptionIntervalHours: Int = 24,

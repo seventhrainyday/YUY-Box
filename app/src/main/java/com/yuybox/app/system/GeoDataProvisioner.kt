@@ -88,6 +88,7 @@ object GeoDataProvisioner {
     const val VERSION = "xray-v26.9.30-geodata-20261227"
 
     /** 仓库参考资产（VERSION 对应）的数据日期，用于旧版本已解压数据的日期显示。 */
+    internal const val UNKNOWN_DATE = "unknown"
     const val DATA_DATE = "2026-12-27"
 
     internal const val GEOSITE_FILE = "geosite.dat"
@@ -500,7 +501,7 @@ object GeoDataProvisioner {
         val source: String
         if (meta != null && meta.version == markerText) {
             version = meta.version
-            dataDate = meta.dataDate
+            dataDate = meta.dataDate.takeUnless { it == UNKNOWN_DATE }
             updatedAt = meta.updatedAtMs
             geositeSha256 = meta.geositeSha256
             geoipSha256 = meta.geoipSha256

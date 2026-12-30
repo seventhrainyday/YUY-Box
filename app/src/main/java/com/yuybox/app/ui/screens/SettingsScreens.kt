@@ -671,7 +671,7 @@ internal fun SettingsScreen(
                 val geodata = ui.geodataStatus
                 InfoRow(
                     tr("数据日期", "Data date"),
-                    geodata.dataDate ?: tr("未下载", "Not downloaded"),
+                    geodata.dataDate ?: if (geodata.state == GeoDataState.READY) "—" else tr("未下载", "Not downloaded"),
                 )
                 InfoRow(
                     tr("数据来源", "Source"),
@@ -680,6 +680,9 @@ internal fun SettingsScreen(
                 Spacer(Modifier.height(6.dp))
                 GeoDataModePicker(ui.settings.geoDataMode, ui.geodataBusy) { mode ->
                     viewModel.updateSettings { it.withGeoDataMode(mode) }
+                }
+                GeoDataMirrorEditor(ui.settings.geoDataMirror, ui.geodataBusy) { origin ->
+                    viewModel.updateSettings { it.copy(geoDataMirror = origin) }
                 }
                 if (geodata.state != GeoDataState.READY) {
                     Spacer(Modifier.height(6.dp))

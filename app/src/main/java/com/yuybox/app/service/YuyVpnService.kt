@@ -2759,7 +2759,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 try {
                     val includeGfw = com.yuybox.app.system.GeoDataProvisioner.configRequiresGfw(config)
                     com.yuybox.app.system.GeoDataProvisioner.ensure(applicationContext, includeGfw) {
-                        (application as YuyBoxApp).geoDataUpdater.updateBlocking(includeGfw, settings.geoDataMode)
+                        (application as YuyBoxApp).geoDataUpdater.updateBlocking(includeGfw, settings.geoDataMode, settings.geoDataMirror)
                     }
                     EngineTrace.step(engineTrace, "geodata ensure ok", "engine=${meta.engine.wire}")
                 } catch (t: Throwable) {

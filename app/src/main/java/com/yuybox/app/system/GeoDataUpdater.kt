@@ -29,6 +29,8 @@ data class GeoDataUpdateResult(
     val dataDate: String? = null,
     val message: String = "",
     val path: GeoDataPath? = null,
+    val usedMirror: Boolean = false,
+    val usedApi: Boolean = false,
 )
 
 /** Only an HTTP/transport failure may trigger a different download path. */
@@ -76,7 +78,7 @@ internal data class GeoDataSources(
  *   立即按备份回滚，保留旧数据和旧 marker/meta，错误通过返回值与日志上报。
  *   回滚本身失败时不再删除备份目录（保留现场 + 记 ERROR 日志并在返回消息里给出备份路径）。
  * - 自动使用系统网络，传输失败时可从头经已连接的 mixed 入站重试一次。强制模式绝不换路。
- * - 数据日期取 HTTP Last-Modified（没有则用本机日期），写入 `.geodata-meta` 供设置页展示。
+ * - 数据日期取官方 Last-Modified 或发布信息（没有则标记未知），写入 `.geodata-meta` 供设置页展示。
  * - 不持 WakeLock，由 WorkManager 12h 周期调度（见 Workers.kt）。
  */
 internal class GeoDataUpdater(
@@ -96,11 +98,14 @@ internal class GeoDataUpdater(
     /** 测试注入：在回滚还原第 idx 个目标前调用，抛错可验证“回滚失败保留备份”。 */
     private val beforeRollbackRestore: (Int) -> Unit = {},
 ) {
-    suspend fun update(includeGfw: Boolean, mode: GeoDataMode): GeoDataUpdateResult = withContext(Dispatchers.IO) {
-        updateBlocking(includeGfw, mode)
-    }
+    suspend fun update(includeGfw: Boolean, mode: GeoDataMode, mirror: String): GeoDataUpdateResult =
+        withContext(Dispatchers.IO) { updateBlocking(includeGfw, mode, mirror) }
 
-    fun updateBlocking(includeGfw: Boolean = false, mode: GeoDataMode = GeoDataMode.AUTO): GeoDataUpdateResult =
+    fun updateBlocking(
+        includeGfw: Boolean = false,
+        mode: GeoDataMode = GeoDataMode.AUTO,
+        mirror: String = "",
+    ): GeoDataUpdateResult =
         synchronized(GeoDataTransaction.lock) {
             var path = when (mode) {
                 GeoDataMode.AUTO -> GeoDataPath.SYSTEM
@@ -111,12 +116,22 @@ internal class GeoDataUpdater(
             try {
                 GeoDataTransaction.recover(filesDir, log)
                 log("INFO", "[geodata] update route=${path.name.lowercase()}")
-                val result = when (mode) {
-                    GeoDataMode.DIRECT -> doUpdate(directTransportFactory(), includeGfw)
-                    GeoDataMode.PROXY -> updateViaProxy(proxyRoute(), includeGfw)
+                val origin = geoMirrorOrigin(mirror) ?: throw IOException("镜像地址无效，请填写 HTTPS 域名或清空")
+                fun attempt(client: GeoDataTransport): GeoDataUpdateResult {
+                    val downloads = GeoDataDownloads(client, origin)
+                    val result = doUpdate(downloads, includeGfw)
+                    log("INFO", "[geodata] verified route=${path.name.lowercase()} api=${downloads.usedApi} mirror=${downloads.usedMirror}")
+                    return result.copy(
+                        dataDate = result.dataDate?.takeUnless { it == GeoDataProvisioner.UNKNOWN_DATE },
+                        path = path, usedApi = downloads.usedApi, usedMirror = downloads.usedMirror,
+                    )
+                }
+                when (mode) {
+                    GeoDataMode.DIRECT -> attempt(directTransportFactory())
+                    GeoDataMode.PROXY -> attempt(proxyTransport(proxyRoute()))
                     GeoDataMode.AUTO -> try {
                         // A fresh pool cannot reuse an old socket after the user changes VPNs.
-                        doUpdate(transport ?: OkHttpGeoDataTransport(), includeGfw)
+                        attempt(transport ?: OkHttpGeoDataTransport())
                     } catch (e: GeoDataNetworkFailure) {
                         // Consult the live session after the failure. Restart the entire batch so
                         // no checksum from the failed channel is paired with a different source.
@@ -125,10 +140,9 @@ internal class GeoDataUpdater(
                         systemError = e.message
                         path = GeoDataPath.SYSTEM_THEN_PROXY
                         log("WARN", "[geodata] route=system failed ($systemError), retry route=proxy")
-                        updateViaProxy(route, includeGfw)
+                        attempt(proxyTransport(route))
                     }
                 }
-                result.copy(path = path)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -144,21 +158,21 @@ internal class GeoDataUpdater(
             }
         }
 
-    private fun updateViaProxy(route: GeoDataProxyRoute, includeGfw: Boolean): GeoDataUpdateResult {
+    private fun proxyTransport(route: GeoDataProxyRoute): GeoDataTransport {
         val client = when (route) {
             GeoDataProxyRoute.Disconnected -> throw IOException("当前未连接代理，请先连接 YUY-Box 并开启本地入站")
             is GeoDataProxyRoute.Unavailable -> throw IOException(route.reason)
             is GeoDataProxyRoute.Ready -> proxyTransportFactory(route.endpoint)
         }
-        return doUpdate(object : GeoDataTransport {
+        return object : GeoDataTransport {
             override fun get(url: String, maxBytes: Long): GeoDataHttpResponse {
                 check(proxyRoute() === route) { "代理会话已更换，请重新更新" }
                 return client.get(url, maxBytes)
             }
-        }, includeGfw)
+        }
     }
 
-    private fun doUpdate(activeTransport: GeoDataTransport, includeGfw: Boolean): GeoDataUpdateResult {
+    private fun doUpdate(downloads: GeoDataDownloads, includeGfw: Boolean): GeoDataUpdateResult {
         requireHttps(sources.geositeUrl, "geosite")
         requireHttps(sources.geositeChecksumUrl, "geosite-checksum")
         requireHttps(sources.geoipUrl, "geoip")
@@ -169,13 +183,13 @@ internal class GeoDataUpdater(
         val currentUsable = currentMeta != null && markerText == currentMeta.version
 
         // 先取两边的 SHA256 边车（很小），哈希没变就不下载主文件。边车与主文件走同一路径（直连/经代理）。
-        val baseSum = fetchChecksum(activeTransport, sources.geositeChecksumUrl, "geosite")
-        val geoipSum = fetchChecksum(activeTransport, sources.geoipChecksumUrl, "geoip")
+        val baseSum = downloads.checksum(sources.geositeUrl, sources.geositeChecksumUrl, "geosite")
+        val geoipSum = downloads.checksum(sources.geoipUrl, sources.geoipChecksumUrl, "geoip")
         // Ordinary DLC installations have no dependency on the supplemental provider. Once
         // selected, keep GFW on subsequent scheduled updates, even when only the DLC changed.
         val gfwSum = if (includeGfw || currentMeta?.gfwSourceSha256 != null || markerText.startsWith(GFW_VERSION)) {
             requireHttps(sources.gfwUrl, "GFW")
-            fetchChecksum(activeTransport, sources.gfwUrl + ".sha256sum", "GFW")
+            downloads.checksum(sources.gfwUrl, sources.gfwUrl + ".sha256sum", "GFW")
         } else null
 
         val localGeosite = File(filesDir, GeoDataProvisioner.GEOSITE_FILE)
@@ -259,11 +273,11 @@ internal class GeoDataUpdater(
                     GeoDataProvisioner.sha256Hex(localGeosite) == baseSum) {
                     Files.copy(localGeosite.toPath(), stagedGeosite.toPath(), StandardCopyOption.REPLACE_EXISTING)
                 } else {
-                    downloadToFile(activeTransport, sources.geositeUrl, baseSum, "geosite", stagedGeosite)?.let(lastModified::add)
+                    downloadToFile(downloads, sources.geositeUrl, "geosite", stagedGeosite)?.let(lastModified::add)
                 }
                 if (gfwSum == null) baseSum else {
                     GeoDataProvisioner.verifyOrThrow(stagedGeosite, baseSum, "staging/dlc.dat")
-                    val supplement = download(activeTransport, sources.gfwUrl, gfwSum, "GFW")
+                    val supplement = downloads.download(sources.gfwUrl, sources.maxBytes, "GFW")
                     supplement.lastModifiedMs?.let(lastModified::add)
                     appendGfw(stagedGeosite, supplement.bytes)
                 }
@@ -272,7 +286,7 @@ internal class GeoDataUpdater(
             if (geoipSame) {
                 Files.copy(localGeoip.toPath(), stagedGeoip.toPath(), StandardCopyOption.REPLACE_EXISTING)
             } else {
-                downloadToFile(activeTransport, sources.geoipUrl, geoipSum, "geoip", stagedGeoip)?.let(lastModified::add)
+                downloadToFile(downloads, sources.geoipUrl, "geoip", stagedGeoip)?.let(lastModified::add)
             }
             // staging 落盘后再校验一次（防止写入/磁盘问题）。
             GeoDataProvisioner.verifyOrThrow(stagedGeosite, geositeSum, "staging/geosite.dat")
@@ -351,7 +365,7 @@ internal class GeoDataUpdater(
                 changed = true,
                 version = version,
                 dataDate = dataDate,
-                message = "已更新到 $dataDate 数据",
+                message = if (dataDate == GeoDataProvisioner.UNKNOWN_DATE) "已更新数据" else "已更新到 $dataDate 数据",
             )
         } finally {
             runCatching { stagingDir.deleteRecursively() }
@@ -414,40 +428,13 @@ internal class GeoDataUpdater(
         return expected
     }
 
-    // Avoid emitting network exception messages with redirect URLs into the UI and logs.
-    private fun GeoDataTransport.fetch(url: String, maxBytes: Long, label: String): GeoDataHttpResponse = try {
-        get(url, maxBytes)
-    } catch (e: IOException) {
-        throw GeoDataNetworkFailure("$label 下载失败（${e.javaClass.simpleName}）", e)
-    }
-
-    private fun download(
-        activeTransport: GeoDataTransport,
-        url: String,
-        expectedSha256: String,
-        label: String,
-    ): GeoDataHttpResponse {
-        val response = activeTransport.fetch(url, sources.maxBytes, label)
-        if (response.code !in 200..299) throw GeoDataNetworkFailure("$label HTTP ${response.code}")
-        if (response.bytes.isEmpty()) throw IOException("$label 下载内容为空")
-        if (response.bytes.size.toLong() > sources.maxBytes) {
-            throw IOException("$label 下载内容过大：${response.bytes.size} bytes")
-        }
-        val actual = GeoDataProvisioner.sha256Hex(response.bytes)
-        if (!actual.equals(expectedSha256, ignoreCase = true)) {
-            throw IOException("$label SHA256 校验失败（期望 $expectedSha256，实际 $actual）")
-        }
-        return response
-    }
-
     private fun downloadToFile(
-        activeTransport: GeoDataTransport,
+        downloads: GeoDataDownloads,
         url: String,
-        expectedSha256: String,
         label: String,
         target: File,
     ): Long? {
-        val response = download(activeTransport, url, expectedSha256, label)
+        val response = downloads.download(url, sources.maxBytes, label)
         if (!GeoDataFormat.isValidDat(response.bytes, requiredCode = "cn")) {
             throw IOException("$label 不是有效的 geosite/geoip 数据（protobuf 结构校验失败）")
         }
@@ -459,23 +446,14 @@ internal class GeoDataUpdater(
         return response.lastModifiedMs
     }
 
-    private fun fetchChecksum(activeTransport: GeoDataTransport, url: String, label: String): String {
-        val response = activeTransport.fetch(url, 64 * 1024, "$label checksum")
-        if (response.code !in 200..299) throw GeoDataNetworkFailure("$label checksum HTTP ${response.code}")
-        val text = String(response.bytes, Charsets.UTF_8).trim()
-        val match = Regex("^([0-9a-fA-F]{64})").find(text)
-            ?: throw IOException("$label checksum 文件格式无效")
-        return match.groupValues[1].lowercase(Locale.US)
-    }
-
     private fun requireHttps(url: String, label: String) {
-        if (!url.startsWith("https://")) throw IOException("$label 更新地址必须使用 HTTPS：$url")
+        if (!url.startsWith("https://")) throw IOException("$label 更新地址必须使用 HTTPS")
     }
 
     private fun pickDate(lastModified: List<Long>): String {
         val latest = lastModified.maxOrNull()
         if (latest != null && latest > 0L) return formatDate(latest)
-        return formatDate(nowMs())
+        return GeoDataProvisioner.UNKNOWN_DATE
     }
 
     private fun buildVersion(dataDate: String, geositeSha256: String, geoipSha256: String, gfw: Boolean): String =
@@ -522,12 +500,16 @@ internal class OkHttpGeoDataTransport(
     override fun get(url: String, maxBytes: Long): GeoDataHttpResponse {
         val request = Request.Builder()
             .url(url)
+            .apply {
+                if (url.startsWith("https://api.github.com/repos/") && "/releases/assets/" in url) {
+                    header("Accept", "application/octet-stream")
+                }
+            }
             .header("User-Agent", "YUY-Box/1.0 (Android) geodata-updater")
             .build()
         client.newCall(request).execute().use { response ->
             val code = response.code
             val lastModified = response.header("Last-Modified")?.let { parseHttpDate(it) }
-                ?: response.sentRequestAtMillis.takeIf { code in 200..299 }
             val body = response.body
             if (body == null) return GeoDataHttpResponse(code, ByteArray(0), lastModified)
             val length = body.contentLength()

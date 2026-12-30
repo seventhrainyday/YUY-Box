@@ -109,7 +109,7 @@ class GeoDataUpdateWorker(
         return runCatching {
             val settings = app.settingsRepository.current()
             val withGfw = RuleSets.requiresGfw(settings, app.repository.snapshotRules())
-            val summary = app.geoDataUpdater.update(includeGfw = withGfw, mode = settings.geoDataMode)
+            val summary = app.geoDataUpdater.update(includeGfw = withGfw, mode = settings.geoDataMode, mirror = settings.geoDataMirror)
             if (summary.success) {
                 Log.i(TAG, "geodata worker: route=${summary.path} changed=${summary.changed} date=${summary.dataDate ?: "-"}")
                 // 只有数据真的变了（SHA256 边车确认 changed）才触发 reload；无连接只落盘。
