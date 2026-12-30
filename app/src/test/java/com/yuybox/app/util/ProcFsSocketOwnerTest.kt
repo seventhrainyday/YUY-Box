@@ -64,6 +64,7 @@ class ProcFsSocketOwnerTest {
             return result
         }
         assertEquals(10124, owner(pending, ready))
+        assertEquals(10124, owner(pending, ready.replace(" 02 ", " 01 ")))
         assertEquals(10124, owner(ready.replace(mapped, mapped.replace("0100007F", "00000000")), ready))
         assertNull(owner(pending, pending))
         assertNull(owner(pending, ""))
@@ -71,9 +72,15 @@ class ProcFsSocketOwnerTest {
         assertNull(owner(pending, ready.replace("10124", "10125")))
         assertNull(owner(pending, ready.replace("0100007F", "0300007F")))
         assertNull(owner(pending, ready.replace("C350", "C351")))
+        assertNull(owner(pending, ready.replace("0200007F", "0300007F")))
+        assertNull(owner(pending, ready.replace(" 02 ", " 06 ")))
+        assertNull(owner(pending, ready + ready))
         assertNull(owner(pending, ready, "0: 0100007F:0050 0200007F:C350 02 0:0 00:0 0 10123 0 11111\n"))
         assertNull(owner(pending, ready, "damaged\n"))
         assertNull(owner(pending + pending, null))
+        assertNull(owner(pending + ready.replace("10124", "10125"), null))
+        assertNull(owner(pending.replace("10124", "0") + ready, null))
+        assertNull(owner(pending.replace("0200007F", "0300007F"), null))
         assertNull(owner(pending.replace("C350", "C351"), null))
         assertNull(owner(pending.replace(" 02 ", " 01 "), null))
         assertNull(owner(pending.replace("10124", "0"), null))
@@ -127,6 +134,12 @@ class ProcFsSocketOwnerTest {
         rejected(Failure.NO_LIVE_MATCH)
         tables.first().writeText(header + row.replace("10123", "0"))
         rejected(Failure.INVALID_UID)
+        tables.first().writeText(header)
+        tables.last().writeText(header + "0: " + "0".repeat(32) + ":0050 0000000000000000FFFF00000200007F:C350 02 0:0 00:0 0 10123 0 12345\n")
+        val failures = mutableListOf<Failure>()
+        assertNull(ProcFsSocketOwner.lookup(6, "127.0.0.1", 80, "127.0.0.2", 50000, tables,
+            waitForSyn = { tables.last().writeText(header) }, onFailure = { failures.add(it) }))
+        assertEquals(listOf(Failure.SYN_CHANGED), failures)
         tables.last().delete()
         rejected(Failure.TABLE_READ)
     }

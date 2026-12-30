@@ -10,7 +10,7 @@ object ProcFsSocketOwner {
     private val whitespace = Regex("\\s+")
 
     /** Only these categories may leave the resolver. Never log a raw row, address or port. */
-    enum class Failure { TABLE_READ, TABLE_FORMAT, INTERRUPTED, PORT_ABSENT, NO_LIVE_MATCH, AMBIGUOUS, INVALID_UID }
+    enum class Failure { TABLE_READ, TABLE_FORMAT, INTERRUPTED, PORT_ABSENT, NO_LIVE_MATCH, AMBIGUOUS, INVALID_UID, SYN_CHANGED }
 
     fun available(): Boolean = (tcp + udp).all { file ->
         runCatching { file.bufferedReader().use { it.readLine()?.contains("local_address") == true } }.getOrDefault(false)
@@ -55,12 +55,22 @@ object ProcFsSocketOwner {
             }
         }
         val first = snapshot()
-        // 首个 SYN 可早于 procfs 条目。仅在源端口完全缺席时重读一次，绝不重试歧义、过期或权限错误。
-        val entries = if (protocol == 6 && first.isEmpty()) {
+        // 首个 SYN 可早于条目或 tcp6 的本地映射地址就绪。通配地址只允许触发重读，不能直接认领连接。
+        val pending = first.singleOrNull()?.takeIf {
+            protocol == 6 && it.uid > 0 && it.isPendingMappedSyn(source, dest, destinationPort)
+        }
+        val entries = if (protocol == 6 && (first.isEmpty() || pending != null)) {
             waitForSyn()
             snapshot()
         } else first
-        uniqueOwner(protocol, source, sourcePort, dest, destinationPort, entries, onFailure)
+        val current = entries.singleOrNull()
+        if (pending != null && (current == null || current.uid != pending.uid || current.inode != pending.inode ||
+                current.remote.port != pending.remote.port || !current.remote.address.contentEquals(pending.remote.address))) {
+            onFailure(Failure.SYN_CHANGED)
+            null
+        } else {
+            uniqueOwner(protocol, source, sourcePort, dest, destinationPort, entries, onFailure)
+        }
     } catch (_: InterruptedException) {
         Thread.currentThread().interrupt()
         onFailure(Failure.INTERRUPTED)
@@ -72,6 +82,12 @@ object ProcFsSocketOwner {
         onFailure(Failure.TABLE_READ)
         null
     }
+
+    private fun ProcEntry.isPendingMappedSyn(source: ByteArray, dest: ByteArray, destinationPort: Int): Boolean =
+        state == 2 && inode != 0uL && remote.port == destinationPort &&
+            source.size == 4 && source.any { it != 0.toByte() } && dest.size == 4 &&
+            remote.address.size == 16 && normalizeAddress(remote.address).contentEquals(dest) &&
+            normalizeAddress(local.address).all { it == 0.toByte() }
 
     /** 已连接 socket 必须匹配对端，未连接 UDP 可绑定通配地址。歧义或过期条目不能用于路由。 */
     internal fun uniqueOwner(
@@ -87,6 +103,11 @@ object ProcFsSocketOwner {
             val isUdp = protocol == 17
             if (!isUdp && (protocol != 6 || entry.state !in 1..3)) continue
             val localAddress = normalizeAddress(entry.local.address)
+            // A competing mapped SYN with no published source cannot be ruled out by its address.
+            if (entries.size > 1 && !isUdp && entry.isPendingMappedSyn(local, remote, destinationPort)) {
+                onFailure(Failure.AMBIGUOUS)
+                return null
+            }
             if (!localAddress.contentEquals(local) && !(isUdp && localAddress.all { it == 0.toByte() })) continue
             if (isUdp && entry.remote.port == 0) {
                 if (entry.remote.address.any { it != 0.toByte() }) continue
