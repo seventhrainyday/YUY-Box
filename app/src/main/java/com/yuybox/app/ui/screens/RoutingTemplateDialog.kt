@@ -141,6 +141,8 @@ internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: 
                     editState.SaveableStateProvider("template-editor") {
                         TemplateEditor(ui, draft, data,
                             onUpdateGeo = { viewModel.updateGeoData(includeGfw = draft.template == RoutingTemplate.GFW, showFeedback = false) },
+                            onSelectMode = { mode -> viewModel.updateSettings { it.withGeoDataMode(mode) } },
+                            onSaveMirror = { origin -> viewModel.updateSettings { it.copy(geoDataMirror = origin) } },
                             onToggleHealth = { checked -> viewModel.updateSettings { it.copy(nodeHealthCheckEnabled = checked) } },
                             onChooseTarget = { picker = it },
                             onSwitchMode = {

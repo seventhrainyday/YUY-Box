@@ -53,12 +53,14 @@ import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.config.RoutingCategory
 import com.yuybox.core.config.RoutingTemplate
+import com.yuybox.core.model.GeoDataMode
 import kotlinx.coroutines.launch
 
 @Composable
 internal fun TemplateEditor(
     ui: UiState, draft: TemplateDraft, assets: RoutingAssets?,
     onUpdateGeo: () -> Unit, onToggleHealth: (Boolean) -> Unit,
+    onSelectMode: (GeoDataMode) -> Unit, onSaveMirror: (String) -> Unit,
     onChooseTarget: (DestinationPicker) -> Unit, onSwitchMode: () -> Unit, onChange: (TemplateDraft) -> Unit,
 ) {
     val chosen = draft.template
@@ -89,7 +91,9 @@ internal fun TemplateEditor(
                 }
             }
         }
-        item("geo") { RoutingGeoStatus(ui, assets, draft.tags, chosen == RoutingTemplate.GFW, onUpdateGeo) }
+        item("geo") {
+            RoutingGeoStatus(ui, assets, draft.tags, chosen == RoutingTemplate.GFW, onUpdateGeo, onSelectMode, onSaveMirror)
+        }
         if (chosen != null) {
             items(cards, key = { it.name }) { item ->
                 TemplateCard(item, item == chosen, assets != null && !assets.geoTags.containsAll(item.tags)) {

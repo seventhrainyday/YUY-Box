@@ -91,18 +91,27 @@ class RoutingTemplateEditorTest {
         val custom = TemplateDraft(template = null)
         val draft = mutableStateOf(custom)
         val picker = mutableStateOf<DestinationPicker?>(null)
+        val mode = mutableStateOf(GeoDataMode.AUTO)
         val ui = UiState(settings = AppSettings(language = "zh", themeMode = ThemeMode.LIGHT),
             rules = listOf(RouteRule("domain", RuleType.DOMAIN, "example.test")))
         val tags = RoutingCategory.entries.flatMap { it.tags }.toSet() - "geosite-youtube"
         val assets = RoutingAssets(tags, emptySet(), GeoDataStatus(GeoDataState.READY, updatedAtMs = 123456L))
         compose.setContent {
             YuyBoxTheme(ui.settings, AppearancePalette.MINT) {
-                TemplateEditor(ui, draft.value, assets, onUpdateGeo = {}, onToggleHealth = {},
+                TemplateEditor(ui.copy(settings = ui.settings.withGeoDataMode(mode.value)), draft.value, assets,
+                    onUpdateGeo = {}, onToggleHealth = {}, onSelectMode = { mode.value = it }, onSaveMirror = {},
                     onChooseTarget = { picker.value = it }, onSwitchMode = { draft.value = TemplateDraft() },
                     onChange = { draft.value = it })
             }
         }
         compose.onNodeWithText("上次更新", substring = true).assertIsDisplayed()
+        compose.onNodeWithTag("geo-mode-AUTO").assertDoesNotExist()
+        compose.onNodeWithTag("routing-geo-options").performClick()
+        compose.onNodeWithTag("geo-mode-PROXY").performScrollTo().performClick().assertIsSelected()
+        compose.onNodeWithTag("geo-mirror-edit").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("routing-geo-options").performScrollTo().performClick()
+        compose.onNodeWithText("更新通道 · 强制代理").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(custom, draft.value) }
         compose.onNodeWithText("全选").performClick()
         compose.onNodeWithTag("routing-selected-count").assertTextEquals("已选 22 项")
         compose.onNodeWithTag("category-YOUTUBE").assertIsNotEnabled()

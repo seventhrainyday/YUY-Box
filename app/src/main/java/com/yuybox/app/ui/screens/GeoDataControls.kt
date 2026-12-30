@@ -25,18 +25,20 @@ import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.GeoDataMode
 
 @Composable
+internal fun geoModeName(mode: GeoDataMode) = when (mode) {
+    GeoDataMode.AUTO -> tr("自动", "Auto")
+    GeoDataMode.PROXY -> tr("强制代理", "Proxy only")
+    GeoDataMode.DIRECT -> tr("强制直连", "Direct only")
+}
+
+@Composable
 internal fun GeoDataModePicker(mode: GeoDataMode, busy: Boolean, onSelect: (GeoDataMode) -> Unit) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(tr("更新通道", "Download route"), style = MaterialTheme.typography.titleSmall)
         GlassCapsule(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) {
             Row(Modifier.fillMaxWidth().selectableGroup().padding(4.dp)) {
                 for (item in GeoDataMode.entries) {
-                    val label = when (item) {
-                        GeoDataMode.AUTO -> tr("自动", "Auto")
-                        GeoDataMode.PROXY -> tr("强制代理", "Proxy only")
-                        GeoDataMode.DIRECT -> tr("强制直连", "Direct only")
-                    }
-                    NeonSegment(label, item == mode, Modifier.weight(1f).testTag("geo-mode-${item.name}"), enabled = !busy) {
+                    NeonSegment(geoModeName(item), item == mode, Modifier.weight(1f).testTag("geo-mode-${item.name}"), enabled = !busy) {
                         if (item != mode) onSelect(item)
                     }
                 }

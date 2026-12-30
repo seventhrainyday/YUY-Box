@@ -31,6 +31,9 @@ import androidx.lifecycle.ViewModelStoreOwner
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.yuybox.app.data.LatencyRecord
+import com.yuybox.app.system.GeoDataFailure
+import com.yuybox.app.system.GeoDataIssue
+import com.yuybox.app.system.GeoDataPath
 import com.yuybox.app.ui.MainScaffold
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.MainViewModel
@@ -187,10 +190,17 @@ class ScreenPreviewTest {
             compose.onNodeWithText("BLOCK · 拒绝", useUnmergedTree = true).assertDoesNotExist()
 
             // Reuse the real scaffold and empty Geo cache. Never download or install a rule set.
-            compose.runOnIdle { snapshot.value = snapshot.value.copy(geodataUpdateError = "EPERM") }
+            compose.runOnIdle {
+                snapshot.value = snapshot.value.copy(geodataUpdateError = "EPERM",
+                    geodataFailure = GeoDataFailure(GeoDataPath.SYSTEM, GeoDataIssue.NETWORK))
+            }
             compose.onNodeWithText("分流分类与模板").performClick()
             compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("routing-geo-update")).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("routing-geo-update").assertTextEquals("重试")
+            compose.onNodeWithText("系统网络 · 无法下载").assertIsDisplayed()
+            compose.onNodeWithTag("routing-geo-options").assertTextEquals("更新通道 · 自动").performClick()
+            compose.onNodeWithTag("geo-mode-AUTO").assertIsSelected()
+            compose.onNodeWithTag("routing-geo-options").performClick()
             compose.onNodeWithText("EPERM", substring = true).assertDoesNotExist()
             compose.onNodeWithTag("routing-geo-details").performClick()
             compose.onNodeWithTag("routing-geo-detail-text").assertTextEquals("EPERM")
@@ -208,7 +218,7 @@ class ScreenPreviewTest {
             compose.onNodeWithTag("routing-editor").performScrollToNode(hasTestTag("routing-categories"))
             compose.runOnIdle {
                 appearance.selectPalette(AppearancePalette.TRANSPARENT)
-                snapshot.value = snapshot.value.copy(geodataUpdateError = null, settings = snapshot.value.settings.copy(themeMode = ThemeMode.DARK))
+                snapshot.value = snapshot.value.copy(geodataUpdateError = null, geodataFailure = null, settings = snapshot.value.settings.copy(themeMode = ThemeMode.DARK))
             }
             compose.onNodeWithTag("routing-categories").performClick()
             compose.onNodeWithTag("routing-selected-count").assertTextEquals("已选 0 项")
