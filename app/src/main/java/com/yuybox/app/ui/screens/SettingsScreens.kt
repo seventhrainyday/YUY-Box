@@ -710,7 +710,11 @@ private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: Settings
         if (page == SettingsEntry.GEO) item(key = "geodata") {
             SettingsCard(tr("Geo 数据与规则集", "Geo data & rule sets")) {
                 val geodata = ui.geodataStatus
-                val busy = ui.geodataBusy || ui.ruleSetsBusy
+                val busy = ui.ruleDataBusy
+                if (ui.ruleBatchSaving) {
+                    Text(tr("正在保存分流规则，请稍后再更新。", "Saving routing rules. Please wait before updating."),
+                        style = MaterialTheme.typography.bodySmall)
+                }
                 GeoDataHistory(geodata)
                 InfoRow(
                     tr("数据来源", "Source"),

@@ -255,7 +255,18 @@ data class UiState(
     val pendingDeepLink: DeepLinkAction? = null,
     /** 不支持规则降级三选一弹窗（跳过本次 / 自动禁用 / 取消阻断）。 */
     val ruleDegradePrompt: RuleDegradePrompt? = null,
-)
+) {
+    val ruleDataBusy: Boolean get() = geodataBusy || ruleSetsBusy || ruleBatchSaving
+}
+
+/** Template confirmation can download SRS and read Geo data. Reserve both before leaving the UI thread. */
+private inline fun MutableStateFlow<UiState>.tryStartRuleUpdate(markBusy: (UiState) -> UiState): Boolean {
+    while (true) {
+        val current = value
+        if (current.ruleDataBusy) return false
+        if (compareAndSet(current, markBusy(current))) return true
+    }
+}
 
 /** Both the nodes and subscriptions screens share this gate. Drop duplicate taps instead of queuing refreshes. */
 internal suspend fun MutableStateFlow<UiState>.runSubscriptionRefresh(refresh: suspend () -> Unit) {
@@ -275,11 +286,7 @@ internal suspend fun MutableStateFlow<UiState>.runSubscriptionRefresh(refresh: s
 internal suspend fun MutableStateFlow<UiState>.runGeoUpdate(
     refresh: suspend () -> Pair<GeoDataUpdateResult, GeoDataStatus>,
 ): GeoDataUpdateResult? {
-    while (true) {
-        val current = value
-        if (current.geodataBusy || current.ruleSetsBusy) return null
-        if (compareAndSet(current, current.copy(geodataBusy = true, geodataUpdateError = null, geodataFailure = null))) break
-    }
+    if (!tryStartRuleUpdate { it.copy(geodataBusy = true, geodataUpdateError = null, geodataFailure = null) }) return null
     var status: GeoDataStatus? = null
     var failure: GeoDataFailure? = null
     var detail: String? = null
@@ -1455,8 +1462,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun confirmRoutingBatch(batch: RoutingBatch, onResult: (String?) -> Unit) {
-        if (_ui.value.ruleBatchSaving) return
-        _ui.update { it.copy(ruleBatchSaving = true) }
+        if (!_ui.tryStartRuleUpdate { it.copy(ruleBatchSaving = true) }) {
+            onResult("正在更新规则数据，请稍后重试")
+            return
+        }
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { batch.apply(app) { _ui.value } }
@@ -2013,13 +2022,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ======================= 规则集 =======================
-    private fun beginRuleSetUpdate(): Boolean {
-        while (true) {
-            val current = _ui.value
-            if (current.ruleSetsBusy || current.geodataBusy || current.ruleBatchSaving) return false
-            if (_ui.compareAndSet(current, current.copy(ruleSetsBusy = true))) return true
-        }
-    }
+    private fun beginRuleSetUpdate() = _ui.tryStartRuleUpdate { it.copy(ruleSetsBusy = true) }
 
     /** The editor owns cancellation. Never save the draft or reload a live tunnel on download. */
     internal suspend fun downloadDraftSrs(rule: RouteRule): DraftSrsResult {

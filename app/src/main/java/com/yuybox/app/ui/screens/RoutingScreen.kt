@@ -683,7 +683,6 @@ fun RoutingScreen(
             onPreflight = { rule -> viewModel.preflightRule(rule) },
             onDownloadGeoData = { includeGfw -> viewModel.updateGeoData(includeGfw = includeGfw) },
             onDownloadSrs = viewModel::downloadDraftSrs,
-            geodataBusy = ui.geodataBusy,
             onDismiss = {
                 addRuleOpen = false
                 editingRule = null
@@ -884,7 +883,6 @@ private fun RuleEditorDialog(
     onPreflight: (RouteRule) -> RulePreflightResult,
     onDownloadGeoData: (Boolean) -> Unit,
     onDownloadSrs: suspend (RouteRule) -> DraftSrsResult,
-    geodataBusy: Boolean,
     onDismiss: () -> Unit,
     onSave: (RouteRule) -> Unit,
 ) {
@@ -1202,7 +1200,7 @@ private fun RuleEditorDialog(
                                 srsResult = null
                                 downloading = true
                             },
-                            enabled = !downloading && !ui.ruleSetsBusy && !geodataBusy && !ui.ruleBatchSaving &&
+                            enabled = !downloading && !ui.ruleDataBusy &&
                                 ui.settingsLoaded && !ui.locked && !ui.settingsUnreadable,
                             modifier = Modifier.fillMaxWidth().testTag("rule-draft-download-srs"),
                         ) {
@@ -1226,11 +1224,11 @@ private fun RuleEditorDialog(
                                 preflight = null
                                 onDownloadGeoData(result.includeGfw)
                             },
-                            enabled = !geodataBusy && !ui.ruleSetsBusy && ui.settingsLoaded && !ui.locked && !ui.settingsUnreadable,
+                            enabled = !ui.ruleDataBusy && ui.settingsLoaded && !ui.locked && !ui.settingsUnreadable,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                if (geodataBusy) {
+                                if (ui.geodataBusy) {
                                     tr("正在下载 GeoIP/GeoSite 数据…", "Downloading GeoIP/GeoSite data…")
                                 } else if (result.includeGfw) {
                                     tr("更新 GeoIP/GeoSite + GFW", "Update GeoIP/GeoSite + GFW")

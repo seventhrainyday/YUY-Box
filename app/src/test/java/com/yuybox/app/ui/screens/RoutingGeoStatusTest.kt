@@ -80,6 +80,24 @@ class RoutingGeoStatusTest {
         assertTrue(ui.value.busy)
     }
 
+    @Test fun geoChecksWaitForSrsAndTemplateWritesWithoutClearingPriorErrors() = runBlocking {
+        val idle = UiState(geodataUpdateError = "retry", geodataRevision = 3)
+        val ui = MutableStateFlow(idle)
+        for (busy in listOf(idle.copy(ruleSetsBusy = true), idle.copy(ruleBatchSaving = true))) {
+            ui.value = busy
+            assertTrue(busy.ruleDataBusy)
+            assertNull(ui.runGeoUpdate { throw AssertionError("Concurrent Geo update") })
+            assertEquals(busy, ui.value)
+        }
+        ui.value = idle
+        assertTrue(requireNotNull(ui.runGeoUpdate {
+            assertTrue(ui.value.ruleDataBusy)
+            GeoDataUpdateResult(true) to status
+        }).success)
+        assertFalse(ui.value.ruleDataBusy)
+        assertEquals(4L, ui.value.geodataRevision)
+    }
+
     @Test fun compactErrorsDistinguishBothChannelsAndClearOnRetry() = runBlocking {
         val ui = MutableStateFlow(UiState())
         val failure = GeoDataFailure(GeoDataPath.SYSTEM_THEN_PROXY, GeoDataIssue.NETWORK, 504, 502)

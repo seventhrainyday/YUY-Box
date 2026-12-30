@@ -61,13 +61,14 @@ internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: 
     val english = LocalAppLanguage.current == AppLanguage.EN
     var draft by remember { mutableStateOf(TemplateDraft()) }
     var alternate by remember { mutableStateOf(TemplateDraft(template = null)) }
-    var assets by remember(ui.geodataBusy, ui.geodataRevision) { mutableStateOf<RoutingAssets?>(null) }
+    val updatingAssets = ui.geodataBusy || ui.ruleSetsBusy
+    var assets by remember(updatingAssets, ui.geodataRevision) { mutableStateOf<RoutingAssets?>(null) }
     var preview by remember { mutableStateOf<RoutingBatch?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     val batch = preview
     val busy = ui.ruleBatchSaving
-    LaunchedEffect(undo, ui.geodataBusy, ui.geodataRevision) {
-        if (!undo && ui.geodataBusy) return@LaunchedEffect
+    LaunchedEffect(undo, updatingAssets, ui.geodataRevision) {
+        if (!undo && updatingAssets) return@LaunchedEffect
         try {
             if (undo) preview = viewModel.undoRoutingPreview() else assets = viewModel.routingAssets()
         } catch (e: CancellationException) {
@@ -85,7 +86,7 @@ internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: 
     val missing = if (batch != null && data != null) batch.requiredGeo - data.geoTags else emptySet()
     val policyError = remember(batch) { batch?.policyError() }
     val stale = batch != null && (batch.settings != ui.settings || batch.expected != ui.routingSnapshot())
-    val canApply = !busy && !stale && !ui.geodataBusy && (undo || data != null) && policyError == null && missing.isEmpty()
+    val canApply = !ui.ruleDataBusy && !stale && (undo || data != null) && policyError == null && missing.isEmpty()
     val scope = rememberCoroutineScope()
     var picker by remember { mutableStateOf<DestinationPicker?>(null) }
     val target = picker
@@ -177,7 +178,7 @@ internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: 
                             }, Modifier.testTag("routing-plan-count"), style = MaterialTheme.typography.labelLarge)
                         }
                         Button(modifier = Modifier.fillMaxWidth().testTag("routing-preview"),
-                            enabled = !busy && data != null && plan != null && !ui.geodataBusy,
+                            enabled = !ui.ruleDataBusy && data != null && plan != null,
                             onClick = {
                                 problem = null
                                 if (plan != null) preview = runCatching { RoutingBatch.preview(ui, plan) }

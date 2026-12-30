@@ -60,6 +60,7 @@ import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.SubscriptionInfo
 import com.yuybox.core.model.ThemeMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -181,33 +182,43 @@ class ScreenPreviewTest {
             compose.runOnIdle { snapshot.value = snapshot.value.copy(ruleSetsBusy = true) }
             compose.onNodeWithTag("settings-update-srs").assertIsNotEnabled()
             compose.onNodeWithTag("settings-update-geo").assertIsNotEnabled()
+            compose.runOnIdle { snapshot.value = snapshot.value.copy(ruleSetsBusy = false, ruleBatchSaving = true) }
+            compose.onNodeWithTag("settings-update-srs").assertIsNotEnabled()
+            compose.onNodeWithTag("settings-update-geo").assertIsNotEnabled()
+            compose.onNodeWithTag("geo-mirror-edit").assertIsNotEnabled()
             compose.runOnIdle {
-                snapshot.value = snapshot.value.copy(ruleSetsBusy = false, settings = snapshot.value.settings.copy(themeMode = ThemeMode.LIGHT))
+                snapshot.value = snapshot.value.copy(ruleBatchSaving = false, settings = snapshot.value.settings.copy(themeMode = ThemeMode.LIGHT))
             }
+            compose.onNodeWithTag("settings-update-srs").assertIsEnabled()
             compose.onNodeWithTag("nav-SETTINGS").performClick()
             compose.onNodeWithTag("quick-APPEARANCE").assertIsDisplayed().assertTextEquals("外观").performClick()
             capture("theme-picker-light", AppScreen.SETTINGS)
 
             // Visit a secondary screen in preview mode without capturing any real log content.
             compose.runOnIdle { appearance.previewPalette(AppearancePalette.TRANSPARENT) }
-            compose.onNodeWithTag("open-logs").assertIsDisplayed().assertTextEquals("日志").performClick()
-            compose.runOnIdle {
-                assertEquals(AppScreen.LOGS, model.ui.value.selectedScreen)
-                snapshot.value = snapshot.value.copy(selectedScreen = model.ui.value.selectedScreen)
+            for (systemBack in listOf(true, false)) {
+                compose.onNodeWithTag("open-logs").assertIsDisplayed().assertTextEquals("日志").performClick()
+                compose.runOnIdle {
+                    assertEquals(AppScreen.LOGS, model.ui.value.selectedScreen)
+                    snapshot.value = snapshot.value.copy(selectedScreen = model.ui.value.selectedScreen)
+                }
+                checkNavigation(AppScreen.SETTINGS)
+                if (systemBack) compose.runOnIdle { back.onBackPressed() }
+                else compose.onNodeWithTag("settings-back").assertIsDisplayed().performClick()
+                compose.runOnIdle {
+                    assertEquals(AppScreen.SETTINGS, model.ui.value.selectedScreen)
+                    assertEquals(AppearancePalette.TRANSPARENT, appearance.preview)
+                    snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.SETTINGS)
+                }
+                compose.onNodeWithTag("open-logs").assertIsDisplayed()
             }
-            checkNavigation(AppScreen.SETTINGS)
-            compose.onNodeWithTag("settings-back").assertIsDisplayed().performClick()
-            compose.runOnIdle {
-                assertEquals(AppScreen.SETTINGS, model.ui.value.selectedScreen)
-                snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.SETTINGS)
-            }
-            compose.onNodeWithTag("open-logs").assertIsDisplayed()
             compose.onNodeWithTag("nav-SETTINGS").performClick()
             compose.onNodeWithTag("quick-APPEARANCE").assertIsDisplayed()
             compose.runOnIdle {
                 assertEquals(AppScreen.SETTINGS, model.ui.value.selectedScreen)
                 assertEquals(AppearancePalette.TRANSPARENT, appearance.preview)
-                appearance.cancelPreview()
+                back.onBackPressed()
+                assertNull(appearance.preview)
             }
 
             val now = System.currentTimeMillis()

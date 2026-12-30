@@ -70,11 +70,13 @@ internal fun RoutingGeoStatus(
     val includeGfw = "geosite-gfw" in requiredTags
     val phase = geoPhase(ui, assets, requiredTags)
     val pending = phase == GeoPhase.READING || phase == GeoPhase.UPDATING
+    val busy = ui.ruleDataBusy
     val retry = phase == GeoPhase.FAILED || phase == GeoPhase.INVALID
     val status = assets?.geoStatus ?: ui.geodataStatus
     val missing = requiredTags - assets?.geoTags.orEmpty()
     val message = when (phase) {
-        GeoPhase.READING -> tr("正在校验本地数据…", "Checking local data…")
+        GeoPhase.READING -> if (ui.ruleSetsBusy) tr("正在更新 sing-box 规则集…", "Updating sing-box rule sets…")
+            else tr("正在校验本地数据…", "Checking local data…")
         GeoPhase.UPDATING -> tr("正在下载并校验…", "Downloading and verifying…")
         GeoPhase.NOT_INSTALLED -> tr("尚未下载分流数据", "Routing data not downloaded")
         GeoPhase.INVALID -> tr("数据校验失败，请重新下载", "Verification failed. Download again.")
@@ -90,6 +92,8 @@ internal fun RoutingGeoStatus(
     }?.takeIf { it.isNotBlank() }
     val hint = when {
         pending -> null
+        ui.ruleBatchSaving -> tr("正在保存分流规则，请稍后再更新。", "Saving routing rules. Please wait before updating.")
+        ui.ruleSetsBusy -> tr("正在更新 sing-box 规则集，请稍后再更新 Geo 数据。", "Wait for the sing-box rule set update to finish before updating Geo data.")
         includeGfw && "geosite-gfw" !in draftTags -> tr("当前路由或 DNS 仍使用 GFW，更新时会保留。", "Saved routing or DNS rules still use GFW. Updates will include it.")
         includeGfw && "geosite-gfw" in missing -> tr("更新时将从 MetaCubeX 补充 GFW", "Update to add GFW from MetaCubeX")
         retry && assets?.geoTags?.isEmpty() == true -> tr("暂无可用数据", "No usable data")
@@ -115,7 +119,7 @@ internal fun RoutingGeoStatus(
                 if (pending) {
                     CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                 } else {
-                    FilledTonalButton(onClick = onUpdate, modifier = Modifier.testTag("routing-geo-update"),
+                    FilledTonalButton(onClick = onUpdate, enabled = !busy, modifier = Modifier.testTag("routing-geo-update"),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
                         Icon(YuyIcons.Refresh, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -145,8 +149,8 @@ internal fun RoutingGeoStatus(
                 }
             }
             if (showOptions) {
-                GeoDataModePicker(ui.settings.geoDataMode, ui.geodataBusy, onSelectMode)
-                GeoDataMirrorEditor(ui.settings.geoDataMirror, ui.geodataBusy, onSaveMirror)
+                GeoDataModePicker(ui.settings.geoDataMode, busy, onSelectMode)
+                GeoDataMirrorEditor(ui.settings.geoDataMirror, busy, onSaveMirror)
             }
             if (expanded && detail != null) {
                 Text(remember(detail) { LogRedactor.redact(detail) }, Modifier.testTag("routing-geo-detail-text"),

@@ -537,8 +537,10 @@ internal fun MainScaffold(
     }
     val inSettingsChild = linkedScreen || (ui.selectedScreen == AppScreen.SETTINGS && editor != null)
     val returnFromSettings = { openSettings(editor.takeIf { linkedScreen }) }
-    BackHandler(enabled = inSettingsChild && appearance.preview == null && !drawerState.isOpen, onBack = returnFromSettings)
-    BackHandler(enabled = appearance.preview != null && !drawerState.isOpen, onBack = appearance::cancelPreview)
+    BackHandler(enabled = (inSettingsChild || appearance.preview != null) && !drawerState.isOpen) {
+        // From Logs or About, return to the editor with its preview intact, just like the toolbar.
+        if (appearance.preview != null && !linkedScreen) appearance.cancelPreview() else returnFromSettings()
+    }
     AppearanceBackdrop(appearance) { hasPhoto ->
         ModalNavigationDrawer(
             drawerState = drawerState,

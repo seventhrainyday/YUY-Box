@@ -2,6 +2,7 @@ package com.yuybox.app.ui.screens
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
@@ -54,6 +55,30 @@ class RoutingTemplateEditorTest {
         compose.onNodeWithTag("geo-mode-AUTO").performClick().assertIsSelected()
         compose.runOnIdle { busy.value = true }
         GeoDataMode.entries.forEach { compose.onNodeWithTag("geo-mode-${it.name}").assertIsNotEnabled() }
+    }
+
+    @Test fun geoActionsWaitForRuleDownloadsAndTemplateSavesThenRecover() {
+        val ready = UiState(settings = AppSettings(language = "zh"))
+        val ui = mutableStateOf(ready)
+        val assets = RoutingAssets(setOf("geoip-cn"), emptySet(), GeoDataStatus(GeoDataState.READY))
+        var requests = 0
+        compose.setContent {
+            YuyBoxTheme(ui.value.settings, AppearancePalette.TRANSPARENT) {
+                RoutingGeoStatus(ui.value, assets, emptySet(), onUpdate = { requests++ }, onSelectMode = {}, onSaveMirror = {})
+            }
+        }
+        compose.onNodeWithTag("routing-geo-options").performClick()
+        for (busy in listOf(ready.copy(ruleSetsBusy = true), ready.copy(ruleBatchSaving = true))) {
+            compose.runOnIdle { ui.value = busy }
+            compose.onNodeWithTag("routing-geo-update").assertIsNotEnabled()
+            compose.onNodeWithTag("geo-mode-DIRECT").assertIsNotEnabled()
+            compose.onNodeWithTag("geo-mirror-edit").assertIsNotEnabled()
+        }
+        compose.runOnIdle { ui.value = ready }
+        compose.onNodeWithTag("geo-mode-DIRECT").assertIsEnabled()
+        compose.onNodeWithTag("geo-mirror-edit").assertIsEnabled()
+        compose.onNodeWithTag("routing-geo-update").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, requests) }
     }
 
     @Test fun optionalMirrorRejectsInvalidInputThenSavesAndClearsTheOrigin() {
