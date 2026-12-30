@@ -587,7 +587,7 @@ private fun MainScaffold(
                 containerColor = Color.Transparent,
                 contentColor = scheme.onBackground,
                 topBar = {
-                    if (ui.selectedScreen !in listOf(AppScreen.DASHBOARD, AppScreen.PROFILES, AppScreen.ROUTING)) CenterAlignedTopAppBar(
+                    if (ui.selectedScreen !in listOf(AppScreen.DASHBOARD, AppScreen.PROFILES, AppScreen.ROUTING, AppScreen.SETTINGS)) CenterAlignedTopAppBar(
                         title = {
                             GlassCapsule {
                                 Text(
@@ -635,24 +635,32 @@ private fun MainScaffold(
                         AppScreen.CONNECTIONS -> ConnectionsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.LOGS -> LogsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.BACKUP -> BackupScreen(ui, viewModel, Modifier.fillMaxSize())
-                        AppScreen.SETTINGS -> Column(Modifier.fillMaxSize()) {
-                            androidx.compose.foundation.lazy.LazyRow(
-                                contentPadding=PaddingValues(horizontal=16.dp,vertical=6.dp),
-                                horizontalArrangement=Arrangement.spacedBy(8.dp),
-                            ) {
-                                items(drawerEntries.size) { index ->
-                                    val entry=drawerEntries[index]
-                                    GlassCapsule {
-                                        TextButton(onClick={viewModel.selectScreen(entry.screen)}) {
-                                            Icon(entry.icon,null,Modifier.size(16.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text(tr(entry.zh,entry.en),fontSize=12.sp)
+                        AppScreen.SETTINGS -> SettingsScreen(
+                            ui,viewModel,appearance,hasPhoto,onChoosePhoto,onClearPhoto,Modifier.fillMaxSize(),
+                            managementLinks = {
+                                Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                                    GlassCapsule(Modifier.fillMaxWidth()) {
+                                        TextButton(onClick={scope.launch {drawerState.open()}}) {
+                                            Icon(YuyIcons.Menu,null)
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(tr("全部功能与管理","All tools & management"))
+                                        }
+                                    }
+                                    drawerEntries.chunked(3).forEach { row ->
+                                        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                                            row.forEach { entry ->
+                                                GlassCapsule(Modifier.weight(1f),shape=RoundedCornerShape(14.dp)) {
+                                                    TextButton(onClick={viewModel.selectScreen(entry.screen)}) {
+                                                        Text(tr(entry.zh,entry.en),fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                                                    }
+                                                }
+                                            }
+                                            repeat(3-row.size) {Spacer(Modifier.weight(1f))}
                                         }
                                     }
                                 }
-                            }
-                            SettingsScreen(ui,viewModel,appearance,hasPhoto,onChoosePhoto,onClearPhoto,Modifier.weight(1f))
-                        }
+                            },
+                        )
                         AppScreen.CONFIG_PREVIEW -> ConfigPreviewScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.ABOUT -> AboutScreen(ui, viewModel, Modifier.fillMaxSize())
                     }

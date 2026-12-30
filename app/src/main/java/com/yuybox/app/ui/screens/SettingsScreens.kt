@@ -2,6 +2,21 @@ package com.yuybox.app.ui.screens
 
 import com.yuybox.app.ui.icons.YuyIcons
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Switch
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import com.yuybox.app.ui.components.GlassCapsule
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -99,77 +114,91 @@ private fun AppearanceSettingsCard(
     onClearPhoto: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    SettingsCard(tr("外观", "Appearance")) {
-        DropdownField(
-            label = tr("主题", "Theme"),
-            value = ui.settings.themeMode.name,
-            options = listOf(
-                ThemeMode.SYSTEM.name to tr("跟随系统", "Follow system"),
-                ThemeMode.LIGHT.name to tr("浅色", "Light"),
-                ThemeMode.DARK.name to tr("深色", "Dark"),
-            ),
-            onSelect = { viewModel.updateSettings { s -> s.copy(themeMode = ThemeMode.valueOf(it)) } },
-        )
-        Spacer(Modifier.height(6.dp))
-        SwitchRow(
-            title = tr("动态取色（Android 12+）", "Dynamic color (Android 12+)"),
-            subtitle = tr("使用系统壁纸配色；选择预设后自动关闭", "Use system wallpaper colors; choosing a preset turns this off"),
-            checked = ui.settings.dynamicColor && appearance.palette == null,
-            enabled = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S,
-            onCheckedChange = { checked ->
-                if (checked) appearance.followSystemPalette()
-                viewModel.updateSettings { s -> s.copy(dynamicColor = checked) }
-            },
-        )
-        val dynamic = appearance.palette == null && ui.settings.dynamicColor &&
-            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
-        DropdownField(
-            label = tr("配色预设", "Color preset"),
-            value = if (dynamic) "dynamic" else (appearance.palette ?: AppearancePalette.LIQUID_GLASS).wire,
-            options = AppearancePalette.entries.map { it.wire to tr(it.zh, it.en) },
-            displayValue = if (dynamic) tr("系统动态配色", "System dynamic colors") else null,
-            onSelect = { wire ->
-                AppearancePalette.fromWire(wire)?.let { preset ->
-                    appearance.selectPalette(preset)
-                    viewModel.updateSettings { s -> s.copy(dynamicColor = false, themeMode = preset.themeModeOnSelect(s.themeMode)) }
+    var moreOpen by remember { mutableStateOf(false) }
+    val dynamic = appearance.palette == null && ui.settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            GlassCapsule { IconButton(onClick = { viewModel.selectScreen(AppScreen.DASHBOARD) }) { Text("‹", fontSize = 32.sp) } }
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(tr("外观与主题", "Appearance & themes"), style = MaterialTheme.typography.titleLarge)
+                Text(tr("个性化你的代理体验", "Make your proxy feel yours"), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            }
+            Box {
+                GlassCapsule { IconButton(onClick = { moreOpen = true }) { Icon(YuyIcons.MoreVert, tr("更多外观设置", "More appearance settings")) } }
+                DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text(tr("动态取色：", "Dynamic color: ") + if (dynamic) tr("已开启", "On") else tr("已关闭", "Off")) },
+                        enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+                        onClick = {
+                            val checked = !dynamic
+                            if (checked) appearance.followSystemPalette()
+                            viewModel.updateSettings { it.copy(dynamicColor = checked) }
+                            moreOpen = false
+                        },
+                    )
+                    if (hasPhoto) DropdownMenuItem(text = { Text(tr("恢复默认背景", "Reset background")) }, enabled = !appearance.changingPhoto, onClick = { onClearPhoto(); moreOpen = false })
+                    DropdownMenuItem(text = { Text(tr("关于 YUY-Box", "About YUY-Box")) }, onClick = { viewModel.selectScreen(AppScreen.ABOUT); moreOpen = false })
                 }
-            },
-        )
-        Spacer(Modifier.height(10.dp))
-        val opacityLabel = tr("玻璃不透明度", "Glass opacity")
-        Text("$opacityLabel · ${appearance.opacity}%", style = MaterialTheme.typography.labelLarge, color = scheme.onSurface)
-        Slider(
-            value = appearance.opacity.toFloat(),
-            onValueChange = { appearance.previewOpacity(it.roundToInt()) },
-            onValueChangeFinished = appearance::commitOpacity,
-            valueRange = MIN_GLASS_OPACITY.toFloat()..MAX_GLASS_OPACITY.toFloat(),
-            modifier = Modifier.fillMaxWidth().semantics { contentDescription = opacityLabel },
-        )
-        Text(
-            tr("仅调整玻璃面板，文字和关键控件保持清晰。", "Changes panel fill only; text and important controls remain legible."),
-            style = MaterialTheme.typography.bodySmall,
-            color = scheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(10.dp))
-        Text(tr("自定义背景", "Custom background"), style = MaterialTheme.typography.labelLarge)
-        Text(
-            tr("仅保存在此设备，不随备份或同步传输。", "Stored on this device only; not exported or synced."),
-            style = MaterialTheme.typography.bodySmall,
-            color = scheme.onSurfaceVariant,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = onChoosePhoto, enabled = !appearance.changingPhoto) {
-                Text(if (hasPhoto) tr("更换图片", "Replace image") else tr("选择图片", "Choose image"))
-            }
-            if (hasPhoto) TextButton(onClick = onClearPhoto, enabled = !appearance.changingPhoto) {
-                Text(tr("恢复默认", "Reset"))
             }
         }
-        if (appearance.changingPhoto) {
-            Text(tr("正在应用背景…", "Applying background…"), style = MaterialTheme.typography.bodySmall)
-        } else if (appearance.photoError) {
-            InfoBanner(tr("图片无法读取，已保留当前背景。", "Could not read that image. The current background was kept."), tone = BannerTone.ERROR)
+        ThemePalettePicker(if (dynamic) null else appearance.palette ?: AppearancePalette.LIQUID_GLASS) { preset ->
+            appearance.selectPalette(preset)
+            viewModel.updateSettings { s -> s.copy(dynamicColor = false, themeMode = preset.themeModeOnSelect(s.themeMode)) }
         }
+        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
+            AppearanceOptionRow(YuyIcons.Tune, Color(0xFF559BDB), tr("跟随系统深色", "Follow system appearance"), tr("开启后将跟随系统外观自动切换", "Automatically switch with system appearance")) {
+                Switch(checked = ui.settings.themeMode == ThemeMode.SYSTEM, onCheckedChange = { checked -> viewModel.updateSettings { it.copy(themeMode = if (checked) ThemeMode.SYSTEM else ThemeMode.DARK) } })
+            }
+            if (ui.settings.themeMode != ThemeMode.SYSTEM) {
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(ThemeMode.LIGHT to tr("浅色", "Light"), ThemeMode.DARK to tr("深色", "Dark")).forEach { (mode, label) ->
+                        FilterChip(selected = ui.settings.themeMode == mode, onClick = { viewModel.updateSettings { it.copy(themeMode = mode) } }, label = { Text(label) })
+                    }
+                }
+            }
+        }
+        YuyCard(Modifier.fillMaxWidth(), onClick = if (appearance.changingPhoto) null else onChoosePhoto) {
+            AppearanceOptionRow(YuyIcons.Article, Color(0xFF9464E9), tr("自定义背景图片", "Custom background image"), tr("使用自己的图片作为界面背景", "Use your own image as the background")) {
+                Box(Modifier.size(width = 56.dp, height = 40.dp).clip(RoundedCornerShape(10.dp)).background(Brush.linearGradient(listOf(Color(0xFF6FD7F3), Color(0xFF9294EE), Color(0xFFF0B6DF)))), contentAlignment = Alignment.Center) {
+                    Icon(YuyIcons.Article, null, tint = Color.White.copy(alpha = .85f))
+                }
+                Text(" ›", fontSize = 26.sp, color = scheme.onSurfaceVariant)
+            }
+            if (hasPhoto) TextButton(onClick = onClearPhoto, enabled = !appearance.changingPhoto) { Text(tr("恢复默认背景", "Reset background")) }
+            if (appearance.changingPhoto) Text(tr("正在应用背景…", "Applying background…"), style = MaterialTheme.typography.bodySmall)
+            if (appearance.photoError) InfoBanner(tr("图片无法读取，已保留当前背景。", "Could not read that image. The current background was kept."), tone = BannerTone.ERROR)
+        }
+        YuyCard(Modifier.fillMaxWidth()) {
+            AppearanceOptionRow(YuyIcons.Cloud, Color(0xFFD985C5), tr("卡片透明度", "Card opacity"), tr("调整界面卡片的磨砂与透明程度", "Adjust the frosted glass panel fill")) {
+                Text("${appearance.opacity}%", color = scheme.primary, fontWeight = FontWeight.SemiBold)
+            }
+            val opacityLabel = tr("玻璃不透明度", "Glass opacity")
+            Slider(value = appearance.opacity.toFloat(), onValueChange = { appearance.previewOpacity(it.roundToInt()) }, onValueChangeFinished = appearance::commitOpacity, valueRange = MIN_GLASS_OPACITY.toFloat()..MAX_GLASS_OPACITY.toFloat(), modifier = Modifier.fillMaxWidth().semantics { contentDescription = opacityLabel })
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(tr("更透明", "Clearer"), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                Text(tr("更磨砂", "More frosted"), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            }
+        }
+        Text(tr("更多设置", "More settings"), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleMedium)
+    }
+}
+
+@Composable
+private fun AppearanceOptionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
+    title: String,
+    subtitle: String,
+    trailing: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(40.dp).background(tint.copy(alpha = .22f), CircleShape), contentAlignment = Alignment.Center) { Icon(icon, null, tint = tint, modifier = Modifier.size(23.dp)) }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        trailing()
     }
 }
 
@@ -188,6 +217,7 @@ internal fun SettingsScreen(
     onChoosePhoto: () -> Unit,
     onClearPhoto: () -> Unit,
     modifier: Modifier = Modifier,
+    managementLinks: @Composable () -> Unit = {},
 ) {
     var mtuText by remember(ui.settings.tunMtu) { mutableStateOf(ui.settings.tunMtu.toString()) }
     var portText by remember(ui.settings.localSocksPort) { mutableStateOf(ui.settings.localSocksPort.toString()) }
@@ -223,6 +253,7 @@ internal fun SettingsScreen(
         item(key = "appearance") {
             AppearanceSettingsCard(ui, viewModel, appearance, hasPhoto, onChoosePhoto, onClearPhoto)
         }
+        item(key = "management-links") { managementLinks() }
         item(key = "language") {
             SettingsCard(tr("语言", "Language")) {
                 DropdownField(
