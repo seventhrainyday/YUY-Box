@@ -150,7 +150,7 @@ class EngineCapabilitiesTest {
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.protocol(KernelEngine.MIHOMO, Protocols.SSH))
         assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.protocol(KernelEngine.XRAY, Protocols.SSH))
 
-        // Xray v26.9.30 的 hysteria 出站只接受 version=2（即 Hysteria2）
+        // Xray v26.12.22 的 hysteria 出站只接受 version=2（即 Hysteria2）
         assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.protocol(KernelEngine.XRAY, Protocols.HYSTERIA))
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.protocol(KernelEngine.XRAY, Protocols.HYSTERIA2))
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.protocol(KernelEngine.MIHOMO, Protocols.HYSTERIA))
@@ -169,7 +169,7 @@ class EngineCapabilitiesTest {
         assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.transport(KernelEngine.MIHOMO, Protocols.VLESS, "xhttp"))
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.transport(KernelEngine.XRAY, Protocols.VLESS, "xhttp"))
 
-        // Xray v26.9.30 移除了 HTTP/2 与 QUIC 传输
+        // Xray v26.12.22 移除了 HTTP/2 与 QUIC 传输
         assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.transport(KernelEngine.XRAY, Protocols.VLESS, "http"))
         assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.transport(KernelEngine.XRAY, Protocols.VLESS, "quic"))
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.transport(KernelEngine.XRAY, Protocols.VLESS, "kcp"))
@@ -214,7 +214,7 @@ class EngineCapabilitiesTest {
         val markdown = EngineCapabilities.matrixMarkdown()
         assertTrue(markdown.contains("sing-box 1.14.12"))
         assertTrue(markdown.contains("Mihomo v1.19.36"))
-        assertTrue(markdown.contains("Xray v26.9.30"))
+        assertTrue(markdown.contains("Xray v26.12.22"))
         assertTrue(markdown.contains("XHTTP / SplitHTTP"))
         assertTrue(markdown.contains("VLESS Encryption"))
         assertTrue(markdown.contains("REALITY 后量子"))

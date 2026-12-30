@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # YUY-Box Xray 内核构建入口（CI 与本机都用它）：
-#   从 XTLS/Xray-core 钉版源码（v26.9.30）交叉编译三 ABI 的
+#   从 XTLS/Xray-core 钉版源码（v26.12.22）交叉编译三 ABI 的
 #   app/libs/libxray.aar（AndroidManifest.xml + jni/<abi>/libxray.so）。
 #
 # xray-jni/ 是 Go module（module yuybox/xray-jni，go 1.27）+ 最小 Go 封装 + JNI C shim
 # （main.go / jni.c）。脚本把 xray-jni/ 复制到临时 module，生成带 replace（指向钉版
 # Xray 源码 clone）的 go.mod，并用 -buildmode=c-shared 产出 libxray.so。
-# 不引入 tun2socks：Xray v26.9.30 原生 TUN inbound 读取环境变量 xray.tun.fd。
+# 不引入 tun2socks：Xray v26.12.22 原生 TUN inbound 读取环境变量 xray.tun.fd。
 #
 # 依赖（脚本只探测，不写死本机路径）：
 #   - Go（go1.27 由 GOTOOLCHAIN=auto 自动下载；本机已有 go1.27 也行）
 #   - Android SDK（ANDROID_HOME，或仓库 local.properties 的 sdk.dir）
 #   - Android NDK 28（ANDROID_NDK_HOME 显式指定，或 $ANDROID_HOME/ndk/28*）
 #   - JDK include 中的 jni.h（JAVA17_HOME 优先；找不到时回退到 NDK sysroot 的 jni.h）
-#   - git、jar 或 zip、sha256sum（或 shasum）
+#   - git、jar 或 zip、GNU sha256sum
 #
 # 可选环境变量：
-#   XRAY_TAG      默认 v26.9.30（F 线 CI 版本断言读取本变量）
+#   XRAY_TAG      默认 v26.12.22（F 线 CI 版本断言读取本变量）
 #   TARGETS       默认 arm64-v8a,armeabi-v7a,x86_64（逗号分隔，可覆盖，如只构建 arm64-v8a）
 #   ANDROID_API   默认 24（minSdk 26 的 App 可加载）
 #   WORK          构建目录，默认 ${TMPDIR:-/tmp}/yuybox-xray-build
@@ -30,7 +30,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-XRAY_TAG="${XRAY_TAG:-v26.9.30}"
+XRAY_TAG="${XRAY_TAG:-v26.12.22}"
 TARGETS="${TARGETS:-arm64-v8a,armeabi-v7a,x86_64}"
 ANDROID_API="${ANDROID_API:-24}"
 WORK="${WORK:-${TMPDIR:-/tmp}/yuybox-xray-build}"
@@ -40,6 +40,7 @@ XRAY_REPO="${XRAY_REPO:-https://github.com/XTLS/Xray-core.git}"
 fail() { echo "error: $*" >&2; exit 1; }
 log() { echo "[build-xray] $*"; }
 
+[ "$XRAY_TAG" = v26.12.22 ] || fail "unverified Xray tag: $XRAY_TAG"
 [ -n "$WORK" ] && [ "$WORK" != "/" ] || fail "invalid WORK directory: '$WORK'"
 [ -d "$ROOT/xray-jni" ] || fail "missing wrapper module: $ROOT/xray-jni"
 command -v git >/dev/null 2>&1 || fail "git not found"
@@ -155,12 +156,12 @@ else
 fi
 SRC_DIR="$(cd "$SRC_DIR" && pwd)"
 
-# 仅修改独立副本。零上下文补丁必须和已核对的 v26.9.30 文件逐字节一致，
+# 仅修改独立副本。零上下文补丁必须和已核对的 v26.12.22 文件逐字节一致，
 # 包括 XRAY_SRC 指向无 .git 的预取源码时。上游漂移就中止，不构建无 UID 守卫的库。
 PATCHED_DIR="$(mktemp -d "$WORK/xray-owner.XXXXXXXX")"
 trap 'rm -rf "$PATCHED_DIR"' EXIT
 if [ -e "$SRC_DIR/.git" ]; then
-  [ "$(git -C "$SRC_DIR" rev-parse HEAD)" = b26a91de4f3294e26a0ad0a970b81a386a41f789 ] || fail "unexpected Xray source revision"
+  [ "$(git -C "$SRC_DIR" rev-parse HEAD)" = cb0b20ee851d7fd68a903756b0c6ae3cd6486349 ] || fail "unexpected Xray source revision"
   git -C "$SRC_DIR" archive HEAD | tar -xC "$PATCHED_DIR"
 else
   cp -R "$SRC_DIR/." "$PATCHED_DIR/"
@@ -168,20 +169,25 @@ fi
 SRC_DIR="$PATCHED_DIR"
 (
   cd "$SRC_DIR"
+  # Hash the complete source manifest, including go.mod, also for a pre-fetched tree.
+  [ -z "$(find . ! -type d ! -type f -print -quit)" ] || fail "non-regular Xray source file"
+  actual="$(find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+  [ "$actual" = 4124e303e47570e68d8028e4a398a8122b50ab37ba6d7e0e787295df3a06ce70 ] || fail "unexpected Xray source SHA-256: $actual"
   sha256sum --check --strict <<'EOF'
-d7e095dc32594f860d01ddbb564a4560150de0a95982fc64f1f293c668c01122  app/dispatcher/default.go
-d2d939d4f4d93678aeb197ab376d84a0449e1f3d6ff9384fd450eb3cf0313635  app/dns/cache_controller.go
-f40f2b767d652117804dc1426eadf0af85af3a16ec8772e458cf9312e4fa740c  common/session/session.go
-da88b4394315870465f44684b58f1bc4177f12d440a3d4e7a4747a7de1332d88  proxy/freedom/freedom.go
-f75a647c784144a7e6d62aa7bdca2c72fa742e0a10795f6a076debbf7d4ac67c  proxy/tun/handler.go
-7a4150410943102d9b5884f86653f36d40e08a9a02cde0c26890a5fabdf9a8cb  proxy/tun/stack_gvisor.go
-b4194d5348c550cd8a2d8a5cdb1839633e75f618534e2205476daeac9398ac56  proxy/tun/udp_fullcone.go
-ed2825ff30a2bfdfacf8681cd1af81d96179103ccff0a0b0b42f4ea64db451d4  transport/internet/dialer.go
+eefaedb918979a5d30d413d34219fbc7450814f628a11f14607bdd341fcea685  app/dispatcher/default.go
+b6dae60824cdf053ba6a45bc17a1893e0b3cb763092d203ca5b2ff18cd7876e3  app/dns/cache_controller.go
+492996ca66191309061068f7148db7894611d2726dfa74a17c1e607f66876b95  common/session/session.go
+56b859bc2bba1cdce3597f5d68682ad938b2e316b8c26f7016c7bbb071b35c9a  proxy/freedom/freedom.go
+507ee85c94db58cbd46b76b0140b063f65a4889f1bfef9ca559d439c7fdac389  proxy/tun/handler.go
+e93b0a519657d244754405ed30e4342a5632dc084bb5fc915ec5672a4804ef6b  proxy/tun/stack.go
+5cf8995d1f7002996844fe8e554fd85550d2ff428700014b23f2f10c486a2b5e  proxy/tun/tun_android.go
+c24eae64a109472603630d9c51f0357f0c22601900f4980a9985aa0c79651714  proxy/tun/udp_fullcone.go
+7dcd8dffff115cf8803a6b54da8d71faf1645cd15471eb5788c65db960ec2e62  transport/internet/dialer.go
 EOF
   git init -q
-  git apply --unidiff-zero "$ROOT/xray-jni/android-owner.patch"
-  git apply --unidiff-zero "$ROOT/xray-jni/dns-cache.patch"
-  git apply --unidiff-zero --whitespace=error "$ROOT/xray-jni/freedom-dns.patch"
+  for patch in android-owner dns-cache freedom-dns tun-fd; do
+    git apply --unidiff-zero --whitespace=error "$ROOT/xray-jni/$patch.patch"
+  done
   cp "$ROOT/xray-jni/testdata/owner_udp_test.go" proxy/tun/
 )
 
@@ -190,25 +196,16 @@ MODULE_DIR="$WORK/xray-jni-module"
 rm -rf "$MODULE_DIR"
 mkdir -p "$MODULE_DIR"
 cp -R "$ROOT/xray-jni/." "$MODULE_DIR/"
-rm -f "$MODULE_DIR/go.mod" "$MODULE_DIR/go.sum"
-cat > "$MODULE_DIR/go.mod" <<EOF
-module yuybox/xray-jni
-
-go 1.27
-
-require github.com/xtls/xray-core v0.0.0-20261227000000-000000000000
-
-replace github.com/xtls/xray-core => $SRC_DIR
-EOF
+echo "replace github.com/xtls/xray-core => $SRC_DIR" >> "$MODULE_DIR/go.mod"
 cp "$SRC_DIR/go.sum" "$MODULE_DIR/go.sum"
-cp "$ROOT"/core-config/src/test/resources/golden/xray/{chain-two-hop,fakeip-dns}.json "$MODULE_DIR/testdata/"
+cp "$ROOT"/core-config/src/test/resources/golden/xray/{chain-two-hop,fakeip-dns,xhttp-vless-encryption}.json "$MODULE_DIR/testdata/"
 
 # 宿主回归走实际 TUN handler → 路由器 → SOCKS/直连/blackhole，回环端点独立确认指定出口。
 if [ -n "$JDK_HOME_FOR_INCLUDE" ]; then
   (
     cd "$MODULE_DIR"
     CGO_ENABLED=1 CGO_CFLAGS="$CGO_CFLAGS_VALUE" go test -mod=mod -count=1 -ldflags=-checklinkname=0 \
-      -v -run '^TestAndroid(Owner|DNS)' . github.com/xtls/xray-core/proxy/tun
+      -v -run '^TestAndroid(Owner|DNS|Kernel)' . github.com/xtls/xray-core/proxy/tun
   )
 elif [ "${CI:-}" = true ]; then
   fail "JDK headers required for Xray owner tests in CI"

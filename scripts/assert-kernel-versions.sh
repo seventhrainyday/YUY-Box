@@ -20,7 +20,7 @@ fail() { echo "::error::$*" >&2; exit 1; }
 # 期望版本（与 BuildConfig / core-model 常量 / 脚本钉版一致）。
 LIBBOX_VERSION="1.14.12"
 MIHOMO_VERSION="1.19.36"
-XRAY_VERSION="26.9.30"
+XRAY_VERSION="26.12.22"
 
 extract_tag() {
   local file="$1" var="$2" line value

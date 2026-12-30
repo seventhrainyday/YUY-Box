@@ -223,7 +223,6 @@ cp "$SRC/go.sum" "$BUILD_DIR/go.sum"
 (
   set -e
   cd "$BUILD_DIR"
-export GOTOOLCHAIN=go1.27.5
   cp go.mod interop.mod
   cp go.sum interop.sum
   go mod edit -modfile=interop.mod -go=1.27 -require=github.com/xtls/reality@v0.0.0-20261108101329-4bb46b2afd8b

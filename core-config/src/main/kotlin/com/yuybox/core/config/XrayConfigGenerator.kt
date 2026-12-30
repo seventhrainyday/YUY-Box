@@ -37,10 +37,10 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
 /**
- * Xray-core v26.9.30 JSON 配置生成器。
+ * Xray-core v26.12.22 JSON 配置生成器。
  *
  * 生成前运行 [EngineCapabilities.validate]；矩阵 error 或本生成器的字段级错误一律返回 Failure，
- * 不静默丢弃节点/规则，不降级为直连。链式使用 `streamSettings.sockopt.dialerProxy`（v26.9.30
+ * 不静默丢弃节点/规则，不降级为直连。链式使用 `streamSettings.sockopt.dialerProxy`（v26.12.22
  * 已移除 outbound `proxySettings`），TUN 使用原生 `tun` inbound（Android 由 JNI 通过
  * `xray.tun.fd` 提供 VpnService fd）。
  */
@@ -52,7 +52,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         Protocols.VLESS, Protocols.VMESS, Protocols.TROJAN, Protocols.SHADOWSOCKS,
         Protocols.SOCKS, Protocols.HTTP, Protocols.WIREGUARD, Protocols.HYSTERIA2,
     )
-    private val VMESS_CIPHERS = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb")
+    private val VMESS_CIPHERS = setOf("auto", "aes-128-gcm", "chacha20-poly1305")
     private val SS_METHODS = setOf(
         "none", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
         "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
@@ -375,8 +375,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     )
                 }
                 val alterRaw = profile.field(FieldKeys.ALTER_ID).trim()
-                if (alterRaw.isNotEmpty() && (alterRaw.toIntOrNull()?.let { it in 0..65535 } != true)) {
-                    addFieldProblem(profile, "INVALID_FIELD", FieldKeys.ALTER_ID, "VMess alterId 必须是 0 到 65535 的整数", "通常填 0")
+                if (alterRaw.isNotEmpty() && (alterRaw.toIntOrNull() != 0)) {
+                    addFieldProblem(profile, "INVALID_FIELD", FieldKeys.ALTER_ID, "Xray 仅支持 VMess AEAD（alterId=0）", "请使用 AEAD 节点")
                 }
             }
             if (type == Protocols.SHADOWSOCKS) {
@@ -395,6 +395,11 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     profile, "INVALID_FIELD", FieldKeys.USERNAME, "设置了密码但用户名为空，Xray 认证无效",
                     "填写用户名或清空密码",
                 )
+            }
+            val mldsa = profile.field("mldsa65Verify").trim()
+            if (mldsa.isNotEmpty() && (!realityOn || '=' in mldsa ||
+                    runCatching { Base64.getUrlDecoder().decode(mldsa).size }.getOrNull() != 1952)) {
+                addFieldProblem(profile, "INVALID_FIELD", "mldsa65Verify", "请开启 REALITY 并填写 1952 字节的无填充 base64url 验证公钥")
             }
             if (realityOn) {
                 if (profile.field(FieldKeys.PUBLIC_KEY).isBlank()) {
@@ -458,15 +463,15 @@ object XrayConfigGenerator : EngineConfigGenerator {
             if (type3) {
                 val network = normalizeNetwork(profile.field(FieldKeys.NETWORK))
                 if (network == "http" || network == "quic") {
-                    addFieldProblem(profile, "UNSUPPORTED_TRANSPORT", FieldKeys.NETWORK, "Xray v26.9.30 已移除 HTTP/2 与 QUIC 传输")
+                    addFieldProblem(profile, "UNSUPPORTED_TRANSPORT", FieldKeys.NETWORK, "Xray v26.12.22 已移除 HTTP/2 与 QUIC 传输")
                 } else if (network !in setOf("tcp", "ws", "grpc", "httpupgrade", "xhttp", "kcp")) {
                     addFieldProblem(profile, "UNSUPPORTED_TRANSPORT", FieldKeys.NETWORK, "Xray 不支持的传输方式「${profile.field(FieldKeys.NETWORK)}」")
                 }
             }
-            // Xray v26.9.30 移除了 allowInsecure，且只接受 DER 证书 SHA-256（hex），
+            // Xray v26.12.22 移除了 allowInsecure，且只接受 DER 证书 SHA-256（hex），
             // 本应用解析的是 SPKI pin（base64）；不能安全转换，必须明确报错而不是静默忽略。
             if (profile.fieldBool(FieldKeys.INSECURE) || profile.fieldBool(FieldKeys.ALLOW_INSECURE)) {
-                addFieldProblem(profile, "UNSUPPORTED_FEATURE", FieldKeys.INSECURE, "Xray v26.9.30 已移除 allowInsecure（TLS 跳过校验）")
+                addFieldProblem(profile, "UNSUPPORTED_FEATURE", FieldKeys.INSECURE, "Xray v26.12.22 已移除 allowInsecure（TLS 跳过校验）")
             }
             if (profile.field(FieldKeys.CERT_PIN_SHA256).isNotBlank()) {
                 addFieldProblem(profile, "UNSUPPORTED_FEATURE", FieldKeys.CERT_PIN_SHA256, "Xray 只接受 DER 证书 SHA-256 警告 pin，当前 SPKI pin 无法转换")
@@ -625,7 +630,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         selectedGroup?.let { referencedGroupIds += it.id }
         val probedGroupIds = groups.filter { it.type == GroupType.URL_TEST && it.id in referencedGroupIds && !isDirect }
             .mapTo(HashSet()) { it.id }
-        // Xray v26.9.30 的 HandlerSelector.Select 使用纯字符串前缀，不识别正则锚点。
+        // Xray v26.12.22 的 HandlerSelector.Select 使用纯字符串前缀，不识别正则锚点。
         // 把 $ 写进实际 tag；ID 清洗禁止 $，所以任何其他出站都不会以这个 tag 为前缀。
         fun pTag(id: String): String = "p_" + safe(id) + if (profileById[id]?.groupId?.let { it in probedGroupIds } == true) "$" else ""
         fun profileTagOrNull(id: String): String? = if (id in validProfileIds) pTag(id) else null
@@ -724,7 +729,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
 
-        // v26.9.30 的 DNS 模块只区分双栈和单栈。地址族偏好在实际拨号时执行，
+        // v26.12.22 的 DNS 模块只区分双栈和单栈。地址族偏好在实际拨号时执行，
         // 首选地址族无记录时仍可查询另一族；Force 阻止失败后改用系统解析器。
         val (queryStrategy, directStrategy) = when {
             settings.ipv6Mode == Ipv6Mode.DISABLED || settings.dns.strategy == IpStrategy.IPV4_ONLY -> "UseIPv4" to "ForceIPv4"
@@ -758,86 +763,33 @@ object XrayConfigGenerator : EngineConfigGenerator {
             val tlsDefault = type == Protocols.TROJAN || type == Protocols.HYSTERIA2
             val tlsEnabled = !tlsExplicitlyOff(profile) && (fb(FieldKeys.TLS) || securityRaw == "tls" || tlsDefault) && !reality
             val tlsLike = reality || tlsEnabled
+            // 26.12.22 removed vnext/servers (including the nested users array).
+            fun endpoint(fields: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) = buildJsonObject {
+                put("address", server)
+                put("port", port)
+                fields()
+            }
             val settingsObj: JsonObject = when (type) {
-                Protocols.VLESS -> buildJsonObject {
-                    putJsonArray("vnext") {
-                        add(buildJsonObject {
-                            put("address", server); put("port", port)
-                            putJsonArray("users") {
-                                add(buildJsonObject {
-                                    put("id", f(FieldKeys.UUID))
-                                    put("encryption", f(FieldKeys.ENCRYPTION).ifBlank { "none" })
-                                    f(FieldKeys.FLOW).takeIf { it.isNotBlank() }?.let { put("flow", it) }
-                                })
-                            }
-                        })
-                    }
+                Protocols.VLESS -> endpoint {
+                    put("id", f(FieldKeys.UUID))
+                    val encryption = f(FieldKeys.ENCRYPTION).trim()
+                    put("encryption", if (encryption.isBlank() || encryption.equals("none", true)) "none" else encryption)
+                    f(FieldKeys.FLOW).takeIf { it.isNotBlank() }?.let { put("flow", it) }
                 }
-                Protocols.VMESS -> buildJsonObject {
-                    putJsonArray("vnext") {
-                        add(buildJsonObject {
-                            put("address", server); put("port", port)
-                            putJsonArray("users") {
-                                add(buildJsonObject {
-                                    put("id", f(FieldKeys.UUID))
-                                    put("alterId", f(FieldKeys.ALTER_ID).toIntOrNull() ?: 0)
-                                    val explicitCipher = f("cipher").trim().lowercase()
-                                    val security = f(FieldKeys.SECURITY).trim().lowercase()
-                                    val cipher = when {
-                                        explicitCipher.isNotEmpty() -> explicitCipher.takeIf { it in VMESS_CIPHERS } ?: "auto"
-                                        security in VMESS_CIPHERS -> security
-                                        else -> "auto"
-                                    }
-                                    put("security", cipher)
-                                    put("level", 0)
-                                })
-                            }
-                        })
-                    }
+                Protocols.VMESS -> endpoint {
+                    put("id", f(FieldKeys.UUID))
+                    val cipher = f("cipher").trim().lowercase().ifEmpty { securityRaw }
+                    put("security", cipher.takeIf { it in VMESS_CIPHERS } ?: "auto")
                 }
-                Protocols.TROJAN -> buildJsonObject {
-                    putJsonArray("servers") {
-                        add(buildJsonObject {
-                            put("address", server); put("port", port)
-                            put("password", f(FieldKeys.PASSWORD))
-                        })
-                    }
+                Protocols.TROJAN -> endpoint { put("password", f(FieldKeys.PASSWORD)) }
+                Protocols.SHADOWSOCKS -> endpoint {
+                    put("method", f(FieldKeys.METHOD).trim().lowercase())
+                    put("password", f(FieldKeys.PASSWORD))
                 }
-                Protocols.SHADOWSOCKS -> buildJsonObject {
-                    putJsonArray("servers") {
-                        add(buildJsonObject {
-                            put("address", server); put("port", port)
-                            put("method", f(FieldKeys.METHOD).trim().lowercase())
-                            put("password", f(FieldKeys.PASSWORD))
-                        })
-                    }
-                }
-                Protocols.SOCKS -> buildJsonObject {
-                    putJsonArray("servers") {
-                        add(buildJsonObject {
-                            put("address", server); put("port", port)
-                            if (f(FieldKeys.USERNAME).isNotBlank()) {
-                                putJsonArray("users") {
-                                    add(buildJsonObject {
-                                        put("user", f(FieldKeys.USERNAME)); put("pass", f(FieldKeys.PASSWORD))
-                                    })
-                                }
-                            }
-                        })
-                    }
-                }
-                Protocols.HTTP -> buildJsonObject {
-                    putJsonArray("servers") {
-                        add(buildJsonObject {
-                            put("address", server); put("port", port)
-                            if (f(FieldKeys.USERNAME).isNotBlank()) {
-                                putJsonArray("users") {
-                                    add(buildJsonObject {
-                                        put("user", f(FieldKeys.USERNAME)); put("pass", f(FieldKeys.PASSWORD))
-                                    })
-                                }
-                            }
-                        })
+                Protocols.SOCKS, Protocols.HTTP -> endpoint {
+                    if (f(FieldKeys.USERNAME).isNotBlank()) {
+                        put("user", f(FieldKeys.USERNAME))
+                        put("pass", f(FieldKeys.PASSWORD))
                     }
                 }
                 Protocols.WIREGUARD -> {
@@ -886,7 +838,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                             put("publicKey", f(FieldKeys.PUBLIC_KEY))
                             put("shortId", f(FieldKeys.SHORT_ID))
                             f(FieldKeys.SPIDER_X).takeIf { it.isNotBlank() }?.let { put("spiderX", it) }
-                            f("mldsa65Verify").takeIf { it.isNotBlank() }?.let { put("mldsa65Verify", it) }
+                            f("mldsa65Verify").trim().takeIf { it.isNotBlank() }?.let { put("mldsa65Verify", it) }
                         }
                     } else if (tlsEnabled) {
                         put("security", "tls")
@@ -1408,7 +1360,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             if (!isDirect && dns.resolveProxyDomainsVia == DnsTarget.REMOTE) {
                 err(
                     "UNSUPPORTED_DNS", "settings.dns.resolveProxyDomainsVia",
-                    "Xray-core v26.9.30 的 DNS 模块不区分「解析代理服务器域名」所用服务器（所有出站域名共用同一 DNS 模块），无法实现 resolveProxyDomainsVia=REMOTE",
+                    "Xray-core v26.12.22 的 DNS 模块不区分「解析代理服务器域名」所用服务器（所有出站域名共用同一 DNS 模块），无法实现 resolveProxyDomainsVia=REMOTE",
                     "把 resolveProxyDomainsVia 改回直连 DNS，或切换 sing-box/Mihomo 内核",
                 )
                 if (dns.remote.host.isNotBlank() && !DnsServerRules.isIpLiteral(dns.remote.host)) {
@@ -1466,7 +1418,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 }
                 val address = serverAddress(server)
                 if (address == null) {
-                    err("UNSUPPORTED_DNS", "settings.dns.$tag", "Xray v26.9.30 不支持 DoT（DNS over TLS）", "改用 UDP/TCP/HTTPS/QUIC DNS")
+                    err("UNSUPPORTED_DNS", "settings.dns.$tag", "Xray v26.12.22 不支持 DoT（DNS over TLS）", "改用 UDP/TCP/HTTPS/QUIC DNS")
                     return false
                 }
                 if (server.protocol == DnsProtocol.QUIC && server.detour.name == "PROXY") {
@@ -1598,13 +1550,13 @@ object XrayConfigGenerator : EngineConfigGenerator {
         val dnsObj = buildJsonObject {
             putJsonArray("servers") { dnsServers.forEach { add(it) } }
             put("queryStrategy", queryStrategy)
-            // v26.9.30 sortClients 在 disableFallback=true 且未匹配时强取 servers[0]，
+            // v26.12.22 sortClients 在 disableFallback=true 且未匹配时强取 servers[0]，
             // 即使 dns-lan 标了 skipFallback。只在未匹配时走候选列表，由 finalQuery 截止。
             put("disableFallback", false)
             put("disableFallbackIfMatch", true)
             if (!settings.dns.cache) put("disableCache", true)
         }
-        // Xray v26.9.30 的 top-level fakeDns 格式是 FakeDNSConfig：对象 {"ipPool","poolSize"} 或
+        // Xray v26.12.22 的 top-level fakeDns 格式是 FakeDNSConfig：对象 {"ipPool","poolSize"} 或
         // 该对象的数组（不是 {"pools":[...]}；写错会被解析成空池，报 invalid fakeDNS setting）。
         // ipPool/poolSize 约束：poolSize 必须 >0 且 log2(poolSize) < 前缀可用位数（198.18.0.0/15 最大 131071）。
         val fakeDnsArr: JsonArray? = if (fakeIpActive) buildJsonArray {
@@ -1626,7 +1578,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         if (fakeIpActive) {
             warn(
                 "FAKEIP_NO_PERSISTENCE", "fakeDns",
-                "Xray-core v26.9.30 的 fakeDns 没有持久化映射字段：重启/重载后旧假 IP 由路由 FakeIP 段 block 兜底快速拒绝",
+                "Xray-core v26.12.22 的 fakeDns 没有持久化映射字段：重启/重载后旧假 IP 由路由 FakeIP 段 block 兜底快速拒绝",
                 "需要跨重启保留 FakeIP 映射时使用 sing-box/Mihomo",
             )
         }
@@ -1762,14 +1714,16 @@ object XrayConfigGenerator : EngineConfigGenerator {
             chainHopProfiles = chainHops.mapValues { (_, hops) -> hops.map { it.id } },
         )
     }
-    /** Xray v26.9.30 的 VLESS Encryption 客户端格式校验（与 infra/conf/vless.go 一致）。 */
+    /** Xray v26.12.22 的 VLESS Encryption 客户端格式校验（与 infra/conf/vless.go 一致）。 */
     private fun isValidVlessEncryption(value: String): Boolean {
         val parts = value.split('.')
         if (parts.size < 4 || parts[0] != "mlkem768x25519plus") return false
         if (parts[1] !in setOf("native", "xorpub", "random")) return false
         if (parts[2] !in setOf("1rtt", "0rtt")) return false
-        for (part in parts.drop(3)) {
-            if (part.length < 20) continue
+        val keys = parts.drop(3).dropWhile { it.length < 20 }
+        if (keys.isEmpty()) return false
+        for (part in keys) {
+            if ('=' in part) return false
             val decoded = runCatching { java.util.Base64.getUrlDecoder().decode(part) }.getOrNull() ?: return false
             if (decoded.size != 32 && decoded.size != 1184) return false
         }

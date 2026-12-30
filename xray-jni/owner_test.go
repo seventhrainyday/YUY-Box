@@ -14,10 +14,7 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf/serial"
-	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/tun"
 )
 
@@ -129,7 +126,7 @@ func TestAndroidOwnerRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer inst.Close()
-			handler, err := inst.GetFeature(inbound.ManagerType()).(inbound.Manager).GetHandler(ctx, "tun-in")
+			handler, err := inst.Inbound.GetHandler(ctx, "tun-in")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -139,7 +136,7 @@ func TestAndroidOwnerRoutes(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				handler.(proxy.GetInbound).GetInbound().(*tun.Handler).HandleConnection(tunFlow{stream}, dest)
+				handler.Proxy.(*tun.Handler).HandleConnection(tunFlow{stream}, dest)
 			}()
 			app.Write([]byte("ping"))
 			buf := make([]byte, max(1, len(tc.reply)))
@@ -168,6 +165,7 @@ func TestAndroidOwnerRejectsMalformedRules(t *testing.T) {
 		{"yuy-uid-10123", "regexp:.*"},
 		{"[\"tun-in\"]", "[\"mixed-in\"]"},
 		{"\"outboundTag\":\"direct\"", "\"outboundTag\":\"missing\""},
+		{`"outboundTag":"direct"`, `"balancerTag":"missing"`},
 		{"yuy-app-PACKAGE-0", "untagged"},
 	} {
 		cfg, err := serial.LoadJSONConfig(strings.NewReader(strings.Replace(base, tc.from, tc.to, 1)))
@@ -190,6 +188,23 @@ func TestAndroidOwnerRejectsMalformedRules(t *testing.T) {
 	}
 	if _, err := ownerContext(&core.Config{}, 0, nil); err != nil {
 		t.Fatal("unguarded session requires callback")
+	}
+}
+
+func TestAndroidOwnerTunDescriptor(t *testing.T) {
+	cfg, err := serial.LoadJSONConfig(strings.NewReader(`{"inbounds":[{"tag":"tun-in","protocol":"tun","settings":{"name":"testtun"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ownerContext(cfg, 0, nil); err == nil {
+		t.Fatal("unprotected TUN accepted descriptor zero")
+	}
+	if _, err := ownerContext(cfg, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Inbound = append(cfg.Inbound, cfg.Inbound[0])
+	if _, err := ownerContext(cfg, 1, nil); err == nil {
+		t.Fatal("accepted two readers of the same TUN fd")
 	}
 }
 
@@ -235,7 +250,7 @@ func TestAndroidOwnerUnguardedDispatch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d := inst.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+		d := inst.Dispatcher
 		for tag, dest := range map[string]xnet.Destination{"mixed-in": tcp, "dns-remote": udp, "dns-direct": tcp, "dns-lan": udp} {
 			t.Run(tc.name+"/"+tag, func(t *testing.T) {
 				ob := &session.Outbound{}

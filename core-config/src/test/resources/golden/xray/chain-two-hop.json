@@ -107,19 +107,11 @@
             "tag": "p_chainfirst",
             "protocol": "vless",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "198.51.100.10",
-                        "port": 443,
-                        "users": [
-                            {
-                                "id": "11111111-2222-3333-4444-555555555555",
-                                "encryption": "none",
-                                "flow": "xtls-rprx-vision"
-                            }
-                        ]
-                    }
-                ]
+                "address": "198.51.100.10",
+                "port": 443,
+                "id": "11111111-2222-3333-4444-555555555555",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
             },
             "streamSettings": {
                 "security": "reality",
@@ -135,13 +127,9 @@
             "tag": "p_chainexit",
             "protocol": "trojan",
             "settings": {
-                "servers": [
-                    {
-                        "address": "198.51.100.11",
-                        "port": 443,
-                        "password": "test-password"
-                    }
-                ]
+                "address": "198.51.100.11",
+                "port": 443,
+                "password": "test-password"
             },
             "streamSettings": {
                 "security": "tls",
@@ -154,19 +142,11 @@
             "tag": "c_chainmain_0",
             "protocol": "vless",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "198.51.100.10",
-                        "port": 443,
-                        "users": [
-                            {
-                                "id": "11111111-2222-3333-4444-555555555555",
-                                "encryption": "none",
-                                "flow": "xtls-rprx-vision"
-                            }
-                        ]
-                    }
-                ]
+                "address": "198.51.100.10",
+                "port": 443,
+                "id": "11111111-2222-3333-4444-555555555555",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
             },
             "streamSettings": {
                 "security": "reality",
@@ -182,13 +162,9 @@
             "tag": "c_chainmain_1",
             "protocol": "trojan",
             "settings": {
-                "servers": [
-                    {
-                        "address": "198.51.100.11",
-                        "port": 443,
-                        "password": "test-password"
-                    }
-                ]
+                "address": "198.51.100.11",
+                "port": 443,
+                "password": "test-password"
             },
             "streamSettings": {
                 "security": "tls",

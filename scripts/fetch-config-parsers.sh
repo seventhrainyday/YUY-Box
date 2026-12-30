@@ -10,7 +10,7 @@ fetch() {
 }
 fetch https://github.com/SagerNet/sing-box/releases/download/v1.14.12/sing-box-1.14.12-linux-amd64.tar.gz sing-box.tar.gz 46c37c49897680f296d2af2b142ddc02fce6f9db139ffbf51b61389f6c22be2a
 fetch https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-amd64-compatible-v1.19.36.gz mihomo.gz fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69
-fetch https://github.com/XTLS/Xray-core/releases/download/v26.9.30/Xray-linux-64.zip xray.zip f851110beaff16e78d643f0ccfd9524b4a44dfd59bae3e34bb52bba378f7690e
+fetch https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip xray.zip 70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
 tar -xzf "$destination/sing-box.tar.gz" -C "$destination" --strip-components=1 sing-box-1.14.12-linux-amd64/sing-box
 gzip -dc "$destination/mihomo.gz" > "$destination/mihomo"
 unzip -qo "$destination/xray.zip" xray -d "$destination"

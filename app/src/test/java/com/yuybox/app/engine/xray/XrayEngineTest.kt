@@ -58,7 +58,7 @@ class XrayEngineTest {
         var statsCalls = 0
         var startError: String? = null
         var stopError: String? = null
-        var versionProvider: () -> String = { "26.9.30" }
+        var versionProvider: () -> String = { "26.12.22" }
         var statsProvider: () -> String = { "{}" }
         var onStart: (() -> Unit)? = null
 
@@ -226,7 +226,7 @@ class XrayEngineTest {
         assertEquals(CONFIG_WITH_STATS, call.config)
         assertEquals(42, call.tunFd)
         assertEquals("/files", call.homeDir)
-        assertEquals("26.9.30", engine.version)
+        assertEquals("26.12.22", engine.version)
 
         engine.stop()
         assertEquals(1, host.closeCount)
@@ -940,13 +940,13 @@ class XrayEngineTest {
         val throwing = FakeBridge().apply {
             versionProvider = { throw IllegalStateException("no jni") }
         }
-        assertEquals("26.9.30", XrayEngine(bridge = throwing).version)
+        assertEquals("26.12.22", XrayEngine(bridge = throwing).version)
 
-        val prefixed = FakeBridge().apply { versionProvider = { "v26.9.30" } }
-        assertEquals("26.9.30", XrayEngine(bridge = prefixed).version)
+        val prefixed = FakeBridge().apply { versionProvider = { "v26.12.22" } }
+        assertEquals("26.12.22", XrayEngine(bridge = prefixed).version)
 
         val blank = FakeBridge().apply { versionProvider = { "  " } }
-        assertEquals("26.9.30", XrayEngine(bridge = blank).version)
+        assertEquals("26.12.22", XrayEngine(bridge = blank).version)
     }
 
     @Test

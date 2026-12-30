@@ -7,7 +7,7 @@ const val KERNEL_VERSION: String = "1.14.12"
 const val MIHOMO_VERSION: String = "1.19.36"
 
 /** Xray 内核版本（与 scripts/build-xray.sh 的 XRAY_TAG、BuildConfig.XRAY_VERSION 对齐，CI 断言）。 */
-const val XRAY_VERSION: String = "26.9.30"
+const val XRAY_VERSION: String = "26.12.22"
 
 /**
  * 支持的协议类型标识（与 sing-box outbound / endpoint 的 type 字段保持一致）。

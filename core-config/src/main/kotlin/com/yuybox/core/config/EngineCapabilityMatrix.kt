@@ -20,12 +20,12 @@ import com.yuybox.core.model.RuleType
  * 依据的上游版本（2026-12 固定）：
  * - sing-box v1.14.12（option 目录、transport/v2ray 目录、docs/schema.json）
  * - Mihomo v1.19.36（adapter/outbound 目录、rules/parser.go、docs/config.yaml）
- * - Xray-core v26.9.30（infra/conf 目录、proxy 目录、transport/internet 目录）
+ * - Xray-core v26.12.22（infra/conf 目录、proxy 目录、transport/internet 目录）
  */
 internal object EngineMatrix {
     private const val SB = "sing-box v1.14.12"
     private const val MH = "mihomo v1.19.36"
-    private const val XR = "Xray-core v26.9.30"
+    private const val XR = "Xray-core v26.12.22"
 
     private fun ok(detail: String = "", evidence: String = ""): Capability =
         Capability(CapabilityStatus.SUPPORTED, detail, evidence)
@@ -89,7 +89,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.PROTOCOL, "protocol.hysteria", "Hysteria 1.x",
             ok("", SB), ok("支持 ports/hop-interval 与 xplus obfs", MH),
-            no("Xray-core v26.9.30 的 hysteria 出站只接受 version=2（即 Hysteria2）", XR),
+            no("Xray-core v26.12.22 的 hysteria 出站只接受 version=2（即 Hysteria2）", XR),
         ),
         row(
             CapabilityCategory.PROTOCOL, "protocol.hysteria2", "Hysteria2",
@@ -99,7 +99,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.PROTOCOL, "protocol.tuic", "TUIC",
             ok("", SB), ok("v4 token / v5 uuid+password", MH),
-            no("Xray-core v26.9.30 无 TUIC 出站", XR),
+            no("Xray-core v26.12.22 无 TUIC 出站", XR),
         ),
         row(
             CapabilityCategory.PROTOCOL, "protocol.wireguard", "WireGuard",
@@ -107,8 +107,8 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.PROTOCOL, "protocol.anytls", "AnyTLS",
-            ok("", SB), no("v1.19.36 adapter/outbound 无 anytls", MH),
-            no("Xray-core v26.9.30 无 anytls 出站", XR),
+            ok("", SB), no("尚未接入 Mihomo 的 AnyTLS 出站", MH),
+            no("Xray-core v26.12.22 无 anytls 出站", XR),
         ),
         row(
             CapabilityCategory.PROTOCOL, "protocol.naive", "Naive",
@@ -149,7 +149,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.TRANSPORT, "transport.http", "HTTP / H2 传输",
             ok("", SB), part("VLESS/VMess 支持 network: http/h2；Trojan v1.19.36 只支持 tcp/ws/grpc", MH),
-            no("v26.9.30 已移除 HTTP/2 传输（transport_internet.go 返回 removed feature），请改用 xhttp", XR),
+            no("v26.12.22 已移除 HTTP/2 传输（transport_internet.go 返回 removed feature），请改用 xhttp", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "transport.httpupgrade", "HTTPUpgrade 传输",
@@ -158,12 +158,12 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.TRANSPORT, "transport.quic", "QUIC 传输（V2Ray）",
             ok("transport/v2rayquic", SB), no("v1.19.36 无 QUIC 传输", MH),
-            no("v26.9.30 已移除 QUIC 传输，xhttp h3 替代", XR),
+            no("v26.12.22 已移除 QUIC 传输，xhttp h3 替代", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "transport.xhttp", "XHTTP / SplitHTTP 传输",
             no("sing-box 1.14.12 无 xhttp（现有生成器已硬编码拦截）", SB),
-            no("v1.19.36 无 xhttp/splithttp", MH), ok("splithttp", XR),
+            no("尚未接入 Mihomo 的 XHTTP 传输", MH), ok("splithttp", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "transport.kcp", "mKCP 传输",
@@ -175,7 +175,7 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.reality", "REALITY",
-            ok("TLS reality（uTLS 指纹）", SB), ok("vless/vmess/trojan 的 reality-opts（仅 X25519）", MH),
+            ok("TLS reality（uTLS 指纹）", SB), ok("vless/vmess/trojan 的 reality-opts（启用 X25519MLKEM768）", MH),
             ok("仅 RAW / XHTTP / gRPC 传输可配 REALITY（transport_internet.go 硬校验）", XR),
         ),
         row(
@@ -190,7 +190,7 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.ech", "ECH",
-            ok("outbound tls.ech", SB), no("v1.19.36 无 ECH 配置", MH), ok("tlsSettings.echConfigList", XR),
+            ok("outbound tls.ech", SB), no("尚未接入 Mihomo 的 ECH 配置", MH), ok("tlsSettings.echConfigList", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.cert_pin", "证书 pin",
@@ -201,7 +201,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.TRANSPORT, "feature.vless_encryption", "VLESS Encryption",
             no("v1.14.12 VLESSOutboundOptions 无 encryption 字段", SB),
-            no("v1.19.36 VlessOption 无 encryption 字段", MH),
+            no("尚未接入 Mihomo 的 VLESS Encryption 字段", MH),
             ok("mlkem768x25519plus（native/xorpub/random，1rtt/0rtt）", XR),
         ),
         row(
@@ -212,7 +212,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.TRANSPORT, "feature.udp_over_tcp", "UDP over TCP",
             ok("Shadowsocks / SOCKS / Naive 出站", SB), ok("Shadowsocks（v1/v2）", MH),
-            no("Xray-core v26.9.30 无 udp-over-tcp 出站选项", XR),
+            no("Xray-core v26.12.22 无 udp-over-tcp 出站选项", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.hop_interval", "端口跳跃 hopInterval / serverPorts",
@@ -284,7 +284,7 @@ internal object EngineMatrix {
             CapabilityCategory.RULE, "rule.outbound_dns", "规则出站 DNS（hijack-dns）",
             ok("action: hijack-dns", SB),
             no("Mihomo rules/parser.go 没有 hijack-dns 动作，规则不能指向 DNS 出站", MH),
-            no("Xray-core v26.9.30 没有等价的 hijack-dns 规则动作；规则出站不能使用 dns", XR),
+            no("Xray-core v26.12.22 没有等价的 hijack-dns 规则动作；规则出站不能使用 dns", XR),
         ),
         row(
             CapabilityCategory.RULE, "rule_set.srs", "本地 .srs 规则集",
@@ -308,7 +308,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.FEATURE, "feature.chain", "链式代理（节点 detour）",
             ok("outbound detour", SB), ok("proxy dialer-proxy", MH),
-            ok("streamSettings.sockopt.dialerProxy（v26.9.30 移除了 outbound proxySettings）", XR),
+            ok("streamSettings.sockopt.dialerProxy（v26.12.22 移除了 outbound proxySettings）", XR),
         ),
         row(
             CapabilityCategory.FEATURE, "feature.bypass_cn", "绕过大陆（bypassCn）",
@@ -336,7 +336,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.FEATURE, "feature.tun", "TUN 入站",
             ok("", SB), ok("", MH),
-            ok("v26.9.30 proxy/tun，Android 通过环境变量传入 VpnService fd（tun_android.go）；需应用侧创建 TUN 并接线", XR),
+            ok("v26.12.22 proxy/tun，Android 通过环境变量传入 VpnService fd（tun_android.go）；需应用侧创建 TUN 并接线", XR),
         ),
         row(
             CapabilityCategory.FEATURE, "feature.clash_api", "Clash API 遥测",
@@ -541,7 +541,7 @@ internal object EngineMatrix {
                 }
                 "httpupgrade" -> part("用 network: ws + ws-opts.v2ray-http-upgrade: true 表示（不是独立 network）", "adapter/outbound/*.go WSOptions")
                 "quic" -> no("Mihomo v1.19.36 无 QUIC 传输", "adapter/outbound")
-                "xhttp" -> no("Mihomo v1.19.36 无 XHTTP/SplitHTTP 传输", "adapter/outbound")
+                "xhttp" -> no("尚未接入 Mihomo 的 XHTTP/SplitHTTP 传输", "adapter/outbound")
                 "kcp" -> no("Mihomo v1.19.36 无 mKCP", "adapter/outbound")
                 else -> no("不支持的传输方式「$network」", "")
             }
@@ -551,8 +551,8 @@ internal object EngineMatrix {
                 "httpupgrade" -> ok("", "infra/conf/transport_internet.go")
                 "xhttp" -> ok("splithttp", "infra/conf/transport_internet.go")
                 "kcp" -> ok("mkcp", "infra/conf/transport_internet.go")
-                "http" -> no("Xray-core v26.9.30 已移除 HTTP/2 传输（报错建议改用 XHTTP）", "infra/conf/transport_internet.go TransportProtocol.Build")
-                "quic" -> no("Xray-core v26.9.30 已移除 QUIC 传输（xhttp h3 替代）", "infra/conf/transport_internet.go TransportProtocol.Build")
+                "http" -> no("Xray-core v26.12.22 已移除 HTTP/2 传输（报错建议改用 XHTTP）", "infra/conf/transport_internet.go TransportProtocol.Build")
+                "quic" -> no("Xray-core v26.12.22 已移除 QUIC 传输（xhttp h3 替代）", "infra/conf/transport_internet.go TransportProtocol.Build")
                 else -> no("不支持的传输方式「$network」", "")
             }
         }
@@ -678,7 +678,7 @@ internal object EngineMatrix {
                         when (eng) {
                             KernelEngine.XRAY -> ok("Xray REALITY 支持 mldsa65Verify（ML-DSA-65 证书签名验证）", XR)
                             KernelEngine.SING_BOX -> no("sing-box 1.14.12 的 REALITY 选项没有 mldsa65Verify（ML-DSA-65 证书验证）", SB)
-                            KernelEngine.MIHOMO -> no("Mihomo v1.19.36 的 REALITY 选项只有 public-key/short-id，没有 mldsa65Verify（ML-DSA-65）", MH)
+                            KernelEngine.MIHOMO -> no("Mihomo v1.19.36 的 REALITY 选项没有 mldsa65Verify（ML-DSA-65）", MH)
                         }
                     },
                 )

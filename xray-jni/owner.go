@@ -26,6 +26,18 @@ import (
 // mixed-only) do not pay for IPC or change UDP session semantics.
 func ownerContext(config *core.Config, fd int, guard *session.AndroidOwnerGuard) (context.Context, error) {
 	ctx := context.Background()
+	hasTun := false
+	for _, in := range config.Inbound {
+		if in.ProxySettings.GetType() != serial.GetMessageType(&tun.Config{}) {
+			continue
+		}
+		// A TUN must never open descriptor zero, use another service's fd or
+		// compete with a second reader for packets from the same VpnService.
+		if fd <= 0 || hasTun || in.Tag != "tun-in" {
+			return nil, errors.New("xray: expected one tun-in inbound and a valid Android TUN descriptor")
+		}
+		hasTun = true
+	}
 	enabled := false
 	for _, app := range config.App {
 		if app.Type != serial.GetMessageType(&router.Config{}) {
@@ -35,7 +47,8 @@ func ownerContext(config *core.Config, fd int, guard *session.AndroidOwnerGuard)
 		if err != nil {
 			return nil, err
 		}
-		for _, rule := range value.(*router.Config).Rule {
+		routes := value.(*router.Config)
+		for _, rule := range routes.Rule {
 			if !strings.HasPrefix(rule.RuleTag, "yuy-app-") && len(rule.UserEmail) == 0 {
 				continue
 			}
@@ -49,7 +62,18 @@ func ownerContext(config *core.Config, fd int, guard *session.AndroidOwnerGuard)
 					return nil, errors.New("xray: invalid Android UID label")
 				}
 			}
-			if rule.GetBalancingTag() == "" {
+			if tag := rule.GetBalancingTag(); tag != "" {
+				exists := false
+				for _, balancer := range routes.BalancingRule {
+					if balancer.Tag == tag {
+						exists = true
+						break
+					}
+				}
+				if !exists {
+					return nil, errors.New("xray: missing Android app rule balancer")
+				}
+			} else {
 				exists := false
 				for _, out := range config.Outbound {
 					if out.Tag != "" && out.Tag == rule.GetTag() {
@@ -67,15 +91,10 @@ func ownerContext(config *core.Config, fd int, guard *session.AndroidOwnerGuard)
 	if !enabled {
 		return ctx, nil
 	}
-	if fd <= 0 || guard == nil || guard.Lookup == nil || guard.Report == nil {
+	if !hasTun || guard == nil || guard.Lookup == nil || guard.Report == nil {
 		return nil, errors.New("xray: Android app routing requires an active TUN and owner callback")
 	}
-	for _, in := range config.Inbound {
-		if in.Tag == "tun-in" && in.ProxySettings.GetType() == serial.GetMessageType(&tun.Config{}) {
-			return context.WithValue(ctx, session.AndroidOwnerKey{}, guard), nil
-		}
-	}
-	return nil, errors.New("xray: Android app routing requires the tun-in TUN inbound")
+	return context.WithValue(ctx, session.AndroidOwnerKey{}, guard), nil
 }
 
 func jniOwnerGuard(generation int64) *session.AndroidOwnerGuard {

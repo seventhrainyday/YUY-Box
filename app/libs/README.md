@@ -8,10 +8,10 @@
 | --- | --- | --- | --- | --- |
 | sing-box | 1.14.12 | `scripts/build-libbox.sh` | `app/libs/libbox.aar` | arm64-v8a / armeabi-v7a / x86_64 |
 | Mihomo | v1.19.36 | `scripts/build-mihomo.sh`（JNI c-shared） | `app/libs/libmihomo.aar` | 同上 |
-| Xray | v26.9.30 | `scripts/build-xray.sh`（JNI c-shared） | `app/libs/libxray.aar` | 同上 |
+| Xray | v26.12.22 | `scripts/build-xray.sh`（JNI c-shared） | `app/libs/libxray.aar` | 同上 |
 
 - 每个脚本是唯一入口，CI 与本地都通过 `bash scripts/build-*.sh` 调用（自动探测 Go/NDK/JDK17，也可用环境变量指定）。
-- 脚本必须提供行首钉版变量供 `scripts/assert-kernel-versions.sh` 断言：`SING_BOX_TAG=v1.14.12`、`MIHOMO_TAG=v1.19.36`、`XRAY_TAG=v26.9.30`。
+- 脚本必须提供行首钉版变量供 `scripts/assert-kernel-versions.sh` 断言：`SING_BOX_TAG=v1.14.12`、`MIHOMO_TAG=v1.19.36`、`XRAY_TAG=v26.12.22`。
 - 每个 AAR 的 `jni/<abi>/` 必须含上述三个 ABI 的 `.so`；`app/build.gradle.kts` 通过 `files("libs/libbox.aar")` / `files("libs/libmihomo.aar")` / `files("libs/libxray.aar")` 本地依赖接入。
 - 版本同时写入 `BuildConfig.LIBBOX_VERSION` / `MIHOMO_VERSION` / `XRAY_VERSION`、`core-model` 的 `KERNEL_VERSION` / `MIHOMO_VERSION` / `XRAY_VERSION`，并由 CI 断言一致；设置页/关于页/日志导出头/服务启动行展示当前内核与三内核版本。
 - CI（`.github/workflows/android.yml`）分别为三个 AAR 缓存（key 含脚本 hash 与固定版本）并无条件构建：先 `bash scripts/assert-kernel-versions.sh` 断言脚本存在与钉版一致，构建后 `bash scripts/assert-kernel-aars.sh` 断言三个 AAR 都含三个 ABI 的 `.so`；任一失败 job 直接失败，绝不 continue-on-error。

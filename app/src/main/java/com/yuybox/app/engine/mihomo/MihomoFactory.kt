@@ -56,7 +56,7 @@ object MihomoFactory : EngineFactory {
             }
             reportedVersion = normalized
             initialized = true
-            if (!normalized.startsWith(MIHOMO_DEFAULT_VERSION)) {
+            if (normalized != MIHOMO_DEFAULT_VERSION) {
                 failure = "Mihomo 内核版本不匹配：预期 $MIHOMO_DEFAULT_VERSION，实际 $normalized"
             }
         } catch (t: Throwable) {

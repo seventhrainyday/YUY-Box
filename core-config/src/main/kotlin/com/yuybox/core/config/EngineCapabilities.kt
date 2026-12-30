@@ -53,7 +53,7 @@ data class CapabilityEntry(
  * 依据（2026-12 固定版本，均以上游源码为准）：
  * - sing-box v1.14.12：option 目录、transport/v2ray 目录、docs/schema.json
  * - Mihomo v1.19.36：adapter/outbound 目录、rules/parser.go、docs/config.yaml
- * - Xray-core v26.9.30：infra/conf 目录、proxy 目录、transport/internet 目录
+ * - Xray-core v26.12.22：infra/conf 目录、proxy 目录、transport/internet 目录
  *
  * 校验约定（与既有生成器解耦）：
  * - **error**：`ConfigMessage.code` 以 [ERROR_CODE_PREFIX] 开头；
@@ -73,7 +73,7 @@ data class CapabilityEntry(
 object EngineCapabilities {
     const val SING_BOX_VERSION = "1.14.12"
     const val MIHOMO_VERSION = "v1.19.36"
-    const val XRAY_VERSION = "v26.9.30"
+    const val XRAY_VERSION = "v26.12.22"
 
     /** error 级别 code 的统一前缀（`EngineConfigs.validate` 已按该前缀过滤）。 */
     const val ERROR_CODE_PREFIX = "ERROR_"

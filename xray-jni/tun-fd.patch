@@ -1,0 +1,24 @@
+diff --git a/proxy/tun/tun_android.go b/proxy/tun/tun_android.go
+index 1017458..5b6eedb 100644
+--- a/proxy/tun/tun_android.go
++++ b/proxy/tun/tun_android.go
+@@ -6 +5,0 @@ import (
+-	"context"
+@@ -26,6 +25,2 @@ func NewTun(options *Config) (Tun, error) {
+-	errors.LogInfo(context.Background(), "read Android Tun Fd ", fd, err)
+-
+-	err = unix.SetNonblock(fd, true)
+-	if err != nil {
+-		_ = unix.Close(fd)
+-		return nil, err
++	if err != nil || fd <= 0 {
++		return nil, errors.New("missing Android TUN descriptor")
+@@ -33,2 +28 @@ func NewTun(options *Config) (Tun, error) {
+-
+-	// the descriptor stays with the application, Close ends the reading of a duplicate
++	// VpnService owns the original even when initialization fails.
+@@ -38,0 +33,4 @@ func NewTun(options *Config) (Tun, error) {
++	if err = unix.SetNonblock(fd, true); err != nil {
++		_ = unix.Close(fd)
++		return nil, err
++	}

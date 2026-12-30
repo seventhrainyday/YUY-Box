@@ -111,18 +111,10 @@
             "tag": "p_bypassnode",
             "protocol": "vless",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "example.com",
-                        "port": 443,
-                        "users": [
-                            {
-                                "id": "11111111-2222-3333-4444-555555555555",
-                                "encryption": "none"
-                            }
-                        ]
-                    }
-                ]
+                "address": "example.com",
+                "port": 443,
+                "id": "11111111-2222-3333-4444-555555555555",
+                "encryption": "none"
             },
             "streamSettings": {
                 "security": "tls",

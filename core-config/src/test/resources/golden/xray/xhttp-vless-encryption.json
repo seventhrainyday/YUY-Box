@@ -107,18 +107,10 @@
             "tag": "p_xhttp1",
             "protocol": "vless",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "198.51.100.30",
-                        "port": 443,
-                        "users": [
-                            {
-                                "id": "11111111-2222-3333-4444-555555555555",
-                                "encryption": "mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                            }
-                        ]
-                    }
-                ]
+                "address": "198.51.100.30",
+                "port": 443,
+                "id": "11111111-2222-3333-4444-555555555555",
+                "encryption": "mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             },
             "streamSettings": {
                 "network": "xhttp",
@@ -142,19 +134,11 @@
             "tag": "p_realityvision1",
             "protocol": "vless",
             "settings": {
-                "vnext": [
-                    {
-                        "address": "198.51.100.31",
-                        "port": 443,
-                        "users": [
-                            {
-                                "id": "11111111-2222-3333-4444-555555555555",
-                                "encryption": "mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                                "flow": "xtls-rprx-vision"
-                            }
-                        ]
-                    }
-                ]
+                "address": "198.51.100.31",
+                "port": 443,
+                "id": "11111111-2222-3333-4444-555555555555",
+                "encryption": "mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "flow": "xtls-rprx-vision"
             },
             "streamSettings": {
                 "security": "reality",

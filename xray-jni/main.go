@@ -14,11 +14,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/infra/conf/serial"
-	_ "github.com/xtls/xray-core/main/distro/all"
-	_ "github.com/xtls/xray-core/proxy/tun"
 )
 
 // YUY-Box Xray JNI wrapper（Go 侧）。
@@ -33,7 +31,7 @@ import (
 //	    external fun queryStats(): String
 //	}
 //
-// start()/stop() 返回 null 表示成功，非 null 为错误消息；version() 返回 "26.9.30"
+// start()/stop() 返回 null 表示成功，非 null 为错误消息；version() 返回 "26.12.22"
 // 这类版本号；queryStats() 返回 {"<outboundTag>":{"uplink":N,"downlink":N}}（失败或
 // 未启动返回 "{}"）。JNI 函数在 jni.c（符号 Java_com_yuybox_app_engine_xray_XrayNative_*）。
 //
@@ -49,7 +47,7 @@ import (
 //
 // 日志级别/输出由配置里的 log 字段决定，wrapper 不覆盖。Android 上进程 stdout 一般
 // 不可见，需要错误日志时请由配置把 error 指向 homeDir 下的文件（access 可设 none）。
-// TUN 由 Xray v26.9.30 原生 proxy/tun inbound 提供（读取 xray.tun.fd），不引入 tun2socks。
+// TUN 由 Xray v26.12.22 原生 proxy/tun inbound 提供（读取 xray.tun.fd），不引入 tun2socks。
 var (
 	stateMu  sync.Mutex
 	instance *core.Instance
@@ -139,7 +137,7 @@ func Stop() error {
 	return nil
 }
 
-// Version 返回 Xray 版本号（例如 "26.9.30"）。
+// Version 返回 Xray 版本号（例如 "26.12.22"）。
 func Version() string {
 	return core.Version()
 }
@@ -162,7 +160,7 @@ func QueryStats() string {
 
 	result := make(map[string]*outboundTraffic)
 	if instance != nil {
-		if manager, ok := instance.GetFeature(stats.ManagerType()).(stats.Manager); ok && manager != nil {
+		if manager := instance.Stats; manager != nil {
 			const (
 				prefix = "outbound>>>"
 				marker = ">>>traffic>>>"

@@ -23,7 +23,7 @@
 #   YUYBOX_DUMP_KERNEL_CONFIGS=1 ./gradlew :core-config:test --tests '*EngineGoldenTest*'
 #   SINGBOX_BIN=/tmp/sing-box-1.14.12/sing-box \
 #   MIHOMO_BIN=/tmp/mihomo-v1.19.36/mihomo \
-#   XRAY_BIN=/tmp/xray-v26.9.30/xray \
+#   XRAY_BIN=/tmp/xray-v26.12.22/xray \
 #     scripts/validate-kernel-configs.sh --report evidence/kernel-config-validate.txt
 #
 #   # 2) 直接校验 golden 文件（先运行 YUYBOX_UPDATE_GOLDEN=1 生成）：
@@ -42,7 +42,7 @@ GEO_ASSET_DIR="${YUYBOX_GEO_ASSET_DIR:-$ROOT/app/src/main/assets/geodata}"
 MIHOMO_VALIDATE_HOME="${YUYBOX_VALIDATE_MIHOMO_HOME:-$ROOT/core-config/build/validate-mihomo-home}"
 SINGBOX_EXPECTED="${SINGBOX_EXPECTED:-1.14.12}"
 MIHOMO_EXPECTED="${MIHOMO_EXPECTED:-v1.19.36}"
-XRAY_EXPECTED="${XRAY_EXPECTED:-v26.9.30}"
+XRAY_EXPECTED="${XRAY_EXPECTED:-v26.12.22}"
 
 MODE="samples"
 AUTO_MODE=0
@@ -214,7 +214,13 @@ process_engine() {
   local version expected_nov
   version="$(version_line "$engine" "$bin")"
   expected_nov="${expected#v}"
-  if printf '%s' "$version" | grep -qF "$expected_nov"; then
+  # Compare the version token exactly. RCs and longer patch numbers share a prefix.
+  local actual
+  case "$engine" in
+    singbox|mihomo) actual="$(awk '{print $3}' <<<"$version")" ;;
+    xray) actual="$(awk '{print $2}' <<<"$version")" ;;
+  esac
+  if [ "${actual#v}" = "$expected_nov" ]; then
     record "VERSION $engine OK expected=$expected actual=${version:-<无输出>} bin=$bin"
   else
     VERSION_MISMATCH=$((VERSION_MISMATCH + 1))

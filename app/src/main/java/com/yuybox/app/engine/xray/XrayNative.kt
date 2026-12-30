@@ -26,7 +26,7 @@ class XrayOwnerCallback internal constructor(
  *
  * 契约：
  * - [start]/[stop] 返回 null 表示成功，非 null 为错误信息；
- * - [version] 返回内核版本（正常为 "26.9.30"）；
+ * - [version] 返回内核版本（正常为 "26.12.22"）；
  * - [queryStats] 返回 `{"<outboundTag>":{"uplink":N,"downlink":M}}`，未启动/无统计返回 `{}`。
  *
  * 原生层在 [start] 时把 tunFd 写入环境变量 `xray.tun.fd`，供 Xray 的 TUN 入站读取；
@@ -65,7 +65,7 @@ object XrayNative {
         return nativeStop()
     }
 
-    // JNI 线程不能拿启动/停止锁，避免与关闭中的 gVisor 抢锁。
+    // JNI 线程不能拿启动/停止锁，避免与关闭中的 TUN 栈抢锁。
     @JvmStatic
     fun lookupUid(
         token: Long,

@@ -10,10 +10,10 @@
 > **三内核阶段的严格区分**：本文的「完成」只表示代码 + 单测/配置解析（含 golden）已完成，**不代表真机通过**；
 > 三内核（sing-box / Mihomo / Xray）与链式增强的真机数据面验收见 `ACCEPTANCE.md`，当前该文件全部数据面条目仍为「未实测」。
 
-## 三内核能力矩阵（sing-box 1.14.12 / Mihomo v1.19.36 / Xray v26.9.30）
+## 三内核能力矩阵（sing-box 1.14.12 / Mihomo v1.19.36 / Xray v26.12.22）
 
 > 版本钉定（2026-12）：sing-box **1.14.12**（`scripts/build-libbox.sh`）、Mihomo **v1.19.36**（`scripts/build-mihomo.sh`）、
-> Xray-core **v26.9.30**（`scripts/build-xray.sh`）。机器可读矩阵由 `com.yuybox.core.config.EngineCapabilities` /
+> Xray-core **v26.12.22**（`scripts/build-xray.sh`）。机器可读矩阵由 `com.yuybox.core.config.EngineCapabilities` /
 > `EngineCapabilityMatrix` 提供；摘要同步自 `core-config/src/test/resources/engine-capability-matrix.md`。
 >
 > ✅ 支持（生成器已实现等价配置映射）｜🟡 部分/近似（有限制，矩阵给 warning 或字段级校验）｜❌ 不支持（生成期明确报错，禁止静默丢弃/改语义/回退直连）。
@@ -24,7 +24,7 @@
 
 ### 1. 协议（出站）
 
-| 协议 | sing-box 1.14.12 | Mihomo v1.19.36 | Xray v26.9.30 |
+| 协议 | sing-box 1.14.12 | Mihomo v1.19.36 | Xray v26.12.22 |
 |---|---|---|---|
 | Shadowsocks（含 2022） | ✅ 含 SIP003 插件 | ✅ 含 2022；obfs/v2ray-plugin/shadow-tls/restls | ✅ 含 2022；无 SIP003 插件 |
 | VMess | ✅ | ✅ | ✅ |
@@ -48,9 +48,9 @@
 | TCP / RAW | ✅ | ✅ | ✅ |
 | WebSocket | ✅ | ✅ | ✅ |
 | gRPC | ✅ | ✅ | ✅（上游标 deprecated） |
-| HTTP / H2 传输 | ✅ | 🟡 VLESS/VMess 支持；Trojan 不支持 | ❌ v26.9.30 已移除 |
+| HTTP / H2 传输 | ✅ | 🟡 VLESS/VMess 支持；Trojan 不支持 | ❌ v26.12.22 已移除 |
 | HTTPUpgrade | ✅ | 🟡 ws + `v2ray-http-upgrade` | ✅ |
-| QUIC（V2Ray） | ✅ | ❌ | ❌ v26.9.30 已移除 |
+| QUIC（V2Ray） | ✅ | ❌ | ❌ v26.12.22 已移除 |
 | XHTTP / SplitHTTP | ❌ | ❌ | ✅ |
 | mKCP | ❌ | ❌ | ✅ |
 | TLS | ✅ | ✅ | ✅ |
@@ -92,7 +92,7 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 | 按应用 VPN 白名单/黑名单 | ✅ VpnService 层，与内核无关 | ✅ VpnService 层，与内核无关 | ✅ VpnService 层，与内核无关 |
 | 路由规则 PACKAGE | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
 | 路由规则 UID | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
-| 链式（节点 detour） | ✅ detour | ✅ dialer-proxy | ✅ streamSettings.sockopt.dialerProxy（v26.9.30 已移除 proxySettings） |
+| 链式（节点 detour） | ✅ detour | ✅ dialer-proxy | ✅ streamSettings.sockopt.dialerProxy（v26.12.22 已移除 proxySettings） |
 | 链式跳引用代理组 | ✅ detour 可指向 selector/urltest | ❌ 生成器当前只接受节点跳（组跳报 `CHAIN_HOP_UNSUPPORTED`），与矩阵一致 | ❌（dialerProxy 只能指向单个出站 tag） |
 | selector 组 | ✅ | ✅ | 🟡 无 selector；固定为当前选中成员，运行时不可切换，规则不能引用动态 selector |
 | urltest 组 | ✅ | ✅ | 🟡 balancer + observatory 近似 |

@@ -63,6 +63,46 @@ class XrayGeneratorHardBugTest {
     private fun outbounds(root: JsonObject): Map<String, JsonObject> =
         root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
 
+    @Test fun flatClientSettingsKeepCredentialsAndTransportSeparate() {
+        val password = mapOf(FieldKeys.PASSWORD to EngineFixtures.FAKE_PASSWORD)
+        val auth = password + (FieldKeys.USERNAME to "tester")
+        val clients = mapOf(
+            Protocols.VLESS to vless.fields,
+            Protocols.VMESS to mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID, "cipher" to "aes-128-gcm"),
+            Protocols.TROJAN to password,
+            Protocols.SHADOWSOCKS to password + (FieldKeys.METHOD to "aes-128-gcm"),
+            Protocols.SOCKS to auth,
+            Protocols.HTTP to auth,
+        )
+        for ((protocol, fields) in clients) {
+            val profile = EngineFixtures.profile("flat", protocol, fields = fields)
+            val outbound = outbounds(root(success(EngineFixtures.request(listOf(profile))))).getValue("p_flat")
+            val settings = outbound.getValue("settings").jsonObject
+            assertTrue(settings.keys.intersect(setOf("vnext", "servers", "users", "alterId")).isEmpty())
+            assertFalse("proxySettings" in outbound)
+            assertEquals(profile.server, settings.getValue("address").jsonPrimitive.content)
+            assertEquals(profile.port.toString(), settings.getValue("port").jsonPrimitive.content)
+            if (fields.containsKey(FieldKeys.UUID)) assertEquals(EngineFixtures.FAKE_UUID, settings.getValue("id").jsonPrimitive.content)
+            if (fields == auth) assertEquals("tester", settings.getValue("user").jsonPrimitive.content)
+            if (fields.containsKey(FieldKeys.PASSWORD)) {
+                val key = if (fields == auth) "pass" else "password"
+                assertEquals(EngineFixtures.FAKE_PASSWORD, settings.getValue(key).jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test fun rejectLegacyVmessAndInvalidVlessKeySegmentsBeforeStartup() {
+        val valid = EngineFixtures.FAKE_VLESS_ENCRYPTION
+        for (invalid in listOf(valid.substringBeforeLast('.') + ".abc", "$valid=", "$valid.abc")) {
+            val candidate = vless.copy(fields = vless.fields + (FieldKeys.ENCRYPTION to invalid))
+            assertTrue(failure(EngineFixtures.request(listOf(candidate))).errors.any { it.path.endsWith(".encryption") })
+        }
+        for (extra in listOf(FieldKeys.ALTER_ID to "1", "cipher" to "zero")) {
+            val candidate = EngineFixtures.profile("legacy", Protocols.VMESS, fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID, extra))
+            assertTrue(failure(EngineFixtures.request(listOf(candidate))).errors.any { it.code == "INVALID_FIELD" })
+        }
+    }
+
     private fun wireGuard(id: String = "wg", extra: Map<String, String> = emptyMap()) = EngineFixtures.profile(
         id = id, type = Protocols.WIREGUARD, server = "198.51.100.50", port = 51820,
         fields = mapOf(FieldKeys.PRIVATE_KEY to "private-key-placeholder", FieldKeys.PEER_PUBLIC_KEY to "peer-key-placeholder",

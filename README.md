@@ -2,14 +2,14 @@
 
 # YUY-Box
 
-> 支持 **sing-box 1.14.12 / Mihomo v1.19.36 / Xray v26.9.30** 三内核的 Android 代理客户端，从零实现的全新项目（不基于 NekoBox 代码）。
+> 支持 **sing-box 1.14.12 / Mihomo v1.19.36 / Xray v26.12.22** 三内核的 Android 代理客户端，从零实现的全新项目（不基于 NekoBox 代码）。
 > 外观信息结构参考 NekoBox，界面与实现全部重写；使用 Kotlin + Jetpack Compose + Material 3。
 
 [![Android CI](https://github.com/seventhrainyday/YUY-Box/actions/workflows/android.yml/badge.svg)](https://github.com/seventhrainyday/YUY-Box/actions/workflows/android.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 ![minSdk](https://img.shields.io/badge/minSdk-26-3DDC84)
 ![targetSdk](https://img.shields.io/badge/targetSdk-37-3DDC84)
-![kernels](https://img.shields.io/badge/kernels-sing--box%201.14.12%20%7C%20Mihomo%20v1.19.36%20%7C%20Xray%20v26.9.30-5E5E5E)
+![kernels](https://img.shields.io/badge/kernels-sing--box%201.14.12%20%7C%20Mihomo%20v1.19.36%20%7C%20Xray%20v26.12.22-5E5E5E)
 
 ## 目录
 
@@ -42,7 +42,7 @@
 
 | 类别 | 内容 |
 |---|---|
-| 内核 | **sing-box 1.14.12**（`libbox.aar`，官方源码 gomobile 构建）、**Mihomo v1.19.36**（`libmihomo.aar`，自建 JNI c-shared）、**Xray v26.9.30**（`libxray.aar`，自建 JNI c-shared）；设置页/关于页展示三内核版本，启动与导出日志头带 `engine=<wire> version=<version>` |
+| 内核 | **sing-box 1.14.12**（`libbox.aar`，官方源码 gomobile 构建）、**Mihomo v1.19.36**（`libmihomo.aar`，自建 JNI c-shared）、**Xray v26.12.22**（`libxray.aar`，自建 JNI c-shared）；设置页/关于页展示三内核版本，启动与导出日志头带 `engine=<wire> version=<version>` |
 | 内核选择 | 全局默认内核（设置页）+ 节点级覆盖（跟随全局 / sing-box / Mihomo / Xray）；CHAIN 链式组取末跳节点的覆盖值；`EngineSelection` 统一解析 |
 | 协议（按内核能力校验） | sing-box：Shadowsocks（含 2022 / 插件 / UDP over TCP）、VMess、VLESS（Reality / Vision / WS / gRPC / HTTPUpgrade / HTTP）、Trojan、Hysteria、Hysteria2、TUIC、WireGuard（endpoint）、AnyTLS、Naive、SSH、SOCKS、HTTP；Mihomo：SS/VMess/VLESS/Trojan/Hysteria/Hysteria2/TUIC/WireGuard/SSH/SOCKS5/HTTP（无 AnyTLS/Naive/XHTTP）；Xray：VLESS（Vision / **XHTTP** / **VLESS Encryption** / REALITY）、VMess、Trojan、SS（无 SIP003 插件）、SOCKS5、HTTP、WireGuard、Hysteria2（无 TUIC/AnyTLS/Naive/SSH/Hysteria1）。**不支持组合在配置生成前由矩阵校验明确报错，不静默丢弃或回退直连** |
 | 路由出站 | `direct`、`block`、DNS 劫持、**Selector**（手动选择组）、**URLTest**（自动测速组）、**CHAIN**（链式组，有序跳，末跳为出口）；Xray 无原生 selector（固定为当前选中成员）、URLTest 用 balancer+observatory 近似 |
@@ -324,7 +324,7 @@ scripts/build-libbox.sh
 bash scripts/build-mihomo.sh
 # 产物：app/libs/libmihomo.aar（jni/arm64-v8a、jni/armeabi-v7a、jni/x86_64 的 libmihomo.so）
 
-# Xray-core v26.9.30：
+# Xray-core v26.12.22：
 #   scripts/build-xray.sh + xray-jni/（Go module，Go 1.27 GOTOOLCHAIN=auto，-buildmode=c-shared）
 bash scripts/build-xray.sh
 # 产物：app/libs/libxray.aar（jni/<abi>/libxray.so；原生 TUN 由 Xray tun inbound 读取 xray.tun.fd）
@@ -378,7 +378,7 @@ YUYBOX_DUMP_KERNEL_CONFIGS=1 ./gradlew :core-config:test --tests '*EngineGoldenT
 ```bash
 SINGBOX_BIN=/tmp/sing-box-1.14.12/sing-box \
 MIHOMO_BIN=/tmp/mihomo-v1.19.36/mihomo \
-XRAY_BIN=/tmp/xray-v26.9.30/xray \
+XRAY_BIN=/tmp/xray-v26.12.22/xray \
   scripts/validate-kernel-configs.sh --golden --report evidence/<run-id>/kernel-config-validate.txt
 ```
 
@@ -388,7 +388,7 @@ XRAY_BIN=/tmp/xray-v26.9.30/xray \
 
 - 触发：push 到 `main` / `fix/*` / PR / 手动 `workflow_dispatch`；推送 `v*` 标签时自动创建 GitHub Release 并附上 APK。
 - 1.0.15 起 CI 结构：`redaction` job（脱敏扫描，全分支运行）→ `build`（`needs: redaction`）；`fix/*` push 跑单元测试 + lint，发布/签名步骤仅在 main / tag / PR / dispatch 触发。
-- 每次流程：安装 Android SDK/NDK 28 + Go 1.26 + gomobile → `scripts/assert-kernel-versions.sh` 断言三内核脚本/版本一致 → **分别缓存并构建**三内核 AAR：`libbox.aar`（sing-box 1.14.12，`scripts/build-libbox.sh`）、`libmihomo.aar`（Mihomo v1.19.36，`scripts/build-mihomo.sh`，cache key 含脚本与 `mihomo-jni/**` hash）、`libxray.aar`（Xray v26.9.30，`scripts/build-xray.sh`，cache key 含脚本与 `xray-jni/**` hash）；任一构建失败 job 直接失败，不 continue-on-error → `scripts/assert-kernel-aars.sh` 断言三个 AAR 都含 arm64-v8a/armeabi-v7a/x86_64 的 `.so` → 跑全部单元测试 → lint → 构建 APK（按 ABI 分包）→ 断言 tag 版本与 BuildConfig 三内核版本 → `scripts/verify-apk-abis.sh` 验签、断言每 ABI APK 只含对应 ABI 的三内核 so 并输出 `apk-sizes.txt` → 上传 Artifacts。
+- 每次流程：安装 Android SDK/NDK 28 + Go 1.27.5 + gomobile → `scripts/assert-kernel-versions.sh` 断言三内核脚本/版本一致 → **分别缓存并构建**三内核 AAR：`libbox.aar`（sing-box 1.14.12，`scripts/build-libbox.sh`）、`libmihomo.aar`（Mihomo v1.19.36，`scripts/build-mihomo.sh`，cache key 含脚本与 `mihomo-jni/**` hash）、`libxray.aar`（Xray v26.12.22，`scripts/build-xray.sh`，cache key 含脚本与 `xray-jni/**` hash）；任一构建失败 job 直接失败，不 continue-on-error → `scripts/assert-kernel-aars.sh` 断言三个 AAR 都含 arm64-v8a/armeabi-v7a/x86_64 的 `.so` → 跑全部单元测试 → lint → 构建 APK（按 ABI 分包）→ 断言 tag 版本与 BuildConfig 三内核版本 → `scripts/verify-apk-abis.sh` 验签、断言每 ABI APK 只含对应 ABI 的三内核 so 并输出 `apk-sizes.txt` → 上传 Artifacts。
 - 已配置仓库 Secrets（`YUYBOX_KEYSTORE_BASE64`、`YUYBOX_KEYSTORE_PASSWORD`、`YUYBOX_KEY_ALIAS`、`YUYBOX_KEY_PASSWORD`）时产出**签名 Release APK**；未配置时只产出 debug APK。
 - 注意：libbox 编译约 8–10 分钟；三个内核均固定使用 NDK `28.0.13004108`（`libcronet.a` 需要 NDK 28）。Mihomo/Xray 自建 JNI AAR 编译时间以 CI 为准。
 
@@ -632,9 +632,9 @@ Repository（StateFlow，后台线程）
 
 ## 已知限制
 
-- **XHTTP / SplitHTTP 传输**：Xray v26.9.30 支持（配置生成+golden `xray/xhttp-vless-encryption.json`）；**sing-box 1.14.12 不支持，Mihomo v1.19.36 尚未接入**。sing-box 链接解析会保留节点并标注 `unsupportedReason`，生成配置时明确报错（不会伪装成其他传输）；Mihomo 由矩阵校验报错。
+- **XHTTP / SplitHTTP 传输**：Xray v26.12.22 支持（配置生成+golden `xray/xhttp-vless-encryption.json`）；**sing-box 1.14.12 不支持，Mihomo v1.19.36 尚未接入**。sing-box 链接解析会保留节点并标注 `unsupportedReason`，生成配置时明确报错（不会伪装成其他传输）；Mihomo 由矩阵校验报错。
 - **tsubasa endpoint**：仅预留类型，尚未从私有分支移植；解析后标记不支持。
-- **Naive 出站 / AnyTLS**：应用当前只为 sing-box 接入，Mihomo v1.19.36 与 Xray v26.9.30 未接入这些出站（矩阵/生成期明确报错）。
+- **Naive 出站 / AnyTLS**：应用当前只为 sing-box 接入，Mihomo v1.19.36 与 Xray v26.12.22 未接入这些出站（矩阵/生成期明确报错）。
 - **规则集**：sing-box 依赖 SagerNet 规则集仓库在线下载 `.srs`，无网络时仅使用本地缓存；**Mihomo 使用 geosite.dat/geoip.dat（1.0.15 起不再随 APK 打包，首启下载/12h 更新，见上；不读取 `.srs`，`.srs` 规则集由矩阵报错）**；Xray 使用同一套 geodata（`geosite:`/`geoip:`），同样不读取 `.srs`。
 - **出口 IP 实测**：本机无法在没有节点凭据的情况下验证「出口 IP = 节点 IP」；应用内提供「出口 IP 与地区」检测按钮（`https://ipwho.is/`）。
 - **按应用规则命中** 在 VPN 规则模式中，三核对进入 TUN 的 TCP/UDP 流量按用户规则选择出站。API 29+ 使用活动 VPN 的系统查询，API 26–28 需要可读的 /proc/net。共享 UID 必须明确选 UID 规则，未知归属阻断。详情与真机步骤见 [1.0.18 验收表](docs/1.0.18-validation.md)。
@@ -693,7 +693,7 @@ Repository（StateFlow，后台线程）
 
 - 本项目以 **GNU General Public License v3.0 or later** 发布，见 [LICENSE](LICENSE)。
 - 集成 / 链接 **sing-box v1.14.12**（GPL-3.0-or-later，SagerNet）。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- 集成 **Mihomo v1.19.36**（GPL-3.0，MetaCubeX）与 **Xray-core v26.9.30**（MPL-2.0，XTLS）；均由 `scripts/build-*.sh` 从钉版源码构建，仓库不存 AAR。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 集成 **Mihomo v1.19.36**（GPL-3.0，MetaCubeX）与 **Xray-core v26.12.22**（MPL-2.0，XTLS）；均由 `scripts/build-*.sh` 从钉版源码构建，仓库不存 AAR。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 界面布局与交互结构**仅参考** NekoBox 的公开信息架构；不包含其代码、图标、素材或商标。
 - 依赖：AndroidX / Jetpack Compose / Material 3 / Room / WorkManager / DataStore、OkHttp、kotlinx.serialization、SnakeYAML、ZXing。
 

@@ -1,31 +1,36 @@
 diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
-index 5997359..3615551 100644
+index e163b1d..3a95fc9 100644
 --- a/proxy/freedom/freedom.go
 +++ b/proxy/freedom/freedom.go
-@@ -5,0 +6 @@ import (
+@@ -6,0 +7,2 @@ import (
 +	goerrors "errors"
-@@ -292,0 +294 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
++	"fmt"
+@@ -364,0 +367 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 +	var lookupErr error
-@@ -339,0 +342,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
+@@ -373 +376,2 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+-							return err // retry
++							lookupErr = fmt.Errorf("%w: %w", internet.ErrFreedomDNS, err)
++							return nil
+@@ -417,0 +422,6 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 +		if goerrors.Is(err, internet.ErrFreedomDNS) {
 +			// The configured resolver already tried all permitted families.
 +			// Stop the socket retry loop, then propagate the lookup error.
 +			lookupErr = err
 +			return nil
 +		}
-@@ -346,0 +355,3 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
+@@ -427,0 +438,3 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 +	if lookupErr != nil {
 +		return lookupErr
 +	}
 diff --git a/transport/internet/dialer.go b/transport/internet/dialer.go
-index 6d7b905..bc2c0f3 100644
+index ee47a72..12aa43d 100644
 --- a/transport/internet/dialer.go
 +++ b/transport/internet/dialer.go
-@@ -81,0 +82,3 @@ func DestIpAddress() net.IP {
+@@ -200,0 +201,3 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 +// Distinguish a failed configured lookup from a transient socket dial failure.
 +var ErrFreedomDNS = errors.New("configured DNS lookup failed")
 +
-@@ -259,0 +263,3 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
+@@ -235,0 +239,3 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 +				if outboundName == "freedom" {
 +					return nil, fmt.Errorf("%w: %w", ErrFreedomDNS, err)
 +				}

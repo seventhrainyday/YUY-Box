@@ -12,13 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
@@ -134,7 +133,7 @@ func checkFreedomDNS(t *testing.T, inst *core.Instance, upstream *atomic.Int32) 
 			io.WriteString(c, "ipv6")
 		}
 	}()
-	d := inst.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+	d := inst.Dispatcher
 	for _, name := range []string{"only6.test", "unresolved.test", "absent.test"} {
 		t.Run(name, func(t *testing.T) {
 			before := upstream.Load()
@@ -228,18 +227,18 @@ func TestAndroidDNS(t *testing.T) {
 			if err := inst.Start(); err != nil {
 				t.Fatal(err)
 			}
-			client := inst.GetFeature(dns.ClientType()).(dns.Client)
+			client := inst.DNS
 			// Check the cached answer after the other queries: the pinned core
 			// publishes a successful answer just before its cache write.
 			for _, phase := range []string{"retry", "cache"} {
 				for _, name := range []string{"empty.test", "empty.lan"} {
 					for _, opt := range []dns.IPOption{{IPv4Enable: true}, {IPv6Enable: true}} {
 						if phase == "retry" {
-							if ips, _, err := client.LookupIP(name, opt); !errors.Is(err, dns.ErrEmptyResponse) || len(ips) != 0 {
+							if ips, _, err := client.LookupIP(t.Context(), name, opt); !errors.Is(err, dns.ErrEmptyResponse) || len(ips) != 0 {
 								t.Fatalf("%s: expected empty response without fallback, got %v, %v", name, ips, err)
 							}
 						}
-						if ips, _, err := client.LookupIP(name, opt); err != nil || len(ips) != 1 || (ips[0].To4() != nil) != opt.IPv4Enable {
+						if ips, _, err := client.LookupIP(t.Context(), name, opt); err != nil || len(ips) != 1 || (ips[0].To4() != nil) != opt.IPv4Enable {
 							t.Fatalf("%s %s: %v, %v", name, phase, ips, err)
 						}
 					}
@@ -251,10 +250,10 @@ func TestAndroidDNS(t *testing.T) {
 			if golden == "fakeip-dns" {
 				opt := dns.IPOption{IPv4Enable: true, FakeEnable: true}
 				_, pool, _ := net.ParseCIDR("198.18.0.0/15")
-				if ips, _, err := client.LookupIP("fake.test", opt); err != nil || len(ips) != 1 || !pool.Contains(ips[0]) {
+				if ips, _, err := client.LookupIP(t.Context(), "fake.test", opt); err != nil || len(ips) != 1 || !pool.Contains(ips[0]) {
 					t.Fatalf("expected FakeIP, got %v, %v", ips, err)
 				}
-				if ips, _, err := client.LookupIP("example.com", opt); err != nil || len(ips) != 1 || direct.Load() != 1 || remote.Load() != 4 || lan.Load() != 4 {
+				if ips, _, err := client.LookupIP(t.Context(), "example.com", opt); err != nil || len(ips) != 1 || direct.Load() != 1 || remote.Load() != 4 || lan.Load() != 4 {
 					t.Fatalf("bootstrap must only query direct DNS, got %v, %v", ips, err)
 				}
 			}

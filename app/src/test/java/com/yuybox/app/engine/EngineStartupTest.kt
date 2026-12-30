@@ -14,7 +14,7 @@ import org.junit.Test
 class EngineStartupTest {
     private class FakeEngine : Engine {
         override val id: KernelEngine = KernelEngine.XRAY
-        override val version: String = "26.9.30"
+        override val version: String = "26.12.22"
         override val format: ConfigFormat = ConfigFormat.XRAY_JSON
         override val events: Flow<EngineEvent> = emptyFlow()
         override suspend fun start(session: EngineSession, host: EngineHost) = Unit
@@ -31,7 +31,7 @@ class EngineStartupTest {
         override val id: KernelEngine = KernelEngine.XRAY
         override val format: ConfigFormat = ConfigFormat.XRAY_JSON
         override val displayName: String = "FakeXray"
-        override val version: String = "26.9.30"
+        override val version: String = "26.12.22"
         override var initError: String? = null
             private set
         var initializeCalls = 0

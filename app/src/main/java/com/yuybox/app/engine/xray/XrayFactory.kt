@@ -9,8 +9,8 @@ import com.yuybox.core.model.KernelEngine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
-/** Xray-core v26.9.30（与 EngineCapabilities.XRAY_VERSION 去掉前缀 v 对齐）。 */
-internal const val XRAY_DEFAULT_VERSION: String = "26.9.30"
+/** Xray-core v26.12.22（与 EngineCapabilities.XRAY_VERSION 去掉前缀 v 对齐）。 */
+internal const val XRAY_DEFAULT_VERSION: String = "26.12.22"
 
 internal fun normalizeXrayVersion(raw: String): String = raw.trim().removePrefix("v")
 
@@ -58,7 +58,7 @@ object XrayFactory : EngineFactory {
             }
             reportedVersion = normalized
             initialized = true
-            if (!normalized.startsWith(XRAY_DEFAULT_VERSION)) {
+            if (normalized != XRAY_DEFAULT_VERSION) {
                 failure = "Xray 内核版本不匹配：预期 $XRAY_DEFAULT_VERSION，实际 $normalized"
             }
         } catch (t: Throwable) {

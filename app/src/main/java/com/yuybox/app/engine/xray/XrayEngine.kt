@@ -69,7 +69,7 @@ private object JniXrayBridge : XrayBridge {
 }
 
 /**
- * Xray 引擎（Xray-core v26.9.30）。
+ * Xray 引擎（Xray-core v26.12.22）。
  *
  * 与 sing-box 的差异：
  * - Xray 无 CommandServer/CommandClient，没有分组选择、连接列表、内核 URL 测速；

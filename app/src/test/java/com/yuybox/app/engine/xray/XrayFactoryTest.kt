@@ -26,13 +26,13 @@ class XrayFactoryTest {
 
     @Test
     fun versionFallsBackBeforeInitAndWhenNativeLoadFails() {
-        assertEquals("26.9.30", XrayFactory.version)
+        assertEquals("26.12.22", XrayFactory.version)
         XrayFactory.initializeProbe { throw UnsatisfiedLinkError("libxray.so missing") }
         val error = XrayFactory.initError
         assertNotNull(error)
         assertTrue(error!!.contains("Xray 内核初始化失败"))
         // 初始化失败不影响版本号的兜底展示。
-        assertEquals("26.9.30", XrayFactory.version)
+        assertEquals("26.12.22", XrayFactory.version)
 
         val thrown = runCatching { XrayFactory.create() }.exceptionOrNull()
         assertTrue(thrown is IllegalStateException)
@@ -51,7 +51,7 @@ class XrayFactoryTest {
         // 已失败后再次 initialize 不重复探测、不覆盖失败原因。
         XrayFactory.initializeProbe {
             probeCalls++
-            "26.9.30"
+            "26.12.22"
         }
         assertEquals(1, probeCalls)
         assertNotNull(XrayFactory.initError)
@@ -64,9 +64,9 @@ class XrayFactoryTest {
 
     @Test
     fun initializeSuccessReportsVersionAndCreatesEngine() {
-        XrayFactory.initializeProbe { "v26.9.30" }
+        XrayFactory.initializeProbe { "v26.12.22" }
         assertNull(XrayFactory.initError)
-        assertEquals("26.9.30", XrayFactory.version)
+        assertEquals("26.12.22", XrayFactory.version)
         val engine = XrayFactory.create()
         assertEquals(KernelEngine.XRAY, engine.id)
         assertEquals(ConfigFormat.XRAY_JSON, engine.format)
@@ -83,8 +83,18 @@ class XrayFactoryTest {
     }
 
     @Test
+    fun refusesPrereleaseAndLongerVersionEvenWhenThePrefixMatches() {
+        for (reported in listOf("v26.12.22-rc.1", "26.12.220")) {
+            XrayFactory.resetForTest()
+            XrayFactory.initializeProbe { reported }
+            assertTrue(XrayFactory.initError.orEmpty().contains("版本不匹配"))
+            assertTrue(runCatching { XrayFactory.create() }.exceptionOrNull() is IllegalStateException)
+        }
+    }
+
+    @Test
     fun validateConfigRejectsEmptyAndMalformedJsonWithoutNativeCheck() {
-        XrayFactory.initializeProbe { "26.9.30" }
+        XrayFactory.initializeProbe { "26.12.22" }
         assertNull(XrayFactory.initError)
         val empty = XrayFactory.validateConfig("")
         assertNotNull(empty)

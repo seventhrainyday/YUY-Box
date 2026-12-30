@@ -13,7 +13,7 @@
 //   }
 //
 //   start()/stop(): null = success, non-null = error message.
-//   version(): Xray version such as "26.9.30".
+//   version(): Xray version such as "26.12.22".
 //   queryStats(): {"<outboundTag>":{"uplink":<bytes>,"downlink":<bytes>}} or "{}".
 //
 // JNI entry points (Go //export symbols from main.go):

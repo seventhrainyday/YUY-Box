@@ -68,6 +68,15 @@ class MihomoFactoryTest {
     }
 
     @Test
+    fun rejectNonStableOrLongerVersionWithPinnedPrefix() {
+        for (suffix in listOf("-rc.1", "0")) {
+            MihomoFactory.resetForTest()
+            MihomoFactory.initializeProbe { "v1.19.36$suffix" }
+            assertNotNull(MihomoFactory.initError)
+        }
+    }
+
+    @Test
     fun versionMismatchIsExposedButDoesNotThrowFromInitialize() {
         MihomoFactory.initializeProbe { "v1.20.0" }
         val error = MihomoFactory.initError
