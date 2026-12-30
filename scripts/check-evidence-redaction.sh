@@ -12,6 +12,7 @@ EXCLUDES=(
   --exclude-dir=.git --exclude-dir=build --exclude-dir=.gradle --exclude-dir=.idea
 )
 SELF='scripts/check-evidence-redaction.sh'
+SCANNER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scan-evidence-credentials.py"
 fail=0
 for pat in 'Permanently added' 'sshpass[[:space:]]+-p' 'ssh[[:space:]]+[^ ]*@[0-9]{1,3}(\.[0-9]{1,3}){3}' 'BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY'; do
   hits=$(grep -rnaEo "${EXCLUDES[@]}" "$pat" . 2>/dev/null | grep -v "^\./$SELF:" || true)
@@ -45,6 +46,9 @@ for pat in "${CRED_PATTERNS[@]}"; do
     fail=1
   fi
 done
+if ! python3 "$SCANNER" "${DOC_TARGETS[@]}"; then
+  fail=1
+fi
 if [ "$fail" -ne 0 ]; then
   echo "ERROR: 仓库文本疑似包含开发主机地址/端口或凭据，请先脱敏。" >&2
   exit 1
