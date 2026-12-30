@@ -314,11 +314,21 @@ class GeoDataUpdaterTest {
         assertTrue(File(backupDir, "b0").isFile)
         assertTrue(logs.any { it.contains("rollback failed") })
         assertTrue(logs.any { it.contains("备份保留于") })
-        // 已还原的目标回到旧数据；marker 仍是旧版本，状态仍可判定为 READY（旧数据可用）。
+        // 部分目标虽已还原，但 undo 集不完整，不能把未完成的事务报告为 READY。
         assertBytes(oldGeosite, File(filesDir, "geosite.dat"))
         assertBytes(oldGeoip, File(filesDir, "geoip.dat"))
         assertEquals(oldMarker, File(filesDir, ".geodata-version").readText())
+        repeat(2) {
+            val status = GeoDataProvisioner.status(filesDir, verifySha = true)
+            assertEquals(GeoDataState.INVALID, status.state)
+            assertTrue(status.detail.orEmpty().contains("恢复失败"))
+            assertTrue(GeoDataTransaction.hasJournal(backupDir))
+            assertTrue(File(backupDir, "b0").isFile)
+        }
+        // 补回正确备份后，生产恢复入口才能完成事务并解除 INVALID。
+        File(backupDir, "b2").writeBytes(oldGeosite)
         assertEquals(GeoDataState.READY, GeoDataProvisioner.status(filesDir, verifySha = true).state)
+        assertFalse(backupDir.exists())
     }
 
     @Test
