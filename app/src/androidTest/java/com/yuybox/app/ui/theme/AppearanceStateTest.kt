@@ -19,6 +19,45 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppearanceStateTest {
+    @Test fun comparingPalettesKeepsBothPhotoDraftsUntilApplyOrCancel() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val prefs = context.getSharedPreferences("test_appearance_compare", Context.MODE_PRIVATE)
+        prefs.edit().clear().apply()
+        try {
+            val state = AppearanceState(context, prefs)
+            val defaults = state.options
+            val clearDefaults = AppearanceOptions.defaults(clear = true)
+            val frosted = defaults.copy(photoBlur = 22, dim = 62, opacity = 80, cardBlur = 15)
+            val clear = clearDefaults.copy(photoBlur = 1, dim = 3, opacity = 11, cardBlur = 4,
+                corners = CornerSize.MEDIUM, compactNodes = true, accent = Color.Blue)
+            state.previewPalette(AppearancePalette.MINT)
+            state.updateOptions(frosted)
+            state.previewPalette(AppearancePalette.TRANSPARENT)
+            assertEquals(clearDefaults, state.options)
+            state.updateOptions(clear)
+            state.previewPalette(AppearancePalette.SAKURA)
+            val shared = frosted.copy(corners = clear.corners, compactNodes = true, accent = Color.Blue)
+            assertEquals(shared, state.options)
+            state.previewPalette(AppearancePalette.TRANSPARENT)
+            assertEquals(clear, state.options)
+            assertEquals(defaults, AppearanceState(context, prefs).options)
+            state.cancelPreview()
+            assertEquals(defaults, state.options)
+            state.previewPalette(AppearancePalette.TRANSPARENT)
+            assertEquals(clearDefaults, state.options)
+
+            state.updateOptions(clear)
+            state.previewPalette(AppearancePalette.MINT)
+            state.updateOptions(shared)
+            state.selectPalette(AppearancePalette.MINT)
+            assertEquals(shared, AppearanceState(context, prefs).options)
+            state.previewPalette(AppearancePalette.TRANSPARENT)
+            assertEquals(clearDefaults.copy(corners = clear.corners, compactNodes = true, accent = Color.Blue), state.options)
+        } finally {
+            prefs.edit().clear().apply()
+        }
+    }
+
     @Test fun previewDoesNotPersistUntilAppliedAndClearPhotoControlsDoNotLeakToOtherThemes() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val prefs = context.getSharedPreferences("test_appearance_state", Context.MODE_PRIVATE)

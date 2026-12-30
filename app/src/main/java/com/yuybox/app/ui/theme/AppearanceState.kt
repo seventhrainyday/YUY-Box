@@ -58,6 +58,9 @@ internal class AppearanceState(
     private val keyPrefix get() = if (clear) "transparent_" else ""
     var options by mutableStateOf(readOptions())
         private set
+    // The transparent palette has its own photo and card settings. Keep both drafts in memory
+    // while comparing palettes, but only persist the one the user confirms.
+    private var otherDraft: AppearanceOptions? = null
     val opacity: Int get() = options.opacity
     var photoVersion by mutableIntStateOf(0)
         private set
@@ -98,19 +101,28 @@ internal class AppearanceState(
         val previousClear = clear
         preview = value
         if (clear != previousClear) {
-            options = readOptions().copy(corners = options.corners, compactNodes = options.compactNodes, accent = options.accent)
+            val previous = options
+            options = (otherDraft ?: readOptions()).copy(
+                corners = previous.corners, compactNodes = previous.compactNodes, accent = previous.accent,
+            )
+            otherDraft = previous
         }
     }
 
-    fun cancelPreview() {
+    private fun endPreview() {
         preview = null
+        otherDraft = null
+    }
+
+    fun cancelPreview() {
+        endPreview()
         options = readOptions()
     }
 
     fun selectPalette(value: AppearancePalette) {
         val useDraft = preview == value
         storedPalette = value
-        preview = null
+        endPreview()
         val edit = prefs.edit().putString("palette", value.wire)
         if (useDraft) edit.writeOptions() else options = readOptions()
         edit.apply()
@@ -119,7 +131,7 @@ internal class AppearanceState(
     fun followSystemPalette() {
         dynamicBase = activePalette
         storedPalette = null
-        preview = null
+        endPreview()
         options = readOptions()
         prefs.edit().putString("palette", "dynamic").putString("dynamic_base", dynamicBase.wire).apply()
     }
