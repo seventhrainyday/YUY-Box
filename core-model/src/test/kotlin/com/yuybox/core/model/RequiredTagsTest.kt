@@ -4,6 +4,18 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class RequiredTagsTest {
+    @Test fun gfwUsesOneSrsAndOneDatTagForRouteAndDnsReferences() {
+        val rule = RouteRule("r", RuleType.GEOSITE, "GFW, gfw")
+        val dns = DnsRule("dns", DnsRuleType.GEOSITE, "apple, GfW")
+        val settings = AppSettings(bypassCn = false, dns = DnsSettings(rules = listOf(dns)))
+        assertEquals(setOf("geosite-apple", "geosite-gfw"), RuleSets.requiredTags(settings, listOf(rule)))
+        assertEquals(true, RuleSets.requiresGfw(settings, emptyList()))
+        val disabledDns = settings.copy(dns = DnsSettings(rules = listOf(dns.copy(enabled = false))))
+        assertEquals(true, RuleSets.requiresGfw(disabledDns, listOf(rule)))
+        assertEquals(false, RuleSets.requiresGfw(disabledDns, listOf(rule.copy(enabled = false),
+            rule.copy(value = "geolocation-!cn"), rule.copy(type = RuleType.GEOIP))))
+    }
+
     @Test fun prefetchesEveryEnabledGeositeAndGeoipValueOnceIncludingDns() {
         val settings = AppSettings(bypassCn = true, dns = DnsSettings(rules = listOf(
             DnsRule("a", DnsRuleType.GEOSITE, "apple, github"),

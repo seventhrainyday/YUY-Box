@@ -2756,7 +2756,10 @@ class YuyVpnService : VpnService(), EngineHost {
             if (com.yuybox.app.system.GeoDataProvisioner.configRequiresGeoData(config)) {
                 EngineTrace.step(engineTrace, "geodata required by config; ensure before", "engine=${meta.engine.wire}")
                 try {
-                    com.yuybox.app.system.GeoDataProvisioner.ensure(applicationContext) {
+                    com.yuybox.app.system.GeoDataProvisioner.ensure(
+                        applicationContext,
+                        includeGfw = com.yuybox.app.system.GeoDataProvisioner.configRequiresGfw(config),
+                    ) {
                         com.yuybox.app.system.GeoDataUpdatePolicy.route(
                             settings,
                             ServiceState.status.value == ConnectionStatus.STARTED,

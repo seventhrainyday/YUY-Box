@@ -1,5 +1,6 @@
 package com.yuybox.app.system
 
+import com.yuybox.core.model.RuleValues
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
@@ -19,7 +20,19 @@ internal object GeoDataFormat {
         return DataInputStream(file.inputStream().buffered(64 * 1024)).use { codes(it, length.toInt()) }
     }
 
-    private fun codes(input: DataInputStream, size: Int): Set<String>? {
+    /** GeoSiteList is a sequence of field-1 records. Preserve the original field tag, length
+     * and payload so a single record can be appended without decoding or rewriting the rest. */
+    fun gfwEntry(bytes: ByteArray): ByteArray? {
+        var range: IntRange? = null
+        codes(DataInputStream(bytes.inputStream()), bytes.size) { start, end ->
+            range = start until end
+        } ?: return null // Even trailing damage or a later duplicate invalidates the whole source.
+        return range?.let { bytes.copyOfRange(it.first, it.last + 1) }
+    }
+
+    private fun codes(
+        input: DataInputStream, size: Int, onGfwEntry: ((Int, Int) -> Unit)? = null,
+    ): Set<String>? {
         var remaining = size
         fun number(): Int {
             var result = 0
@@ -35,8 +48,21 @@ internal object GeoDataFormat {
         }
         val populated = mutableSetOf<String>()
         val seen = mutableSetOf<String>()
+        // MetaCubeX GFW is a list of RootDomain records. A GeoIP/CIDR with a GFW label,
+        // an empty domain, or a different predicate must not silently change the template.
+        fun readGfwDomain(end: Int): Boolean {
+            if (number() != 8 || number() != 2 || number() != 18) return false
+            val length = number()
+            if (length !in 1..253 || remaining - length != end) return false
+            val value = ByteArray(length)
+            input.readFully(value)
+            remaining -= length
+            val host = String(value, Charsets.US_ASCII)
+            return '.' in host && '*' !in host && host == host.trim() && RuleValues.isValidDomain(host)
+        }
         try {
             while (remaining > 0) {
+                val start = size - remaining
                 if (number() != 10) return null // repeated entry = 1, length-delimited
                 val length = number()
                 if (length !in 1..remaining) return null
@@ -55,15 +81,23 @@ internal object GeoDataFormat {
                             code = String(text, Charsets.UTF_8).lowercase(Locale.ROOT)
                         }
                         18 -> {
-                            if (input.skipBytes(count) != count) return null
+                            if (onGfwEntry != null && code == null) return null
                             hasContent = true
+                            if (onGfwEntry != null && code == "gfw") {
+                                if (!readGfwDomain(remaining - count)) return null
+                                continue
+                            }
+                            if (input.skipBytes(count) != count) return null
                         }
                         else -> return null
                     }
                     remaining -= count
                 }
                 if (code == null || code.isBlank() || !seen.add(code) || seen.size > 100_000) return null
-                if (hasContent) populated.add(code)
+                if (hasContent) {
+                    populated.add(code)
+                    if (code == "gfw") onGfwEntry?.invoke(start, size - end)
+                }
             }
             return populated.takeIf { it.isNotEmpty() && input.read() == -1 }
         } catch (_: IOException) {

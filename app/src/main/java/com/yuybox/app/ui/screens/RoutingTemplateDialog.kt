@@ -120,7 +120,8 @@ internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: 
                 when {
                     batch != null -> RulePreviewList(ui, batch, data, Modifier.weight(1f))
                     undo -> Spacer(Modifier.weight(1f))
-                    else -> TemplateEditor(ui, draft, data, Modifier.weight(1f), onUpdateGeo = viewModel::updateGeoData,
+                    else -> TemplateEditor(ui, draft, data, Modifier.weight(1f),
+                        onUpdateGeo = { viewModel.updateGeoData(includeGfw = draft.template == RoutingTemplate.GFW) },
                         onToggleHealth = { checked -> viewModel.updateSettings { it.copy(nodeHealthCheckEnabled = checked) } },
                         onChange = { draft = it; problem = null })
                 }
@@ -192,7 +193,10 @@ private fun TemplateEditor(
                 item.name to if (assets != null && !geo.containsAll(item.tags)) label + tr(" · 不可用", " · Unavailable") else label
             }, { name -> onChange(TemplateDraft(RoutingTemplate.valueOf(name), placement = draft.placement)) })
             val summary = when (chosen) {
-                RoutingTemplate.GFW -> tr("仅 GFW 域名走代理，其余 TCP/UDP 直连。需要两种格式的 GFW 数据。", "Proxy GFW domains only. Other TCP/UDP goes direct. Requires both GFW formats.")
+                RoutingTemplate.GFW -> tr(
+                    "GFW 域名走代理，未命中的 TCP/UDP 直连。更新时从 MetaCubeX 补充 GFW，后续 GeoSite 更新会同步刷新。确认时另检查 sing-box 规则集。",
+                    "Proxy GFW domains and send unmatched TCP/UDP direct. GeoSite updates add and refresh GFW from MetaCubeX. Applying also checks the sing-box rule set.",
+                )
                 RoutingTemplate.HOME -> tr("哔哩哔哩与国内域名、IP 走你选择的回国代理，其余 TCP/UDP 直连。", "Use your China proxy for Bilibili and mainland domains/IPs. Other TCP/UDP goes direct.")
                 RoutingTemplate.LIGHT -> tr("私有网络、国内域名和 IP 直连，其他流量走当前出站。", "Private networks and mainland domains/IPs go direct. Others use the active outbound.")
                 RoutingTemplate.FAILOVER -> tr("单节点连续探活失败后，在同组或同订阅中尝试有近期延迟记录的同内核节点。", "After consecutive failures, try same-engine peers with recent latency data in the same group or subscription.")
@@ -225,7 +229,10 @@ private fun TemplateEditor(
                     tr("当前数据不含以下规则集，无法跨内核使用。", "These rule sets are unavailable across engines. ") + missing.joinToString()
                 InfoBanner(detail, tone = BannerTone.WARN)
             }
-            TextButton(onClick = onUpdateGeo) { Text(tr("下载或更新 GeoIP / GeoSite", "Download or update GeoIP / GeoSite")) }
+            TextButton(onClick = onUpdateGeo) {
+                val label = tr("下载或更新 GeoIP / GeoSite", "Download or update GeoIP / GeoSite")
+                Text(if (chosen == RoutingTemplate.GFW) "$label + GFW" else label)
+            }
             ui.actionError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         }
         if (policy == TemplatePolicy.NO_PROBES || policy == TemplatePolicy.FAILOVER) {

@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
@@ -43,6 +44,8 @@ internal data class GeoDataSources(
     val geoipUrl: String,
     val geoipChecksumUrl: String,
     val maxBytes: Long = 64L * 1024 * 1024,
+    // The lite archive omits GFW. Use the same provider as the sing-box GFW rule set.
+    val gfwUrl: String = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
 ) {
     companion object {
         /**
@@ -89,9 +92,11 @@ internal class GeoDataUpdater(
     /** 测试注入：在回滚还原第 idx 个目标前调用，抛错可验证“回滚失败保留备份”。 */
     private val beforeRollbackRestore: (Int) -> Unit = {},
 ) {
-    suspend fun update(): GeoDataUpdateResult = withContext(Dispatchers.IO) { updateBlocking() }
+    suspend fun update(includeGfw: Boolean = false): GeoDataUpdateResult = withContext(Dispatchers.IO) {
+        updateBlocking(includeGfw)
+    }
 
-    fun updateBlocking(): GeoDataUpdateResult = synchronized(GeoDataTransaction.lock) {
+    fun updateBlocking(includeGfw: Boolean = false): GeoDataUpdateResult = synchronized(GeoDataTransaction.lock) {
         // 路由解析失败也按“已要求经代理但不可用”处理，不静默回退直连。
         val route: GeoDataProxyRoute = runCatching { proxyRoute?.invoke() }.getOrElse { t ->
             GeoDataProxyRoute.Unavailable(
@@ -111,7 +116,7 @@ internal class GeoDataUpdater(
                 is GeoDataProxyRoute.Unavailable -> error("unreachable")
             }
             log("INFO", "[geodata] update path: $pathLog")
-            doUpdate(activeTransport)
+            doUpdate(activeTransport, includeGfw)
         } catch (t: Throwable) {
             val message = t.message ?: t.javaClass.simpleName
             log("ERROR", "[geodata] update failed, keeping existing data ($pathLog): $message")
@@ -119,36 +124,39 @@ internal class GeoDataUpdater(
         }
     }
 
-    private fun doUpdate(activeTransport: GeoDataTransport): GeoDataUpdateResult {
+    private fun doUpdate(activeTransport: GeoDataTransport, includeGfw: Boolean): GeoDataUpdateResult {
         requireHttps(sources.geositeUrl, "geosite")
         requireHttps(sources.geositeChecksumUrl, "geosite-checksum")
         requireHttps(sources.geoipUrl, "geoip")
         requireHttps(sources.geoipChecksumUrl, "geoip-checksum")
 
         val currentMeta = GeoDataProvisioner.readMeta(filesDir)
-        val markerText = runCatching {
-            val marker = File(filesDir, GeoDataProvisioner.MARKER_FILE)
-            if (marker.isFile) marker.readText().trim() else ""
-        }.getOrNull().orEmpty()
+        val markerText = GeoDataProvisioner.readMarkerText(filesDir)
         val currentUsable = currentMeta != null && markerText == currentMeta.version
 
         // 先取两边的 SHA256 边车（很小），哈希没变就不下载主文件。边车与主文件走同一路径（直连/经代理）。
-        val geositeSum = fetchChecksum(activeTransport, sources.geositeChecksumUrl, "geosite")
+        val baseSum = fetchChecksum(activeTransport, sources.geositeChecksumUrl, "geosite")
         val geoipSum = fetchChecksum(activeTransport, sources.geoipChecksumUrl, "geoip")
+        // Ordinary DLC installations have no dependency on the supplemental provider. Once
+        // selected, keep GFW on subsequent scheduled updates, even when only the DLC changed.
+        val gfwSum = if (includeGfw || currentMeta?.gfwSourceSha256 != null || markerText.startsWith(GFW_VERSION)) {
+            requireHttps(sources.gfwUrl, "GFW")
+            fetchChecksum(activeTransport, sources.gfwUrl + ".sha256sum", "GFW")
+        } else null
 
         val localGeosite = File(filesDir, GeoDataProvisioner.GEOSITE_FILE)
         val localGeoip = File(filesDir, GeoDataProvisioner.GEOIP_FILE)
         val reusableMeta = if (currentUsable) currentMeta else null
         val geositeSame = reusableMeta != null &&
-            reusableMeta.geositeSha256 == geositeSum &&
+            reusableMeta.baseGeositeSha256 == baseSum && reusableMeta.gfwSourceSha256 == gfwSum &&
             localGeosite.isFile &&
-            GeoDataProvisioner.sha256Hex(localGeosite) == geositeSum
+            GeoDataProvisioner.sha256Hex(localGeosite) == reusableMeta.geositeSha256
         val geoipSame = reusableMeta != null &&
             reusableMeta.geoipSha256 == geoipSum &&
             localGeoip.isFile &&
             GeoDataProvisioner.sha256Hex(localGeoip) == geoipSum
 
-        if (geositeSame && geoipSame && reusableMeta != null) {
+        if (geositeSame && geoipSame) {
             val mihomoDir = File(filesDir, GeoDataProvisioner.MIHOMO_DIR)
             // 副本校验按 SHA256（不是只看长度 > 0）：副本缺失、被截断或同长度篡改都从 files/ 主文件原子重装。
             val copiesOk = listOf(GeoDataProvisioner.GEOSITE_FILE, GeoDataProvisioner.GEOIP_FILE)
@@ -208,10 +216,23 @@ internal class GeoDataUpdater(
         try {
             val lastModified = ArrayList<Long>()
             val stagedGeosite = File(stagingDir, GeoDataProvisioner.GEOSITE_FILE)
-            if (geositeSame) {
+            val geositeSum = if (geositeSame) {
                 Files.copy(localGeosite.toPath(), stagedGeosite.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                reusableMeta.geositeSha256
             } else {
-                downloadToFile(activeTransport, sources.geositeUrl, geositeSum, "geosite", stagedGeosite)?.let(lastModified::add)
+                // Adding GFW to a verified plain DLC does not require another base download.
+                if (reusableMeta?.geositeSha256 == baseSum && localGeosite.isFile &&
+                    GeoDataProvisioner.sha256Hex(localGeosite) == baseSum) {
+                    Files.copy(localGeosite.toPath(), stagedGeosite.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                } else {
+                    downloadToFile(activeTransport, sources.geositeUrl, baseSum, "geosite", stagedGeosite)?.let(lastModified::add)
+                }
+                if (gfwSum == null) baseSum else {
+                    GeoDataProvisioner.verifyOrThrow(stagedGeosite, baseSum, "staging/dlc.dat")
+                    val supplement = download(activeTransport, sources.gfwUrl, gfwSum, "GFW")
+                    supplement.lastModifiedMs?.let(lastModified::add)
+                    appendGfw(stagedGeosite, supplement.bytes)
+                }
             }
             val stagedGeoip = File(stagingDir, GeoDataProvisioner.GEOIP_FILE)
             if (geoipSame) {
@@ -223,14 +244,26 @@ internal class GeoDataUpdater(
             GeoDataProvisioner.verifyOrThrow(stagedGeosite, geositeSum, "staging/geosite.dat")
             GeoDataProvisioner.verifyOrThrow(stagedGeoip, geoipSum, "staging/geoip.dat")
 
+            // MetaCubeX republishes the whole archive when unrelated lists change. Record the
+            // new source hash without replacing identical files or restarting a live tunnel.
+            if (geoipSame && gfwSum != null && reusableMeta.gfwSourceSha256 != gfwSum &&
+                reusableMeta.baseGeositeSha256 == baseSum && reusableMeta.geositeSha256 == geositeSum &&
+                runCatching { GeoDataProvisioner.verifyAll(filesDir, geositeSum, geoipSum) }.isSuccess) {
+                GeoDataProvisioner.writeMetaAtomically(filesDir, reusableMeta.copy(gfwSourceSha256 = gfwSum))
+                return GeoDataUpdateResult(success = true, version = reusableMeta.version,
+                    dataDate = reusableMeta.dataDate, message = "已是最新数据")
+            }
+
             val dataDate = pickDate(lastModified)
-            val version = buildVersion(dataDate, geositeSum, geoipSum)
+            val version = buildVersion(dataDate, geositeSum, geoipSum, gfwSum != null)
             val meta = GeoDataMeta(
                 version = version,
                 dataDate = dataDate,
                 updatedAtMs = nowMs(),
                 geositeSha256 = geositeSum,
                 geoipSha256 = geoipSum,
+                baseGeositeSha256 = baseSum,
+                gfwSourceSha256 = gfwSum,
             )
 
             val mihomoDir = File(filesDir, GeoDataProvisioner.MIHOMO_DIR)
@@ -330,14 +363,37 @@ internal class GeoDataUpdater(
         return failures
     }
 
-    private fun downloadToFile(
+    /** Keep all V2fly categories byte-for-byte. Replacing the entire DLC would also change
+     * CN, ads and other lists. Detect a conflicting record before committing either copy. */
+    private fun appendGfw(base: File, source: ByteArray): String {
+        val record = GeoDataFormat.gfwEntry(source)
+            ?: throw IOException("MetaCubeX GeoSite 数据损坏或缺少有效 GFW 条目")
+        if (base.length() + record.size > sources.maxBytes) throw IOException("合并 GFW 后 GeoSite 数据过大")
+        val expected = GeoDataProvisioner.sha256Hex(base, record)
+        FileOutputStream(base, true).use { output ->
+            output.write(record)
+            output.fd.sync()
+        }
+        if (GeoDataFormat.codes(base)?.containsAll(listOf("cn", "gfw")) != true) {
+            throw IOException("合并 GFW 后 GeoSite 数据无效或标签重复")
+        }
+        return expected
+    }
+
+    // Avoid emitting network exception messages with redirect URLs into the UI and logs.
+    private fun GeoDataTransport.fetch(url: String, maxBytes: Long, label: String): GeoDataHttpResponse = try {
+        get(url, maxBytes)
+    } catch (e: IOException) {
+        throw IOException("$label 下载失败（${e.javaClass.simpleName}）", e)
+    }
+
+    private fun download(
         activeTransport: GeoDataTransport,
         url: String,
         expectedSha256: String,
         label: String,
-        target: File,
-    ): Long? {
-        val response = activeTransport.get(url, sources.maxBytes)
+    ): GeoDataHttpResponse {
+        val response = activeTransport.fetch(url, sources.maxBytes, label)
         if (response.code !in 200..299) throw IOException("$label HTTP ${response.code}")
         if (response.bytes.isEmpty()) throw IOException("$label 下载内容为空")
         if (response.bytes.size.toLong() > sources.maxBytes) {
@@ -347,6 +403,17 @@ internal class GeoDataUpdater(
         if (!actual.equals(expectedSha256, ignoreCase = true)) {
             throw IOException("$label SHA256 校验失败（期望 $expectedSha256，实际 $actual）")
         }
+        return response
+    }
+
+    private fun downloadToFile(
+        activeTransport: GeoDataTransport,
+        url: String,
+        expectedSha256: String,
+        label: String,
+        target: File,
+    ): Long? {
+        val response = download(activeTransport, url, expectedSha256, label)
         if (!GeoDataFormat.isValidDat(response.bytes, requiredCode = "cn")) {
             throw IOException("$label 不是有效的 geosite/geoip 数据（protobuf 结构校验失败）")
         }
@@ -359,7 +426,7 @@ internal class GeoDataUpdater(
     }
 
     private fun fetchChecksum(activeTransport: GeoDataTransport, url: String, label: String): String {
-        val response = activeTransport.get(url, 64 * 1024)
+        val response = activeTransport.fetch(url, 64 * 1024, "$label checksum")
         if (response.code !in 200..299) throw IOException("$label checksum HTTP ${response.code}")
         val text = String(response.bytes, Charsets.UTF_8).trim()
         val match = Regex("^([0-9a-fA-F]{64})").find(text)
@@ -377,8 +444,8 @@ internal class GeoDataUpdater(
         return formatDate(nowMs())
     }
 
-    private fun buildVersion(dataDate: String, geositeSha256: String, geoipSha256: String): String =
-        "v2fly-${dataDate.replace("-", "")}-${geositeSha256.take(8)}${geoipSha256.take(8)}"
+    private fun buildVersion(dataDate: String, geositeSha256: String, geoipSha256: String, gfw: Boolean): String =
+        (if (gfw) GFW_VERSION else "v2fly-") + dataDate.replace("-", "") + "-" + geositeSha256.take(8) + geoipSha256.take(8)
 
     private fun formatDate(epochMs: Long): String {
         val format = SimpleDateFormat("yyyy-MM-dd", Locale.US)
@@ -403,6 +470,7 @@ internal class GeoDataUpdater(
     }
 
     companion object {
+        private const val GFW_VERSION = "v2fly-gfw-"
         /** 回滚失败保留的备份目录保留期（7 天）；未过期不自动清理。 */
         internal const val BACKUP_RETENTION_MS: Long = 7L * 24 * 60 * 60 * 1000
     }

@@ -85,6 +85,7 @@ import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.RuleValues
 import com.yuybox.core.model.ServiceMode
@@ -1980,12 +1981,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ======================= GeoIP/GeoSite 数据 =======================
     /** 设置页手动更新：下载→SHA256/结构校验→原子替换；失败保留旧数据并显示错误。 */
-    fun updateGeoData() {
+    fun updateGeoData(includeGfw: Boolean = false) {
         if (_ui.value.geodataBusy) return
         viewModelScope.launch {
             _ui.update { it.copy(geodataBusy = true) }
             try {
-                val result = withContext(Dispatchers.IO) { app.geoDataUpdater.update() }
+                val result = withContext(Dispatchers.IO) {
+                    val needsGfw = includeGfw || RuleSets.requiresGfw(settingsRepository.current(), repository.snapshotRules())
+                    app.geoDataUpdater.update(includeGfw = needsGfw)
+                }
                 val status = GeoDataProvisioner.status(app)
                 _ui.update { it.copy(geodataStatus = status, geodataBusy = false) }
                 if (result.success) {

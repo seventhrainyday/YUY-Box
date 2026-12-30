@@ -12,6 +12,7 @@ import androidx.work.WorkerParameters
 import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.core.config.LogRedactor
+import com.yuybox.core.model.RuleSets
 import java.util.concurrent.TimeUnit
 
 /** 订阅自动更新（WorkManager，最少 15 分钟；间隔来自设置）。失败只写 lastError，旧节点保留。 */
@@ -106,7 +107,8 @@ class GeoDataUpdateWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as YuyBoxApp
         return runCatching {
-            val summary = app.geoDataUpdater.update()
+            val withGfw = RuleSets.requiresGfw(app.settingsRepository.current(), app.repository.snapshotRules())
+            val summary = app.geoDataUpdater.update(includeGfw = withGfw)
             if (summary.success) {
                 Log.i(TAG, "geodata worker: changed=${summary.changed} date=${summary.dataDate ?: "-"}")
                 // 只有数据真的变了（SHA256 边车确认 changed）才触发 reload；无连接只落盘。

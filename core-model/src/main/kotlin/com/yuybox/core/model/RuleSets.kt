@@ -29,17 +29,22 @@ object RuleSets {
     fun definition(kind: RuleSetKind, name: String): RuleSetDefinition? {
         if (!isValidName(name)) return null
         val prefix = kind.wire
-        val fileName = "$prefix-$name.srs"
+        val canonical = if (kind == RuleSetKind.GEOSITE && name.equals("gfw", ignoreCase = true)) "gfw" else name
+        val fileName = "$prefix-$canonical.srs"
         val url = when {
             // The SagerNet tree has no geosite-gfw.srs. An explicit tag must never turn into
             // the broader geolocation-!cn rule. Cache and validation stay the same.
-            kind == RuleSetKind.GEOSITE && name == "gfw" ->
+            kind == RuleSetKind.GEOSITE && canonical == "gfw" ->
                 "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/gfw.srs"
             kind == RuleSetKind.GEOSITE -> GEOSITE_BASE + fileName
             else -> GEOIP_BASE + fileName
         }
-        return RuleSetDefinition(tag = "$prefix-$name", kind = kind, name = name, fileName = fileName, url = url)
+        return RuleSetDefinition(tag = "$prefix-$canonical", kind = kind, name = canonical, fileName = fileName, url = url)
     }
+
+    /** Include restored and manually entered route and DNS references in GeoSite updates. */
+    fun requiresGfw(settings: AppSettings, rules: List<RouteRule>): Boolean = requiredTags(settings, rules)
+        .any { it.substringBefore('@').equals("geosite-gfw", ignoreCase = true) }
 
     /** Keep prefetch aligned with the individual route and DNS values used by the generator. */
     fun requiredTags(settings: AppSettings, rules: List<RouteRule>): Set<String> = buildSet {

@@ -30,6 +30,9 @@ internal data class GeoDataMeta(
     val updatedAtMs: Long,
     val geositeSha256: String,
     val geoipSha256: String,
+    // The installed GeoSite hash always covers the final bytes, including any GFW supplement.
+    val baseGeositeSha256: String = geositeSha256,
+    val gfwSourceSha256: String? = null,
 )
 
 /** 未知/不认识的 `.geodata-version` 标记（例如被清空或来自其它版本）：触发在线自愈而不是卡死。 */
@@ -119,6 +122,10 @@ object GeoDataProvisioner {
 
     private val GEO_REFERENCE = Regex("""(?i)(?<![a-z0-9_-])(geosite|geoip)(?![a-z0-9_-])""")
 
+    // Generated Mihomo route (including NOT/OR), Mihomo DNS policy, Xray route or DNS list.
+    private val GFW_REFERENCE = Regex("""(?i)(?<![a-z0-9_-])geosite[:,]gfw(?![a-z0-9!._-])""")
+    internal fun configRequiresGfw(config: String): Boolean = GFW_REFERENCE.containsMatchIn(config)
+
     /**
      * `.geodata-version` / `.geodata-meta` 判定（纯逻辑，供 JVM 单测）：
      * - marker 为空 → [GeoDataMarkerKind.MISSING]（新装/上次中断，走首次下载）；
@@ -150,7 +157,7 @@ object GeoDataProvisioner {
      * 启动前 geodata 供应/校验（调用方只在配置引用了 geo 规则时调用，见 [configRequiresGeoData]）。
      * [proxyRoute] 为 null 表示首次下载走直连；非 null 时每次下载前解析（默认直连 / 可经代理 / 明确失败）。
      */
-    fun ensure(context: Context, proxyRoute: (() -> GeoDataProxyRoute)? = null) {
+    fun ensure(context: Context, includeGfw: Boolean = false, proxyRoute: (() -> GeoDataProxyRoute)? = null) {
         synchronized(lock) {
             GeoDataTransaction.recover(context.filesDir) { level, message -> PersistentLog.append(level, message) }
             val assets = context.assets
@@ -163,12 +170,16 @@ object GeoDataProvisioner {
                         transport = OkHttpGeoDataTransport(com.yuybox.app.sub.SubscriptionHttpClients.direct(context)),
                         log = { level, message -> PersistentLog.append(level, message) },
                         proxyRoute = proxyRoute,
-                    ).updateBlocking()
+                    ).updateBlocking(includeGfw)
                 },
                 onProvisioned = { PersistentLog.append("INFO", it) },
                 onFailed = { PersistentLog.append("ERROR", it) },
                 onLog = { level, message -> PersistentLog.append(level, message) },
             )
+            // A verified installation from an earlier version may have only the stock DLC.
+            if (includeGfw) check(GeoDataFormat.codes(File(context.filesDir, GEOSITE_FILE))?.contains("gfw") == true) {
+                "当前 GeoSite 缺少 GFW，请在分流模板中选择极简（GFW）并更新 GeoIP / GeoSite + GFW"
+            }
         }
     }
 
@@ -503,7 +514,7 @@ object GeoDataProvisioner {
             updatedAt = meta.updatedAtMs
             geositeSha256 = meta.geositeSha256
             geoipSha256 = meta.geoipSha256
-            source = "在线更新"
+            source = if (meta.gfwSourceSha256 == null) "在线更新" else "在线更新（V2fly + MetaCubeX GFW）"
         } else if (markerText == VERSION) {
             version = VERSION
             dataDate = DATA_DATE
@@ -561,7 +572,7 @@ object GeoDataProvisioner {
         verifyOrThrow(File(mihomoDir, GEOIP_FILE), geoipSha256, "$MIHOMO_DIR/$GEOIP_FILE")
     }
 
-    internal fun sha256Hex(file: File): String {
+    internal fun sha256Hex(file: File, suffix: ByteArray? = null): String {
         val digest = MessageDigest.getInstance("SHA-256")
         FileInputStream(file).use { input ->
             val buffer = ByteArray(64 * 1024)
@@ -571,6 +582,7 @@ object GeoDataProvisioner {
                 if (read > 0) digest.update(buffer, 0, read)
             }
         }
+        if (suffix != null) digest.update(suffix)
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
@@ -610,10 +622,13 @@ object GeoDataProvisioner {
             val updated = values["updatedAt"]?.toLongOrNull() ?: 0L
             val gs = values["geositeSha256"].orEmpty().lowercase()
             val gi = values["geoipSha256"].orEmpty().lowercase()
-            if (version.isEmpty() || date.isEmpty() || gs.length != 64 || gi.length != 64) {
+            val base = values["baseGeositeSha256"] ?: gs
+            val gfw = values["gfwSourceSha256"]
+            if (version.isEmpty() || date.isEmpty() || gs.length != 64 || gi.length != 64 || base.length != 64 ||
+                (gfw != null && gfw.length != 64) || (gfw == null) != (values["baseGeositeSha256"] == null)) {
                 null
             } else {
-                GeoDataMeta(version, date, updated, gs, gi)
+                GeoDataMeta(version, date, updated, gs, gi, base, gfw)
             }
         }.getOrNull()
     }
@@ -631,6 +646,10 @@ object GeoDataProvisioner {
                 append("updatedAt=").append(meta.updatedAtMs).append('\n')
                 append("geositeSha256=").append(meta.geositeSha256).append('\n')
                 append("geoipSha256=").append(meta.geoipSha256).append('\n')
+                if (meta.gfwSourceSha256 != null) {
+                    append("baseGeositeSha256=").append(meta.baseGeositeSha256).append('\n')
+                    append("gfwSourceSha256=").append(meta.gfwSourceSha256).append('\n')
+                }
             }
             FileOutputStream(tmp).use { output ->
                 output.write(text.toByteArray(Charsets.UTF_8))

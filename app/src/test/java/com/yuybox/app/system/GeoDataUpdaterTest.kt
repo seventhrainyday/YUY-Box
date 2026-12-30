@@ -22,6 +22,117 @@ class GeoDataUpdaterTest {
 
     private val dateMs = Instant.parse("2026-12-28T00:00:00Z").toEpochMilli()
 
+    @Test fun gfwAddsOnlyItsOwnRecordAndSurvivesScheduledUpdatesAndRestarts() {
+        val dir = tempDir("geodata-gfw-upgrade")
+        try {
+            val base = validDat("CN") + validDat("geolocation-!cn")
+            val gfw = gfwRecord("first.example", "second.example")
+            val supplement = validDat("CN", "different") + gfw + validDat("extra")
+            val http = FakeTransport()
+            http.serve(sources.geositeUrl, sources.geositeChecksumUrl, base)
+            http.serve(sources.geoipUrl, sources.geoipChecksumUrl, validDat("CN"))
+            assertTrue(updater(dir, http).updateBlocking().success)
+            assertFalse(http.calls.any { it.startsWith(sources.gfwUrl) })
+            assertFalse("geosite-gfw" in availableGeoTags(dir))
+
+            http.calls.clear()
+            http.serve(sources.gfwUrl, sources.gfwUrl + ".sha256sum", supplement)
+            val enabled = updater(dir, http).updateBlocking(includeGfw = true)
+            assertTrue(enabled.message, enabled.success && enabled.changed)
+            assertFalse(sources.geositeUrl in http.calls || sources.geoipUrl in http.calls)
+            assertEquals(setOf("geosite-cn", "geosite-geolocation-!cn", "geosite-gfw", "geoip-cn"), availableGeoTags(dir))
+            assertBytes(base + gfw, File(dir, "geosite.dat"))
+            assertBytes(base + gfw, File(dir, "mihomo/geosite.dat"))
+            val meta = requireNotNull(GeoDataProvisioner.readMeta(dir))
+            assertEquals(sha256(base), meta.baseGeositeSha256)
+            assertEquals(sha256(supplement), meta.gfwSourceSha256)
+            assertEquals(sha256(base + gfw), meta.geositeSha256)
+
+            http.calls.clear()
+            val cached = updater(dir, http).updateBlocking()
+            assertTrue(cached.success && !cached.changed)
+            assertEquals(setOf(sources.geositeChecksumUrl, sources.geoipChecksumUrl, sources.gfwUrl + ".sha256sum"), http.calls.toSet())
+
+            val unrelated = supplement + validDat("unrelated")
+            http.serve(sources.gfwUrl, sources.gfwUrl + ".sha256sum", unrelated)
+            val sameRules = updater(dir, http).updateBlocking()
+            assertTrue(sameRules.success && !sameRules.changed)
+            assertEquals(meta.copy(gfwSourceSha256 = sha256(unrelated)), GeoDataProvisioner.readMeta(dir))
+            http.calls.clear()
+            assertTrue(updater(dir, http).updateBlocking().success)
+            assertFalse(sources.gfwUrl in http.calls)
+
+            val updated = base + validDat("GitHub")
+            http.serve(sources.geositeUrl, sources.geositeChecksumUrl, updated)
+            assertTrue(updater(dir, http).updateBlocking().changed)
+            assertBytes(updated + gfw, File(dir, "geosite.dat"))
+            val newGfw = gfwRecord("replacement.example")
+            http.serve(sources.gfwUrl, sources.gfwUrl + ".sha256sum", newGfw)
+            assertTrue(updater(dir, http).updateBlocking().changed)
+            assertBytes(updated + newGfw, File(dir, "mihomo/geosite.dat"))
+            assertTrue("geosite-gfw" in availableGeoTags(dir))
+            assertNoWorkLeftovers(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun gfwFailuresNeverInstallPartialOrBroaderRulesOrLosePriorData() {
+        val dir = tempDir("geodata-gfw-rejection")
+        try {
+            val http = FakeTransport()
+            val base = validDat("CN")
+            val previous = gfwRecord("old.example")
+            val next = gfwRecord("new.example")
+            http.serve(sources.geositeUrl, sources.geositeChecksumUrl, base)
+            http.serve(sources.geoipUrl, sources.geoipChecksumUrl, validDat("CN"))
+            val offline = updater(dir, http).updateBlocking(includeGfw = true)
+            assertFalse(offline.success)
+            assertTrue(offline.message, offline.message.contains("GFW"))
+            assertFalse(offline.message.contains(sources.gfwUrl))
+            assertFalse(File(dir, "geosite.dat").exists())
+            http.serve(sources.gfwUrl, sources.gfwUrl + ".sha256sum", previous)
+            assertTrue(updater(dir, http).updateBlocking(includeGfw = true).success)
+            val meta = GeoDataProvisioner.readMeta(dir)
+            fun reject() {
+                val result = updater(dir, http).updateBlocking()
+                assertFalse(result.message, result.success || result.changed)
+                assertTrue(result.message, result.message.contains("GFW"))
+                assertEquals(meta, GeoDataProvisioner.readMeta(dir))
+                assertBytes(base + previous, File(dir, "geosite.dat"))
+                assertBytes(base + previous, File(dir, "mihomo/geosite.dat"))
+                assertTrue("geosite-gfw" in availableGeoTags(dir))
+                assertNoWorkLeftovers(dir)
+            }
+            val checksum = sources.gfwUrl + ".sha256sum"
+            http.put(checksum, byteArrayOf(), code = 503)
+            reject()
+            http.putChecksum(checksum, next, "geosite.dat")
+            reject() // The body still has the previous hash.
+            for (bad in listOf(validDat("geolocation-!cn"), gfwRecord(), validDat("GFW"), gfwRecord(""),
+                    next + field(1, field(1, "gfw".toByteArray())), next + byteArrayOf(10, 100))) {
+                http.serve(sources.gfwUrl, checksum, bad)
+                reject()
+            }
+            http.serve(sources.gfwUrl, checksum, next)
+            http.serve(sources.geositeUrl, sources.geositeChecksumUrl, base + next)
+            reject() // A conflicting future DLC must not produce duplicate tags.
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun FakeTransport.serve(url: String, checksum: String, bytes: ByteArray) {
+        putChecksum(checksum, bytes, url.substringAfterLast('/'))
+        put(url, bytes, lastModifiedMs = dateMs)
+    }
+
+    private fun gfwRecord(vararg hosts: String): ByteArray {
+        var body = field(1, "GFW".toByteArray())
+        for (host in hosts) body += field(2, byteArrayOf(8, 2) + field(2, host.toByteArray()))
+        return field(1, body)
+    }
+
     @Test fun templateIndexUsesInstalledTagsAndRejectsADamagedMihomoCopy() {
         val filesDir = tempDir("installed-geo-tags")
         try {
@@ -390,6 +501,8 @@ class GeoDataUpdaterTest {
         val proxied = FakeTransport()
         val geosite = validDat("CN")
         val geoip = validDat("CN")
+        val gfw = gfwRecord("proxy.example")
+        proxied.serve(sources.gfwUrl, sources.gfwUrl + ".sha256sum", gfw)
         proxied.putChecksum(sources.geositeChecksumUrl, geosite, "dlc.dat")
         proxied.putChecksum(sources.geoipChecksumUrl, geoip, "geoip.dat")
         proxied.put(sources.geositeUrl, geosite, lastModifiedMs = dateMs)
@@ -409,7 +522,7 @@ class GeoDataUpdaterTest {
                 usedEndpoint = e
                 proxied
             },
-        ).updateBlocking()
+        ).updateBlocking(includeGfw = true)
 
         assertTrue(result.success)
         assertEquals(endpoint, usedEndpoint)
@@ -418,8 +531,10 @@ class GeoDataUpdaterTest {
         assertTrue(proxied.calls.contains(sources.geoipChecksumUrl))
         assertTrue(proxied.calls.contains(sources.geositeUrl))
         assertTrue(proxied.calls.contains(sources.geoipUrl))
+        assertTrue(proxied.calls.contains(sources.gfwUrl + ".sha256sum"))
+        assertTrue(proxied.calls.contains(sources.gfwUrl))
         assertTrue(logs.any { it.contains("route=proxy endpoint=127.0.0.1:2080") })
-        assertBytes(geosite, File(filesDir, "geosite.dat"))
+        assertBytes(geosite + gfw, File(filesDir, "geosite.dat"))
         assertBytes(geoip, File(filesDir, "geoip.dat"))
         assertNoWorkLeftovers(filesDir)
     }

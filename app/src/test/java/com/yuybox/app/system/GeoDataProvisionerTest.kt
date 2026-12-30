@@ -196,6 +196,16 @@ class GeoDataProvisionerTest {
     }
 
     @Test
+    fun configRequiresGfwDetectsRouteAndDnsReferencesOnly() {
+        for (config in listOf("GEOSITE,gfw,PROXY", "NOT,((GEOSITE,GFW)),DIRECT", "\"geosite:gfw\":", "[\"geosite:gfw\"]")) {
+            assertTrue(config, GeoDataProvisioner.configRequiresGfw(config))
+        }
+        for (config in listOf("geosite-gfw", "geosite:geolocation-!cn", "geosite:gfw-other", "geoip:gfw", "n-geosite,gfw,")) {
+            assertFalse(config, GeoDataProvisioner.configRequiresGfw(config))
+        }
+    }
+
+    @Test
     fun configRequiresGeoDataMatchesOnlyRealGeoReferences() {
         // 不引用 geodata 的 Mihomo 配置：只有 geodata-mode / geo-auto-update 和普通规则。
         val noGeo = """
