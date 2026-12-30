@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -8,10 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/inbound"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/tun"
@@ -186,5 +190,79 @@ func TestAndroidOwnerRejectsMalformedRules(t *testing.T) {
 	}
 	if _, err := ownerContext(&core.Config{}, 0, nil); err != nil {
 		t.Fatal("unguarded session requires callback")
+	}
+}
+
+// Without a TUN reporter a failed PickRoute used to select the first outbound
+// (freedom). Exercise the actual dispatcher and a reachable TCP/UDP destination.
+func TestAndroidOwnerUnguardedDispatch(t *testing.T) {
+	tcp := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(ownerEndpoint(t, "direct")))
+	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	udp := xnet.UDPDestination(xnet.LocalHostIP, xnet.Port(sink.LocalAddr().(*net.UDPAddr).Port))
+	go func() {
+		var data [16]byte
+		for {
+			n, peer, err := sink.ReadFromUDP(data[:])
+			if err != nil {
+				return
+			}
+			if string(data[:n]) == "ping" {
+				sink.WriteToUDP([]byte("direct"), peer)
+			}
+		}
+	}()
+	for _, tc := range []struct {
+		name, target string
+		direct       bool
+	}{
+		{"explicit-direct", `"outboundTag":"direct"`, true},
+		{"empty-balancer", `"balancerTag":"empty"`, false},
+		{"missing-handler", `"outboundTag":"missing"`, false},
+		{"no-match", `"outboundTag":"direct","inboundTag":["tun-in"]`, false},
+	} {
+		raw := `{"outbounds":[{"tag":"direct","protocol":"freedom"}],
+			"routing":{"balancers":[{"tag":"empty","selector":["p_absent"]}],
+			"rules":[{"type":"field","network":"tcp,udp",` + tc.target + `}]}}`
+		cfg, err := serial.LoadJSONConfig(strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst, err := core.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := inst.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+		for tag, dest := range map[string]xnet.Destination{"mixed-in": tcp, "dns-remote": udp, "dns-direct": tcp, "dns-lan": udp} {
+			t.Run(tc.name+"/"+tag, func(t *testing.T) {
+				ob := &session.Outbound{}
+				ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tag})
+				ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
+				link, err := d.Dispatch(ctx, dest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer common.Interrupt(link.Reader)
+				defer common.Close(link.Writer)
+				// A rejection can close the uplink before the first write.
+				_ = link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("ping")))
+				data, err := link.Reader.(buf.TimeoutReader).ReadMultiBufferTimeout(3 * time.Second)
+				defer buf.ReleaseMulti(data)
+				if err == buf.ErrReadTimeout {
+					t.Fatal("dispatch did not close or reply")
+				}
+				if tc.direct {
+					if err != nil || data.String() != "direct" || ob.Tag != "direct" {
+						t.Fatalf("explicit direct failed: tag=%q data=%q err=%v", ob.Tag, data.String(), err)
+					}
+				} else if err != io.EOF || !data.IsEmpty() || ob.Tag != "" {
+					t.Fatalf("route failure escaped: tag=%q data=%q err=%v", ob.Tag, data.String(), err)
+				}
+			})
+		}
+		inst.Close()
 	}
 }
