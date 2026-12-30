@@ -60,7 +60,7 @@ class AppearanceContrastTest {
 
     @Test
     fun `opacity stays in the configured range and does not alter contrast floors`() {
-        val scheme = presetColorScheme(AppearancePalette.JADE, false)
+        val scheme = presetColorScheme(AppearancePalette.MINT, false)
         val minimum = GlassTokens(MIN_GLASS_OPACITY, false)
         val outOfRange = GlassTokens(-1, false)
         assertEquals(minimum.card(scheme, false), outOfRange.card(scheme, false))

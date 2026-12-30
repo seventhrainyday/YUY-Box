@@ -1,6 +1,8 @@
 # 外观视觉验收
 
-自动化与真机证据分开记录。`AppearanceContrastTest` 检查五套预设、浅/深色、三档不透明度以及亮暗/饱和背景的实际叠色，包含胶囊、流量曲线和节点/规则玻璃样式。`TrafficChartTest` 检查 30 点窗口与共用刻度。`AppearanceScreenshotTest` 在固定组件场景生成五套 × 浅深 10 张 PNG，加最低/最高不透明度 2 张 PNG，写到被测应用的 `getExternalFilesDir(null)/appearance-screenshots`（不可用时 `filesDir`）；这不是全页面通过记录。
+自动化与真机证据分开记录。五套预设为液态玻璃（默认蓝紫渐变）、纯白、深色玻璃、薄荷绿、樱花粉，共用背景、卡片与胶囊组件。选纯白/深色玻璃时同步选择浅色/深色，之后仍可从原主题选项切回跟随系统。已有 jade/ocean/iris/amber/rose 本地 ID 映射到相近的新预设；显式系统动态配色单独保存，不被默认预设覆盖。背景图片和透明度沿用原设备本地数据。
+
+`AppearanceContrastTest` 检查五套预设、浅/深色、三档不透明度以及亮暗/饱和照片背景的实际叠色，包含胶囊、流量曲线和节点/规则玻璃样式；`AppearancePresetTest` 另检真实预设渐变的文字对比度、精确预设、旧 ID 与默认/动态选择。`TrafficChartTest` 检查 30 点窗口与共用刻度。`AppearanceScreenshotTest` 在固定组件场景使用生产渐变与玻璃组件，生成五套 × 浅深 10 张 PNG，加最低/最高不透明度 2 张 PNG，写到被测应用的 `filesDir/appearance-screenshots`。CI 在 emulator runner 退出前以 debug run-as 拉取，校验 12 张 PNG 并在 `instrumented-evidence-<SHA>/appearance-screenshots` 归档清单和提交 SHA。上述是组件证据，不是手机全页面验收通过记录。
 
 ## 发行版实机截图
 

@@ -16,7 +16,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -51,7 +50,7 @@ class AppearanceScreenshotTest {
 
     @Test
     fun captureFivePresetsInLightAndDarkAndPreserveCardAction() {
-        val palette = mutableStateOf(AppearancePalette.JADE)
+        val palette = mutableStateOf(AppearancePalette.LIQUID_GLASS)
         val mode = mutableStateOf(ThemeMode.LIGHT)
         val opacity = mutableStateOf(DEFAULT_GLASS_OPACITY)
         var clicks = 0
@@ -60,12 +59,13 @@ class AppearanceScreenshotTest {
             YuyBoxTheme(AppSettings(themeMode = mode.value, dynamicColor = false), palette.value, opacity.value) {
                 val scheme = MaterialTheme.colorScheme
                 val glass = LocalGlass.current
-                val syntheticBackdrop = Brush.horizontalGradient(listOf(Color.Black, Color.White, Color.Cyan))
-                Box(Modifier.width(300.dp).testTag("appearance-fixture").background(syntheticBackdrop)) {
+                val backdrop = Brush.verticalGradient(appearanceBackdropColors(palette.value, scheme, glass.dark))
+                Box(Modifier.width(300.dp).testTag("appearance-fixture").background(backdrop)) {
                     Column(
-                        Modifier.fillMaxWidth().background(glass.photoScrim(scheme)).padding(12.dp),
+                        Modifier.fillMaxWidth().padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        Text(palette.value.en, style = MaterialTheme.typography.titleMedium)
                         GlassCapsule {
                             IconButton(onClick = { navigationClicks++ }, modifier = Modifier.testTag("capsule-menu")) { Text("Menu") }
                         }
@@ -106,7 +106,7 @@ class AppearanceScreenshotTest {
         }
         for (endpoint in listOf(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY)) {
             compose.runOnIdle { opacity.value = endpoint }
-            capture("rose-dark-opacity-$endpoint")
+            capture("sakura-dark-opacity-$endpoint")
         }
         compose.onNodeWithText("Node A").performClick()
         compose.onNodeWithTag("capsule-menu").performClick()

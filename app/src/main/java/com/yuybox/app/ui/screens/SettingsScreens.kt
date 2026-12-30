@@ -125,10 +125,15 @@ private fun AppearanceSettingsCard(
             android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
         DropdownField(
             label = tr("配色预设", "Color preset"),
-            value = if (dynamic) "dynamic" else (appearance.palette ?: AppearancePalette.JADE).wire,
+            value = if (dynamic) "dynamic" else (appearance.palette ?: AppearancePalette.LIQUID_GLASS).wire,
             options = AppearancePalette.entries.map { it.wire to tr(it.zh, it.en) },
             displayValue = if (dynamic) tr("系统动态配色", "System dynamic colors") else null,
-            onSelect = { wire -> AppearancePalette.fromWire(wire)?.let { appearance.selectPalette(it) } },
+            onSelect = { wire ->
+                AppearancePalette.fromWire(wire)?.let { preset ->
+                    appearance.selectPalette(preset)
+                    viewModel.updateSettings { s -> s.copy(dynamicColor = false, themeMode = preset.themeModeOnSelect(s.themeMode)) }
+                }
+            },
         )
         Spacer(Modifier.height(10.dp))
         val opacityLabel = tr("玻璃不透明度", "Glass opacity")

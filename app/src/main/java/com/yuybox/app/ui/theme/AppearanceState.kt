@@ -37,7 +37,7 @@ internal class AppearanceState(context: Context) {
     private val prefs = app.getSharedPreferences("yuybox_appearance", Context.MODE_PRIVATE)
     private val photo = AtomicFile(File(app.noBackupFilesDir, "appearance-background.jpg"))
 
-    var palette by mutableStateOf(AppearancePalette.fromWire(prefs.getString("palette", null)))
+    var palette by mutableStateOf(AppearancePalette.fromStoredPreference(prefs.getString("palette", null)))
         private set
     private var committedOpacity by mutableIntStateOf(prefs.getInt("opacity", DEFAULT_GLASS_OPACITY)
         .coerceIn(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY))
@@ -57,7 +57,7 @@ internal class AppearanceState(context: Context) {
 
     fun followSystemPalette() {
         palette = null
-        prefs.edit().remove("palette").apply()
+        prefs.edit().putString("palette", "dynamic").apply()
     }
 
     fun previewOpacity(value: Int) {
@@ -168,7 +168,7 @@ internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composabl
     val photo by produceState<ImageBitmap?>(null, appearance, version) { value = appearance.readPhoto() }
     val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
-    val gradient = Brush.verticalGradient(listOf(scheme.background, scheme.surfaceContainerLow, scheme.background))
+    val gradient = Brush.verticalGradient(appearanceBackdropColors(appearance.palette, scheme, glass.dark))
     Box(Modifier.fillMaxSize().background(gradient)) {
         photo?.let { image ->
             Image(image, contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)

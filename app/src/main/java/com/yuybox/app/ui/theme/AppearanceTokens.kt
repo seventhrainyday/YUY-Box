@@ -5,19 +5,36 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
+import com.yuybox.core.model.ThemeMode
 import kotlin.math.max
 import kotlin.math.min
 
 /** Stable local preference IDs; never serialize enum ordinals. */
 internal enum class AppearancePalette(val wire: String, val zh: String, val en: String) {
-    JADE("jade", "松石绿", "Jade"),
-    OCEAN("ocean", "海盐蓝", "Ocean"),
-    IRIS("iris", "鸢尾紫", "Iris"),
-    AMBER("amber", "琥珀金", "Amber"),
-    ROSE("rose", "蔷薇粉", "Rose");
+    LIQUID_GLASS("liquid-glass", "液态玻璃", "Liquid glass"),
+    PURE_WHITE("pure-white", "纯白", "Pure white"),
+    DARK_GLASS("dark-glass", "深色玻璃", "Dark glass"),
+    MINT("mint", "薄荷绿", "Mint"),
+    SAKURA("sakura", "樱花粉", "Sakura");
+
+    /** Selecting white/dark chooses its matching mode; the mode picker can still follow the system. */
+    fun themeModeOnSelect(current: ThemeMode): ThemeMode = when (this) {
+        PURE_WHITE -> ThemeMode.LIGHT
+        DARK_GLASS -> ThemeMode.DARK
+        else -> current
+    }
 
     companion object {
-        fun fromWire(wire: String?): AppearancePalette? = entries.firstOrNull { it.wire == wire }
+        fun fromWire(wire: String?): AppearancePalette? = entries.firstOrNull { it.wire == wire } ?: when (wire) {
+            "jade" -> MINT
+            "ocean", "iris" -> LIQUID_GLASS
+            "amber" -> PURE_WHITE
+            "rose" -> SAKURA
+            else -> null
+        }
+
+        fun fromStoredPreference(wire: String?): AppearancePalette? =
+            if (wire == "dynamic") null else fromWire(wire) ?: LIQUID_GLASS
     }
 }
 
@@ -73,23 +90,35 @@ private data class PaletteColors(
 )
 
 private val presetColors = mapOf(
-    AppearancePalette.OCEAN to PaletteColors(
-        Color(0xFF0B507C), Color(0xFFC4E6FB), Color(0xFFF3F9FD), Color(0xFFE1EDF6),
-        Color(0xFF9DD7FF), Color(0xFF163C58), Color(0xFF0E151E), Color(0xFF202C3D),
+    AppearancePalette.LIQUID_GLASS to PaletteColors(
+        Color(0xFF3E438D), Color(0xFFDFE2FF), Color(0xFFF4F5FE), Color(0xFFE5E8F9),
+        Color(0xFFC2C8FF), Color(0xFF343A69), Color(0xFF101424), Color(0xFF252C45),
     ),
-    AppearancePalette.IRIS to PaletteColors(
-        Color(0xFF534187), Color(0xFFE9DCFE), Color(0xFFF8F5FC), Color(0xFFEBE4F5),
-        Color(0xFFD7C4FF), Color(0xFF453164), Color(0xFF14101D), Color(0xFF2C233B),
+    AppearancePalette.PURE_WHITE to PaletteColors(
+        Color(0xFF33465F), Color(0xFFDFE6F0), Color.White, Color(0xFFF2F4F7),
+        Color(0xFFC7D2E8), Color(0xFF344257), Color(0xFF11151C), Color(0xFF252D3A),
     ),
-    AppearancePalette.AMBER to PaletteColors(
-        Color(0xFF684200), Color(0xFFFFE4A9), Color(0xFFFCF8EE), Color(0xFFF1E7D2),
-        Color(0xFFFFD68A), Color(0xFF4C3513), Color(0xFF19140D), Color(0xFF34291A),
+    AppearancePalette.DARK_GLASS to PaletteColors(
+        Color(0xFF414678), Color(0xFFE1E3FA), Color(0xFFF4F5FB), Color(0xFFE7E8F4),
+        Color(0xFFC7CCFF), Color(0xFF383B62), Color(0xFF0D101B), Color(0xFF25293B),
     ),
-    AppearancePalette.ROSE to PaletteColors(
+    AppearancePalette.SAKURA to PaletteColors(
         Color(0xFF833656), Color(0xFFFFDCE7), Color(0xFFFCF5F8), Color(0xFFF3E3EB),
         Color(0xFFFFB9D0), Color(0xFF563047), Color(0xFF1B1018), Color(0xFF392332),
     ),
 )
+
+/** The same background and glass components serve every preset, including the photograph layer. */
+internal fun appearanceBackdropColors(palette: AppearancePalette?, scheme: ColorScheme, dark: Boolean): List<Color> =
+    when (palette) {
+        AppearancePalette.LIQUID_GLASS -> if (dark) {
+            listOf(Color(0xFF101A32), Color(0xFF221A36), Color(0xFF13172B))
+        } else {
+            listOf(Color(0xFFEBF0FF), Color(0xFFF3EAFE), Color(0xFFEAF0FF))
+        }
+        AppearancePalette.PURE_WHITE -> if (dark) listOf(scheme.background, scheme.background) else listOf(Color.White, Color.White)
+        else -> listOf(scheme.background, scheme.surfaceContainerLow, scheme.background)
+    }
 
 internal fun presetColorScheme(palette: AppearancePalette, dark: Boolean): ColorScheme {
     val base = if (dark) DarkColors else LightColors

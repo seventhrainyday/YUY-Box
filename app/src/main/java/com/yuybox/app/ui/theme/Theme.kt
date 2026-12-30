@@ -150,7 +150,7 @@ internal fun YuyBoxTheme(
         } else if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
         } else {
-            presetColorScheme(AppearancePalette.JADE, dark)
+            presetColorScheme(AppearancePalette.LIQUID_GLASS, dark)
         }
     }
     val language = remember(settings.language) { resolveLanguage(settings.language) }
