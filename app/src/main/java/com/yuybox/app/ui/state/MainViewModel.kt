@@ -1105,8 +1105,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun pruneNodeTraffic() {
-        val valid = repository.snapshotProfiles().map { it.id }.toSet()
-        app.nodeTrafficStore.prune(valid)
+        repository.pruneNodeTraffic()
     }
 
     /** 节点卡片/详情：重置单个节点的累计流量。 */

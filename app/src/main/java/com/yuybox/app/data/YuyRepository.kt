@@ -859,13 +859,20 @@ class YuyRepository(
         referenceReports.set(cleanup.reports)
         // 1.0.16 第八轮：删除订阅同时清掉其 warning 记录，避免同 id 重建后读到旧报告。
         subscriptionReports.removeSubscription(subscriptionId)
-        pruneNodeTraffic()
+        pruneNodeTrafficLocked()
     }
 
-    /** 删除节点/订阅、去重后清理已不存在的 profileId 的累计流量记录。 */
-    private suspend fun pruneNodeTraffic() {
+    /** Keep pending outbox source records until their durable remap has completed. */
+    suspend fun pruneNodeTraffic() = subscriptionCommitLock.withLock {
+        pruneNodeTrafficLocked()
+    }
+
+    private suspend fun pruneNodeTrafficLocked() {
         val store = trafficStore() ?: return
-        val valid = snapshotProfiles().map { it.id }.toSet()
+        val valid = snapshotProfiles().mapTo(HashSet()) { it.id }
+        snapshotSubscriptions().forEach { subscription ->
+            subscription.pendingLocalSync?.let { valid.addAll(it.idMap.keys) }
+        }
         store.prune(valid)
     }
 

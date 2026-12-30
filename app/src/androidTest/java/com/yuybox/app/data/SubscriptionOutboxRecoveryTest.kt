@@ -58,6 +58,12 @@ class SubscriptionOutboxRecoveryTest {
             val newId = repository.snapshotProfiles().single().id
             assertNotEquals(old.id, newId)
             assertEquals(newId, settings.current().selectedProfileId)
+            // Deleting another node while this outbox is pending must not prune the old
+            // traffic key before it can be moved to the newly committed profile ID.
+            repository.saveProfile(ProxyProfile("unrelated", "shadowsocks", "other", "example.com", 8388))
+            repository.deleteProfiles(setOf("unrelated"))
+            repository.pruneNodeTraffic()
+            assertEquals(12L, traffic.records.value.getValue(old.id).uploadTotal)
             assertTrue(trafficFile.delete())
             assertTrue(backup.renameTo(trafficFile))
 
