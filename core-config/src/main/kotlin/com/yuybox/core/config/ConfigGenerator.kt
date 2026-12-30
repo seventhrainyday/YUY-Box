@@ -691,6 +691,10 @@ private class Generator(private val request: ConfigRequest) {
         }
         // ---- 1.0.16 硬校验：TLS/REALITY 组合、SNI、互斥与残留字段 ----
         val tlsFlagRaw = profile.field(FieldKeys.TLS).trim().lowercase()
+        if (type in setOf(Protocols.HYSTERIA, Protocols.HYSTERIA2, Protocols.TUIC, Protocols.ANYTLS) &&
+            (!profile.fieldBool(FieldKeys.TLS, default = true) || profile.field(FieldKeys.SECURITY).trim().equals("none", true))) {
+            err("INVALID_FIELD", "fields.${FieldKeys.TLS}", "sing-box 的 $type 出站不能关闭 TLS", "启用 TLS 或移除显式关闭选项")
+        }
         if (profile.fieldBool("disableSni") && profile.field(FieldKeys.SNI).isNotBlank()) {
             err("INVALID_FIELD", "fields.disableSni", "disable_sni 与 server_name(SNI) 互斥", "只保留其中一个")
         }

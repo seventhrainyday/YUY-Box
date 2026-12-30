@@ -25,6 +25,55 @@ class GeneratorSafetyRegressionTest {
     }
 
     @Test
+    fun mandatoryTlsProtocolsRejectExplicitDisableInsteadOfIgnoringIt() {
+        val mandatory = mapOf(
+            KernelEngine.SING_BOX to listOf(Protocols.HYSTERIA, Protocols.HYSTERIA2, Protocols.TUIC, Protocols.ANYTLS),
+            KernelEngine.MIHOMO to listOf(Protocols.TROJAN, Protocols.HYSTERIA, Protocols.HYSTERIA2, Protocols.TUIC),
+            KernelEngine.XRAY to listOf(Protocols.HYSTERIA2),
+        )
+        for ((engine, types) in mandatory) for (type in types) {
+            val profile = EngineFixtures.profile("node", type, fields = mapOf(
+                FieldKeys.UUID to EngineFixtures.FAKE_UUID,
+                FieldKeys.PASSWORD to EngineFixtures.FAKE_PASSWORD,
+                FieldKeys.SNI to "edge.example.com",
+            ))
+            val baseline = EngineFixtures.request(listOf(profile))
+            success(baseline, engine)
+            for (disabled in listOf("false", "0", "no", "off", " OFF ")) {
+                val result = EngineConfigs.generate(baseline.copy(profiles = listOf(
+                    profile.copy(fields = profile.fields + (FieldKeys.TLS to disabled)),
+                )), engine)
+                assertTrue("$engine/$type/$disabled: $result", result is EngineConfigResult.Failure)
+                assertTrue((result as EngineConfigResult.Failure).errors.any { it.path == "profiles[0].fields.${FieldKeys.TLS}" })
+            }
+            val none = EngineConfigs.generate(baseline.copy(profiles = listOf(
+                profile.copy(fields = profile.fields + (FieldKeys.SECURITY to " NoNe ")),
+            )), engine)
+            assertTrue("$engine/$type/security=none: $none", none is EngineConfigResult.Failure)
+            assertTrue((none as EngineConfigResult.Failure).errors.any { it.path == "profiles[0].fields.${FieldKeys.TLS}" })
+        }
+    }
+
+    @Test
+    fun mihomoOptionalTlsUsesModelBooleanAliases() {
+        for (type in listOf(Protocols.VMESS, Protocols.VLESS, Protocols.HTTP, Protocols.SOCKS)) {
+            val profile = EngineFixtures.profile("node", type, fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID))
+            for (enabled in listOf("true", "1", "yes", "on", " ON ")) {
+                val generated = success(EngineFixtures.request(listOf(
+                    profile.copy(fields = profile.fields + (FieldKeys.TLS to enabled)),
+                )), KernelEngine.MIHOMO)
+                assertTrue("$type/$enabled", generated.content.contains("tls: true"))
+            }
+            for (disabled in listOf("false", "0", "no", "off", " OFF ")) {
+                val generated = success(EngineFixtures.request(listOf(
+                    profile.copy(fields = profile.fields + mapOf(FieldKeys.TLS to disabled, FieldKeys.SECURITY to "tls")),
+                )), KernelEngine.MIHOMO)
+                assertFalse("$type/$disabled", generated.content.contains("tls: true"))
+            }
+        }
+    }
+
+    @Test
     fun paddedRealityAliasCannotBypassRequiredKeyValidation() {
         val profile = node().copy(fields = node().fields + mapOf(
             FieldKeys.SECURITY to " ReAlItY ",

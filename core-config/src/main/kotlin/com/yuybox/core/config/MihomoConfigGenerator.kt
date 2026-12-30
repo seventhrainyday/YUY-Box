@@ -234,6 +234,10 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             fun need(key: String, label: String) {
                 if (p.field(key).isBlank()) fieldProblem(p, "MISSING_FIELD", key, "缺少$label")
             }
+            if (type in setOf(Protocols.TROJAN, Protocols.HYSTERIA, Protocols.HYSTERIA2, Protocols.TUIC) &&
+                (!p.fieldBool(FieldKeys.TLS, default = true) || p.field(FieldKeys.SECURITY).trim().equals("none", true))) {
+                fieldProblem(p, "INVALID_FIELD", FieldKeys.TLS, "Mihomo 的 $type 出站不能关闭 TLS", "启用 TLS 或移除显式关闭选项")
+            }
             when (type) {
                 Protocols.SHADOWSOCKS -> { need(FieldKeys.METHOD, "加密方式"); need(FieldKeys.PASSWORD, "密码") }
                 Protocols.VMESS, Protocols.VLESS -> need(FieldKeys.UUID, "UUID")
@@ -385,11 +389,10 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         val proxyGroups = ArrayList<Map<String, Any?>>()
 
         fun tlsEnabled(p: ProxyProfile, type: String): Boolean {
-            val security = p.field(FieldKeys.SECURITY).lowercase()
-            val tlsFlag = p.field(FieldKeys.TLS).trim().lowercase()
+            val security = p.field(FieldKeys.SECURITY).trim().lowercase()
             val reality = realityEnabled(p)
             val defaultTls = type == Protocols.TROJAN || type == Protocols.HYSTERIA2 || type == Protocols.TUIC || type == Protocols.HYSTERIA
-            return reality || (tlsFlag != "false" && (tlsFlag == "true" || security == "tls" || defaultTls))
+            return reality || p.fieldBool(FieldKeys.TLS, default = security == "tls" || defaultTls)
         }
 
         fun applyStream(m: MutableMap<String, Any?>, p: ProxyProfile, type: String) {
