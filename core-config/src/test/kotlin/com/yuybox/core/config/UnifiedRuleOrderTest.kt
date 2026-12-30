@@ -7,6 +7,7 @@ import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.TunStack
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -216,6 +217,24 @@ class UnifiedRuleOrderTest {
             KernelEngine.MIHOMO,
         ).content
         assertTrue("有 PACKAGE 规则必须 find-process-mode: always:\n$withPackage", withPackage.contains("find-process-mode: \"always\""))
+    }
+
+    @Test
+    fun mihomoAndroidAppRulesKeepTcpInsideTunAndReportTheEffectiveStack() {
+        val app = EngineFixtures.rule("app", RuleType.PACKAGE, "com.example.app", OutboundRefs.PROXY)
+        val uid = EngineFixtures.rule("uid", RuleType.UID, "10123", OutboundRefs.DIRECT)
+        for (stack in TunStack.entries) {
+            val original = request()
+            val base = original.copy(settings = original.settings.copy(tunStack = stack))
+            for (rule in listOf(app, uid, app.copy(enabled = false))) {
+                val result = success(base.copy(rules = listOf(rule)), KernelEngine.MIHOMO)
+                val actual = result.content.lineSequence().first { it.trimStart().startsWith("stack:") }.trim()
+                val expected = if (rule.enabled) TunStack.GVISOR else stack
+                assertEquals("stack: \"${expected.wire}\"", actual)
+                assertEquals(rule.enabled && stack != TunStack.GVISOR, result.warnings.any { it.code == "MIHOMO_APP_TUN_GVISOR" })
+                assertEquals(rule.enabled, yamlRuleLines(result.content).any { it.startsWith("UID,10123,") })
+            }
+        }
     }
 
     @Test

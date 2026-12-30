@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/gvisor/pkg/tcpip/link/channel"
+	"github.com/metacubex/gvisor/pkg/tcpip/stack"
 	"github.com/metacubex/mihomo/config"
 	M "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -18,7 +20,22 @@ import (
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/tunnel"
+	tun "github.com/metacubex/sing-tun"
 )
+
+func TestAppRouteGVisorDetach(t *testing.T) {
+	endpoint := channel.New(1, 1500, "")
+	defer endpoint.Close()
+	filter := &tun.LinkEndpointFilter{LinkEndpoint: endpoint}
+	filter.Attach(struct{ stack.NetworkDispatcher }{})
+	if !endpoint.IsAttached() {
+		t.Fatal("TUN endpoint was never attached")
+	}
+	filter.Attach(nil)
+	if endpoint.IsAttached() {
+		t.Fatal("gVisor kept its TUN reader attached across reload")
+	}
+}
 
 func TestAppRouteAndroidTunAddress(t *testing.T) {
 	for _, mode := range []string{"fake-ip", "redir-host"} {

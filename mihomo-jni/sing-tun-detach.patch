@@ -1,0 +1,8 @@
+diff --git a/stack_gvisor_filter.go b/stack_gvisor_filter.go
+--- a/stack_gvisor_filter.go
++++ b/stack_gvisor_filter.go
+@@ -23,0 +24,4 @@ func (w *LinkEndpointFilter) Attach(dispatcher stack.NetworkDispatcher) {
++	if dispatcher == nil {
++		w.LinkEndpoint.Attach(nil)
++		return
++	}

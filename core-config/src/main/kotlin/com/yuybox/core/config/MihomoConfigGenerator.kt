@@ -21,6 +21,7 @@ import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.RuleValues
 import com.yuybox.core.model.ServiceMode
+import com.yuybox.core.model.TunStack
 import java.util.Base64
 
 /**
@@ -1394,11 +1395,16 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         if (settings.serviceMode == ServiceMode.VPN) {
             root["tun"] = LinkedHashMap<String, Any?>().apply {
                 put("enable", true)
-                put("stack", when (settings.tunStack.wire) {
-                    "system" -> "system"
-                    "gvisor" -> "gvisor"
-                    else -> "mixed"
-                })
+                // The Android host is excluded from this VPN. Keep the TCP handshake
+                // inside the TUN instead of routing a host listener's reply back into it.
+                val appTun = request.platform.isAndroid && appRulesEnabled
+                if (appTun && settings.tunStack != TunStack.GVISOR) {
+                    warn(
+                        "MIHOMO_APP_TUN_GVISOR", "settings.tunStack",
+                        "Mihomo 按应用规则使用 gVisor 在 VPN 内完成 TCP 握手，本次连接未使用所选的 ${settings.tunStack.wire} 栈",
+                    )
+                }
+                put("stack", if (appTun) TunStack.GVISOR.wire else settings.tunStack.wire)
                 put("auto-route", false)
                 put("auto-detect-interface", false)
                 put("mtu", settings.tunMtu)

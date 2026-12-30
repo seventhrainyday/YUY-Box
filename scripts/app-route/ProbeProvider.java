@@ -24,15 +24,18 @@ public final class ProbeProvider extends ContentProvider {
         Bundle result = new Bundle();
         result.putInt("uid", Process.myUid());
         String challenge = extras.getString("challenge");
+        String phase = "connect";
         try (Socket socket = new Socket()) {
             // The emulator's fixed alias for the runner's loopback. No public network involved.
             socket.connect(new InetSocketAddress("10.0.2.2", Integer.parseInt(argument)), 5000);
             socket.setSoTimeout(5000);
+            phase = "write";
             socket.getOutputStream().write((challenge + "\n").getBytes(StandardCharsets.US_ASCII));
+            phase = "read";
             BufferedReader response = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
             result.putString("reply", response.readLine());
         } catch (IOException blocked) {
-            result.putString("error", blocked.getClass().getSimpleName());
+            result.putString("error", phase + " " + blocked.getClass().getSimpleName());
         }
         return result;
     }

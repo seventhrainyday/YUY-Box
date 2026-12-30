@@ -201,6 +201,22 @@ rm -f "$BUILD_DIR/go.sum"
   go mod tidy
 ) || die "go mod tidy failed"
 
+# A nil dispatcher must reach the underlying gVisor endpoint on shutdown.
+# Otherwise its reader can consume packets from the next session on the same TUN.
+(
+  set -euo pipefail
+  cd "$BUILD_DIR"
+  module=github.com/metacubex/sing-tun
+  version="$(go list -m -f '{{.Version}} {{.Sum}}' "$module")"
+  [ "$version" = 'v0.4.2 h1:fwrQp3P536Pswu6gR1FJ+8GH55e+t2+B8LHIjwRtWbc=' ] || die "unexpected sing-tun module"
+  source_dir="$(go list -m -f '{{.Dir}}' "$module")"
+  tun_dir="$(mktemp -d "$WORK/sing-tun.XXXXXXXX")"
+  cp -R "$source_dir/." "$tun_dir/"
+  chmod -R u+w "$tun_dir"
+  git -C "$tun_dir" apply --unidiff-zero "$ROOT/mihomo-jni/sing-tun-detach.patch"
+  go mod edit -replace="$module=$tun_dir"
+)
+
 # Exercise the same patched cmfa dispatch before building any ABI. Only the
 # Android owner is substituted; the tests verify real TCP/UDP loopback I/O.
 (
