@@ -321,6 +321,7 @@ jobs:
         run: ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:lintDebug :app:lintRelease
 
       - name: Parse generated LAN DNS, Reality and WireGuard configs with pinned native kernels
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           parser_dir="$RUNNER_TEMP/config-parsers"
