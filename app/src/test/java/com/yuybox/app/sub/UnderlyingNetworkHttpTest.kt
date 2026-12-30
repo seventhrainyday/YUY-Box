@@ -28,9 +28,11 @@ class UnderlyingNetworkHttpTest {
             server.responder = { FakeHttpResponse(200, "physical network") }
             val factory = TrackingFactory()
             val lookedUp = mutableListOf<String>()
-            val client = SubscriptionHttpClients.direct(DirectNetworkSocketFactory { factory }, Dns { hostname ->
-                lookedUp += hostname
-                listOf(InetAddress.getByName("127.0.0.1"))
+            val client = SubscriptionHttpClients.direct(DirectNetworkSocketFactory { factory }, object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    lookedUp += hostname
+                    return listOf(InetAddress.getByName("127.0.0.1"))
+                }
             })
             client.newCall(Request.Builder().url("http://physical-only.invalid:" + server.port + "/data").build())
                 .execute().use { assertEquals("physical network", it.body?.string()) }
@@ -45,7 +47,9 @@ class UnderlyingNetworkHttpTest {
         FakeHttpServer().use { server ->
             val client = SubscriptionHttpClients.direct(DirectNetworkSocketFactory {
                 throw IOException("physical network gone")
-            }, Dns { listOf(InetAddress.getByName("127.0.0.1")) })
+            }, object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("127.0.0.1"))
+            })
             val failure = runCatching {
                 client.newCall(Request.Builder().url(server.baseUrl).build()).execute().close()
             }.exceptionOrNull()

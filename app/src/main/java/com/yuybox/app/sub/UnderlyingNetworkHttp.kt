@@ -29,11 +29,13 @@ internal class UnderlyingNetworkHttp(context: Context) {
             ?.first ?: throw IOException("直连更新不可用：没有非 VPN 底层网络（不会改走隧道）")
     }
 
-    val dns = Dns { hostname ->
-        try {
-            network().getAllByName(hostname).toList()
-        } catch (failure: IOException) {
-            throw UnknownHostException("Underlying network DNS unavailable").apply { initCause(failure) }
+    val dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            try {
+                return network().getAllByName(hostname).toList()
+            } catch (failure: IOException) {
+                throw UnknownHostException("Underlying network DNS unavailable").apply { initCause(failure) }
+            }
         }
     }
     val socketFactory: SocketFactory = DirectNetworkSocketFactory { network().socketFactory }
