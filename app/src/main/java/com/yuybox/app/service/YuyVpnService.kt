@@ -345,12 +345,6 @@ class YuyVpnService : VpnService(), EngineHost {
     private var pendingRestoreTtlToken: Long = 0L
 
     @Volatile
-    private var ownerFallbackLogAt: Long = 0L
-    private var ownerFallbackSuppressed: Int = 0
-    /** uid → packages 的短 TTL 缓存（避免每条连接都查 PackageManager；共享 UID 仍返回全部包名）。 */
-    private val uidPackagesCache = ConcurrentHashMap<Int, Pair<List<String>, Long>>()
-
-    @Volatile
     private var stopping = false
     /** 27：停止动作进行中（ACTION_STOP/stopEverything）：期间的 start/reload 必须返回明确拒绝结果并写终态。 */
     @Volatile
@@ -6744,56 +6738,34 @@ class YuyVpnService : VpnService(), EngineHost {
         destinationAddress: String,
         destinationPort: Int,
     ): SocketOwner? {
-        // Android 9 及以下没有 getConnectionOwnerUid：返回 null，由 sing-box 引擎走 libbox 自带实现。
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        var uid = runCatching {
-            connectivity.getConnectionOwnerUid(
-                ipProtocol,
-                InetSocketAddress(sourceAddress, sourcePort),
-                InetSocketAddress(destinationAddress, destinationPort),
+        if (ipProtocol != 6 && ipProtocol != 17 || sourcePort !in 1..65535 || destinationPort !in 1..65535) return null
+        // 只接收嗅探前的 IP 字面量。这里解析域名会改变原始对端，还可能递归触发 DNS 请求。
+        if (!isSocketAddressLiteral(sourceAddress) || !isSocketAddressLiteral(destinationAddress)) return null
+        val uid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Android 10+ 只允许当前 VPN 查询自身覆盖的连接。拒绝授权、归属未知都不能绕回 procfs。
+            runCatching {
+                connectivity.getConnectionOwnerUid(
+                    ipProtocol,
+                    InetSocketAddress(sourceAddress, sourcePort),
+                    InetSocketAddress(destinationAddress, destinationPort),
+                )
+            }.getOrNull()
+        } else {
+            com.yuybox.app.util.ProcFsSocketOwner.findUid(
+                ipProtocol, sourceAddress, sourcePort, destinationAddress, destinationPort,
             )
-        }.getOrDefault(android.os.Process.INVALID_UID)
-        if (uid == android.os.Process.INVALID_UID) {
-            // Android 10+ getConnectionOwnerUid 对部分 TCP/UDP（尤其 TUN 源地址/非连接 UDP）返回无效；
-            // best-effort procfs 回退，成功时把 package 返回给 sing-box 的 PACKAGE/UID 路由。
-            uid = com.yuybox.app.util.ProcFsSocketOwner.findUid(ipProtocol, sourceAddress, sourcePort, destinationAddress, destinationPort)
-                ?: android.os.Process.INVALID_UID
-            if (uid != android.os.Process.INVALID_UID) {
-                val now = System.currentTimeMillis()
-                synchronized(this) {
-                    if (now - ownerFallbackLogAt >= 5_000L) {
-                        val extra = if (ownerFallbackSuppressed > 0) " (suppressed=$ownerFallbackSuppressed)" else ""
-                        PersistentLog.append("DEBUG", "[owner] procfs fallback matched uid=$uid proto=$ipProtocol $sourceAddress:$sourcePort -> $destinationAddress:$destinationPort$extra")
-                        ownerFallbackLogAt = now
-                        ownerFallbackSuppressed = 0
-                    } else {
-                        ownerFallbackSuppressed++
-                    }
-                }
-            }
-        }
-        if (uid == android.os.Process.INVALID_UID) return null
-        val packages = packagesForUid(uid)
-        return SocketOwner(
-            userId = uid,
-            userName = packages.firstOrNull() ?: "",
-            processPath = "",
-            packages = packages,
-        )
+        } ?: return null
+        if (uid <= 0) return null
+        val packages = runCatching { packageManager.getPackagesForUid(uid)?.toList().orEmpty() }.getOrDefault(emptyList())
+        return AppRouteHost.owner(uid, packages, currentMeta.appRouteUids)
     }
 
-    /** uid → packages（TTL 缓存；缓存的是 uid 与包名的映射，不缓存连接归属）。 */
-    private fun packagesForUid(uid: Int): List<String> {
-        val now = SystemClock.elapsedRealtime()
-        uidPackagesCache[uid]?.let { (cached, at) ->
-            if (now >= at && now - at < UID_PACKAGES_CACHE_TTL_MS) return cached
+    private fun isSocketAddressLiteral(address: String): Boolean =
+        address.isNotEmpty() && if (':' in address) {
+            address.all { it in "0123456789abcdefABCDEF:." }
+        } else {
+            address.split('.').let { parts -> parts.size == 4 && parts.all { (it.toIntOrNull() ?: -1) in 0..255 } }
         }
-        val packages = runCatching { packageManager.getPackagesForUid(uid)?.toList().orEmpty() }
-            .getOrDefault(emptyList())
-        if (uidPackagesCache.size >= UID_PACKAGES_CACHE_MAX) uidPackagesCache.clear()
-        uidPackagesCache[uid] = packages to now
-        return packages
-    }
 
     override fun interfaces(): List<HostInterface> {
         val result = ArrayList<HostInterface>()
@@ -7224,8 +7196,6 @@ class YuyVpnService : VpnService(), EngineHost {
         private const val HEALTH_IDLE_POLL_MS = 5_000L
         private const val HEALTH_MAX_CANDIDATE_TESTS = 5
         private const val HEALTH_FAILURE_THRESHOLD = NodeHealthPolicy.DEFAULT_FAILURE_THRESHOLD
-        private const val UID_PACKAGES_CACHE_TTL_MS = 30_000L
-        private const val UID_PACKAGES_CACHE_MAX = 256
     }
 }
 

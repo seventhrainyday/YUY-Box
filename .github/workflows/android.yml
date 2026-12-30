@@ -109,7 +109,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: app/libs/libbox.aar
-          key: libbox-1.14.11-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh') }}
+          key: libbox-1.14.11-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh', 'scripts/libbox/**') }}
 
       - name: Build sing-box v1.14.11 libbox AAR
         if: steps.libbox-cache-i.outputs.cache-hit != 'true'
@@ -256,7 +256,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: app/libs/libbox.aar
-          key: libbox-1.14.11-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh') }}
+          key: libbox-1.14.11-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh', 'scripts/libbox/**') }}
 
       - name: Build sing-box v1.14.11 libbox AAR (single entry scripts/build-libbox.sh)
         if: steps.libbox-cache.outputs.cache-hit != 'true'

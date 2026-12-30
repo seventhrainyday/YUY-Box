@@ -1,7 +1,6 @@
 package com.yuybox.app.util
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -17,13 +16,36 @@ class ProcFsSocketOwnerTest {
     }
 
     @Test
-    fun positiveCacheEntryExpiresAfterFiveSeconds() {
-        // 只有命中（正缓存）进缓存；未命中不缓存，避免漏命中被放大。时钟回拨视为过期。
-        assertEquals(5_000L, ProcFsSocketOwner.CACHE_TTL_MS)
-        assertTrue(ProcFsSocketOwner.isCacheFresh(1_000L, 1_000L))
-        assertTrue(ProcFsSocketOwner.isCacheFresh(1_000L, 5_999L))
-        assertFalse(ProcFsSocketOwner.isCacheFresh(1_000L, 6_000L))
-        assertFalse(ProcFsSocketOwner.isCacheFresh(1_000L, 999L))
+    fun tcpNeedsAnActiveUniqueOwnerAndTheOriginalPeer() {
+        val entry = checkNotNull(ProcFsSocketOwner.parseProcNetLine(
+            "0: 0100007F:0050 0200007F:C350 02 0:0 00:0 0 10123 0 12345",
+        ))
+        fun owner(vararg rows: ProcFsSocketOwner.ProcEntry) = ProcFsSocketOwner.uniqueOwner(
+            6, byteArrayOf(127, 0, 0, 1), 80, byteArrayOf(127, 0, 0, 2), 50000, rows.toList(),
+        )
+        assertEquals(10123, owner(entry))
+        assertNull(owner(entry, entry.copy(uid = 10124)))
+        assertEquals(10124, owner(entry.copy(uid = 10124)))
+        assertNull(owner(entry.copy(remote = entry.remote.copy(port = 9000))))
+        assertNull(owner(entry.copy(remote = entry.local.copy(port = 50000))))
+        assertNull(owner(entry.copy(inode = "0")))
+        for (state in listOf(6, 10)) assertNull(owner(entry.copy(state = state)))
+    }
+
+    @Test
+    fun unconnectedUdpAcceptsOnlyUnambiguousBindings() {
+        val entry = checkNotNull(ProcFsSocketOwner.parseProcNetLine(
+            "0: 00000000:0050 00000000:0000 07 0:0 00:0 0 10123 0 12345",
+        ))
+        fun owner(vararg rows: ProcFsSocketOwner.ProcEntry) = ProcFsSocketOwner.uniqueOwner(
+            17, byteArrayOf(127, 0, 0, 1), 80, byteArrayOf(127, 0, 0, 2), 50000, rows.toList(),
+        )
+        assertEquals(10123, owner(entry))
+        assertNull(owner(entry, entry.copy(uid = 10124)))
+        assertNull(owner(entry.copy(uid = 0)))
+        assertNull(owner(entry.copy(local = entry.local.copy(port = 81))))
+        assertNull(owner(entry.copy(remote = entry.remote.copy(port = 53))))
+        assertEquals(16, ProcFsSocketOwner.normalizeAddress(ByteArray(16).apply { this[15] = 1 }).size)
     }
 
     @Test

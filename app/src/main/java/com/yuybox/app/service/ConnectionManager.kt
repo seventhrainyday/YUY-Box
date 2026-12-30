@@ -82,6 +82,7 @@ object ConnectionManager {
             val effectiveIpv6Mode: String? = null,
             /** Xray：出站为 direct 的 PACKAGE/UID 规则被自动翻译成的 VpnService disallowed 包名。 */
             val xrayDisallowedPackages: List<String> = emptyList(),
+            val appRouteUids: Map<String, Int> = emptyMap(),
         ) : BuildOutcome
 
         data class Failure(val errors: List<ConfigMessage>) : BuildOutcome
@@ -141,30 +142,6 @@ object ConnectionManager {
     }
 
     private fun activeDir(app: YuyBoxApp): File = File(app.filesDir, YuyVpnService.ACTIVE_DIR).apply { mkdirs() }
-
-    /**
-     * 包名 → uid 映射：只查询 PACKAGE 规则实际引用的包名（查询失败/未安装则缺省，
-     * 由 Mihomo 生成器退回 PROCESS-NAME 并显式 warning，不静默）。
-     */
-    private fun packageUidMap(app: Context, rules: List<RouteRule>): Map<String, Int> {
-        val packages = rules.asSequence()
-            .filter { it.enabled && it.type == RuleType.PACKAGE }
-            .flatMap { it.value.split(',', '\n', '\r').asSequence() }
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .toList()
-        if (packages.isEmpty()) return emptyMap()
-        val pm = app.packageManager
-        val map = LinkedHashMap<String, Int>()
-        for (pkg in packages) {
-            runCatching {
-                @Suppress("DEPRECATION")
-                pm.getPackageInfo(pkg, 0).applicationInfo?.uid?.let { map[pkg] = it }
-            }
-        }
-        return map
-    }
 
     fun neededRuleSetTags(settings: AppSettings, rules: List<RouteRule>): Set<String> {
         val tags = LinkedHashSet<String>()
@@ -304,7 +281,7 @@ object ConnectionManager {
             workingDir = app.filesDir.absolutePath,
             platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available,
                 lanDnsServers = lanDnsServers(app)),
-            packageUidMap = packageUidMap(app, rules),
+            packageUidMap = AppRouteHost.read(app, rules, effectiveSettings, excludeSelf = false).packageUids,
             geoDataAvailable = runCatching {
                 com.yuybox.app.system.GeoDataProvisioner.status(app.filesDir).state == com.yuybox.app.system.GeoDataState.READY
             }.getOrDefault(false),
@@ -399,6 +376,7 @@ object ConnectionManager {
                     configuredIpv6Mode = settings.ipv6Mode.name,
                     effectiveIpv6Mode = effectiveSettings.ipv6Mode.name,
                     xrayDisallowedPackages = xrayTranslation?.disallowedPackages.orEmpty(),
+                    appRouteUids = if (settings.routeMode == com.yuybox.core.model.RouteMode.RULE) request.packageUidMap else emptyMap(),
                 )
             }
         }
@@ -425,6 +403,7 @@ object ConnectionManager {
             configuredIpv6Mode = outcome.configuredIpv6Mode,
             effectiveIpv6Mode = outcome.effectiveIpv6Mode,
             xrayDisallowedPackages = outcome.xrayDisallowedPackages,
+            appRouteUids = outcome.appRouteUids,
         )
         PersistentLog.append(
             "INFO",

@@ -88,13 +88,13 @@ internal class EngineScopedHost(
         sourcePort: Int,
         destinationAddress: String,
         destinationPort: Int,
-    ): SocketOwner? = delegate.findConnectionOwner(
+    ): SocketOwner? = if (!isCurrent()) null else delegate.findConnectionOwner(
         ipProtocol,
         sourceAddress,
         sourcePort,
         destinationAddress,
         destinationPort,
-    )
+    )?.takeIf { isCurrent() }
 
     override fun interfaces(): List<HostInterface> = delegate.interfaces()
 

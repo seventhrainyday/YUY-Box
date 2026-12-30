@@ -14,8 +14,10 @@ data class ConfigPlatform(
     val ipv6Available: Boolean = true,
     /** 当前非 VPN 底层网络提供的 DNS；生成器只采纳私网地址用于 LAN 名称，绝不猜路由器地址。 */
     val lanDnsServers: List<String> = emptyList(),
-    /** Android Mihomo 必须具备真实 socket owner 查询桥接才可启用进程规则；当前宿主未接通。 */
+    /** 宿主必须明确提供 Android TUN 连接归属查询能力。 */
     val androidProcessLookupAvailable: Boolean = false,
+    /** 被本次 VPN 分应用策略或引擎自身排除策略挡在 TUN 外的目标 UID。 */
+    val excludedAppUids: Set<Int> = emptySet(),
 )
 
 data class ConfigRequest(
@@ -32,8 +34,7 @@ data class ConfigRequest(
     val platform: ConfigPlatform = ConfigPlatform(),
     /**
      * 包名 → Android uid 映射（仅 Android 宿主能提供；纯 JVM 测试可注入）。
-     * Mihomo 生成器优先把 PACKAGE 规则翻译成 UID（避免子进程名 `包名:xxx` 漏命中），
-     * 找不到映射时退回 PROCESS-NAME 并产生显式 warning（近似语义，不静默）。
+     * Android 下只接受当前用户已安装且反查唯一的包名。共享或未知 UID 必须显式处理。
      */
     val packageUidMap: Map<String, Int> = emptyMap(),
     /**

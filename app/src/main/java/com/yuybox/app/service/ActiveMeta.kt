@@ -44,6 +44,8 @@ data class ActiveMeta(
     val configHash: String = "",
     /** 25：active 发布代次（两阶段提交/新旧混搭校验）。0 表示旧版 meta。 */
     val generation: Long = 0L,
+    /** 当前用户的 PACKAGE 绑定，避免卸载后 UID 复用导致路由误命中。 */
+    val appRouteUids: Map<String, Int> = emptyMap(),
     /** Xray：出站为 direct 的 PACKAGE/UID 规则翻译出的 VpnService disallowed 包名（旧 meta 缺省为空）。 */
     val xrayDisallowedPackages: List<String> = emptyList(),
 ) {

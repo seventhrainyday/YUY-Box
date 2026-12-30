@@ -3,27 +3,14 @@ package com.yuybox.app.util
 import java.io.File
 import java.net.InetAddress
 
-/**
- * Android 10+ ConnectivityManager.getConnectionOwnerUid 失败时的 best-effort procfs 回退：
- * 直接读 /proc/net/{tcp,tcp6,udp,udp6}，按 4 元组匹配连接并取该行的 uid 列（第 8 列）。
- *
- * 1.0.16 起不再全量扫描 /proc/<pid>/fd 反查 inode（贵、常被 SELinux 拒绝、还会全局同步）；
- * /proc/net 表行内自带 uid，一次文件读取即可。失败返回 null，不抛异常。
- */
+/** Android 8/9 没有系统 owner API。跨连接缓存会在源端口被复用后把流量判给旧 UID。 */
 object ProcFsSocketOwner {
-    /** 同一连接命中结果的正缓存 TTL。未命中（null）不缓存，避免应用刚启动时漏命中被放大。 */
-    internal const val CACHE_TTL_MS = 5_000L
-    private const val MAX_CACHE_ENTRIES = 256
-    private const val STATE_LISTEN = 0x0A
-    private const val STATE_TIME_WAIT = 0x06
+    private val tcp = listOf(File("/proc/net/tcp"), File("/proc/net/tcp6"))
+    private val udp = listOf(File("/proc/net/udp"), File("/proc/net/udp6"))
 
-    private data class Cached(val uid: Int, val at: Long)
-    private val cache = LinkedHashMap<String, Cached>()
-    private val cacheLock = Any()
-
-    /** 正缓存 TTL 命中；时钟回拨视为失效，避免旧结果被无限复用。 */
-    internal fun isCacheFresh(cachedAt: Long, now: Long): Boolean =
-        now >= cachedAt && now - cachedAt < CACHE_TTL_MS
+    fun available(): Boolean = (tcp + udp).all { file ->
+        runCatching { file.bufferedReader().use { it.readLine()?.contains("local_address") == true } }.getOrDefault(false)
+    }
 
     internal data class ProcAddr(val address: ByteArray, val port: Int)
 
@@ -37,56 +24,46 @@ object ProcFsSocketOwner {
     )
 
     fun findUid(protocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int): Int? {
-        val key = "$protocol|$sourceAddress:$sourcePort|$destinationAddress:$destinationPort"
-        val now = System.currentTimeMillis()
-        synchronized(cacheLock) {
-            cache[key]?.let { if (isCacheFresh(it.at, now)) return it.uid }
-        }
-        val uid = scan(protocol, sourceAddress, sourcePort, destinationAddress, destinationPort) ?: return null
-        synchronized(cacheLock) {
-            if (cache.size >= MAX_CACHE_ENTRIES) {
-                val oldest = cache.entries.minByOrNull { it.value.at }?.key
-                if (oldest != null) cache.remove(oldest)
-            }
-            cache[key] = Cached(uid, now)
-        }
-        return uid
-    }
-
-    private fun scan(protocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int): Int? {
-        val source = normalizeAddress(runCatching { InetAddress.getByName(sourceAddress).address }.getOrNull() ?: return null)
-        val isV6 = source.size == 16
         val files = when (protocol) {
-            6 -> if (isV6) listOf("/proc/net/tcp6", "/proc/net/tcp") else listOf("/proc/net/tcp", "/proc/net/tcp6")
-            17 -> if (isV6) listOf("/proc/net/udp6", "/proc/net/udp") else listOf("/proc/net/udp", "/proc/net/udp6")
+            6 -> tcp
+            17 -> udp
             else -> return null
         }
-        val dest = runCatching { InetAddress.getByName(destinationAddress).address }
-            .getOrNull()?.let { normalizeAddress(it) }
-        for (path in files) {
-            val uid = findUidInFile(File(path), source, sourcePort, dest, destinationPort) ?: continue
-            return uid
-        }
-        return null
+        return runCatching {
+            val source = InetAddress.getByName(sourceAddress).address
+            val dest = InetAddress.getByName(destinationAddress).address
+            // 两张表都读成功才能排除 IPv4-mapped IPv6 上同端口的另一应用。
+            val matches = files.flatMap { file ->
+                file.useLines { lines ->
+                    lines.drop(1).mapNotNull(::parseProcNetLine).filter { it.local.port == sourcePort }.toList()
+                }
+            }
+            uniqueOwner(protocol, source, sourcePort, dest, destinationPort, matches)
+        }.getOrNull()
     }
 
-    private fun findUidInFile(file: File, source: ByteArray, sourcePort: Int, dest: ByteArray?, destPort: Int): Int? {
-        if (!file.isFile) return null
-        val lines = runCatching { file.readLines() }.getOrNull() ?: return null
-        for (line in lines.drop(1)) {
-            val entry = parseProcNetLine(line) ?: continue
-            // 连接状态过滤：LISTEN / TIME_WAIT 不是当前活跃连接，不能拿去归属。
-            if (entry.state == STATE_LISTEN || entry.state == STATE_TIME_WAIT) continue
-            val local = normalizeAddress(entry.local.address)
-            if (!local.contentEquals(source) || entry.local.port != sourcePort) continue
-            val remote = normalizeAddress(entry.remote.address)
-            if (dest != null) {
-                if (entry.remote.port != 0 && entry.remote.port != destPort) continue
-                if (entry.remote.port != 0 && dest.isNotEmpty() && !remote.contentEquals(dest)) continue
+    /** 已连接 socket 必须匹配对端，未连接 UDP 可绑定通配地址。歧义或过期条目不能用于路由。 */
+    internal fun uniqueOwner(
+        protocol: Int, source: ByteArray, sourcePort: Int, dest: ByteArray, destinationPort: Int,
+        entries: List<ProcEntry>,
+    ): Int? {
+        val local = normalizeAddress(source)
+        val remote = normalizeAddress(dest)
+        val uids = mutableSetOf<Int>()
+        for (entry in entries) {
+            if (entry.local.port != sourcePort || entry.inode == "0") continue
+            val isUdp = protocol == 17
+            if (!isUdp && (protocol != 6 || entry.state !in 1..3)) continue
+            val localAddress = normalizeAddress(entry.local.address)
+            if (!localAddress.contentEquals(local) && !(isUdp && localAddress.all { it == 0.toByte() })) continue
+            if (isUdp && entry.remote.port == 0) {
+                if (entry.remote.address.any { it != 0.toByte() }) continue
+            } else if (entry.remote.port != destinationPort || !normalizeAddress(entry.remote.address).contentEquals(remote)) {
+                continue
             }
-            if (entry.uid >= 0) return entry.uid
+            uids += entry.uid
         }
-        return null
+        return uids.singleOrNull()?.takeIf { it > 0 }
     }
 
     /** 解析一行 /proc/net/{tcp,tcp6,udp,udp6}：local、remote、state、uid 列（下标 7）、inode。 */
@@ -133,7 +110,7 @@ object ProcFsSocketOwner {
         if (!firstTenZero) return bytes
         val b10 = bytes[10].toInt() and 0xFF
         val b11 = bytes[11].toInt() and 0xFF
-        if ((b10 == 0xFF && b11 == 0xFF) || (b10 == 0 && b11 == 0)) {
+        if (b10 == 0xFF && b11 == 0xFF) {
             return byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
         }
         return bytes
