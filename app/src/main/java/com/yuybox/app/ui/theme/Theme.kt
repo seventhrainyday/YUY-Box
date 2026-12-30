@@ -138,12 +138,14 @@ internal fun YuyBoxTheme(
     opacity: Int = DEFAULT_GLASS_OPACITY,
     content: @Composable () -> Unit,
 ) {
+    val context = LocalContext.current
+    val schedule = remember(context) { ScheduleState(context) }
     val dark = when (settings.themeMode) {
+        ThemeMode.SCHEDULED -> schedule.isDark()
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
-    val context = LocalContext.current
     val colors = remember(dark, palette, settings.dynamicColor, context) {
         if (palette != null) {
             presetColorScheme(palette, dark)
@@ -155,7 +157,7 @@ internal fun YuyBoxTheme(
     }
     val language = remember(settings.language) { resolveLanguage(settings.language) }
     val glass = remember(dark, opacity) { GlassTokens(opacity, dark) }
-    CompositionLocalProvider(LocalAppLanguage provides language, LocalGlass provides glass, LocalContentColor provides colors.onBackground) {
+    CompositionLocalProvider(LocalSchedule provides schedule, LocalAppLanguage provides language, LocalGlass provides glass, LocalContentColor provides colors.onBackground) {
         MaterialTheme(colorScheme = colors, shapes = YuyShapes, typography = YuyTypography, content = content)
     }
 }

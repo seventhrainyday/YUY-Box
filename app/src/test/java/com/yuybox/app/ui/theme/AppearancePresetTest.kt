@@ -45,7 +45,10 @@ class AppearancePresetTest {
     @Test
     fun explicitDynamicChoiceSurvivesRestartAndWhiteDarkSelectionsChooseTheirModes() {
         assertNull(AppearancePalette.fromStoredPreference("dynamic"))
-        for (mode in ThemeMode.entries) {
+        for (preset in AppearancePalette.entries) {
+            assertEquals(ThemeMode.SCHEDULED, preset.themeModeOnSelect(ThemeMode.SCHEDULED))
+        }
+        for (mode in ThemeMode.entries - ThemeMode.SCHEDULED) {
             assertEquals(ThemeMode.LIGHT, AppearancePalette.PURE_WHITE.themeModeOnSelect(mode))
             assertEquals(ThemeMode.DARK, AppearancePalette.DARK_GLASS.themeModeOnSelect(mode))
             assertEquals(mode, AppearancePalette.MINT.themeModeOnSelect(mode))

@@ -18,7 +18,7 @@ internal enum class AppearancePalette(val wire: String, val zh: String, val en: 
     SAKURA("sakura", "樱花粉", "Sakura");
 
     /** Selecting white/dark chooses its matching mode; the mode picker can still follow the system. */
-    fun themeModeOnSelect(current: ThemeMode): ThemeMode = when (this) {
+    fun themeModeOnSelect(current: ThemeMode): ThemeMode = if (current == ThemeMode.SCHEDULED) current else when (this) {
         PURE_WHITE -> ThemeMode.LIGHT
         DARK_GLASS -> ThemeMode.DARK
         else -> current

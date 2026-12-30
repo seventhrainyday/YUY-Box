@@ -298,7 +298,7 @@ data class DnsSettings(
 )
 
 @Serializable
-enum class ThemeMode { SYSTEM, LIGHT, DARK }
+enum class ThemeMode { SYSTEM, LIGHT, DARK, SCHEDULED }
 
 @Serializable
 enum class LogLevel(val wire: String) {

@@ -151,10 +151,15 @@ private fun AppearanceSettingsCard(
             }
             if (ui.settings.themeMode != ThemeMode.SYSTEM) {
                 Row(Modifier.fillMaxWidth().padding(top = 1.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(ThemeMode.LIGHT to tr("浅色", "Light"), ThemeMode.DARK to tr("深色", "Dark")).forEach { (mode, label) ->
+                    listOf(
+                        ThemeMode.LIGHT to tr("浅色", "Light"),
+                        ThemeMode.DARK to tr("深色", "Dark"),
+                        ThemeMode.SCHEDULED to tr("定时", "Schedule"),
+                    ).forEach { (mode, label) ->
                         FilterChip(selected = ui.settings.themeMode == mode, onClick = { viewModel.updateSettings { it.copy(themeMode = mode) } }, label = { Text(label) })
                     }
                 }
+                if (ui.settings.themeMode == ThemeMode.SCHEDULED) ThemeScheduleControls()
             }
         }
         YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp), onClick = if (appearance.changingPhoto) null else onChoosePhoto) {
