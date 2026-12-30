@@ -87,3 +87,19 @@ index b1b4add..0d800b5 100644
 +					AppRouteResult(metadata, rule, "")
 +					return nil, nil, errors.New("app rule outbound does not support UDP")
 +				}
+diff --git a/listener/listener.go b/listener/listener.go
+index 2e25c8b..645c0d1 100644
+--- a/listener/listener.go
++++ b/listener/listener.go
+@@ -496,0 +497,9 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
++var androidTunError error
++
++// AndroidTunError preserves the cause for the JNI caller before teardown resets the listener.
++func AndroidTunError() error {
++	tunMux.Lock()
++	defer tunMux.Unlock()
++	return androidTunError
++}
++
+@@ -507,0 +517 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
++		androidTunError = err

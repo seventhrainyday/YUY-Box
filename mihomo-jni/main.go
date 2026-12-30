@@ -72,6 +72,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -267,6 +268,10 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	for _, option := range options {
 		option(cfg)
 	}
+	if err := configureAndroidTun(&cfg.General.Tun, tunRequested, tunFD); err != nil {
+		closeDupOnFailure()
+		return withTeardownError(err, teardownLocked())
+	}
 	session, err := makeRouteSession(cfg, tunRequested && tunFD > 0, epoch)
 	if err != nil {
 		closeDupOnFailure()
@@ -276,9 +281,13 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	hub.ApplyConfig(cfg)
 
 	if tunRequested {
-		if got := listener.GetTunConf(); !got.Enable {
+		if got := listener.GetTunConf(); !got.Enable || got.FileDescriptor != tunFD {
+			cause := listener.AndroidTunError()
+			if cause == nil {
+				cause = errors.New("active listener does not own the requested Android TUN")
+			}
 			return withTeardownError(
-				errors.New("mihomo TUN listener failed to start (check tun.file-descriptor / tun config)"),
+				fmt.Errorf("mihomo TUN listener failed to start: %w", cause),
 				teardownLocked(),
 			)
 		}
@@ -298,6 +307,19 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	// Parse is only logged by mihomo), and surface any failure to Kotlin.
 	if err := waitConfiguredProxyPortsListening(patched, listenerCloseTimeout); err != nil {
 		return withTeardownError(err, teardownLocked())
+	}
+	return nil
+}
+
+// v1.19.0 parseTun derives Inet4Address from the DNS fake-IP pool, even
+// with an existing descriptor. The mixed/system TCP forwarder binds this
+// address. It must match the interface created by MihomoSession.buildTunRequest.
+func configureAndroidTun(tun *LC.Tun, requested bool, fd int) error {
+	if requested != tun.Enable || requested != (fd > 0) || tun.FileDescriptor != fd {
+		return errors.New("mihomo: Android TUN configuration and descriptor disagree")
+	}
+	if requested {
+		tun.Inet4Address = []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")}
 	}
 	return nil
 }

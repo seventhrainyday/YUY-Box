@@ -13,9 +13,57 @@ import (
 
 	"github.com/metacubex/mihomo/config"
 	M "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/listener"
+	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/tunnel"
 )
+
+func TestAppRouteAndroidTunAddress(t *testing.T) {
+	for _, mode := range []string{"fake-ip", "redir-host"} {
+		for _, stack := range []string{"mixed", "system", "gvisor"} {
+			raw := fmt.Sprintf("dns: {enable: true, nameserver: [127.0.0.1], enhanced-mode: %s, fake-ip-range: 198.18.0.0/15}\n"+
+				"tun: {enable: true, stack: %s, auto-route: false, auto-detect-interface: false, file-descriptor: 0}\n", mode, stack)
+			patched, requested, err := prepareConfig([]byte(raw), 77)
+			if err != nil || !requested {
+				t.Fatalf("TUN not requested: %v", err)
+			}
+			cfg, err := config.Parse(patched)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tun := &cfg.General.Tun
+			pool := tunnel.FakeIPRange()
+			if len(tun.Inet4Address) != 1 || !pool.Contains(tun.Inet4Address[0].Addr()) {
+				t.Fatalf("expected pinned parser to use the fake-IP pool, got %v", tun.Inet4Address)
+			}
+			if err := configureAndroidTun(tun, true, 77); err != nil {
+				t.Fatal(err)
+			}
+			if len(tun.Inet4Address) != 1 || tun.Inet4Address[0].String() != "172.19.0.1/30" || tunnel.FakeIPRange() != pool || tun.FileDescriptor != 77 {
+				t.Fatalf("%s %s: wrong TUN address, fd or fake-IP range", mode, stack)
+			}
+			if configureAndroidTun(tun, true, 0) == nil || configureAndroidTun(tun, true, 78) == nil || configureAndroidTun(tun, false, 77) == nil {
+				t.Fatal("accepted mismatched TUN")
+			}
+		}
+	}
+	var disabled LC.Tun
+	if err := configureAndroidTun(&disabled, false, 0); err != nil || len(disabled.Inet4Address) != 0 {
+		t.Fatal("changed proxy-only TUN")
+	}
+}
+
+func TestAppRouteAndroidTunStartError(t *testing.T) {
+	listener.ReCreateTun(LC.Tun{Enable: true, DNSHijack: []string{"invalid"}}, tunnel.Tunnel)
+	if listener.AndroidTunError() == nil || listener.GetTunConf().Enable {
+		t.Fatal("TUN startup failure was hidden")
+	}
+	listener.ReCreateTun(LC.Tun{}, tunnel.Tunnel)
+	if listener.AndroidTunError() != nil {
+		t.Fatal("stale listener error survived teardown")
+	}
+}
 
 // Exercise actual CMFA TUN dispatch and outbound I/O. Only Android's owner
 // lookup is injected. Distinct loopback listeners return distinct markers, so
