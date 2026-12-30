@@ -125,6 +125,62 @@ class RoutingDiagnosticsTest {
         }
     }
 
+    @Test fun packageAndVerifiedUidAreTheSameAndroidConditionInEitherOrder() {
+        val uid = RouteRule("uid", RuleType.UID, "10123", outbound = OutboundRefs.BLOCK)
+        for ((first, second) in listOf(app to uid, uid to app)) {
+            val later = second.copy(sortOrder = 1)
+            val test = diagnostics(first, later)
+            test.simulate("example.org", app.value).expect(first.outbound, 1)
+            val duplicate = diagnostics(first, later.copy(outbound = first.outbound))
+            for (engine in KernelEngine.entries) {
+                val hidden = test.inspect(engine).single()
+                assertEquals("SHADOWED", hidden.code)
+                assertTrue(hidden.failed)
+                assertEquals(2, hidden.number)
+                assertEquals(later, hidden.rule)
+                assertFalse(hidden.reason.contains(app.value) || hidden.reason.contains(uid.value))
+                val repeat = duplicate.inspect(engine).single()
+                assertEquals("DUPLICATE", repeat.code)
+                assertFalse(repeat.failed)
+            }
+        }
+    }
+
+    @Test fun packageShadowRequiresAllCurrentBindingsToBeCovered() {
+        val other = app.copy(id = "other", value = "com.example.other", sortOrder = 1)
+        val both = RouteRule("uids", RuleType.UID, "10123, 10124", outbound = OutboundRefs.BLOCK, sortOrder = 2)
+        val request = base.copy(rules = listOf(app, other, both), packageUidMap = base.packageUidMap + (other.value to 10124))
+        val covered = RoutingDiagnostics(request, noGeo)
+        val partial = RoutingDiagnostics(request.copy(rules = listOf(app, other.copy(enabled = false), both)), noGeo)
+        val changed = RoutingDiagnostics(request.copy(packageUidMap = request.packageUidMap + (other.value to 10125)), noGeo)
+        val missing = RoutingDiagnostics(request.copy(packageUidMap = base.packageUidMap), noGeo)
+        for (engine in KernelEngine.entries) {
+            assertEquals("SHADOWED", covered.inspect(engine).single().code)
+            assertTrue(partial.inspect(engine).isEmpty())
+            assertTrue(changed.inspect(engine).isEmpty())
+            val issues = missing.inspect(engine)
+            assertTrue(issues.any { it.code == "APP" && it.failed })
+            assertFalse(issues.any { it.code == "SHADOWED" })
+        }
+    }
+
+    @Test fun crossTypeCoverageRequiresAnUnambiguousAndroidOwnerAndRespectsInversion() {
+        val uid = RouteRule("uid", RuleType.UID, "10123", outbound = OutboundRefs.BLOCK, sortOrder = 1)
+        val request = base.copy(rules = listOf(app, uid))
+        val ambiguous = RoutingDiagnostics(request.copy(packageUidMap = base.packageUidMap + ("com.example.shared" to 10123)), noGeo)
+        val unsupported = RoutingDiagnostics(request.copy(platform = base.platform.copy(androidProcessLookupAvailable = false)), noGeo)
+        for (engine in KernelEngine.entries) {
+            assertFalse(ambiguous.inspect(engine).any { it.code == "SHADOWED" })
+            assertFalse(unsupported.inspect(engine).any { it.code == "SHADOWED" })
+        }
+        val complement = diagnostics(app.copy(invert = true), uid, video.copy(sortOrder = 2))
+        for (engine in listOf(KernelEngine.SING_BOX, KernelEngine.MIHOMO)) {
+            val issue = complement.inspect(engine).single()
+            assertEquals(3, issue.number)
+            assertEquals("SHADOWED", issue.code)
+        }
+    }
+
     @Test fun cidrsAndLanBypassFollowGuardsAndUserRules() {
         val rule = RouteRule("lan", RuleType.IP_CIDR, "10.12.0.0/16,2001:db8::/32", outbound = OutboundRefs.BLOCK)
         val test = diagnostics(rule)
@@ -188,6 +244,44 @@ class RoutingDiagnosticsTest {
         proxyOnly.simulateProbe("example.org").expect(OutboundRefs.BLOCK, 1)
         RoutingDiagnostics(base.copy(settings = base.settings.copy(localMixedEnabled = false)), noGeo)
             .simulateProbe("example.org").expect(null)
+    }
+
+    @Test fun xrayUnreachableRulesReferToEditorRowsWithoutBlockingOtherMatches() {
+        val protocol = RouteRule("private-protocol", RuleType.PROTOCOL, "tls", name = "private-label", outbound = OutboundRefs.BLOCK)
+        val mixed = RouteRule("private-inbound", RuleType.INBOUND, "mixed-in", outbound = OutboundRefs.BLOCK, sortOrder = 1)
+        val fallback = RouteRule("fallback", RuleType.DOMAIN, "example.org", outbound = OutboundRefs.DIRECT, sortOrder = 2)
+        val settings = base.settings.copy(localMixedEnabled = false, sniffEnabled = false)
+        val request = base.copy(settings = settings, rules = listOf(mixed, fallback, app.copy(enabled = false, sortOrder = -1), protocol))
+        val test = RoutingDiagnostics(request, noGeo)
+        val issues = test.inspect(KernelEngine.XRAY)
+        assertEquals(listOf(protocol, mixed), issues.map { it.rule })
+        assertEquals(listOf(2, 3), issues.map { it.number })
+        assertTrue(issues.all { it.failed && it.code == "CONFIG" && "private" !in it.reason })
+        assertTrue(test.inspect(KernelEngine.SING_BOX).isEmpty())
+        val hit = test.simulate("example.org").single { it.engine == KernelEngine.XRAY }
+        assertEquals(4, hit.number)
+        assertEquals(OutboundRefs.DIRECT, hit.outbound)
+
+        // FakeIP enables Xray sniffing even when the explicit sniff switch is off.
+        val restored = RoutingDiagnostics(request.copy(settings = settings.copy(
+            localMixedEnabled = true, dns = settings.dns.copy(fakeIp = true),
+        )), noGeo)
+        assertTrue(restored.inspect(KernelEngine.XRAY).isEmpty())
+        assertEquals(protocol, restored.simulateProbe("example.org").single { it.engine == KernelEngine.XRAY }.rule)
+    }
+
+    @Test fun xrayMissingOneOfSeveralInboundsWarnsAndPreservesTheAvailableCondition() {
+        val inbound = RouteRule("in", RuleType.INBOUND, "mixed-in,tun-in", outbound = OutboundRefs.DIRECT)
+        val request = base.copy(rules = listOf(inbound), settings = base.settings.copy(localMixedEnabled = false))
+        val test = RoutingDiagnostics(request, noGeo)
+        val issue = test.inspect(KernelEngine.XRAY).single()
+        assertFalse(issue.failed)
+        assertEquals(inbound, issue.rule)
+        assertEquals(1, issue.number)
+        test.simulate("example.org").expect(OutboundRefs.DIRECT, 1)
+        val both = RoutingDiagnostics(request.copy(settings = base.settings), noGeo)
+        assertTrue(both.inspect(KernelEngine.XRAY).isEmpty())
+        both.simulateProbe("example.org").expect(OutboundRefs.DIRECT, 1)
     }
 
     @Test fun mihomoUsesCaseInsensitiveRegexButXrayAndSingBoxPreservePattern() {

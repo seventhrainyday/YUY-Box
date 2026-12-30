@@ -48,10 +48,31 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
     private val compiled = KernelEngine.entries.associateWith { lazy { compile(it) } }
 
     private data class Plan(
-        val issues: List<RoutingIssue>,
+        val errors: List<RoutingIssue>,
         val default: String? = null,
         val tags: Map<String, String> = emptyMap(),
+        // A generated config remains usable even if a particular rule cannot match.
+        val ruleIssues: List<RoutingIssue> = emptyList(),
     )
+
+    private fun sourceRule(message: ConfigMessage): RouteRule? =
+        message.path.takeIf { it.startsWith("rules[") }?.substringAfter('[')?.substringBefore(']')
+            ?.toIntOrNull()?.let(active::getOrNull)
+
+    private fun xrayRuleIssue(message: ConfigMessage): RoutingIssue {
+        val row = sourceRule(message)
+        // XRAY_RULE_NEVER_MATCH also covers an OR-list with just one missing inbound.
+        val partial = row?.type == RuleType.INBOUND && values.getValue(row.id).any {
+            (it == "tun-in" && settings.serviceMode == ServiceMode.VPN) || (it == "mixed-in" && settings.localMixedEnabled)
+        }
+        val reason = when {
+            partial -> "Xray 仅启用了部分指定入站，请检查 VPN 模式和本地入站设置"
+            row?.type == RuleType.INBOUND -> "Xray 未启用指定入站，此规则无法命中，请检查 VPN 模式和本地入站设置"
+            row?.type == RuleType.PROTOCOL -> "Xray 没有启用嗅探的入站，协议规则无法命中，请检查嗅探设置"
+            else -> "Xray 有无法命中的条件，请检查规则和入站设置"
+        }
+        return RoutingIssue(row?.let { numbers[it.id] }, row, "CONFIG", reason, failed = !partial && row != null)
+    }
 
     private fun compile(engine: KernelEngine): Plan {
         val unreadable = request.rules.firstOrNull { it.unreadable }
@@ -61,8 +82,7 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
         val result = EngineConfigs.generate(request.copy(rules = active), engine)
         if (result is EngineConfigResult.Failure) {
             val issues = result.errors.map { error ->
-                val row = error.path.takeIf { it.startsWith("rules[") }?.substringAfter('[')?.substringBefore(']')
-                    ?.toIntOrNull()?.let(active::getOrNull)
+                val row = sourceRule(error)
                 val code = when {
                     "RULESET" in error.code || "GEODATA" in error.code -> "GEO"
                     "PACKAGE" in error.code || "APP_RULE" in error.code || "PROCESS_LOOKUP" in error.code -> "APP"
@@ -99,7 +119,8 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
         val group = request.profiles.firstOrNull { it.id == selected }?.groupId ?: selected
         val default = group?.let(OutboundRefs::group)?.takeIf { tags[it] == result.finalTag }
             ?: tags.entries.singleOrNull { it.value == result.finalTag }?.key
-        return Plan(emptyList(), default, tags)
+        val ruleIssues = result.warnings.filter { it.code == "XRAY_RULE_NEVER_MATCH" }.map(::xrayRuleIssue)
+        return Plan(emptyList(), default, tags, ruleIssues)
     }
 
     /** Domain-only input supplies no DNS answer. App-only input must not guess past earlier target rules. */
@@ -144,7 +165,7 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
     private fun simulate(engine: KernelEngine, flow: Flow): RoutingMatch {
         val plan = compiled.getValue(engine).value
         fun unknown(reason: String) = RoutingMatch(engine, null, null, null, null, reason)
-        plan.issues.firstOrNull()?.let { return unknown(it.reason) }
+        plan.errors.firstOrNull()?.let { return unknown(it.reason) }
         fun hit(ref: String, reason: String, rule: RouteRule? = null, category: RoutingCategory? = null): RoutingMatch {
             val resolved = if (ref == OutboundRefs.PROXY) plan.default else ref
             if (resolved == null || resolved !in plan.tags) return unknown("没有可确认的出站")
@@ -250,33 +271,52 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
     }
 
     fun inspect(engine: KernelEngine): List<RoutingIssue> = buildList {
-        addAll(compiled.getValue(engine).value.issues)
+        val plan = compiled.getValue(engine).value
+        addAll(plan.errors)
+        addAll(plan.ruleIssues)
         if (active.isEmpty()) return@buildList
         if (settings.routeMode != RouteMode.RULE || settings.serviceMode != ServiceMode.VPN) {
             add(RoutingIssue(null, null, "CONFIG", "当前路由模式或入站不经过用户规则", false))
             return@buildList
         }
+        val unreachable = plan.ruleIssues.filter { it.failed }.mapNotNullTo(hashSetOf()) { it.rule?.id }
         val earlier = EarlierMatches(settings, engine)
         val seen = mutableMapOf<Triple<RuleType, Boolean, Set<String>>, RouteRule>()
         val covered = mutableMapOf<RuleType, MutableSet<String>>(
             RuleType.DOMAIN_SUFFIX to DnsServerRules.LAN_DOMAIN_SUFFIXES.toMutableSet(),
         )
+        // Android supplies only reverse-verified, unique package bindings. Compare these as UIDs
+        // for coverage, but keep the original editor rule in every reported issue.
+        val owners = request.packageUidMap.takeIf {
+            request.platform.isAndroid && request.platform.androidProcessLookupAvailable && request.platform.tunAvailable
+        }.orEmpty()
+        val counts = owners.values.groupingBy { it }.eachCount()
         for (rule in active) {
-            val tokens = values.getValue(rule.id).map { canonical(rule.type, it, engine) }.toSet()
+            if (rule.id in unreachable) continue
+            val raw = values.getValue(rule.id)
+            val uids = if (rule.type == RuleType.PACKAGE) raw.mapNotNull { name ->
+                owners[name]?.takeIf { it > 0 && counts[it] == 1 && it !in request.platform.excludedAppUids }
+            } else emptyList()
+            val condition = if (uids.isNotEmpty() && uids.size == raw.size) {
+                rule.copy(type = RuleType.UID, value = uids.joinToString(","))
+            } else rule
+            val type = condition.type
+            val tokens = if (condition === rule) raw.map { canonical(type, it, engine) }.toSet()
+                else uids.map { it.toString() }.toSet()
             if (tokens.isEmpty() || (rule.invert && engine == KernelEngine.XRAY)) continue
-            val same = seen.putIfAbsent(Triple(rule.type, rule.invert, tokens), rule)
+            val same = seen.putIfAbsent(Triple(type, rule.invert, tokens), rule)
             val number = numbers[rule.id]
             if (same != null && same.outbound.trim() == rule.outbound.trim()) {
                 add(RoutingIssue(number, rule, "DUPLICATE", "与第 ${numbers[same.id]} 条的条件和出站重复", false))
-            } else if (same != null || (!rule.invert && (earlier.covers(rule.type, tokens.toList()) ||
-                    tokens.all { coveredBy(covered, rule.type, it) }))) {
+            } else if (same != null || (!rule.invert && (earlier.covers(type, tokens.toList()) ||
+                    tokens.all { coveredBy(covered, type, it) }))) {
                 add(RoutingIssue(number, rule, "SHADOWED", "匹配范围已被前序规则或内置保护完全覆盖", true))
             } else if (!rule.invert && (rule.type == RuleType.GEOSITE || rule.type == RuleType.GEOIP) &&
                 tokens.any { it in covered[rule.type].orEmpty() }) {
                 add(RoutingIssue(number, rule, "DUPLICATE", "部分 Geo 标签与前序规则重复，其余标签仍可命中", false))
             }
-            earlier.add(rule, tokens.toList())
-            if (!rule.invert) covered.getOrPut(rule.type) { mutableSetOf() }.addAll(tokens)
+            earlier.add(condition, tokens.toList())
+            if (!rule.invert) covered.getOrPut(type) { mutableSetOf() }.addAll(tokens)
         }
     }
 
