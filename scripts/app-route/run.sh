@@ -15,6 +15,11 @@ platform=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
 mkdir "$work/classes"
 javac --release 8 -cp "$platform" -d "$work/classes" scripts/app-route/ProbeProvider.java
 "$sdk/d8" --lib "$platform" --min-api 26 --output "$work" "$work/classes/com/yuybox/probe/ProbeProvider.class"
+# The probes are independent APKs. AGP need not create ~/.android/debug.keystore.
+export PROBE_STORE_PASS
+PROBE_STORE_PASS=$(openssl rand -hex 24)
+keytool -genkeypair -keystore "$work/probes.p12" -storetype PKCS12 -storepass:env PROBE_STORE_PASS \
+    -alias probe -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=YUY Emulator Probe' -noprompt
 for suffix in selected control; do
     probe="com.yuybox.probe.$suffix"
     cat > "$work/AndroidManifest.xml" <<MANIFEST
@@ -28,9 +33,11 @@ for suffix in selected control; do
 MANIFEST
     "$sdk/aapt2" link -I "$platform" --manifest "$work/AndroidManifest.xml" -o "$work/$suffix.apk"
     (cd "$work" && zip -q "$suffix.apk" classes.dex)
-    "$sdk/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android "$work/$suffix.apk"
+    "$sdk/apksigner" sign --ks "$work/probes.p12" --ks-pass env:PROBE_STORE_PASS "$work/$suffix.apk"
+    "$sdk/apksigner" verify "$work/$suffix.apk"
     adb install -t -r "$work/$suffix.apk"
 done
+unset PROBE_STORE_PASS
 # AGP versions differ on whether they retain the test runner APK.
 test_apk=$(find app/build/outputs/apk/androidTest/debug -name '*.apk' -print -quit)
 adb install -t -r "$test_apk"
