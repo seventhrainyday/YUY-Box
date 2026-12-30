@@ -1,0 +1,119 @@
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+
+spec = importlib.util.spec_from_file_location('ci_evidence', Path(__file__).with_name('verify-ci-evidence.py'))
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+SHA = 'a' * 40
+
+
+class CiEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        counts = dict(tests=1, passed=1, failures=0, errors=0, skipped=0)
+        for kind, suffix, roots in (
+                ('unit', '', module.UNIT_ROOTS),
+                ('instrumented', '-api26', ('app/build/outputs/androidTest-results/connected',)),
+                ('instrumented', '-api34', ('app/build/outputs/androidTest-results/connected',))):
+            folder = self.root / f'{kind}-evidence-{SHA}{suffix}'
+            for root in roots:
+                path = folder / root / 'TEST-sample.xml'
+                path.parent.mkdir(parents=True)
+                path.write_text('<testsuite><testcase name="ok"/></testsuite>')
+            report = dict(commit=SHA, modules={root: counts for root in roots},
+                          totals={key: value * len(roots) for key, value in counts.items()})
+            (folder / f'{kind}-results.json').write_text(json.dumps(report))
+            if suffix:
+                (folder / 'instrumented-device.txt').write_text(f'api={suffix[4:]}\nabi=x86_64\n')
+                images = folder / 'appearance-screenshots'
+                images.mkdir()
+                names = [f'scene-{i}.png' for i in range(12)]
+                (images / 'manifest.txt').write_text('\n'.join(names) + '\n')
+                (images / 'commit.txt').write_text(SHA + '\n')
+                for name in names:
+                    (images / name).write_bytes(bytes.fromhex('89504e470d0a1a0a'))
+        self.parser = self.root / f'native-parser-evidence-{SHA}' / 'native-config-parser-results.txt'
+        self.parser.parent.mkdir()
+        self.parser.write_text(''.join(f'VERSION {engine} OK pinned\nPASS {engine} sample\n'
+                                     for engine in ('singbox', 'mihomo', 'xray')) +
+                               'SUMMARY pass=3 fail=0 skip=0 version_mismatch=0 require_all=1 require_pinned=1\n')
+        self.api34 = self.root / f'instrumented-evidence-{SHA}-api34'
+        self.unit = self.root / f'unit-evidence-{SHA}'
+
+    def rejected(self):
+        with self.assertRaises((ValueError, OSError)):
+            module.verify(self.root, SHA)
+
+    def test_complete_evidence_counts_actual_cases(self):
+        result = module.verify(self.root, SHA)
+        self.assertEqual(5, result['unit']['passed'])
+        self.assertEqual(1, result['api26']['totals']['passed'])
+        self.assertEqual(12, result['api34']['component_pngs'])
+        self.assertEqual(3, result['parser_pass'])
+
+    def test_missing_api_artifact_is_rejected(self):
+        shutil.rmtree(self.api34)
+        self.rejected()
+
+    def test_wrong_device_is_rejected(self):
+        (self.api34 / 'instrumented-device.txt').write_text('api=26\nabi=x86_64\n')
+        self.rejected()
+
+    def test_missing_unit_module_is_rejected(self):
+        shutil.rmtree(self.unit / 'core-model')
+        self.rejected()
+
+    def test_stale_report_is_rejected(self):
+        path = self.unit / 'unit-results.json'
+        path.write_text(path.read_text().replace(SHA, 'b' * 40))
+        self.rejected()
+
+    def test_failure_hidden_by_json_is_rejected(self):
+        path = next(self.unit.rglob('TEST-*.xml'))
+        path.write_text('<testsuite><testcase><failure/></testcase></testsuite>')
+        self.rejected()
+
+    def test_unexpected_xml_is_rejected(self):
+        (self.unit / 'TEST-extra.xml').write_text('<testsuite><testcase/></testsuite>')
+        self.rejected()
+
+    def test_empty_xml_is_rejected(self):
+        next(self.unit.rglob('TEST-*.xml')).write_text('<testsuite/>')
+        self.rejected()
+
+    def test_stale_screenshot_commit_is_rejected(self):
+        (self.api34 / 'appearance-screenshots/commit.txt').write_text('b' * 40)
+        self.rejected()
+
+    def test_duplicate_screenshot_is_rejected(self):
+        path = self.api34 / 'appearance-screenshots/manifest.txt'
+        path.write_text('scene-0.png\n' * 12)
+        self.rejected()
+
+    def test_corrupt_png_is_rejected(self):
+        (self.api34 / 'appearance-screenshots/scene-0.png').write_bytes(b'not a PNG')
+        self.rejected()
+
+    def test_missing_parser_artifact_is_rejected(self):
+        self.parser.unlink()
+        self.rejected()
+
+    def test_parser_summary_without_cases_is_rejected(self):
+        self.parser.write_text('SUMMARY pass=47 fail=0 skip=0 version_mismatch=0 require_all=1 require_pinned=1\n')
+        self.rejected()
+
+    def test_parser_skip_is_rejected(self):
+        with self.parser.open('a') as stream:
+            stream.write('SKIP xray missing\n')
+        self.rejected()
+
+
+if __name__ == '__main__':
+    unittest.main()
