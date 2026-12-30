@@ -4,6 +4,8 @@ import com.yuybox.core.config.RoutingTemplate
 import com.yuybox.core.config.TemplatePlacement
 import com.yuybox.core.config.planRoutingRules
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.DnsRule
+import com.yuybox.core.model.DnsRuleType
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
@@ -66,6 +68,63 @@ class RoutingBatchTest {
         val existing = RouteRule("other", RuleType.DOMAIN, "example.org", outbound = OutboundRefs.group(auto.id))
         assertNotNull(preview(off.copy(rules = listOf(existing)), RoutingTemplate.NO_TEST).policyError())
         assertNotNull(preview(off.copy(profiles = listOf(primary.copy(groupId = auto.id))), RoutingTemplate.NO_AUTO).policyError())
+    }
+
+    @Test fun singBoxNoProbeTemplatesDetectAutomaticChainHopsWithoutMisreadingNodeReferences() {
+        fun chain(hop: String) = ui.copy(
+            settings = ui.settings.copy(nodeHealthCheckEnabled = false),
+            groups = listOf(auto, ProxyGroup("chain", "Chain", GroupType.CHAIN, members = listOf(hop, primary.id))),
+            profiles = listOf(primary, peer.copy(groupId = auto.id)),
+        )
+        for (template in listOf(RoutingTemplate.NO_AUTO, RoutingTemplate.NO_TEST)) {
+            assertNotNull(preview(chain(auto.id), template).policyError())
+            assertNotNull(preview(chain(OutboundRefs.group(auto.id)), template).policyError())
+            assertNull(preview(chain(OutboundRefs.profile(peer.id)), template).policyError())
+            val collision = chain(auto.id).copy(profiles = listOf(primary, peer.copy(id = auto.id)))
+            assertNull(preview(collision, template).policyError())
+        }
+    }
+
+    @Test fun previewIncludesRetainedRoutingDnsAndBypassDependenciesInTheActiveFormatOnly() {
+        val retained = RouteRule("kept", RuleType.GEOSITE, "google@cn, apple")
+        val removed = RouteRule("off", RuleType.GEOIP, "jp", enabled = false)
+        val dns = ui.settings.dns.copy(rules = listOf(DnsRule("dns", DnsRuleType.GEOSITE, "github")))
+        for (engine in KernelEngine.entries) {
+            val source = ui.copy(
+                settings = ui.settings.copy(defaultEngine = engine, bypassCn = true, dns = dns),
+                rules = listOf(retained, removed),
+            )
+            val batch = preview(source, RoutingTemplate.GFW)
+            val added = setOf("geosite-gfw")
+            val common = added + setOf("geosite-cn", "geoip-cn", "geosite-github", "geosite-apple")
+            if (engine == KernelEngine.SING_BOX) {
+                assertEquals(common + "geosite-google@cn", batch.requiredSrs)
+                assertEquals(added, batch.requiredGeo)
+            } else {
+                assertEquals(common + "geosite-google", batch.requiredGeo)
+                assertEquals(added, batch.requiredSrs)
+            }
+            val replace = preview(source, RoutingTemplate.GFW, placement = TemplatePlacement.REPLACE_NON_APP)
+            assertEquals(common - "geosite-apple", replace.requiredSrs + replace.requiredGeo)
+            val undo = RoutingBatch.undo(source, listOf(retained))
+            assertTrue(undo.requiredGeo.isEmpty() && undo.requiredSrs.isEmpty())
+        }
+    }
+
+    @Test fun retainedPortCoverageCannotHideJustTheTrailingTemplateDestination() {
+        val low = RouteRule("low", RuleType.PORT, "1, 2 - 100")
+        val high = RouteRule("high", RuleType.PORT, "101:65535")
+        val covered = ui.copy(rules = listOf(low, high))
+        val afterApps = TemplatePlacement.AFTER_APPS
+        assertNotNull(preview(covered, RoutingTemplate.STANDARD).policyError())
+        assertNull(preview(covered, RoutingTemplate.STANDARD, placement = afterApps).policyError())
+        for (template in listOf(RoutingTemplate.HOME, RoutingTemplate.GFW, RoutingTemplate.MULTI)) {
+            fun issue(source: UiState) = preview(source, template, OutboundRefs.profile(peer.id), afterApps).policyError()
+            assertNotNull(issue(covered))
+            assertNotNull(issue(ui.copy(rules = listOf(low, low.copy(id = "inverse", invert = true)))))
+            assertNull(issue(ui.copy(rules = listOf(low, high.copy(enabled = false)))))
+            assertNull(issue(ui.copy(rules = listOf(low.copy(value = "1-99"), high))))
+        }
     }
 
     @Test fun blockUnavailableActiveProfilesAndStaleOrShadowedPreviews() {

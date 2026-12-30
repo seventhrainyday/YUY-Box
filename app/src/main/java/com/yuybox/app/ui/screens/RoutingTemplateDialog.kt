@@ -86,7 +86,10 @@ internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: 
     val batch = preview
     val busy = ui.ruleBatchSaving
     LaunchedEffect(undo, ui.geodataBusy) {
-        if (ui.geodataBusy && !undo) return@LaunchedEffect
+        if (!undo) {
+            assets = null
+            if (ui.geodataBusy) return@LaunchedEffect
+        }
         try {
             if (undo) preview = viewModel.undoRoutingPreview() else assets = viewModel.routingAssets()
         } catch (e: CancellationException) {
@@ -96,10 +99,10 @@ internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: 
         }
     }
     val data = assets
-    val missing = if (batch != null) batch.requiredTags - data?.geoTags.orEmpty() else emptySet()
+    val missing = if (batch != null && data != null) batch.requiredGeo - data.geoTags else emptySet()
     val policyError = remember(batch) { batch?.policyError() }
     val stale = batch != null && (batch.settings != ui.settings || batch.expected != ui.routingSnapshot())
-    val canApply = !busy && !stale && !ui.geodataBusy && policyError == null && missing.isEmpty()
+    val canApply = !busy && !stale && !ui.geodataBusy && (undo || data != null) && policyError == null && missing.isEmpty()
     Dialog(onDismissRequest = { if (!busy) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
             modifier = Modifier.widthIn(max = 580.dp).fillMaxWidth(.94f).fillMaxHeight(.90f),
@@ -124,7 +127,7 @@ internal fun RoutingTemplateDialog(ui: UiState, viewModel: MainViewModel, undo: 
                 val error = when {
                     busy -> null
                     stale -> tr("数据已变化，请重新预览", "Data changed. Review again before applying.")
-                    missing.isNotEmpty() -> tr("规则集不可用，请返回并更新 Geo 数据", "Unavailable rule sets. Go back to update geo data.")
+                    missing.isNotEmpty() -> tr("请更新 Geo 数据或调整保留的路由和 DNS 规则", "Update geo data or review the retained routing and DNS rules.")
                     else -> policyError ?: problem
                 }
                 error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 4) }
@@ -186,7 +189,7 @@ private fun TemplateEditor(
         if (chosen != null) {
             DropdownField(tr("选择模板", "Template"), chosen.name, RoutingTemplate.entries.map { item ->
                 val label = if (en) item.english else item.label
-                item.name to if (geo.isNotEmpty() && !geo.containsAll(item.tags)) label + tr(" · 不可用", " · Unavailable") else label
+                item.name to if (assets != null && !geo.containsAll(item.tags)) label + tr(" · 不可用", " · Unavailable") else label
             }, { name -> onChange(TemplateDraft(RoutingTemplate.valueOf(name), placement = draft.placement)) })
             val summary = when (chosen) {
                 RoutingTemplate.GFW -> tr("仅 GFW 域名走代理，其余 TCP/UDP 直连。需要两种格式的 GFW 数据。", "Proxy GFW domains only. Other TCP/UDP goes direct. Requires both GFW formats.")
@@ -203,7 +206,7 @@ private fun TemplateEditor(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 RoutingCategory.entries.forEach { category ->
                     val selected = category in draft.selection
-                    val unavailable = geo.isNotEmpty() && !geo.containsAll(category.tags)
+                    val unavailable = assets != null && !geo.containsAll(category.tags)
                     FilterChip(selected, enabled = selected || !unavailable, onClick = {
                         onChange(draft.copy(selection = if (selected) draft.selection - category else draft.selection + category,
                             overrides = draft.overrides - category))
@@ -216,11 +219,13 @@ private fun TemplateEditor(
         }
         if (assets == null || ui.geodataBusy) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
-        } else if (geo.isEmpty() || missing.isNotEmpty()) {
-            val detail = if (geo.isEmpty()) tr("Geo 数据未安装或校验失败。", "Geo data is missing or invalid.") else
-                tr("当前数据不含以下规则集，无法跨内核使用。", "These rule sets are unavailable across engines.") + missing.joinToString()
-            InfoBanner(detail, tone = BannerTone.WARN)
-            OutlinedButton(onClick = onUpdateGeo, modifier = Modifier.fillMaxWidth()) { Text(tr("下载或更新 GeoIP / GeoSite", "Download or update GeoIP / GeoSite")) }
+        } else {
+            if (geo.isEmpty() || missing.isNotEmpty()) {
+                val detail = if (geo.isEmpty()) tr("Geo 数据未安装或校验失败。", "Geo data is missing or invalid.") else
+                    tr("当前数据不含以下规则集，无法跨内核使用。", "These rule sets are unavailable across engines. ") + missing.joinToString()
+                InfoBanner(detail, tone = BannerTone.WARN)
+            }
+            TextButton(onClick = onUpdateGeo) { Text(tr("下载或更新 GeoIP / GeoSite", "Download or update GeoIP / GeoSite")) }
             ui.actionError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         }
         if (policy == TemplatePolicy.NO_PROBES || policy == TemplatePolicy.FAILOVER) {
@@ -287,8 +292,8 @@ private fun RulePreviewList(ui: UiState, batch: RoutingBatch, assets: RoutingAss
     val count = batch.after.size
     val current = batch.expected.rules.size
     val title = plan?.template?.let { tr(it.label, it.english) } ?: if (batch.restore) tr("恢复点", "Saved snapshot") else tr("自选分类", "Custom selection")
-    val extras = batch.requiredTags - assets?.cachedSrs.orEmpty()
-    val unavailable = batch.requiredTags - assets?.geoTags.orEmpty()
+    val extras = batch.requiredSrs - assets?.cachedSrs.orEmpty()
+    val unavailable = batch.requiredGeo - assets?.geoTags.orEmpty()
     val target = batch.activeGroup?.takeIf { it.type != GroupType.FOLDER }?.name ?: batch.active?.name
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
@@ -311,10 +316,16 @@ private fun RulePreviewList(ui: UiState, batch: RoutingBatch, assets: RoutingAss
         if (batch.overlaps.isNotEmpty()) item {
             InfoBanner(tr("已有规则集重叠，排在前面的出站优先。", "Overlapping rule sets use the first matching outbound. ") + batch.overlaps.joinToString(), tone = BannerTone.WARN)
         }
-        if (unavailable.isNotEmpty()) item {
-            InfoBanner(tr("不可用 · ", "Unavailable · ") + unavailable.joinToString(), tone = BannerTone.ERROR)
+        if (!batch.restore && assets == null) item {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        } else if (unavailable.isNotEmpty()) item {
+            InfoBanner(tr("GeoIP / GeoSite 不可用 · ", "Unavailable GeoIP / GeoSite · ") + unavailable.joinToString(), tone = BannerTone.ERROR)
         } else if (extras.isNotEmpty()) item {
-            val source = if ("geosite-gfw" in extras) "MetaCubeX" else "SagerNet"
+            val source = when {
+                "geosite-gfw" !in extras -> "SagerNet"
+                extras.size == 1 -> "MetaCubeX"
+                else -> "MetaCubeX + SagerNet"
+            }
             Text(tr("确认时从 $source 下载 ${extras.size} 个 sing-box 规则集。缺少任何一项都不会写入规则。",
                 "Confirmation downloads ${extras.size} sing-box rule sets from $source. Missing files block the entire batch."),
                 color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)

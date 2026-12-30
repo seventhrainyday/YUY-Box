@@ -19,8 +19,11 @@ import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.RuleValues
 import java.net.URI
+import java.util.BitSet
 
 internal data class RoutingAssets(val geoTags: Set<String>, val cachedSrs: Set<String>)
 
@@ -39,15 +42,22 @@ internal class RoutingBatch private constructor(
     val plan: RoutingPlan?,
 ) {
     val restore get() = plan == null
-    val requiredTags = plan?.requiredTags.orEmpty()
+    private val addedTags = plan?.requiredTags.orEmpty()
     val addedIds = plan?.added.orEmpty().mapTo(hashSetOf()) { it.id }
-    val existingTags = RoutingPlan.geoTags(after.filterNot { it.id in addedIds })
-    val overlaps = existingTags.intersect(requiredTags)
+    val overlaps = RoutingPlan.geoTags(after.filterNot { it.id in addedIds }).map { it.lowercase() }.intersect(addedTags)
     private val request = ConfigRequest(
         profiles = expected.enabledProfiles(), groups = expected.groups, rules = after,
         selectedProfileId = settings.selectedProfileId, settings = settings.copy(routeMode = RouteMode.RULE),
     )
     val engine = EngineSelection.resolve(request)
+    // Every new category must work in both formats. Retained user rules, DNS and bypasses
+    // only require the active engine's format, exactly as when connecting.
+    private val activeTags = if (restore) emptySet() else RuleSets.requiredTags(request.settings, after)
+    val requiredSrs = if (engine == KernelEngine.SING_BOX) activeTags else addedTags
+    val requiredGeo = if (engine == KernelEngine.SING_BOX) addedTags else activeTags.mapTo(linkedSetOf()) {
+        // The .dat index stores the base GeoSite code. Attributes filter entries within it.
+        if (it.startsWith("geosite-")) it.substringBefore('@').lowercase() else it.lowercase()
+    }
     val active = request.profiles.firstOrNull { it.id == settings.selectedProfileId && it.usable }
     val activeGroup = expected.groups.firstOrNull { it.id == active?.groupId || it.id == settings.selectedProfileId }
     val needsHealth = when (plan?.template?.policy) {
@@ -60,18 +70,14 @@ internal class RoutingBatch private constructor(
         if (expected.rules.any { it.unreadable }) return "有规则无法解密，请先恢复数据"
         if (restore) return null
         if (active == null && activeGroup?.type != GroupType.CHAIN) return "请先在节点页选择可用节点或链路"
-        val firstNew = after.indexOfFirst { it.id in addedIds }
-        if (firstNew > 0 && after.take(firstNew).any {
-                it.enabled && !it.invert && it.type == RuleType.PORT && it.value.trim() in setOf("1-65535", "1:65535")
-            }) return "现有全端口规则会抢先匹配，请在插入位置中选择应用规则之后或替换其他规则"
+        if (shadowedByPortRules()) return "已有端口规则会覆盖全部端口，部分新增规则无法命中。请调整插入位置，或先修改冲突的规则"
         val policy = plan?.template?.policy
         if (policy == TemplatePolicy.MULTI_MODE && plan?.added?.lastOrNull()?.type != RuleType.PORT) {
             return "请选择自动测速组或手动节点"
         }
         if (policy == TemplatePolicy.NO_PROBES || policy == TemplatePolicy.MANUAL_ONLY) {
-            val autoRefs = expected.groups.filter { it.type == GroupType.URL_TEST }.map { OutboundRefs.group(it.id) }
-            if (activeGroup?.type == GroupType.URL_TEST || after.any { it.enabled && it.outbound in autoRefs }) {
-                return "当前出站或保留规则引用了自动测速组，请先改用手动节点"
+            if (usesAutomaticGroup()) {
+                return "当前出站、链式组或保留规则引用了自动测速组，请先改用手动节点"
             }
         }
         if (needsHealth != null && settings.nodeHealthCheckEnabled != needsHealth) {
@@ -97,6 +103,52 @@ internal class RoutingBatch private constructor(
         return null
     }
 
+    /** A retained catch-all can shadow just the final HOME, GFW or MULTI rule after AFTER_APPS. */
+    private fun shadowedByPortRules(): Boolean {
+        val covered = BitSet()
+        for (rule in after) {
+            if (rule.id in addedIds) {
+                if (covered.nextClearBit(1) > 65535) return true
+                continue
+            }
+            if (!rule.enabled || rule.type != RuleType.PORT) continue
+            val tokens = RuleValues.split(RuleType.PORT, rule.value)
+            if (tokens.isEmpty() || tokens.any { RuleValues.portError(it) != null }) continue
+            val ports = if (rule.invert) BitSet() else covered
+            for (token in tokens) {
+                val range = token.split('-', ':')
+                ports.set(range.first().trim().toInt(), range.last().trim().toInt() + 1)
+            }
+            if (rule.invert) {
+                ports.flip(1, 65536)
+                covered.or(ports)
+            }
+        }
+        return false
+    }
+
+    private fun usesAutomaticGroup(): Boolean {
+        val auto = expected.groups.filter { it.type == GroupType.URL_TEST }.mapTo(hashSetOf()) { it.id }
+        if (auto.isEmpty()) return false
+        if (activeGroup?.id in auto || after.any {
+                it.enabled && OutboundRefs.isGroup(it.outbound) && OutboundRefs.groupId(it.outbound) in auto
+            }) return true
+        // sing-box emits groups used by chain hops even if that chain isn't the final outbound.
+        // A bare ID shared by a profile and group means the profile, as in the chain builder.
+        if (engine != KernelEngine.SING_BOX) return false
+        val profileIds = expected.profiles.mapTo(hashSetOf()) { it.id }
+        return expected.groups.any { group ->
+            group.type == GroupType.CHAIN && group.members.any { raw ->
+                val ref = raw.trim()
+                when {
+                    OutboundRefs.isProfile(ref) -> false
+                    OutboundRefs.isGroup(ref) -> OutboundRefs.groupId(ref) in auto
+                    else -> ref !in profileIds && ref in auto
+                }
+            }
+        }
+    }
+
     /** Run on IO. Use real caches and the same profile, package-owner and LAN context as connection. */
     suspend fun apply(app: YuyBoxApp, current: () -> UiState) {
         fun valid(): Boolean {
@@ -107,12 +159,13 @@ internal class RoutingBatch private constructor(
         policyError()?.let { error(it) }
         if (!restore) {
             // A template must work with both .dat readers and sing-box. Never omit a failed tag.
-            val missing = requiredTags - availableGeoTags(app.filesDir)
-            check(missing.isEmpty()) { "Geo 数据缺少规则集：" + missing.joinToString() }
-            val failed = app.ruleSetUpdater.ensureAvailable(requiredTags)
+            val failed = app.ruleSetUpdater.ensureAvailable(requiredSrs)
             val cached = app.ruleSetUpdater.cachedTags()
-            val unavailable = (requiredTags - cached) + failed
+            val unavailable = (requiredSrs - cached) + failed
             check(unavailable.isEmpty()) { "sing-box 规则集不可用：" + unavailable.joinToString() }
+            // Re-read after potentially lengthy downloads. The data may have changed since preview.
+            val missing = requiredGeo - availableGeoTags(app.filesDir)
+            check(missing.isEmpty()) { "Geo 数据缺少规则集：" + missing.joinToString() }
             val host = AppRouteHost.read(app, after, request.settings, excludeSelf = engine != KernelEngine.SING_BOX)
             val actual = request.copy(
                 availableRuleSets = cached, ruleSetDir = app.ruleSetUpdater.directoryPath(), workingDir = app.filesDir.absolutePath,
