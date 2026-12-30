@@ -689,7 +689,7 @@ private fun ProfileCard(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val record = ui.latencies[profile.id]
-    val liveDelayInfo = ui.profileTags[profile.id]?.let { ui.outboundDelays[it] }
+    val liveDelayInfo = ui.liveNodeDelay(profile.id)
     val liveDelay = liveDelayInfo?.delayMs?.takeIf { it > 0 }
     val delay = measuredNodeLatency(liveDelay, record?.urlMs, record?.tcpMs)
     val initial = remember(profile.name) { explicitNodeFlag(profile.name) }

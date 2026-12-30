@@ -335,7 +335,11 @@ class YuyRepository(
         )
         db.withTransaction {
             val previous = profileDao.get(stamped.id)?.let(::decodeProfileOrNull)
-            if (previous == null || !previous.sameLatencyTarget(stamped)) latencyDao.deleteByIds(listOf(stamped.id))
+            if (previous == null) latencyDao.deleteByIds(listOf(stamped.id))
+            else if (!previous.sameLatencyTarget(stamped)) {
+                // The old engine may still replay samples for this tag until reload completes.
+                latencyDao.upsert(LatencyEntity(stamped.id, null, null, now, null))
+            }
             profileDao.upsert(profileEntity(stamped))
         }
     }

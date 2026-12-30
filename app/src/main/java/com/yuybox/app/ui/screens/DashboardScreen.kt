@@ -805,7 +805,7 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
             return@YuyCard
         }
         val record = ui.latencies[selected.id]
-        val urlDelayInfo = ui.profileTags[selected.id]?.let { ui.outboundDelays[it] }
+        val urlDelayInfo = ui.liveNodeDelay(selected.id)
         val urlDelay = urlDelayInfo?.delayMs
         val latest = record?.urlMs ?: record?.tcpMs
         val history = record?.history.orEmpty()
@@ -818,7 +818,7 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
             Text(
                 text = when {
                     record == null -> tr("还没有测速记录", "No tests yet")
-                    latest == null -> tr("最近一次测速失败（超时或不可达）", "Last test failed (timeout/unreachable)")
+                    latest == null -> tr("最近一次测速未获得有效延迟", "Last test returned no valid measurement")
                     else -> tr("最近 $latest ms", "Latest $latest ms") +
                         (record.tcpMs?.let { " · TCP ${it}ms" } ?: "") +
                         (record.urlMs?.let { " · URL ${it}ms" } ?: "")

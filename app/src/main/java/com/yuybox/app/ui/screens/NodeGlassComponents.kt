@@ -87,9 +87,12 @@ internal fun nodeBadgeSurface(ink: Color, scheme: ColorScheme): Color {
     return if (contrastRatio(ink, wash) >= 4.5f) wash else base
 }
 
+internal fun UiState.liveNodeDelay(id: String) = profileTags[id]?.let { outboundDelays[it] }
+    ?.takeIf { latencies[id]?.acceptsLiveDelay(it.timeSeconds) != false }
+
 internal fun nodeMeasuredLatency(ui: UiState, id: String): Int? {
     val record = ui.latencies[id]
-    val live = ui.profileTags[id]?.let { ui.outboundDelays[it]?.delayMs }
+    val live = ui.liveNodeDelay(id)?.delayMs
     return measuredNodeLatency(live, record?.urlMs, record?.tcpMs)
 }
 

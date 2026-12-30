@@ -1,6 +1,9 @@
 package com.yuybox.app.ui.screens
 
 import androidx.compose.ui.graphics.Color
+import com.yuybox.app.data.LatencyRecord
+import com.yuybox.app.service.DelayInfo
+import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.AppearancePalette
 import com.yuybox.app.ui.theme.DEFAULT_GLASS_OPACITY
 import com.yuybox.app.ui.theme.GlassTokens
@@ -19,6 +22,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NodePresentationTest {
+    @Test fun staleEngineSampleCannotRestoreAnInvalidatedMeasurement() {
+        val cleared = LatencyRecord("a", null, null, 50_321, listOf(40))
+        val delay = DelayInfo("p_a", "url", 30, 50)
+        val state = UiState(profileTags = mapOf("a" to delay.tag), latencies = mapOf("a" to cleared),
+            outboundDelays = mapOf(delay.tag to delay))
+        assertNull(nodeMeasuredLatency(state, "a"))
+        val fresh = state.copy(outboundDelays = mapOf(delay.tag to delay.copy(timeSeconds = 51)))
+        assertEquals(30, nodeMeasuredLatency(fresh, "a"))
+    }
+
     @Test fun compactPreferenceTightensPreferredAndRegularRowsWithoutShrinkingTheSelectionSlot() {
         val glass = GlassTokens(DEFAULT_GLASS_OPACITY, dark = false)
         val normal = glass.nodeDensity

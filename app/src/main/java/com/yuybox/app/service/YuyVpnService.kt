@@ -5130,7 +5130,7 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         val known = healthCandidateLatencies(app, sameEngineCandidates)
         val latencies = if (sameEngineCandidates.isNotEmpty()) {
-            refreshCandidateLatencies(settings, sameEngineCandidates, known)
+            refreshCandidateLatencies(app, settings, sameEngineCandidates, known)
         } else {
             known
         }
@@ -5344,8 +5344,9 @@ class YuyVpnService : VpnService(), EngineHost {
         val now = System.currentTimeMillis()
         val result = LinkedHashMap<String, Int>()
         for (profile in candidates) {
-            val liveDelay = ServiceState.profileTags.value[profile.id]?.let { tag -> live[tag]?.delayMs }
             val record = persisted[profile.id]
+            val liveDelay = ServiceState.profileTags.value[profile.id]?.let { tag -> live[tag] }
+                ?.takeIf { it.delayMs <= 0 || record?.acceptsLiveDelay(it.timeSeconds) != false }?.delayMs
             val storedAgeMs = record?.testedAt?.takeIf { it > 0 }?.let { (now - it).coerceAtLeast(0L) }
             val delay = NodeHealthPolicy.candidateLatencyMs(
                 liveDelayMs = liveDelay,
@@ -5362,6 +5363,7 @@ class YuyVpnService : VpnService(), EngineHost {
      * 有上限、有超时，结果写回事件后再次挑选；不会影响当前连接。
      */
     private suspend fun refreshCandidateLatencies(
+        app: YuyBoxApp,
         settings: AppSettings,
         candidates: List<ProxyProfile>,
         known: Map<String, Int>,
@@ -5389,15 +5391,9 @@ class YuyVpnService : VpnService(), EngineHost {
                 }
             }
         }
-        val live = ServiceState.outboundDelays.value
-        val merged = known.toMutableMap()
-        for (profile in candidates) {
-            if (merged[profile.id] != null) continue
-            val tag = ServiceState.profileTags.value[profile.id] ?: continue
-            val delay = live[tag]?.delayMs ?: continue
-            if (delay > 0) merged[profile.id] = delay
-        }
-        return merged
+        // A timeout can leave a pre-failure sample in the engine. Apply the same freshness
+        // check again, including failures recorded while the URL probes were in flight.
+        return healthCandidateLatencies(app, candidates)
     }
 
     /**
