@@ -100,6 +100,7 @@ class AppRouteVpnTest {
         }) { "$engine did not reject missing outbound" }
         evidence.appendText("engine=" + engine.wire + " missing-outbound=rejected\n")
         var reload = false
+        var primaryFailure: Throwable? = null
         try {
             for ((scenario, ref) in listOf(
                 "node" to OutboundRefs.profile("selected"), "direct" to OutboundRefs.DIRECT, "block" to OutboundRefs.BLOCK,
@@ -122,9 +123,17 @@ class AppRouteVpnTest {
                 probe(engine, selectedApp, selectedUid, scenario, if (scenario == "node") "p_selected" else scenario)
                 probe(engine, controlApp, controlUid, scenario, "p_default")
             }
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
         } finally {
-            ConnectionManager.stopService(app)
-            await("$engine stop") { ServiceState.status.value == ConnectionStatus.STOPPED }
+            // Guard teardown after a failed start must not mask the original failure.
+            try {
+                ConnectionManager.stopService(app)
+                await("$engine stop") { ServiceState.status.value == ConnectionStatus.STOPPED }
+            } catch (stopFailure: Throwable) {
+                primaryFailure?.addSuppressed(stopFailure) ?: throw stopFailure
+            }
         }
     }
 }
