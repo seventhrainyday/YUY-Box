@@ -51,6 +51,7 @@ class SubscriptionManagerRouteTest {
         val profiles = initialProfiles.toMutableList()
         var replaceCalls = 0
         var beforeCommit: () -> Unit = {}
+        var afterProfileCommit: suspend () -> Unit = {}
 
         override suspend fun commitRefresh(
             expected: Subscription,
@@ -59,7 +60,11 @@ class SubscriptionManagerRouteTest {
             metadata: (List<String>) -> Subscription,
         ): Boolean {
             beforeCommit()
-            return super<SubscriptionUpdateStore>.commitRefresh(expected, profiles, now, metadata)
+            val committed = super<SubscriptionUpdateStore>.commitRefresh(expected, profiles, now, metadata)
+            if (committed && profiles != null) {
+                SubscriptionPostCommit.run(subscriptions.first { it.id == expected.id }, afterProfileCommit)
+            }
+            return committed
         }
 
         override suspend fun snapshotSubscriptions(): List<Subscription> = subscriptions.toList()
@@ -125,6 +130,22 @@ class SubscriptionManagerRouteTest {
             logger = { _, message -> logs += message },
         )
         return Harness(store, logs, notified, manager, recovered, warned)
+    }
+
+    @Test fun failureAfterCommittedProfilesReportsSynchronizationWarningWithoutClaimingRollback() = runBlocking {
+        FakeHttpServer().use { server ->
+            server.responder = { FakeHttpResponse(200, ssLink) }
+            val h = harness(AppSettings(), subscription = baseSubscription.copy(url = server.baseUrl + "/sub"))
+            h.store.afterProfileCommit = { throw java.io.IOException("follow-up storage unavailable") }
+            val result = h.manager.update("s1")
+            assertTrue(result is SubscriptionUpdateResult.Updated)
+            assertTrue((result as SubscriptionUpdateResult.Updated).warning!!.contains("节点已写入"))
+            assertTrue(h.store.profiles.none { it.id == oldProfile.id })
+            assertTrue(h.store.subscriptions.single().lastError!!.contains("本地同步未完成"))
+            assertTrue(h.notified.isEmpty())
+            assertEquals(1, h.warned.size)
+            assertTrue(h.warned.none { it.contains(SubscriptionUpdatePolicy.OLD_PROFILES_KEPT_ZH) })
+        }
     }
 
     @Test fun queuedAutomaticUpdateHonorsDisabledGlobalSwitchButManualUpdateWorks() = runBlocking {

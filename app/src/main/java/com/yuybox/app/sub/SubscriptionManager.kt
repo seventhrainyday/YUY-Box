@@ -369,6 +369,27 @@ class SubscriptionManager(
             SubscriptionUpdateResult.Updated(outcome.profiles.size, outcome.errors, outcome.format, refreshWarning)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
+        } catch (e: SubscriptionPostCommitException) {
+            // The transaction has committed. Reporting “old profiles kept” here would be false.
+            // Surface a persistent warning and let the normal reload path validate the new state.
+            val warning = "节点已写入，但选中项或流量记录的本地同步未完成；请核对当前节点，必要时重新选择后连接"
+            logger("WARN", "[SUB] subscription ${sub.name} committed; follow-up synchronization incomplete: ${e.cause?.javaClass?.simpleName}")
+            try {
+                repository.commitRefresh(e.committedSubscription, null, now) { _ ->
+                    e.committedSubscription.copy(lastError = listOfNotNull(e.committedSubscription.lastError, warning).joinToString("；"))
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (metadataFailure: Exception) {
+                logger("ERROR", "[SUB] committed-update warning metadata write failed: ${metadataFailure.javaClass.simpleName}")
+            }
+            runCatching { successNotifier(subscriptionId) }
+                .onFailure { logger("WARN", "[SUB] notification cleanup failed: ${it.javaClass.simpleName}") }
+            if (SubscriptionUpdateNotificationPolicy.shouldNotify(settings)) {
+                runCatching { warningNotifier(sub.id, sub.name, warning, path) }
+                    .onFailure { logger("WARN", "[SUB] warning notification failed: ${it.javaClass.simpleName}") }
+            }
+            SubscriptionUpdateResult.Updated(outcome.profiles.size, outcome.errors, outcome.format, warning)
         } catch (t: Throwable) {
             val msg = "写入节点失败：${SubscriptionUpdatePolicy.redactSecrets(t.message ?: t.javaClass.simpleName)}（旧节点已保留）"
             logger("ERROR", "[SUB] subscription ${sub.name} update transaction failed: $pathLog error=${t.javaClass.simpleName}")

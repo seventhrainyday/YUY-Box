@@ -49,6 +49,29 @@ class BackgroundReloadDriverTest {
         assertEquals(1, dispatched)
     }
 
+    @Test fun rapidStopStartWithSameSettingsCancelsPreviousGenerationBeforeRetry() = runBlocking {
+        val expectedGeneration = 5L
+        var currentGeneration = expectedGeneration
+        var dispatched = 0
+        val result = BackgroundReloadDriver(pollsPerAttempt = 2, pause = { currentGeneration++ }).run(
+            isCurrent = { BackgroundReloadOwnershipPolicy.isCurrent(expectedGeneration, currentGeneration, userStopped = false) },
+            isApplied = { false },
+            dispatch = { dispatched++ },
+        )
+        assertEquals(BackgroundReloadDriver.Result.CANCELLED, result)
+        assertEquals(1, dispatched)
+    }
+
+    @Test fun generationChangeDuringLastPollCannotAcknowledgeOrClearOldPendingRequest() = runBlocking {
+        var generation = 5L
+        var applied = false
+        val result = BackgroundReloadDriver(attempts = 1, pollsPerAttempt = 1, pause = { generation++; applied = true }).run(
+            isCurrent = { BackgroundReloadOwnershipPolicy.isCurrent(5L, generation, userStopped = false) },
+            isApplied = { applied }, dispatch = {},
+        )
+        assertEquals(BackgroundReloadDriver.Result.CANCELLED, result)
+    }
+
     @Test fun pendingStateSurvivesNewStoreAndClearsOnlyAfterConfirmation() {
         val root = Files.createTempDirectory("reload-pending").toFile()
         try {

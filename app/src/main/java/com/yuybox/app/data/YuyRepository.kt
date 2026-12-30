@@ -613,6 +613,7 @@ class YuyRepository(
     ): Boolean = subscriptionCommitLock.withLock {
         val token = SubscriptionRefreshPolicy.UpdateToken.of(expected)
         var replacement: Replacement? = null
+        var committedMetadata: Subscription? = null
         val committed = db.withTransaction {
             val current = snapshotSubscriptions().firstOrNull { it.id == expected.id }
             if (!token.matches(current)) return@withTransaction false
@@ -620,9 +621,14 @@ class YuyRepository(
             val updated = metadata(replacement?.report.orEmpty())
             check(updated.id == expected.id)
             subscriptionDao.upsert(subscriptionEntity(updated))
+            committedMetadata = updated
             true
         }
-        if (committed) replacement?.afterCommit?.invoke()
+        if (committed) {
+            com.yuybox.app.sub.SubscriptionPostCommit.run(checkNotNull(committedMetadata)) {
+                replacement?.afterCommit?.invoke()
+            }
+        }
         committed
     }
 

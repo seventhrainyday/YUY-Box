@@ -89,7 +89,11 @@ object BackgroundUpdateReload {
                 var dispatched = false
                 val result = BackgroundReloadDriver().run(
                     isCurrent = {
-                        !ProcessRestart.hasUserStopMarker(app) &&
+                        BackgroundReloadOwnershipPolicy.isCurrent(
+                            expectedGeneration = generationBefore,
+                            currentGeneration = ProcessRestart.readSessionGeneration(app),
+                            userStopped = ProcessRestart.hasUserStopMarker(app),
+                        ) &&
                             BackgroundUpdateReloadPolicy.isConnected(ServiceState.status.value) &&
                             app.settingsRepository.current() == outcome.settings &&
                             (!dispatched || (activeStore.load() as? ActiveLoadResult.Ready)?.meta?.configHash

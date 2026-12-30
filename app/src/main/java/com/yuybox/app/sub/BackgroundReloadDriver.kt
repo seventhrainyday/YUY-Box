@@ -35,8 +35,16 @@ internal class BackgroundReloadDriver(
                 pause(100L)
             }
         }
-        return if (isApplied()) Result.APPLIED else Result.FAILED
+        // The final delay can span a stop/start or a newer settings request as well. Never
+        // acknowledge an obsolete request merely because an old applied hash remains visible.
+        return if (!isCurrent()) Result.CANCELLED else if (isApplied()) Result.APPLIED else Result.FAILED
     }
+}
+
+/** Shared by the real background poller and regressions for rapid stop/start between polls. */
+internal object BackgroundReloadOwnershipPolicy {
+    fun isCurrent(expectedGeneration: Long, currentGeneration: Long, userStopped: Boolean): Boolean =
+        !userStopped && expectedGeneration == currentGeneration
 }
 
 /** Survives worker/process restarts so unchanged downloads still retry an unapplied configuration. */
