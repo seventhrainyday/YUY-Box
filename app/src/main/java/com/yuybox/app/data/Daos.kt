@@ -64,6 +64,18 @@ interface GroupDao {
 
 @Dao
 interface RuleDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM rule_undo)")
+    fun observeUndoAvailable(): Flow<Boolean>
+
+    @Query("SELECT * FROM rule_undo ORDER BY position")
+    suspend fun undoChunks(): List<RuleUndoChunk>
+
+    @Upsert
+    suspend fun saveUndo(chunks: List<RuleUndoChunk>)
+
+    @Query("DELETE FROM rule_undo")
+    suspend fun clearUndo()
+
     @Query("SELECT * FROM rules ORDER BY sortOrder ASC")
     fun observeAll(): Flow<List<RuleEntity>>
 

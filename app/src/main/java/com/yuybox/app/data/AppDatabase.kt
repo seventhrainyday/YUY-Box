@@ -1,6 +1,7 @@
 package com.yuybox.app.data
 
 import android.content.Context
+import androidx.room.AutoMigration
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -10,10 +11,12 @@ import androidx.room.RoomDatabase
         ProfileEntity::class,
         GroupEntity::class,
         RuleEntity::class,
+        RuleUndoChunk::class,
         SubscriptionEntity::class,
         LatencyEntity::class,
     ],
-    version = 1,
+    version = 2,
+    autoMigrations = [AutoMigration(from = 1, to = 2)],
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -26,7 +29,6 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         fun build(context: Context): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "yuybox.db")
-                .fallbackToDestructiveMigration(dropAllTables = false)
                 .build()
     }
 }

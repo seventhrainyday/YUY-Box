@@ -34,6 +34,13 @@ data class RuleEntity(
     val sortOrder: Int,
 )
 
+/** One authenticated, encrypted snapshot split to keep each SQLite row below CursorWindow limits. */
+@Entity(tableName = "rule_undo")
+data class RuleUndoChunk(
+    @PrimaryKey val position: Int,
+    val ciphertext: String,
+)
+
 @Entity(tableName = "subscriptions")
 data class SubscriptionEntity(
     @PrimaryKey val id: String,

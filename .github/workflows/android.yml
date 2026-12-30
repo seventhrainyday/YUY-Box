@@ -308,6 +308,14 @@ jobs:
           YUYBOX_LINUX_SMOKE_DIR: ${{ runner.temp }}/linux-smoke-configs
         run: ./gradlew --no-daemon --continue ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 
+      - name: Export Room schema for migration review
+        if: always() && steps.unit.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: room-schema-${{ github.sha }}
+          path: app/schemas/com.yuybox.app.data.AppDatabase/2.json
+          if-no-files-found: error
+
       - name: Export config goldens for review
         if: always() && inputs.refresh_config_goldens
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

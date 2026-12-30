@@ -19,6 +19,7 @@ import com.yuybox.core.model.SubscriptionRefreshReports
 import com.yuybox.core.model.SubscriptionRemap
 import com.yuybox.app.service.NodeTrafficStore
 import com.yuybox.app.sub.SubscriptionUpdateStore
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
@@ -287,6 +288,7 @@ class YuyRepository(
             profileDao.clearAll()
             groupDao.clearAll()
             ruleDao.clearAll()
+            ruleDao.clearUndo()
             subscriptionDao.clearAll()
             latencyDao.clearAll()
             if (profiles.isNotEmpty()) {
@@ -548,6 +550,50 @@ class YuyRepository(
     }
 
     // ---------- 规则 ----------
+    val ruleUndoAvailable: Flow<Boolean> = ruleDao.observeUndoAvailable()
+
+    /** null means no undo point. An empty list is a valid undo back to a clean installation. */
+    internal suspend fun ruleUndoSnapshot(): List<RouteRule>? {
+        val chunks = ruleDao.undoChunks()
+        if (chunks.isEmpty()) return null
+        val encrypted = chunks.joinToString("") { it.ciphertext }
+        check(cipher.isEncrypted(encrypted)) { "规则恢复点损坏" }
+        return AppJson.decodeFromString(ListSerializer(RouteRule.serializer()), cipher.decrypt(encrypted))
+    }
+
+    /**
+     * Verify the exact preview in the write transaction. A subscription sync or rule edit during a
+     * resource download invalidates the preview. Never overwrite unreadable data with placeholders.
+     */
+    internal suspend fun commitRuleBatch(
+        expected: RepoSnapshot,
+        replacement: List<RouteRule>,
+        restore: Boolean = false,
+        stillAuthorized: () -> Boolean = { true },
+    ) = db.withTransaction {
+        val before = snapshotRules().sortedWith(compareBy({ it.sortOrder }, { it.id }))
+        check(before.none { it.unreadable } && replacement.none { it.unreadable }) { "规则无法解密，请先恢复数据" }
+        check(before == expected.rules.sortedWith(compareBy({ it.sortOrder }, { it.id })) &&
+            snapshotProfiles().sortedBy { it.id } == expected.profiles.sortedBy { it.id } &&
+            snapshotGroups().sortedBy { it.id } == expected.groups.sortedBy { it.id } &&
+            snapshotSubscriptions().associate { it.id to it.enabled } == expected.subscriptions.associate { it.id to it.enabled }
+        ) { "预览后规则、节点、分组或订阅已更改，请重新预览" }
+        check(replacement.all { it.id.isNotBlank() } && replacement.distinctBy { it.id }.size == replacement.size) {
+            "规则 ID 无效，已取消写入"
+        }
+        val undo = ruleUndoSnapshot()
+        if (restore) check(undo == replacement) { "恢复点已变化，请重新预览" }
+        ruleDao.clearUndo()
+        if (!restore) {
+            val encoded = AppJson.encodeToString(ListSerializer(RouteRule.serializer()), before)
+            val chunks = cipher.encrypt(encoded).chunked(128 * 1024).mapIndexed { index, chunk -> RuleUndoChunk(index, chunk) }
+            ruleDao.saveUndo(chunks)
+        }
+        ruleDao.clearAll()
+        if (replacement.isNotEmpty()) ruleDao.upsertAll(replacement.map(::ruleEntity))
+        check(stillAuthorized()) { "应用已锁定或设置已更改，已取消写入" }
+    }
+
     suspend fun saveRule(rule: RouteRule) {
         val existing = ruleDao.getAll().firstOrNull { it.id == rule.id }
         if (existing != null && decodeRule(existing).unreadable) {
