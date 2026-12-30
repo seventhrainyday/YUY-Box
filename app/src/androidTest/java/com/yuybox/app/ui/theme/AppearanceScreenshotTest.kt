@@ -16,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,15 +46,45 @@ import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.ThemeMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Deterministic component captures; release screenshots of real screens remain a separate check. */
 @OptIn(ExperimentalTestApi::class)
 class AppearanceScreenshotTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun switchingPhotoPresetsDoesNotDisplayThePreviousWeakerBlurWhileSampling() {
+        val photo = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).asImageBitmap()
+        val scene = WallpaperScene(listOf(Color.Blue, Color.Black), dark = false, plain = true,
+            photo = photo, size = IntSize(64, 64))
+        val palette = mutableStateOf(AppearancePalette.TRANSPARENT)
+        val ready = AtomicInteger()
+        val sawStaleSample = AtomicBoolean()
+        compose.setContent {
+            val glass = GlassTokens(DEFAULT_GLASS_OPACITY, dark = false, palette = palette.value)
+            CompositionLocalProvider(LocalGlass provides glass) {
+                val blur = if (glass.clear) 1 else 28
+                val sample = rememberBlurredScene(scene.sampleSource(), 1f, blur)
+                val frame = scene.displayFrame(blur, sample, null)
+                // Inspect every committed composition, including the one before the worker returns.
+                SideEffect {
+                    if (frame.scene.photo != null && sample?.blurDp != blur) sawStaleSample.set(true)
+                    ready.set(sample?.blurDp ?: 0)
+                }
+            }
+        }
+        compose.waitUntil(timeoutMillis = 10_000) { ready.get() == 1 }
+        compose.runOnIdle { palette.value = AppearancePalette.LIQUID_GLASS }
+        compose.waitUntil(timeoutMillis = 10_000) { ready.get() == 28 }
+        assertFalse(sawStaleSample.get())
+    }
 
     @Test
     fun transparentPhotoProtectsTheCardButKeepsSurroundingPixelsUntinted() {

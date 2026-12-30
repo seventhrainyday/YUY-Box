@@ -265,10 +265,11 @@ internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composabl
 }
 
 @Composable
-private fun rememberBlurredScene(scene: WallpaperScene, density: Float, blur: Int): WallpaperSample? {
+internal fun rememberBlurredScene(scene: WallpaperScene, density: Float, blur: Int): WallpaperSample? {
     if (blur == 0) return null
-    // Keep the last radius until its replacement is ready, but never show a different photo.
-    return key(scene, density) {
+    // Keep the previous radius during a drag. The transparent preset owns a separate blur
+    // setting, so neither its backdrop nor its card sample may survive a preset switch.
+    return key(scene, density, LocalGlass.current.clear) {
         produceState<WallpaperSample?>(null, blur) {
             value = frostedSample(scene, density, blur)?.let { WallpaperSample(it, blur) }
         }.value
