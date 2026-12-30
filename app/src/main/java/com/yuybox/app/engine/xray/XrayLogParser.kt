@@ -3,6 +3,19 @@ package com.yuybox.app.engine.xray
 import com.yuybox.app.engine.EngineLogLevel
 import com.yuybox.app.logging.NetworkLogClassifier
 import com.yuybox.core.config.LogRedactor
+import java.util.regex.PatternSyntaxException
+
+/** Compile log annotations independently of singleton initialization; preserve raw logs on failure. */
+internal class XrayLogPatterns(compiler: (String, RegexOption) -> Regex = { pattern, option -> Regex(pattern, option) }) {
+    val levelHeader: Regex? = try {
+        compiler(
+            """^\s*(?:\d{4}[/-]\d{1,2}[/-]\d{1,2}[ T]\d{1,2}:\d{1,2}:\d{1,2}(?:\.\d+)?\s+)?\[(Debug|Info|Warning|Warn|Error|Fatal|Panic)\]\s""",
+            RegexOption.IGNORE_CASE,
+        )
+    } catch (_: PatternSyntaxException) {
+        null
+    }
+}
 
 /**
  * Xray access/error 源日志行解析。
@@ -17,15 +30,14 @@ import com.yuybox.core.config.LogRedactor
  * 保持原级别，普通 Info/Debug 行不受影响。匹配前移除 ANSI 转义，兼容彩色日志。
  */
 internal object XrayLogParser {
-    private val levelHeader = Regex(
-        """^\s*(?:\d{4}[/-]\d{1,2}[/-]\d{1,2}[ T]\d{1,2}:\d{1,2}:\d{1,2}(?:\.\d+)?\s+)?\[(Debug|Info|Warning|Warn|Error|Fatal|Panic)\]\s""",
-        RegexOption.IGNORE_CASE,
-    )
+    private val patterns by lazy { XrayLogPatterns() }
 
     /** 按日志头映射级别；没有可识别级别头时回退到 [defaultLevel]（access=INFO，error=WARN）。 */
-    fun level(line: String, defaultLevel: EngineLogLevel): EngineLogLevel {
+    fun level(line: String, defaultLevel: EngineLogLevel): EngineLogLevel = level(line, defaultLevel, patterns)
+
+    internal fun level(line: String, defaultLevel: EngineLogLevel, patterns: XrayLogPatterns): EngineLogLevel {
         val clean = LogRedactor.stripAnsi(line)
-        val token = levelHeader.find(clean)?.groupValues?.getOrNull(1)?.lowercase()
+        val token = patterns.levelHeader?.find(clean)?.groupValues?.getOrNull(1)?.lowercase()
         val mapped = when (token) {
             null -> defaultLevel
             "debug" -> EngineLogLevel.DEBUG

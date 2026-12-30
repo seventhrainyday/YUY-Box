@@ -5,6 +5,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.yuybox.app.logging.LogReplayDeduplicator
 import com.yuybox.app.logging.LogReplayPatterns
 import com.yuybox.app.logging.NetworkLogPatterns
+import com.yuybox.app.engine.xray.XrayLogPatterns
 import com.yuybox.core.config.ConfigRedactor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -48,6 +49,13 @@ class RegexIcuCompatibilityTest {
             compileAndRecord("NetworkLogPatterns", failures) { Regex(pattern) }
         }
         assertAllRegexFieldsUseCompiler(NetworkLogPatterns::class.java, networkAttempts.size)
+
+        val xrayAttempts = ArrayList<String>()
+        XrayLogPatterns { pattern, option ->
+            xrayAttempts += pattern
+            compileAndRecord("XrayLogPatterns", failures) { Regex(pattern, option) }
+        }
+        assertAllRegexFieldsUseCompiler(XrayLogPatterns::class.java, xrayAttempts.size)
 
         // ConfigRedactorPatterns is internal to another Gradle module. Use its existing injection
         // constructor rather than exposing a testing API or duplicating sensitive patterns here.

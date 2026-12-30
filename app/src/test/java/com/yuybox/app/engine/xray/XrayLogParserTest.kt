@@ -6,6 +6,13 @@ import org.junit.Test
 
 class XrayLogParserTest {
     @Test
+    fun rejectedHeaderPatternPreservesDefaultAndOutboundFailureSignal() {
+        val patterns = XrayLogPatterns { _, _ -> throw java.util.regex.PatternSyntaxException("ICU rejected", "test", 0) }
+        assertEquals(EngineLogLevel.INFO, XrayLogParser.level("unrecognized raw log", EngineLogLevel.INFO, patterns))
+        assertEquals(EngineLogLevel.WARN, XrayLogParser.level("failed to process outbound traffic", EngineLogLevel.INFO, patterns))
+    }
+
+    @Test
     fun mapsDebugInfoWarningAndErrorHeaders() {
         val ts = "2026/12/27 00:00:01.123456 "
         assertEquals(EngineLogLevel.DEBUG, XrayLogParser.level(ts + "[Debug] [1] debug", EngineLogLevel.INFO))
