@@ -42,7 +42,6 @@ import com.yuybox.app.sub.SubscriptionScheduler
 import com.yuybox.app.system.GeoDataProvisioner
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.system.GeoDataStatus
-import com.yuybox.app.test.ExitIpChecker
 import com.yuybox.app.test.TcpProbeOutcome
 import com.yuybox.app.test.TcpTester
 import com.yuybox.app.util.ConfigHash
@@ -484,7 +483,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ServiceState.outboundTraffic.collect { t -> _ui.update { it.copy(outboundTraffic = t) } }
         }
         viewModelScope.launch {
-            ServiceState.exitIp.collect { e -> _ui.update { it.copy(exitIp = e) } }
+            ServiceState.exitIpChecks.state.collect { check ->
+                _ui.update { it.copy(exitIp = check.info, exitIpChecking = check.checking, exitIpError = check.error) }
+            }
         }
         viewModelScope.launch {
             ServiceState.profileTags.collect { t -> _ui.update { it.copy(profileTags = t) } }
@@ -2178,20 +2179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ======================= 出口检测 =======================
     fun checkExitIp() {
-        if (_ui.value.exitIpChecking) return
-        _ui.update { it.copy(exitIpChecking = true, exitIpError = null) }
-        viewModelScope.launch {
-            val result = runCatching { app.exitIpChecker.check() }
-            result.fold(
-                onSuccess = { info ->
-                    ServiceState.exitIp.value = info
-                    _ui.update { it.copy(exitIpChecking = false, exitIpError = null) }
-                },
-                onFailure = { t ->
-                    _ui.update { it.copy(exitIpChecking = false, exitIpError = "出口检测失败：${t.message ?: t.javaClass.simpleName}") }
-                },
-            )
-        }
+        viewModelScope.launch { ServiceState.exitIpChecks.check { app.exitIpChecker.check() } }
     }
 
     // ======================= 日志 =======================

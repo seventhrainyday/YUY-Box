@@ -118,15 +118,6 @@ data class GroupView(
     val selectable: Boolean,
 )
 
-data class ExitIpInfo(
-    val ip: String,
-    val country: String = "",
-    val region: String = "",
-    val city: String = "",
-    val isp: String = "",
-    val checkedAt: Long = 0L,
-)
-
 /**
  * 进程内共享的运行时状态。Activity 与前台服务同进程，UI 直接收集这些 StateFlow；
  * 进程被杀后由系统重建 UI，服务仍在时重新绑定即可（STATUS 为 STARTED）。
@@ -183,7 +174,7 @@ object ServiceState {
      */
     val engineStopConfirmed = MutableStateFlow(true)
     val trafficSplit = MutableStateFlow(TrafficSplit())
-    val exitIp = MutableStateFlow<ExitIpInfo?>(null)
+    internal val exitIpChecks = ExitIpChecks()
     /** profileId -> tag（由生成配置时记录，用于把内核 tag 映射回节点）。 */
     val profileTags = MutableStateFlow<Map<String, String>>(emptyMap())
     val tagProfiles = MutableStateFlow<Map<String, String>>(emptyMap())
@@ -337,7 +328,7 @@ object ServiceState {
         chainHopTags.value = emptyMap()
         groups.value = emptyMap()
         outboundTraffic.value = emptyMap()
-        exitIp.value = null
+        exitIpChecks.clear()
     }
 
     fun onStatusMessage(

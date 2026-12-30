@@ -411,6 +411,7 @@ object ConnectionManager {
         }
         ServiceState.connectedProfileName.value = profileName
         ServiceState.connectedGroupName.value = groupName
+        ServiceState.exitIpChecks.clear()
         try {
             ActiveSessionStore(activeDir(app), app.cipher).rewriteMeta { meta ->
                 meta.copy(selectedMemberTag = profileTag)

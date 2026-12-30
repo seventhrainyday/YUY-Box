@@ -23,7 +23,9 @@ class ExitIpChecker(
             .url("https://ipwho.is/")
             .header("User-Agent", "YUY-Box/1.0")
             .build()
-        http.newCall(request).execute().use { response ->
+        // A previous session's pooled connection can report its exit even after a VPN change.
+        val client = http.newBuilder().connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
+        client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("出口检测失败：HTTP ${response.code}")
             val body = (response.body?.string() ?: "")
             val json = runCatching { JSONObject(body) }.getOrElse { throw IOException("出口检测返回无法解析") }

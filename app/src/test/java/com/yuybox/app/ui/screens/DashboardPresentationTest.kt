@@ -40,6 +40,16 @@ class DashboardPresentationTest {
         assertEquals("direct-1", dashboardNodeLabel("direct-1", "直连", "阻断"))
     }
 
+    @Test fun onlyTheRunningSingBoxVpnIncludesTheHostProbe() {
+        val ui = UiState(serviceStatus = com.yuybox.app.service.ConnectionStatus.STARTED,
+            settings = AppSettings(defaultEngine = KernelEngine.XRAY))
+        for (running in KernelEngine.entries) {
+            assertEquals(running == KernelEngine.SING_BOX, dashboardProbeUsesVpn(ui, running))
+            assertFalse(dashboardProbeUsesVpn(ui.copy(connectedServiceMode = "PROXY_ONLY"), running))
+            assertFalse(dashboardProbeUsesVpn(UiState(), running))
+        }
+    }
+
     @Test fun liveEngineWinsOverProfileOverrideAndDefault() {
         val ui = UiState(settings = AppSettings(defaultEngine = KernelEngine.MIHOMO, selectedProfileId = "a"))
         assertEquals(KernelEngine.MIHOMO, dashboardEngine(ui, null))

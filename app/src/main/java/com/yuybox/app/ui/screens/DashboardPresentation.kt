@@ -5,6 +5,8 @@ import com.yuybox.app.ui.state.UiState
 import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.ServiceMode
+import com.yuybox.app.service.ConnectionStatus
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.material3.ColorScheme
@@ -23,6 +25,11 @@ internal fun dashboardShowsNode(direct: Boolean, chain: Boolean, connected: Bool
 internal fun dashboardEngine(ui: UiState, running: KernelEngine?): KernelEngine = running ?: EngineSelection.resolve(
     ConfigRequest(ui.profiles, ui.groups, ui.rules, ui.settings.selectedProfileId, ui.settings),
 )
+
+/** This request originates from the host, which Mihomo and Xray exclude to avoid routing loops. */
+internal fun dashboardProbeUsesVpn(ui: UiState, running: KernelEngine): Boolean =
+    ui.serviceStatus == ConnectionStatus.STARTED && ui.connectedServiceMode == ServiceMode.VPN.name &&
+        running == KernelEngine.SING_BOX
 
 internal fun dashboardNodeLabel(name: String, direct: String, block: String) = when (name) {
     "direct" -> direct

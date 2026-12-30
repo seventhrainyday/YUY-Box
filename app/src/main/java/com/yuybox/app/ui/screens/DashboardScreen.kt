@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -197,6 +198,11 @@ private fun StatusHeroCard(
     val scheme = MaterialTheme.colorScheme
     val dark = LocalGlass.current.dark
     val duration = dashboardUptime(connected, ui.startedAt, now)
+    val running by com.yuybox.app.service.ServiceState.engine.collectAsStateWithLifecycle()
+    val engine = remember(connected, running, ui.settings, ui.groups, ui.profiles) {
+        dashboardEngine(ui, running.takeIf { connected })
+    }
+    val viaVpn = dashboardProbeUsesVpn(ui, running)
     val currentName = when {
         connected -> dashboardNodeLabel(ui.connectedProfileName, tr("直连", "Direct"), tr("阻断", "Block"))
         ui.settings.routeMode == RouteMode.DIRECT -> tr("直连", "Direct")
@@ -227,7 +233,14 @@ private fun StatusHeroCard(
                     ConnectionStatus.STOPPED -> tr("轻触下方电源连接", "Tap power to connect")
                 }, style=MaterialTheme.typography.bodySmall, color=scheme.onSurfaceVariant)
             }
-            PillText(if((if(connected) ui.connectedServiceMode else ui.settings.serviceMode.name)==ServiceMode.VPN.name) "TUN / VPN" else tr("仅代理", "Proxy"))
+            val vpn = (if (connected) ui.connectedServiceMode else ui.settings.serviceMode.name) == ServiceMode.VPN.name
+            GlassCapsule(shape = RoundedCornerShape(11.dp)) {
+                Row(Modifier.padding(horizontal = 9.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Icon(if (vpn) YuyIcons.Lock else YuyIcons.Globe, null, Modifier.size(14.dp), tint = scheme.primary)
+                    Text(if (vpn) tr("TUN 模式", "TUN / VPN") else tr("仅代理", "Proxy"), style = MaterialTheme.typography.labelMedium)
+                }
+            }
         }
         Spacer(Modifier.height(6.dp))
         HorizontalDivider(color=scheme.outline.copy(alpha=.18f))
@@ -272,19 +285,26 @@ private fun StatusHeroCard(
         HorizontalDivider(color=scheme.outline.copy(alpha=.18f))
         Spacer(Modifier.height(6.dp))
         Row(Modifier.fillMaxWidth()) {
-            Column(Modifier.weight(1f).clickable { viewModel.checkExitIp() }) {
-                Text(tr("出口 IP", "Exit IP"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelMedium)
-                Text(ui.exitIp?.ip ?: "—", fontSize=14.sp, lineHeight=18.sp, maxLines=1, overflow=TextOverflow.Ellipsis)
-                Text(ui.exitIp?.country?.ifBlank { "—" } ?: tr("轻触检测", "Tap to check"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelSmall)
+            Column(Modifier.weight(1f).clickable(enabled = !ui.exitIpChecking) { viewModel.checkExitIp() }) {
+                Text(if (viaVpn) tr("出口 IP", "Exit IP") else tr("本机出口 IP", "Device IP"),
+                    color = scheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                val info = ui.exitIp
+                Text(info?.ip ?: "—", fontSize = 14.sp, lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val detail = when {
+                    ui.exitIpChecking -> tr("正在检测…", "Checking…")
+                    ui.exitIpError != null -> tr("检测失败 · 轻触重试", "Failed · Tap to retry")
+                    info == null -> tr("轻触检测", "Tap to check")
+                    else -> listOf(if (':' in info.ip) "IPv6" else "IPv4", info.country).filter { it.isNotBlank() }.joinToString(" · ")
+                }
+                Text(detail, color = if (ui.exitIpError != null) scheme.error else scheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Column(Modifier.weight(1f)) {
                 Text(tr("运行时长", "Uptime"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelMedium)
                 Text(duration, fontSize=14.sp, lineHeight=18.sp)
-                val running by com.yuybox.app.service.ServiceState.engine.collectAsStateWithLifecycle()
-                val engine = remember(connected, running, ui.settings, ui.groups, ui.profiles) {
-                    dashboardEngine(ui, running.takeIf { connected })
-                }
-                Text(com.yuybox.app.engine.EngineRegistry.displayName(engine), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelSmall)
+                val core = com.yuybox.app.engine.EngineRegistry.displayName(engine)
+                Text(if (connected) tr("$core 已启动", "$core running") else core,
+                    color = scheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -369,6 +389,17 @@ private fun NeonSegment(
         selected -> Modifier
             .shadow(8.dp, shape, ambientColor = scheme.primary, spotColor = scheme.tertiary)
             .background(Brush.horizontalGradient(dashboardSegmentFill(scheme, dark)), shape)
+            .clip(shape).drawBehind {
+                // Concentrate the neon on the rim, outside the text area.
+                val radius = size.height * .76f
+                for ((x, color) in listOf(0f to Color(0xFF20E7FF), size.width to Color(0xFFAA45FF))) {
+                    val origin = Offset(x, size.height * .5f)
+                    drawCircle(Brush.radialGradient(listOf(color.copy(alpha = .60f), color.copy(alpha = 0f)),
+                        origin, radius), radius, origin)
+                }
+                drawRect(Brush.verticalGradient(0f to Color.White.copy(alpha = .32f), .19f to Color.Transparent,
+                    .81f to Color.Transparent, 1f to Color.White.copy(alpha = .18f)))
+            }
             .border(1.3.dp, Brush.linearGradient(listOf(Color(0xFF68F5FF), Color.White, Color(0xFFC17AFF))), shape)
         icon != null -> Modifier.background(scheme.surface.copy(alpha = .24f), shape)
             .border(.8.dp, scheme.outline.copy(alpha = .45f), shape)
@@ -401,9 +432,21 @@ private fun PowerOrb(ui:UiState,viewModel:MainViewModel) {
     Box(Modifier.fillMaxWidth().height(142.dp),contentAlignment=Alignment.Center) {
         Canvas(Modifier.fillMaxWidth().height(142.dp)) {
             drawOval(Brush.horizontalGradient(ring.map { it.copy(alpha=.3f) }), topLeft=Offset(size.width*.08f,size.height*.35f),size=Size(size.width*.84f,size.height*.48f),style=Stroke(1.dp.toPx()))
-            drawCircle(Brush.radialGradient(listOf(ring.first().copy(alpha=if(connected) .28f else .08f),Color.Transparent)),radius=size.height*.6f)
+            if (connected || starting) {
+                for ((side, color) in listOf(-1 to ring.first(), 1 to ring[2])) {
+                    val origin = center + Offset(side * size.height * .36f, 0f)
+                    val radius = size.height * .53f
+                    drawCircle(Brush.radialGradient(listOf(color.copy(alpha = .52f), color.copy(alpha = 0f)),
+                        origin, radius), radius, origin)
+                }
+                drawOval(Brush.horizontalGradient(ring.map { it.copy(alpha = .22f) }),
+                    topLeft = Offset(size.width * .15f, size.height * .28f),
+                    size = Size(size.width * .70f, size.height * .62f), style = Stroke(.7.dp.toPx()))
+            }
             drawCircle(Brush.sweepGradient(ring),radius=size.height*.43f,style=Stroke(1.dp.toPx()))
             drawCircle(Brush.sweepGradient(ring),radius=size.height*.38f,style=Stroke(5.dp.toPx()))
+            if (connected || starting) drawCircle(Color.White.copy(alpha = .77f), radius = size.height * .38f,
+                style = Stroke(.9.dp.toPx()))
             drawCircle(Brush.sweepGradient(ring.map { it.copy(alpha=.25f) }),radius=size.height*.39f,style=Stroke(15.dp.toPx()))
         }
         Box(Modifier.size(99.dp).clip(CircleShape).background(Brush.radialGradient(listOf(scheme.surfaceContainerHigh,scheme.background))).border(1.dp,Brush.sweepGradient(ring.map { it.copy(alpha=.5f) }),CircleShape).clickable(enabled=action != ConnectionAction.WAIT) {
@@ -790,6 +833,7 @@ private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyPr
 
 @Composable
 private fun ExitIpCard(ui: UiState, viewModel: MainViewModel) {
+    val running by com.yuybox.app.service.ServiceState.engine.collectAsStateWithLifecycle()
     val scheme = MaterialTheme.colorScheme
     YuyCard(Modifier.fillMaxWidth(), tone = GlassCardTone.FEATURE) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -830,13 +874,16 @@ private fun ExitIpCard(ui: UiState, viewModel: MainViewModel) {
         }
         Spacer(Modifier.height(6.dp))
         Text(
-            if (ui.serviceStatus == ConnectionStatus.STARTED) {
-                tr(
-                    "检测请求由 YUY-Box 自身发出（VPN 模式下位于隧道内），可用来确认代理是否生效。",
-                    "The request is made by YUY-Box itself (inside the tunnel in VPN mode) to verify the proxy.",
+            when {
+                dashboardProbeUsesVpn(ui, running) -> tr(
+                    "检测使用 YUY-Box 自身的 VPN 路由。其他应用的出口取决于各自匹配的规则。",
+                    "This checks YUY-Box’s VPN route. Other apps may match different rules.",
                 )
-            } else {
-                tr("当前未连接：检测结果可能仍是本地出口。", "Not connected: the result may be your local exit.")
+                ui.serviceStatus == ConnectionStatus.STARTED && ui.connectedServiceMode == ServiceMode.VPN.name -> tr(
+                    "当前内核将 YUY-Box 排除在 VPN 外。这里只显示本机出口，请在目标应用内核对代理出口。",
+                    "This engine excludes YUY-Box from the VPN. This is the device exit. Verify the proxy in the target app.",
+                )
+                else -> tr("当前检测显示本机出口。", "This checks the device exit.")
             },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

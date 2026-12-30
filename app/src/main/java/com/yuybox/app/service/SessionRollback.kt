@@ -82,6 +82,7 @@ object SessionRollback {
         ServiceState.connectedGroupName.value = meta.groupName
         ServiceState.engine.value = meta.engine
         ServiceState.engineVersion.value = meta.version.ifBlank { EngineRegistry.version(meta.engine) }
+        ServiceState.exitIpChecks.clear()
     }
 
     /** 回滚磁盘 active（旧 meta + 旧 config）；成功返回 null，失败返回可读错误。 */
