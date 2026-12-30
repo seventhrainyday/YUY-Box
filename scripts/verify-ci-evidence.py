@@ -145,6 +145,9 @@ def verify_app_routes(path, commit):
     uids = {}
     for engine in ('sing-box', 'mihomo', 'xray'):
         require(next(lines, '') == f'engine={engine} missing-outbound=rejected', 'Missing outbound not verified')
+        selected_rule = None
+        control_rule = 'other' if engine == 'xray' else 'Match'
+        native_tags = {'block': 'REJECT', 'direct': 'DIRECT'} if engine == 'mihomo' else {}
         for case, target in (('node', 'p_selected'), ('direct', 'direct'), ('block', 'block')):
             for app in ('selected', 'control'):
                 row = next(lines, '')
@@ -157,10 +160,13 @@ def verify_app_routes(path, commit):
                 if app == 'selected':
                     pattern = {'sing-box': r'PACKAGE\[[0-9]+\]', 'mihomo': r'UID\[[0-9]+\]', 'xray': 'PACKAGE-0'}[engine]
                     require(re.fullmatch(pattern, rule), 'No matching application rule')
+                    # Only the target changes on reload. The compiled rule index must stay fixed.
+                    if selected_rule is None:
+                        selected_rule = rule
+                    require(rule == selected_rule, f'{engine} application rule changed during reload')
                 else:
-                    require(rule in ('Match', 'Other', 'other'), 'Control app matched an application rule')
-                actual = 'block' if outbound == 'REJECT' else outbound.lower()
-                require(actual == expected and peer == ('blocked' if expected == 'block' else expected),
+                    require(rule == control_rule, f'{engine} unexpected control app rule')
+                require(outbound == native_tags.get(expected, expected) and peer == ('blocked' if expected == 'block' else expected),
                         f'{engine} {case} {app} wrong route or peer')
     require(len(set(uids.values())) == 2, 'Probes must have different UIDs')
     require(next(lines, None) is None, 'Unexpected VPN result')

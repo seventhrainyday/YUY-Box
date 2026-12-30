@@ -53,9 +53,10 @@ class CiEvidenceTest(unittest.TestCase):
                     for scenario, out in (('node', 'p_selected'), ('direct', 'direct'), ('block', 'block')):
                         prefix = f'engine={engine} case={scenario} package=com.yuybox.probe.'
                         peer = 'blocked' if out == 'block' else out
-                        tag = 'REJECT' if engine == 'mihomo' and out == 'block' else out
+                        tag = {'block': 'REJECT', 'direct': 'DIRECT'}.get(out, out) if engine == 'mihomo' else out
+                        control_rule = 'other' if engine == 'xray' else 'Match'
                         cases.append(f'{prefix}selected uid=10123 rule={rule} outbound={tag} peer={peer}')
-                        cases.append(f'{prefix}control uid=10124 rule=Match outbound=p_default peer=p_default')
+                        cases.append(f'{prefix}control uid=10124 rule={control_rule} outbound=p_default peer=p_default')
                 (folder / 'app-route.txt').write_text(chr(10).join(cases))
                 images = folder / 'appearance-screenshots'
                 images.mkdir()
@@ -109,6 +110,22 @@ class CiEvidenceTest(unittest.TestCase):
     def test_missing_api_artifact_is_rejected(self):
         shutil.rmtree(self.api34)
         self.rejected()
+
+    def test_vpn_rejects_rule_drift_and_cross_engine_decisions(self):
+        path = self.api34 / 'app-route.txt'
+        original = path.read_text()
+        for before, after in (
+                ('PACKAGE[2] outbound=direct', 'PACKAGE[999] outbound=direct'),
+                ('UID[1] outbound=DIRECT', 'UID[999] outbound=DIRECT'),
+                ('rule=Match', 'rule=other'), ('rule=other', 'rule=Match'),
+                ('outbound=DIRECT', 'outbound=direct'), ('outbound=REJECT', 'outbound=block'),
+                ('PACKAGE-0 outbound=block', 'PACKAGE-0 outbound=REJECT'),
+                ('outbound=p_default', 'outbound=P_DEFAULT')):
+            with self.subTest(before=before):
+                self.assertIn(before, original)
+                path.write_text(original.replace(before, after, 1))
+                with self.assertRaises(ValueError):
+                    module.verify_app_routes(path, SHA)
 
     def test_symlink_file_is_rejected_even_with_matching_content(self):
         with tempfile.TemporaryDirectory() as outside:
