@@ -13,7 +13,7 @@ class ProcFsSocketOwnerTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test
-    fun tcpRereadsBothTablesOnlyWhenTheSynPortHasNotAppearedYet() {
+    fun tcpRereadsBothTablesWhenTheSynPortHasNotAppearedYet() {
         val tables = listOf(temp.newFile("tcp"), temp.newFile("tcp6"))
         val header = "sl local_address rem_address st\n"
         val row = "0: 0100007F:0050 0200007F:C350 02 0:0 00:0 0 10123 0 12345\n"
@@ -42,6 +42,43 @@ class ProcFsSocketOwnerTest {
         assertNull(owner())
         tables[1].delete()
         assertNull(owner())
+    }
+
+    @Test
+    fun mappedSynMustPublishItsActualLocalAddressWithoutChangingSocketOrOwner() {
+        val files = listOf(temp.newFile("tcp"), temp.newFile("tcp6"))
+        val header = "sl local_address rem_address st\n"
+        val mapped = "0000000000000000FFFF00000100007F"
+        val ready = "0: $mapped:0050 0000000000000000FFFF00000200007F:C350 02 0:0 00:0 0 10124 0 12345\n"
+        val pending = ready.replace(mapped, "0".repeat(32))
+        fun owner(before: String, after: String?, extra: String = ""): Int? {
+            files.first().writeText(header)
+            files.last().writeText(header + before)
+            var waits = 0
+            val result = ProcFsSocketOwner.lookup(6, "127.0.0.1", 80, "127.0.0.2", 50000, files, waitForSyn = {
+                waits++
+                files.first().writeText(header + extra)
+                files.last().writeText(header + after)
+            })
+            assertEquals(if (after == null) 0 else 1, waits)
+            return result
+        }
+        assertEquals(10124, owner(pending, ready))
+        assertEquals(10124, owner(ready.replace(mapped, mapped.replace("0100007F", "00000000")), ready))
+        assertNull(owner(pending, pending))
+        assertNull(owner(pending, ""))
+        assertNull(owner(pending, ready.replace("12345", "12346")))
+        assertNull(owner(pending, ready.replace("10124", "10125")))
+        assertNull(owner(pending, ready.replace("0100007F", "0300007F")))
+        assertNull(owner(pending, ready.replace("C350", "C351")))
+        assertNull(owner(pending, ready, "0: 0100007F:0050 0200007F:C350 02 0:0 00:0 0 10123 0 11111\n"))
+        assertNull(owner(pending, ready, "damaged\n"))
+        assertNull(owner(pending + pending, null))
+        assertNull(owner(pending.replace("C350", "C351"), null))
+        assertNull(owner(pending.replace(" 02 ", " 01 "), null))
+        assertNull(owner(pending.replace("10124", "0"), null))
+        assertNull(owner(pending.replace("12345", "0"), null))
+        assertNull(owner(ready.replace("0100007F", "0300007F"), null))
     }
 
     @Test
