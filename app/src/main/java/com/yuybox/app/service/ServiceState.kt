@@ -2,6 +2,7 @@ package com.yuybox.app.service
 
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
@@ -146,6 +147,10 @@ object ServiceState {
     val serviceMode = MutableStateFlow(ServiceMode.VPN)
     /** 当前生效的路由模式/绕过大陆（供通知栏展示；由服务在读取设置时同步）。 */
     val routeMode = MutableStateFlow(RouteMode.RULE)
+    @Volatile internal var committedGeoProxy: GeoDataProxyRoute = GeoDataProxyRoute.Disconnected
+    internal fun geoProxyRoute(): GeoDataProxyRoute =
+        if (status.value == ConnectionStatus.STARTED) committedGeoProxy else GeoDataProxyRoute.Disconnected
+
     val bypassCn = MutableStateFlow(false)
     /** 当前运行内核（默认 sing-box）；由引擎层在启动/切换内核时写入，UI 与日志只读。 */
     val engine = MutableStateFlow(KernelEngine.SING_BOX)
@@ -309,6 +314,7 @@ object ServiceState {
 
     /** 清空会话元数据（连接失败/停止后不留半状态；下一次成功启动再提交）。 */
     fun resetSessionMetadata() {
+        committedGeoProxy = GeoDataProxyRoute.Disconnected
         profileTags.value = emptyMap()
         tagProfiles.value = emptyMap()
         groupTags.value = emptyMap()

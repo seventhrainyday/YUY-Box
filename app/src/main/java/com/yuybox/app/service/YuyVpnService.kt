@@ -2015,6 +2015,7 @@ class YuyVpnService : VpnService(), EngineHost {
 
     /** 25：会话成功提交后才同步当前生效的 routeMode/bypassCn（界面与运行一致，失败不提前改显示）。 */
     private fun commitSessionSettings(settings: AppSettings) {
+        ServiceState.committedGeoProxy = com.yuybox.app.system.GeoDataUpdatePolicy.proxy(settings)
         ServiceState.routeMode.value = settings.routeMode
         ServiceState.bypassCn.value = settings.bypassCn
     }
@@ -2756,14 +2757,9 @@ class YuyVpnService : VpnService(), EngineHost {
             if (com.yuybox.app.system.GeoDataProvisioner.configRequiresGeoData(config)) {
                 EngineTrace.step(engineTrace, "geodata required by config; ensure before", "engine=${meta.engine.wire}")
                 try {
-                    com.yuybox.app.system.GeoDataProvisioner.ensure(
-                        applicationContext,
-                        includeGfw = com.yuybox.app.system.GeoDataProvisioner.configRequiresGfw(config),
-                    ) {
-                        com.yuybox.app.system.GeoDataUpdatePolicy.route(
-                            settings,
-                            ServiceState.status.value == ConnectionStatus.STARTED,
-                        )
+                    val includeGfw = com.yuybox.app.system.GeoDataProvisioner.configRequiresGfw(config)
+                    com.yuybox.app.system.GeoDataProvisioner.ensure(applicationContext, includeGfw) {
+                        (application as YuyBoxApp).geoDataUpdater.updateBlocking(includeGfw, settings.geoDataMode)
                     }
                     EngineTrace.step(engineTrace, "geodata ensure ok", "engine=${meta.engine.wire}")
                 } catch (t: Throwable) {

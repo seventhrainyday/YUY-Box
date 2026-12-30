@@ -2,6 +2,8 @@ package com.yuybox.app.system
 
 import com.yuybox.app.sub.LocalProxyEndpoint
 import com.yuybox.app.sub.SubscriptionHttpClients
+import com.yuybox.core.model.GeoDataMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -26,7 +28,11 @@ data class GeoDataUpdateResult(
     val version: String? = null,
     val dataDate: String? = null,
     val message: String = "",
+    val path: GeoDataPath? = null,
 )
+
+/** Only an HTTP/transport failure may trigger a different download path. */
+internal class GeoDataNetworkFailure(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 internal class GeoDataHttpResponse(
     val code: Int,
@@ -69,22 +75,20 @@ internal data class GeoDataSources(
  * - 4 个目标（files/ 与 files/mihomo/）全部用同目录临时文件原子替换；任何一步失败
  *   立即按备份回滚，保留旧数据和旧 marker/meta，错误通过返回值与日志上报。
  *   回滚本身失败时不再删除备份目录（保留现场 + 记 ERROR 日志并在返回消息里给出备份路径）。
- * - 路径：默认直连；[proxyRoute] 返回 [GeoDataProxyRoute.Ready] 时主文件与 .sha256 边车都经
- *   当前代理的本地 mixed HTTP 入站（同 `SubscriptionHttpClients.viaProxy`），并在日志/失败消息里
- *   标注 `route=proxy endpoint=...`；返回 [GeoDataProxyRoute.Unavailable] 时明确失败、不回退直连。
+ * - 自动使用系统网络，传输失败时可从头经已连接的 mixed 入站重试一次。强制模式绝不换路。
  * - 数据日期取 HTTP Last-Modified（没有则用本机日期），写入 `.geodata-meta` 供设置页展示。
  * - 不持 WakeLock，由 WorkManager 12h 周期调度（见 Workers.kt）。
  */
 internal class GeoDataUpdater(
     private val filesDir: File,
-    private val transport: GeoDataTransport = OkHttpGeoDataTransport(),
+    private val transport: GeoDataTransport? = null,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val sources: GeoDataSources = GeoDataSources.V2FLY,
     private val log: (level: String, message: String) -> Unit = { _, _ -> },
     /** 测试注入：在第 idx 个目标替换前调用，抛错可验证回滚。 */
     private val beforeTargetCommit: (Int) -> Unit = {},
-    /** 下载路由解析：null = 直连；非 null 时每次更新前解析（默认直连 / 可经代理 / 不可用明确失败）。 */
-    private val proxyRoute: (() -> GeoDataProxyRoute)? = null,
+    private val proxyRoute: () -> GeoDataProxyRoute = { GeoDataProxyRoute.Disconnected },
+    private val directTransportFactory: () -> GeoDataTransport = { error("未配置强制直连通道") },
     /** 经代理时构造传输（测试可注入 FakeTransport）。 */
     private val proxyTransportFactory: (LocalProxyEndpoint) -> GeoDataTransport = {
         OkHttpGeoDataTransport.viaProxy(it)
@@ -92,36 +96,66 @@ internal class GeoDataUpdater(
     /** 测试注入：在回滚还原第 idx 个目标前调用，抛错可验证“回滚失败保留备份”。 */
     private val beforeRollbackRestore: (Int) -> Unit = {},
 ) {
-    suspend fun update(includeGfw: Boolean = false): GeoDataUpdateResult = withContext(Dispatchers.IO) {
-        updateBlocking(includeGfw)
+    suspend fun update(includeGfw: Boolean, mode: GeoDataMode): GeoDataUpdateResult = withContext(Dispatchers.IO) {
+        updateBlocking(includeGfw, mode)
     }
 
-    fun updateBlocking(includeGfw: Boolean = false): GeoDataUpdateResult = synchronized(GeoDataTransaction.lock) {
-        // 路由解析失败也按“已要求经代理但不可用”处理，不静默回退直连。
-        val route: GeoDataProxyRoute = runCatching { proxyRoute?.invoke() }.getOrElse { t ->
-            GeoDataProxyRoute.Unavailable(
-                "解析 geodata 下载路径失败：${t.message ?: t.javaClass.simpleName}（不会回退直连）",
-            )
-        } ?: GeoDataProxyRoute.Direct
-        val pathLog = GeoDataUpdatePolicy.logPath(route)
-        try {
-            GeoDataTransaction.recover(filesDir, log)
-            if (route is GeoDataProxyRoute.Unavailable) {
-                // 已要求经代理但本地入口不可用：明确失败，绝不回退直连下载。
-                throw IOException(route.reason)
+    fun updateBlocking(includeGfw: Boolean = false, mode: GeoDataMode = GeoDataMode.AUTO): GeoDataUpdateResult =
+        synchronized(GeoDataTransaction.lock) {
+            var path = when (mode) {
+                GeoDataMode.AUTO -> GeoDataPath.SYSTEM
+                GeoDataMode.DIRECT -> GeoDataPath.DIRECT
+                GeoDataMode.PROXY -> GeoDataPath.PROXY
             }
-            val activeTransport = when (route) {
-                GeoDataProxyRoute.Direct -> transport
-                is GeoDataProxyRoute.Ready -> proxyTransportFactory(route.endpoint)
-                is GeoDataProxyRoute.Unavailable -> error("unreachable")
+            var systemError: String? = null
+            try {
+                GeoDataTransaction.recover(filesDir, log)
+                log("INFO", "[geodata] update route=${path.name.lowercase()}")
+                val result = when (mode) {
+                    GeoDataMode.DIRECT -> doUpdate(directTransportFactory(), includeGfw)
+                    GeoDataMode.PROXY -> updateViaProxy(proxyRoute(), includeGfw)
+                    GeoDataMode.AUTO -> try {
+                        // A fresh pool cannot reuse an old socket after the user changes VPNs.
+                        doUpdate(transport ?: OkHttpGeoDataTransport(), includeGfw)
+                    } catch (e: GeoDataNetworkFailure) {
+                        // Consult the live session after the failure. Restart the entire batch so
+                        // no checksum from the failed channel is paired with a different source.
+                        val route = proxyRoute()
+                        if (route === GeoDataProxyRoute.Disconnected) throw e
+                        systemError = e.message
+                        path = GeoDataPath.SYSTEM_THEN_PROXY
+                        log("WARN", "[geodata] route=system failed ($systemError), retry route=proxy")
+                        updateViaProxy(route, includeGfw)
+                    }
+                }
+                result.copy(path = path)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val label = when (path) {
+                    GeoDataPath.SYSTEM -> "系统网络"
+                    GeoDataPath.DIRECT -> "强制直连"
+                    GeoDataPath.PROXY -> "YUY-Box 代理（不回退直连）"
+                    GeoDataPath.SYSTEM_THEN_PROXY -> "系统网络：$systemError；YUY-Box 代理"
+                }
+                val message = "$label：${e.message ?: e.javaClass.simpleName}"
+                log("ERROR", "[geodata] update failed, keeping existing data (route=${path.name.lowercase()}): $message")
+                GeoDataUpdateResult(success = false, message = message, path = path)
             }
-            log("INFO", "[geodata] update path: $pathLog")
-            doUpdate(activeTransport, includeGfw)
-        } catch (t: Throwable) {
-            val message = t.message ?: t.javaClass.simpleName
-            log("ERROR", "[geodata] update failed, keeping existing data ($pathLog): $message")
-            GeoDataUpdateResult(success = false, message = "$message（$pathLog）")
         }
+
+    private fun updateViaProxy(route: GeoDataProxyRoute, includeGfw: Boolean): GeoDataUpdateResult {
+        val client = when (route) {
+            GeoDataProxyRoute.Disconnected -> throw IOException("当前未连接代理，请先连接 YUY-Box 并开启本地入站")
+            is GeoDataProxyRoute.Unavailable -> throw IOException(route.reason)
+            is GeoDataProxyRoute.Ready -> proxyTransportFactory(route.endpoint)
+        }
+        return doUpdate(object : GeoDataTransport {
+            override fun get(url: String, maxBytes: Long): GeoDataHttpResponse {
+                check(proxyRoute() === route) { "代理会话已更换，请重新更新" }
+                return client.get(url, maxBytes)
+            }
+        }, includeGfw)
     }
 
     private fun doUpdate(activeTransport: GeoDataTransport, includeGfw: Boolean): GeoDataUpdateResult {
@@ -384,7 +418,7 @@ internal class GeoDataUpdater(
     private fun GeoDataTransport.fetch(url: String, maxBytes: Long, label: String): GeoDataHttpResponse = try {
         get(url, maxBytes)
     } catch (e: IOException) {
-        throw IOException("$label 下载失败（${e.javaClass.simpleName}）", e)
+        throw GeoDataNetworkFailure("$label 下载失败（${e.javaClass.simpleName}）", e)
     }
 
     private fun download(
@@ -394,7 +428,7 @@ internal class GeoDataUpdater(
         label: String,
     ): GeoDataHttpResponse {
         val response = activeTransport.fetch(url, sources.maxBytes, label)
-        if (response.code !in 200..299) throw IOException("$label HTTP ${response.code}")
+        if (response.code !in 200..299) throw GeoDataNetworkFailure("$label HTTP ${response.code}")
         if (response.bytes.isEmpty()) throw IOException("$label 下载内容为空")
         if (response.bytes.size.toLong() > sources.maxBytes) {
             throw IOException("$label 下载内容过大：${response.bytes.size} bytes")
@@ -427,7 +461,7 @@ internal class GeoDataUpdater(
 
     private fun fetchChecksum(activeTransport: GeoDataTransport, url: String, label: String): String {
         val response = activeTransport.fetch(url, 64 * 1024, "$label checksum")
-        if (response.code !in 200..299) throw IOException("$label checksum HTTP ${response.code}")
+        if (response.code !in 200..299) throw GeoDataNetworkFailure("$label checksum HTTP ${response.code}")
         val text = String(response.bytes, Charsets.UTF_8).trim()
         val match = Regex("^([0-9a-fA-F]{64})").find(text)
             ?: throw IOException("$label checksum 文件格式无效")
@@ -531,8 +565,11 @@ internal class OkHttpGeoDataTransport(
          * 显式 Proxy 不会在代理不通时回退直连；失败由调用方按 `route=proxy` 明确上报。
          */
         fun viaProxy(endpoint: LocalProxyEndpoint): OkHttpGeoDataTransport =
+            forLargeFiles(SubscriptionHttpClients.viaProxy(endpoint))
+
+        fun forLargeFiles(client: OkHttpClient): OkHttpGeoDataTransport =
             OkHttpGeoDataTransport(
-                SubscriptionHttpClients.viaProxy(endpoint).newBuilder()
+                client.newBuilder()
                     .readTimeout(90, TimeUnit.SECONDS)
                     .callTimeout(240, TimeUnit.SECONDS)
                     .build(),

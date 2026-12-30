@@ -678,17 +678,9 @@ internal fun SettingsScreen(
                     geodata.source ?: tr("未知", "Unknown"),
                 )
                 Spacer(Modifier.height(6.dp))
-                SwitchRow(
-                    title = tr("geodata 更新经当前选中代理 (proxy)", "Update geodata via selected proxy"),
-                    subtitle = tr(
-                        "默认直连；开启后主文件与 .sha256 边车都经当前代理的本地 SOCKS/HTTP 入站下载，需要已连接且本地入站开启；不可用时明确失败，不回退直连。",
-                        "Direct by default; when on, both the .dat files and their .sha256 sidecars go through the active proxy's local SOCKS/HTTP inbound (requires a connection and local inbound); if unavailable it fails explicitly without falling back to direct.",
-                    ),
-                    checked = ui.settings.geoDataUpdateViaProxy,
-                    onCheckedChange = { checked ->
-                        viewModel.updateSettings { s -> s.copy(geoDataUpdateViaProxy = checked) }
-                    },
-                )
+                GeoDataModePicker(ui.settings.geoDataMode, ui.geodataBusy) { mode ->
+                    viewModel.updateSettings { it.withGeoDataMode(mode) }
+                }
                 if (geodata.state != GeoDataState.READY) {
                     Spacer(Modifier.height(6.dp))
                     InfoBanner(

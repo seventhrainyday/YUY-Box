@@ -21,6 +21,7 @@ import com.yuybox.app.sub.SubscriptionScheduler
 import com.yuybox.app.sub.SubscriptionNotifier
 import com.yuybox.app.sub.SubscriptionUpdateFailureNotifier
 import com.yuybox.app.system.GeoDataUpdater
+import com.yuybox.app.system.OkHttpGeoDataTransport
 import com.yuybox.app.system.StartupTrace
 import com.yuybox.app.test.ExitIpChecker
 import kotlinx.coroutines.CoroutineScope
@@ -137,19 +138,13 @@ class YuyBoxApp : Application() {
         ruleSetUpdater = RuleSetUpdater(filesDir, http = com.yuybox.app.sub.SubscriptionHttpClients.direct(this))
         geoDataUpdater = GeoDataUpdater(
             filesDir = filesDir,
-            transport = com.yuybox.app.system.OkHttpGeoDataTransport(com.yuybox.app.sub.SubscriptionHttpClients.direct(this)),
-            log = { level, message -> PersistentLog.append(level, message) },
-            // 默认直连；设置里开启「geodata 更新经代理」后经当前代理本地 mixed 入站，
-            // 未连接/本地入站未开启时明确失败（GeoDataUpdater 不回退直连）。
-            proxyRoute = {
-                // 注意：GeoDataUpdater 在后台（WorkManager/IO）调用该 lambda；current() 是 suspend，
-                // 这里用 runBlocking 读取最新设置快照，不在主线程调用。
-                val settings = kotlinx.coroutines.runBlocking { settingsRepository.current() }
-                com.yuybox.app.system.GeoDataUpdatePolicy.route(
-                    settings,
-                    ServiceState.status.value == ConnectionStatus.STARTED,
-                )
+            // Automatic downloads use OkHttp's platform DNS, sockets and proxy selector.
+            // Create a non-VPN network binding only for the explicit direct mode.
+            directTransportFactory = {
+                OkHttpGeoDataTransport.forLargeFiles(com.yuybox.app.sub.SubscriptionHttpClients.direct(this))
             },
+            proxyRoute = ServiceState::geoProxyRoute,
+            log = { level, message -> PersistentLog.append(level, message) },
         )
         exitIpChecker = ExitIpChecker()
         StartupTrace.mark("storage")

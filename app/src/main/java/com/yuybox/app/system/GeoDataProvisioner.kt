@@ -72,7 +72,7 @@ internal enum class GeoDataRecovery {
  *   每次启动都对主文件做真实 SHA256 校验，主文件缺失/损坏 fail-closed，不静默回退。
  * - mihomo/ 副本按 SHA256 校验（不是只看长度 > 0）；缺失/损坏时从已校验的主文件原子重装（自愈）。
  * - 有标记但主文件校验失败：拒绝启动（不自动覆盖，保留取证现场），用户可在设置页手动更新。
- * - 无标记且无内置资产（正常新安装）：按需首次下载（默认直连，可经代理），下载先校验 SHA256 + 结构后原子替换；
+ * - 无标记且无内置资产（正常新安装）：按需首次下载（默认跟随系统网络），下载先校验 SHA256 + 结构后原子替换；
  *   离线/下载失败时抛出带明确指引的异常，Mihomo/Xray 不启动，绝不静默直连。
  * - 未知标记（版本不识别且 `.geodata-meta` 不匹配）：不是「已知数据损坏」，允许走在线自愈重建；
  *   下载校验通过才替换，失败保留旧数据并给出明确提示（[GeoDataRecovery.SELF_HEAL_ONLINE]）。
@@ -155,23 +155,16 @@ object GeoDataProvisioner {
 
     /**
      * 启动前 geodata 供应/校验（调用方只在配置引用了 geo 规则时调用，见 [configRequiresGeoData]）。
-     * [proxyRoute] 为 null 表示首次下载走直连；非 null 时每次下载前解析（默认直连 / 可经代理 / 明确失败）。
+     * 首装与自愈使用应用内同一个下载器和通道设置。
      */
-    fun ensure(context: Context, includeGfw: Boolean = false, proxyRoute: (() -> GeoDataProxyRoute)? = null) {
+    fun ensure(context: Context, includeGfw: Boolean, download: () -> GeoDataUpdateResult) {
         synchronized(lock) {
             GeoDataTransaction.recover(context.filesDir) { level, message -> PersistentLog.append(level, message) }
             val assets = context.assets
             ensureWith(
                 filesDir = context.filesDir,
                 openAsset = { path: String -> assets.open(path) },
-                onlineUpdate = { dir ->
-                    GeoDataUpdater(
-                        filesDir = dir,
-                        transport = OkHttpGeoDataTransport(com.yuybox.app.sub.SubscriptionHttpClients.direct(context)),
-                        log = { level, message -> PersistentLog.append(level, message) },
-                        proxyRoute = proxyRoute,
-                    ).updateBlocking(includeGfw)
-                },
+                onlineUpdate = { download() },
                 onProvisioned = { PersistentLog.append("INFO", it) },
                 onFailed = { PersistentLog.append("ERROR", it) },
                 onLog = { level, message -> PersistentLog.append(level, message) },
@@ -254,12 +247,9 @@ object GeoDataProvisioner {
 
         val summary = onlineUpdate(filesDir)
         if (!summary.success) {
-            val proxyHint = if (summary.message.contains("经代理") || summary.message.contains("proxy", ignoreCase = true)) {
-                "；提示：新装首次下载若已开启「经代理更新」，需要先连接代理且本地入站开启；" +
-                    "可先在设置关闭经代理改用直连下载，或临时切换到 sing-box（不依赖 geodata）连接成功后再更新"
-            } else {
-                ""
-            }
+            val proxyHint = if (summary.path == GeoDataPath.PROXY) {
+                "；首次下载可在「我的 → GeoIP/GeoSite 数据」选择自动，或通过已连接的本地入站下载"
+            } else ""
             val hint = if (recovery == GeoDataRecovery.SELF_HEAL_ONLINE) UNKNOWN_MARKER_HINT else MISSING_HINT
             val message = "$hint（下载失败：${summary.message}）$proxyHint"
             onLog("ERROR", "[geodata] $message")

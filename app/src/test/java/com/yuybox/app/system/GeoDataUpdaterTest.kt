@@ -1,6 +1,7 @@
 package com.yuybox.app.system
 
 import com.yuybox.app.sub.LocalProxyEndpoint
+import com.yuybox.core.model.GeoDataMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -464,6 +465,100 @@ class GeoDataUpdaterTest {
         assertFalse(backupDir.exists())
     }
 
+    private fun serving() = FakeTransport().apply {
+        serve(sources.geositeUrl, sources.geositeChecksumUrl, validDat("CN"))
+        serve(sources.geoipUrl, sources.geoipChecksumUrl, validDat("CN"))
+    }
+
+    @Test fun automaticUsesPlatformTransportEvenWithAnotherVpnAndNeverSelectsTheUnderlay() {
+        val platform = serving()
+        val result = GeoDataUpdater(tempDir("geo-system"), platform, sources = sources,
+            directTransportFactory = { error("unexpected network binding") },
+            proxyRoute = { error("unexpected proxy lookup") }).updateBlocking()
+        assertTrue(result.message, result.success)
+        assertEquals(GeoDataPath.SYSTEM, result.path)
+        assertEquals(4, platform.calls.size)
+    }
+
+    @Test fun disconnectedSystemFailureAndForcedProxyGiveDistinctActionableErrors() {
+        val platform = FakeTransport()
+        val updater = GeoDataUpdater(tempDir("geo-offline"), platform, sources = sources)
+        val system = updater.updateBlocking()
+        assertFalse(system.success)
+        assertTrue(system.message.contains("系统网络"))
+        assertFalse(system.message.contains("test.invalid"))
+        assertEquals(GeoDataPath.SYSTEM, system.path)
+        val proxy = updater.updateBlocking(mode = GeoDataMode.PROXY)
+        assertFalse(proxy.success)
+        assertTrue(proxy.message.contains("未连接代理"))
+        assertTrue(proxy.message.contains("不回退直连"))
+        assertEquals(GeoDataPath.PROXY, proxy.path)
+        assertEquals(1, platform.calls.size)
+    }
+
+    @Test fun automaticRestartsTheWholeBatchViaTheConnectedEngineAfterNetworkFailure() {
+        val platform = serving().apply { put(sources.geoipUrl, byteArrayOf(), code = 502) }
+        val proxy = serving()
+        val route = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 2080))
+        val result = GeoDataUpdater(tempDir("geo-auto"), platform, sources = sources,
+            proxyRoute = { route }, proxyTransportFactory = { proxy }).updateBlocking()
+        assertTrue(result.message, result.success)
+        assertEquals(GeoDataPath.SYSTEM_THEN_PROXY, result.path)
+        assertEquals(4, platform.calls.size)
+        assertEquals(platform.calls, proxy.calls)
+    }
+
+    @Test fun bothNetworkFailuresStayVisibleAndDoNotChangeInstalledFiles() {
+        val dir = tempDir("geo-dual-error")
+        assertTrue(updater(dir, serving()).updateBlocking().success)
+        val meta = GeoDataProvisioner.readMeta(dir)
+        val platform = FakeTransport().apply { put(sources.geositeChecksumUrl, byteArrayOf(), code = 502) }
+        val proxy = FakeTransport().apply { put(sources.geositeChecksumUrl, byteArrayOf(), code = 504) }
+        val route = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 2080))
+        val result = GeoDataUpdater(dir, platform, sources = sources,
+            proxyRoute = { route }, proxyTransportFactory = { proxy }).updateBlocking()
+        assertFalse(result.success)
+        listOf("系统网络", "502", "YUY-Box 代理", "504").forEach { assertTrue(result.message, it in result.message) }
+        assertEquals(meta, GeoDataProvisioner.readMeta(dir))
+        assertEquals(GeoDataState.READY, GeoDataProvisioner.status(dir, verifySha = true).state)
+    }
+
+    @Test fun explicitDirectDoesNotRetryOnPlatformOrProxy() {
+        val platform = serving()
+        val direct = FakeTransport()
+        val result = GeoDataUpdater(tempDir("geo-direct"), platform, sources = sources,
+            directTransportFactory = { direct }, proxyRoute = { error("unexpected proxy lookup") })
+            .updateBlocking(mode = GeoDataMode.DIRECT)
+        assertFalse(result.success)
+        assertEquals(GeoDataPath.DIRECT, result.path)
+        assertTrue(platform.calls.isEmpty())
+        assertEquals(listOf(sources.geositeChecksumUrl), direct.calls)
+    }
+
+    @Test fun integrityAndLocalCommitFailuresNeverTriggerTransportFallback() {
+        val platform = serving().apply { put(sources.geositeUrl, validDat("CN", "other")) }
+        var lookups = 0
+        val updater = GeoDataUpdater(tempDir("geo-invalid"), platform, sources = sources,
+            beforeTargetCommit = { throw IOException("disk error") },
+            proxyRoute = { lookups++; GeoDataProxyRoute.Disconnected })
+        assertTrue(updater.updateBlocking().message.contains("SHA256"))
+        platform.put(sources.geositeUrl, validDat("CN"))
+        assertTrue(updater.updateBlocking().message.contains("disk error"))
+        assertEquals(0, lookups)
+    }
+
+    @Test fun sessionReplacementStopsTheNextRequestEvenIfThePortIsReused() {
+        val proxy = serving()
+        val endpoint = LocalProxyEndpoint(port = 2080)
+        val route = GeoDataProxyRoute.Ready(endpoint)
+        val result = GeoDataUpdater(tempDir("geo-switch"), serving(), sources = sources,
+            proxyRoute = { if (proxy.calls.isEmpty()) route else GeoDataProxyRoute.Ready(endpoint) },
+            proxyTransportFactory = { proxy }).updateBlocking(mode = GeoDataMode.PROXY)
+        assertFalse(result.success)
+        assertTrue(result.message.contains("会话已更换"))
+        assertEquals(listOf(sources.geositeChecksumUrl), proxy.calls)
+    }
+
     @Test
     fun proxyRouteUnavailableFailsExplicitlyWithoutFallingBackToDirect() {
         val filesDir = tempDir("geodata-updater-proxy-unavailable")
@@ -483,14 +578,14 @@ class GeoDataUpdaterTest {
             sources = sources,
             log = { level, message -> logs += "$level $message" },
             proxyRoute = { GeoDataProxyRoute.Unavailable("本地入站未开启") },
-        ).updateBlocking()
+        ).updateBlocking(mode = GeoDataMode.PROXY)
 
         assertFalse(result.success)
         assertTrue(result.message.contains("本地入站未开启"))
-        assertTrue(result.message.contains("route=proxy endpoint=unavailable"))
+        assertTrue(result.message.contains("不回退直连"))
         assertTrue("经代理不可用时绝不能回退直连请求", transport.calls.isEmpty())
         assertFalse(File(filesDir, ".geodata-version").exists())
-        assertTrue(logs.any { it.contains("route=proxy endpoint=unavailable") })
+        assertTrue(logs.any { it.contains("route=proxy") })
         assertTrue(logs.any { it.contains("keeping existing data") })
     }
 
@@ -508,6 +603,7 @@ class GeoDataUpdaterTest {
         proxied.put(sources.geositeUrl, geosite, lastModifiedMs = dateMs)
         proxied.put(sources.geoipUrl, geoip, lastModifiedMs = dateMs)
         val endpoint = LocalProxyEndpoint(port = 2080)
+        val route = GeoDataProxyRoute.Ready(endpoint)
         var usedEndpoint: LocalProxyEndpoint? = null
         val logs = mutableListOf<String>()
 
@@ -517,12 +613,12 @@ class GeoDataUpdaterTest {
             nowMs = { dateMs },
             sources = sources,
             log = { level, message -> logs += "$level $message" },
-            proxyRoute = { GeoDataProxyRoute.Ready(endpoint) },
+            proxyRoute = { route },
             proxyTransportFactory = { e ->
                 usedEndpoint = e
                 proxied
             },
-        ).updateBlocking(includeGfw = true)
+        ).updateBlocking(includeGfw = true, mode = GeoDataMode.PROXY)
 
         assertTrue(result.success)
         assertEquals(endpoint, usedEndpoint)
@@ -533,7 +629,8 @@ class GeoDataUpdaterTest {
         assertTrue(proxied.calls.contains(sources.geoipUrl))
         assertTrue(proxied.calls.contains(sources.gfwUrl + ".sha256sum"))
         assertTrue(proxied.calls.contains(sources.gfwUrl))
-        assertTrue(logs.any { it.contains("route=proxy endpoint=127.0.0.1:2080") })
+        assertTrue(logs.any { it.contains("route=proxy") })
+        assertFalse(logs.any { endpoint.address in it })
         assertBytes(geosite + gfw, File(filesDir, "geosite.dat"))
         assertBytes(geoip, File(filesDir, "geoip.dat"))
         assertNoWorkLeftovers(filesDir)

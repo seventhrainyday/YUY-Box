@@ -2027,8 +2027,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = _ui.runGeoUpdate {
                 withContext(Dispatchers.IO) {
-                    val needsGfw = includeGfw || RuleSets.requiresGfw(settingsRepository.current(), repository.snapshotRules())
-                    app.geoDataUpdater.update(includeGfw = needsGfw) to GeoDataProvisioner.status(app)
+                    val settings = settingsRepository.current()
+                    val needsGfw = includeGfw || RuleSets.requiresGfw(settings, repository.snapshotRules())
+                    app.geoDataUpdater.update(includeGfw = needsGfw, mode = settings.geoDataMode) to GeoDataProvisioner.status(app)
                 }
             } ?: return@launch
             if (result.success && result.changed) reloadIfConnected()

@@ -348,6 +348,8 @@ enum class PerAppVpnMode {
     DENYLIST,
 }
 
+enum class GeoDataMode { AUTO, PROXY, DIRECT }
+
 @Serializable
 data class AppSettings(
     // 外观与语言
@@ -398,11 +400,9 @@ data class AppSettings(
     val testTimeoutMs: Int = 5000,
     val testConcurrency: Int = 8,
     // GeoIP/GeoSite（Mihomo/Xray 的 geosite.dat/geoip.dat）
-    /**
-     * geodata 更新（主文件与 .sha256 边车）是否经当前代理的本地混合 HTTP 入站下载。
-     * 默认 false = 直连；开启后必须“已连接 + 本地入站已开启”，不可用时明确失败、绝不回退直连。
-     */
+    // 保留旧字段，已要求经代理的安装和备份升级后仍然禁止直连。
     val geoDataUpdateViaProxy: Boolean = false,
+    val geoDataForceDirect: Boolean = false,
     // 订阅
     val subscriptionAutoUpdate: Boolean = true,
     val subscriptionIntervalHours: Int = 24,
@@ -421,4 +421,16 @@ data class AppSettings(
     // 其他
     val notificationEnabled: Boolean = true,
     val updateCheckEnabled: Boolean = true,
-)
+) {
+    // 旧版总是写入默认 false，不能把它解释为用户要求绕过系统 VPN。
+    val geoDataMode: GeoDataMode get() = when {
+        geoDataUpdateViaProxy -> GeoDataMode.PROXY
+        geoDataForceDirect -> GeoDataMode.DIRECT
+        else -> GeoDataMode.AUTO
+    }
+
+    fun withGeoDataMode(mode: GeoDataMode) = copy(
+        geoDataUpdateViaProxy = mode == GeoDataMode.PROXY,
+        geoDataForceDirect = mode == GeoDataMode.DIRECT,
+    )
+}

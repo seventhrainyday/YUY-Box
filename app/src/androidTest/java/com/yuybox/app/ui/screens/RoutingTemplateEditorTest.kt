@@ -22,6 +22,7 @@ import com.yuybox.core.config.RoutingCategory
 import com.yuybox.core.config.RoutingTemplate
 import com.yuybox.core.config.TemplatePlacement
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.GeoDataMode
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.ThemeMode
@@ -33,6 +34,24 @@ import org.junit.Test
 
 class RoutingTemplateEditorTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun geoRouteControlsReflectTheSavedModeAndLockDuringTransfers() {
+        val current = mutableStateOf(AppSettings(language = "zh", geoDataUpdateViaProxy = true))
+        val busy = mutableStateOf(false)
+        compose.setContent {
+            YuyBoxTheme(current.value, AppearancePalette.TRANSPARENT) {
+                GeoDataModePicker(current.value.geoDataMode, busy.value) {
+                    current.value = current.value.withGeoDataMode(it)
+                }
+            }
+        }
+        compose.onNodeWithTag("geo-mode-PROXY").assertIsSelected()
+        compose.onNodeWithTag("geo-mode-DIRECT").performClick().assertIsSelected()
+        compose.onNodeWithText("绕过 VPN", substring = true).assertIsDisplayed()
+        compose.onNodeWithTag("geo-mode-AUTO").performClick().assertIsSelected()
+        compose.runOnIdle { busy.value = true }
+        GeoDataMode.entries.forEach { compose.onNodeWithTag("geo-mode-${it.name}").assertIsNotEnabled() }
+    }
 
     @Test fun availableCategoriesAndCompactChoicesUseTheSameDraft() {
         val custom = TemplateDraft(template = null)

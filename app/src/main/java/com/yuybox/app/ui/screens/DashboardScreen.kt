@@ -388,7 +388,8 @@ private fun KernelAndRoutes(ui: UiState,viewModel: MainViewModel) {
 
 @Composable
 internal fun NeonSegment(
-    label: String, selected: Boolean, modifier: Modifier = Modifier, icon: ImageVector? = null, onClick: () -> Unit,
+    label: String, selected: Boolean, modifier: Modifier = Modifier, icon: ImageVector? = null,
+    enabled: Boolean = true, onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
@@ -417,7 +418,7 @@ internal fun NeonSegment(
         else -> Modifier
     }
     Row(
-        modifier.then(decoration).clip(shape).selectable(selected, role = Role.RadioButton, onClick = onClick)
+        modifier.then(decoration).clip(shape).selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
             .padding(vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
