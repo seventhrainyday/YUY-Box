@@ -669,10 +669,7 @@ internal fun SettingsScreen(
         item(key = "geodata") {
             SettingsCard(tr("GeoIP/GeoSite 数据", "GeoIP / GeoSite data")) {
                 val geodata = ui.geodataStatus
-                InfoRow(
-                    tr("数据日期", "Data date"),
-                    geodata.dataDate ?: if (geodata.state == GeoDataState.READY) "—" else tr("未下载", "Not downloaded"),
-                )
+                GeoDataHistory(geodata)
                 InfoRow(
                     tr("数据来源", "Source"),
                     geodata.source ?: tr("未知", "Unknown"),
@@ -684,7 +681,9 @@ internal fun SettingsScreen(
                 GeoDataMirrorEditor(ui.settings.geoDataMirror, ui.geodataBusy) { origin ->
                     viewModel.updateSettings { it.copy(geoDataMirror = origin) }
                 }
-                if (geodata.state != GeoDataState.READY) {
+                if (ui.geodataUpdateError != null) {
+                    GeoDataErrorDetails(ui)
+                } else if (geodata.state != GeoDataState.READY && !ui.geodataBusy) {
                     Spacer(Modifier.height(6.dp))
                     InfoBanner(
                         geodata.detail ?: tr(
@@ -706,17 +705,15 @@ internal fun SettingsScreen(
                     }
                     Text(
                         if (ui.geodataBusy) tr("正在更新…", "Updating…")
+                        else if (ui.geodataUpdateError != null) tr("重试更新", "Retry update")
                         else tr("立即更新 GeoIP/GeoSite", "Update GeoIP/GeoSite now"),
                     )
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
                     tr(
-                        "Mihomo/Xray 使用 geosite.dat/geoip.dat（sing-box 使用 .srs）。只在实际引用 geosite/geoip 规则时才会要求 geodata；" +
-                            "联网时每 12 小时自动检查；下载先校验 SHA256 与数据格式再原子替换，失败保留旧数据；APK 不再内置 27MB 数据。",
-                        "Mihomo/Xray use geosite.dat/geoip.dat (sing-box uses .srs). Geodata is only required when the active config references geosite/geoip rules; " +
-                            "checked every 12 hours when online; downloads are SHA256/format verified before atomic replacement, failures keep the old data. " +
-                            "The 27MB data is no longer bundled in the APK.",
+                        "Mihomo 和 Xray 使用此数据，sing-box 使用单独的 .srs。每 12 小时联网检查，校验通过后才替换。",
+                        "For Mihomo and Xray. Sing-box uses separate .srs files. Checked every 12 hours and verified before installation.",
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

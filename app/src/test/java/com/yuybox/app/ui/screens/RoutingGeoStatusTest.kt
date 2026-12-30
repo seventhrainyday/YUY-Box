@@ -1,6 +1,9 @@
 package com.yuybox.app.ui.screens
 
 import com.yuybox.app.system.GeoDataState
+import com.yuybox.app.system.GeoDataFailure
+import com.yuybox.app.system.GeoDataPath
+import com.yuybox.app.system.GeoDataIssue
 import com.yuybox.app.system.GeoDataStatus
 import com.yuybox.app.system.GeoDataUpdateResult
 import com.yuybox.app.ui.state.RoutingAssets
@@ -53,6 +56,24 @@ class RoutingGeoStatusTest {
         assertFalse(ui.value.geodataBusy)
         assertEquals("unrelated", ui.value.actionError)
         assertTrue(ui.value.busy)
+    }
+
+    @Test fun compactErrorsDistinguishBothChannelsAndClearOnRetry() = runBlocking {
+        val ui = MutableStateFlow(UiState())
+        val failure = GeoDataFailure(GeoDataPath.SYSTEM_THEN_PROXY, GeoDataIssue.NETWORK, 504, 502)
+        ui.runGeoUpdate { GeoDataUpdateResult(false, message = "EPERM", failure = failure) to status }
+        val label = geoFailureText(ui.value.geodataFailure, english = false)
+        assertEquals("系统网络 · HTTP 502\n代理 · HTTP 504", label)
+        assertFalse(label.contains("EPERM"))
+        assertEquals("System network · HTTP 502\nProxy · HTTP 504", geoFailureText(failure, english = true))
+        assertTrue(geoFailureText(failure.copy(issue = GeoDataIssue.INBOUND), false).contains("入站"))
+        assertTrue(geoFailureText(GeoDataFailure(GeoDataPath.PROXY, GeoDataIssue.DISCONNECTED), false).contains("先连接"))
+        ui.runGeoUpdate {
+            assertNull(ui.value.geodataFailure)
+            GeoDataUpdateResult(true) to status
+        }
+        assertNull(ui.value.geodataUpdateError)
+        assertNull(ui.value.geodataFailure)
     }
 
     @Test fun failedVerificationAndExceptionsCannotReportSuccessOrLeaveTheButtonBusy() = runBlocking {

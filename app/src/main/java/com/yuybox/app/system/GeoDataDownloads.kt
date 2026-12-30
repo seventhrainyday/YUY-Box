@@ -79,7 +79,7 @@ internal class GeoDataDownloads(private val transport: GeoDataTransport, private
             // A redirect target or signed URL may be present in the raw exception.
             throw GeoDataNetworkFailure("$label 下载失败（${e.javaClass.simpleName}）", e)
         }
-        if (response.code != 200) throw GeoDataNetworkFailure("$label HTTP ${response.code}")
+        if (response.code != 200) throw GeoDataNetworkFailure("$label HTTP ${response.code}", httpCode = response.code)
         if (response.bytes.size > limit) throw IOException("$label 下载内容过大")
         return response
     }

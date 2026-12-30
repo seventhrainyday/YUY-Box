@@ -470,6 +470,36 @@ class GeoDataUpdaterTest {
         serve(sources.geoipUrl, sources.geoipChecksumUrl, validDat("CN"))
     }
 
+    @Test fun successfulRecheckSurvivesRestartWithoutChangingConfigIdentityOrDataDate() {
+        val root = tempDir("geo-last-check")
+        val platform = serving()
+        var now = dateMs + 1000
+        val updater = GeoDataUpdater(root, platform, nowMs = { now }, sources = sources,
+            directTransportFactory = { platform })
+        assertTrue(updater.updateBlocking().changed)
+        val initial = GeoDataProvisioner.status(root)
+        val meta = File(root, GeoDataProvisioner.META_FILE).readBytes()
+        assertEquals(now, initial.lastSuccess?.timeMs)
+        now += 86_400_000L
+        val recheck = updater.updateBlocking(mode = GeoDataMode.DIRECT)
+        assertTrue(recheck.success && !recheck.changed)
+        val status = GeoDataProvisioner.status(root)
+        assertEquals(initial.dataDate, status.dataDate)
+        assertEquals(initial.updatedAtMs, status.updatedAtMs)
+        assertEquals(now, status.lastSuccess?.timeMs)
+        assertEquals(GeoDataPath.DIRECT, status.lastSuccess?.path)
+        assertEquals(recheck, updater.lastUpdate.value)
+        assertBytes(meta, File(root, GeoDataProvisioner.META_FILE))
+        val failed = updater.updateBlocking(mode = GeoDataMode.PROXY)
+        assertEquals(GeoDataIssue.DISCONNECTED, failed.failure?.issue)
+        assertEquals(failed, updater.lastUpdate.value)
+        assertEquals(status, GeoDataProvisioner.status(root))
+        status.lastSuccess!!.copy(version = "foreign").save(root)
+        assertEquals(null, GeoDataProvisioner.status(root).lastSuccess)
+        File(root, GeoDataCheck.FILE).writeText("invalid")
+        assertEquals(status.copy(lastSuccess = null), GeoDataProvisioner.status(root))
+    }
+
     @Test fun automaticUsesPlatformTransportEvenWithAnotherVpnAndNeverSelectsTheUnderlay() {
         val platform = serving()
         val result = GeoDataUpdater(tempDir("geo-system"), platform, sources = sources,
@@ -504,6 +534,7 @@ class GeoDataUpdaterTest {
             proxyRoute = { route }, proxyTransportFactory = { proxy }).updateBlocking()
         assertTrue(result.message, result.success)
         assertEquals(GeoDataPath.SYSTEM_THEN_PROXY, result.path)
+        assertEquals(GeoDataPath.SYSTEM_THEN_PROXY, result.check?.path)
         assertEquals(4, platform.calls.size)
         assertEquals(platform.calls, proxy.calls)
     }
@@ -518,6 +549,7 @@ class GeoDataUpdaterTest {
         val result = GeoDataUpdater(dir, platform, sources = sources,
             proxyRoute = { route }, proxyTransportFactory = { proxy }).updateBlocking()
         assertFalse(result.success)
+        assertEquals(GeoDataFailure(GeoDataPath.SYSTEM_THEN_PROXY, GeoDataIssue.NETWORK, 504, 502), result.failure)
         listOf("系统网络", "502", "YUY-Box 代理", "504").forEach { assertTrue(result.message, it in result.message) }
         assertEquals(meta, GeoDataProvisioner.readMeta(dir))
         assertEquals(GeoDataState.READY, GeoDataProvisioner.status(dir, verifySha = true).state)

@@ -13,6 +13,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
+import com.yuybox.app.system.GeoDataCheck
+import com.yuybox.app.system.GeoDataPath
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.system.GeoDataStatus
 import com.yuybox.app.ui.state.RoutingAssets
@@ -72,6 +74,17 @@ class RoutingTemplateEditorTest {
         field.performTextReplacement("")
         compose.onNodeWithTag("geo-mirror-save").performClick()
         compose.runOnIdle { assertEquals("", saved.value) }
+    }
+
+    @Test fun displayDataDateIndependentlyOfARecheckAndItsFallbackPath() {
+        val check = GeoDataCheck("test", 172800000L, GeoDataPath.SYSTEM_THEN_PROXY, usedApi = true, usedMirror = true)
+        val status = GeoDataStatus(GeoDataState.READY, dataDate = "2026-12-28", updatedAtMs = 1L, lastSuccess = check)
+        compose.setContent {
+            YuyBoxTheme(AppSettings(language = "zh"), AppearancePalette.MINT) { GeoDataHistory(status) }
+        }
+        compose.onNodeWithText("上次成功", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("数据日期 2026-12-28").assertIsDisplayed()
+        compose.onNodeWithText("系统网络失败 → 代理成功 · GitHub API · 备用镜像").assertIsDisplayed()
     }
 
     @Test fun availableCategoriesAndCompactChoicesUseTheSameDraft() {

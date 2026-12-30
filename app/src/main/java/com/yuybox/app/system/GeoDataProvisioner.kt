@@ -22,6 +22,7 @@ data class GeoDataStatus(
     val updatedAtMs: Long? = null,
     val source: String? = null,
     val detail: String? = null,
+    val lastSuccess: GeoDataCheck? = null,
 )
 
 internal data class GeoDataMeta(
@@ -552,6 +553,7 @@ object GeoDataProvisioner {
             dataDate = dataDate,
             updatedAtMs = updatedAt,
             source = source,
+            lastSuccess = GeoDataCheck.read(filesDir, version),
         )
     }
 

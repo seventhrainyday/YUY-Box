@@ -8,7 +8,7 @@ import com.yuybox.core.model.RouteMode
 internal sealed interface GeoDataProxyRoute {
     data object Disconnected : GeoDataProxyRoute
     class Ready(val endpoint: LocalProxyEndpoint) : GeoDataProxyRoute
-    data class Unavailable(val reason: String) : GeoDataProxyRoute
+    data class Unavailable(val reason: String, val issue: GeoDataIssue = GeoDataIssue.INBOUND) : GeoDataProxyRoute
 }
 
 enum class GeoDataPath { SYSTEM, DIRECT, PROXY, SYSTEM_THEN_PROXY }
@@ -16,7 +16,7 @@ enum class GeoDataPath { SYSTEM, DIRECT, PROXY, SYSTEM_THEN_PROXY }
 internal object GeoDataUpdatePolicy {
     fun proxy(settings: AppSettings): GeoDataProxyRoute {
         if (settings.routeMode == RouteMode.DIRECT) {
-            return GeoDataProxyRoute.Unavailable("当前是直连模式，请切换规则或全局代理模式")
+            return GeoDataProxyRoute.Unavailable("当前是直连模式，请切换规则或全局代理模式", GeoDataIssue.DIRECT_MODE)
         }
         if (!settings.localMixedEnabled) {
             return GeoDataProxyRoute.Unavailable("本地 SOCKS/HTTP 入站未开启，请在设置中开启并连接后再更新")

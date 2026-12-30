@@ -41,6 +41,7 @@ import com.yuybox.app.sub.BackgroundSelectionFallbackPolicy
 import com.yuybox.app.sub.BackgroundUpdateReload
 import com.yuybox.app.sub.SubscriptionUpdateResult
 import com.yuybox.app.sub.SubscriptionScheduler
+import com.yuybox.app.system.GeoDataFailure
 import com.yuybox.app.system.GeoDataProvisioner
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.system.GeoDataStatus
@@ -260,6 +261,7 @@ data class UiState(
     val geodataStatus: GeoDataStatus = GeoDataStatus(GeoDataState.MISSING, detail = "尚未读取"),
     val geodataBusy: Boolean = false,
     val geodataUpdateError: String? = null,
+    val geodataFailure: GeoDataFailure? = null,
     // A fast retry may finish between frames, so a busy flag alone cannot invalidate the index.
     val geodataRevision: Long = 0,
     val updateState: UpdateState = UpdateState(),
@@ -291,14 +293,16 @@ internal suspend fun MutableStateFlow<UiState>.runGeoUpdate(
     while (true) {
         val current = value
         if (current.geodataBusy) return null
-        if (compareAndSet(current, current.copy(geodataBusy = true, geodataUpdateError = null))) break
+        if (compareAndSet(current, current.copy(geodataBusy = true, geodataUpdateError = null, geodataFailure = null))) break
     }
     var status: GeoDataStatus? = null
+    var failure: GeoDataFailure? = null
     var detail: String? = null
     try {
         val (result, installed) = refresh()
         status = installed
         if (result.success && installed.state == GeoDataState.READY) return result
+        failure = result.failure
         detail = LogRedactor.redact(if (result.success) installed.detail.orEmpty() else result.message)
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
@@ -307,10 +311,10 @@ internal suspend fun MutableStateFlow<UiState>.runGeoUpdate(
     } finally {
         update { it.copy(
             geodataStatus = status ?: it.geodataStatus,
-            geodataBusy = false, geodataUpdateError = detail, geodataRevision = it.geodataRevision + 1,
+            geodataBusy = false, geodataUpdateError = detail, geodataFailure = failure, geodataRevision = it.geodataRevision + 1,
         ) }
     }
-    return GeoDataUpdateResult(success = false, message = detail.orEmpty())
+    return GeoDataUpdateResult(success = false, message = detail.orEmpty(), failure = failure, path = failure?.path)
 }
 
 /**
@@ -392,8 +396,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     updateRepo = BuildConfig.UPDATE_REPO,
                     fallbackCipher = app.cipher.usingFallbackKey,
                 ),
-                geodataStatus = GeoDataProvisioner.status(app),
             )
+        }
+        // First install and the worker can finish while the routing editor is visible.
+        viewModelScope.launch {
+            app.geoDataUpdater.lastUpdate.collect { result -> refreshGeoStatus(result) }
         }
         // 守卫阻断提示必须延迟到服务自动恢复有机会接管之后：跳板会先启动 YuyVpnService ACTION_START，
         // 服务把状态置为 STARTING/STARTED。1.0.8 这里在 init 立即判 guard blocking 导致 UI 误报
@@ -607,9 +614,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 selectedScreen = screen,
                 openTunSettings = screen == AppScreen.SETTINGS && openTunSettings,
-                // 进入设置页时刷新 geodata 日期/可用状态（只读文件，不联网、不做全量哈希）。
-                geodataStatus = if (screen == AppScreen.SETTINGS && !it.geodataBusy) GeoDataProvisioner.status(app) else it.geodataStatus,
             )
+        }
+        if (screen == AppScreen.SETTINGS) viewModelScope.launch { refreshGeoStatus() }
+    }
+
+    // The transaction lock also protects network downloads. Never wait on it on the UI thread.
+    private suspend fun refreshGeoStatus(result: GeoDataUpdateResult? = null) {
+        val before = _ui.value
+        if (before.geodataBusy) return
+        val installed = withContext(Dispatchers.IO) { GeoDataProvisioner.status(app) }
+        _ui.update { current ->
+            when {
+                current.geodataBusy || current.geodataRevision != before.geodataRevision -> current
+                result == null -> current.copy(geodataStatus = installed)
+                app.geoDataUpdater.lastUpdate.value !== result -> current
+                else -> current.copy(
+                    geodataStatus = installed,
+                    geodataUpdateError = if (result.success) null else LogRedactor.redact(result.message),
+                    geodataFailure = result.failure,
+                    geodataRevision = current.geodataRevision + 1,
+                )
+            }
         }
     }
 
