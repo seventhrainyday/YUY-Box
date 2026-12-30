@@ -282,6 +282,10 @@ class YuyVpnService : VpnService(), EngineHost {
             lock = controlStateLock,
             currentGeneration = { sessionGeneration.current() },
             currentAcceptSeq = { sessionAcceptSeq.get() },
+            attemptStarted = { token, generation, acceptSeq ->
+                synchronized(controlStateLock) { guardTakeoverAttempts.begin(token, generation, acceptSeq) }
+            },
+            attemptFinished = { token -> guardTakeoverAttempts.finish(token) },
         )
     }
     /** 最近一次 onStartCommand 的 startId（stopSelf(startId) 语义：新 START 送达后旧 stopSelf 不生效）。 */
@@ -296,8 +300,7 @@ class YuyVpnService : VpnService(), EngineHost {
     private var deferTunCloseForFailure: Boolean = false
 
     /** 正在由守卫 VPN 接管失败 TUN 时忽略 onRevoke 的 stopEverything，保留 FAILED/阻断状态。 */
-    @Volatile
-    private var guardTakeoverInProgress: Boolean = false
+    private val guardTakeoverAttempts = GuardTakeoverAttempts()
 
     /** 跳板直接启动 ACTION_START 自动恢复：等待服务给出终态后跳板才拉起 UI。 */
     private val trafficSplitTracker = TrafficSplitTracker()
@@ -2024,7 +2027,7 @@ class YuyVpnService : VpnService(), EngineHost {
         ownershipToken: String,
         expectedGeneration: Long,
         expectedAcceptSeq: Long,
-    ): Boolean {
+    ): GuardTakeoverRollbackResult {
         val currentGeneration: Long
         val currentAcceptSeq: Long
         synchronized(controlStateLock) {
@@ -2051,7 +2054,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     "currentGeneration=$currentGeneration expectedAcceptSeq=$expectedAcceptSeq " +
                     "currentAcceptSeq=$currentAcceptSeq)",
             )
-            return false
+            return GuardTakeoverRollbackResult.KEPT_BLOCKING
         }
         // 1.0.16 修正轮：回滚只停本次接管启动的守卫（ownership token），
         // 不误杀此前已存在的守卫/别的轮次守卫；token 先持久化撤销，
@@ -2081,7 +2084,7 @@ class YuyVpnService : VpnService(), EngineHost {
                     "revocation marker retained, retry/FAILED kept",
             )
         }
-        return rolledBack
+        return if (rolledBack) GuardTakeoverRollbackResult.STOPPED else GuardTakeoverRollbackResult.FAILED
     }
 
     /**
@@ -6698,6 +6701,8 @@ class YuyVpnService : VpnService(), EngineHost {
             return protect(fd)
         }
     }
+
+    override fun isInteractive(): Boolean = runCatching { powerManager.isInteractive }.getOrDefault(false)
 
     override fun protectSocket(fd: Int): Boolean = protect(fd)
 

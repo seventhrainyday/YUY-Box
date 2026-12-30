@@ -499,7 +499,7 @@ class XrayEngine internal constructor(
         pollBackoffLoggedMax = false
         pollJob = scope.launch {
             while (isActive) {
-                delay(pollPolicy.currentIntervalMs.coerceAtLeast(1L))
+                delay(pollPolicy.intervalForPower(host?.isInteractive() ?: false).coerceAtLeast(1L))
                 // 1.0.15 #1-B：取数前捕获代次快照（传参给 pollStatsOnce，emit 时只用该快照盖戳，
                 // 不在 emit 时现读 generation）。每轮重新读取：reload 被拒绝（旧内核继续运行）时
                 // 旧轮询仍以新代次上报，不会被永久丢弃。

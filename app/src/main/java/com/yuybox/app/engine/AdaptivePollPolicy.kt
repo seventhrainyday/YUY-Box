@@ -30,6 +30,10 @@ class AdaptivePollPolicy(
     val currentIntervalMs: Long
         get() = intervalMs
 
+    /** Screen-off traffic must not reset the actual polling delay to one second. */
+    fun intervalForPower(isInteractive: Boolean): Long =
+        if (isInteractive) currentIntervalMs else maxIntervalMs
+
     /** 有流量 / 状态变化 / 轮询失败：立即回到基础间隔，返回恢复后的间隔。 */
     @Synchronized
     fun onActivity(): Long {

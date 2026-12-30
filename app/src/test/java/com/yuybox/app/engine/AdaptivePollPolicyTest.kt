@@ -5,6 +5,26 @@ import org.junit.Test
 
 class AdaptivePollPolicyTest {
     @Test
+    fun screenOffKeepsMaximumDelayEvenWithContinuousTraffic() {
+        val policy = AdaptivePollPolicy(baseIntervalMs = 1_000L)
+        repeat(20) {
+            policy.onActivity()
+            assertEquals(10_000L, policy.intervalForPower(false))
+        }
+        assertEquals(1_000L, policy.intervalForPower(true))
+    }
+
+    @Test
+    fun screenOffPreservesLongConfiguredIntervalsAndIdleState() {
+        val slow = AdaptivePollPolicy(baseIntervalMs = 60_000L)
+        assertEquals(60_000L, slow.intervalForPower(false))
+        val policy = AdaptivePollPolicy(baseIntervalMs = 2_000L)
+        policy.onIdle()
+        assertEquals(10_000L, policy.intervalForPower(false))
+        assertEquals(4_000L, policy.intervalForPower(true))
+    }
+
+    @Test
     fun idleBackoffGrowsToFiveToTenSecondsAndCaps() {
         val policy = AdaptivePollPolicy(baseIntervalMs = 1_000L)
         assertEquals(1_000L, policy.currentIntervalMs)

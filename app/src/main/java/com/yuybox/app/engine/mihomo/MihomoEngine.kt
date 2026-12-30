@@ -685,6 +685,10 @@ class MihomoEngine internal constructor(
     /** 连接轮询等待：流量流报告有流量时立即唤醒；否则按退避后的间隔等待（不持 WakeLock）。 */
     private suspend fun awaitNextConnectionsPoll(nextDelayMs: Long) {
         if (stopping) return
+        if (host?.isInteractive() != true) {
+            delay(connectionsPollPolicy.intervalForPower(false))
+            return
+        }
         logConnectionsBackoff(nextDelayMs)
         if (withTimeoutOrNull(nextDelayMs) { connectionsPollWakeup.receive() } != null) {
             connectionsPollPolicy.onActivity()
@@ -709,6 +713,10 @@ class MihomoEngine internal constructor(
                 nextDelayMs = proxiesPollPolicy.onActivity()
             }
             if (stopping) return
+            if (host?.isInteractive() != true) {
+                delay(proxiesPollPolicy.intervalForPower(false))
+                continue
+            }
             logProxiesBackoff(nextDelayMs)
             if (withTimeoutOrNull(nextDelayMs) { proxiesPollWakeup.receive() } != null) {
                 proxiesPollPolicy.onActivity()

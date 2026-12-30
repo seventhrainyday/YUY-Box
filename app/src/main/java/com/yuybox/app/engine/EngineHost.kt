@@ -137,6 +137,9 @@ interface DefaultInterfaceListener {
  * 且不得依赖服务的 sessionMutex（否则与 start/reload 锁互等）。
  */
 interface EngineHost {
+    /** Screen power state, used to avoid frequent telemetry while the screen is off. */
+    fun isInteractive(): Boolean = true
+
     /** 建立 TUN 并返回 fd。同一时刻只允许一个 TUN：实现负责先关闭旧 fd。 */
     fun openTun(request: TunRequest): Int
 
