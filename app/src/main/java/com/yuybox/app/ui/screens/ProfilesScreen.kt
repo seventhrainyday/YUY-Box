@@ -700,7 +700,7 @@ private fun ProfileCard(
                     )
                     if (isActive) {
                         Spacer(Modifier.width(6.dp))
-                        Text(tr("● 当前使用", "● Active"), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+                        Text(if (ui.serviceStatus == com.yuybox.app.service.ConnectionStatus.STARTED && ui.connectedProfileName == profile.name && ui.pendingRestartNotice == null) tr("● 当前使用", "● Active") else tr("● 已选择", "● Selected"), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
                     }
                 }
                 Spacer(Modifier.height(4.dp))
@@ -807,7 +807,7 @@ private fun ProfileCard(
             Box(
                 Modifier.align(Alignment.TopEnd).size(23.dp).background(Brush.linearGradient(listOf(Color(0xFF65EDFF), Color(0xFF009BFF))), CircleShape).border(1.dp, Color.White.copy(alpha = 0.9f), CircleShape),
                 contentAlignment = Alignment.Center,
-            ) { Icon(YuyIcons.Check, contentDescription = tr("当前使用", "Active"), tint = Color.White, modifier = Modifier.size(16.dp)) }
+            ) { Icon(YuyIcons.Check, contentDescription = tr("已选择", "Selected"), tint = Color.White, modifier = Modifier.size(16.dp)) }
         }
     }
 
