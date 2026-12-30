@@ -25,7 +25,6 @@ import com.yuybox.app.util.ConfigHash
 import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineConfigResult
 import com.yuybox.core.config.EngineConfigs
-import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.config.FakeIpRangeGuard
 import com.yuybox.core.config.RoutingDiagnostics
 import com.yuybox.core.config.RoutingGeoMatcher
@@ -33,7 +32,6 @@ import com.yuybox.core.config.resolvedIpv6
 import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteRule
-import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
 import java.io.File
 import java.time.LocalDate
@@ -59,7 +57,11 @@ internal suspend fun MainViewModel.testRoutes(
     val app = getApplication<YuyBoxApp>()
     val settings = state.settings
     val rules = state.rules
-    val needed = RuleSets.requiredTags(settings, rules)
+    val profiles = state.routingSnapshot().enabledProfiles()
+    val base = ConfigRequest(profiles, state.groups, rules, settings.selectedProfileId, settings,
+        ruleSetDir = app.ruleSetUpdater.directory.absolutePath, workingDir = app.filesDir.absolutePath)
+    val needed = RouteDataRequirements(base, selfCheck)
+    val engine = needed.engine
     val samples = if (selfCheck) RouteProbes.samples(rules) else emptyList()
     val hosts = (inputs + samples.map { it.host }).mapNotNull(RoutingDiagnostics::normalizeHost)
         .filter(String::isNotEmpty).distinct()
@@ -75,7 +77,7 @@ internal suspend fun MainViewModel.testRoutes(
     val cached = mutableSetOf<String>()
     val srs = mutableMapOf<String, Map<String, Boolean?>>()
     val oldSrs = mutableSetOf<String>()
-    for (tag in needed) {
+    for (tag in needed.srs) {
         currentCoroutineContext().ensureActive()
         val snapshot = app.ruleSetUpdater.readCached(tag) ?: continue
         cached += tag
@@ -89,10 +91,10 @@ internal suspend fun MainViewModel.testRoutes(
         }
     }
     val dat = mutableMapOf<String, Map<String, Boolean?>>()
-    val datTags = needed.mapTo(mutableSetOf()) { it.lowercase() }
-    val assets = synchronized(GeoDataTransaction.lock) {
+    val datTags = needed.dat
+    val assets = if (datTags.isEmpty()) RoutingAssets(emptySet(), cached) else synchronized(GeoDataTransaction.lock) {
         val status = GeoDataProvisioner.status(app)
-        if (status.state != GeoDataState.READY || needed.isEmpty()) RoutingAssets(emptySet(), cached, status)
+        if (status.state != GeoDataState.READY) RoutingAssets(emptySet(), cached, status)
         else try {
             val available = availableGeoTags(files)
             dat.putAll(RoutingDat.match(File(files, GeoDataProvisioner.GEOSITE_FILE), false, datTags, domains))
@@ -112,16 +114,13 @@ internal suspend fun MainViewModel.testRoutes(
     val matcher = RoutingGeoMatcher { engine, tag, host ->
         (if (engine == KernelEngine.SING_BOX) srs else dat)[tag]?.get(host)
     }
-    val profiles = state.routingSnapshot().enabledProfiles()
-    val base = ConfigRequest(profiles, state.groups, rules, settings.selectedProfileId, settings,
-        ruleSetDir = app.ruleSetUpdater.directory.absolutePath, availableRuleSets = cached,
-        workingDir = files.absolutePath, geoDataAvailable = missingDat.isEmpty())
-    val engine = EngineSelection.resolve(base)
     val lookup = if (manualApp == null) rules else rules + RouteRule("test", RuleType.PACKAGE, manualApp)
     val host = AppRouteHost.read(app, lookup, settings, excludeSelf = false)
     val ipv6 = ConnectionManager.hasGlobalIpv6(app)
     val activeProxy = ServiceState.geoProxyRoute() as? GeoDataProxyRoute.Ready
     val request = base.copy(
+        availableRuleSets = cached,
+        geoDataAvailable = assets.geoStatus?.state == GeoDataState.READY && missingDat.isEmpty(),
         settings = settings.resolvedIpv6(ipv6),
         platform = host.platform.copy(
             ipv6Available = ipv6, lanDnsServers = ConnectionManager.lanDnsServers(app),
@@ -153,8 +152,10 @@ internal suspend fun MainViewModel.testRoutes(
     }
     val checks = mutableListOf<RouteCheck>()
     val dataFix = if (useSrs) RouteFix.SRS else RouteFix.GEO
-    if (needed.isNotEmpty()) {
-        checks += checkRouteData(RouteFix.SRS, needed.size, needed - cached, oldSrs.isNotEmpty(), srs)
+    if (needed.srs.isNotEmpty()) {
+        checks += checkRouteData(RouteFix.SRS, needed.srs.size, needed.srs - cached, oldSrs.isNotEmpty(), srs)
+    }
+    if (datTags.isNotEmpty()) {
         checks += checkRouteData(RouteFix.GEO, datTags.size, missingDat,
             staleGeo(assets.geoStatus?.dataDate, LocalDate.now(ZoneOffset.UTC)), dat)
     }

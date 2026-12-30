@@ -1,7 +1,10 @@
 package com.yuybox.app.ui.state
 
+import com.yuybox.app.service.connectionGeoTags
 import com.yuybox.app.test.RouteProbeLevel
 import com.yuybox.app.test.RouteProbeSample
+import com.yuybox.core.config.ConfigRequest
+import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.config.RoutingDiagnostics
 import com.yuybox.core.config.RoutingMatch
 import com.yuybox.core.model.KernelEngine
@@ -66,6 +69,17 @@ internal data class RouteReport(
                 item.sample?.label, item.fix.label.takeIf { item.level != RouteProbeLevel.PASS })
             appendLine(fields.joinToString(" · "))
         }
+    }
+}
+
+/** A self-check covers the selected connection. Manual simulation compares all engines. */
+internal class RouteDataRequirements(request: ConfigRequest, selfCheck: Boolean) {
+    val engine = EngineSelection.resolve(request)
+    val srs = if (!selfCheck || engine == KernelEngine.SING_BOX) request.connectionGeoTags(KernelEngine.SING_BOX) else emptySet()
+    val dat = when {
+        !selfCheck -> request.connectionGeoTags(KernelEngine.MIHOMO) + request.connectionGeoTags(KernelEngine.XRAY)
+        engine == KernelEngine.SING_BOX -> emptySet()
+        else -> request.connectionGeoTags(engine)
     }
 }
 
