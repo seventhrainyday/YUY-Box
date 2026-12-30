@@ -7,6 +7,15 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      record_dependency_hashes:
+        description: 'Maintenance: export dependency SHA-256 metadata for review'
+        type: boolean
+        default: false
+      refresh_config_goldens:
+        description: 'Maintenance: export generated config goldens for manual review; not release evidence'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -142,7 +151,15 @@ jobs:
           profile: pixel_6
           target: google_apis
           disable-animations: true
-          script: ./gradlew --no-daemon :app:connectedDebugAndroidTest
+          script: ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:connectedDebugAndroidTest
+
+      - name: Export dependency metadata from emulator configuration
+        if: always() && inputs.record_dependency_hashes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dependency-verification-instrumented-${{ github.sha }}
+          path: gradle/verification-metadata.xml
+          if-no-files-found: error
 
       - name: Count instrumented test results for this commit
         if: always() && steps.emulator.outcome != 'skipped'
@@ -264,7 +281,17 @@ jobs:
 
       - name: Unit tests (core-model, core-link, core-config, core-backup, app)
         id: unit
-        run: ./gradlew --no-daemon :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
+        env:
+          YUYBOX_UPDATE_GOLDEN: ${{ inputs.refresh_config_goldens && '1' || '0' }}
+        run: ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
+
+      - name: Export config goldens for review
+        if: always() && inputs.refresh_config_goldens
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reviewed-config-candidates-${{ github.sha }}
+          path: core-config/src/test/resources/golden/
+          if-no-files-found: error
 
       - name: Count unit test results for this commit
         if: always() && steps.unit.outcome != 'skipped'
@@ -284,7 +311,7 @@ jobs:
           if-no-files-found: error
 
       - name: Lint (Debug and Release)
-        run: ./gradlew --no-daemon :app:lintDebug :app:lintRelease
+        run: ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:lintDebug :app:lintRelease
 
       - name: Build APKs (signed release when signing secrets exist; tags require signing)
         id: build
@@ -302,16 +329,24 @@ jobs:
             printf '%s' "$YUYBOX_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             export YUYBOX_KEYSTORE="$RUNNER_TEMP/release.jks"
             export YUYBOX_KEYSTORE_PASSWORD YUYBOX_KEY_ALIAS YUYBOX_KEY_PASSWORD
-            ./gradlew --no-daemon :app:assembleRelease
+            ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:assembleRelease
             echo "build_type=release" >> "$GITHUB_OUTPUT"
           elif [ "${YUYBOX_REQUIRE_RELEASE_SIGNING:-}" = "true" ]; then
             echo "::error::Tag builds require signing secrets (YUYBOX_KEYSTORE_BASE64 etc.); refusing to build an unsigned release."
             exit 1
           else
             echo "Signing secrets absent: building debug APKs (not for release)."
-            ./gradlew --no-daemon :app:assembleDebug
+            ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:assembleDebug
             echo "build_type=debug" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Export dependency metadata from build configurations
+        if: always() && inputs.record_dependency_hashes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dependency-verification-build-${{ github.sha }}
+          path: gradle/verification-metadata.xml
+          if-no-files-found: error
 
       - name: Assert tag version equals built VERSION_NAME and VERSION_CODE
         if: startsWith(github.ref, 'refs/tags/v')

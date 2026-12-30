@@ -1016,11 +1016,13 @@ class SessionGateTest {
 
     @Test
     fun scopedHostBlocksLateOldEngineFromClosingNewTun() {
+        var interactive = false
         var closed = 0
         var opened = 0
         var registered = 0
         var protectedCalls = 0
         val delegate = object : EngineHost {
+            override fun isInteractive(): Boolean = interactive
             override fun openTun(request: TunRequest): Int {
                 opened++
                 return 7
@@ -1063,6 +1065,9 @@ class SessionGateTest {
             isCurrent = { current },
             onStaleCall = { staleLogs += it },
         )
+        assertFalse(host.isInteractive())
+        interactive = true
+        assertTrue(host.isInteractive())
         host.closeTun()
         assertEquals(1, closed)
         assertEquals(7, host.openTun(TunRequest()))

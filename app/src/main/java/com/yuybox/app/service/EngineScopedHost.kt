@@ -32,6 +32,7 @@ internal class EngineScopedHost(
     private val registerTunScoped: ((Any, String) -> Boolean)? = null,
     private val protectScoped: ((Any, Int) -> Boolean)? = null,
 ) : EngineHost {
+    override fun isInteractive(): Boolean = delegate.isInteractive()
 
     override fun openTun(request: TunRequest): Int {
         if (!isCurrent()) {
