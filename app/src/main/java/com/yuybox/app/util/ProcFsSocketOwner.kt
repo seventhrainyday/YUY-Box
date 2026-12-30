@@ -29,17 +29,35 @@ object ProcFsSocketOwner {
             17 -> udp
             else -> return null
         }
-        return runCatching {
-            val source = InetAddress.getByName(sourceAddress).address
-            val dest = InetAddress.getByName(destinationAddress).address
-            // 两张表都读成功才能排除 IPv4-mapped IPv6 上同端口的另一应用。
-            val matches = files.flatMap { file ->
-                file.useLines { lines ->
-                    lines.drop(1).mapNotNull(::parseProcNetLine).filter { it.local.port == sourcePort }.toList()
-                }
+        return lookup(protocol, sourceAddress, sourcePort, destinationAddress, destinationPort, files) { Thread.sleep(8) }
+    }
+
+    internal fun lookup(
+        protocol: Int, sourceAddress: String, sourcePort: Int, destinationAddress: String, destinationPort: Int,
+        files: List<File>, waitForSyn: () -> Unit,
+    ): Int? = try {
+        val source = InetAddress.getByName(sourceAddress).address
+        val dest = InetAddress.getByName(destinationAddress).address
+        // 两张表均须可读，排除 IPv4-mapped IPv6 上同端口的其他应用。
+        fun snapshot() = files.flatMap { file ->
+            file.bufferedReader().use { reader ->
+                check(reader.readLine()?.contains("local_address") == true)
+                reader.lineSequence().filter { it.isNotBlank() }.map { checkNotNull(parseProcNetLine(it)) }
+                    .filter { it.local.port == sourcePort }.toList()
             }
-            uniqueOwner(protocol, source, sourcePort, dest, destinationPort, matches)
-        }.getOrNull()
+        }
+        val first = snapshot()
+        // 首个 SYN 可早于 procfs 条目。仅在源端口完全缺席时重读一次，绝不重试歧义、过期或权限错误。
+        val entries = if (protocol == 6 && first.isEmpty()) {
+            waitForSyn()
+            snapshot()
+        } else first
+        uniqueOwner(protocol, source, sourcePort, dest, destinationPort, entries)
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        null
+    } catch (_: Exception) {
+        null
     }
 
     /** 已连接 socket 必须匹配对端，未连接 UDP 可绑定通配地址。歧义或过期条目不能用于路由。 */
@@ -51,7 +69,7 @@ object ProcFsSocketOwner {
         val remote = normalizeAddress(dest)
         val uids = mutableSetOf<Int>()
         for (entry in entries) {
-            if (entry.local.port != sourcePort || entry.inode == "0") continue
+            if (entry.local.port != sourcePort || (entry.inode.toULongOrNull() ?: 0uL) == 0uL) continue
             val isUdp = protocol == 17
             if (!isUdp && (protocol != 6 || entry.state !in 1..3)) continue
             val localAddress = normalizeAddress(entry.local.address)

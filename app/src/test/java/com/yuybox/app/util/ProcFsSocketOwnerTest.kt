@@ -4,9 +4,45 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class ProcFsSocketOwnerTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun tcpRereadsBothTablesOnlyWhenTheSynPortHasNotAppearedYet() {
+        val tables = listOf(temp.newFile("tcp"), temp.newFile("tcp6"))
+        val header = "sl local_address rem_address st\n"
+        val row = "0: 0100007F:0050 0200007F:C350 02 0:0 00:0 0 10123 0 12345\n"
+        val mapped = "0: 0000000000000000FFFF00000100007F:0050 0000000000000000FFFF00000200007F:C350 02 0:0 00:0 0 10124 0 12345\n"
+        fun owner(protocol: Int = 6, wait: () -> Unit = { throw AssertionError("unexpected retry") }) =
+            ProcFsSocketOwner.lookup(protocol, "127.0.0.1", 80, "127.0.0.2", 50000, tables, wait)
+
+        tables.forEach { it.writeText(header) }
+        assertNull(owner(17))
+        var attempts = 0
+        assertNull(owner { attempts++ })
+        assertEquals(1, attempts)
+        assertEquals(10124, owner { tables[1].appendText(mapped) })
+        tables[0].appendText(row)
+        assertNull(owner()) // two UIDs, including mapped IPv6
+        tables[1].writeText(header)
+        assertEquals(10123, owner()) // no cached UID
+        for (invalid in listOf(row.replace("10123", "0"), row.replace("12345", "0"), row.replace("C350", "C351"))) {
+            tables[0].writeText(header + invalid)
+            assertNull(owner())
+        }
+        tables[0].writeText(header + row)
+        tables[1].writeText(header + "truncated")
+        assertNull(owner())
+        tables[1].writeText("")
+        assertNull(owner())
+        tables[1].delete()
+        assertNull(owner())
+    }
+
     @Test
     fun parsesLittleEndianProcIpv4AddressAndPort() {
         val parsed = ProcFsSocketOwner.parseProcAddress("0100007F:0050")
