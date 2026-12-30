@@ -2004,7 +2004,23 @@ private class Generator(private val request: ConfigRequest) {
         // An explicit proxy client must not be redirected to DIRECT by LAN/user bypass rules.
         if (settings.localMixedEnabled && !isDirectMode && finalTag.isNotBlank()) {
             jsonRules += buildJsonObject {
-                putJsonArray("inbound") { add(JsonPrimitive("mixed-in")) }
+                val probe = request.platform.routeProbeSource?.takeIf { isRuleMode }
+                if (probe == null) {
+                    putJsonArray("inbound") { add(JsonPrimitive("mixed-in")) }
+                } else {
+                    // Only diagnostic HTTPS sockets use normal rules. No additional listener.
+                    put("type", "logical")
+                    put("mode", "and")
+                    putJsonArray("rules") {
+                        add(buildJsonObject { put("inbound", "mixed-in") })
+                        add(buildJsonObject {
+                            put("source_ip_cidr", "$probe/32")
+                            put("network", "tcp")
+                            put("port", 443)
+                            put("invert", true)
+                        })
+                    }
+                }
                 put("action", "route")
                 put("outbound", finalTag)
             }

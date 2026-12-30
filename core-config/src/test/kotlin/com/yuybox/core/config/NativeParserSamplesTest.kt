@@ -51,7 +51,10 @@ class NativeParserSamplesTest {
                 val base = EngineFixtures.request(listOf(node), settings = EngineFixtures.baseSettings(mode))
                 val request = base.copy(
                     settings = base.settings.copy(dns = base.settings.dns.copy(fakeIp = fakeIp)),
-                    platform = base.platform.copy(lanDnsServers = if (privateDns) listOf("192.168.1.53") else emptyList()),
+                    platform = base.platform.copy(
+                        lanDnsServers = if (privateDns) listOf("192.168.1.53") else emptyList(),
+                        routeProbeSource = if (mode == RouteMode.RULE && privateDns) "127.1.2.3" else null,
+                    ),
                 )
                 sample("${mode.name.lowercase()}-fake$fakeIp-lan$privateDns", request, engine)
             }

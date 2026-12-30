@@ -80,6 +80,17 @@ class ActiveSessionStoreTest {
     }
 
     @Test
+    fun probeSourceIsOptionalForOldSessionsAndMustStayOnLoopback() {
+        store.writeCommitted(oldMeta, "old")
+        assertEquals(null, (store.load() as ActiveLoadResult.Ready).meta.routeProbeSource)
+        val source = com.yuybox.core.config.RouteProbeSource.newAddress()
+        store.writeCommitted(newMeta.copy(routeProbeSource = source), "new")
+        assertEquals(source, (store.load() as ActiveLoadResult.Ready).meta.routeProbeSource)
+        store.writeCommitted(newMeta.copy(routeProbeSource = "example.org"), "invalid")
+        assertTrue(store.load() is ActiveLoadResult.Unavailable)
+    }
+
+    @Test
     fun writesAndLoadsRoundTripWithFormatSpecificConfigFile() {
         store.write(newMeta, "mixed-port: 7890\n")
         assertTrue(File(dir, "config.yaml").isFile)

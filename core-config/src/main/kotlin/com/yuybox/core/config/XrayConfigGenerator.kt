@@ -1097,10 +1097,23 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }, outboundTag = "block", balancerTag = null)
         }
         if (settings.localMixedEnabled && !isDirect && finalTag.isNotBlank()) {
-            routeRules += ruleObj({
-                putJsonArray("inboundTag") { add(JsonPrimitive("mixed-in")) }
-            }, outboundTag = if (finalIsBalancer) null else finalTag,
-                balancerTag = if (finalIsBalancer) finalTag else null)
+            // Xray field rules are conjunctive. Force the complement of the probe tuple
+            // (source, TCP, 443) with three ordered rules rather than widening any user rule.
+            fun forceMixed(condition: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) {
+                routeRules += ruleObj({
+                    putJsonArray("inboundTag") { add(JsonPrimitive("mixed-in")) }
+                    condition()
+                }, outboundTag = if (finalIsBalancer) null else finalTag,
+                    balancerTag = if (finalIsBalancer) finalTag else null)
+            }
+            val probe = request.platform.routeProbeSource?.takeIf { isRule }
+            if (probe == null) {
+                forceMixed { }
+            } else {
+                forceMixed { putJsonArray("sourceIP") { add(JsonPrimitive("!$probe/32")) } }
+                forceMixed { put("network", "udp") }
+                forceMixed { put("port", "1-442,444-65535") }
+            }
         }
         // hijack-dns 收窄范围：发往局域网路由器/私有 IP 的 53 查询不劫持，直接直连（在 port 53 劫持之前）。
         // 1.0.16 #8：私网段与 bypassLan 共用 [LanBypassRules]（RFC1918 + 链路本地）。

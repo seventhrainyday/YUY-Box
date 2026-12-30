@@ -148,6 +148,8 @@ object ServiceState {
     /** 当前生效的路由模式/绕过大陆（供通知栏展示；由服务在读取设置时同步）。 */
     val routeMode = MutableStateFlow(RouteMode.RULE)
     @Volatile internal var committedGeoProxy: GeoDataProxyRoute = GeoDataProxyRoute.Disconnected
+    // A pending reload can already have replaced active/meta.json. Only use confirmed UIDs while connected.
+    @Volatile internal var committedAppUids: Map<String, Int> = emptyMap()
     internal fun geoProxyRoute(): GeoDataProxyRoute =
         if (status.value == ConnectionStatus.STARTED) committedGeoProxy else GeoDataProxyRoute.Disconnected
 
@@ -315,6 +317,7 @@ object ServiceState {
     /** 清空会话元数据（连接失败/停止后不留半状态；下一次成功启动再提交）。 */
     fun resetSessionMetadata() {
         committedGeoProxy = GeoDataProxyRoute.Disconnected
+        committedAppUids = emptyMap()
         profileTags.value = emptyMap()
         tagProfiles.value = emptyMap()
         groupTags.value = emptyMap()

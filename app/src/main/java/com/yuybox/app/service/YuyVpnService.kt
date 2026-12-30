@@ -2015,7 +2015,10 @@ class YuyVpnService : VpnService(), EngineHost {
 
     /** 25：会话成功提交后才同步当前生效的 routeMode/bypassCn（界面与运行一致，失败不提前改显示）。 */
     private fun commitSessionSettings(settings: AppSettings) {
-        ServiceState.committedGeoProxy = com.yuybox.app.system.GeoDataUpdatePolicy.proxy(settings)
+        ServiceState.committedAppUids = currentMeta.appRouteUids
+        ServiceState.committedGeoProxy = com.yuybox.app.system.GeoDataUpdatePolicy.proxy(
+            settings, currentMeta.routeProbeSource, currentMeta.finalTag,
+        )
         ServiceState.routeMode.value = settings.routeMode
         ServiceState.bypassCn.value = settings.bypassCn
     }

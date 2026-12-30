@@ -1,0 +1,227 @@
+package com.yuybox.app.test
+
+import com.yuybox.app.service.LogLine
+import com.yuybox.app.service.ServiceState
+import com.yuybox.app.sub.LocalProxyEndpoint
+import com.yuybox.app.sub.SubscriptionHttpClients
+import com.yuybox.app.system.GeoDataProxyRoute
+import com.yuybox.core.config.RouteProbeSource
+import com.yuybox.core.config.RoutingPlan
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.RouteMode
+import com.yuybox.core.model.RouteRule
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
+import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Request
+
+/** Deliberately separate from node latency tests, which force a specific proxy or protect the socket. */
+internal object RouteProbes {
+    private val slots = Semaphore(3)
+
+    fun samples(rules: List<RouteRule>): List<RouteProbeSample> {
+        val tags = RoutingPlan.geoTags(rules).map { it.lowercase() }.toSet()
+        val standard = setOf(RouteProbeSample.YOUTUBE, RouteProbeSample.TELEGRAM, RouteProbeSample.GOOGLE, RouteProbeSample.CHINA)
+        return RouteProbeSample.entries.filter { sample ->
+            sample.category == null || sample in standard || sample.category.tags.any { it in tags }
+        }
+    }
+
+    suspend fun run(
+        engine: KernelEngine,
+        samples: List<RouteProbeSample>,
+        expectedConfigHash: String?,
+        expected: (String) -> RouteProbeExpected?,
+    ): List<RouteProbeResult> = withContext(Dispatchers.IO) {
+        val route = ServiceState.geoProxyRoute()
+        val generation = ServiceState.appliedGeneration.value
+        val groups = ServiceState.groups.value
+        val targets = samples.distinct()
+        val issue = unavailable(engine, route, expectedConfigHash)
+        if (issue != null) {
+            return@withContext targets.map { sample ->
+                RouteProbeResult(sample, RouteProbeLevel.WARNING, issue, needsInbound = route is GeoDataProxyRoute.Unavailable)
+            }.also { log(engine, it.take(1)) }
+        }
+        route as GeoDataProxyRoute.Ready
+        fun current() = ServiceState.geoProxyRoute() === route && ServiceState.appliedGeneration.value == generation &&
+            ServiceState.engine.value == engine && ServiceState.routeMode.value == RouteMode.RULE &&
+            ServiceState.appliedConfigHash.value == expectedConfigHash && ServiceState.groups.value == groups
+        // The simulator and its Geo readers may have per-batch caches. Call it serially, before I/O.
+        val predictions = targets.associateWith { expected(it.host) }
+        val results = targets.map { sample ->
+            async {
+                slots.withPermit {
+                    if (!current()) return@withPermit changed(sample)
+                    val prediction = predictions[sample]
+                    val liveTag = resolveTag(engine, route, prediction)
+                    probe(engine, route, sample, prediction, liveTag, ::current)
+                }
+            }
+        }.awaitAll()
+        val checked = if (current()) results else targets.map(::changed)
+        log(engine, checked)
+        checked
+    }
+
+    private fun unavailable(engine: KernelEngine, route: GeoDataProxyRoute, expectedConfigHash: String?): String? = when {
+        route is GeoDataProxyRoute.Disconnected -> "请先连接 YUY-Box，未发送拨测请求"
+        ServiceState.engine.value != engine -> "当前内核与检查配置不同，请重连"
+        ServiceState.routeMode.value != RouteMode.RULE -> "请切换到规则模式并重连后拨测"
+        route !is GeoDataProxyRoute.Ready -> "请在设置中开启本地 SOCKS/HTTP 入站并重连后拨测"
+        route.routeProbeSource?.let(RouteProbeSource::valid) != true -> "当前连接没有分流拨测通道，请重新连接"
+        expectedConfigHash.isNullOrBlank() || ServiceState.appliedConfigHash.value != expectedConfigHash ->
+            "当前配置与运行中的连接不一致，未发送拨测请求，请先重连"
+        else -> null
+    }
+
+    private fun changed(sample: RouteProbeSample) =
+        RouteProbeResult(sample, RouteProbeLevel.WARNING, "拨测期间连接发生变化，本次结果已作废")
+
+    private fun resolveTag(engine: KernelEngine, route: GeoDataProxyRoute.Ready, expected: RouteProbeExpected?): String? {
+        val ref = expected?.outbound ?: return null
+        return when {
+            ref == OutboundRefs.DIRECT -> if (engine == KernelEngine.MIHOMO) "DIRECT" else "direct"
+            ref == OutboundRefs.BLOCK -> if (engine == KernelEngine.MIHOMO) "REJECT" else "block"
+            ref == OutboundRefs.PROXY -> route.finalTag
+            OutboundRefs.isProfile(ref) -> ServiceState.profileTags.value[OutboundRefs.profileId(ref)]
+            OutboundRefs.isGroup(ref) -> ServiceState.groupTags.value[OutboundRefs.groupId(ref)]
+            else -> null
+        }
+    }
+
+    private suspend fun probe(
+        engine: KernelEngine,
+        route: GeoDataProxyRoute.Ready,
+        sample: RouteProbeSample,
+        prediction: RouteProbeExpected?,
+        liveTag: String?,
+        current: () -> Boolean,
+    ): RouteProbeResult = coroutineScope {
+        val baseline = ServiceState.logs.value.lastOrNull()?.id ?: 0L
+        val active = ServiceState.connections.value.keys.toSet()
+        val socket = ProbeLoopbackSockets(checkNotNull(route.routeProbeSource), current)
+        val call = socket.call(route.endpoint, sample)
+        val response = async(Dispatchers.IO) {
+            try {
+                call.execute().use { reply ->
+                    val ip = if (sample == RouteProbeSample.EXIT && reply.isSuccessful) {
+                        RouteProbePolicy.exitIp(reply.peekBody(4096).string())
+                    } else null
+                    reply.code to ip
+                }
+            } catch (_: IOException) {
+                // Never include URLs, node addresses or authentication errors in an exported result.
+                null to null
+            } catch (_: SecurityException) {
+                null to null
+            }
+        }
+        var actual = emptySet<String>()
+        var observedSource: String? = null
+        try {
+            var remaining = 12 // Allow late native access log delivery after a short-lived connection.
+            while (current()) {
+                val source = socket.boundSource
+                if (source != observedSource) {
+                    // An authentication challenge can open another local proxy connection.
+                    observedSource = source
+                    actual = emptySet()
+                }
+                if (source != null && actual.isEmpty()) {
+                    actual = RouteProbeEvidence.fromConnections(
+                        engine, ServiceState.connections.value.values, active, source, sample.host,
+                    ).ifEmpty {
+                        val fresh = ServiceState.logs.value.takeLastWhile { it.id > baseline }.map { it.message }
+                        RouteProbeEvidence.fromLogs(engine, fresh, source, sample.host)
+                    }
+                }
+                if (response.isCompleted && (actual.isNotEmpty() || source == null || --remaining == 0)) break
+                delay(100)
+            }
+            if (!current()) return@coroutineScope changed(sample)
+            val (http, ip) = response.await()
+            if (http == null && !socket.connected) {
+                return@coroutineScope RouteProbeResult(sample, RouteProbeLevel.WARNING,
+                    "本地拨测通道无法建立，未验证目标，请检查入站并重连", needsInbound = true)
+            }
+            RouteProbePolicy.evaluate(sample, prediction, liveTag, actual, http, ip)
+        } finally {
+            if (!response.isCompleted) call.cancel()
+        }
+    }
+
+    private fun log(engine: KernelEngine, results: List<RouteProbeResult>) {
+        if (results.isEmpty()) return
+        ServiceState.appendLogs(results.map {
+            val level = if (it.level == RouteProbeLevel.PASS) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN
+            LogLine(System.currentTimeMillis(), level, ServiceState.levelName(level),
+                "[route-probe] engine=" + engine.wire + " sample=" + it.sample.name + " result=" + it.level + " " + it.reason)
+        })
+        // Keep a single redacted audit line even if the display threshold suppresses details.
+        val level = if (results.all { it.level == RouteProbeLevel.PASS }) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN
+        val summary = results.joinToString(" ") { it.sample.name + "=" + it.level.name }
+        ServiceState.appendLogs(listOf(LogLine(System.currentTimeMillis(), level, ServiceState.levelName(level),
+            "[route-probe] engine=" + engine.wire + " " + summary)), force = true)
+    }
+}
+
+/** The only socket opened is to the authenticated (when configured) in-process HTTP proxy. */
+internal class ProbeLoopbackSockets(private val address: String, private val current: () -> Boolean) : SocketFactory() {
+    init { require(RouteProbeSource.valid(address)) }
+
+    @Volatile private var clientSocket: Socket? = null
+    val connected: Boolean get() = clientSocket?.isConnected == true
+    @Volatile var boundSource: String? = null
+        private set
+
+    fun call(endpoint: LocalProxyEndpoint, sample: RouteProbeSample): Call {
+        require(endpoint.host == "127.0.0.1" && endpoint.port in 1..65535)
+        val client = SubscriptionHttpClients.viaProxy(endpoint).newBuilder()
+            .socketFactory(this)
+            .followRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(7, TimeUnit.SECONDS)
+            .build()
+        val request = Request.Builder().url("https://" + sample.host + "/")
+            .header("User-Agent", "YUY-Box/1.0")
+            .header("Connection", "close")
+            .apply { if (sample != RouteProbeSample.EXIT) head() }
+            .build()
+        return client.newCall(request)
+    }
+
+    override fun createSocket(): Socket {
+        if (!current()) throw IOException("Session changed")
+        val socket = Socket(Proxy.NO_PROXY)
+        try {
+            socket.bind(InetSocketAddress(InetAddress.getByName(address), 0))
+            clientSocket = socket
+            boundSource = address + ":" + socket.localPort
+            return socket
+        } catch (e: Exception) {
+            socket.close()
+            throw e
+        }
+    }
+
+    override fun createSocket(host: String, port: Int): Socket = throw IOException("Unbound probe")
+    override fun createSocket(host: InetAddress, port: Int): Socket = throw IOException("Unbound probe")
+    override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket = throw IOException("Unbound probe")
+    override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket = throw IOException("Unbound probe")
+}

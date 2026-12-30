@@ -6,6 +6,23 @@ import com.yuybox.core.model.effectiveIpv6
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteRule
+import java.security.SecureRandom
+
+/** An in-process route selector, never a substitute for mixed inbound authentication. */
+object RouteProbeSource {
+    fun newAddress(): String {
+        val random = SecureRandom()
+        return (1..3).joinToString(".", prefix = "127.") { (random.nextInt(254) + 1).toString() }
+    }
+
+    fun valid(address: String): Boolean {
+        val parts = address.split('.')
+        return parts.size == 4 && parts.first() == "127" && parts.drop(1).all {
+            val n = it.toIntOrNull()
+            n != null && n in 1..254 && it == n.toString()
+        }
+    }
+}
 
 data class ConfigPlatform(
     val isAndroid: Boolean = true,
@@ -18,7 +35,13 @@ data class ConfigPlatform(
     val androidProcessLookupAvailable: Boolean = false,
     /** 被本次 VPN 分应用策略或引擎自身排除策略挡在 TUN 外的目标 UID。 */
     val excludedAppUids: Set<Int> = emptySet(),
-)
+    /** Host-selected loopback alias for TCP/443 probes through an already enabled mixed listener. */
+    val routeProbeSource: String? = null,
+) {
+    init {
+        require(routeProbeSource == null || RouteProbeSource.valid(routeProbeSource))
+    }
+}
 
 data class ConfigRequest(
     val profiles: List<ProxyProfile>,

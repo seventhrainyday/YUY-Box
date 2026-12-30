@@ -925,7 +925,13 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         if (settings.ipv6Mode == Ipv6Mode.DISABLED) ruleLines += "IP-CIDR6,::/0,REJECT,no-resolve"
         // An explicit local proxy client must not fall through to user DIRECT/bypass rules.
         if (settings.localMixedEnabled && !isDirect && finalTag.isNotBlank()) {
-            ruleLines += "IN-TYPE,HTTP/HTTPS/SOCKS,$finalTag"
+            val probe = request.platform.routeProbeSource?.takeIf { isRule }
+            ruleLines += if (probe == null) {
+                "IN-TYPE,HTTP/HTTPS/SOCKS,$finalTag"
+            } else {
+                val diagnostic = "AND,((SRC-IP-CIDR,$probe/32),(NETWORK,tcp),(DST-PORT,443))"
+                "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,(($diagnostic)))),$finalTag"
+            }
         }
         // TUN LAN traffic keeps its independent local DNS/direct path.
         for (suffix in DnsServerRules.LAN_DOMAIN_SUFFIXES) ruleLines += "DOMAIN-SUFFIX,$suffix,${if (lanServers.isEmpty()) "REJECT" else "DIRECT"}"

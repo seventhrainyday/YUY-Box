@@ -1,0 +1,231 @@
+package com.yuybox.app.test
+
+import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.app.service.ConnectionView
+import com.yuybox.app.service.LogLine
+import com.yuybox.app.service.ServiceState
+import com.yuybox.app.sub.LocalProxyEndpoint
+import com.yuybox.app.system.GeoDataProxyRoute
+import com.yuybox.core.config.RouteProbeSource
+import com.yuybox.core.config.RoutingCategory
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.RouteMode
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+
+class RouteProbeTest {
+    @Test fun fixedSamplesCoverConfiguredPublicCategoriesWithoutDialingPastedHosts() {
+        val all = RoutingCategory.entries.map { RouteRule(it.name, RuleType.GEOSITE, it.sites) }
+        val samples = RouteProbes.samples(all + RouteRule("untrusted", RuleType.DOMAIN, "private.example"))
+        assertEquals(RoutingCategory.entries.filterNot { it.sensitive || it == RoutingCategory.PRIVATE }.toSet(),
+            samples.mapNotNull { it.category }.toSet())
+        assertEquals(samples.size, samples.distinctBy { it.host }.size)
+        assertFalse(samples.any { it.host == "private.example" })
+        val minimum = RouteProbes.samples(all.map { it.copy(enabled = false) })
+        assertEquals(listOf("EXIT", "YOUTUBE", "TELEGRAM", "GOOGLE", "CHINA", "GFW"), minimum.map { it.name })
+    }
+
+    @Test fun exactSocketAndAuthorityRequiredForAllThreeEngines() {
+        val source = "127.1.2.3:53124"
+        val host = "unit.example"
+        val logs = mapOf(
+            KernelEngine.SING_BOX to listOf(
+                "[12 3ms] inbound/mixed[mixed-in]: inbound connection from $source",
+                "[12 3ms] inbound/mixed[mixed-in]: inbound connection to $host:443",
+                "[13 3ms] outbound/direct[direct]: outbound connection to $host:443",
+                "[12 5ms] outbound/socks[p_a]: outbound connection to $host:443",
+            ),
+            KernelEngine.XRAY to listOf("2026/12/30 from $source accepted //$host:443 [mixed-in -> p_a]"),
+            KernelEngine.MIHOMO to listOf("[TCP] $source --> $host:443 match Domain($host) using p_a"),
+        )
+        for ((engine, lines) in logs) {
+            assertEquals(setOf("p_a"), RouteProbeEvidence.fromLogs(engine, lines, source, host))
+            assertTrue(RouteProbeEvidence.fromLogs(engine, lines, source.dropLast(1), host).isEmpty())
+            assertTrue(RouteProbeEvidence.fromLogs(engine, lines, source, "wrong.example").isEmpty())
+            assertTrue(RouteProbeEvidence.fromLogs(engine, lines + lines.last().replace("p_a", "p_b"), source, host).isEmpty())
+        }
+    }
+
+    @Test fun nativeEvidenceKeepsTheRoutedGroupDistinctFromItsSelectedMember() {
+        val source = "127.1.2.3:53000"
+        val host = "unit.example"
+        val context = listOf(
+            "[7 1ms] inbound/mixed[mixed-in]: inbound connection from $source",
+            "[7 1ms] inbound/mixed[mixed-in]: [test] inbound connection to $host:443",
+        )
+        fun sing(vararg lines: String) = RouteProbeEvidence.fromLogs(KernelEngine.SING_BOX, context + lines, source, host)
+        val member = "[7 1ms] outbound/socks[p_one]: outbound connection to $host:443"
+        val reject = "[7 1ms] router: match[4] domain=$host => reject"
+        assertEquals(setOf("block"), sing(reject))
+        assertTrue(sing(reject, member).isEmpty())
+        assertTrue(sing("[7 1ms] router: connection closed: rejected").isEmpty())
+        assertTrue(sing(member, "[7 1ms] inbound/mixed[mixed-in]: inbound connection to other.example:443").isEmpty())
+        assertEquals(setOf("g_pool"), sing("[7 1ms] router: match[4] domain=$host => route(g_pool)", member))
+        val clash = listOf("[TCP] $source(uid=1234) --> $host:443 match Domain($host) using g_pool[p_one]")
+        assertEquals(setOf("g_pool"), RouteProbeEvidence.fromLogs(KernelEngine.MIHOMO, clash, source, host))
+    }
+
+    @Test fun connectionsMustBeFreshFromTheMixedListenerAndMatchPortAndSource() {
+        val source = "127.1.2.3:53000"
+        val host = "unit.example"
+        val view = ConnectionView("new", "tcp", source, "$host:443", "", host, "tls", "mixed-in", "p_one", "", "",
+            listOf("p_one", "g_pool"), -1, "", 0, 0, 0, 0, 0, 0)
+        fun observed(vararg items: ConnectionView) = RouteProbeEvidence.fromConnections(
+            KernelEngine.SING_BOX, items.toList(), setOf("old"), source, host,
+        )
+        assertEquals(setOf("g_pool"), observed(view))
+        assertTrue(observed(view, view.copy(id = "also-new")).isEmpty())
+        assertTrue(observed(view.copy(id = "old"), view.copy(inbound = "tun-in"), view.copy(network = "udp"),
+            view.copy(destination = "$host:8443"), view.copy(source = source.dropLast(1))).isEmpty())
+        assertTrue(observed(view.copy(outbound = "p_other")).isEmpty())
+    }
+
+    private fun withRunningEngine(block: suspend (KernelEngine) -> Unit) = runBlocking {
+        val oldStatus = ServiceState.status.value
+        val oldMode = ServiceState.routeMode.value
+        val oldProxy = ServiceState.committedGeoProxy
+        val oldHash = ServiceState.appliedConfigHash.value
+        val oldEngine = ServiceState.engine.value
+        try {
+            ServiceState.status.value = ConnectionStatus.STARTED
+            ServiceState.routeMode.value = RouteMode.RULE
+            ServiceState.engine.value = KernelEngine.MIHOMO
+            ServiceState.committedGeoProxy = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), "127.1.2.3")
+            ServiceState.appliedConfigHash.value = "live"
+            block(KernelEngine.MIHOMO)
+        } finally {
+            ServiceState.status.value = oldStatus
+            ServiceState.routeMode.value = oldMode
+            ServiceState.committedGeoProxy = oldProxy
+            ServiceState.appliedConfigHash.value = oldHash
+            ServiceState.engine.value = oldEngine
+            ServiceState.clearLogs()
+        }
+    }
+
+    @Test fun missingOrStaleConfigNeverReachesTheNetwork() = withRunningEngine { engine ->
+        for (hash in listOf(null, "", "pending")) {
+            val result = RouteProbes.run(engine, listOf(RouteProbeSample.EXIT), hash) { error("stale config") }.single()
+            assertEquals(RouteProbeLevel.WARNING, result.level)
+            assertTrue("未发送" in result.reason)
+            val node = RouteNodeChecks.run(emptyList(), emptyList(), emptyList(), AppSettings(defaultEngine = engine), hash).single()
+            assertEquals(RouteProbeLevel.WARNING, node.level)
+            assertTrue("未探测" in node.reason)
+        }
+        val changed = RouteProbes.run(engine, listOf(RouteProbeSample.EXIT), "live") {
+            ServiceState.appliedConfigHash.value = "reloaded"
+            null
+        }.single()
+        assertEquals(RouteProbeLevel.WARNING, changed.level)
+        assertTrue("作废" in changed.reason)
+        ServiceState.committedGeoProxy = GeoDataProxyRoute.Unavailable("disabled")
+        val unavailable = RouteProbes.run(engine, listOf(RouteProbeSample.EXIT), "live") { error("unavailable") }.single()
+        assertTrue(unavailable.needsInbound)
+        assertEquals(RouteProbeLevel.WARNING, unavailable.level)
+    }
+
+    @Test fun currentSessionNeedsAFreshSocketVerdictAndWritesOnlySafeAttribution() = withRunningEngine { engine ->
+        val sample = RouteProbeSample.ADS
+        val address = RouteProbeSource.newAddress()
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
+            listener.soTimeout = 5_000
+            ServiceState.committedGeoProxy = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = listener.localPort), address)
+            val accepted = FutureTask {
+                listener.accept().use { client ->
+                    client.soTimeout = 3_000
+                    val connect = client.getInputStream().bufferedReader().readLine()
+                    val source = client.inetAddress.hostAddress + ":" + client.port
+                    assertTrue(source.startsWith("$address:"))
+                    assertEquals("CONNECT " + sample.host + ":443 HTTP/1.1", connect)
+                    client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray())
+                    val line = "[TCP] $source --> " + sample.host + ":443 match Domain using REJECT"
+                    ServiceState.appendLogs(listOf(LogLine(1, ServiceState.LEVEL_INFO, "info", line)), force = true)
+                }
+            }
+            Thread(accepted).start()
+            val result = RouteProbes.run(engine, listOf(sample), "live") {
+                RouteProbeExpected(OutboundRefs.BLOCK, 1, "REJECT")
+            }.single()
+            accepted.get(6, TimeUnit.SECONDS)
+            assertEquals(RouteProbeLevel.PASS, result.level)
+            val report = ServiceState.logs.value.map { it.message }.filter { it.startsWith("[route-probe]") }
+            assertTrue(report.any { "ADS=PASS" in it })
+            assertTrue(report.none { sample.host in it || address in it })
+        }
+    }
+
+    @Test fun unreachableIsNotProofOfBlockingAndAResponseDoesNotProveRouting() {
+        fun outcome(expected: String, tag: String, actual: String?, http: Int?) =
+            RouteProbePolicy.evaluate(RouteProbeSample.GOOGLE, RouteProbeExpected(expected, 3, tag), tag,
+                setOfNotNull(actual), http, null).level
+        val block = OutboundRefs.BLOCK
+        val node = OutboundRefs.profile("test")
+        assertEquals(RouteProbeLevel.WARNING, outcome(block, "REJECT", null, null))
+        assertEquals(RouteProbeLevel.FAILED, outcome(block, "REJECT", "REJECT", 200))
+        assertEquals(RouteProbeLevel.PASS, outcome(block, "REJECT", "REJECT", null))
+        assertEquals(RouteProbeLevel.WARNING, outcome(node, "p_a", null, 200))
+        assertEquals(RouteProbeLevel.WARNING, outcome(node, "p_a", "p_a", 403))
+        assertEquals(RouteProbeLevel.FAILED, outcome(node, "p_a", "p_b", 200))
+        assertEquals(RouteProbeLevel.FAILED, outcome(node, "p_a", "direct", 200))
+        assertEquals(RouteProbeLevel.FAILED, outcome(node, "p_a", "p_a", null))
+        assertEquals(RouteProbeLevel.PASS, outcome(node, "p_a", "p_a", 204))
+        assertEquals(RouteProbeLevel.WARNING, outcome(node, "p_a", "***", 200))
+        assertEquals(RouteProbeLevel.FAILED, RouteProbePolicy.evaluate(RouteProbeSample.GOOGLE,
+            RouteProbeExpected(node, 1, "p_a"), "p_a", setOf("p_a", "direct"), 200, null).level)
+        assertEquals(RouteProbeLevel.WARNING, RouteProbePolicy.evaluate(RouteProbeSample.GOOGLE,
+            RouteProbeExpected(node, 1), "p_a", setOf("p_a"), 200, null).level)
+    }
+
+    @Test fun redactionNeverIncludesServerErrorsNodeNamesOrAddresses() {
+        for (body in listOf("{}", "null", """{"success":false,"ip":"192.0.2.1"}""", """{"success":true,"ip":"user.example"}""",
+            """{"success":"true","ip":"192.0.2.1"}""")) {
+            assertNull(RouteProbePolicy.exitIp(body))
+        }
+        val ip = RouteProbePolicy.exitIp("""{"success":true,"ip":"2001:db8::2"}""")
+        assertEquals("2001:db8::2", ip)
+        val result = RouteProbePolicy.evaluate(RouteProbeSample.EXIT,
+            RouteProbeExpected("profile:personal", 5, "p_myNode"), "p_myNode", setOf("p_myNode"), 200, ip)
+        assertEquals(RouteProbeLevel.PASS, result.level)
+        assertEquals(ip, result.exitIp)
+        for (secret in listOf("myNode", "personal", "2001:db8", "ipwho")) assertFalse(result.reason.contains(secret))
+    }
+
+    @Test fun committedLocalInboundReceivesBoundConnectOnlyAndNeverFallsBack() {
+        val sample = RouteProbeSample.YOUTUBE
+        val source = RouteProbeSource.newAddress()
+        val socket = ProbeLoopbackSockets(source) { true }
+        val listener = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        listener.use {
+            listener.soTimeout = 5_000
+            val accepted = FutureTask {
+                listener.accept().use { client ->
+                    client.soTimeout = 3_000
+                    val firstLine = client.getInputStream().bufferedReader().readLine()
+                    client.getOutputStream().write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".toByteArray())
+                    (client.inetAddress.hostAddress + ":" + client.port) to firstLine
+                }
+            }
+            Thread(accepted).start()
+            val call = socket.call(LocalProxyEndpoint(port = listener.localPort), sample)
+            assertThrows(IOException::class.java) { call.execute().close() }
+            val (client, firstLine) = accepted.get(6, TimeUnit.SECONDS)
+            assertEquals(socket.boundSource, client)
+            assertEquals("CONNECT " + sample.host + ":443 HTTP/1.1", firstLine)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            socket.call(LocalProxyEndpoint(host = "untrusted.example", port = 1234), sample)
+        }
+        val stale = ProbeLoopbackSockets(source) { false }
+        assertThrows(IOException::class.java) { stale.createSocket() }
+    }
+}
