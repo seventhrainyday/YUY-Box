@@ -19,7 +19,7 @@ data class BackupPayload(
     val schema: String = "yuybox-backup-payload",
     val formatVersion: Int = 1,
     val appVersion: String = "1.0.0",
-    val kernelVersion: String = "1.14.11",
+    val kernelVersion: String = "1.14.12",
     val createdAt: Long = 0L,
     val device: String = "",
     val profiles: List<ProxyProfile> = emptyList(),

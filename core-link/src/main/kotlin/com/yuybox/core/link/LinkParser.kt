@@ -41,7 +41,7 @@ data class ParseResult(
  * 约定：
  * - URL 的 path/query/fragment 使用 RFC 3986 percent-decoding，`+` 不转空格；
  * - 每个失败行都会生成 [ParseError]，不做静默丢弃；
- * - XHTTP、kcp 等 sing-box 1.14.11 不支持的传输保留节点并写入 unsupportedReason；
+ * - XHTTP、kcp 等 sing-box 1.14.12 不支持的传输保留节点并写入 unsupportedReason；
  * - 未知 scheme 直接产生 field=scheme 的错误。
  */
 object LinkParser {
@@ -473,7 +473,7 @@ object LinkParser {
         transportUnsupported?.let { reasons += it }
         if (encryption.isNotEmpty() && !encryption.equals("none", ignoreCase = true)) {
             fields[FieldKeys.ENCRYPTION] = encryption
-            reasons += "VLESS encryption=$encryption 不受 sing-box 1.14.11 支持，节点已保留但无法连接"
+            reasons += "VLESS encryption=$encryption 不受 sing-box 1.14.12 支持，节点已保留但无法连接"
         }
         LinkSupport.normalizeCertPin(queryValue(query, "pinSHA256", "pin-sha256", "pin_sha256", "pinsha256", "pcs"))
             ?.let { fields[FieldKeys.CERT_PIN_SHA256] = it }

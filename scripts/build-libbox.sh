@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # YUY-Box 唯一的内核构建入口（CI 与本机都用它）：
-# 从 SagerNet/sing-box v1.14.11 源码用 gomobile 构建三 ABI（arm64-v8a / armeabi-v7a / x86_64）
+# 从 SagerNet/sing-box v1.14.12 源码用 gomobile 构建三 ABI（arm64-v8a / armeabi-v7a / x86_64）
 # 的 app/libs/libbox.aar。
 #
 # 依赖（脚本只做探测，不写死本机路径）：
@@ -10,14 +10,16 @@
 #   - JDK 17（gobind 需要；若当前 JAVA_HOME 不是 17，用 JAVA17_HOME 指定）
 #
 # 可选环境变量：
-#   SING_BOX_TAG    默认 v1.14.11
+#   SING_BOX_TAG    只接受已验证补丁的 v1.14.12
 #   TARGETS         默认 android/arm64,android/arm,android/amd64
 #   WORK            构建目录，默认 ${TMPDIR:-/tmp}/yuybox-libbox-build
 #   OUT_AAR         输出路径，默认 <repo>/app/libs/libbox.aar
 #   JAVA17_HOME     JDK 17 的 JAVA_HOME（默认探测 /usr/lib/jvm/*17* 或当前 JAVA_HOME）
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SING_BOX_TAG="${SING_BOX_TAG:-v1.14.11}"
+SING_BOX_TAG="${SING_BOX_TAG:-v1.14.12}"
+SING_BOX_COMMIT="68c269c0f816ab3740a29f8531ba544e56694506"
+[ "$SING_BOX_TAG" = v1.14.12 ] || { echo "error: unsupported sing-box tag for Android patches" >&2; exit 1; }
 TARGETS="${TARGETS:-android/arm64,android/arm,android/amd64}"
 WORK="${WORK:-${TMPDIR:-/tmp}/yuybox-libbox-build}"
 OUT_AAR="${OUT_AAR:-$ROOT/app/libs/libbox.aar}"
@@ -74,21 +76,25 @@ export PATH="$JAVA_HOME/bin:$PATH"
 # --- sing-box 源码 ---
 mkdir -p "$WORK"
 WORK="$(cd "$WORK" && pwd)"
-if [ ! -d "$WORK/sing-box/.git" ]; then
-  git clone --depth 1 --branch "$SING_BOX_TAG" https://github.com/SagerNet/sing-box.git "$WORK/sing-box"
-fi
+git init -q "$WORK/sing-box"
 cd "$WORK/sing-box"
-git fetch --depth 1 origin "refs/tags/$SING_BOX_TAG" 2>/dev/null || true
-git checkout -q "$SING_BOX_TAG"
+git fetch --depth 1 https://github.com/SagerNet/sing-box.git "refs/tags/$SING_BOX_TAG"
 
 # 只在已核对的源码快照中挂入 TUN 归属守卫和 FakeIP 持久化修复，复用 WORK 时不会叠加补丁。
 # 两份补丁与此提交逐行对应，变更版本时须同步核查普通路由、PreMatch 与缓存生命周期。
-SING_BOX_COMMIT="dd41fd809165ededc39f55d8017713cc7a223b30"
-[ "$(git rev-parse HEAD)" = "$SING_BOX_COMMIT" ] || { echo "unexpected sing-box revision for Android app routing" >&2; exit 1; }
+[ "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SING_BOX_COMMIT" ] || { echo "unexpected sing-box revision for Android app routing" >&2; exit 1; }
 SOURCE="$(mktemp -d "$WORK/libbox-source.XXXXXX")"
 trap 'rm -rf "$SOURCE"' EXIT
 git archive "$SING_BOX_COMMIT" | tar -x -C "$SOURCE"
 cd "$SOURCE"
+# 零上下文补丁依赖精确行号。校验归档内的目标文件，再在隔离目录中应用。
+sha256sum --check --strict <<'EOF'
+70f4c3f7ceda5cfdbb20e55266ea8731a9dacc0b86a17031677a032f07a532e2  route/route.go
+fa5ed106caee563f8e2306e4443fe9fa7500737e5f5f384e652679627dd6f6a9  route/router.go
+d78007cc49fc589f07ec423bb15193ea2ea4773c8847836c2c17208883ab0eaa  dns/transport/fakeip/store.go
+0eb4b295f973a4898c7593aaa95ad91af7433b28006f960c640b52d306bf621e  experimental/cachefile/cache.go
+EOF
+git init -q
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/routes.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/fakeip.patch"
 cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" route/
@@ -106,7 +112,7 @@ gomobile bind \
   -libname=box \
   -trimpath \
   -buildvcs=false \
-  -ldflags '-X github.com/sagernet/sing-box/constant.Version=1.14.11 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=' \
+  -ldflags "-X github.com/sagernet/sing-box/constant.Version=${SING_BOX_TAG#v} -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=" \
   -tags 'with_gvisor,with_quic,with_wireguard,with_utls,with_naive_outbound,with_clash_api,with_usbip,with_openvpn,with_openconnect,http2legacy,badlinkname,tfogo_checklinkname0,with_tailscale,ts_omit_logtail,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird' \
   ./experimental/libbox
 echo "Built $(ls -lh "$OUT_AAR" | awk '{print $5}') from sing-box $SING_BOX_TAG ($TARGETS)"

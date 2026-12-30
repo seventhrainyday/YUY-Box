@@ -585,7 +585,7 @@ internal fun MainScaffold(
                         }
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            tr("GPL-3.0 开源 · 内核 sing-box 1.14.11", "GPL-3.0 · core sing-box 1.14.11"),
+                            tr("GPL-3.0 开源 · 内核 sing-box 1.14.12", "GPL-3.0 · core sing-box 1.14.12"),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),

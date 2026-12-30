@@ -212,7 +212,7 @@ class EngineCapabilitiesTest {
     @Test
     fun matrixMarkdownIsGeneratedFromEntries() {
         val markdown = EngineCapabilities.matrixMarkdown()
-        assertTrue(markdown.contains("sing-box 1.14.11"))
+        assertTrue(markdown.contains("sing-box 1.14.12"))
         assertTrue(markdown.contains("Mihomo v1.19.0"))
         assertTrue(markdown.contains("Xray v26.9.30"))
         assertTrue(markdown.contains("XHTTP / SplitHTTP"))
@@ -274,7 +274,7 @@ class EngineCapabilitiesTest {
                 FieldKeys.ENCRYPTION to "mlkem768x25519plus.native.0rtt.abc",
                 FieldKeys.TLS to "true",
             ),
-            unsupportedReason = "VLESS encryption=mlkem768x25519plus 不受 sing-box 1.14.11 支持，节点已保留但无法连接",
+            unsupportedReason = "VLESS encryption=mlkem768x25519plus 不受 sing-box 1.14.12 支持，节点已保留但无法连接",
         )
         val req = request(listOf(flagged), selected = "e")
         val sb = EngineCapabilities.validate(req, KernelEngine.SING_BOX)

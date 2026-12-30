@@ -458,7 +458,7 @@ class SingBoxEngine internal constructor(
     }
 
     override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {
-        // sing-box 1.14.11 的 CommandClient 只支持按 tag 触发（测试 URL 由配置决定），url/timeout 参数忽略。
+        // sing-box 1.14.12 的 CommandClient 只支持按 tag 触发（测试 URL 由配置决定），url/timeout 参数忽略。
         withContext(Dispatchers.IO) { requireClient().urlTest(targetTag) }
     }
 

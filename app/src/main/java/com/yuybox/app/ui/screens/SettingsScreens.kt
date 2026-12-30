@@ -1009,10 +1009,10 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                 Spacer(Modifier.height(6.dp))
                 Text(
                     tr(
-                        "YUY-Box 是全新项目，以 GNU 通用公共许可证第 3 版（GPL-3.0-or-later）发布，包含/链接同样以 GPL-3.0 发布的 sing-box 内核（libbox 1.14.11）。完整许可证见仓库根目录 LICENSE。\n\n" +
+                        "YUY-Box 是全新项目，以 GNU 通用公共许可证第 3 版（GPL-3.0-or-later）发布，包含/链接同样以 GPL-3.0 发布的 sing-box 内核（libbox 1.14.12）。完整许可证见仓库根目录 LICENSE。\n\n" +
                             "界面布局与交互仅参考 NekoBox 的公开信息结构，不包含其代码、图标、素材或商标。\n\n" +
                             "Copyright (C) 2026 YUY-Box contributors.",
-                        "YUY-Box is a new project licensed under GNU GPL v3 or later and links sing-box (libbox 1.14.11), also GPL-3.0. See the LICENSE file in the repository.\n\n" +
+                        "YUY-Box is a new project licensed under GNU GPL v3 or later and links sing-box (libbox 1.14.12), also GPL-3.0. See the LICENSE file in the repository.\n\n" +
                             "Layout and interactions only reference NekoBox's public information structure; no NekoBox code, assets, icons or trademarks are used.\n\n" +
                             "Copyright (C) 2026 YUY-Box contributors.",
                     ),

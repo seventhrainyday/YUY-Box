@@ -7,6 +7,7 @@ import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
+import com.yuybox.core.model.RuleType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -418,8 +419,27 @@ class SingBoxGeneratorHardBugTest {
         val root = parse(success(req(listOf(vless()))))
         val tags = root["outbounds"]!!.jsonArray.map { it.jsonObject }
         val block = tags.firstOrNull { it["tag"]?.jsonPrimitive?.content == "block" }
-        assertTrue("sing-box 1.14.11 legacy block 出站仍保留", block != null)
+        assertTrue("sing-box 1.14.12 legacy block 出站仍保留", block != null)
         assertEquals("block", block!!["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun restoredDomainRulesMatchCanonicalHostsWithoutChangingRegex() {
+        val rules = listOf(
+            EngineFixtures.rule("exact", RuleType.DOMAIN, "Video.Example.ORG"),
+            EngineFixtures.rule("suffix", RuleType.DOMAIN_SUFFIX, "Media.Example.ORG"),
+            EngineFixtures.rule("keyword", RuleType.DOMAIN_KEYWORD, "Example"),
+            EngineFixtures.rule("regex", RuleType.DOMAIN_REGEX, "^a[B-Z]"),
+        )
+        val root = parse(success(req(listOf(vless()), rules = rules)))
+        val generated = root["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        fun entries(key: String) = generated.flatMap { row ->
+            row[key]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }
+        }
+        assertTrue("video.example.org" in entries("domain"))
+        assertTrue("media.example.org" in entries("domain_suffix"))
+        assertTrue("example" in entries("domain_keyword"))
+        assertTrue("^a[B-Z]" in entries("domain_regex"))
     }
 
     @Test
@@ -501,7 +521,7 @@ class SingBoxGeneratorHardBugTest {
 
     @Test
     fun matrixUnsupportedProfileFieldsErrorInsteadOfSilentDrop() {
-        // REALITY 后量子：sing-box 1.14.11 的 REALITY 选项没有 mldsa65Verify，必须明确报错，不能静默丢掉。
+        // REALITY 后量子：sing-box 1.14.12 的 REALITY 选项没有 mldsa65Verify，必须明确报错，不能静默丢掉。
         val realityMldsa = vless(fields = mapOf(
             FieldKeys.REALITY to "true",
             FieldKeys.TLS to "true",

@@ -17,7 +17,7 @@ internal fun samplePassword(): CharArray = "test-password".toCharArray()
 /** 覆盖中文、节点凭据、订阅 URL 令牌与 WebDAV 密码的纯假数据样本。 */
 internal fun sampleBackupPayload(): BackupPayload = BackupPayload(
     appVersion = "1.0.0",
-    kernelVersion = "1.14.11",
+    kernelVersion = "1.14.12",
     createdAt = 1_700_000_000_000L,
     device = "测试设备 Fake Pixel",
     profiles = listOf(

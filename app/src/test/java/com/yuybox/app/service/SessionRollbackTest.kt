@@ -30,7 +30,7 @@ class SessionRollbackTest {
         groupName = "旧分组",
         engine = KernelEngine.SING_BOX,
         format = ConfigFormat.SING_BOX_JSON,
-        version = "1.14.11",
+        version = "1.14.12",
     )
     private val newMeta = ActiveMeta(
         profileTags = mapOf("p2" to "p_p2"),
@@ -86,7 +86,7 @@ class SessionRollbackTest {
         // 失败回滚
         snapshot.restore()
         assertEquals(KernelEngine.SING_BOX, ServiceState.engine.value)
-        assertEquals("1.14.11", ServiceState.engineVersion.value)
+        assertEquals("1.14.12", ServiceState.engineVersion.value)
         assertEquals("旧节点", ServiceState.connectedProfileName.value)
         assertEquals("旧分组", ServiceState.connectedGroupName.value)
         assertEquals(mapOf("p1" to "p_p1"), ServiceState.profileTags.value)
@@ -126,7 +126,7 @@ class SessionRollbackTest {
 
         // ServiceState 的 engine/version/tags/name 一致回到旧会话
         assertEquals(KernelEngine.SING_BOX, ServiceState.engine.value)
-        assertEquals("1.14.11", ServiceState.engineVersion.value)
+        assertEquals("1.14.12", ServiceState.engineVersion.value)
         assertEquals(mapOf("p1" to "p_p1"), ServiceState.profileTags.value)
         assertEquals(mapOf("p_p1" to "p1"), ServiceState.tagProfiles.value)
         assertEquals(mapOf("g1" to "g_g1"), ServiceState.groupTags.value)

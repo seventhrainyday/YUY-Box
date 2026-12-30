@@ -51,7 +51,7 @@ data class CapabilityEntry(
  * 三内核功能矩阵 + 生成前校验。
  *
  * 依据（2026-12 固定版本，均以上游源码为准）：
- * - sing-box v1.14.11：option 目录、transport/v2ray 目录、docs/schema.json
+ * - sing-box v1.14.12：option 目录、transport/v2ray 目录、docs/schema.json
  * - Mihomo v1.19.0：adapter/outbound 目录、rules/parser.go、docs/config.yaml
  * - Xray-core v26.9.30：infra/conf 目录、proxy 目录、transport/internet 目录
  *
@@ -71,7 +71,7 @@ data class CapabilityEntry(
  * 一旦不支持必须返回 error，绝不静默丢弃或回退直连。
  */
 object EngineCapabilities {
-    const val SING_BOX_VERSION = "1.14.11"
+    const val SING_BOX_VERSION = "1.14.12"
     const val MIHOMO_VERSION = "v1.19.0"
     const val XRAY_VERSION = "v26.9.30"
 

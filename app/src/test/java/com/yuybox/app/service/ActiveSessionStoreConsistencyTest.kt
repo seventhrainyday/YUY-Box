@@ -26,7 +26,7 @@ class ActiveSessionStoreConsistencyTest {
         profileName = "节点",
         engine = KernelEngine.SING_BOX,
         format = ConfigFormat.SING_BOX_JSON,
-        version = "1.14.11",
+        version = "1.14.12",
     )
     private val config = """{"outbounds":[]}"""
 

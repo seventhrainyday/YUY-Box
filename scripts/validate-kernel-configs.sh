@@ -21,7 +21,7 @@
 # 示例：
 #   # 1) 由测试导出示例配置（需要 C/D/A 生成器已合并）：
 #   YUYBOX_DUMP_KERNEL_CONFIGS=1 ./gradlew :core-config:test --tests '*EngineGoldenTest*'
-#   SINGBOX_BIN=/tmp/sing-box-1.14.11/sing-box \
+#   SINGBOX_BIN=/tmp/sing-box-1.14.12/sing-box \
 #   MIHOMO_BIN=/tmp/mihomo-v1.19.0/mihomo \
 #   XRAY_BIN=/tmp/xray-v26.9.30/xray \
 #     scripts/validate-kernel-configs.sh --report evidence/kernel-config-validate.txt
@@ -35,12 +35,12 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SAMPLES_DIR="${YUYBOX_CONFIG_SAMPLES_DIR:-$ROOT/core-config/build/kernel-config-samples}"
-# 离线 geodata（随 APK 打包的 Xray v26.9.30 官方 geosite.dat/geoip.dat）：
+# 离线 geodata 使用仓库内固定的兼容性样本，不随解析器更新。
 # Mihomo 用 -d 指向含 geosite.dat/geoip.dat 的临时 home（geodata-mode:true），
 # Xray 用 XRAY_LOCATION_ASSET 指向同一资产目录，避免校验时触发网络下载或误报缺失。
 GEO_ASSET_DIR="${YUYBOX_GEO_ASSET_DIR:-$ROOT/app/src/main/assets/geodata}"
 MIHOMO_VALIDATE_HOME="${YUYBOX_VALIDATE_MIHOMO_HOME:-$ROOT/core-config/build/validate-mihomo-home}"
-SINGBOX_EXPECTED="${SINGBOX_EXPECTED:-1.14.11}"
+SINGBOX_EXPECTED="${SINGBOX_EXPECTED:-1.14.12}"
 MIHOMO_EXPECTED="${MIHOMO_EXPECTED:-v1.19.0}"
 XRAY_EXPECTED="${XRAY_EXPECTED:-v26.9.30}"
 

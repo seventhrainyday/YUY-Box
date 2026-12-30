@@ -10,9 +10,9 @@
 > **三内核阶段的严格区分**：本文的「完成」只表示代码 + 单测/配置解析（含 golden）已完成，**不代表真机通过**；
 > 三内核（sing-box / Mihomo / Xray）与链式增强的真机数据面验收见 `ACCEPTANCE.md`，当前该文件全部数据面条目仍为「未实测」。
 
-## 三内核能力矩阵（sing-box 1.14.11 / Mihomo v1.19.0 / Xray v26.9.30）
+## 三内核能力矩阵（sing-box 1.14.12 / Mihomo v1.19.0 / Xray v26.9.30）
 
-> 版本钉定（2026-12）：sing-box **1.14.11**（`scripts/build-libbox.sh`）、Mihomo **v1.19.0**（`scripts/build-mihomo.sh`）、
+> 版本钉定（2026-12）：sing-box **1.14.12**（`scripts/build-libbox.sh`）、Mihomo **v1.19.0**（`scripts/build-mihomo.sh`）、
 > Xray-core **v26.9.30**（`scripts/build-xray.sh`）。机器可读矩阵由 `com.yuybox.core.config.EngineCapabilities` /
 > `EngineCapabilityMatrix` 提供；摘要同步自 `core-config/src/test/resources/engine-capability-matrix.md`。
 >
@@ -24,7 +24,7 @@
 
 ### 1. 协议（出站）
 
-| 协议 | sing-box 1.14.11 | Mihomo v1.19.0 | Xray v26.9.30 |
+| 协议 | sing-box 1.14.12 | Mihomo v1.19.0 | Xray v26.9.30 |
 |---|---|---|---|
 | Shadowsocks（含 2022） | ✅ 含 SIP003 插件 | ✅ 含 2022；obfs/v2ray-plugin/shadow-tls/restls | ✅ 含 2022；无 SIP003 插件 |
 | VMess | ✅ | ✅ | ✅ |
@@ -156,7 +156,7 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 | A3 | VLESS（flow=xtls-rprx-vision） | 完成 | `LinkParserTest`、`multiProtocolStructure` |
 | A4 | VLESS Reality（公钥/shortId/指纹） | 完成 | `vless-reality-rule.json` golden 经真实 sing-box `check` 通过 |
 | A5 | VLESS + WS/gRPC/HTTPUpgrade | 完成 | core-config + 单测 |
-| A6 | XHTTP 传输 | 部分（按内核） | **Xray 支持**（`XrayConfigGenerator` + golden `xray/xhttp-vless-encryption.json`）；**sing-box 1.14.11 不支持**（节点保留并标 `unsupportedReason`，生成期报错）；**Mihomo v1.19.0 不支持**（生成期报错）。真机连通未实测 |
+| A6 | XHTTP 传输 | 部分（按内核） | **Xray 支持**（`XrayConfigGenerator` + golden `xray/xhttp-vless-encryption.json`）；**sing-box 1.14.12 不支持**（节点保留并标 `unsupportedReason`，生成期报错）；**Mihomo v1.19.0 不支持**（生成期报错）。真机连通未实测 |
 | A7 | Trojan（TLS/WS/gRPC） | 完成 | 单测 + golden |
 | A8 | Hysteria 1.x | 完成 | 解析/生成；hop_interval 归一化 |
 | A9 | Hysteria2（obfs/端口跳跃/带宽） | 完成 | cert pin（pinSHA256）、`30s`→`30` 归一化单测 |

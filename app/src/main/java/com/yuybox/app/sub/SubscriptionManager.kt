@@ -144,7 +144,7 @@ class SubscriptionManager(
         val builder = try {
             Request.Builder()
                 .url(url)
-                .header("User-Agent", "YUY-Box/1.0 (Android; sing-box 1.14.11)")
+                .header("User-Agent", "YUY-Box/1.0 (Android; sing-box 1.14.12)")
                 .header("Accept", "*/*")
                 .also { b ->
                     subscription.etag?.takeIf { it.isNotBlank() }?.let { b.header("If-None-Match", it) }

@@ -217,6 +217,31 @@ func TestYuyFakeIPStaleMapping(t *testing.T) {
 	}
 }
 
+// 1.14.12 canonicalizes the host for rule matching. A restored mixed-case
+// FQDN should still hit the first rule, without changing the owner lookup.
+func TestYuyFakeIPDomainRuleBeforePackage(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		f := newAppTest(t, `{"domain_suffix":"example.org","outbound":"p_selected"},
+			{"package_name":"com.example.app","outbound":"direct"}`, network)
+		f.meta.Destination = M.ParseSocksaddr("198.18.0.10:443")
+		store := &fakeIPMapping{domain: "Video.Example.ORG."}
+		f.r.dnsTransport = appTestTransports{fakeIP: fakeIPTransport{store: store}}
+		if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "p_selected" ||
+			!strings.Contains(f.logs.String(), "rule=Other outbound=p_selected") {
+			t.Fatalf("%s did not match restored FQDN: %v %s", network, err, f.logs.String())
+		}
+		if f.platform.request == nil || f.platform.request.DestinationAddress != "198.18.0.10" {
+			t.Fatal("owner lookup must use the original FakeIP")
+		}
+		store.domain = "NotExample.ORG."
+		f.logs.Reset()
+		if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "p_selected,direct" ||
+			!strings.Contains(f.logs.String(), "rule=PACKAGE[1] outbound=direct") {
+			t.Fatalf("%s suffix crossed a label boundary: %v %s", network, err, f.logs.String())
+		}
+	}
+}
+
 func TestYuyAppRouteFailClosed(t *testing.T) {
 	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
 		f := newAppTest(t, `{"package_name":"com.example.app","invert":true,"outbound":"direct"}`, network)

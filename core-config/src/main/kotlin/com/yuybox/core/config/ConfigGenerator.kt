@@ -41,7 +41,7 @@ import kotlinx.serialization.json.putJsonObject
 import java.io.File
 
 /**
- * sing-box 1.14.11 配置生成器。
+ * sing-box 1.14.12 配置生成器。
  *
  * 设计要点：
  * - 生成前校验，错误可定位（path 精确到字段），错误信息里不出现任何凭据值；
@@ -721,7 +721,7 @@ private class Generator(private val request: ConfigRequest) {
             }
         }
         if (networkAll == "tcp" && profile.field(FieldKeys.HEADER_TYPE).equals("http", ignoreCase = true)) {
-            err("UNSUPPORTED_TRANSPORT", "fields.${FieldKeys.HEADER_TYPE}", "sing-box 1.14.11 不支持 TCP HTTP 伪装（headerType=http）", "改用 httpupgrade/ws，或改用 Xray")
+            err("UNSUPPORTED_TRANSPORT", "fields.${FieldKeys.HEADER_TYPE}", "sing-box 1.14.12 不支持 TCP HTTP 伪装（headerType=http）", "改用 httpupgrade/ws，或改用 Xray")
         }
         val packetEncoding = profile.field(FieldKeys.PACKET_ENCODING).trim()
         if (packetEncoding.isNotEmpty() && packetEncoding.lowercase() !in setOf("packetaddr", "xudp")) {
@@ -779,13 +779,13 @@ private class Generator(private val request: ConfigRequest) {
                     if (pluginLower.contains("shadow-tls") || pluginLower.contains("shadowtls")) {
                         err(
                             "UNSUPPORTED_FEATURE", "fields.${FieldKeys.PLUGIN}",
-                            "sing-box 1.14.11 不支持 ShadowTLS 插件（shadow-tls）",
+                            "sing-box 1.14.12 不支持 ShadowTLS 插件（shadow-tls）",
                             "改用 obfs-local / v2ray-plugin，或切换内核",
                         )
                     } else if (pluginLower !in setOf("obfs-local", "v2ray-plugin")) {
                         err(
                             "UNSUPPORTED_FEATURE", "fields.${FieldKeys.PLUGIN}",
-                            "Shadowsocks 插件「${safeName(plugin)}」不受 sing-box 1.14.11 支持",
+                            "Shadowsocks 插件「${safeName(plugin)}」不受 sing-box 1.14.12 支持",
                             "可用值：obfs-local、v2ray-plugin",
                         )
                     }
@@ -836,10 +836,10 @@ private class Generator(private val request: ConfigRequest) {
                 }
                 val encryption = profile.field(FieldKeys.ENCRYPTION).trim()
                 if (encryption.isNotEmpty() && !encryption.equals("none", ignoreCase = true)) {
-                    // sing-box 1.14.11 VLESSOutboundOptions 没有 encryption 字段：必须拦截，不能静默丢掉。
+                    // sing-box 1.14.12 VLESSOutboundOptions 没有 encryption 字段：必须拦截，不能静默丢掉。
                     err(
                         "UNSUPPORTED_FEATURE", "fields.${FieldKeys.ENCRYPTION}",
-                        "sing-box 1.14.11 不支持 VLESS Encryption（参数已保留但无法连接）",
+                        "sing-box 1.14.12 不支持 VLESS Encryption（参数已保留但无法连接）",
                         "改用 Xray 内核或清空 encryption",
                     )
                 }
@@ -1011,7 +1011,7 @@ private class Generator(private val request: ConfigRequest) {
                     err(
                         "UNSUPPORTED_TRANSPORT",
                         "fields.${FieldKeys.NETWORK}",
-                        "sing-box 1.14.11 不支持 XHTTP 传输，该节点无法用于连接",
+                        "sing-box 1.14.12 不支持 XHTTP 传输，该节点无法用于连接",
                         "改用支持 XHTTP 的客户端，或等待内核升级后再连接；节点已保留",
                     )
                 network.isNotBlank() ->
@@ -1019,7 +1019,7 @@ private class Generator(private val request: ConfigRequest) {
                         "UNSUPPORTED_TRANSPORT",
                         "fields.${FieldKeys.NETWORK}",
                         "不支持的传输方式「${safeName(profile.field(FieldKeys.NETWORK))}」",
-                        "sing-box 1.14.11 支持 tcp/ws/grpc/http/httpupgrade/quic；XHTTP 不支持",
+                        "sing-box 1.14.12 支持 tcp/ws/grpc/http/httpupgrade/quic；XHTTP 不支持",
                     )
             }
             if (normalizeMux(profile.field(FieldKeys.MUX)) == INVALID_MUX) {
@@ -1041,7 +1041,7 @@ private class Generator(private val request: ConfigRequest) {
         }
         // 1.0.16：sing-box 也跑 EngineCapabilities 矩阵（与 EngineValidator / Mihomo / Xray 同一份判定来源）。
         // 矩阵判定为 UNSUPPORTED 的节点字段必须明确报错，绝不能被生成器静默丢弃：
-        // 典型如 REALITY 的 mldsa65Verify（sing-box 1.14.11 的 REALITY 选项没有该字段）、
+        // 典型如 REALITY 的 mldsa65Verify（sing-box 1.14.12 的 REALITY 选项没有该字段）、
         // 非支持协议上的 mux / udpOverTcp。已在上面逐字段给出更具体诊断的项不重复报（SING_BOX_MATRIX_HANDLED）。
         for (ref in EngineMatrix.profileFeatureRefs(profile)) {
             if (ref.key in SING_BOX_MATRIX_HANDLED) continue
@@ -1795,8 +1795,8 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     private fun conditionFor(rule: RouteRule, path: String, values: List<String>): JsonObject? {
-        fun list(key: String): JsonObject = buildJsonObject {
-            putJsonArray(key) { values.forEach { add(JsonPrimitive(it)) } }
+        fun list(key: String, entries: List<String> = values): JsonObject = buildJsonObject {
+            putJsonArray(key) { entries.forEach { add(JsonPrimitive(it)) } }
         }
         // 与 EngineValidator 共用 RuleValues 格式校验（sing-box 没有走 E 校验器，这里必须同样拦截）
         if (rule.type in setOf(
@@ -1811,9 +1811,11 @@ private class Generator(private val request: ConfigRequest) {
             }
         }
         return when (rule.type) {
-            RuleType.DOMAIN -> list("domain")
-            RuleType.DOMAIN_SUFFIX -> list("domain_suffix")
-            RuleType.DOMAIN_KEYWORD -> list("domain_keyword")
+            // 1.14.12 DomainForMatch 小写化查询名。旧备份可能绕过编辑器的规范化，
+            // 字面量须同样小写化，正则表达式则保持原样。
+            RuleType.DOMAIN -> list("domain", values.map { it.lowercase() })
+            RuleType.DOMAIN_SUFFIX -> list("domain_suffix", values.map { it.lowercase() })
+            RuleType.DOMAIN_KEYWORD -> list("domain_keyword", values.map { it.lowercase() })
             RuleType.DOMAIN_REGEX -> {
                 for (value in values) {
                     val message = RuleValues.regexError(value)
@@ -2634,7 +2636,7 @@ private class Generator(private val request: ConfigRequest) {
             }
         }
         list += buildJsonObject {
-            // sing-box 1.14.11 仍支持 legacy block 出站（已核实；规则层用 action reject），保留以兼容既有 golden。
+            // sing-box 1.14.12 仍支持 legacy block 出站（已核实；规则层用 action reject），保留以兼容既有 golden。
             put("type", "block")
             put("tag", "block")
         }
@@ -2999,7 +3001,7 @@ private class Generator(private val request: ConfigRequest) {
         }
     }
 
-    /** sing-box 1.14.11 的 ECH config 必须是 PEM 行数组；裸 base64 会被包装成 ECH CONFIGS PEM。 */
+    /** sing-box 1.14.12 的 ECH config 必须是 PEM 行数组；裸 base64 会被包装成 ECH CONFIGS PEM。 */
     private fun echPemLines(value: String): List<String> {
         if (value.contains("-----BEGIN")) {
             return value.lines().map { it.trim() }.filter { it.isNotEmpty() }

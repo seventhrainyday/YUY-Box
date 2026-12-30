@@ -37,6 +37,8 @@ object SingBoxFactory : EngineFactory {
     override val initError: String?
         get() = failure
 
+    internal fun acceptsVersion(version: String): Boolean = version == KERNEL_VERSION
+
     @Synchronized
     override fun initialize(context: Context) {
         if (initialized || failure != null) return
@@ -64,7 +66,7 @@ object SingBoxFactory : EngineFactory {
                 TAG,
                 "YUY-Box ${BuildConfig.VERSION_NAME} core $reportedVersion (expected $KERNEL_VERSION), go ${Libbox.goVersion()}",
             )
-            if (!reportedVersion.startsWith(KERNEL_VERSION)) {
+            if (!acceptsVersion(reportedVersion)) {
                 failure = "内核版本不匹配：预期 $KERNEL_VERSION，实际 $reportedVersion"
             }
             initialized = true

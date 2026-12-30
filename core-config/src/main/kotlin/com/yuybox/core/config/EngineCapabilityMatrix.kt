@@ -18,12 +18,12 @@ import com.yuybox.core.model.RuleType
  * 三内核能力矩阵的数据与单点判定逻辑。
  *
  * 依据的上游版本（2026-12 固定）：
- * - sing-box v1.14.11（option 目录、transport/v2ray 目录、docs/schema.json）
+ * - sing-box v1.14.12（option 目录、transport/v2ray 目录、docs/schema.json）
  * - Mihomo v1.19.0（adapter/outbound 目录、rules/parser.go、docs/config.yaml）
  * - Xray-core v26.9.30（infra/conf 目录、proxy 目录、transport/internet 目录）
  */
 internal object EngineMatrix {
-    private const val SB = "sing-box v1.14.11"
+    private const val SB = "sing-box v1.14.12"
     private const val MH = "mihomo v1.19.0"
     private const val XR = "Xray-core v26.9.30"
 
@@ -162,7 +162,7 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.TRANSPORT, "transport.xhttp", "XHTTP / SplitHTTP 传输",
-            no("sing-box 1.14.11 无 xhttp（现有生成器已硬编码拦截）", SB),
+            no("sing-box 1.14.12 无 xhttp（现有生成器已硬编码拦截）", SB),
             no("v1.19.0 无 xhttp/splithttp", MH), ok("splithttp", XR),
         ),
         row(
@@ -200,7 +200,7 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.vless_encryption", "VLESS Encryption",
-            no("v1.14.11 VLESSOutboundOptions 无 encryption 字段", SB),
+            no("v1.14.12 VLESSOutboundOptions 无 encryption 字段", SB),
             no("v1.19.0 VlessOption 无 encryption 字段", MH),
             ok("mlkem768x25519plus（native/xorpub/random，1rtt/0rtt）", XR),
         ),
@@ -527,8 +527,8 @@ internal object EngineMatrix {
                 "http" -> ok("", "transport/v2rayhttp")
                 "httpupgrade" -> ok("", "transport/v2rayhttpupgrade")
                 "quic" -> ok("", "transport/v2rayquic")
-                "xhttp" -> no("sing-box 1.14.11 不支持 XHTTP 传输；现有生成器已硬编码拦截", "option/v2ray_transport.go 仅 http/ws/quic/grpc/httpupgrade")
-                "kcp" -> no("sing-box 1.14.11 不支持 mKCP", "option/v2ray_transport.go")
+                "xhttp" -> no("sing-box 1.14.12 不支持 XHTTP 传输；现有生成器已硬编码拦截", "option/v2ray_transport.go 仅 http/ws/quic/grpc/httpupgrade")
+                "kcp" -> no("sing-box 1.14.12 不支持 mKCP", "option/v2ray_transport.go")
                 else -> no("不支持的传输方式「$network」", "")
             }
             KernelEngine.MIHOMO -> when (n) {
@@ -677,7 +677,7 @@ internal object EngineMatrix {
                     override = { eng ->
                         when (eng) {
                             KernelEngine.XRAY -> ok("Xray REALITY 支持 mldsa65Verify（ML-DSA-65 证书签名验证）", XR)
-                            KernelEngine.SING_BOX -> no("sing-box 1.14.11 的 REALITY 选项没有 mldsa65Verify（ML-DSA-65 证书验证）", SB)
+                            KernelEngine.SING_BOX -> no("sing-box 1.14.12 的 REALITY 选项没有 mldsa65Verify（ML-DSA-65 证书验证）", SB)
                             KernelEngine.MIHOMO -> no("Mihomo v1.19.0 的 REALITY 选项只有 public-key/short-id，没有 mldsa65Verify（ML-DSA-65）", MH)
                         }
                     },

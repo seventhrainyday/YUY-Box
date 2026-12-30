@@ -237,7 +237,7 @@ class EngineSessionSwitchTest {
             profileName = "旧节点",
             engine = KernelEngine.SING_BOX,
             format = ConfigFormat.SING_BOX_JSON,
-            version = "1.14.11",
+            version = "1.14.12",
         )
         val newMeta = oldMeta.copy(
             profileTags = mapOf("p2" to "p_p2"),
@@ -306,7 +306,7 @@ class EngineSessionSwitchTest {
             assertEquals(KernelEngine.SING_BOX, load.meta.engine)
             assertEquals(oldSession.config, load.config)
             assertEquals(KernelEngine.SING_BOX, ServiceState.engine.value)
-            assertEquals("1.14.11", ServiceState.engineVersion.value)
+            assertEquals("1.14.12", ServiceState.engineVersion.value)
             assertEquals("旧节点", ServiceState.connectedProfileName.value)
             assertEquals(oldSession.profileTags, ServiceState.profileTags.value)
             assertEquals(oldSession.tagProfiles, ServiceState.tagProfiles.value)

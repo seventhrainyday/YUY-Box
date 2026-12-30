@@ -1250,7 +1250,7 @@ class ConfigGeneratorTest {
 
     @Test
     fun auditUnsupportedReasonProfileIsRejectedAtGeneration() {
-        val p = ss(groupId = null).copy(unsupportedReason = "XHTTP 传输不受 sing-box 1.14.11 支持")
+        val p = ss(groupId = null).copy(unsupportedReason = "XHTTP 传输不受 sing-box 1.14.12 支持")
         val errs = failure(req(profiles = listOf(p), selected = p.id))
         assertTrue(codes(errs).contains("UNSUPPORTED_FEATURE"))
     }

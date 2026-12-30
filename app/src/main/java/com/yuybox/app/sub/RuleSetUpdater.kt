@@ -159,7 +159,7 @@ class RuleSetUpdater internal constructor(
         private const val MAX_RULESET_BYTES = 32L * 1024 * 1024
         private val fileLocks = ConcurrentHashMap<String, Any>()
 
-        /** sing-box 1.14.11 common/srs: magic, version, zlib stream with uvarint count. */
+        /** sing-box 1.14.12 common/srs: magic, version, zlib stream with uvarint count. */
         internal fun isValidSrs(bytes: ByteArray): Boolean {
             if (bytes.size < 12 || bytes.size > MAX_RULESET_BYTES || bytes[0].toInt() != 83 ||
                 bytes[1].toInt() != 82 || bytes[2].toInt() != 83 || bytes[3].toInt() !in 1..5) return false

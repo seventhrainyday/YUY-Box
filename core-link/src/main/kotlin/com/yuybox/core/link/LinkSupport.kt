@@ -15,7 +15,7 @@ internal class LinkParseException(message: String, val field: String? = null) : 
 /** 解析器与订阅转换器共用的小工具。 */
 internal object LinkSupport {
     /**
-     * sing-box 1.14.11 的 V2Ray 传输：tcp(无 transport)、ws、grpc、http、httpupgrade、quic。
+     * sing-box 1.14.12 的 V2Ray 传输：tcp(无 transport)、ws、grpc、http、httpupgrade、quic。
      * 其余（特别是 xhttp / kcp）都要保留节点并标记 unsupportedReason，不能伪装。
      */
     val supportedNetworks: Set<String> = setOf("tcp", "ws", "grpc", "http", "httpupgrade", "quic")
@@ -82,9 +82,9 @@ internal object LinkSupport {
     fun unsupportedReasonForNetwork(displayName: String, network: String): String? {
         if (network.isEmpty() || network in supportedNetworks) return null
         if (network == "xhttp") {
-            return "XHTTP 传输不受 sing-box 1.14.11 支持，节点已保留但无法连接"
+            return "XHTTP 传输不受 sing-box 1.14.12 支持，节点已保留但无法连接"
         }
-        return "sing-box 1.14.11 不支持 $displayName 的 $network 传输，节点已保留但无法连接"
+        return "sing-box 1.14.12 不支持 $displayName 的 $network 传输，节点已保留但无法连接"
     }
 
     /** 校验并归一化 UUID；无效格式产生带字段名的错误，绝不静默接受。 */
@@ -141,7 +141,7 @@ internal object LinkSupport {
         val reasons = ArrayList<String>()
         unsupportedReasonForNetwork(displayName, network)?.let { reasons += it }
         if (trimmedHeaderType.equals("http", ignoreCase = true)) {
-            reasons += "TCP HTTP 伪装（headerType=http）不受 sing-box 1.14.11 支持，节点已保留但无法连接"
+            reasons += "TCP HTTP 伪装（headerType=http）不受 sing-box 1.14.12 支持，节点已保留但无法连接"
         }
         return reasons.joinToString("；").ifBlank { null }
     }
