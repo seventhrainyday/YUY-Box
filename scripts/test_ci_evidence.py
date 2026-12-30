@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -54,9 +55,17 @@ class CiEvidenceTest(unittest.TestCase):
                     (images / name).write_bytes(PNG)
         self.parser = self.root / f'native-parser-evidence-{SHA}' / 'native-config-parser-results.txt'
         self.parser.parent.mkdir()
-        self.parser.write_text(''.join(f'VERSION {engine} OK pinned\nPASS {engine} sample\n'
+        records = []
+        for engine, name in sorted(module.PARSER_FILES):
+            config = self.parser.parent / name
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_bytes(b'parser fixture')
+            records.append(f'PASS {engine} file={name} sha256={hashlib.sha256(config.read_bytes()).hexdigest()}\n')
+        self.parser.write_text(''.join(f'VERSION {engine} OK pinned\n'
                                      for engine in ('singbox', 'mihomo', 'xray')) +
-                               'SUMMARY pass=3 fail=0 skip=0 version_mismatch=0 require_all=1 require_pinned=1\n')
+                               ''.join(records) +
+                               f'SUMMARY pass={len(records)} fail=0 skip=0 version_mismatch=0 require_all=1 require_pinned=1\n')
+        self.config = self.parser.parent / sorted(module.PARSER_FILES)[0][1]
         self.api34 = self.root / f'instrumented-evidence-{SHA}-api34'
         self.unit = self.root / f'unit-evidence-{SHA}'
         self.png = self.api34 / 'appearance-screenshots/sakura-light.png'
@@ -70,7 +79,7 @@ class CiEvidenceTest(unittest.TestCase):
         self.assertEqual(5, result['unit']['passed'])
         self.assertEqual(1, result['api26']['totals']['passed'])
         self.assertEqual(12, result['api34']['component_pngs'])
-        self.assertEqual(3, result['parser_pass'])
+        self.assertEqual(47, result['parser_pass'])
 
     def test_missing_api_artifact_is_rejected(self):
         shutil.rmtree(self.api34)
@@ -163,6 +172,39 @@ class CiEvidenceTest(unittest.TestCase):
     def test_parser_skip_is_rejected(self):
         with self.parser.open('a') as stream:
             stream.write('SKIP xray missing\n')
+        self.rejected()
+
+    def test_missing_parser_configuration_is_rejected(self):
+        self.config.unlink()
+        self.rejected()
+
+    def test_changed_parser_configuration_is_rejected(self):
+        self.config.write_bytes(b'changed after parsing')
+        self.rejected()
+
+    def test_duplicate_parser_record_is_rejected(self):
+        record = next(line for line in self.parser.read_text().splitlines() if line.startswith('PASS '))
+        with self.parser.open('a') as stream:
+            stream.write(record + '\n')
+        self.rejected()
+
+    def test_unreported_parser_configuration_is_rejected(self):
+        self.config.with_name('unexpected.yaml').write_text('extra')
+        self.rejected()
+
+    def test_missing_parser_scenario_and_record_is_rejected(self):
+        self.config.unlink()
+        lines = [line for line in self.parser.read_text().splitlines()
+                 if f'file={self.config.relative_to(self.parser.parent).as_posix()} ' not in line]
+        self.parser.write_text('\n'.join(lines).replace('pass=47 ', 'pass=46 ') + '\n')
+        self.rejected()
+
+    def test_parser_path_outside_artifact_is_rejected(self):
+        self.parser.write_text(self.parser.read_text().replace('file=core-config/', 'file=../core-config/', 1))
+        self.rejected()
+
+    def test_malformed_parser_record_is_rejected(self):
+        self.parser.write_text(self.parser.read_text().replace('sha256=', 'checksum=', 1))
         self.rejected()
 
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify downloaded CI artifacts against checkout HEAD; does not approve a release."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -18,6 +19,18 @@ SCREENSHOTS = frozenset(
     for theme in ('liquid-glass', 'pure-white', 'dark-glass', 'mint', 'sakura')
     for mode in ('light', 'dark')
 ) | {'sakura-dark-opacity-45.png', 'sakura-dark-opacity-100.png'}
+PARSER_ROOT = Path('core-config/build/native-parser-configs')
+# Keep in sync with NativeParserSamplesTest: omitted scenarios must not pass
+# merely because both the artifact and its summary omitted them.
+PARSER_FILES = {
+    (engine, (PARSER_ROOT / engine / f'{scene}.{extension}').as_posix())
+    for engine, extension in (('singbox', 'json'), ('mihomo', 'yaml'), ('xray', 'json'))
+    for scene in (
+        [f'{mode}-fake{fake}-lan{lan}' for mode in ('direct', 'global', 'rule')
+         for fake in ('false', 'true') for lan in ('false', 'true')] +
+        ['explicit-reality', 'wireguard-custom-ranges', 'lan-node-bootstrap'] +
+        (['lan-wireguard-endpoint-bootstrap'] if engine != 'xray' else []))
+}
 
 
 def require(condition, message):
@@ -109,7 +122,25 @@ def verify(root, commit):
         for name in names:
             verify_png(images / name)
         result[f'api{api}'] = dict(totals=totals, component_pngs=len(names))
-    lines = (root / f'native-parser-evidence-{commit}' / 'native-config-parser-results.txt').read_text().splitlines()
+    parser_directory = root / f'native-parser-evidence-{commit}'
+    lines = (parser_directory / 'native-config-parser-results.txt').read_text().splitlines()
+    records = set()
+    for line in lines:
+        if not line.startswith('PASS '):
+            continue
+        match = re.fullmatch(r'PASS (singbox|mihomo|xray) file=(\S+) sha256=([0-9a-f]{64})', line)
+        require(match is not None, 'Malformed parser PASS record')
+        engine, name, digest = match.groups()
+        record = (engine, name)
+        require(record in PARSER_FILES, 'Unexpected parser scenario/path')
+        require(record not in records, 'Duplicate parser PASS record')
+        require(hashlib.sha256((parser_directory / name).read_bytes()).hexdigest() == digest,
+                'Parser configuration SHA-256 mismatch')
+        records.add(record)
+    require(records == PARSER_FILES, 'Missing parser scenarios')
+    actual_files = {p.relative_to(parser_directory).as_posix()
+                    for p in (parser_directory / PARSER_ROOT).rglob('*') if p.is_file()}
+    require(actual_files == {name for _, name in records}, 'Parser configuration manifest mismatch')
     passed = sum(line.startswith('PASS ') for line in lines)
     require(passed > 0 and not any(line.startswith(('FAIL ', 'SKIP ')) for line in lines), 'Parser failures/missing cases')
     summaries = [line for line in lines if line.startswith('SUMMARY ')]
