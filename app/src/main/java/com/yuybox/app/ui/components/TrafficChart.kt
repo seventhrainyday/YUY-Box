@@ -9,9 +9,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal data class TrafficPoint(val up: Long, val down: Long)
 
@@ -21,6 +22,22 @@ internal fun appendTrafficPoint(history: List<TrafficPoint>, up: Long, down: Lon
     history.takeLast(TRAFFIC_WINDOW_SAMPLES - 1) + TrafficPoint(up.coerceAtLeast(0L), down.coerceAtLeast(0L))
 
 internal fun trafficPeak(points: List<TrafficPoint>): Long = points.maxOfOrNull { maxOf(it.up, it.down) } ?: 0L
+
+/** Relative change between adjacent visible samples. Zero is not a valid denominator. */
+internal fun trafficChange(points: List<TrafficPoint>, rate: (TrafficPoint) -> Long): String? {
+    if (points.size < 2) return null
+    val previous = rate(points[points.lastIndex - 1])
+    val current = rate(points.last())
+    if (previous <= 0 || current < 0) return null
+    if (previous == current) return "0%"
+    val percent = abs(current - previous).toDouble() * 100 / previous
+    val change = when {
+        percent < 1 -> "<1%"
+        percent >= 1000 -> "≥1000%"
+        else -> "${percent.roundToInt()}%"
+    }
+    return (if (current > previous) "↑ " else "↓ ") + change
+}
 
 internal fun trafficFraction(rate: Long, peak: Long): Float =
     if (peak <= 0L) 0f else (rate.coerceIn(0L, peak).toDouble() / peak.toDouble()).toFloat()
@@ -42,9 +59,11 @@ internal fun TrafficChart(
         val bottom = size.height - inset
         val height = bottom - inset
         val step = (right - left) / (TRAFFIC_WINDOW_SAMPLES - 1)
-        for (fraction in listOf(0f, 0.5f, 1f)) {
-            val y = bottom - height * fraction
-            drawLine(guide, Offset(left, y), Offset(right, y), strokeWidth = 1.dp.toPx())
+        val dash = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 3.dp.toPx()))
+        for (line in 0..5) {
+            val y = bottom - height * line / 5f
+            drawLine(guide, Offset(left, y), Offset(right, y), strokeWidth = .7.dp.toPx(),
+                pathEffect = if (line == 0) null else dash)
         }
         if (points.isEmpty()) return@Canvas
         val peak = trafficPeak(points)

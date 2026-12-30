@@ -8,6 +8,9 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -63,6 +66,7 @@ class ScreenPreviewTest {
             for((name,screen,mode) in cases) {
                 compose.runOnIdle { snapshot.value=snapshot.value.copy(selectedScreen=screen,settings=snapshot.value.settings.copy(themeMode=mode)) }
                 compose.waitForIdle()
+                compose.onNodeWithTag("nav-" + screen.name).assertIsDisplayed().assertIsSelected()
                 val bitmap=compose.onRoot().captureToImage().asAndroidBitmap()
                 File(folder,"$name.png").outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG,100,it)) }
             }

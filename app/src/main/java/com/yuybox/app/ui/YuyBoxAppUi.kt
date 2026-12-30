@@ -15,6 +15,12 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.sp
@@ -811,9 +817,10 @@ private fun ConnectedButton(connected: Boolean, starting: Boolean, enabled: Bool
 @Composable
 private fun FloatingNavigation(ui: UiState, viewModel: MainViewModel) {
     val scheme=MaterialTheme.colorScheme
+    val dark = LocalGlass.current.dark
     val entries=listOf(
         Triple(AppScreen.DASHBOARD,tr("首页","Home"),YuyIcons.Home),
-        Triple(AppScreen.PROFILES,tr("节点","Nodes"),YuyIcons.Dns),
+        Triple(AppScreen.PROFILES,tr("节点","Nodes"),YuyIcons.Globe),
         Triple(AppScreen.ROUTING,tr("规则","Rules"),YuyIcons.Tune),
         Triple(AppScreen.LOGS,tr("日志","Logs"),YuyIcons.Article),
         Triple(AppScreen.SETTINGS,tr("我的","Mine"),YuyIcons.Person),
@@ -821,14 +828,25 @@ private fun FloatingNavigation(ui: UiState, viewModel: MainViewModel) {
     Column(Modifier.navigationBarsPadding().padding(horizontal=16.dp).padding(bottom=8.dp)) {
         if (ui.selectedScreen != AppScreen.DASHBOARD) ConnectionBar(ui, viewModel)
         FrostedGlass(Modifier.fillMaxWidth(),CircleShape) {
-            Row(Modifier.fillMaxWidth().padding(5.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)) {
+            Row(Modifier.fillMaxWidth().selectableGroup().padding(5.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)) {
                 entries.forEach { (screen,label,icon) ->
                     val selected=ui.selectedScreen==screen
                     val shape=RoundedCornerShape(28.dp)
-                    val fill=if(selected) listOf(scheme.primary.copy(alpha=.4f),scheme.tertiary.copy(alpha=.25f)) else listOf(Color.Transparent,Color.Transparent)
-                    Column(Modifier.weight(1f).clip(shape).background(Brush.linearGradient(fill)).clickable {viewModel.selectScreen(screen)}.padding(vertical=5.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                        Icon(icon,null,Modifier.size(23.dp),tint=if(selected) scheme.primary else scheme.onSurfaceVariant)
-                        Text(label,fontSize=11.sp,lineHeight=15.sp,color=if(selected) scheme.primary else scheme.onSurfaceVariant)
+                    val fill = if (dark) listOf(scheme.primary.copy(alpha = .19f), scheme.tertiary.copy(alpha = .12f))
+                        else listOf(Color.White.copy(alpha = .69f), scheme.primaryContainer.copy(alpha = .52f))
+                    val highlight = if (selected) Modifier.background(Brush.linearGradient(fill), shape)
+                        .border(.8.dp, Color.White.copy(alpha = .48f), shape) else Modifier
+                    val glow = if (selected && dark) Modifier.drawBehind {
+                        val radius = size.width * .88f
+                        drawCircle(Brush.radialGradient(listOf(scheme.tertiary.copy(alpha = .54f), Color.Transparent),
+                            center, radius), radius)
+                    } else Modifier
+                    val ink = if (selected) scheme.primary else scheme.onSurfaceVariant
+                    Column(Modifier.weight(1f).clip(shape).then(highlight).testTag("nav-" + screen.name)
+                        .selectable(selected, role = Role.Tab) { viewModel.selectScreen(screen) }.padding(vertical=5.dp),
+                        horizontalAlignment=Alignment.CenterHorizontally) {
+                        Icon(icon,null,Modifier.size(23.dp).then(glow),tint=ink)
+                        Text(label,fontSize=11.sp,lineHeight=15.sp,color=ink)
                     }
                 }
             }

@@ -38,6 +38,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.Path
@@ -67,7 +69,7 @@ internal fun GlassCapsule(
     FrostedGlass(modifier, shape) { content() }
 }
 
-enum class GlassCardTone { STANDARD, FEATURE, PROFILE, RULE }
+enum class GlassCardTone { STANDARD, FEATURE, PROFILE, RULE, HERO }
 
 @Composable
 fun YuyCard(
@@ -80,6 +82,26 @@ fun YuyCard(
 ) {
     val action = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
     FrostedGlass(modifier.then(action), MaterialTheme.shapes.extraLarge, selected) {
+        if (tone == GlassCardTone.HERO && LocalGlass.current.dark) {
+            val scheme = MaterialTheme.colorScheme
+            Canvas(Modifier.matchParentSize()) {
+                val w = size.width
+                val h = size.height
+                fun glow(center: Offset, radius: Float, color: Color) {
+                    drawCircle(Brush.radialGradient(listOf(color, color.copy(alpha = 0f)), center, radius), radius, center)
+                }
+                glow(Offset(0f, h * .34f), w * .15f, scheme.primary.copy(alpha = .24f))
+                glow(Offset(w * .75f, 0f), w * .19f, scheme.tertiary.copy(alpha = .34f))
+                val crest = Path().apply {
+                    moveTo(w * .28f, h * .43f)
+                    cubicTo(w * .66f, h * .51f, w * .61f, h * .12f, w, h * .29f)
+                    cubicTo(w * .65f, h * .22f, w * .73f, h * .46f, w * .28f, h * .43f)
+                    close()
+                }
+                drawPath(crest, Brush.horizontalGradient(listOf(Color.Transparent,
+                    scheme.primary.copy(alpha = .13f), scheme.tertiary.copy(alpha = .05f)), startX = w * .3f))
+            }
+        }
         Column(Modifier.fillMaxWidth().padding(contentPadding), content=content)
     }
 }

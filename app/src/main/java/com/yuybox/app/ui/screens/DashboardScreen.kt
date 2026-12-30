@@ -12,6 +12,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -83,7 +87,7 @@ import com.yuybox.app.ui.components.TrafficChart
 import com.yuybox.app.ui.components.TrafficPoint
 import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.components.appendTrafficPoint
-import com.yuybox.app.ui.components.trafficPeak
+import com.yuybox.app.ui.components.trafficChange
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.ChainView
 import com.yuybox.app.ui.state.MainViewModel
@@ -202,7 +206,7 @@ private fun StatusHeroCard(
         dashboardShowsNode(ui.settings.routeMode == RouteMode.DIRECT, selectedChain != null,
             connected, ui.pendingRestartNotice != null, it.name, ui.connectedProfileName)
     }
-    YuyCard(Modifier.fillMaxWidth(), contentPadding=PaddingValues(horizontal=14.dp, vertical=9.dp), tone=GlassCardTone.FEATURE) {
+    YuyCard(Modifier.fillMaxWidth(), contentPadding=PaddingValues(horizontal=14.dp, vertical=9.dp), tone=GlassCardTone.HERO) {
         Row(verticalAlignment=Alignment.CenterVertically) {
             Box(Modifier.size(28.dp), contentAlignment=Alignment.Center) {
                 val dot = if(connected) { if(dark) Color(0xFF58E7F4) else com.yuybox.app.ui.theme.connectionDotColor(false,false) } else scheme.outline
@@ -235,7 +239,13 @@ private fun StatusHeroCard(
             Column(Modifier.weight(1f)) {
                 Text(tr("当前节点", "Current node"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelSmall)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(currentName, Modifier.weight(1f, fill = false), maxLines = 1,
+                    val flag = remember(currentName) { explicitNodeFlag(currentName) }
+                    val name = nodeDisplayName(currentName, flag)
+                    if (flag != "◎" && name != currentName) {
+                        Text(flag, fontSize = 16.sp)
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(name, Modifier.weight(1f, fill = false), maxLines = 1,
                         overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     if (node != null) {
                         Spacer(Modifier.width(5.dp))
@@ -246,10 +256,17 @@ private fun StatusHeroCard(
             Column(horizontalAlignment=Alignment.End) {
                 val ms = node?.let { nodeMeasuredLatency(ui, it.id) }
                 Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                    LatencyBadge(ms)
+                    Text(ms?.let { "$it ms" } ?: "—", color = if (ms == null) scheme.onSurfaceVariant else scheme.primary,
+                        fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     NodeSignalBars(ms)
                 }
-                Text("›", color=scheme.primary, fontSize=16.sp, lineHeight=16.sp)
+                val quality = when (nodeLatencyBars(ms)) {
+                    3 -> tr("延迟优选", "Low latency")
+                    2 -> tr("延迟适中", "Moderate")
+                    1 -> tr("延迟较高", "High latency")
+                    else -> "›"
+                }
+                Text(quality, color = scheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
             }
         }
         HorizontalDivider(color=scheme.outline.copy(alpha=.18f))
@@ -325,7 +342,14 @@ private fun KernelAndRoutes(ui: UiState,viewModel: MainViewModel) {
         }
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             listOf(RouteMode.RULE,RouteMode.GLOBAL,RouteMode.DIRECT).forEach { mode ->
-                NeonSegment(when(mode) { RouteMode.RULE->tr("☷ 规则","☷ Rule"); RouteMode.GLOBAL->tr("◎ 全局","◎ Global"); RouteMode.DIRECT->tr("⇥ 直连","⇥ Direct") },ui.settings.routeMode==mode,Modifier.weight(1f)) { viewModel.updateSettings { it.copy(routeMode=mode) } }
+                val (label, icon) = when (mode) {
+                    RouteMode.RULE -> tr("规则", "Rule") to YuyIcons.Tune
+                    RouteMode.GLOBAL -> tr("全局", "Global") to YuyIcons.Globe
+                    RouteMode.DIRECT -> tr("直连", "Direct") to YuyIcons.Direct
+                }
+                NeonSegment(label, ui.settings.routeMode == mode, Modifier.weight(1f), icon) {
+                    viewModel.updateSettings { it.copy(routeMode = mode) }
+                }
             }
         }
         if(ui.settings.routeMode!=RouteMode.RULE) InfoBanner(
@@ -334,12 +358,31 @@ private fun KernelAndRoutes(ui: UiState,viewModel: MainViewModel) {
 }
 
 @Composable
-private fun NeonSegment(label:String,selected:Boolean,modifier:Modifier=Modifier,onClick:()->Unit) {
-    val scheme=MaterialTheme.colorScheme
-    val shape=RoundedCornerShape(15.dp)
-    val colors=if(selected) listOf(scheme.primary.copy(alpha=.7f),scheme.tertiary.copy(alpha=.8f)) else listOf(Color.Transparent,Color.Transparent)
-    Box(modifier.clip(shape).background(Brush.linearGradient(colors)).border(.8.dp,if(selected) scheme.primary else scheme.outline.copy(alpha=.25f),shape).clickable(onClick=onClick).padding(vertical=7.dp),contentAlignment=Alignment.Center) {
-        Text(label,fontSize=14.sp,lineHeight=19.sp,fontWeight=if(selected) FontWeight.SemiBold else FontWeight.Normal,color=if(selected && !LocalGlass.current.dark) Color.White else scheme.onSurface,maxLines=1)
+private fun NeonSegment(
+    label: String, selected: Boolean, modifier: Modifier = Modifier, icon: ImageVector? = null, onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val dark = LocalGlass.current.dark
+    val shape = RoundedCornerShape(15.dp)
+    val foreground = if (selected) Color.White else scheme.onSurfaceVariant
+    val decoration = when {
+        selected -> Modifier
+            .shadow(8.dp, shape, ambientColor = scheme.primary, spotColor = scheme.tertiary)
+            .background(Brush.horizontalGradient(dashboardSegmentFill(scheme, dark)), shape)
+            .border(1.3.dp, Brush.linearGradient(listOf(Color(0xFF68F5FF), Color.White, Color(0xFFC17AFF))), shape)
+        icon != null -> Modifier.background(scheme.surface.copy(alpha = .24f), shape)
+            .border(.8.dp, scheme.outline.copy(alpha = .45f), shape)
+        else -> Modifier
+    }
+    Row(
+        modifier.then(decoration).clip(shape).selectable(selected, role = Role.RadioButton, onClick = onClick)
+            .padding(vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+    ) {
+        if (icon != null) Icon(icon, null, Modifier.size(17.dp), tint = foreground)
+        Text(label, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, color = foreground)
     }
 }
 
@@ -392,9 +435,10 @@ private fun TrafficCards(status: ConnectionStatus, startedAt: Long, viewModel: M
     val traffic by viewModel.trafficFlow.collectAsStateWithLifecycle()
     val latestTraffic by rememberUpdatedState(traffic)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var points by remember(status, startedAt) { mutableStateOf<List<TrafficPoint>>(emptyList()) }
-    LaunchedEffect(status, startedAt, lifecycle) {
-        if (status == ConnectionStatus.STARTED) {
+    val available = status == ConnectionStatus.STARTED && traffic.available
+    var points by remember(available, startedAt) { mutableStateOf<List<TrafficPoint>>(emptyList()) }
+    LaunchedEffect(available, startedAt, lifecycle) {
+        if (available) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 // A foreground resume starts a new visible time window; never bridge a sampling gap.
                 points = emptyList()
@@ -408,15 +452,25 @@ private fun TrafficCards(status: ConnectionStatus, startedAt: Long, viewModel: M
     }
     val scheme = MaterialTheme.colorScheme
     val colors = TrafficColors(scheme)
-    val available = status == ConnectionStatus.STARTED && traffic.available
     YuyCard(Modifier.fillMaxWidth(),contentPadding=PaddingValues(horizontal=14.dp, vertical=9.dp),tone=GlassCardTone.FEATURE) {
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-            TrafficMetric(tr("上传","Upload"), if(available) formatSpeed(traffic.uplinkBps) else "—", if(available) "↑ "+formatBytes(traffic.uploadTotal) else "—",YuyIcons.ArrowUpward,colors.upload,Modifier.weight(1f))
-            TrafficMetric(tr("下载","Download"),if(available) formatSpeed(traffic.downlinkBps) else "—",if(available) "↓ "+formatBytes(traffic.downloadTotal) else "—",YuyIcons.ArrowDownward,colors.download,Modifier.weight(1f))
-            TrafficMetric(tr("总流量","Total"),if(available) formatBytes(traffic.uploadTotal+traffic.downloadTotal) else "—",tr("本次会话","Session"),null,scheme.onSurfaceVariant,Modifier.weight(1f))
+            val latest = points.lastOrNull()
+            TrafficMetric(tr("上传", "Upload"), latest?.let { formatSpeed(it.up) } ?: "—",
+                latest?.let { trafficChange(points, TrafficPoint::up) } ?: "—",
+                YuyIcons.ArrowUpward, colors.upload, Modifier.weight(1f))
+            TrafficMetric(tr("下载", "Download"), latest?.let { formatSpeed(it.down) } ?: "—",
+                latest?.let { trafficChange(points, TrafficPoint::down) } ?: "—",
+                YuyIcons.ArrowDownward, colors.download, Modifier.weight(1f))
+            TrafficMetric(tr("总流量", "Total"), if (available) formatBytes(traffic.uploadTotal + traffic.downloadTotal) else "—",
+                tr("本次会话", "Session"), null, scheme.onSurfaceVariant, Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
-            if(points.isEmpty()) Text(if(status==ConnectionStatus.STARTED) tr("等待流量采样…","Waiting for samples…") else tr("连接后显示实时流量","Connect to see live traffic"),modifier=Modifier.weight(1f),fontSize=10.sp,lineHeight=14.sp,color=scheme.onSurfaceVariant)
+            if(!available) Text(if(status==ConnectionStatus.STARTED) tr("等待流量采样…","Waiting for samples…") else tr("连接后显示实时流量","Connect to see live traffic"),modifier=Modifier.weight(1f),fontSize=10.sp,lineHeight=14.sp,color=scheme.onSurfaceVariant)
+            if (available) {
+                Text("↑ " + formatBytes(traffic.uploadTotal) + "   ↓ " + formatBytes(traffic.downloadTotal),
+                    Modifier.weight(1f), fontSize = 10.sp, lineHeight = 14.sp, color = scheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Text("● "+tr("下载","Down"),fontSize=10.sp,lineHeight=14.sp,color=colors.download)
             Spacer(Modifier.width(12.dp))
             Text("● "+tr("上传","Up"),fontSize=10.sp,lineHeight=14.sp,color=colors.upload)

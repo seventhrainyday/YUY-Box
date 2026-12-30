@@ -6,6 +6,7 @@ import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.model.KernelEngine
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.material3.ColorScheme
 
 /** No clock is shown until the service supplies a valid start timestamp. */
@@ -33,3 +34,9 @@ internal class TrafficColors(scheme: ColorScheme) {
     val upload: Color = scheme.tertiary
     val download: Color = scheme.primary
 }
+
+/** Keep the neon rim bright, with a deeper fill behind the selected label. */
+internal fun dashboardSegmentFill(scheme: ColorScheme, dark: Boolean): List<Color> =
+    listOf(scheme.primary, scheme.tertiary).map { color ->
+        if (dark) color.copy(alpha = .34f).compositeOver(scheme.background) else color
+    }

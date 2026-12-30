@@ -5,12 +5,25 @@ import com.yuybox.core.model.ThemeMode
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.DarkColors
 import com.yuybox.app.ui.theme.LightColors
+import com.yuybox.app.ui.theme.AppearancePalette
+import com.yuybox.app.ui.theme.contrastRatio
+import com.yuybox.app.ui.theme.presetColorScheme
+import androidx.compose.ui.graphics.Color
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyProfile
 import org.junit.Assert.*
 import org.junit.Test
 
 class DashboardPresentationTest {
+    @Test fun selectedControlsKeepWhiteLabelsReadableAcrossAllPresets() {
+        for (palette in AppearancePalette.entries) for (dark in listOf(false, true)) {
+            val scheme = presetColorScheme(palette, dark)
+            for (color in dashboardSegmentFill(scheme, dark)) {
+                assertTrue("$palette dark=$dark", contrastRatio(Color.White, color) >= 4.5f)
+            }
+        }
+    }
+
     @Test fun chartLeavesRoomForPowerAndStopsGrowingOnTablets() {
         assertEquals(40, dashboardChartHeight(530))
         assertEquals(68, dashboardChartHeight(670))

@@ -1,9 +1,24 @@
 package com.yuybox.app.ui.components
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class TrafficChartTest {
+    @Test fun trendsUseOnlyAdjacentSamplesAndNeverExtrapolateFromMissingOrZeroRates() {
+        val baseline = TrafficPoint(200, 100)
+        val points = listOf(TrafficPoint(1, 1), baseline, TrafficPoint(150, 112))
+        assertNull(trafficChange(emptyList(), TrafficPoint::up))
+        assertNull(trafficChange(listOf(baseline), TrafficPoint::down))
+        assertNull(trafficChange(listOf(TrafficPoint(0, 1), baseline), TrafficPoint::up))
+        assertEquals("↓ 25%", trafficChange(points, TrafficPoint::up))
+        assertEquals("↑ 12%", trafficChange(points, TrafficPoint::down))
+        assertEquals("0%", trafficChange(listOf(baseline, baseline), TrafficPoint::down))
+        assertEquals("↓ 100%", trafficChange(points + TrafficPoint(0, 0), TrafficPoint::up))
+        assertEquals("↑ ≥1000%", trafficChange(points + TrafficPoint(Long.MAX_VALUE, 0), TrafficPoint::up))
+        assertEquals("↓ <1%", trafficChange(listOf(baseline, TrafficPoint(199, 0)), TrafficPoint::up))
+    }
+
     @Test
     fun `history keeps only the newest samples and clamps negative rates`() {
         val history = (1L..40L).fold(emptyList<TrafficPoint>()) { points, rate ->

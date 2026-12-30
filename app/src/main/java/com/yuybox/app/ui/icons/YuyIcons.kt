@@ -43,6 +43,17 @@ object YuyIcons {
     val Tune: ImageVector by lazy { build("Tune", "M3,17v2h6v-2H3zM3,5v2h10V5H3zM13,21v-2h8v-2h-8v-2h-2v6h2zM7,9v2H3v2h4v2h2V9H7zM21,13v-2H11v2h10zM15,9h2V7h4V5h-4V3h-2v6z") }
     val Warning: ImageVector by lazy { build("Warning", "M1,21h22L12,2 1,21zM13,18h-2v-2h2v2zM13,14h-2v-4h2v4z") }
 
+    val Globe: ImageVector by lazy {
+        build("Globe", "M12,2A10,10 0 1,1 12,22A10,10 0 1,1 12,2Z" +
+            "M12,4A8,8 0 1,0 12,20A8,8 0 1,0 12,4Z" +
+            "M3,8H21V9.6H3ZM3,14.4H21V16H3Z" +
+            "M12,2C6,6 6,18 12,22C18,18 18,6 12,2Z" +
+            "M12,4C15.5,8 15.5,16 12,20C8.5,16 8.5,8 12,4Z")
+    }
+    val Direct: ImageVector by lazy {
+        build("Direct", "M2,11H14L10,7L11.5,5.5L18,12L11.5,18.5L10,17L14,13H2ZM19,4H21V20H19Z")
+    }
+
     private fun build(name: String, pathData: String): ImageVector =
         ImageVector.Builder(name = name, defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
             .apply {
