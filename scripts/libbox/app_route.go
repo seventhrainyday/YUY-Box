@@ -13,6 +13,7 @@ import (
 )
 
 var errAppOwner = errors.New("[app-route] engine=sing-box TUN owner unavailable, connection rejected")
+var errMissingFakeIP = errors.New("missing fakeip record in persistent cache, connection rejected")
 
 // The keys are the actual compiled rules, including their original order and
 // inversion. Only rules installed in this Router can enable or report a match.

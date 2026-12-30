@@ -1,0 +1,93 @@
+diff --git a/dns/transport/fakeip/store.go b/dns/transport/fakeip/store.go
+index 01f2f15..d9c5938 100644
+--- a/dns/transport/fakeip/store.go
++++ b/dns/transport/fakeip/store.go
+@@ -25,0 +26 @@ type Store struct {
++	inactive6     *adapter.FakeIPMetadata
+@@ -99,7 +100,3 @@ func (s *Store) Start() error {
+-	var storage adapter.FakeIPStorage
+-	cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
+-	if cacheFile != nil && cacheFile.StoreFakeIP() {
+-		storage = cacheFile
+-	}
+-	if storage == nil {
+-		storage = NewMemoryStorage()
++	storage := service.FromContext[adapter.CacheFile](s.ctx)
++	if storage == nil || !storage.StoreFakeIP() {
++		return E.New("FakeIP requires experimental.cache_file with store_fakeip enabled")
+@@ -106,0 +104,2 @@ func (s *Store) Start() error {
++	// Android omits inet6_range when IPv6 is disabled. Preserve the disk
++	// cursor without exposing those mappings to the active IPv4-only pool.
+@@ -108 +107,2 @@ func (s *Store) Start() error {
+-	if metadata != nil && metadata.Inet4Range == s.inet4.addressRange && metadata.Inet6Range == s.inet6.addressRange {
++	if metadata != nil && metadata.Inet4Range == s.inet4.addressRange &&
++		(metadata.Inet6Range == s.inet6.addressRange || !metadata.Inet6Range.IsValid() || !s.inet6.addressRange.IsValid()) {
+@@ -110 +110,8 @@ func (s *Store) Start() error {
+-		s.inet6.current = metadata.Inet6Current
++		switch {
++		case !s.inet6.addressRange.IsValid():
++			s.inactive6 = metadata
++		case !metadata.Inet6Range.IsValid():
++			s.inet6.current = s.inet6.addressRange.Addr().Next()
++		default:
++			s.inet6.current = metadata.Inet6Current
++		}
+@@ -118 +125,3 @@ func (s *Store) Start() error {
+-		_ = storage.FakeIPReset()
++		if err := storage.FakeIPReset(); err != nil {
++			return E.Cause(err, "initialize fakeip cache")
++		}
+@@ -138 +147,5 @@ func (s *Store) Close() error {
+-	return s.storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
++	return s.storage.FakeIPSaveMetadata(s.metadata())
++}
++
++func (s *Store) metadata() *adapter.FakeIPMetadata {
++	m := &adapter.FakeIPMetadata{
+@@ -141,3 +154,8 @@ func (s *Store) Close() error {
+-		Inet4Current: s.inet4.current,
+-		Inet6Current: s.inet6.current,
+-	})
++		Inet4Current: s.inet4.reservedEnd,
++		Inet6Current: s.inet6.reservedEnd,
++	}
++	if s.inactive6 != nil {
++		m.Inet6Range = s.inactive6.Inet6Range
++		m.Inet6Current = s.inactive6.Inet6Current
++	}
++	return m
+@@ -146,0 +165,3 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
++	if isIPv6 && !s.inet6.addressRange.IsValid() {
++		return netip.Addr{}, E.New("missing IPv6 fakeip address range")
++	}
+@@ -174,6 +195 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
+-		metadata := &adapter.FakeIPMetadata{
+-			Inet4Range:   s.inet4.addressRange,
+-			Inet6Range:   s.inet6.addressRange,
+-			Inet4Current: s.inet4.reservedEnd,
+-			Inet6Current: s.inet6.reservedEnd,
+-		}
++		metadata := s.metadata()
+@@ -196 +212 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
+-		s.logger.Warn("save FakeIP cache: ", err)
++		return netip.Addr{}, E.Cause(err, "save fakeip mapping")
+@@ -201,0 +218,3 @@ func (s *Store) Lookup(address netip.Addr) (string, bool) {
++	if !s.Contains(address) {
++		return "", false
++	}
+diff --git a/experimental/cachefile/cache.go b/experimental/cachefile/cache.go
+index 15c29e2..6c6c7c9 100644
+--- a/experimental/cachefile/cache.go
++++ b/experimental/cachefile/cache.go
+@@ -180 +180 @@ func (c *CacheFile) start() error {
+-	const fileMode = 0o666
++	const fileMode = 0o600
+@@ -184,0 +185,5 @@ func (c *CacheFile) start() error {
++	// Older builds used the process umask for a file containing DNS names.
++	if err := cacheFile.Chmod(fileMode); err != nil {
++		cacheFile.Close()
++		return E.Cause(err, "secure cache file permissions")
++	}
+@@ -325 +330 @@ func (c *CacheFile) resetDB(failedDB *bbolt.DB, reason any) {
+-	db, err := bbolt.Open(c.path, 0o666, &bbolt.Options{Timeout: time.Second})
++	db, err := bbolt.Open(c.path, 0o600, &bbolt.Options{Timeout: time.Second})

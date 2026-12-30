@@ -81,8 +81,8 @@ cd "$WORK/sing-box"
 git fetch --depth 1 origin "refs/tags/$SING_BOX_TAG" 2>/dev/null || true
 git checkout -q "$SING_BOX_TAG"
 
-# 只在已核对的源码快照中挂入 TUN 归属守卫，复用 WORK 时不会叠加补丁。
-# routes.patch 挂点与此提交逐行对应，变更版本时须同步核查普通路由与 PreMatch。
+# 只在已核对的源码快照中挂入 TUN 归属守卫和 FakeIP 持久化修复，复用 WORK 时不会叠加补丁。
+# 两份补丁与此提交逐行对应，变更版本时须同步核查普通路由、PreMatch 与缓存生命周期。
 SING_BOX_COMMIT="dd41fd809165ededc39f55d8017713cc7a223b30"
 [ "$(git rev-parse HEAD)" = "$SING_BOX_COMMIT" ] || { echo "unexpected sing-box revision for Android app routing" >&2; exit 1; }
 SOURCE="$(mktemp -d "$WORK/libbox-source.XXXXXX")"
@@ -90,8 +90,10 @@ trap 'rm -rf "$SOURCE"' EXIT
 git archive "$SING_BOX_COMMIT" | tar -x -C "$SOURCE"
 cd "$SOURCE"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/routes.patch"
+git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/fakeip.patch"
 cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" route/
-CGO_ENABLED=0 go test -count=1 -v -run '^TestYuyAppRoute' ./route
+cp "$ROOT/scripts/libbox/fakeip_cache_test.go" dns/transport/fakeip/
+CGO_ENABLED=0 go test -count=1 -v -run '^TestYuy(AppRoute|FakeIP)' ./route ./dns/transport/fakeip
 
 # --- gomobile bind（三 ABI） ---
 mkdir -p "$(dirname "$OUT_AAR")"

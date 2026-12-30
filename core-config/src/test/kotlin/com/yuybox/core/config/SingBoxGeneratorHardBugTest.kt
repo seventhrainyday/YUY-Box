@@ -6,6 +6,7 @@ import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteMode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -459,6 +460,31 @@ class SingBoxGeneratorHardBugTest {
         val cache2 = parse(cacheOnFakeIpOff)["experimental"]!!.jsonObject["cache_file"]!!.jsonObject
         assertEquals("false", cache2["store_fakeip"]!!.jsonPrimitive.content)
         assertEquals("true", cache2["store_dns"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun fakeIpUsesOnePrivateCacheAcrossRoutingModesAndNetworkChanges() {
+        val dir = "/data/user/10/com.yuybox.app/files"
+        for (mode in RouteMode.entries) {
+            val base = EngineFixtures.baseSettings(mode)
+            val request = req(
+                listOf(vless()),
+                settings = base.copy(ipv6Mode = Ipv6Mode.AUTO, dns = base.dns.copy(cache = false, fakeIp = true)),
+            ).copy(workingDir = dir)
+            for (dualStack in listOf(false, true)) {
+                val root = parse(success(request.copy(platform = request.platform.copy(ipv6Available = dualStack))))
+                val cache = root["experimental"]!!.jsonObject["cache_file"]!!.jsonObject
+                assertEquals("$dir/cache.db", cache["path"]!!.jsonPrimitive.content)
+                assertEquals("true", cache["enabled"]!!.jsonPrimitive.content)
+                assertEquals("true", cache["store_fakeip"]!!.jsonPrimitive.content)
+                assertEquals("false", cache["store_dns"]!!.jsonPrimitive.content)
+                val pool = root["dns"]!!.jsonObject["servers"]!!.jsonArray.single {
+                    it.jsonObject["type"]?.jsonPrimitive?.content == "fakeip"
+                }.jsonObject
+                assertEquals("198.18.0.0/15", pool["inet4_range"]!!.jsonPrimitive.content)
+                assertEquals(if (dualStack) "fc00::/18" else null, pool["inet6_range"]?.jsonPrimitive?.content)
+            }
+        }
     }
 
     @Test

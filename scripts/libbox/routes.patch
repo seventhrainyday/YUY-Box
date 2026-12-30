@@ -1,5 +1,5 @@
 diff --git a/route/route.go b/route/route.go
-index ebb4fcc..bd34bc2 100644
+index ebb4fcc..55be7e6 100644
 --- a/route/route.go
 +++ b/route/route.go
 @@ -137,0 +138 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
@@ -15,7 +15,7 @@ index ebb4fcc..bd34bc2 100644
 @@ -321,0 +327 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 +	r.logAppRoute(ctx, &metadata, selectedRule, chain[len(chain)-1].Tag())
 @@ -344,0 +351,4 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
-+	if err == errAppOwner {
++	if err == errAppOwner || err == errMissingFakeIP {
 +		r.logger.ErrorContext(ctx, err)
 +		return adapter.PreMatchResult{Action: adapter.PreMatchReject}
 +	}
@@ -30,6 +30,27 @@ index ebb4fcc..bd34bc2 100644
 +	if err := r.prepareAppOwner(ctx, metadata); err != nil {
 +		return err
 +	}
+@@ -578,2 +593,2 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
+-		if !loaded {
+-			return E.New("missing fakeip record, try enable `experimental.cache_file`")
++		if !loaded || domain == "" {
++			return errMissingFakeIP
+@@ -581,8 +596,4 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
+-		if domain != "" {
+-			metadata.OriginDestination = metadata.Destination
+-			metadata.Destination = M.Socksaddr{
+-				Fqdn: domain,
+-				Port: metadata.Destination.Port,
+-			}
+-			metadata.FakeIP = true
+-			r.logger.DebugContext(ctx, "found fakeip domain: ", domain)
++		metadata.OriginDestination = metadata.Destination
++		metadata.Destination = M.Socksaddr{
++			Fqdn: domain,
++			Port: metadata.Destination.Port,
+@@ -589,0 +601,2 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
++		metadata.FakeIP = true
++		r.logger.DebugContext(ctx, "found fakeip domain: ", domain)
 diff --git a/route/router.go b/route/router.go
 index 333366f..4818660 100644
 --- a/route/router.go

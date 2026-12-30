@@ -38,9 +38,27 @@ type appTestDNS struct{ adapter.DNSRouter }
 
 func (appTestDNS) LookupReverseMapping(netip.Addr) (string, bool) { return "", false }
 
-type appTestTransports struct{ adapter.DNSTransportManager }
+type appTestTransports struct {
+	adapter.DNSTransportManager
+	fakeIP adapter.FakeIPTransport
+}
 
-func (appTestTransports) FakeIP() adapter.FakeIPTransport { return nil }
+func (t appTestTransports) FakeIP() adapter.FakeIPTransport { return t.fakeIP }
+
+type fakeIPTransport struct {
+	adapter.FakeIPTransport
+	store adapter.FakeIPStore
+}
+
+func (t fakeIPTransport) Store() adapter.FakeIPStore { return t.store }
+
+type fakeIPMapping struct {
+	adapter.FakeIPStore
+	domain string
+}
+
+func (s fakeIPMapping) Contains(netip.Addr) bool         { return true }
+func (s fakeIPMapping) Lookup(netip.Addr) (string, bool) { return s.domain, s.domain != "" }
 
 type appTestExits struct {
 	adapter.OutboundManager
@@ -173,6 +191,29 @@ func TestYuyAppRouteSharedUID(t *testing.T) {
 	f.platform.owner.AndroidPackageNames = []string{"com.example.one", "com.example.two"}
 	if err := f.route(t); err != nil || !strings.Contains(f.logs.String(), "package=<shared> uid=10123 rule=UID[0] outbound=p_selected") {
 		t.Fatalf("shared UID: %v %s", err, f.logs.String())
+	}
+}
+
+func TestYuyFakeIPStaleMapping(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		f := newAppTest(t, `{"package_name":"com.example.app","outbound":"direct"}`, network)
+		f.meta.Destination = M.ParseSocksaddr("198.18.0.10:443")
+		store := &fakeIPMapping{}
+		f.r.dnsTransport = appTestTransports{fakeIP: fakeIPTransport{store: store}}
+		if f.r.PreMatch(f.meta, nil).Action != adapter.PreMatchReject || f.route(t) != errMissingFakeIP || len(f.exits.sent) != 0 {
+			t.Fatalf("%s stale FakeIP must be rejected before app routes", network)
+		}
+		if !strings.Contains(f.logs.String(), "missing fakeip record in persistent cache") || strings.Contains(f.logs.String(), f.meta.Destination.Addr.String()) {
+			t.Fatal("missing or unsafe stale mapping diagnostic")
+		}
+		store.domain = "recovered.example.org"
+		metadata := f.meta
+		if err := f.r.prepareMatchMetadata(t.Context(), &metadata); err != nil || !metadata.FakeIP || metadata.Destination.Fqdn != store.domain {
+			t.Fatalf("%s valid mapping not restored: %v", network, err)
+		}
+		if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "direct" {
+			t.Fatalf("%s valid mapping failed to match the app rule: %v", network, err)
+		}
 	}
 }
 
