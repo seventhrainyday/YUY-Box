@@ -6,17 +6,57 @@ from pathlib import Path
 import re
 import subprocess
 import xml.etree.ElementTree as ET
+import zlib
 
 
 KEYS = ('tests', 'passed', 'failures', 'errors', 'skipped')
 UNIT_ROOTS = tuple(f'{name}/build/test-results/{task}' for name, task in (
     ('core-model', 'test'), ('core-link', 'test'), ('core-config', 'test'),
     ('core-backup', 'test'), ('app', 'testDebugUnitTest')))
+SCREENSHOTS = frozenset(
+    f'{theme}-{mode}.png'
+    for theme in ('liquid-glass', 'pure-white', 'dark-glass', 'mint', 'sakura')
+    for mode in ('light', 'dark')
+) | {'sakura-dark-opacity-45.png', 'sakura-dark-opacity-100.png'}
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def verify_png(path):
+    """Check the complete PNG container, including every chunk's CRC.
+
+    This detects truncated/corrupt transfers; it does not judge visual content.
+    """
+    with path.open('rb') as stream:
+        require(stream.read(8) == bytes.fromhex('89504e470d0a1a0a'), 'Invalid PNG signature')
+        first = True
+        has_pixels = False
+        while True:
+            header = stream.read(8)
+            require(len(header) == 8, 'Truncated PNG chunk header / missing IEND')
+            size = int.from_bytes(header[:4], 'big')
+            kind = header[4:]
+            # Read no more than remains in the file, even for a corrupt length.
+            require(size <= path.stat().st_size - stream.tell() - 4, 'Truncated PNG chunk')
+            data = stream.read(size)
+            crc = stream.read(4)
+            require(int.from_bytes(crc, 'big') == zlib.crc32(kind + data), 'PNG chunk CRC mismatch')
+            if first:
+                require(kind == b'IHDR' and size == 13, 'Missing PNG IHDR')
+                require(int.from_bytes(data[:4], 'big') > 0 and
+                        int.from_bytes(data[4:8], 'big') > 0, 'Empty PNG dimensions')
+                first = False
+            else:
+                require(kind != b'IHDR', 'Duplicate PNG IHDR')
+            if kind == b'IDAT' and size > 0:
+                has_pixels = True
+            if kind == b'IEND':
+                require(size == 0 and has_pixels, 'PNG missing image data / invalid IEND')
+                require(not stream.read(1), 'Trailing data after PNG IEND')
+                return
 
 
 def verify_tests(directory, kind, commit, required_roots):
@@ -63,11 +103,11 @@ def verify(root, commit):
         names = (images / 'manifest.txt').read_text().splitlines()
         require(len(names) == len(set(names)) == 12, f'API{api}: expected 12 unique screenshots')
         require(all(re.fullmatch(r'[a-z0-9-]+\.png', name) for name in names), 'Invalid screenshot name')
+        require(set(names) == SCREENSHOTS, f'API{api}: missing/unexpected screenshot scenes')
         require(set(names) == {p.name for p in images.glob('*.png')}, 'Screenshot manifest mismatch')
         require((images / 'commit.txt').read_text().strip() == commit, 'Screenshot SHA mismatch')
         for name in names:
-            with (images / name).open('rb') as stream:
-                require(stream.read(8) == bytes.fromhex('89504e470d0a1a0a'), 'Invalid PNG signature')
+            verify_png(images / name)
         result[f'api{api}'] = dict(totals=totals, component_pngs=len(names))
     lines = (root / f'native-parser-evidence-{commit}' / 'native-config-parser-results.txt').read_text().splitlines()
     passed = sum(line.startswith('PASS ') for line in lines)

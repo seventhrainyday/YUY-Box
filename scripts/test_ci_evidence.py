@@ -4,12 +4,25 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+import zlib
 
 
 spec = importlib.util.spec_from_file_location('ci_evidence', Path(__file__).with_name('verify-ci-evidence.py'))
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 SHA = 'a' * 40
+
+
+def png_chunk(kind, data=b''):
+    return (len(data).to_bytes(4, 'big') + kind + data +
+            zlib.crc32(kind + data).to_bytes(4, 'big'))
+
+
+PNG_SIGNATURE = bytes.fromhex('89504e470d0a1a0a')
+PNG_HEADER = png_chunk(b'IHDR', bytes.fromhex('00000001000000010806000000'))
+PNG_PIXELS = png_chunk(b'IDAT', zlib.compress(b'\x00\xff\x00\x00\xff'))
+PNG_END = png_chunk(b'IEND')
+PNG = PNG_SIGNATURE + PNG_HEADER + PNG_PIXELS + PNG_END
 
 
 class CiEvidenceTest(unittest.TestCase):
@@ -34,11 +47,11 @@ class CiEvidenceTest(unittest.TestCase):
                 (folder / 'instrumented-device.txt').write_text(f'api={suffix[4:]}\nabi=x86_64\n')
                 images = folder / 'appearance-screenshots'
                 images.mkdir()
-                names = [f'scene-{i}.png' for i in range(12)]
+                names = sorted(module.SCREENSHOTS)
                 (images / 'manifest.txt').write_text('\n'.join(names) + '\n')
                 (images / 'commit.txt').write_text(SHA + '\n')
                 for name in names:
-                    (images / name).write_bytes(bytes.fromhex('89504e470d0a1a0a'))
+                    (images / name).write_bytes(PNG)
         self.parser = self.root / f'native-parser-evidence-{SHA}' / 'native-config-parser-results.txt'
         self.parser.parent.mkdir()
         self.parser.write_text(''.join(f'VERSION {engine} OK pinned\nPASS {engine} sample\n'
@@ -46,6 +59,7 @@ class CiEvidenceTest(unittest.TestCase):
                                'SUMMARY pass=3 fail=0 skip=0 version_mismatch=0 require_all=1 require_pinned=1\n')
         self.api34 = self.root / f'instrumented-evidence-{SHA}-api34'
         self.unit = self.root / f'unit-evidence-{SHA}'
+        self.png = self.api34 / 'appearance-screenshots/sakura-light.png'
 
     def rejected(self):
         with self.assertRaises((ValueError, OSError)):
@@ -98,7 +112,44 @@ class CiEvidenceTest(unittest.TestCase):
         self.rejected()
 
     def test_corrupt_png_is_rejected(self):
-        (self.api34 / 'appearance-screenshots/scene-0.png').write_bytes(b'not a PNG')
+        self.png.write_bytes(b'not a PNG')
+        self.rejected()
+
+    def test_header_only_png_is_rejected(self):
+        self.png.write_bytes(PNG_SIGNATURE)
+        self.rejected()
+
+    def test_truncated_png_chunk_is_rejected(self):
+        self.png.write_bytes(PNG[:-2])
+        self.rejected()
+
+    def test_missing_png_end_is_rejected(self):
+        self.png.write_bytes(PNG[:-len(PNG_END)])
+        self.rejected()
+
+    def test_png_crc_mismatch_is_rejected(self):
+        broken = bytearray(PNG)
+        broken[20] ^= 1
+        self.png.write_bytes(broken)
+        self.rejected()
+
+    def test_png_without_image_data_is_rejected(self):
+        self.png.write_bytes(PNG_SIGNATURE + PNG_HEADER + PNG_END)
+        self.rejected()
+
+    def test_png_trailing_data_is_rejected(self):
+        self.png.write_bytes(PNG + b'extra')
+        self.rejected()
+
+    def test_png_empty_dimensions_is_rejected(self):
+        header = png_chunk(b'IHDR', bytes.fromhex('00000000000000010806000000'))
+        self.png.write_bytes(PNG_SIGNATURE + header + PNG_PIXELS + PNG_END)
+        self.rejected()
+
+    def test_unexpected_screenshot_scene_is_rejected(self):
+        self.png.rename(self.png.with_name('unexpected-scene.png'))
+        manifest = self.png.parent / 'manifest.txt'
+        manifest.write_text(manifest.read_text().replace('sakura-light.png', 'unexpected-scene.png'))
         self.rejected()
 
     def test_missing_parser_artifact_is_rejected(self):
