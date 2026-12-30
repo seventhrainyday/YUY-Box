@@ -84,16 +84,15 @@ fun AppIcon(
     size: Dp = 36.dp,
 ) {
     val context = LocalContext.current
-    val bitmap by produceState<ImageBitmap?>(
-        initialValue = AppIconCache.get(packageName),
-        key1 = packageName,
-    ) {
-        if (value == null) value = AppIconCache.load(context, packageName)
-    }
-    val current = bitmap
-    if (current != null) {
+    // A rule can be edited in place. Discard the previous app's bitmap before the next load.
+    val bitmap = androidx.compose.runtime.key(packageName) {
+        produceState<ImageBitmap?>(AppIconCache.get(packageName)) {
+            if (value == null) value = AppIconCache.load(context, packageName)
+        }
+    }.value
+    if (bitmap != null) {
         Image(
-            bitmap = current,
+            bitmap = bitmap,
             contentDescription = null,
             modifier = modifier.size(size),
             contentScale = ContentScale.Fit,
@@ -224,11 +223,7 @@ fun AppPickerDialog(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            selected = if (checked) {
-                                                selected - appItem.packageName
-                                            } else {
-                                                selected + appItem.packageName
-                                            }
+                                            selected = AppRuleLogic.toggleApp(selected, appItem, apps.orEmpty(), uidMode)
                                         }
                                         .padding(vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,

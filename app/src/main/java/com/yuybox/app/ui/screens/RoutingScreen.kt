@@ -23,6 +23,8 @@ import com.yuybox.core.model.Ipv6Mode
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -141,11 +143,12 @@ private fun ruleCompatBadge(type: RuleType): String =
 private fun outboundLabel(ref: String, ui: UiState): String = when {
     ref == OutboundRefs.PROXY -> tr("PROXY · 当前节点", "PROXY · Active")
     ref == OutboundRefs.DIRECT -> tr("DIRECT · 直连", "DIRECT")
-    ref == OutboundRefs.BLOCK -> tr("阻断（block）", "Block")
+    ref == OutboundRefs.BLOCK -> tr("BLOCK · 拒绝", "BLOCK")
     ref == OutboundRefs.DNS -> tr("DNS 劫持（hijack-dns）", "DNS hijack")
     OutboundRefs.isProfile(ref) -> {
         val id = OutboundRefs.profileId(ref)
-        ui.profiles.firstOrNull { it.id == id }?.let { tr("节点 · ", "Node · ") + it.name } ?: tr("节点：不存在（$id）", "Missing profile: $id")
+        ui.profiles.firstOrNull { it.id == id }?.let { "PROXY · " + it.name.ifBlank { id } }
+            ?: tr("节点不存在 · $id", "Missing profile · $id")
     }
     OutboundRefs.isGroup(ref) -> {
         val id = OutboundRefs.groupId(ref)
@@ -157,6 +160,30 @@ private fun outboundLabel(ref: String, ui: UiState): String = when {
         } } ?: tr("分组：不存在（$id）", "Missing group: $id")
     }
     else -> ref.ifBlank { tr("（未指定出站）", "(no outbound)") }
+}
+
+@Composable
+private fun RuleDestination(ref: String, ui: UiState) {
+    val scheme = MaterialTheme.colorScheme
+    val direct = ref == OutboundRefs.DIRECT
+    val failed = when {
+        OutboundRefs.isProfile(ref) -> ui.profiles.none { it.id == OutboundRefs.profileId(ref) && it.usable }
+        OutboundRefs.isGroup(ref) -> ui.groups.none { it.id == OutboundRefs.groupId(ref) && it.type != GroupType.FOLDER }
+        else -> ref !in OutboundRefs.validFixedRefs()
+    }
+    val (icon, background, ink) = when {
+        failed -> Triple(YuyIcons.Warning, scheme.errorContainer, scheme.onErrorContainer)
+        direct -> Triple(YuyIcons.Direct, Color(0xFF20C7A2).copy(alpha = .25f), scheme.onSurface)
+        ref == OutboundRefs.BLOCK -> Triple(YuyIcons.Close, scheme.errorContainer, scheme.onErrorContainer)
+        ref == OutboundRefs.DNS -> Triple(YuyIcons.Dns, scheme.secondaryContainer, scheme.onSecondaryContainer)
+        else -> Triple(YuyIcons.Globe, Color(0xFF145CC6), Color.White)
+    }
+    Row(Modifier.background(background, RoundedCornerShape(7.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Icon(icon, if (failed) tr("出站不可用", "Unavailable outbound") else null, Modifier.size(13.dp), tint = ink)
+        Text(outboundLabel(ref, ui), color = ink, style = MaterialTheme.typography.labelSmall,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 @Composable
@@ -247,7 +274,7 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                                 Surface(
                                     modifier = Modifier.weight(1f).selectable(selected) { ruleFilter = key },
                                     shape = RoundedCornerShape(13.dp),
-                                    color = if (selected) scheme.surface.copy(alpha = .62f) else Color.Transparent,
+                                    color = if (selected) scheme.surfaceContainerHighest.copy(alpha = .90f) else Color.Transparent,
                                 ) {
                                     Text(
                                         "$label ${counts[key]}", Modifier.padding(vertical = 8.dp),
@@ -340,7 +367,7 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         item(key = "global-settings-title") { SectionTitle(tr("全局设置", "Global settings"), Modifier.padding(top = 6.dp)) }
         item(key = "global-settings") {
             YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp)) {
-                RoutingSettingRow(YuyIcons.Cloud, tr("绕过大陆", "Bypass mainland China"), tr("中国大陆 IP / 域名直连", "Mainland China IPs / domains go direct"), Color(0xFF278AF1)) {
+                RoutingSettingRow(YuyIcons.Globe, tr("绕过大陆", "Bypass mainland China"), tr("中国大陆 IP / 域名直连", "Mainland China IPs / domains go direct"), Color(0xFF278AF1)) {
                     Switch(checked = ui.settings.bypassCn, onCheckedChange = { checked -> viewModel.updateSettings { it.copy(bypassCn = checked) } }, colors = routingSwitchColors())
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .10f))
@@ -665,6 +692,7 @@ private fun RoutingSettingRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RuleCard(
     rule: RouteRule,
@@ -683,7 +711,6 @@ private fun RuleCard(
     val appRule = rule.type == RuleType.PACKAGE || rule.type == RuleType.UID
     val appDisplays = remember(rule.value, rule.type, apps) { if (appRule) AppRuleLogic.ruleDisplays(rule.value, rule.type, apps) else emptyList() }
     val firstApp = appDisplays.firstOrNull()
-    val direct = rule.outbound == OutboundRefs.DIRECT
     val scheme = MaterialTheme.colorScheme
     YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 8.dp, bottom = 10.dp), selected = dragHighlighted, tone = GlassCardTone.RULE) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -700,14 +727,23 @@ private fun RuleCard(
                 Column(Modifier.weight(1f)) {
                     Text(rule.name.ifBlank { firstApp?.primary ?: rule.value.ifBlank { rule.type.name } }, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(4.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                        PillText(rule.type.name, container = scheme.primary.copy(alpha = .15f), content = scheme.primary)
-                        Box(Modifier.weight(1f)) { PillText((if (direct) "↗ " else "◎ ") + outboundLabel(rule.outbound, ui), container = if (direct) Color(0xFF20C7A2).copy(alpha = .25f) else scheme.primary.copy(alpha = .80f), content = if (direct) scheme.onSurface else scheme.onPrimary) }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        PillText(rule.type.name, container = scheme.primary.copy(alpha = .10f), content = scheme.primary)
+                        if (!rule.unreadable) RuleDestination(rule.outbound, ui)
                     }
+                    val shared = appDisplays.filter { it.sharedUid }.joinToString(", ") { it.token }
+                    if (shared.isNotEmpty()) Text(tr("共享 UID · ", "Shared UID · ") + shared,
+                        color = scheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+
                     if (rule.invert || rule.unreadable || !rule.enabled) {
                         Text(when { rule.unreadable -> tr("数据无法解密 · 已保留", "Unreadable data · preserved"); rule.invert -> "NOT · ${rule.value}"; else -> tr("已禁用", "Disabled") }, color = if (rule.unreadable) scheme.error else scheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    if (appDisplays.size > 1) Text(tr("另 ${appDisplays.size - 1} 个应用", "+${appDisplays.size - 1} apps"), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                    if (appDisplays.size > 1) {
+                        val more = appDisplays.size - 1
+                        val message = if (rule.type == RuleType.UID) tr("另 $more 个 UID", "+$more UIDs")
+                            else tr("另 $more 个应用", "+$more apps")
+                        Text(message, style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                    }
                 }
             }
             Spacer(Modifier.width(4.dp))

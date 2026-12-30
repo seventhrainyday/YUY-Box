@@ -29,6 +29,9 @@ import com.yuybox.app.ui.theme.YuyBoxTheme
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.ProfileSource
+import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.Subscription
@@ -107,6 +110,22 @@ class ScreenPreviewTest {
             compose.onNodeWithText("● 当前使用", useUnmergedTree = true).assertDoesNotExist()
             compose.onNodeWithText("VLESS · Reality", useUnmergedTree = true).assertIsDisplayed()
             capture("nodes-light-fixture", AppScreen.PROFILES)
+
+            compose.runOnIdle {
+                snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.ROUTING, rules = listOf(
+                    RouteRule("a", RuleType.PACKAGE, "com.android.settings", "设置 走代理", OutboundRefs.profile("east")),
+                    RouteRule("b", RuleType.PACKAGE, "com.android.systemui", "系统界面 直连", OutboundRefs.DIRECT),
+                    RouteRule("c", RuleType.PACKAGE, "com.android.providers.downloads", "下载 拒绝", OutboundRefs.BLOCK),
+                    RouteRule("d", RuleType.PACKAGE, "com.example.test", "测试应用", OutboundRefs.profile("missing"), enabled = false),
+                ))
+            }
+            for (badge in listOf("PROXY · 🇭🇰 香港 HK-01", "DIRECT · 直连", "BLOCK · 拒绝", "节点不存在 · missing")) {
+                compose.onNodeWithText(badge, useUnmergedTree = true).assertIsDisplayed()
+            }
+            capture("routing-light-fixture", AppScreen.ROUTING)
+            compose.onNodeWithText("直连 1").performClick()
+            compose.onNodeWithText("DIRECT · 直连", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithText("BLOCK · 拒绝", useUnmergedTree = true).assertDoesNotExist()
         } finally {
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
                 if(originalPalette==null) appearance.followSystemPalette() else appearance.selectPalette(originalPalette)

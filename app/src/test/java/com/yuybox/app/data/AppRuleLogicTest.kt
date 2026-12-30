@@ -92,6 +92,23 @@ class AppRuleLogicTest {
     }
 
     @Test
+    fun sharedUidHasNoSingleAppIconAndSelectionCoversEvenFilteredSiblings() {
+        val browser = apps.first()
+        val sibling = InstalledApp("Tools", "com.example.tools", browser.uid)
+        val installed = apps + sibling
+        val selected = AppRuleLogic.toggleApp(emptySet(), browser, installed, uidMode = true)
+        assertEquals(setOf(browser.packageName, sibling.packageName), selected)
+        assertEquals("10100", AppRuleLogic.mergeSelection("", RuleType.UID, selected, installed))
+        assertEquals(emptySet<String>(), AppRuleLogic.toggleApp(selected, sibling, installed, uidMode = true))
+        assertEquals(setOf(browser.packageName), AppRuleLogic.toggleApp(emptySet(), browser, installed, uidMode = false))
+        val display = AppRuleLogic.ruleDisplays("10100", RuleType.UID, installed).single()
+        assertTrue(display.sharedUid)
+        assertEquals("10100", display.primary)
+        assertNull(display.app)
+        assertEquals(browser, AppRuleLogic.ruleDisplays(browser.packageName, RuleType.PACKAGE, installed).single().app)
+    }
+
+    @Test
     fun ruleDisplayResolvesAppNamesAndFallsBackToRawTokens() {
         val packageDisplays = AppRuleLogic.ruleDisplays(
             "com.example.chat, com.ghost.app",

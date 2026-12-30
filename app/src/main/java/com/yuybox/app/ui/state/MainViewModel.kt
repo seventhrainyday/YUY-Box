@@ -178,13 +178,6 @@ data class UpdateState(
     val error: String? = null,
 )
 
-data class InstalledApp(
-    val label: String,
-    val packageName: String,
-    /** Android 应用 uid；用于 UID 规则与“应用 UID”显示。 */
-    val uid: Int = 0,
-)
-
 data class BackupExport(
     val text: String,
     val suggestedName: String,

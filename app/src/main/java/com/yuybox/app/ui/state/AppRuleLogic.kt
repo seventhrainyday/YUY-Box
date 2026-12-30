@@ -2,6 +2,13 @@ package com.yuybox.app.ui.state
 
 import com.yuybox.core.model.RuleType
 
+data class InstalledApp(
+    val label: String,
+    val packageName: String,
+    /** Android 应用 uid；用于 UID 规则与“应用 UID”显示。 */
+    val uid: Int = 0,
+)
+
 /**
  * 「按应用路由」规则值的纯逻辑（不依赖 Android，可直接 JVM 单测）。
  *
@@ -55,6 +62,12 @@ object AppRuleLogic {
         return formatTokens(manual + picked)
     }
 
+    /** UID rules always affect the entire shared UID, including rows hidden by the search. */
+    fun toggleApp(selected: Set<String>, app: InstalledApp, apps: List<InstalledApp>, uidMode: Boolean): Set<String> {
+        val affected = if (uidMode) apps.filter { it.uid == app.uid }.map { it.packageName } else listOf(app.packageName)
+        return if (app.packageName in selected) selected - affected.toSet() else selected + affected
+    }
+
     data class AppDisplay(
         val token: String,
         val app: InstalledApp?,
@@ -62,6 +75,7 @@ object AppRuleLogic {
         val primary: String,
         /** 解析到应用时为包名，未知 token 为 null。 */
         val secondary: String?,
+        val sharedUid: Boolean = false,
     )
 
     /**
@@ -77,13 +91,15 @@ object AppRuleLogic {
         .filter { it.isNotEmpty() }
         .distinct()
         .map { token ->
-            val app = when (type) {
-                RuleType.PACKAGE -> apps.firstOrNull { it.packageName == token }
-                RuleType.UID -> apps.firstOrNull { it.uid.toString() == token }
-                else -> null
+            val matches = when (type) {
+                RuleType.PACKAGE -> apps.filter { it.packageName == token }
+                RuleType.UID -> apps.filter { it.uid.toString() == token }
+                else -> emptyList()
             }
+            val app = matches.singleOrNull()
             if (app == null) {
-                AppDisplay(token = token, app = null, primary = token, secondary = null)
+                AppDisplay(token = token, app = null, primary = token, secondary = null,
+                    sharedUid = type == RuleType.UID && matches.size > 1)
             } else {
                 AppDisplay(
                     token = token,
