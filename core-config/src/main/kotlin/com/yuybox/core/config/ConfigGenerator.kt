@@ -929,9 +929,10 @@ private class Generator(private val request: ConfigRequest) {
                 if (reserved.isNotEmpty() && (reserved.size != 3 || reserved.any { (it.toIntOrNull() ?: -1) !in 0..255 })) {
                     err("INVALID_FIELD", "fields.${FieldKeys.RESERVED}", "reserved 必须是 3 个 0 到 255 的整数，用逗号分隔")
                 }
-                val allowedIpsRaw = profile.field("allowedIPs").ifBlank { profile.field("allowedIps") }
-                val allowedIps = splitValues(allowedIpsRaw)
-                if (allowedIps.isNotEmpty() && allowedIps.any { !isValidCidrOrIp(it) }) {
+                val allowedIpsRaw = profile.fields["allowedIPs"] ?: profile.fields["allowedIps"]
+                val allowedIps = splitValues(allowedIpsRaw.orEmpty())
+                if (allowedIpsRaw != null && (allowedIps.isEmpty() || allowedIps.any { !isValidCidrOrIp(it) } ||
+                        (!ipv6Enabled && allowedIps.all { ':' in it }))) {
                     err("INVALID_FIELD", "fields.allowedIPs", "allowedIPs 必须是合法 CIDR 或 IP（逗号分隔）", "示例：0.0.0.0/0, ::/0")
                 }
                 val keepalive = profile.field(FieldKeys.PERSISTENT_KEEPALIVE).trim()
@@ -1983,6 +1984,20 @@ private class Generator(private val request: ConfigRequest) {
             // no_drop：使用默认 reject（发 RST/拒绝应答）而不是静默丢包，客户端可立即重查 DNS。
             put("no_drop", true)
         }
+        if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
+            jsonRules += buildJsonObject {
+                putJsonArray("ip_cidr") { add(JsonPrimitive("::/0")) }
+                put("action", "reject")
+            }
+        }
+        // An explicit proxy client must not be redirected to DIRECT by LAN/user bypass rules.
+        if (settings.localMixedEnabled && !isDirectMode && finalTag.isNotBlank()) {
+            jsonRules += buildJsonObject {
+                putJsonArray("inbound") { add(JsonPrimitive("mixed-in")) }
+                put("action", "route")
+                put("outbound", finalTag)
+            }
+        }
         // 局域网域名三内核常驻过滤（规则/全局/直连三种模式都生成）：
         // .lan / .local / .home.arpa / .internal / localhost 永远直连，不走代理也不落入 FakeIP。
         jsonRules += buildJsonObject {
@@ -2002,14 +2017,6 @@ private class Generator(private val request: ConfigRequest) {
             put("outbound", "direct")
         }
         addWarning("BUILTIN_SAFETY_RULE_PRIORITY", "rules", "DNS 劫持、假 IP 拒绝、LAN 名称/私网 DNS 保护先于用户规则；规则模式 FakeIP 开启时还会优先拒绝 DoT 853")
-        // IPv6 DISABLED 真阻断：TUN 若捕获到 IPv6 流量（::/0），在路由层直接 reject，
-        // 不只依赖「不分配 IPv6 地址 + AAAA 空应答」（应用仍可能拿到 AAAA 缓存或使用 IPv6 字面量）。
-        if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
-            jsonRules += buildJsonObject {
-                putJsonArray("ip_cidr") { add(JsonPrimitive("::/0")) }
-                put("action", "reject")
-            }
-        }
         // FakeIP 下 GEOIP / IP-CIDR 规则：FakeIP 开启时目标地址已被还原成域名，IP 规则不会直接命中。
         // 这里插入非终结 resolve 动作，让 sing-box 先按 DNS 规则解析出真实 IP 再继续匹配后续 IP 规则；
         // 绕过大陆的 geoip-cn 半边同理（不然它会被静默跳过）。
@@ -2686,8 +2693,8 @@ private class Generator(private val request: ConfigRequest) {
                         val psk = profile.field(FieldKeys.PRE_SHARED_KEY).trim()
                         if (psk.isNotBlank()) put("pre_shared_key", psk)
                         // allowed_ips 尊重节点配置（allowedIPs/allowedIps）并按 ipv6Mode 过滤 IPv6 段。
-                        val allowedRaw = profile.field("allowedIPs").ifBlank { profile.field("allowedIps") }
-                        val configured = splitValues(allowedRaw).map { normalizeCidr(it) }.filter { it.isNotEmpty() }
+                        val allowedRaw = profile.fields["allowedIPs"] ?: profile.fields["allowedIps"]
+                        val configured = splitValues(allowedRaw.orEmpty()).map { normalizeCidr(it) }.filter { it.isNotEmpty() }
                         val allowed = if (configured.isNotEmpty()) {
                             configured.filter { ipv6Enabled || !it.contains(':') }
                         } else {

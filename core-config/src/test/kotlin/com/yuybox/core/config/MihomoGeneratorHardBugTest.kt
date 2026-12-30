@@ -92,7 +92,7 @@ class MihomoGeneratorHardBugTest {
         assertTrue("未知 IN-TYPE 必须报错：${bad.errors}", bad.errors.any { it.code == "ERROR_INVALID_RULE" && it.path == "rules[0].value" })
         val ok = success(request(rules = listOf(EngineFixtures.rule("r-in", RuleType.INBOUND, "tun-in,mixed-in", OutboundRefs.DIRECT)))).content
         assertTrue("tun-in 映射为 tun：\n$ok", ok.contains("IN-TYPE,tun,DIRECT"))
-        assertTrue("mixed-in 映射为 mixed：\n$ok", ok.contains("IN-TYPE,mixed,DIRECT"))
+        assertTrue("mixed-in 映射为真实 HTTP/HTTPS/SOCKS 类型：\n$ok", ok.contains("IN-TYPE,HTTP/HTTPS/SOCKS,DIRECT"))
     }
 
     @Test

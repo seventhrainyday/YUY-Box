@@ -247,10 +247,11 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     if (v4.size > 1 || v6.size > 1) {
                         fieldProblem(p, "INVALID_FIELD", FieldKeys.LOCAL_ADDRESS, "Mihomo WireGuard 只支持一个 IPv4 和一个 IPv6 本地地址，当前配置会留下悬空引用")
                     }
-                    val allowedRaw = p.field("allowedIPs").ifBlank { p.field("allowedIps") }
-                    if (allowedRaw.isNotBlank()) {
+                    val allowedRaw = p.fields["allowedIPs"] ?: p.fields["allowedIps"]
+                    if (allowedRaw != null) {
                         val allowed = split(allowedRaw)
-                        if (allowed.isEmpty() || allowed.any { !MihomoFormats.isValidCidrOrIp(it) }) {
+                        if (allowed.isEmpty() || allowed.any { !MihomoFormats.isValidCidrOrIp(it) } ||
+                            (settings.ipv6Mode == Ipv6Mode.DISABLED && allowed.all { ':' in it })) {
                             fieldProblem(p, "INVALID_FIELD", "allowedIPs", "WireGuard allowedIPs 必须全部是合法 IP/CIDR；不会自动替换为默认全隧道范围")
                         }
                     }
@@ -305,12 +306,12 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 fieldProblem(p, "UNSUPPORTED_FEATURE", "mldsa65Verify", "Mihomo v1.19.0 REALITY 仅支持 X25519，不支持 ML-DSA/ML-KEM")
             }
             val muxRaw = p.field(FieldKeys.MUX).trim().lowercase()
-            if (muxRaw.isNotBlank() && muxRaw !in setOf("none", "off", "false", "0", "true", "on", "1", "smux", "h2mux", "yamux", "hysteria")) {
+            if (muxRaw.isNotBlank() && muxRaw !in setOf("none", "off", "false", "0", "true", "on", "1", "smux", "h2mux", "yamux")) {
                 fieldProblem(p, "INVALID_FIELD", FieldKeys.MUX, "Mihomo smux 协议值不受支持")
             }
-            if (muxRaw in setOf("true", "on", "1")) {
+            if (muxRaw in setOf("true", "on", "1", "smux", "h2mux", "yamux")) {
                 if (type == Protocols.TUIC) {
-                    fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.MUX, "Mihomo TUIC 不支持 smux，已拒绝 mux=true")
+                    fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.MUX, "Mihomo TUIC 不支持 smux，已拒绝启用多路复用")
                 } else if (type !in setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)) {
                     fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.MUX, "该 Mihomo 协议不支持 smux")
                 }
@@ -514,6 +515,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     }
                     m["udp"] = true
                     applyStream(m, p, type)
+                    smuxMap(p)?.let { m["smux"] = it }
                 }
                 Protocols.VLESS -> {
                     m["type"] = "vless"
@@ -566,7 +568,6 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                         MihomoFormats.parseDurationSeconds(hb)?.let { m["heartbeat-interval"] = it }
                     }
                     applyStream(m, p, type)
-                    smuxMap(p)?.let { m["smux"] = it }
                 }
                 Protocols.WIREGUARD -> {
                     m["type"] = "wireguard"
@@ -582,6 +583,19 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     val reserved = split(f(FieldKeys.RESERVED)).mapNotNull { it.toIntOrNull()?.takeIf { v -> v in 0..255 } }
                     if (reserved.isNotEmpty()) m["reserved"] = reserved
                     f(FieldKeys.MTU).toIntOrNull()?.takeIf { it > 0 }?.let { m["mtu"] = it }
+                    // v1.19.0 honors custom ranges only through peers[].allowed-ips.
+                    val allowedRaw = p.fields["allowedIPs"] ?: p.fields["allowedIps"]
+                    if (allowedRaw != null) {
+                        val peer = LinkedHashMap<String, Any?>()
+                        for (key in listOf("server", "port", "public-key", "pre-shared-key")) {
+                            if (m.containsKey(key)) peer[key] = m.remove(key)
+                        }
+                        // The pinned kernel reads global reserved for its UDP binding.
+                        m["reserved"]?.let { peer["reserved"] = it }
+                        peer["allowed-ips"] = split(allowedRaw).filter { settings.ipv6Mode != Ipv6Mode.DISABLED || ':' !in it }
+                            .map(MihomoFormats::normalizeCidr).distinct()
+                        m["peers"] = listOf(peer)
+                    }
                     m["udp"] = true
                     f(FieldKeys.PERSISTENT_KEEPALIVE).toIntOrNull()?.takeIf { it > 0 }?.let { m["persistent-keepalive"] = it }
                 }
@@ -870,10 +884,14 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             ruleLines += "IP-CIDR6,fc00::/18,REJECT,no-resolve"
             ruleLines += "IP-CIDR6,2001:2::/48,REJECT,no-resolve"
         }
-        // 局域网域名三内核常驻过滤（规则/全局/直连三种模式都生成）：.lan/.local/.home.arpa/.internal/localhost 直连。
-        for (suffix in DnsServerRules.LAN_DOMAIN_SUFFIXES) ruleLines += "DOMAIN-SUFFIX,$suffix,${if (lanServers.isEmpty()) "REJECT" else "DIRECT"}"
         // IPv6 DISABLED 真阻断：TUN 捕获到 IPv6（::/0）直接 REJECT，不只靠 ipv6:false + AAAA 空应答。
         if (settings.ipv6Mode == Ipv6Mode.DISABLED) ruleLines += "IP-CIDR6,::/0,REJECT,no-resolve"
+        // An explicit local proxy client must not fall through to user DIRECT/bypass rules.
+        if (settings.localMixedEnabled && !isDirect && finalTag.isNotBlank()) {
+            ruleLines += "IN-TYPE,HTTP/HTTPS/SOCKS,$finalTag"
+        }
+        // TUN LAN traffic keeps its independent local DNS/direct path.
+        for (suffix in DnsServerRules.LAN_DOMAIN_SUFFIXES) ruleLines += "DOMAIN-SUFFIX,$suffix,${if (lanServers.isEmpty()) "REJECT" else "DIRECT"}"
         if (fakeIpActive) {
             // FakeIP 下 GEOIP/IP-CIDR 规则（含 bypassCn 的 geoip 半边）没有 resolve 动作可用，
             // 生成期明确警告，绝不静默不命中。
@@ -950,9 +968,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     val normalized: String? = when (rule.type) {
                         RuleType.INBOUND -> when (value.trim().lowercase()) {
                             "tun-in", "tun" -> "tun"
-                            "mixed-in", "mixed" -> "mixed"
+                            "mixed-in", "mixed" -> "HTTP/HTTPS/SOCKS"
                             else -> {
-                                err("ERROR_INVALID_RULE", "$path.value", "Mihomo IN-TYPE 不支持的入站值「$value」", "可用值：tun-in、mixed-in（映射为 tun / mixed）")
+                                err("ERROR_INVALID_RULE", "$path.value", "Mihomo IN-TYPE 不支持的入站值「$value」", "可用值：tun-in、mixed-in（映射为 tun / HTTP/HTTPS/SOCKS）")
                                 null
                             }
                         }

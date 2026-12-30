@@ -75,7 +75,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).trim().equals("reality", true)
 
     private fun wireGuardAllowedRaw(profile: ProxyProfile): String =
-        profile.field("allowedIPs").ifBlank { profile.field("allowedIps") }
+        profile.fields["allowedIPs"] ?: profile.fields["allowedIps"].orEmpty()
 
     private fun tlsExplicitlyOff(profile: ProxyProfile): Boolean =
         profile.field(FieldKeys.TLS).trim().lowercase() in setOf("false", "0", "no", "off") ||
@@ -415,7 +415,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 }
                 val allowedRaw = wireGuardAllowedRaw(profile)
                 val allowed = splitValues(allowedRaw)
-                if (allowedRaw.isNotBlank() && (allowed.isEmpty() || allowed.any { !MihomoFormats.isValidCidrOrIp(it) })) {
+                if (("allowedIPs" in profile.fields || "allowedIps" in profile.fields) &&
+                    (allowed.isEmpty() || allowed.any { !MihomoFormats.isValidCidrOrIp(it) })) {
                     addFieldProblem(profile, "INVALID_FIELD", "allowedIPs", "allowedIPs 必须是有效 IP 或 CIDR", "例如 10.0.0.0/24, fd00::/8")
                 } else if (allowed.isNotEmpty() && settings.ipv6Mode == Ipv6Mode.DISABLED && allowed.all { ':' in it }) {
                     addFieldProblem(profile, "INVALID_FIELD", "allowedIPs", "关闭 IPv6 后没有可用的 allowedIPs", "添加 IPv4 CIDR 或开启 IPv6")
@@ -1127,6 +1128,17 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 if (settings.ipv6Mode != Ipv6Mode.DISABLED) add(JsonPrimitive("2001:2::/48"))
             }
         }, outboundTag = "block", balancerTag = null)
+        if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
+            routeRules += ruleObj({
+                putJsonArray("ip") { add(JsonPrimitive("::/0")) }
+            }, outboundTag = "block", balancerTag = null)
+        }
+        if (settings.localMixedEnabled && !isDirect && finalTag.isNotBlank()) {
+            routeRules += ruleObj({
+                putJsonArray("inboundTag") { add(JsonPrimitive("mixed-in")) }
+            }, outboundTag = if (finalIsBalancer) null else finalTag,
+                balancerTag = if (finalIsBalancer) finalTag else null)
+        }
         // hijack-dns 收窄范围：发往局域网路由器/私有 IP 的 53 查询不劫持，直接直连（在 port 53 劫持之前）。
         // 1.0.16 #8：私网段与 bypassLan 共用 [LanBypassRules]（RFC1918 + 链路本地）。
         // 1.0.16 追加审计：[LanBypassRules.ranges] 的 fc00::/7 覆盖 FakeIP fc00::/18，不能直接用在这条
@@ -1149,12 +1161,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 DnsServerRules.LAN_DOMAIN_SUFFIXES.forEach { add(JsonPrimitive("domain:$it")) }
             }
         }, outboundTag = if (lanServers.isEmpty()) "block" else "direct-lan", balancerTag = null)
-        // IPv6 DISABLED 真阻断：TUN 捕获到 IPv6（::/0）直接 block，不只靠 AAAA 空应答。
-        if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
-            routeRules += ruleObj({
-                putJsonArray("ip") { add(JsonPrimitive("::/0")) }
-            }, outboundTag = "block", balancerTag = null)
-        }
         // FakeIP 下 GEOIP/IP-CIDR 规则（含 bypassCn geoip 半边）无法在 Xray 里插入 resolve 动作，
         // 生成期明确警告，不静默不命中。
         if (fakeIpActive) {
