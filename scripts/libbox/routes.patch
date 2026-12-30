@@ -1,0 +1,40 @@
+diff --git a/route/route.go b/route/route.go
+index ebb4fcc..bd34bc2 100644
+--- a/route/route.go
++++ b/route/route.go
+@@ -137,0 +138 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
++			r.logAppRoute(ctx, &metadata, selectedRule, "block")
+@@ -139,0 +141 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
++			r.logAppRoute(ctx, &metadata, selectedRule, "dns")
+@@ -162,0 +165 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
++	r.logAppRoute(ctx, &metadata, selectedRule, chain[len(chain)-1].Tag())
+@@ -299,0 +303 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
++			r.logAppRoute(ctx, &metadata, selectedRule, "block")
+@@ -301,0 +306 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
++			r.logAppRoute(ctx, &metadata, selectedRule, "dns")
+@@ -321,0 +327 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
++	r.logAppRoute(ctx, &metadata, selectedRule, chain[len(chain)-1].Tag())
+@@ -344,0 +351,4 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
++	if err == errAppOwner {
++		r.logger.ErrorContext(ctx, err)
++		return adapter.PreMatchResult{Action: adapter.PreMatchReject}
++	}
+@@ -424,0 +435 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
++			r.logAppRoute(ctx, &metadata, currentRule, "block")
+@@ -432,0 +444 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
++			r.logAppRoute(ctx, &metadata, currentRule, "dns")
+@@ -535,0 +548 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
++		r.logAppRoute(ctx, &metadataCopy, matchedRule, outbound.Tag())
+@@ -558 +571,3 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
+-	r.searchProcessInfo(ctx, metadata)
++	if err := r.prepareAppOwner(ctx, metadata); err != nil {
++		return err
++	}
+diff --git a/route/router.go b/route/router.go
+index 333366f..4818660 100644
+--- a/route/router.go
++++ b/route/router.go
+@@ -40,0 +41 @@ type Router struct {
++	appRoutes                    appRouteGuard
+@@ -89,0 +91 @@ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) erro
++		r.appRoutes.register(i, options, rule)

@@ -236,16 +236,6 @@ private class Generator(private val request: ConfigRequest) {
                 )
             }
         }
-        // sing-box 官方文档说明 Android 上按应用匹配应使用 package_name；UID 规则依赖进程归属查询，
-        // 真机上可能不命中。不能假装支持：给出明确 warning 并建议改用 PACKAGE 规则。
-        if (isRuleMode && request.platform.isAndroid && rules.any { it.enabled && it.type == RuleType.UID }) {
-            addWarning(
-                "UID_RULE_ANDROID_APPROX",
-                "rules",
-                "sing-box 在 Android 上按应用匹配建议使用 package_name；UID 规则依赖进程归属查询，真机上可能不命中",
-                "把 UID 规则改为 PACKAGE 规则（在规则编辑器里从应用列表选择）",
-            )
-        }
         val routeRules = if (isRuleMode) buildRouteRules() else emptyList()
         // 先生成规则 JSON：这一步会登记路由规则用到的规则集（与 DNS 规则共用 usedRuleSets）。
         val ruleJsons = buildRuleJsons(routeRules)
@@ -2093,6 +2083,11 @@ private class Generator(private val request: ConfigRequest) {
                 }
                 val action = resolveRuleAction(rule.outbound, path) ?: continue
                 val condition = conditionFor(rule, path, values) ?: continue
+                val appError = AppRouteValidation.error(request, rule, path)
+                if (appError != null) {
+                    addError(appError.code, appError.path, appError.message, appError.hint)
+                    continue
+                }
                 if (rule.type == RuleType.IP_CIDR || rule.type == RuleType.GEOIP) ensureIpResolution()
                 val inverted = LinkedHashMap<String, JsonElement>(condition)
                 if (rule.invert) inverted["invert"] = JsonPrimitive(true)

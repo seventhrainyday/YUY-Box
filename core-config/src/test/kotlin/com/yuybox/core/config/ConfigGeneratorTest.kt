@@ -162,7 +162,8 @@ class ConfigGeneratorTest {
         settings: AppSettings = baseSettings(),
         availableRuleSets: Set<String> = emptySet(),
     ) = ConfigRequest(
-        platform = ConfigPlatform(lanDnsServers = listOf("192.168.1.1")),
+        platform = ConfigPlatform(lanDnsServers = listOf("192.168.1.1"), androidProcessLookupAvailable = true),
+        packageUidMap = mapOf("com.example.app" to 10123),
         profiles = profiles,
         groups = groups,
         rules = rules,
@@ -188,6 +189,31 @@ class ConfigGeneratorTest {
     private fun parse(result: ConfigResult.Success): JsonObject = AppJson.parseToJsonElement(result.json).jsonObject
 
     private fun codes(errors: List<ConfigMessage>): List<String> = errors.map { it.code }
+
+    @Test
+    fun androidAppRoutingRequiresVerifiedOwnerAndUniquePackage() {
+        val request = req(
+            profiles = listOf(trojan()),
+            rules = listOf(rule("app", RuleType.PACKAGE, "com.example.app", OutboundRefs.DIRECT)),
+        )
+        val missingLookup = request.platform.copy(androidProcessLookupAvailable = false)
+        assertTrue("ANDROID_PROCESS_LOOKUP_UNAVAILABLE" in codes(failure(request.copy(platform = missingLookup))))
+        assertTrue("PACKAGE_UID_UNRESOLVED" in codes(failure(request.copy(packageUidMap = emptyMap()))))
+    }
+
+    @Test
+    fun androidUidRoutingUsesFullUserScopedUid() {
+        val result = success(req(
+            profiles = listOf(trojan()),
+            rules = listOf(rule("work", RuleType.UID, "1010123", OutboundRefs.BLOCK)),
+        ))
+        val route = parse(result).getValue("route").jsonObject
+        assertTrue(route.getValue("find_process").jsonPrimitive.boolean)
+        val appRule = route.getValue("rules").jsonArray.single { "user_id" in it.jsonObject }.jsonObject
+        assertEquals(JsonPrimitive(1010123), appRule.getValue("user_id").jsonArray.single())
+        assertEquals("reject", appRule.getValue("action").jsonPrimitive.content)
+        assertFalse(result.warnings.any { it.code == "UID_RULE_ANDROID_APPROX" })
+    }
 
     // ------------------------------------------------------------ golden 场景
     private fun scenarioRealityRule(): ConfigRequest {

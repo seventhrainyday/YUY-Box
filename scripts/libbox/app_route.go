@@ -1,0 +1,80 @@
+// Copied into the pinned sing-box route package by build-libbox.sh.
+package route
+
+import (
+	"context"
+	"errors"
+	"strconv"
+
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	R "github.com/sagernet/sing-box/route/rule"
+)
+
+var errAppOwner = errors.New("[app-route] engine=sing-box TUN owner unavailable, connection rejected")
+
+// The keys are the actual compiled rules, including their original order and
+// inversion. Only rules installed in this Router can enable or report a match.
+type appRouteGuard struct {
+	rules          map[adapter.Rule]string
+	requirePackage bool
+}
+
+func (g *appRouteGuard) register(index int, options option.Rule, compiled adapter.Rule) {
+	rules := []option.Rule{options}
+	kind := "UID"
+	if hasRule(rules, func(rule option.DefaultRule) bool {
+		return len(rule.PackageName) > 0 || len(rule.PackageNameRegex) > 0
+	}) {
+		g.requirePackage = true
+		kind = "PACKAGE"
+	} else if !hasRule(rules, func(rule option.DefaultRule) bool { return len(rule.UserID) > 0 }) {
+		return
+	}
+	if g.rules == nil {
+		g.rules = make(map[adapter.Rule]string)
+	}
+	g.rules[compiled] = kind + "[" + strconv.Itoa(index) + "]"
+}
+
+// Called before FakeIP restoration, sniffing, inversion or selection of a
+// default outbound. Do not reuse the 200ms process cache across socket owners.
+func (r *Router) prepareAppOwner(ctx context.Context, metadata *adapter.InboundContext) error {
+	if r.appRoutes.rules == nil || metadata.InboundType != C.TypeTun {
+		r.searchProcessInfo(ctx, metadata)
+		return nil
+	}
+	if r.processSearcher == nil {
+		return errAppOwner
+	}
+	destination := metadata.Destination
+	if metadata.OriginDestination.IsValid() {
+		destination = metadata.OriginDestination
+	}
+	owner, err := r.processSearcher.FindProcessInfo(ctx, metadata.Network, metadata.Source.AddrPort(), destination.AddrPort())
+	if err != nil || owner == nil || owner.UserId <= 0 || (r.appRoutes.requirePackage && len(owner.AndroidPackageNames) == 0) {
+		return errAppOwner
+	}
+	metadata.ProcessInfo = owner
+	return nil
+}
+
+func (r *Router) logAppRoute(ctx context.Context, metadata *adapter.InboundContext, rule adapter.Rule, outbound string) {
+	if r.appRoutes.rules == nil || metadata.InboundType != C.TypeTun || metadata.ProcessInfo == nil {
+		return
+	}
+	name := "Match"
+	var target string
+	if rule != nil {
+		name = r.appRoutes.rules[rule]
+		if name == "" {
+			name = "Other"
+		}
+		if action, ok := rule.Action().(*R.RuleActionRoute); ok && action.Outbound != outbound {
+			target = " via=" + action.Outbound
+		}
+	}
+	r.logger.InfoContext(ctx, "[app-route] engine=sing-box uid=", metadata.ProcessInfo.UserId,
+		" rule=", name, " outbound=", outbound, target, " network=", metadata.Network)
+}

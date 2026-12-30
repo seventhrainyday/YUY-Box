@@ -1,0 +1,221 @@
+package route
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	R "github.com/sagernet/sing-box/route/rule"
+	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+// Host tests use a deterministic Android owner and recording outbounds. The
+// platform searcher, JSON decoder, router, rule matching and log writer are real.
+type appTestPlatform struct {
+	adapter.PlatformInterface
+	owner   *adapter.ConnectionOwner
+	request *adapter.FindConnectionOwnerRequest
+}
+
+func (p *appTestPlatform) UsePlatformConnectionOwnerFinder() bool { return true }
+func (p *appTestPlatform) FindConnectionOwner(req *adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
+	p.request = req
+	return p.owner, nil
+}
+
+type appTestDNS struct{ adapter.DNSRouter }
+
+func (appTestDNS) LookupReverseMapping(netip.Addr) (string, bool) { return "", false }
+
+type appTestTransports struct{ adapter.DNSTransportManager }
+
+func (appTestTransports) FakeIP() adapter.FakeIPTransport { return nil }
+
+type appTestExits struct {
+	adapter.OutboundManager
+	sent []string
+}
+
+func (o *appTestExits) Outbound(tag string) (adapter.Outbound, bool) {
+	switch tag {
+	case "direct", "p_selected", "p_default":
+		return &appTestExit{tag: tag, exits: o}, true
+	}
+	return nil, false
+}
+func (o *appTestExits) Default() adapter.Outbound {
+	outbound, _ := o.Outbound("p_default")
+	return outbound
+}
+
+type appTestExit struct {
+	adapter.Outbound
+	tag   string
+	exits *appTestExits
+}
+
+func (o *appTestExit) Tag() string       { return o.tag }
+func (o *appTestExit) Network() []string { return []string{N.NetworkTCP, N.NetworkUDP} }
+func (o *appTestExit) NewConnection(context.Context, net.Conn, adapter.InboundContext, N.CloseHandlerFunc) {
+	o.exits.sent = append(o.exits.sent, o.tag)
+}
+func (o *appTestExit) NewPacketConnection(context.Context, N.PacketConn, adapter.InboundContext, N.CloseHandlerFunc) {
+	o.exits.sent = append(o.exits.sent, o.tag)
+}
+
+type appTestFixture struct {
+	r        *Router
+	platform appTestPlatform
+	exits    appTestExits
+	logs     bytes.Buffer
+	meta     adapter.InboundContext
+}
+
+func newAppTest(t *testing.T, rules, network string) *appTestFixture {
+	t.Helper()
+	f := &appTestFixture{}
+	f.meta = adapter.InboundContext{InboundType: C.TypeTun, Inbound: "tun-in", Network: network,
+		Source: M.ParseSocksaddr("192.0.2.1:12345"), Destination: M.ParseSocksaddr("198.51.100.2:443")}
+	f.platform.owner = &adapter.ConnectionOwner{UserId: 10123, AndroidPackageNames: []string{"com.example.app"}}
+	factory, err := log.New(log.Options{Context: t.Context(), BaseTime: time.Now(), DefaultWriter: &f.logs,
+		Options: option.LogOptions{Level: "info", DisableColor: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { factory.Close() })
+	if err := factory.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var parsed []option.Rule
+	if err := json.Unmarshal([]byte("["+rules+"]"), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	f.r = &Router{ctx: t.Context(), logger: factory.NewLogger("router"), dns: appTestDNS{},
+		dnsTransport: appTestTransports{}, processSearcher: newPlatformSearcher(&f.platform), outbound: &f.exits}
+	if err := f.r.Initialize(parsed, nil); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *appTestFixture) route(t *testing.T) error {
+	t.Helper()
+	if f.meta.Network == N.NetworkTCP {
+		conn, peer := net.Pipe()
+		defer conn.Close()
+		defer peer.Close()
+		return f.r.routeConnection(t.Context(), conn, f.meta, nil)
+	}
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	return f.r.routePacketConnection(t.Context(), bufio.NewPacketConn(conn), f.meta, nil)
+}
+
+func TestYuyAppRoute(t *testing.T) {
+	for network, protocol := range map[string]int32{N.NetworkTCP: 6, N.NetworkUDP: 17} {
+		for _, tc := range []struct{ rule, kind, target string }{
+			{`{"package_name":"com.example.app","outbound":"p_selected"}`, "PACKAGE", "p_selected"},
+			{`{"package_name":"com.example.app","outbound":"direct"}`, "PACKAGE", "direct"},
+			{`{"package_name":"com.example.app","action":"reject"}`, "PACKAGE", "block"},
+			{`{"user_id":[10123],"outbound":"p_selected"}`, "UID", "p_selected"},
+		} {
+			t.Run(network+"/"+tc.kind+"/"+tc.target, func(t *testing.T) {
+				f := newAppTest(t, tc.rule, network)
+				if err := f.r.ValidateRuleActions(); err != nil {
+					t.Fatal(err)
+				}
+				err := f.route(t)
+				if tc.target == "block" {
+					if !R.IsRejected(err) || len(f.exits.sent) != 0 {
+						t.Fatalf("not blocked: %v %v", err, f.exits.sent)
+					}
+				} else if err != nil || strings.Join(f.exits.sent, ",") != tc.target {
+					t.Fatalf("wrong exit: %v %v", err, f.exits.sent)
+				}
+				want := adapter.FindConnectionOwnerRequest{IpProtocol: protocol, SourceAddress: "192.0.2.1", SourcePort: 12345,
+					DestinationAddress: "198.51.100.2", DestinationPort: 443}
+				if f.platform.request == nil || *f.platform.request != want {
+					t.Fatalf("owner lookup: %+v", f.platform.request)
+				}
+				if !strings.Contains(f.logs.String(), "[app-route] engine=sing-box uid=10123 rule="+tc.kind+"[0] outbound="+tc.target+" network="+network) {
+					t.Fatal(f.logs.String())
+				}
+				t.Log(strings.TrimSpace(f.logs.String()))
+				// Reuse the tuple immediately with an unrelated app. Never reuse an old owner.
+				f.platform.owner = &adapter.ConnectionOwner{UserId: 10124, AndroidPackageNames: []string{"com.example.other"}}
+				f.logs.Reset()
+				f.exits.sent = nil
+				if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "p_default" || !strings.Contains(f.logs.String(), "uid=10124 rule=Match outbound=p_default") || strings.Contains(f.logs.String(), "rule="+tc.kind) {
+					t.Fatalf("unrelated app: %v %v %s", err, f.exits.sent, f.logs.String())
+				}
+				t.Log(strings.TrimSpace(f.logs.String()))
+			})
+		}
+	}
+}
+
+func TestYuyAppRouteFailClosed(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		f := newAppTest(t, `{"package_name":"com.example.app","invert":true,"outbound":"direct"}`, network)
+		for _, owner := range []*adapter.ConnectionOwner{nil, {UserId: -1}, {UserId: 0}, {UserId: 10123}} {
+			f.platform.owner = owner
+			if f.r.PreMatch(f.meta, nil).Action != adapter.PreMatchReject || f.route(t) != errAppOwner || len(f.exits.sent) != 0 {
+				t.Fatalf("%s invalid owner passed: %+v", network, owner)
+			}
+		}
+		if !strings.Contains(f.logs.String(), "owner unavailable") || strings.Contains(f.logs.String(), "outbound=") {
+			t.Fatal(f.logs.String())
+		}
+		f = newAppTest(t, `{"user_id":10123,"action":"reject"}`, network)
+		if f.r.PreMatch(f.meta, nil).Action != adapter.PreMatchReject || !strings.Contains(f.logs.String(), "uid=10123 rule=UID[0] outbound=block") {
+			t.Fatal(f.logs.String())
+		}
+	}
+	f := newAppTest(t, `{"user_id":10123,"outbound":"absent"}`, N.NetworkTCP)
+	if f.r.ValidateRuleActions() == nil || f.route(t) == nil || len(f.exits.sent) != 0 || strings.Contains(f.logs.String(), "[app-route]") {
+		t.Fatal("missing outbound accepted or logged as a hit")
+	}
+	f = newAppTest(t, `{"port":443,"outbound":"direct"},{"user_id":10123,"outbound":"p_selected"}`, N.NetworkTCP)
+	if f.route(t) != nil || strings.Join(f.exits.sent, ",") != "direct" || !strings.Contains(f.logs.String(), "rule=Other outbound=direct") {
+		t.Fatal("wrong priority or false app hit")
+	}
+	f = newAppTest(t, `{"user_id":1010123,"outbound":"p_selected"}`, N.NetworkTCP)
+	if f.route(t) != nil || strings.Join(f.exits.sent, ",") != "p_default" {
+		t.Fatal("incorrect work profile match")
+	}
+	f.platform.owner = &adapter.ConnectionOwner{UserId: 1010123}
+	if f.route(t) != nil || strings.Join(f.exits.sent, ",") != "p_default,p_selected" {
+		t.Fatal("full Android UID did not match")
+	}
+}
+
+func TestYuyAppRouteNoGuardForOtherRoutes(t *testing.T) {
+	f := newAppTest(t, `{"port":443,"outbound":"direct"}`, N.NetworkTCP)
+	f.r.processSearcher = nil
+	if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "direct" || f.platform.request != nil || strings.Contains(f.logs.String(), "[app-route]") {
+		t.Fatal("no-app configuration required an owner", err)
+	}
+	f = newAppTest(t, `{"user_id":10123,"outbound":"p_selected"}`, N.NetworkTCP)
+	f.r.processSearcher = nil
+	if err := f.route(t); err != errAppOwner || len(f.exits.sent) != 0 {
+		t.Fatal("missing finder must block TUN", err)
+	}
+	f.meta.InboundType = C.TypeMixed
+	if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "p_default" {
+		t.Fatal("TUN guard leaked into other inbounds", err)
+	}
+}

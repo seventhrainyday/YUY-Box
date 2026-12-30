@@ -1,7 +1,6 @@
 package com.yuybox.app.engine.singbox
 
 import com.yuybox.app.logging.EngineTrace
-import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.logging.NetworkLogClassifier
 
 import android.os.Build
@@ -165,9 +164,6 @@ class SingBoxEngine internal constructor(
     @Volatile
     private var commandServer: SingBoxCommandServer? = null
 
-    @Volatile
-    private var ownerNotFoundLogAt: Long = 0L
-    private var ownerNotFoundSuppressed: Int = 0
     private val connectionTotals = LinkedHashMap<String, Pair<Long, Long>>()
     private val outboundCumulative = LinkedHashMap<String, Pair<Long, Long>>()
     @Volatile
@@ -971,39 +967,8 @@ class SingBoxEngine internal constructor(
             result.setAndroidPackageNames(StringListIterator(owner.packages))
             return result
         }
-        // Android 9 及以下没有 getConnectionOwnerUid：沿用 libbox 自带实现，保持旧行为。
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            val legacy = Libbox.findConnectionOwner(
-                ipProtocol,
-                sourceAddress,
-                sourcePort,
-                destinationAddress,
-                destinationPort,
-            )
-            val userId = legacy.getUserId()
-            val result = ConnectionOwner()
-            result.setUserId(userId)
-            result.setUserName("")
-            result.setProcessPath("")
-            result.setAndroidPackageNames(StringListIterator(emptyList()))
-            return result
-        }
-        // 取不到 owner 时返回空 owner（userId=-1），不让 sing-box 每个连接都打
-        // "failed to search process" 错误；按应用规则对未知 owner 不命中（fail-closed）。
-        val now = System.currentTimeMillis()
-        synchronized(this) {
-            if (now - ownerNotFoundLogAt >= 5_000L) {
-                val extra = if (ownerNotFoundSuppressed > 0) " (suppressed=$ownerNotFoundSuppressed)" else ""
-                PersistentLog.append(
-                    "DEBUG",
-                    "[owner] not found proto=$ipProtocol $sourceAddress:$sourcePort -> $destinationAddress:$destinationPort$extra",
-                )
-                ownerNotFoundLogAt = now
-                ownerNotFoundSuppressed = 0
-            } else {
-                ownerNotFoundSuppressed++
-            }
-        }
+        // 各 API 版本统一由 EngineHost 查询 UID 和包名。负值交给 TUN 路由守卫，
+        // 启用按应用规则时在匹配前拒绝连接，避免取反规则或默认出站误放行。
         val result = ConnectionOwner()
         result.setUserId(-1)
         result.setUserName("")

@@ -73,12 +73,25 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 # --- sing-box 源码 ---
 mkdir -p "$WORK"
+WORK="$(cd "$WORK" && pwd)"
 if [ ! -d "$WORK/sing-box/.git" ]; then
   git clone --depth 1 --branch "$SING_BOX_TAG" https://github.com/SagerNet/sing-box.git "$WORK/sing-box"
 fi
 cd "$WORK/sing-box"
 git fetch --depth 1 origin "refs/tags/$SING_BOX_TAG" 2>/dev/null || true
 git checkout -q "$SING_BOX_TAG"
+
+# 只在已核对的源码快照中挂入 TUN 归属守卫，复用 WORK 时不会叠加补丁。
+# routes.patch 挂点与此提交逐行对应，变更版本时须同步核查普通路由与 PreMatch。
+SING_BOX_COMMIT="dd41fd809165ededc39f55d8017713cc7a223b30"
+[ "$(git rev-parse HEAD)" = "$SING_BOX_COMMIT" ] || { echo "unexpected sing-box revision for Android app routing" >&2; exit 1; }
+SOURCE="$(mktemp -d "$WORK/libbox-source.XXXXXX")"
+trap 'rm -rf "$SOURCE"' EXIT
+git archive "$SING_BOX_COMMIT" | tar -x -C "$SOURCE"
+cd "$SOURCE"
+git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/routes.patch"
+cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" route/
+CGO_ENABLED=0 go test -count=1 -v -run '^TestYuyAppRoute' ./route
 
 # --- gomobile bind（三 ABI） ---
 mkdir -p "$(dirname "$OUT_AAR")"
