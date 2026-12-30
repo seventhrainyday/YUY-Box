@@ -250,24 +250,27 @@ internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composabl
     val backdrop = rememberBlurredScene(source, density, backdropBlur)
     // An extra local blur must never reveal a sharper copy than the intentionally blurred photo.
     val frost = if (options.cardBlur == 0) 0 else backdropBlur + options.cardBlur
-    val sample = rememberBlurredScene(source, density, frost)
+    val card = rememberBlurredScene(source, density, frost)
+    val frame = scene.displayFrame(backdropBlur, backdrop, card)
     val typography = MaterialTheme.typography
     val photoType = remember(typography, glass.dark, density, glass.clear, photo != null) {
         if (glass.clear && photo != null) typography.withPhotoHalo(glass.photoInkHalo(), density) else typography
     }
     Box(Modifier.fillMaxSize().onGloballyPositioned { dimensions = it.size; origin = it.positionInRoot() }) {
-        Canvas(Modifier.matchParentSize()) { paintWallpaper(scene, backdrop) }
-        CompositionLocalProvider(LocalWallpaper provides scene, LocalFrostedSample provides sample) {
+        Canvas(Modifier.matchParentSize()) { paintWallpaper(frame.scene, frame.backdrop) }
+        CompositionLocalProvider(LocalWallpaper provides frame.scene, LocalFrostedSample provides frame.card) {
             MaterialTheme(typography = photoType) { content(photo != null) }
         }
     }
 }
 
 @Composable
-private fun rememberBlurredScene(scene: WallpaperScene, density: Float, blur: Int): ImageBitmap? {
+private fun rememberBlurredScene(scene: WallpaperScene, density: Float, blur: Int): WallpaperSample? {
     if (blur == 0) return null
     // Keep the last radius until its replacement is ready, but never show a different photo.
     return key(scene, density) {
-        produceState<ImageBitmap?>(null, blur) { value = frostedSample(scene, density, blur) }.value
+        produceState<WallpaperSample?>(null, blur) {
+            value = frostedSample(scene, density, blur)?.let { WallpaperSample(it, blur) }
+        }.value
     }
 }

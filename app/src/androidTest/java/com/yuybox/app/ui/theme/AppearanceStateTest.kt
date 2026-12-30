@@ -18,6 +18,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -122,7 +123,43 @@ class AppearanceStateTest {
         assertTrue((render(scene.copy(dim = 50)).getPixel(32, 1) and 255) in 126..129)
     }
 
-    @Test fun pendingBlurAndLiveDimmingKeepPhotoAndUseEachTintExactlyOnce() = runBlocking {
+    @Test fun onlyZeroBlurCanDisplayTheOriginalWhileSamplesArriveOutOfOrder() = runBlocking {
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(android.graphics.Color.BLACK)
+        for (y in 0 until 64) for (x in 32 until 64) bitmap.setPixel(x, y, android.graphics.Color.WHITE)
+        val scene = WallpaperScene(listOf(Color.Blue, Color.Blue), dark = false, plain = true,
+            photo = bitmap.asImageBitmap(), size = IntSize(64, 64))
+        fun pixel(frame: WallpaperFrame): Int {
+            val result = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, Canvas(result.asImageBitmap()), Size(64f, 64f)) {
+                paintWallpaper(frame.scene, frame.backdrop)
+            }
+            return result.getPixel(32, 32)
+        }
+        suspend fun sample(dp: Int) = WallpaperSample(requireNotNull(frostedSample(scene.sampleSource(), 1f, dp)), dp)
+        val backdrop = sample(12)
+        val oldCard = sample(3)
+        val newCard = sample(15)
+        for (card in listOf(null, oldCard, newCard)) {
+            val pending = scene.displayFrame(12, null, card)
+            assertNull(pending.scene.photo) // Both settings thumbnails take their image from this scene.
+            assertNull(pending.card)
+            assertEquals(android.graphics.Color.BLUE, pixel(pending))
+        }
+        val ready = scene.displayFrame(12, backdrop, oldCard)
+        assertSame(backdrop.image, ready.scene.photo)
+        assertNull(ready.card)
+        assertTrue(android.graphics.Color.red(pixel(ready)) in 1..254)
+        val dragging = scene.displayFrame(16, backdrop, newCard)
+        assertSame(newCard.image, dragging.card)
+        assertEquals(pixel(ready), pixel(dragging))
+        val clear = scene.displayFrame(0, backdrop, oldCard)
+        assertSame(scene.photo, clear.scene.photo)
+        assertSame(oldCard.image, clear.card)
+        assertEquals(android.graphics.Color.WHITE, pixel(clear))
+    }
+
+    @Test fun liveDimmingKeepsTheBlurredPhotoAndUsesEachTintExactlyOnce() = runBlocking {
         val photo = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
         photo.eraseColor(android.graphics.Color.RED)
         val scene = WallpaperScene(listOf(Color.Blue, Color.Blue), dark = false, plain = true,
@@ -137,12 +174,11 @@ class AppearanceStateTest {
             }
             return bitmap.getPixel(32, 32)
         }
-        // While waiting for the first nonzero radius, do not substitute the blue gradient.
-        assertEquals(android.graphics.Color.RED, center(scene, null))
         for (dim in listOf(0, 24, 76, 100, 50)) {
             val frame = scene.copy(dim = dim, origin = Offset(1f, 2f), scrim = Color.Blue.copy(alpha = .5f))
             assertEquals(source, frame.sampleSource())
-            val pixel = center(frame, sample)
+            val visible = frame.displayFrame(9, WallpaperSample(sample, 9), null)
+            val pixel = center(visible.scene, visible.backdrop)
             assertEquals(center(frame, null), pixel)
             assertEquals((100 - dim) * 1.275f, android.graphics.Color.red(pixel).toFloat(), 2f)
             assertTrue(android.graphics.Color.blue(pixel) in 126..129)

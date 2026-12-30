@@ -44,6 +44,21 @@ internal val LocalWallpaper = compositionLocalOf<WallpaperScene?> { null }
 internal fun WallpaperScene.sampleSource() = if (photo == null) copy(origin = Offset.Zero)
     else WallpaperScene(emptyList(), dark = false, plain = true, photo = photo, size = size)
 
+internal data class WallpaperSample(val image: ImageBitmap, val blurDp: Int)
+
+internal data class WallpaperFrame(val scene: WallpaperScene, val backdrop: ImageBitmap?, val card: ImageBitmap?)
+
+/** Only the sampler needs the original photo when blur is enabled. Keep the palette visible
+ * until the first sample arrives, including in thumbnails that read LocalWallpaper. */
+internal fun WallpaperScene.displayFrame(
+    photoBlur: Int, backdrop: WallpaperSample?, card: WallpaperSample?,
+): WallpaperFrame {
+    if (photo == null || photoBlur == 0) return WallpaperFrame(this, null, card?.image)
+    // The two workers finish independently. A stale, sharper card would expose extra detail.
+    val safeCard = card?.takeIf { backdrop != null && it.blurDp >= backdrop.blurDp }
+    return WallpaperFrame(copy(photo = backdrop?.image), backdrop?.image, safeCard?.image)
+}
+
 /** The backdrop and its frosted samples share exactly the same scene and root coordinates. */
 internal fun DrawScope.paintWallpaper(scene: WallpaperScene, sample: ImageBitmap? = null) {
     val w = scene.size.width.toFloat().coerceAtLeast(1f)
@@ -52,7 +67,6 @@ internal fun DrawScope.paintWallpaper(scene: WallpaperScene, sample: ImageBitmap
     if (sample != null) {
         drawImage(sample, dstSize = scene.size)
     } else if (scene.photo != null) {
-        // Keep the same image visible while the first nonzero blur radius is being computed.
         val bitmap = scene.photo
         val scale = maxOf(w / bitmap.width, h / bitmap.height)
         val target = IntSize((bitmap.width * scale).roundToInt(), (bitmap.height * scale).roundToInt())
