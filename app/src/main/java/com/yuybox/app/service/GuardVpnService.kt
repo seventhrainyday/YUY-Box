@@ -168,7 +168,11 @@ class GuardVpnService : VpnService() {
             shutdown()
             return
         }
-        handler.postDelayed(watchdog, delayMs)
+        if (!handler.postDelayed(watchdog, delayMs)) {
+            PersistentLog.append("ERROR", "[guard] watchdog scheduling rejected; TUN kept blocking, manual retry required")
+            writeBlockedReason("watchdog-schedule-failed")
+            notifyBlockedWatchdog(delivered = false, exhausted = true)
+        }
     }
 
     private fun onGuardWatchdogTimeout() {
@@ -298,9 +302,9 @@ class GuardVpnService : VpnService() {
             .putExtra(ProcessRestart.EXTRA_TARGET_ENGINE, request?.targetEngine.orEmpty())
             .putExtra(ProcessRestart.EXTRA_RESTART_GENERATION, request?.generation.orEmpty())
         return runCatching {
-            ContextCompat.startForegroundService(this, intent)
+            StartDispatchRetryDriver.serviceStart { ContextCompat.startForegroundService(this, intent) }
         }.fold(
-            onSuccess = { it != null },
+            onSuccess = { it == StartDispatchOutcome.DISPATCHED },
             onFailure = {
                 PersistentLog.append(
                     "ERROR",
@@ -807,7 +811,7 @@ class GuardVpnService : VpnService() {
             if (!revocationRecorded) {
                 PersistentLog.append(
                     "ERROR",
-                    "[guard] rollback cannot persist owner revocation (token=$ownershipToken); " +
+                    "[guard] rollback cannot persist owner revocation (token=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)}); " +
                         "late start cannot be blocked; still attempting to stop the owned guard, " +
                         "reporting failure so caller retries",
                 )
@@ -819,7 +823,7 @@ class GuardVpnService : VpnService() {
                 PersistentLog.append(
                     "INFO",
                         "[guard] rollback skipped stopping guard: not owned by this takeover " +
-                        "(token=$ownershipToken currentOwner=${currentOwner ?: "none"}); " +
+                        "(token=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)} currentOwner=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(currentOwner)}); " +
                         "revocation marker retained to block late start",
                 )
                 return revocationRecorded && probe(app).let { it.known && !it.blocking && !it.alive }
@@ -1196,21 +1200,47 @@ class GuardVpnService : VpnService() {
                 return false
             }
             // 1.0.16 第九轮：只有实测确认阻断才算接管成功（发起启动不算）。
-            val started = runCatching {
-                ContextCompat.startForegroundService(
-                    app,
-                    Intent(app, GuardVpnService::class.java)
-                        .setAction(ACTION_START)
-                        .apply { if (ownerToken != null) putExtra(EXTRA_OWNER_TOKEN, ownerToken) },
-                ) != null
-            }.getOrDefault(false)
-            if (!started) return isOwnedBlockingConfirmed(app, ownerToken)
+            val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs.coerceAtLeast(0L)
+            val dispatchHandler = Handler(Looper.getMainLooper())
+            StartDispatchRetryDriver(schedule = { delayMs, retry ->
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    dispatchHandler.postDelayed({ retry() }, delayMs)
+                } else {
+                    // bounded 调用可能正在主线程 join；重试不能排回被 join 阻塞的主 Looper。
+                    val remaining = (deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                    try {
+                        Thread.sleep(minOf(delayMs, remaining))
+                        retry()
+                        true
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        false
+                    }
+                }
+            }).submit(
+                dispatch = {
+                    if (android.os.SystemClock.elapsedRealtime() > deadline ||
+                        ProcessRestart.hasUserStopMarker(app) ||
+                        !GuardTakeoverOwnershipPolicy.startAllowed(ownerToken, readRevokedOwners(app))
+                    ) StartDispatchOutcome.STALE
+                    else {
+                        StartDispatchRetryDriver.serviceStart {
+                            ContextCompat.startForegroundService(
+                                app, Intent(app, GuardVpnService::class.java).setAction(ACTION_START)
+                                    .apply { if (ownerToken != null) putExtra(EXTRA_OWNER_TOKEN, ownerToken) },
+                            )
+                        }
+                    }
+                },
+                onExhausted = {
+                    PersistentLog.append("ERROR", "[guard] START dispatch retries exhausted; takeover not confirmed")
+                },
+            )
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 PersistentLog.append("WARN", "[guard] startAndWait called on main thread; refusing to block (fail-closed)")
                 return isOwnedBlockingConfirmed(app, ownerToken)
             }
-            val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
-            while (System.currentTimeMillis() < deadline) {
+            while (android.os.SystemClock.elapsedRealtime() < deadline) {
                 if (isOwnedBlockingConfirmed(app, ownerToken)) return true
                 try {
                     Thread.sleep(50L)

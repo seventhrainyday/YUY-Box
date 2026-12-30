@@ -71,7 +71,7 @@ class GuardOwnershipAndDispatchTest {
         val delays = mutableListOf<Long>()
         var calls = 0
         var exhausted = false
-        StartDispatchRetryDriver({ delay, retry -> delays += delay; retries.addLast(retry) })
+        StartDispatchRetryDriver({ delay, retry -> delays += delay; retries.addLast(retry); true })
             .submit({ if (++calls == 3) StartDispatchOutcome.DISPATCHED else StartDispatchOutcome.FAILED },
                 { exhausted = true })
         assertEquals(1, calls)
@@ -85,7 +85,7 @@ class GuardOwnershipAndDispatchTest {
         val retries = ArrayDeque<() -> Unit>()
         var calls = 0
         var exhausted = false
-        StartDispatchRetryDriver({ _, retry -> retries.addLast(retry) })
+        StartDispatchRetryDriver({ _, retry -> retries.addLast(retry); true })
             .submit({ if (++calls == 1) StartDispatchOutcome.FAILED else StartDispatchOutcome.STALE },
                 { exhausted = true })
         retries.removeFirst().invoke()
@@ -98,10 +98,95 @@ class GuardOwnershipAndDispatchTest {
         val retries = ArrayDeque<() -> Unit>()
         var calls = 0
         var exhausted = 0
-        StartDispatchRetryDriver({ _, retry -> retries.addLast(retry) }, maxAttempts = 3)
+        StartDispatchRetryDriver({ _, retry -> retries.addLast(retry); true }, maxAttempts = 3)
             .submit({ calls++; StartDispatchOutcome.FAILED }, { exhausted++ })
         while (retries.isNotEmpty()) retries.removeFirst().invoke()
         assertEquals(3, calls)
         assertEquals(1, exhausted)
+    }
+    @Test fun rejectedRetryScheduleReportsFailureImmediately() {
+        var exhausted = 0
+        var dispatches = 0
+        val outcome = StartDispatchRetryDriver({ _, _ -> false }).submit(
+            { dispatches++; StartDispatchOutcome.FAILED }, { exhausted++ },
+        )
+        assertEquals(StartDispatchOutcome.FAILED, outcome)
+        assertEquals(1, dispatches)
+        assertEquals(1, exhausted)
+    }
+
+    @Test fun thrownDispatchAndScheduleAreExplicitFailures() {
+        var exhausted = 0
+        val result = StartDispatchRetryDriver({ _, _ -> error("looper unavailable") }).submit(
+            { error("FGS rejected") }, { exhausted++ },
+        )
+        assertEquals(StartDispatchOutcome.FAILED, result)
+        assertEquals(1, exhausted)
+    }
+
+    @Test fun engineSwitchRegistrarUsesCurrentServiceAndFinishesOnlyItsLease() {
+        val registrar = GuardTakeoverRegistrar()
+        val one = Any()
+        val two = Any()
+        val attemptsOne = GuardTakeoverAttempts()
+        val attemptsTwo = GuardTakeoverAttempts()
+        registrar.attach(one, { attemptsOne.begin(it, 4, 1) }, { attemptsOne.finish(it) })
+        val leaseOne = registrar.begin("switch-one")!!
+        registrar.attach(two, { attemptsTwo.begin(it, 5, 2) }, { attemptsTwo.finish(it) })
+        registrar.detach(one)
+        val leaseTwo = registrar.begin("switch-two")!!
+        leaseOne.finish()
+        leaseOne.finish()
+        assertFalse(attemptsOne.ownedAttempt("switch-one", 4, 1)!!.inProgress)
+        assertTrue(attemptsTwo.ownedAttempt("switch-two", 5, 2)!!.inProgress)
+        leaseTwo.finish()
+        registrar.detach(two)
+        assertNull(registrar.begin("no-service"))
+    }
+
+    @Test fun nullServiceComponentRetainsStartUntilRealDispatch() {
+        val retries = ArrayDeque<() -> Unit>()
+        var starts = 0
+        var exhausted = false
+        val first = StartDispatchRetryDriver({ _, retry -> retries.addLast(retry); true }).submit(
+            dispatch = {
+                StartDispatchRetryDriver.serviceStart {
+                    if (++starts == 1) null else Any()
+                }
+            },
+            onExhausted = { exhausted = true },
+        )
+        assertEquals(StartDispatchOutcome.FAILED, first)
+        assertEquals(1, retries.size)
+        retries.removeFirst().invoke()
+        assertEquals(2, starts)
+        assertTrue(retries.isEmpty())
+        assertFalse(exhausted)
+    }
+
+    @Test fun takeoverLogsOnlyOwnershipFingerprintsEvenOnFailure() {
+        val raw = "sensitive-ownership-token-12345678"
+        val logs = mutableListOf<String>()
+        val fingerprint = GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(raw)
+        assertTrue(fingerprint.startsWith("tok#"))
+        assertFalse(fingerprint.contains(raw))
+        val gate = GuardTakeoverGate(Any(), { 4L }, { 1L }, { raw })
+        gate.takeover(4, 1, { error(raw) },
+            { GuardTakeoverRollbackResult.FAILED }, { _, message -> logs += message })
+        assertTrue(logs.any { it.contains(fingerprint) })
+        assertFalse(logs.any { it.contains(raw) })
+    }
+
+    @Test fun initialDeliveryResultDoesNotPretendQueuedRetryAlreadySucceeded() {
+        var retry: (() -> Unit)? = null
+        var deliveries = 0
+        val driver = StartDispatchRetryDriver({ _, action -> retry = action; true })
+        val immediate = driver.submit({
+            if (++deliveries == 1) StartDispatchOutcome.FAILED else StartDispatchOutcome.DISPATCHED
+        })
+        assertEquals(StartDispatchOutcome.FAILED, immediate)
+        assertEquals(1, deliveries)
+        retry!!.invoke()
+        assertEquals(2, deliveries)
     }
 }

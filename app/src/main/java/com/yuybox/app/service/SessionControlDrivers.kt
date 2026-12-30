@@ -483,8 +483,8 @@ internal class GuardTakeoverGate(
         } catch (t: Throwable) {
             log(
                 ServiceState.LEVEL_ERROR,
-                "guard takeover start failed (ownershipToken=$ownershipToken): " +
-                    "${t.javaClass.simpleName}: ${t.message}",
+                "guard takeover start failed (ownershipToken=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)}): " +
+                    "${t.javaClass.simpleName}",
             )
             false
         } finally {
@@ -514,15 +514,15 @@ internal class GuardTakeoverGate(
                     log(
                         ServiceState.LEVEL_ERROR,
                         "guard takeover rollback threw (attempt=$attempt/$ROLLBACK_MAX_ATTEMPTS, " +
-                            "ownershipToken=$ownershipToken, expectedAcceptSeq=$expectedAcceptSeq " +
-                            "currentAcceptSeq=${currentAcceptSeq()}): ${t.javaClass.simpleName}: ${t.message}",
+                            "ownershipToken=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)}, expectedAcceptSeq=$expectedAcceptSeq " +
+                            "currentAcceptSeq=${currentAcceptSeq()}): ${t.javaClass.simpleName}",
                     )
                 }
                 if (!rolledBack) {
                     log(
                         ServiceState.LEVEL_ERROR,
                         "guard takeover rollback not confirmed (attempt=$attempt/$ROLLBACK_MAX_ATTEMPTS, " +
-                            "ownershipToken=$ownershipToken, expectedGeneration=$expectedGeneration " +
+                            "ownershipToken=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)}, expectedGeneration=$expectedGeneration " +
                             "currentGeneration=${currentGeneration()}, expectedAcceptSeq=$expectedAcceptSeq " +
                             "currentAcceptSeq=${currentAcceptSeq()}); revocation marker retained, retry required",
                     )
@@ -532,7 +532,7 @@ internal class GuardTakeoverGate(
                 log(
                     ServiceState.LEVEL_ERROR,
                     "guard takeover superseded after start but rollback FAILED " +
-                        "(confirmed=$confirmed, ownershipToken=$ownershipToken, " +
+                        "(confirmed=$confirmed, ownershipToken=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)}, " +
                         "expectedGeneration=$expectedGeneration currentGeneration=${currentGeneration()}, " +
                         "expectedAcceptSeq=$expectedAcceptSeq currentAcceptSeq=${currentAcceptSeq()}); " +
                         "guard may still be blocking, revocation marker retained",
@@ -542,7 +542,7 @@ internal class GuardTakeoverGate(
             log(
                 ServiceState.LEVEL_WARN,
                 "guard takeover superseded after start: rolledBack=true confirmed=$confirmed " +
-                    "ownershipToken=$ownershipToken " +
+                    "ownershipToken=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)} " +
                     "(expectedGeneration=$expectedGeneration currentGeneration=${currentGeneration()}, " +
                     "expectedAcceptSeq=$expectedAcceptSeq currentAcceptSeq=${currentAcceptSeq()})",
             )
@@ -565,6 +565,12 @@ internal class StartDispatchRetryDriver(
     private val maxAttempts: Int = 5,
 ) {
     init { require(maxAttempts > 0) }
+
+    companion object {
+        /** Android may reject a service start by returning null without throwing. */
+        fun serviceStart(startService: () -> Any?): StartDispatchOutcome =
+            if (startService() != null) StartDispatchOutcome.DISPATCHED else StartDispatchOutcome.FAILED
+    }
 
     fun submit(dispatch: () -> StartDispatchOutcome, onExhausted: () -> Unit = {}): StartDispatchOutcome {
         fun attempt(number: Int): StartDispatchOutcome {

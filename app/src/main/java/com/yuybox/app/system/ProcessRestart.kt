@@ -56,6 +56,7 @@ object ProcessRestart {
     private const val TRAMPOLINE_WAIT_ATTEMPTS = RestoreHandoffPolicy.TRAMPOLINE_READY_WAIT_ATTEMPTS
     /** 26：进程重启单飞（同一时刻只允许一轮切核重启在尝试）。 */
     private val restartInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var restartRoundGeneration: String? = null
 
     /** 1.0.16 第十一轮追加审计：恢复 START 提前返回时用于判断是否正在进程重启交接中。 */
     fun isRestartInFlight(): Boolean = restartInFlight.get()
@@ -389,14 +390,21 @@ object ProcessRestart {
             GuardRestorePolicy.StartRequestGateDecision.PROCEED -> Unit
         }
         // 26：单飞：并发切核请求只保留第一轮（其余明确失败回调，不产生多轮杀进程/守卫竞态）。
-        if (!restartInFlight.compareAndSet(false, true)) {
+        val roundGeneration = RestoreHandoffPolicy.newRestoreToken()
+        val accepted = synchronized(this) {
+            if (!restartInFlight.compareAndSet(false, true)) false
+            else {
+                restartRoundGeneration = roundGeneration
+                true
+            }
+        }
+        if (!accepted) {
             PersistentLog.append("WARN", "[ENGINE] process restart rejected: another engine-switch restart is already in flight")
             runCatching { onFailure?.invoke("切内核重启已在进行中，已忽略重复请求") }
             return
         }
         // 1.0.16 第十四轮：新一轮重启入口就生成唯一 token，并在同一把锁内把 generation + status=requested
         // 一起写入。上一轮终局属于旧代次，可被新轮次明确重置；此后所有更新都必须带同一轮 token 且未终局。
-        val roundGeneration = RestoreHandoffPolicy.newRestoreToken()
         beginRestoreRound(app, roundGeneration)
         PersistentLog.append(
             "INFO",
@@ -424,16 +432,17 @@ object ProcessRestart {
             handler.postDelayed({ retry() }, delayMs)
         }).submit(
             dispatch = {
-                if (!restartInFlight.get() || hasUserStopMarker(app) ||
+                if (!restartInFlight.get() || restartRoundGeneration != roundGeneration || hasUserStopMarker(app) ||
                     !RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), roundGeneration)
                 ) StartDispatchOutcome.STALE
                 else {
-                    val started = ContextCompat.startForegroundService(
-                        app,
-                        Intent(app, GuardVpnService::class.java).setAction(GuardVpnService.ACTION_START)
-                            .putExtra(GuardVpnService.EXTRA_OWNER_TOKEN, roundGeneration),
-                    )
-                    if (started != null) StartDispatchOutcome.DISPATCHED else StartDispatchOutcome.FAILED
+                    StartDispatchRetryDriver.serviceStart {
+                        ContextCompat.startForegroundService(
+                            app,
+                            Intent(app, GuardVpnService::class.java).setAction(GuardVpnService.ACTION_START)
+                                .putExtra(GuardVpnService.EXTRA_OWNER_TOKEN, roundGeneration),
+                        )
+                    }
                 }
             },
             onExhausted = {
@@ -460,9 +469,7 @@ object ProcessRestart {
     ) {
         val handler = Handler(Looper.getMainLooper())
         val scheduled = handler.postDelayed({
-            if (!restartInFlight.get() ||
-                !RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), roundGeneration)
-            ) return@postDelayed
+            if (!restartInFlight.get() || restartRoundGeneration != roundGeneration) return@postDelayed
             if (hasUserStopMarker(app)) {
                 abortRestart(
                     app,
@@ -471,6 +478,11 @@ object ProcessRestart {
                     onFailure = onFailure,
                     roundGeneration = roundGeneration,
                 )
+                return@postDelayed
+            }
+            if (!RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), roundGeneration)) {
+                abortRestart(app, "切内核请求已失效，已取消本轮守卫等待",
+                    guardActive = GuardVpnService.isBlocking(app), onFailure = onFailure, roundGeneration = roundGeneration)
                 return@postDelayed
             }
             // 必须做存活校验（marker + :guard 进程文件锁），不能只看 marker 文件：守卫进程死亡后
@@ -502,6 +514,7 @@ object ProcessRestart {
             guardActive = GuardVpnService.isBlocking(app), onFailure = onFailure, roundGeneration = roundGeneration)
     }
 
+    @Synchronized
     private fun abortRestart(
         app: Context,
         reason: String,
@@ -509,7 +522,10 @@ object ProcessRestart {
         onFailure: ((String) -> Unit)?,
         roundGeneration: String? = null,
     ) {
+        // Late callbacks belong only to their own in-process attempt, even after persisted generation changes.
+        if (roundGeneration != restartRoundGeneration) return
         restartInFlight.set(false)
+        restartRoundGeneration = null
         restartGuardLease?.finish()
         restartGuardLease = null
         if (roundGeneration != null && !GuardVpnService.markOwnerRevoked(app, roundGeneration)) {
@@ -684,7 +700,8 @@ object ProcessRestart {
         roundGeneration: String,
     ) {
         val handler = Handler(Looper.getMainLooper())
-        handler.postDelayed({
+        val scheduled = handler.postDelayed({
+            if (!restartInFlight.get() || restartRoundGeneration != roundGeneration) return@postDelayed
             if (hasUserStopMarker(app)) {
                 abortRestart(
                     app,
@@ -696,14 +713,32 @@ object ProcessRestart {
                 RestartExitLock.release()
                 return@postDelayed
             }
+            if (!RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), roundGeneration)) {
+                abortRestart(app, "切内核请求已失效，已取消跳板等待", guardActive, onFailure, roundGeneration)
+                RestartExitLock.release()
+                return@postDelayed
+            }
             val ready = java.io.File(app.filesDir, TRAMPOLINE_READY_MARKER).isFile
             if (ready && EngineSwitchGuardPolicy.shouldKillOldProcess(ready)) {
                 PersistentLog.append("INFO", "[ENGINE] restart trampoline ready; killing old process for engine switch")
                 PersistentLog.flush()
-                handler.postDelayed({
-                    Process.killProcess(oldPid)
-                    kotlin.system.exitProcess(0)
+                val killScheduled = handler.postDelayed({
+                    if (restartInFlight.get() && restartRoundGeneration == roundGeneration) {
+                        if (hasUserStopMarker(app) ||
+                            !RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), roundGeneration)
+                        ) {
+                            abortRestart(app, "用户已停止代理，已取消切内核且不杀旧进程", guardActive, onFailure, roundGeneration)
+                            RestartExitLock.release()
+                        } else {
+                            Process.killProcess(oldPid)
+                            kotlin.system.exitProcess(0)
+                        }
+                    }
                 }, 300L)
+                if (!killScheduled) {
+                    abortRestart(app, "进程退出任务无法排队，已取消切内核", guardActive, onFailure, roundGeneration)
+                    RestartExitLock.release()
+                }
                 return@postDelayed
             }
             if (attempt < TRAMPOLINE_WAIT_ATTEMPTS) {
@@ -721,6 +756,10 @@ object ProcessRestart {
                 RestartExitLock.release()
             }
         }, TRAMPOLINE_WAIT_INTERVAL_MS)
+        if (!scheduled) {
+            abortRestart(app, "跳板确认等待无法排队，已取消切内核", guardActive, onFailure, roundGeneration)
+            RestartExitLock.release()
+        }
     }
 
     /**
@@ -742,7 +781,10 @@ object ProcessRestart {
             dispatch = {
                 if (hasUserStopMarker(app) ||
                     !RestoreHandoffPolicy.trampolineGenerationMatches(readTrampolineGeneration(app), generation)
-                ) StartDispatchOutcome.STALE
+                ) {
+                    dispatchRestoreServiceFromTrampoline(app, targetEngine, generation)
+                    StartDispatchOutcome.STALE
+                }
                 else if (dispatchRestoreServiceFromTrampoline(app, targetEngine, generation)) StartDispatchOutcome.DISPATCHED
                 else StartDispatchOutcome.FAILED
             },
@@ -797,9 +839,11 @@ object ProcessRestart {
             // 1.0.16 第十一轮追加审计：把本轮跳板 requestToken 一并传给服务，destroy 重派时保留。
             .putExtra(EXTRA_RESTART_GENERATION, generation.orEmpty())
         val started = runCatching {
-            androidx.core.content.ContextCompat.startForegroundService(app, intent)
+            StartDispatchRetryDriver.serviceStart {
+                androidx.core.content.ContextCompat.startForegroundService(app, intent)
+            }
         }
-        if (started.isFailure) {
+        if (started.getOrNull() != StartDispatchOutcome.DISPATCHED) {
             PersistentLog.append(
                 "ERROR",
                 "[ENGINE] auto-restore startForegroundService failed: ${started.exceptionOrNull()?.javaClass?.simpleName}: ${started.exceptionOrNull()?.message}",

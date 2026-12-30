@@ -2091,8 +2091,8 @@ class YuyVpnService : VpnService(), EngineHost {
         } catch (t: Throwable) {
             serviceLog(
                 ServiceState.LEVEL_ERROR,
-                "guard takeover rollback threw (ownershipToken=$ownershipToken action=$action): " +
-                    "${t.javaClass.simpleName}: ${t.message}",
+                "guard takeover rollback threw (ownershipToken=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)} action=$action): " +
+                    "${t.javaClass.simpleName}",
             )
             false
         }
@@ -2100,12 +2100,12 @@ class YuyVpnService : VpnService(), EngineHost {
             serviceLog(
                 ServiceState.LEVEL_WARN,
                 "guard takeover rollback stopped owned guard " +
-                    "(ownershipToken=$ownershipToken action=$action currentGeneration=$currentGeneration)",
+                    "(ownershipToken=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)} action=$action currentGeneration=$currentGeneration)",
             )
         } else {
             serviceLog(
                 ServiceState.LEVEL_ERROR,
-                "guard takeover rollback NOT confirmed (ownershipToken=$ownershipToken action=$action " +
+                "guard takeover rollback NOT confirmed (ownershipToken=${GuardTakeoverOwnershipPolicy.tokenFingerprintForLog(ownershipToken)} action=$action " +
                     "expectedGeneration=$expectedGeneration currentGeneration=$currentGeneration " +
                     "expectedAcceptSeq=$expectedAcceptSeq currentAcceptSeq=$currentAcceptSeq); " +
                     "revocation marker retained, retry/FAILED kept",
@@ -6194,7 +6194,9 @@ class YuyVpnService : VpnService(), EngineHost {
                                             .putExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, start.restore)
                                             .putExtra(ProcessRestart.EXTRA_TARGET_ENGINE, start.restoreTarget.orEmpty())
                                             .putExtra(ProcessRestart.EXTRA_RESTART_GENERATION, start.restartGeneration.orEmpty())
-                                        androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent) != null
+                                        StartDispatchRetryDriver.serviceStart {
+                                            androidx.core.content.ContextCompat.startForegroundService(applicationContext, intent)
+                                        } == StartDispatchOutcome.DISPATCHED
                                     }.getOrElse {
                                         serviceLog(ServiceState.LEVEL_ERROR,
                                             "re-dispatch pending START failed: " + it.javaClass.simpleName + "; request retained for bounded retry")

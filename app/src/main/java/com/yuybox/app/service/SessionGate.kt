@@ -558,6 +558,9 @@ object GuardTakeoverPolicy {
  * 迟到的 ACTION_START（启动发生在回滚判定之后）必须被拒绝，防止黑洞新会话。
  */
 object GuardTakeoverOwnershipPolicy {
+    fun tokenFingerprintForLog(token: String?): String =
+        com.yuybox.app.system.RestoreHandoffPolicy.tokenFingerprintForLog(token)
+
     fun ownsGuard(ownershipToken: String?, currentOwnerToken: String?): Boolean =
         !ownershipToken.isNullOrBlank() && !currentOwnerToken.isNullOrBlank() && ownershipToken == currentOwnerToken
 

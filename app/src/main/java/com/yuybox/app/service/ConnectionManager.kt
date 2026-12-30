@@ -43,6 +43,7 @@ import java.net.Inet6Address
  * 校验失败不会触碰正在运行的连接或旧配置。
  */
 object ConnectionManager {
+    private val serviceDispatchSequence = java.util.concurrent.atomic.AtomicLong(0L)
     fun lanDnsServers(context: Context): List<String> = LanDnsNetworkPolicy.read(context)
 
     /**
@@ -464,6 +465,8 @@ object ConnectionManager {
         reload: Boolean = false,
         userInitiated: Boolean = true,
     ) {
+        val dispatchSequence = serviceDispatchSequence.incrementAndGet()
+        val dispatchGeneration = ProcessRestart.readSessionGeneration(app)
         // 1.0.16 第二轮追加审计：非用户发起的新连接（如开机自连/后台）在 user-stop 后直接拒绝，
         // 不再发送 ACTION_START，也不把状态置 STARTING（「手动停止后开机自连失效」）。
         if (!reload && !userInitiated && ProcessRestart.hasUserStopMarker(app)) {
@@ -505,7 +508,27 @@ object ConnectionManager {
         if (!reload) {
             intent.putExtra(ProcessRestart.EXTRA_USER_INITIATED, userInitiated)
         }
-        ContextCompat.startForegroundService(app, intent)
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        StartDispatchRetryDriver(schedule = { delayMs, retry ->
+            handler.postDelayed({ retry() }, delayMs)
+        }).submit(
+            dispatch = {
+                if (serviceDispatchSequence.get() != dispatchSequence ||
+                    ProcessRestart.readSessionGeneration(app) != dispatchGeneration ||
+                    (!userInitiated && ProcessRestart.hasUserStopMarker(app))
+                ) StartDispatchOutcome.STALE
+                else StartDispatchRetryDriver.serviceStart { ContextCompat.startForegroundService(app, intent) }
+            },
+            onExhausted = {
+                if (serviceDispatchSequence.get() == dispatchSequence &&
+                    ProcessRestart.readSessionGeneration(app) == dispatchGeneration
+                ) {
+                    if (!reload) ServiceState.status.value = ConnectionStatus.FAILED
+                    ServiceState.error.value = "连接请求未送达，自动重试已用尽；请重试"
+                    PersistentLog.append("ERROR", "[ENGINE] service dispatch retries exhausted; action=$action")
+                }
+            },
+        )
     }
 
     /**
@@ -518,6 +541,7 @@ object ConnectionManager {
      * 返回 true 表示当前确认可视为停止完成；false 表示守卫/引擎确认仍未完成（调用方提示可重试）。
      */
     fun stopService(context: Context): Boolean {
+        serviceDispatchSequence.incrementAndGet()
         // 26 + 1.0.16 追加审计：用户主动停止写 user-stop marker、restore-request disabled 并失效 generation。
         runCatching { ProcessRestart.recordUserStop(context) }
         // 用户主动停止是唯一允许恢复直连的路径：同时停止切内核守卫 VPN（若处于阻断状态）。
@@ -538,9 +562,9 @@ object ConnectionManager {
             guardStopConfirmed = guardStopConfirmed,
         )
         if (!mustDispatch) return true
-        val dispatched = runCatching { context.startService(intent) }
+        val dispatched = runCatching { context.startService(intent) != null }
             .onFailure { runCatching { context.stopService(Intent(context, YuyVpnService::class.java)) } }
-            .isSuccess
+            .getOrDefault(false)
         if (alreadyStopped) {
             if (!engineStopConfirmed) {
                 val message = "已请求停止，但引擎停止尚未确认（状态显示已停止但可能仍有引擎在运行）；" +
