@@ -68,8 +68,13 @@ class RouteProbeSourceTest {
             assertFalse(probe.password in ConfigRedactor.redactJson(text))
             if (engine == KernelEngine.MIHOMO) {
                 assertFalse("SRC-IP-CIDR" in text)
-                val expected = "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,((AND,((IN-NAME,route-probe),(NETWORK,tcp),(DST-PORT,443))))))," + result.finalTag
-                assertTrue(text.indexOf(expected) in 0 until text.indexOf("unit.example"))
+                val guard = "AND,((IN-NAME,route-probe),(NOT,((AND,((NETWORK,tcp),(DST-PORT,443)))))),REJECT"
+                val force = "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,((IN-NAME,route-probe))))," + result.finalTag
+                val rules = text.substringAfter("\nrules:\n").lineSequence().takeWhile { it.startsWith("  - ") }
+                    .map { it.removePrefix("  - ").removeSurrounding("\"") }.toList()
+                // Only IP safety rejects may precede the private listener and mixed-port guards.
+                assertEquals(listOf(guard, force), rules.dropWhile { it.endsWith(",REJECT,no-resolve") }.take(2))
+                assertTrue(rules.indexOf(force) < rules.indexOf("DOMAIN,unit.example,REJECT"))
                 assertTrue("IN-TYPE,HTTP/HTTPS/SOCKS,DIRECT" in text)
                 assertTrue("""
                     listeners:

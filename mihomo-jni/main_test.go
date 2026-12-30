@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/config"
+	M "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/listener/inbound"
 	"github.com/metacubex/mihomo/tunnel"
@@ -243,6 +245,49 @@ func TestWaitConfiguredProxyPortsListeningDetectsMissingListener(t *testing.T) {
 	}
 	if err := waitConfiguredProxyPortsListening(config, time.Second); err != nil {
 		t.Fatalf("listening port should pass post-start check: %v", err)
+	}
+}
+
+func TestAppRoutePrivateListenerOnlyAllowsTCP443ToReachRules(t *testing.T) {
+	// RouteProbeSourceTest checks that the generator emits these guards in this order.
+	// Use distinct built-in targets to tell the mixed override, user rule and fallback apart.
+	cfg, err := config.Parse([]byte(`mode: rule
+rules:
+  - "AND,((IN-NAME,route-probe),(NOT,((AND,((NETWORK,tcp),(DST-PORT,443)))))),REJECT"
+  - "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,((IN-NAME,route-probe)))),GLOBAL"
+  - "IN-TYPE,HTTP/HTTPS/SOCKS,DIRECT"
+  - "MATCH,REJECT-DROP"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		typ     M.Type
+		network M.NetWork
+		port    uint16
+		want    string
+	}{
+		{"route-probe", M.HTTP, M.TCP, 80, "REJECT"},
+		{"route-probe", M.HTTPS, M.TCP, 442, "REJECT"},
+		{"route-probe", M.HTTPS, M.TCP, 444, "REJECT"},
+		{"route-probe", M.HTTPS, M.UDP, 443, "REJECT"},
+		{"route-probe", M.HTTPS, M.TCP, 443, "DIRECT"},
+		{"mixed", M.HTTPS, M.TCP, 443, "GLOBAL"},
+		{"mixed", M.SOCKS5, M.UDP, 53, "GLOBAL"},
+		{"tun", M.TUN, M.TCP, 80, "REJECT-DROP"},
+	} {
+		meta := &M.Metadata{InName: tc.name, Type: tc.typ, NetWork: tc.network, DstPort: tc.port}
+		var got string
+		for _, rule := range cfg.Rules {
+			if match, target := rule.Match(meta, M.RuleMatchHelper{}); match {
+				got = target
+				break
+			}
+		}
+		if got != tc.want {
+			t.Errorf("%s %s %s/%d: got %q, want %q", tc.name, tc.typ, tc.network, tc.port, got, tc.want)
+		}
 	}
 }
 
