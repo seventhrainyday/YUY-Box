@@ -1,6 +1,7 @@
 package com.yuybox.core.config
 
 import com.yuybox.core.model.DnsRule
+import com.yuybox.core.model.DnsProtocol
 import com.yuybox.core.model.DnsRuleType
 import com.yuybox.core.model.DnsTarget
 import com.yuybox.core.model.FieldKeys
@@ -195,5 +196,23 @@ class LanDnsIsolationTest {
         val generated = success(base.copy(platform = base.platform.copy(lanDnsServers = listOf("192.168.1.53"))), KernelEngine.SING_BOX)
         val endpoint = Json.parseToJsonElement(generated.content).jsonObject.getValue("endpoints").jsonArray.single().jsonObject
         assertEquals("dns-lan", endpoint["domain_resolver"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun lanDnsEndpointCannotLeakThroughPublicBootstrap() {
+        for (engine in KernelEngine.entries) for (resolvers in listOf(emptyList(), listOf("192.168.1.53"))) {
+            val base = request(RouteMode.RULE, false, resolvers)
+            for (protocol in DnsProtocol.entries) for (host in listOf("resolver.lan", "RESOLVER.HOME.ARPA")) {
+                val req = base.copy(settings = base.settings.copy(dns = base.settings.dns.copy(
+                    remote = base.settings.dns.remote.copy(host = host, protocol = protocol),
+                )))
+                val result = EngineConfigs.generate(req, engine)
+                assertTrue("$engine/$protocol/$host/$resolvers: $result", result is EngineConfigResult.Failure)
+                assertTrue((result as EngineConfigResult.Failure).errors.any { it.code.endsWith("DNS_BOOTSTRAP_INVALID") })
+            }
+            success(base.copy(settings = base.settings.copy(dns = base.settings.dns.copy(
+                remote = base.settings.dns.remote.copy(host = "192.168.1.54", protocol = DnsProtocol.UDP),
+            ))), engine)
+        }
     }
 }

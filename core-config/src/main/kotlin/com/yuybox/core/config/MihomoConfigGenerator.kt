@@ -1081,6 +1081,14 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 ""
             }
             val host = DnsServerRules.normalizeHost(server.host)
+            if (DnsServerRules.isLanDomain(host)) {
+                err(
+                    "DNS_BOOTSTRAP_INVALID", "$fieldPath.host",
+                    "局域网域名 DNS 上游会使用 default-nameserver 引导解析，已拒绝向公网 bootstrap 查询",
+                    "将 DNS host 改为该服务器的私网 IP，或切换支持独立私网引导解析的配置",
+                )
+                return null
+            }
             // URL 里的 IPv6 必须带方括号，否则 Mihomo 解析 udp://2400:...:53 会报端口错误。
             val urlHost = DnsServerRules.bracketIfIpv6(host)
             val scheme = when (server.protocol) {

@@ -2503,6 +2503,14 @@ private class Generator(private val request: ConfigRequest) {
             addError("INVALID_FIELD", "$path.host", "DNS 服务器地址包含非法字符或格式错误", "只填写 IP 或域名，不要包含空白、/、?、# 等字符")
             return null
         }
+        if (DnsServerRules.isLanDomain(host)) {
+            addError(
+                "DNS_BOOTSTRAP_INVALID", "$path.host",
+                "局域网域名 DNS 上游不支持独立私网引导解析，已拒绝向公网 bootstrap 查询",
+                "将 DNS host 改为该服务器的私网 IP；DoH/DoT 可另填 TLS serverName",
+            )
+            return null
+        }
         if (!DnsServerRules.isValidPort(config.port)) {
             addError("INVALID_PORT", "$path.port", "DNS 端口必须在 1 到 65535 之间", "留空使用默认端口")
             return null
