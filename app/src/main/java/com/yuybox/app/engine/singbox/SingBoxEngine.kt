@@ -190,6 +190,8 @@ class SingBoxEngine internal constructor(
 
     @Volatile
     private var reconnectJob: Job? = null
+    private var telemetryPowerJob: Job? = null
+    private val telemetryPower = SingBoxTelemetryPowerPolicy()
 
     @Volatile
     private var libboxListener: InterfaceUpdateListener? = null
@@ -253,6 +255,7 @@ class SingBoxEngine internal constructor(
             // 1.0.16 #5c：配置缺失本地入站直接失败（不跳过），见 LocalMixedPostcheck。
             verifyLocalMixed(session.settings, session.config)
             ensureClientConnected()
+            startTelemetryPowerMonitor()
         } catch (t: Throwable) {
             EngineTrace.error("singbox", "native startOrReloadService failed", "reason=${t.message ?: t.javaClass.name}")
             // 27：start 失败必须回滚已部分启动的 server / TUN / session，恢复到未启动状态（stop 后可再 start）。
@@ -290,6 +293,9 @@ class SingBoxEngine internal constructor(
 
     /** 27：start 失败回滚（关闭半启动的 service/server，关 TUN，清会话字段）。 */
     private fun rollbackFailedStart(host: EngineHost?, reason: String) {
+        telemetryPowerJob?.cancel()
+        telemetryPowerJob = null
+        telemetryPower.reset()
         runCatching { commandServer?.closeService() }
         runCatching { commandServer?.close() }
         commandServer = null
@@ -422,6 +428,9 @@ class SingBoxEngine internal constructor(
     override suspend fun stop() {
         EngineTrace.step("singbox", "stop begin")
         stopping = true
+        telemetryPowerJob?.cancel()
+        telemetryPowerJob = null
+        telemetryPower.reset()
         reconnectJob?.cancel()
         reconnectJob = null
         clientConnected = false
@@ -489,14 +498,14 @@ class SingBoxEngine internal constructor(
         outboundCumulative.clear()
     }
 
-    private suspend fun createCommandClient(): CommandClient {
+    private suspend fun createCommandClient(intervalNanos: Long): CommandClient {
         val options = CommandClientOptions()
         options.addCommand(Libbox.CommandStatus)
         options.addCommand(Libbox.CommandGroup)
         options.addCommand(Libbox.CommandLog)
         options.addCommand(Libbox.CommandConnections)
         options.addCommand(Libbox.CommandOutbounds)
-        options.setStatusInterval(STATUS_INTERVAL_NANOS)
+        options.setStatusInterval(intervalNanos)
         val epoch = clientEpoch.incrementAndGet()
         val client = Libbox.newCommandClient(ClientHandler(epoch), options)
         try {
@@ -517,7 +526,9 @@ class SingBoxEngine internal constructor(
      * 重连前发 LogsCleared（服务保留 pinned 日志）：新 client 会重放内核缓冲，避免导出日志重复。
      * 重连失败只降级遥测，隧道继续运行。
      */
-    private suspend fun ensureClientConnectedLocked() {
+    private suspend fun ensureClientConnectedLocked(
+        intervalNanos: Long = telemetryPower.intervalNanos(host?.isInteractive() != false),
+    ) {
         if (commandServer == null) return
         if (clientConnected && commandClient != null) return
         val old = commandClient
@@ -528,12 +539,31 @@ class SingBoxEngine internal constructor(
             commandClient = null
         }
         emit(EngineEvent.LogsCleared)
-        runCatching { createCommandClient() }.onSuccess { client ->
+        runCatching { createCommandClient(intervalNanos) }.onSuccess { client ->
             commandClient = client
             clientConnected = true
+            telemetryPower.connected(intervalNanos)
             emitPinnedLog(EngineLogLevel.INFO, "command client reconnected (telemetry only; tunnel untouched)")
         }.onFailure {
             emitPinnedLog(EngineLogLevel.WARN, "command client reconnect failed: telemetry degraded, tunnel kept")
+        }
+    }
+
+    /** Reconnect only the telemetry streams on a power transition; the TUN and kernel stay intact. */
+    private fun startTelemetryPowerMonitor() {
+        telemetryPowerJob?.cancel()
+        telemetryPowerJob = scope.launch {
+            while (!stopping) {
+                delay(SingBoxTelemetryPowerPolicy.POWER_CHECK_INTERVAL_MS)
+                clientMutex.withLock {
+                    if (stopping || commandServer == null) return@withLock
+                    telemetryPower.refresh(host?.isInteractive() != false, clientConnected) { interval ->
+                        retireClient()
+                        ensureClientConnectedLocked(interval)
+                        clientConnected
+                    }
+                }
+            }
         }
     }
 
@@ -1107,7 +1137,6 @@ class SingBoxEngine internal constructor(
 
     companion object {
         private const val TAG = "SingBoxEngine"
-        private const val STATUS_INTERVAL_NANOS = 500_000_000L
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val MAX_RECONNECT_DELAY_MS = 15_000L
     }
