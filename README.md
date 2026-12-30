@@ -52,7 +52,7 @@
 | 订阅 | URL 订阅；自动识别 **base64 / Clash YAML / sing-box JSON / 纯链接 / SIP008**；手动与定时更新（WorkManager）；更新失败保留旧节点；解析 `subscription-userinfo`（已用/总量/到期）；订阅节点与手动节点完全隔离 |
 | 测速 | TCP 测速（单节点/批量/可调并发）；URL 测速（通过运行中内核，不打断已有连接）；结果排序；延迟历史小图 |
 | 路由 | 全局 / 规则 / 直连三种模式；域名、域名后缀、关键词、正则、IP CIDR、端口/端口范围、协议（嗅探）、入站、geosite/geoip、应用包名、UID 规则；可排序、启停、指定任意出站或分组；**三内核按功能矩阵校验**（如 Xray 不支持 PACKAGE/UID/invert，Mihomo 无 PROTOCOL，均生成期报错） |
-| 按应用代理 | ① **VPN 分应用**（`VpnService` 的允许/排除列表，决定哪些 App 进隧道，三内核通用）② **路由规则按应用**（PACKAGE/UID 指定出站；按内核能力：sing-box 两者，Mihomo UID + PROCESS-NAME 近似，Xray 不支持）——界面分两处明确区分 |
+| 按应用代理 | ① **VPN 分应用**（`VpnService` 的允许/排除列表，决定哪些 App 进隧道，三内核通用）② **路由规则按应用**（PACKAGE/UID 指定出站；sing-box 支持两者；当前 Android Mihomo 宿主缺少 owner 查询，明确报错；Xray 按能力提示处理）——界面分两处明确区分 |
 | DNS | 远程/直连双 DNS；DoH / DoT / DoQ / UDP / TCP；FakeIP（三内核：fakeip / fake-ip / fakeDns）；DNS 规则；缓存；IP 策略；域名解析走指定出站；按内核矩阵校验限制 |
 | TUN 与入站 | `VpnService` TUN（system / gvisor / mixed 栈可选）；MTU 可调；IPv6 开 / 关 / 仅代理；sniff；本地 SOCKS/HTTP 混合入站；局域网共享与鉴权；绕过局域网；sing-box 经 libbox、Mihomo 经 fd + JNI、Xray 经原生 `tun` inbound（`xray.tun.fd`，无 tun2socks） |
 | 状态与统计 | 连接状态、当前节点/内核、实时上下行速率、会话流量、按出站/分组流量统计、连接列表（sing-box/Mihomo 经 Clash API；Xray 原生无连接列表，UI 明示仅流量统计）、出口 IP 与地区检测、延迟历史 |
@@ -637,7 +637,7 @@ Repository（StateFlow，后台线程）
 - **Naive 出站 / AnyTLS**：仅 sing-box 支持；Mihomo v1.19.0 与 Xray v26.9.30 无对应出站（矩阵/生成期明确报错）。
 - **规则集**：sing-box 依赖 SagerNet 规则集仓库在线下载 `.srs`，无网络时仅使用本地缓存；**Mihomo 使用 geosite.dat/geoip.dat（1.0.15 起不再随 APK 打包，首启下载/12h 更新，见上；不读取 `.srs`，`.srs` 规则集由矩阵报错）**；Xray 使用同一套 geodata（`geosite:`/`geoip:`），同样不读取 `.srs`。
 - **出口 IP 实测**：本机无法在没有节点凭据的情况下验证「出口 IP = 节点 IP」；应用内提供「出口 IP 与地区」检测按钮（`https://ipwho.is/`）。
-- **按应用规则命中**：依赖 Android 进程查找（`getConnectionOwnerUid`，API 29+）；旧版 sing-box 真机日志已确认 `found package name` 命中，但未逐条验证 PACKAGE/UID 路由结果；**Xray 无 PACKAGE/UID 路由规则（只能走 VpnService 分应用），Mihomo PACKAGE 为 PROCESS-NAME 近似**。1.0.8 的 procfs 回退限制为最多 4 次/秒全扫、查询缓存 5 秒、命中日志 5 秒限频；现代 Android 对 `/proc/net`/他进程 fd 的访问可能受限，**该能力未在真机证实**。
+- **按应用规则命中**：依赖 Android 进程查找（`getConnectionOwnerUid`，API 29+）；旧版 sing-box 真机日志已确认 `found package name` 命中，但未逐条验证 PACKAGE/UID 路由结果。**当前 Android Mihomo 宿主未接 owner 查询，PACKAGE/UID 规则生成期明确报错，不能按 UID 支持或 PROCESS-NAME 近似验收**；Xray 按能力提示处理，三核仍可使用 VpnService 分应用名单。历史 procfs 回退受现代 Android 权限限制，不能代替当前版本真机证据。
 - **通知栏 PendingIntent 在 Android 12+**：S+ 上 `PendingIntent` 可变性已按 `IMMUTABLE` 处理，部分系统可能不显示快捷断开。
 - **WebDAV** 仅实现了基本 GET/PUT/PROPFIND/MKCOL；未实现断点续传与冲突合并。
 - **应用锁** 为 PIN（PBKDF2）而非生物识别。

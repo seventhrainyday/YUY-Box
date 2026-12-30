@@ -248,14 +248,14 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 
 **共同前置**：准备测试用包名（如本应用或测试 App）与测试局域网主机（如路由器/受控 `http://192.168.x.x` 或 `10.x` 主机）。
 
-**按内核能力说明**：按应用路由规则（PACKAGE/UID）并非三内核都支持——sing-box 两者支持；Mihomo UID 支持、PACKAGE 为 PROCESS-NAME 近似；
+**按内核能力说明**：按应用路由规则（PACKAGE/UID）并非三内核都支持——sing-box 两者支持；当前 Android Mihomo 宿主无 owner 查询，PACKAGE/UID 规则须明确报错；
 **Xray 不支持 PACKAGE/UID 路由规则（仅 VpnService 分应用白名单/黑名单可用）**。Xray 的 PA-XR 验收应验证“不支持组合明确报错不启动”，
 而不是期待 PACKAGE/UID 分流成功；VPN 分应用（PV）三内核通用。
 
 | item-id | 项目 | 步骤 | 期望 | 取证方式 | 当前状态 | 证据路径占位 | 补充验证 |
 |---|---|---|---|---|---|---|---|
 | PA-SB | sing-box 按应用路由规则 | 1) 规则模式添加 `PACKAGE`/`UID` 规则，指定测试包名到明确出站；2) 分别用命中包与未命中包访问出口 IP 检测（或看日志/连接列表进程）；3) 核对命中包走指定出站、未命中走默认；4) 导出日志定位包名命中/出站行 | 规则命中包出站正确，未命中走默认；日志可定位包名/UID 规则命中 | 两个应用出口对比截图 + 日志 + 配置预览 | 未实测 | `evidence/TBD/PA-SB/` | 单测（PACKAGE/UID 规则生成）；旧真机日志仅 sing-box 包名命中 |
-| PA-MH | Mihomo 按应用路由规则 | 1) 规则模式添加 UID 规则到明确出站；2) 如需测试 PACKAGE→PROCESS-NAME 近似映射，单独记录其限制与命中结果；3) 分别用命中/未命中包访问并核对出口或日志 | UID 分流正确；PACKAGE 近似行为按矩阵 PARTIAL 明确记录，不把近似当成完整支持；日志可定位 | 两个应用出口对比截图 + 日志 + 配置预览 | 未实测 | `evidence/TBD/PA-MH/` | 矩阵单测；Mihomo 引擎单测；真机未测 |
+| PA-MH | Mihomo 按应用路由规则（负向） | 1) 当前 Android Mihomo 添加 PACKAGE/UID 规则并尝试连接；2) 记录 owner 查询不可用的明确错误；3) 确认不启动、不静默丢弃规则；4) 分应用需求改验 PV-MH | PACKAGE/UID 明确报错；不把 UID/PROCESS-NAME 近似宣称为已生效；VPN 分应用单独验收 | 错误截图/文本 + 日志无启动 | 未实测 | `evidence/TBD/PA-MH/` | VpnTunPolicyTest；当前版本真机未测 |
 | PA-XR | Xray 按应用路由规则（负向） | 1) 在 Xray 内核下添加 PACKAGE/UID 规则并尝试连接；2) 记录生成期明确错误（矩阵 `rule.package`/`rule.uid` 不支持）；3) 确认不启动、不回退直连；4) 分应用需求改用 PV-XR 的 VpnService 分应用验证 | Xray PACKAGE/UID 规则生成期明确报错、不启动；不得静默丢弃规则；VPN 分应用另行验证 | 错误截图/文本 + 日志无启动 + 配置预览 | 未实测 | `evidence/TBD/PA-XR/` | 矩阵单测；Xray 生成器单测；真机未测 |
 | PV-SB / PV-MH / PV-XR | VPN 分应用白名单/黑名单（三内核各一次） | 1) 设置→分应用 VPN 选白名单或黑名单，勾选测试 App；2) 连接并分别验证勾选/未勾选 App 是否进入隧道（出口 IP 或日志有无该 UID/包名流量）；3) 各内核重复 | 白名单仅勾选 App 进隧道；黑名单勾选 App 绕过；与“按应用路由规则”互不混淆（VpnService 层，与内核无关） | 设置页截图 + 两 App 出口对比/日志 | 未实测 | `evidence/TBD/PV-SB/`、`PV-MH/`、`PV-XR/` | 单测/清单检查；三内核真机未测 |
 | FK-SB / FK-MH / FK-XR | FakeIP 域名规则（三内核各一次） | 1) 开启 FakeIP（sing-box dns fakeip / Mihomo enhanced-mode fake-ip / Xray fakeDns+sniffing destOverride）；2) 添加域名规则（如 `DOMAIN-SUFFIX example.com` 指定出站）并确保该域名需经 FakeIP 解析；3) 访问该域名，核对规则按域名命中而非按假 IP 落入 `ip_is_private`/错误出站；4) 导出日志定位 fakeip/域名规则命中（如 `198.18.x.x`、fakeip domain 还原） | 域名规则生效；FakeIP 地址不导致规则误判/绕过；解析与出站符合预期 | 访问结果 + 日志 fakeip/规则行 + 配置预览 | 未实测 | `evidence/TBD/FK-SB/`、`FK-MH/`、`FK-XR/` | 单测（FakeIP 豁免顺序/配置生成）；真机未测 |
@@ -318,7 +318,7 @@ Xray 生成器与 golden 已实现/生成；**需真实 Xray 服务端节点才�
 | 3. 国内直连 / 国外代理 | 开启 bypassCn，分别用国内直连域名和国外域名对比出口 IP（ipwho.is/受控探测）；记录日志出站 | 国内目标出口=本地直连、国外目标出口=节点；规则命中/出站行可定位；配置预览没有把 FakeIP 或国内域名误送代理 |
 | 4. DNS 不泄漏 | 开启 FakeIP 与 bypassCn，访问国外域名与国内域名；导出日志与配置预览 | 国外域名经代理 DNS/按配置，国内域名走直连 DNS；直接域名 DNS 不出现走代理泄漏；Mihomo 无 `DNS_BOOTSTRAP_INVALID`，`default-nameserver` 为纯 IP UDP/TCP；Xray FakeIP 配置有 `sniffing`、`metadataOnly=false`、`routeOnly=false`；出现 `route(dns-fakeip)` 属正常，缺失 FakeIP 不应把 `198.18/2001:2` 发给节点 |
 | 5. UDP | 经 VPN 做 QUIC/HTTP3 或 DNS over UDP 探测；导出日志 | UDP 转发/直连成功；有对应 UDP 入站与出站日志；Xray 原生 `tun` inbound 路径下仍可用 |
-| 6. 按应用路由 | 按内核能力配置 PACKAGE/UID 或 PROCESS-NAME 规则；用命中/未命中 App 访问并对比；Xray 额外测试“不支持组合” | sing-box 日志 `found package name`/命中出站正确；Mihomo UID 生效、PACKAGE 近似标注 PARTIAL；**Xray 生成期明确报错 `UNSUPPORTED_RULE`（PACKAGE/UID），不启动、不回退直连**；若 `procfs` 回退未命中，应记录“能力未证实”，不得写成通过 |
+| 6. 按应用路由 | sing-box 配置 PACKAGE/UID 并对比出口；当前 Android Mihomo 验证 owner 查询不可用时明确拒绝；Xray 按能力验证错误/降级提示；三核 VPN 分应用名单另验 | sing-box 日志 `found package name`/命中出站正确；Mihomo PACKAGE/UID 明确报错且不启动；Xray 不静默丢规则；未取得真机命中与出口证据的能力不得写成通过 |
 
 **18 格清单（逐格状态均为待用户真机验收）**：
 

@@ -56,7 +56,7 @@
 
 ## 6. 分应用 / FakeIP / 绕过局域网（每内核各 4 项）
 
-- [ ] PA-SB / PA-MH（按应用路由规则命中；PA-MH 的 PACKAGE 为 PROCESS-NAME 近似）
+- [ ] PA-SB（按应用路由规则命中）；PA-MH（当前 Android 宿主无 owner 查询，PACKAGE/UID 规则须明确报错、不启动）
 - [ ] PA-XR（Xray 不支持 PACKAGE/UID 路由规则：验证生成期明确报错不启动，不期待分流成功）
 - [ ] PV-SB / PV-MH / PV-XR（VPN 分应用白名单/黑名单）
 - [ ] FK-SB / FK-MH / FK-XR（FakeIP 域名规则）

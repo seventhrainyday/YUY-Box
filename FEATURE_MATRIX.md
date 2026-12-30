@@ -216,7 +216,7 @@
 | E1 | 全局/规则/直连三种模式 | 完成（代码+单测；三内核真机未实测） | **三内核生成器均实现** GLOBAL/RULE/DIRECT 语义与生成期校验；全局不吞规则（有提示）；GLOBAL 仍保留 FakeIP 段 REJECT/block、局域网域名常驻 DIRECT、DNS 劫持等安全/局域网规则，不生成用户规则与 bypassLan/bypassCn（见 E0）；sing-box 旧真机证据仅有 v1.0.1，Mihomo/Xray 数据面未实测 |
 | E2 | 域名/后缀/关键词/正则/IP CIDR/端口/协议/入站 | 部分（按内核） | sing-box 全部支持；Mihomo 无 PROTOCOL 规则、INBOUND 用 IN-TYPE/IN-NAME 近似；Xray PROTOCOL 仅 http/tls/quic/bittorrent、INBOUND=inboundTag、无 invert；不支持项由矩阵 error 明确拒绝；单测覆盖；真机未实测 |
 | E3 | geosite/geoip 规则集 | 完成（代码+golden+官方解析；真机未实测） | **sing-box：本地 `.srs`**，缺失时生成期报错；**Mihomo：生成 `GEOSITE/GEOIP`，使用随 APK 打包的离线 geosite.dat/geoip.dat（geodata-mode:true），不读 `.srs`**；**Xray：生成 `geosite:`/`geoip:`，使用随包离线 geodata，不读 `.srs`**；三核「绕过大陆」均映射为 geosite-cn/geoip-cn 直连，DNS 直线策略一致；见 README 三核语义表；真机未实测 |
-| E4 | 按应用（包名/UID）规则 | 部分（按内核） | sing-box PACKAGE/UID 均支持（旧真机日志确认 `found package name`）；**Mihomo：UID 支持、PACKAGE 用 PROCESS-NAME 近似（矩阵 PARTIAL）**；**Xray：PACKAGE/UID 均不支持（分应用只能走 VpnService 层）**，生成期 error；三内核真机数据面未实测 |
+| E4 | 按应用（包名/UID）规则 | 部分（按内核） | sing-box PACKAGE/UID 均支持（旧真机日志确认 `found package name`）；**当前 Android Mihomo 宿主缺少 owner 查询，PACKAGE/UID 规则生成期明确报错**；Xray 按能力提示处理；三核 VpnService 分应用另行验证，当前版本真机数据面未实测 |
 | E5 | 规则排序/启停/任意出站或分组 | 完成 | RoutingScreen |
 | E6 | 规则集下载/缓存/失败保留旧缓存 | 完成 | RuleSetUpdater 原子替换 |
 | E7 | 无条件 hijack-dns + FakeIP 豁免顺序（v1.0.2 移到用户规则之前） | 完成 | `auditHijackDns*` / `auditFakeIp*` 测试 |
@@ -246,7 +246,7 @@
 | # | 功能 | 状态 | 说明 |
 |---|---|---|---|
 | F1 | VPN 分应用（白名单/黑名单） | 完成（VpnService 层，三内核通用；真机未实测） | `VpnService.Builder addAllowed/DisallowedApplication`，与内核无关；三内核均可复用；真机新数据面未实测 |
-| F2 | 路由规则按应用指定出站 | 部分（按内核） | 按内核能力：sing-box PACKAGE/UID；Mihomo UID + PROCESS-NAME 近似；**Xray 不支持 PACKAGE/UID 路由规则**（生成期报错）；详见三内核矩阵 |
+| F2 | 路由规则按应用指定出站 | 部分（按内核） | sing-box PACKAGE/UID；当前 Android Mihomo 缺少 owner 查询，明确报错；Xray 按能力提示处理；VPN 分应用名单三核通用，当前版本真机待验 |
 | F3 | 界面明确区分 | 完成 | 路由页分两处说明 |
 
 ## G. DNS
