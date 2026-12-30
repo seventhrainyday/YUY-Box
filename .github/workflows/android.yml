@@ -154,8 +154,7 @@ jobs:
           target: google_apis
           disable-animations: true
           script: |
-            ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:connectedDebugAndroidTest
-            bash scripts/collect-appearance-screenshots.sh
+            bash scripts/run-instrumented-evidence.sh ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }}
 
       - name: Export dependency metadata from emulator configuration
         if: always() && inputs.record_dependency_hashes
