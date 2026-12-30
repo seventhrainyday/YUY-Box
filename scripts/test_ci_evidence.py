@@ -73,10 +73,15 @@ class CiEvidenceTest(unittest.TestCase):
             config.parent.mkdir(parents=True, exist_ok=True)
             config.write_bytes(b'parser fixture')
             records.append(f'PASS {engine} file={name} sha256={hashlib.sha256(config.read_bytes()).hexdigest()}\n')
-        self.parser.write_text(''.join(f'VERSION {engine} OK pinned\n'
-                                     for engine in ('singbox', 'mihomo', 'xray')) +
-                               ''.join(records) +
-                               f'SUMMARY pass={len(records)} fail=0 skip=0 version_mismatch=0 require_all=1 require_pinned=1\n')
+        pins = module.parser_versions()
+        self.parser.write_text(
+            f'commit={SHA}\n'
+            'pinned: sing-box={singbox} mihomo={mihomo} xray={xray}\n'
+            'VERSION singbox OK expected={singbox} actual=sing-box version {singbox} bin=/tmp/sing-box\n'
+            'VERSION mihomo OK expected={mihomo} actual=Mihomo Meta {mihomo} linux amd64 bin=/tmp/mihomo\n'
+            'VERSION xray OK expected={xray} actual=Xray {xr} (go) bin=/tmp/xray\n'.format(
+                **pins, xr=pins['xray'].removeprefix('v')) + ''.join(records) +
+            f'SUMMARY pass={len(records)} fail=0 skip=0 version_mismatch=0 require_all=1 require_pinned=1\n')
         self.config = self.parser.parent / sorted(module.PARSER_FILES)[0][1]
         self.api34 = self.root / f'instrumented-evidence-{SHA}-api34'
         self.unit = self.root / f'unit-evidence-{SHA}'
@@ -260,6 +265,29 @@ class CiEvidenceTest(unittest.TestCase):
     def test_missing_parser_artifact_is_rejected(self):
         self.parser.unlink()
         self.rejected()
+
+    def test_parser_requires_one_matching_commit_inside_report(self):
+        original = self.parser.read_text()
+        for marker in ('', 'commit=' + 'b' * 40 + '\n', f'commit={SHA}\ncommit={SHA}\n'):
+            with self.subTest(marker=marker):
+                self.parser.write_text(original.replace(f'commit={SHA}\n', marker))
+                self.rejected()
+
+    def test_parser_rejects_wrong_versions_even_with_ok_and_all_47_cases(self):
+        original = self.parser.read_text()
+        pins = module.parser_versions()
+        for engine, pin in pins.items():
+            version = pin.removeprefix('v') if engine == 'xray' else pin
+            row = next(line for line in original.splitlines() if line.startswith(f'VERSION {engine} '))
+            for bad in (row + '\n' + row, row.replace(f'expected={pin}', 'expected=0.0.1'),
+                        row.replace(f' {version} ', f' {version}-rc1 '),
+                        row.replace(f' {version} ', f' {version}0 ')):
+                with self.subTest(row=bad):
+                    self.assertNotEqual(row, bad)
+                    self.parser.write_text(original.replace(row, bad))
+                    self.rejected()
+            self.parser.write_text(original.replace(pin, '0.0.1'))
+            self.rejected()
 
     def test_parser_summary_without_cases_is_rejected(self):
         self.parser.write_text('SUMMARY pass=47 fail=0 skip=0 version_mismatch=0 require_all=1 require_pinned=1\n')

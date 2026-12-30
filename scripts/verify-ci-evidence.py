@@ -173,6 +173,31 @@ def verify_app_routes(path, commit):
     return 18
 
 
+def parser_versions():
+    source = Path(__file__).resolve().parents[1] / 'core-model/src/main/kotlin/com/yuybox/core/model/Protocols.kt'
+    pins = dict(re.findall(r'^const val (\w+_VERSION): String = "(\d+\.\d+\.\d+)"$',
+                           source.read_text(), re.MULTILINE))
+    return {'singbox': pins['KERNEL_VERSION'], 'mihomo': 'v' + pins['MIHOMO_VERSION'],
+            'xray': 'v' + pins['XRAY_VERSION']}
+
+
+def verify_parser_identity(lines, commit):
+    # Artifact names and an OK flag alone cannot distinguish a previous build or an old parser.
+    require([line for line in lines if line.startswith('commit=')] == [f'commit={commit}'],
+            'Parser evidence SHA mismatch')
+    expected = parser_versions()
+    header = 'pinned: sing-box={singbox} mihomo={mihomo} xray={xray}'.format(**expected)
+    require([line for line in lines if line.startswith('pinned:')] == [header], 'Parser pins differ from app')
+    banners = {'singbox': 'sing-box version', 'mihomo': 'Mihomo Meta', 'xray': 'Xray'}
+    versions = [line for line in lines if line.startswith('VERSION ')]
+    require(len(versions) == len(expected), 'Missing or extra parser version')
+    for engine, pin in expected.items():
+        prefix = f'VERSION {engine} OK expected={pin} actual={banners[engine]} '
+        version = re.escape(pin.removeprefix('v'))
+        require(any(re.fullmatch(re.escape(prefix) + rf'v?{version}(?: .*)? bin=.+', line) for line in versions),
+                f'{engine} parser version differs from app')
+
+
 def verify(root, commit):
     require(bool(re.fullmatch(r'[0-9a-f]{40}', commit)), 'Full commit SHA required')
     verify_tree(root, commit)
@@ -197,6 +222,7 @@ def verify(root, commit):
                                    vpn_flows=verify_app_routes(directory / 'app-route.txt', commit))
     parser_directory = root / f'native-parser-evidence-{commit}'
     lines = (parser_directory / 'native-config-parser-results.txt').read_text().splitlines()
+    verify_parser_identity(lines, commit)
     records = set()
     for line in lines:
         if not line.startswith('PASS '):
@@ -218,9 +244,6 @@ def verify(root, commit):
     require(passed > 0 and not any(line.startswith(('FAIL ', 'SKIP ')) for line in lines), 'Parser failures/missing cases')
     summaries = [line for line in lines if line.startswith('SUMMARY ')]
     require(summaries == [f'SUMMARY pass={passed} fail=0 skip=0 version_mismatch=0 require_all=1 require_pinned=1'], 'Parser summary mismatch')
-    for engine in ('singbox', 'mihomo', 'xray'):
-        require(any(line.startswith(f'VERSION {engine} OK ') for line in lines), f'Missing {engine} version')
-        require(any(line.startswith(f'PASS {engine} ') for line in lines), f'Missing {engine} parser cases')
     result['parser_pass'] = passed
     return result
 

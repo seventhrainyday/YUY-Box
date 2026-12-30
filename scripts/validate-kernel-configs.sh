@@ -264,6 +264,7 @@ process_engine() {
 }
 
 record "YUY-Box 三内核配置外部校验（只做解析校验，不是真机连通性验收）"
+record "commit=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || printf 'unknown')"
 record "time=$(date -u +%Y-%m-%dT%H:%M:%SZ) mode=$MODE root=$ROOT"
 record "pinned: sing-box=$SINGBOX_EXPECTED mihomo=$MIHOMO_EXPECTED xray=$XRAY_EXPECTED"
 record "samples_dir=$SAMPLES_DIR"
