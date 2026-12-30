@@ -158,4 +158,28 @@ class ProxyPathAndWireGuardRegressionTest {
             }
         }
     }
+
+    @Test
+    fun directModeOmitsProfilesAndChainProbeGroupsOnEveryEngine() {
+        val automatic = ProxyGroup("auto", "automatic", GroupType.URL_TEST)
+        val node = EngineFixtures.profile("node", Protocols.VLESS, groupId = automatic.id, fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID))
+        val hop = node.copy(id = "hop", groupId = null)
+        val chain = ProxyGroup("chain", "chain", GroupType.CHAIN, members = listOf("group:auto", "profile:hop"))
+        val request = EngineFixtures.request(listOf(node, hop), groups = listOf(automatic, chain), settings = EngineFixtures.baseSettings(RouteMode.DIRECT))
+        for (engine in KernelEngine.entries) {
+            val result = success(request, engine)
+            assertTrue("$engine must not retain nodes", result.profileTags.isEmpty())
+            assertTrue("$engine must not retain group probes/chains", result.groupTags.isEmpty())
+            assertTrue(result.chainHopTags.isEmpty())
+            if (engine == KernelEngine.MIHOMO) {
+                assertFalse(result.content.contains("url-test"))
+                assertFalse(result.content.contains("name: \"p_node\""))
+            } else {
+                val root = Json.parseToJsonElement(result.content).jsonObject
+                val allowed = if (engine == KernelEngine.SING_BOX) setOf("direct", "direct-lan", "block") else setOf("direct", "direct-lan", "block", "dns")
+                assertEquals(allowed, root.getValue("outbounds").jsonArray.map { it.jsonObject.getValue("tag").jsonPrimitive.content }.toSet())
+                assertTrue(root["endpoints"]?.jsonArray?.isEmpty() != false)
+            }
+        }
+    }
 }

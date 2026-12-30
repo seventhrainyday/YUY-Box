@@ -1202,6 +1202,7 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     private fun buildGeneratedProfiles(hardReferencedIds: Set<String>) {
+        if (isDirectMode) return
         val seenTags = HashMap<String, String>()
         for ((index, profile) in profiles.withIndex()) {
             if (!profile.enabled || failedProfiles.containsKey(profile.id)) continue
@@ -1318,6 +1319,7 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     private fun buildGroups() {
+        if (isDirectMode) return
         val referencedGroupIds = HashSet<String>()
         selectedGroupId?.let { referencedGroupIds += it }
         if (isRuleMode) {
@@ -1393,6 +1395,7 @@ private class Generator(private val request: ConfigRequest) {
      * - 被选中或被规则引用的链是硬引用：任一问题均为 error；未被引用的坏链以 warning 报告并跳过。
      */
     private fun buildChains(hardChainIds: Set<String>) {
+        if (isDirectMode) return
         val hardClosure = LinkedHashSet<String>()
         fun addClosure(chainId: String) {
             if (!hardClosure.add(chainId)) return
