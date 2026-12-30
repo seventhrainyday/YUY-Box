@@ -6,6 +6,36 @@ import unittest
 
 
 class InstrumentedEvidenceTest(unittest.TestCase):
+    def test_scale_only_the_disposable_api34_display_and_verify_both_overrides(self):
+        script = Path(__file__).with_name("prepare-preview-display.sh").resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adb = root / "adb"
+            adb.write_text('''#!/usr/bin/env bash
+set -eu
+case "$*" in
+  'shell getprop ro.kernel.qemu') echo "$EMULATOR" ;;
+  'shell wm size 720x1600') touch size ;;
+  'shell wm density 280') touch density ;;
+  'shell wm size') test -f size && echo 'Override size: 720x1600' ;;
+  'shell wm density') test -f density && echo "Override density: $DPI" ;;
+  *) exit 3 ;;
+esac
+''')
+            adb.chmod(0o755)
+
+            def run(api, emulator="1", dpi="280", ci="true"):
+                env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GITHUB_ACTIONS=ci,
+                           EMULATOR=emulator, DPI=dpi)
+                return subprocess.run(["bash", str(script), api], cwd=root, env=env, capture_output=True).returncode
+
+            self.assertEqual(0, run("26"))
+            self.assertNotEqual(0, run("34", emulator="0"))
+            self.assertNotEqual(0, run("34", ci="false"))
+            self.assertFalse((root / "size").exists() or (root / "density").exists())
+            self.assertNotEqual(0, run("34", dpi="420"))
+            self.assertEqual(0, run("34"))
+
     def test_capture_runs_before_retained_app_is_removed_and_only_after_tests_pass(self):
         runner = Path(__file__).with_name("run-instrumented-evidence.sh").resolve()
         with tempfile.TemporaryDirectory() as directory:

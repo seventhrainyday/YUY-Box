@@ -161,6 +161,10 @@ jobs:
       - name: Prepare local.properties
         run: echo "sdk.dir=${ANDROID_HOME}" > local.properties
 
+      # Let the compiler and its heap exit before the emulator and SwiftShader start.
+      - name: Prebuild debug and test APKs before booting the AVD
+        run: ./gradlew --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:assembleDebug :app:assembleDebugAndroidTest
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -176,8 +180,10 @@ jobs:
           profile: pixel_6
           target: google_apis
           disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -feature -Vulkan -no-snapshot -noaudio -no-boot-anim
           script: |
             bash scripts/assert-emulator-api.sh ${{ matrix.api }} instrumented-device.txt
+            bash scripts/prepare-preview-display.sh ${{ matrix.api }}
             bash scripts/run-instrumented-evidence.sh ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }}
             bash scripts/app-route/run.sh
 
