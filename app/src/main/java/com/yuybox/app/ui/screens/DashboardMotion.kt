@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.core.config.LogRedactor
 
 internal fun dashboardMotionAllowed(
     status: ConnectionStatus,
@@ -54,7 +55,7 @@ internal fun dashboardMotionEnabled(status: ConnectionStatus): Boolean {
             ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             true
         } catch (_: SecurityException) {
-            Log.w("DashboardMotion", "Power state broadcasts unavailable, keeping dashboard static")
+            Log.w("DashboardMotion", LogRedactor.redact("Power state broadcasts unavailable, keeping dashboard static"))
             false
         }
         if (observing) refresh()
