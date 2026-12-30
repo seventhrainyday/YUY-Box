@@ -8,6 +8,7 @@ import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.GeoDataMode
 import com.yuybox.core.model.RuleSetDefinition
 import com.yuybox.core.model.RuleSetKind
+import com.yuybox.core.model.RuleSets
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -81,13 +82,13 @@ class RuleSetUpdater internal constructor(
     }
 
     /** Keep an unused GFW cache available offline without contacting the supplemental source. */
-    suspend fun refreshCached(mode: GeoDataMode, includeGfw: Boolean = true): RuleSetRefreshSummary = withContext(Dispatchers.IO) {
+    suspend fun refreshCached(mode: GeoDataMode, requiredTags: Set<String>): RuleSetRefreshSummary = withContext(Dispatchers.IO) {
         val transfer = transferFor(mode)
         var updated = 0
         var failed = 0
         val messages = ArrayList<String>()
         for (definition in cache.definitions()) {
-            if (!includeGfw && definition.tag == "geosite-gfw") continue
+            if (RuleSets.isGfwTag(definition.tag) && definition.tag !in requiredTags) continue
             val result = download(definition, transfer)
             if (result.changed) updated++
             if (!result.success) {

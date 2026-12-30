@@ -2009,7 +2009,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val settings = settingsRepository.current()
                 val rules = repository.snapshotRules()
                 val needed = ConnectionManager.neededRuleSetTags(settings, rules)
-                val summary = app.ruleSetUpdater.refreshCached(settings.geoDataMode, includeGfw = "geosite-gfw" in needed)
+                val summary = app.ruleSetUpdater.refreshCached(settings.geoDataMode, requiredTags = needed)
                 val missing = withContext(Dispatchers.IO) { needed - app.ruleSetUpdater.cachedTags() }
                 val failedMissing = withContext(Dispatchers.IO) { app.ruleSetUpdater.ensureAvailable(missing, settings.geoDataMode) }
                 val totalFailed = summary.failed + failedMissing.distinct().size

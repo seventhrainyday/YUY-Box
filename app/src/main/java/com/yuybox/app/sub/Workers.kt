@@ -80,7 +80,7 @@ class RuleSetUpdateWorker(
         return runCatching {
             val settings = app.settingsRepository.current()
             val needed = RuleSets.requiredTags(settings, app.repository.snapshotRules())
-            val summary = app.ruleSetUpdater.refreshCached(settings.geoDataMode, includeGfw = "geosite-gfw" in needed)
+            val summary = app.ruleSetUpdater.refreshCached(settings.geoDataMode, requiredTags = needed)
             Log.i(TAG, "ruleset worker: updated=${summary.updated} failed=${summary.failed}")
             // 规则集缓存实际更新（updated>0）才触发 reload；无连接只落盘（缓存已写入磁盘）。
             BackgroundUpdateReload.afterDataUpdate(app, "ruleset-worker", dataChanged = summary.updated > 0)

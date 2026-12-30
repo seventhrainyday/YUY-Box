@@ -7,7 +7,12 @@ import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.app.system.GeoDataTransfer
 import com.yuybox.app.system.GeoDataTransport
 import com.yuybox.app.system.RoutingSrs
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.DnsRule
+import com.yuybox.core.model.DnsRuleType
+import com.yuybox.core.model.DnsSettings
 import com.yuybox.core.model.GeoDataMode
+import com.yuybox.core.model.RuleSets
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -47,16 +52,16 @@ class RuleSetTransferTest {
         assertEquals(listOf("system", "system"), calls)
         assertEquals(tags, updater.cachedTags())
         calls.clear()
-        assertEquals(2, updater.refreshCached(GeoDataMode.PROXY).failed)
+        assertEquals(2, updater.refreshCached(GeoDataMode.PROXY, tags).failed)
         assertTrue(calls.isEmpty())
         route = GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 2080))
         systemAvailable = false
-        val refreshed = updater.refreshCached(GeoDataMode.AUTO)
+        val refreshed = updater.refreshCached(GeoDataMode.AUTO, tags)
         assertEquals(0, refreshed.failed)
         assertFalse(refreshed.changed)
         assertEquals(listOf("system", "proxy", "proxy"), calls)
         calls.clear()
-        assertEquals(0, updater.refreshCached(GeoDataMode.DIRECT).failed)
+        assertEquals(0, updater.refreshCached(GeoDataMode.DIRECT, tags).failed)
         assertEquals(listOf("direct", "direct"), calls)
     }
 
@@ -67,7 +72,7 @@ class RuleSetTransferTest {
         assertEquals(listOf("proxy", "proxy"), calls)
         calls.clear()
         content = "bad response".toByteArray()
-        assertEquals(2, updater.refreshCached(GeoDataMode.AUTO).failed)
+        assertEquals(2, updater.refreshCached(GeoDataMode.AUTO, tags).failed)
         assertEquals(listOf("system", "system"), calls)
         assertEquals(tags, updater.cachedTags())
         assertEquals(2, updater.directory.listFiles()?.count { it.extension == "srs" })
@@ -83,7 +88,7 @@ class RuleSetTransferTest {
         for ((bad, rejected) in listOf(srsContainer(1, 0, -1, 0) to 2, ipFixture to 1, siteFixture to 1)) {
             content = bad
             calls.clear()
-            val result = updater.refreshCached(GeoDataMode.AUTO)
+            val result = updater.refreshCached(GeoDataMode.AUTO, tags)
             assertEquals(rejected, result.failed)
             assertFalse(result.changed)
             assertEquals(listOf("system", "system"), calls)
@@ -106,7 +111,7 @@ class RuleSetTransferTest {
         assertEquals(listOf("geosite-gfw"), updater.ensureAvailable(tags, GeoDataMode.AUTO))
         assertEquals(setOf("geoip-cn"), updater.cachedTags())
         content = null
-        assertEquals(1, updater.refreshCached(GeoDataMode.AUTO).updated)
+        assertEquals(1, updater.refreshCached(GeoDataMode.AUTO, tags).updated)
         assertEquals(tags, updater.cachedTags())
         assertArrayEquals(siteFixture, site.readBytes())
     }
@@ -174,7 +179,7 @@ class RuleSetTransferTest {
         val marker = updater.directory.resolve("geosite-gfw.srs.sha256")
         val before = marker.readBytes()
         content = alternateSite
-        assertTrue(updater.refreshCached(GeoDataMode.AUTO).changed)
+        assertTrue(updater.refreshCached(GeoDataMode.AUTO, tags).changed)
         val after = marker.readBytes()
         assertEquals(32, after.size)
         site.writeBytes(siteFixture)
@@ -184,7 +189,7 @@ class RuleSetTransferTest {
         assertEquals(request, updater().cachedTags())
         site.writeBytes(alternateSite)
         assertEquals(request, updater().cachedTags())
-        assertFalse(updater().refreshCached(GeoDataMode.AUTO).changed)
+        assertFalse(updater().refreshCached(GeoDataMode.AUTO, tags).changed)
         assertArrayEquals(after, marker.readBytes())
         site.writeBytes(siteFixture)
         assertTrue(updater().cachedTags().isEmpty())
@@ -219,7 +224,7 @@ class RuleSetTransferTest {
             updater.directory.resolve(name).writeBytes(siteFixture)
         }
         assertTrue(updater.cachedTags().isEmpty())
-        assertFalse(updater.refreshCached(GeoDataMode.AUTO).changed)
+        assertFalse(updater.refreshCached(GeoDataMode.AUTO, tags).changed)
         assertTrue(calls.isEmpty())
         assertTrue(updater.ensureAvailable(tags, GeoDataMode.AUTO).isEmpty())
         assertEquals(tags, updater.cachedTags())
@@ -231,14 +236,36 @@ class RuleSetTransferTest {
         val updater = updater()
         assertTrue(updater.ensureAvailable(tags, GeoDataMode.AUTO).isEmpty())
         urls.clear()
-        assertEquals(0, updater.refreshCached(GeoDataMode.AUTO, includeGfw = false).failed)
+        assertEquals(0, updater.refreshCached(GeoDataMode.AUTO, requiredTags = emptySet()).failed)
         assertEquals(1, urls.size)
         assertTrue(urls.single().endsWith("/geoip-cn.srs"))
         assertEquals(tags, updater.cachedTags())
         urls.clear()
-        assertEquals(0, updater.refreshCached(GeoDataMode.AUTO, includeGfw = true).failed)
+        assertEquals(0, updater.refreshCached(GeoDataMode.AUTO, requiredTags = tags).failed)
         assertEquals(2, urls.size)
         assertTrue(urls.any { it.endsWith("/gfw.srs") })
+    }
+
+    @Test fun removedGfwAttributesDoNotStayInRefreshesOrEnableTheBaseTag() = runBlocking {
+        val updater = updater()
+        val existing = setOf("geosite-gfw", "geosite-gfw@ads", "geosite-GFW@cn", "geosite-gfw-other", "geoip-gfw")
+        assertTrue(updater.ensureAvailable(existing, GeoDataMode.AUTO).isEmpty())
+        assertTrue(urls.any { it.endsWith("/MetaCubeX/meta-rules-dat/sing/geo/geosite/gfw.srs") })
+        val dns = DnsRule("d", DnsRuleType.GEOSITE, "GFW@cn")
+        for (enabled in listOf(true, false)) {
+            val settings = AppSettings(dns = DnsSettings(rules = listOf(dns.copy(enabled = enabled))))
+            val required = RuleSets.requiredTags(settings, emptyList())
+            urls.clear()
+            calls.clear()
+            val result = updater.refreshCached(GeoDataMode.DIRECT, required)
+            assertEquals(0, result.failed)
+            val expected = setOf("geosite-gfw-other.srs", "geoip-gfw.srs") + required.map { "$it.srs" }
+            assertEquals(expected, urls.map { it.substringAfterLast('/') }.toSet())
+            assertTrue(urls.all { "/SagerNet/" in it })
+            assertEquals(enabled, urls.any { it.endsWith("/sing-geosite/rule-set/geosite-GFW@cn.srs") })
+            assertEquals(List(expected.size) { "direct" }, calls)
+            assertEquals(existing, updater().cachedTags())
+        }
     }
 
     @Test fun rawRuleSourceCannotRedirectToAnUnverifiedMirror() {

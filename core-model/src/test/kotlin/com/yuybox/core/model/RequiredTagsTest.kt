@@ -16,6 +16,15 @@ class RequiredTagsTest {
             rule.copy(value = "geolocation-!cn"), rule.copy(type = RuleType.GEOIP))))
     }
 
+    @Test fun onlyEnabledGfwAttributeReferencesRequestTheDatSupplement() {
+        val settings = AppSettings()
+        val rule = RouteRule("r", RuleType.GEOSITE, "GfW@cn")
+        assertEquals(true, RuleSets.requiresGfw(settings, listOf(rule)))
+        assertEquals(setOf("geosite-GfW@cn"), RuleSets.requiredTags(settings, listOf(rule)))
+        assertEquals(false, RuleSets.requiresGfw(settings, listOf(rule.copy(enabled = false),
+            rule.copy(value = "gfw-other@cn"), rule.copy(type = RuleType.GEOIP))))
+    }
+
     @Test fun prefetchesEveryEnabledGeositeAndGeoipValueOnceIncludingDns() {
         val settings = AppSettings(bypassCn = true, dns = DnsSettings(rules = listOf(
             DnsRule("a", DnsRuleType.GEOSITE, "apple, github"),

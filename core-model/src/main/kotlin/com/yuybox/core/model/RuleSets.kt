@@ -42,9 +42,11 @@ object RuleSets {
         return RuleSetDefinition(tag = "$prefix-$canonical", kind = kind, name = canonical, fileName = fileName, url = url)
     }
 
+    /** A DAT attribute filters the base GeoSite record. Each SRS tag still has its own file. */
+    fun isGfwTag(tag: String): Boolean = tag.substringBefore('@').equals("geosite-gfw", ignoreCase = true)
+
     /** Include restored and manually entered route and DNS references in GeoSite updates. */
-    fun requiresGfw(settings: AppSettings, rules: List<RouteRule>): Boolean = requiredTags(settings, rules)
-        .any { it.substringBefore('@').equals("geosite-gfw", ignoreCase = true) }
+    fun requiresGfw(settings: AppSettings, rules: List<RouteRule>): Boolean = requiredTags(settings, rules).any(::isGfwTag)
 
     /** Keep prefetch aligned with the individual route and DNS values used by the generator. */
     fun requiredTags(settings: AppSettings, rules: List<RouteRule>): Set<String> = buildSet {
