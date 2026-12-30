@@ -9,7 +9,6 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
-import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
@@ -43,6 +42,8 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class GuardVpnService : VpnService() {
     private var pfd: ParcelFileDescriptor? = null
+    private val revocation = GuardRevokeGate()
+    private var lastStartId = 0
     private val handler = Handler(Looper.getMainLooper())
     private var watchdogAttempts = 0
     /** 1.0.16 追加审计：gate 不通过时的有限重排计数（耗尽后不再无限 postDelayed）。 */
@@ -58,8 +59,7 @@ class GuardVpnService : VpnService() {
     @Volatile
     private var ownerToken: String? = null
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
+    // Inherit VpnService.onBind so Android can deliver onRevoke via the framework Binder.
     override fun onCreate() {
         super.onCreate()
         // 1.0.16 第二轮追加审计：用户已停止代理时，跨进程迟到的 ACTION_START / 系统重建绝不能再建守卫黑洞。
@@ -72,6 +72,7 @@ class GuardVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
                 shutdown()
@@ -128,6 +129,9 @@ class GuardVpnService : VpnService() {
                     if (pfd == null) stopSelf(startId)
                     return START_NOT_STICKY
                 }
+                // A START queued ahead of Binder cleanup needs a fresh TUN before it can
+                // publish a new owner's ready marker.
+                if (revocation.revoked) releaseTunnel()
                 // 已有 TUN 同样由主线程接受本次 token；历史 blocking 不能确认另一轮接管。
                 if (requestedOwner != null) {
                     if (!writeOwnerMarker(requestedOwner)) {
@@ -139,14 +143,14 @@ class GuardVpnService : VpnService() {
                 }
                 startGuardForeground()
                 establishGuard()
-                if (pfd == null) {
-                    PersistentLog.append("ERROR", "[guard] establish failed; stopping guard service without tunnel")
+                if (pfd == null || revocation.revoked) {
+                    PersistentLog.append("ERROR", "[guard] stopping guard service after tunnel setup failed or was revoked")
                     shutdown()
                     return START_NOT_STICKY
                 }
                 // 不自动放行：若新引擎迟迟未接替守卫，看门狗先通知、再有限次自动重发 ACTION_START；
                 // TUN 始终保留阻断，重试耗尽后保持阻断与通知，由用户手动重试或停止。
-                handler.removeCallbacksAndMessages(null)
+                handler.removeCallbacks(watchdog)
                 watchdogAttempts = 0
                 watchdogGateFailures = 0
                 scheduleWatchdog(TIMEOUT_NOTIFY_MS)
@@ -176,6 +180,10 @@ class GuardVpnService : VpnService() {
     }
 
     private fun onGuardWatchdogTimeout() {
+        if (revocation.revoked) {
+            shutdown()
+            return
+        }
         // 1.0.16 第二轮追加审计：看门狗入口先复查 user-stop。用户已停止代理时不得自动恢复，
         // 也不得继续保留黑洞（USER_STOP 是唯一允许恢复直连的路径）。
         if (GuardRestorePolicy.watchdogAbortedByUserStop(ProcessRestart.hasUserStopMarker(this))) {
@@ -266,7 +274,7 @@ class GuardVpnService : VpnService() {
 
     /** 自动恢复：向 YuyVpnService 重发 ACTION_START（与跳板恢复同一入口，服务侧按 hash 幂等）。 */
     private fun requestEngineRestore(): Boolean {
-        if (pfd == null || ProcessRestart.hasUserStopMarker(this)) return false
+        if (pfd == null || revocation.revoked || ProcessRestart.hasUserStopMarker(this)) return false
         // 1.0.16 第十一轮追加审计：看门狗重试必须带本轮 restore 请求的 target/generation，
         // 不能退化成无目标/无令牌的自动恢复（与跳板同一语义）。
         val request = com.yuybox.app.system.RestoreHandoffPolicy.decodeRestoreRequest(
@@ -302,7 +310,8 @@ class GuardVpnService : VpnService() {
             .putExtra(ProcessRestart.EXTRA_TARGET_ENGINE, request?.targetEngine.orEmpty())
             .putExtra(ProcessRestart.EXTRA_RESTART_GENERATION, request?.generation.orEmpty())
         return runCatching {
-            StartDispatchRetryDriver.serviceStart { ContextCompat.startForegroundService(this, intent) }
+            if (revocation.revoked) StartDispatchOutcome.STALE
+            else StartDispatchRetryDriver.serviceStart { ContextCompat.startForegroundService(this, intent) }
         }.fold(
             onSuccess = { it == StartDispatchOutcome.DISPATCHED },
             onFailure = {
@@ -436,6 +445,7 @@ class GuardVpnService : VpnService() {
                 .addAddress("fdfe:dcba:9876::1", 126)
                 .addRoute("::", 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
+            revocation.begin()
             val established = builder.establish()
             if (established == null) {
                 PersistentLog.append("ERROR", "[guard] VpnService.Builder.establish returned null; guard VPN not active")
@@ -444,6 +454,7 @@ class GuardVpnService : VpnService() {
             }
             fd = established
             pfd = established
+            if (revocation.revoked) return
             // 撤销会拒绝尚未建立的 START；若撤销与 establish 交错，已建立 TUN 先保留阻断。
             // 只有用户停止或已确认替代 TUN 的 STOP_OWNED 才能关闭它。
             if (!GuardTakeoverOwnershipPolicy.startAllowed(ownerToken, readRevokedOwners(this))) {
@@ -554,27 +565,28 @@ class GuardVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        runCatching { File(filesDir, READY_MARKER).delete() }
-        runCatching { File(filesDir, BLOCKING_MARKER).delete() }
-        clearOwnerMarker()
-        shutdown()
-        super.onRevoke()
+        // VpnService's default onRevoke calls unconditional stopSelf(). Serialize the close with
+        // START instead, targeting only the TUN that existed at callback time.
+        if (!revocation.revoke(handler::post, ::shutdown)) {
+            PersistentLog.append("ERROR", "[guard] main looper rejected VPN revocation cleanup")
+        }
     }
 
     override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
-        runCatching { pfd?.close() }
-        pfd = null
-        releaseAliveLock()
-        clearOwnerMarker()
-        runCatching { File(filesDir, READY_MARKER).delete() }
-        runCatching { File(filesDir, BLOCKING_MARKER).delete() }
-        runCatching { File(filesDir, BLOCKED_MARKER).delete() }
+        releaseTunnel()
         stopForegroundCompat()
         super.onDestroy()
     }
 
     private fun shutdown() {
+        releaseTunnel()
+        stopForegroundCompat()
+        // A newer START may already be in the system queue but not yet delivered here.
+        stopSelf(lastStartId)
+    }
+
+    private fun releaseTunnel() {
+        revocation.clear()
         handler.removeCallbacksAndMessages(null)
         runCatching { pfd?.close() }
         pfd = null
@@ -583,8 +595,6 @@ class GuardVpnService : VpnService() {
         runCatching { File(filesDir, READY_MARKER).delete() }
         runCatching { File(filesDir, BLOCKING_MARKER).delete() }
         runCatching { File(filesDir, BLOCKED_MARKER).delete() }
-        stopForegroundCompat()
-        stopSelf()
     }
 
     /** 只清理自己的 owner marker；marker 已归别的 token 时绝不覆盖/删除（别的轮次仍在用）。 */
