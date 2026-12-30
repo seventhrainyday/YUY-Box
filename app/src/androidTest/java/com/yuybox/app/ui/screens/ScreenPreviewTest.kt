@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.captureToImage
@@ -21,6 +22,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.lifecycle.ViewModelProvider
@@ -183,6 +185,37 @@ class ScreenPreviewTest {
             compose.onNodeWithText("直连 1").performClick()
             compose.onNodeWithText("DIRECT · 直连", useUnmergedTree = true).assertIsDisplayed()
             compose.onNodeWithText("BLOCK · 拒绝", useUnmergedTree = true).assertDoesNotExist()
+
+            // Reuse the real scaffold and empty Geo cache. Never download or install a rule set.
+            compose.runOnIdle { snapshot.value = snapshot.value.copy(geodataUpdateError = "EPERM") }
+            compose.onNodeWithText("分流分类与模板").performClick()
+            compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("routing-geo-update")).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("routing-geo-update").assertTextEquals("重试")
+            compose.onNodeWithText("EPERM", substring = true).assertDoesNotExist()
+            compose.onNodeWithTag("routing-geo-details").performClick()
+            compose.onNodeWithTag("routing-geo-detail-text").assertTextEquals("EPERM")
+            compose.onNodeWithTag("routing-geo-details").performClick()
+            compose.onNodeWithTag("routing-geo-detail-text").assertDoesNotExist()
+            compose.onNodeWithTag("routing-template-STANDARD").assertIsSelected()
+            compose.onNodeWithTag("routing-plan-count").assertTextEquals("将生成 10 条规则 · 应用后共 14 条")
+            capture("routing-templates-light", AppScreen.ROUTING)
+            compose.onNodeWithTag("routing-editor").performScrollToNode(hasTestTag("routing-template-GFW"))
+            compose.onNodeWithTag("routing-template-GFW").performClick().assertIsSelected()
+            compose.onNodeWithTag("routing-plan-count").assertTextEquals("将生成 2 条规则 · 应用后共 6 条")
+            compose.onNodeWithTag("routing-preview").performClick()
+            compose.onNodeWithTag("routing-apply").assertIsNotEnabled()
+            compose.onNodeWithText("返回修改").performClick()
+            compose.onNodeWithTag("routing-editor").performScrollToNode(hasTestTag("routing-categories"))
+            compose.runOnIdle {
+                appearance.selectPalette(AppearancePalette.TRANSPARENT)
+                snapshot.value = snapshot.value.copy(geodataUpdateError = null, settings = snapshot.value.settings.copy(themeMode = ThemeMode.DARK))
+            }
+            compose.onNodeWithTag("routing-categories").performClick()
+            compose.onNodeWithTag("routing-selected-count").assertTextEquals("已选 0 项")
+            compose.onNodeWithTag("routing-preview").assertIsNotEnabled()
+            capture("routing-categories-transparent-dark", AppScreen.ROUTING)
+            compose.onNodeWithTag("routing-templates").performClick()
+            compose.onNodeWithTag("routing-plan-count").assertTextEquals("将生成 2 条规则 · 应用后共 6 条")
         } finally {
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
                 if(originalPalette==null) appearance.followSystemPalette() else appearance.selectPalette(originalPalette)

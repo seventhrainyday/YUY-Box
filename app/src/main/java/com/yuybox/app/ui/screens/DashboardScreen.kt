@@ -387,7 +387,7 @@ private fun KernelAndRoutes(ui: UiState,viewModel: MainViewModel) {
 }
 
 @Composable
-private fun NeonSegment(
+internal fun NeonSegment(
     label: String, selected: Boolean, modifier: Modifier = Modifier, icon: ImageVector? = null, onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme

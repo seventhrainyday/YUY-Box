@@ -1,0 +1,82 @@
+package com.yuybox.app.ui.screens
+
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import com.yuybox.app.system.GeoDataState
+import com.yuybox.app.system.GeoDataStatus
+import com.yuybox.app.ui.state.RoutingAssets
+import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.AppearancePalette
+import com.yuybox.app.ui.theme.YuyBoxTheme
+import com.yuybox.core.config.RoutingCategory
+import com.yuybox.core.config.RoutingTemplate
+import com.yuybox.core.config.TemplatePlacement
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
+import com.yuybox.core.model.ThemeMode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+class RoutingTemplateEditorTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun availableCategoriesAndCompactChoicesUseTheSameDraft() {
+        val custom = TemplateDraft(template = null)
+        val draft = mutableStateOf(custom)
+        val picker = mutableStateOf<DestinationPicker?>(null)
+        val ui = UiState(settings = AppSettings(language = "zh", themeMode = ThemeMode.LIGHT),
+            rules = listOf(RouteRule("domain", RuleType.DOMAIN, "example.test")))
+        val tags = RoutingCategory.entries.flatMap { it.tags }.toSet() - "geosite-youtube"
+        val assets = RoutingAssets(tags, emptySet(), GeoDataStatus(GeoDataState.READY, updatedAtMs = 123456L))
+        compose.setContent {
+            YuyBoxTheme(ui.settings, AppearancePalette.MINT) {
+                TemplateEditor(ui, draft.value, assets, onUpdateGeo = {}, onToggleHealth = {},
+                    onChooseTarget = { picker.value = it }, onSwitchMode = { draft.value = TemplateDraft() },
+                    onChange = { draft.value = it })
+            }
+        }
+        compose.onNodeWithText("上次更新", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("全选").performClick()
+        compose.onNodeWithTag("routing-selected-count").assertTextEquals("已选 22 项")
+        compose.onNodeWithTag("category-YOUTUBE").assertIsNotEnabled()
+        compose.runOnIdle { assertFalse(RoutingCategory.E_HENTAI in draft.value.selection) }
+        compose.onNodeWithText("清空").performClick()
+        compose.runOnIdle { assertEquals(custom, draft.value) }
+        compose.onNodeWithTag("category-AI").performClick()
+        compose.onNodeWithTag("routing-selected-count").assertTextEquals("已选 1 项")
+        compose.onNodeWithTag("routing-templates").performClick()
+        val list = compose.onNodeWithTag("routing-editor")
+        fun click(tag: String) {
+            list.performScrollToNode(hasTestTag(tag))
+            compose.onNodeWithTag(tag).performScrollTo().performClick()
+        }
+        click("routing-more-templates")
+        click("routing-template-NO_MICROSOFT")
+        compose.runOnIdle { assertEquals(RoutingTemplate.NO_MICROSOFT, draft.value.template) }
+        click("placement-AFTER_APPS")
+        compose.onNodeWithTag("placement-AFTER_APPS").assertIsSelected()
+        compose.runOnIdle { assertEquals(TemplatePlacement.AFTER_APPS, draft.value.placement) }
+        compose.onNodeWithTag("override-AI").assertDoesNotExist()
+        click("routing-overrides")
+        click("override-AI")
+        compose.runOnIdle { assertEquals(RoutingCategory.AI, picker.value?.category) }
+        click("routing-overrides")
+        compose.onNodeWithTag("override-AI").assertDoesNotExist()
+        click("routing-manual")
+        compose.runOnIdle { assertTrue(picker.value == DestinationPicker()) }
+    }
+}

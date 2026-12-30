@@ -234,6 +234,11 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
             listState.scrollToItem(ruleStartIndex + visibleRules.size.coerceAtLeast(1) + 3)
         }
     }
+    // Keep the shared wallpaper, connection bar and four navigation tabs in the same window.
+    templateDialog?.let { undo ->
+        RoutingTemplateDialog(ui, viewModel, undo, modifier, onDismiss = { templateDialog = null })
+        return
+    }
     LazyColumn(
         state = listState,
         modifier = modifier,
@@ -591,9 +596,6 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         }
     }
 
-    templateDialog?.let { undo ->
-        RoutingTemplateDialog(ui, viewModel, undo, onDismiss = { templateDialog = null })
-    }
     if (showHelp) {
         AlertDialog(onDismissRequest = { showHelp = false }, title = { Text(tr("规则兼容性说明", "Rule compatibility")) }, text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
