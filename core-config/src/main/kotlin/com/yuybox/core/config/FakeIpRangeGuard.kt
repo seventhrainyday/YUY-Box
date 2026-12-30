@@ -79,14 +79,12 @@ object FakeIpRangeGuard {
     }
 
     /** 纯字面量判断（不触发 DNS 解析）。 */
-    fun isIpLiteral(raw: String): Boolean {
-        val value = raw.trim().removePrefix("[").removeSuffix("]")
-        if (value.isEmpty()) return false
-        if (value.contains('.')) {
-            if (parseIpv4(value) != null) return true
-            if (!value.contains(':')) return false
-        }
-        return parseIpv6(value) != null
+    fun isIpLiteral(raw: String): Boolean = literalBytes(raw) != null
+
+    /** Match the same mapped-IPv4 semantics as CIDR validation, without DNS or network access. */
+    fun literalBytes(input: String): ByteArray? {
+        val value = input.trim().removeSurrounding("[", "]")
+        return if (':' in value) parseIpv6(value)?.let { mappedIpv4(it) ?: it } else parseIpv4(value)
     }
 
     internal fun containsAddress(cidr: String, address: String): Boolean {
@@ -103,7 +101,7 @@ object FakeIpRangeGuard {
         if (text.isEmpty()) return null
         val slash = text.indexOf('/')
         val hostRaw = if (slash >= 0) text.substring(0, slash).trim() else text.trim()
-        val host = hostRaw.removePrefix("[").removeSuffix("]")
+        val host = hostRaw.removeSurrounding("[", "]")
         val prefixRaw = if (slash >= 0) text.substring(slash + 1).trim() else null
         if (slash >= 0 && (prefixRaw.isNullOrEmpty() || text.indexOf('/', slash + 1) >= 0)) return null
 
@@ -160,8 +158,9 @@ object FakeIpRangeGuard {
     private fun parseIpv6(raw: String): ByteArray? {
         val text = raw.trim()
         if (text.isEmpty() || !text.contains(':') || !IPV6_CHARS_REGEX.matches(text)) return null
-        if (text.split("::").size > 2) return null
         val parts = text.split("::")
+        // A dotted IPv4 suffix occupies the final two groups, never the part before ::.
+        if (parts.size > 2 || parts.size == 2 && '.' in parts.first()) return null
         val head = parseV6Groups(parts[0]) ?: return null
         val tail = if (parts.size == 2) parseV6Groups(parts[1]) ?: return null else emptyList()
         val groups: List<Int> = if (parts.size == 2) {

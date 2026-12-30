@@ -30,7 +30,7 @@ fun RoutingPlan.firstShadowedAddition(settings: AppSettings, engine: KernelEngin
     return null
 }
 
-private class EarlierMatches(settings: AppSettings, private val engine: KernelEngine) {
+internal class EarlierMatches(settings: AppSettings, private val engine: KernelEngine) {
     private val ports = BitSet()
     private val networks = NetworkUnion()
     private val invertedNetworks = mutableListOf<List<Net>>()
@@ -43,6 +43,9 @@ private class EarlierMatches(settings: AppSettings, private val engine: KernelEn
         // Only unconditional built-ins preceding user rules. sing-box hijacks DNS by protocol.
         if (engine == KernelEngine.XRAY) ports.set(53)
         if (settings.dns.fakeIp) ports.set(853)
+        for (cidr in LanBypassRules.FAKE_IP_V4 + LanBypassRules.FAKE_IP_V6) {
+            networks.add(checkNotNull(FakeIpRangeGuard.parseCidr(cidr)))
+        }
         if (settings.ipv6Mode == Ipv6Mode.DISABLED) networks.add(checkNotNull(FakeIpRangeGuard.parseCidr("::/0")))
     }
 
@@ -108,6 +111,12 @@ private class EarlierMatches(settings: AppSettings, private val engine: KernelEn
         // IP-only rules alone cannot prove that a domain without an address was matched.
         if (allDomains && allIps) return true
         return when (type) {
+            RuleType.DOMAIN, RuleType.DOMAIN_KEYWORD, RuleType.DOMAIN_SUFFIX, RuleType.DOMAIN_REGEX -> allDomains
+            RuleType.PORT -> values.all { value ->
+                if (RuleValues.portError(value) != null) return@all false
+                val parts = value.split('-', ':')
+                ports.nextClearBit(parts.first().trim().toInt()) > parts.last().trim().toInt()
+            }
             RuleType.GEOSITE, RuleType.GEOIP ->
                 (if (type == RuleType.GEOSITE) allDomains else allIps) || values.all { it.lowercase() in positive[type].orEmpty() }
             RuleType.IP_CIDR -> values.all { FakeIpRangeGuard.parseCidr(it)?.let(networks::contains) == true }
