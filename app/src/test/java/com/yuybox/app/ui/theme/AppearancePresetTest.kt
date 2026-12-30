@@ -9,6 +9,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppearancePresetTest {
+    @Test fun thumbnailsKeepFiveDistinctPalettes() {
+        assertEquals(5, AppearancePalette.entries.map(::themePreviewColors).distinct().size)
+        assertTrue(themePreviewColors(AppearancePalette.PURE_WHITE).all { it == Color.White })
+        val mint = themePreviewColors(AppearancePalette.MINT).first()
+        val pink = themePreviewColors(AppearancePalette.SAKURA).first()
+        assertTrue(mint.green > mint.red)
+        assertTrue(pink.red > pink.green)
+    }
+
     @Test
     fun exactFivePresetsAndBluePurpleDefaultAreStable() {
         assertEquals(listOf("液态玻璃", "纯白", "深色玻璃", "薄荷绿", "樱花粉"), AppearancePalette.entries.map { it.zh })

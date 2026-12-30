@@ -249,6 +249,7 @@ data class UiState(
     /** 25：界面设置与运行中会话分叉（新配置已提交但服务尚未确认 applied）时显示「待重连生效」。 */
     val pendingRestartNotice: String? = null,
     val selectedScreen: AppScreen = AppScreen.DASHBOARD,
+    val openTunSettings: Boolean = false,
     val importReport: ImportReport? = null,
     val testProgress: TestProgress? = null,
     val configPreview: ConfigPreviewState = ConfigPreviewState(),
@@ -565,10 +566,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ======================= 导航/提示 =======================
-    fun selectScreen(screen: AppScreen) {
+    fun selectScreen(screen: AppScreen, openTunSettings: Boolean = false) {
         _ui.update {
             it.copy(
                 selectedScreen = screen,
+                openTunSettings = screen == AppScreen.SETTINGS && openTunSettings,
                 // 进入设置页时刷新 geodata 日期/可用状态（只读文件，不联网、不做全量哈希）。
                 geodataStatus = if (screen == AppScreen.SETTINGS) GeoDataProvisioner.status(app) else it.geodataStatus,
             )

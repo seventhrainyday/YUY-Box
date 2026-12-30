@@ -116,8 +116,8 @@ private fun AppearanceSettingsCard(
     val scheme = MaterialTheme.colorScheme
     var moreOpen by remember { mutableStateOf(false) }
     val dynamic = appearance.palette == null && ui.settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             GlassCapsule { IconButton(onClick = { viewModel.selectScreen(AppScreen.DASHBOARD) }) { Text("‹", fontSize = 32.sp) } }
             Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(tr("外观与主题", "Appearance & themes"), style = MaterialTheme.typography.titleLarge)
@@ -145,19 +145,19 @@ private fun AppearanceSettingsCard(
             appearance.selectPalette(preset)
             viewModel.updateSettings { s -> s.copy(dynamicColor = false, themeMode = preset.themeModeOnSelect(s.themeMode)) }
         }
-        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
+        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)) {
             AppearanceOptionRow(YuyIcons.Tune, Color(0xFF559BDB), tr("跟随系统深色", "Follow system appearance"), tr("开启后将跟随系统外观自动切换", "Automatically switch with system appearance")) {
                 Switch(checked = ui.settings.themeMode == ThemeMode.SYSTEM, onCheckedChange = { checked -> viewModel.updateSettings { it.copy(themeMode = if (checked) ThemeMode.SYSTEM else ThemeMode.DARK) } })
             }
             if (ui.settings.themeMode != ThemeMode.SYSTEM) {
-                Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth().padding(top = 1.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(ThemeMode.LIGHT to tr("浅色", "Light"), ThemeMode.DARK to tr("深色", "Dark")).forEach { (mode, label) ->
                         FilterChip(selected = ui.settings.themeMode == mode, onClick = { viewModel.updateSettings { it.copy(themeMode = mode) } }, label = { Text(label) })
                     }
                 }
             }
         }
-        YuyCard(Modifier.fillMaxWidth(), onClick = if (appearance.changingPhoto) null else onChoosePhoto) {
+        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp), onClick = if (appearance.changingPhoto) null else onChoosePhoto) {
             AppearanceOptionRow(YuyIcons.Article, Color(0xFF9464E9), tr("自定义背景图片", "Custom background image"), tr("使用自己的图片作为界面背景", "Use your own image as the background")) {
                 Box(Modifier.size(width = 56.dp, height = 40.dp).clip(RoundedCornerShape(10.dp)).background(Brush.linearGradient(listOf(Color(0xFF6FD7F3), Color(0xFF9294EE), Color(0xFFF0B6DF)))), contentAlignment = Alignment.Center) {
                     Icon(YuyIcons.Article, null, tint = Color.White.copy(alpha = .85f))
@@ -168,7 +168,7 @@ private fun AppearanceSettingsCard(
             if (appearance.changingPhoto) Text(tr("正在应用背景…", "Applying background…"), style = MaterialTheme.typography.bodySmall)
             if (appearance.photoError) InfoBanner(tr("图片无法读取，已保留当前背景。", "Could not read that image. The current background was kept."), tone = BannerTone.ERROR)
         }
-        YuyCard(Modifier.fillMaxWidth()) {
+        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)) {
             AppearanceOptionRow(YuyIcons.Cloud, Color(0xFFD985C5), tr("卡片透明度", "Card opacity"), tr("调整界面卡片的磨砂与透明程度", "Adjust the frosted glass panel fill")) {
                 Text("${appearance.opacity}%", color = scheme.primary, fontWeight = FontWeight.SemiBold)
             }
@@ -179,7 +179,7 @@ private fun AppearanceSettingsCard(
                 Text(tr("更磨砂", "More frosted"), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             }
         }
-        Text(tr("更多设置", "More settings"), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleMedium)
+        Text(tr("更多设置", "More settings"), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleSmall)
     }
 }
 
@@ -192,10 +192,10 @@ private fun AppearanceOptionRow(
     trailing: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit,
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(40.dp).background(tint.copy(alpha = .22f), CircleShape), contentAlignment = Alignment.Center) { Icon(icon, null, tint = tint, modifier = Modifier.size(23.dp)) }
+        Box(Modifier.size(34.dp).background(Brush.linearGradient(listOf(tint.copy(alpha = .5f), tint)), CircleShape), contentAlignment = Alignment.Center) { Icon(icon, null, tint = Color.White, modifier = Modifier.size(20.dp)) }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(title, style = MaterialTheme.typography.titleSmall)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         trailing()
@@ -245,7 +245,12 @@ internal fun SettingsScreen(
     val healthIntervalErrorMsg = tr("健康检查间隔必须在 15 到 600 秒之间", "Health check interval must be 15..600 seconds")
     val healthCooldownErrorMsg = tr("自动切换冷却必须在 10 到 600 秒之间", "Failover cooldown must be 10..600 seconds")
 
+    // The IPv6 shortcut opens the single TUN editor below the five introductory sections.
+    val settingsList = androidx.compose.foundation.lazy.rememberLazyListState(
+        initialFirstVisibleItemIndex = if (ui.openTunSettings) 5 else 0,
+    )
     LazyColumn(
+        state = settingsList,
         modifier = modifier,
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),

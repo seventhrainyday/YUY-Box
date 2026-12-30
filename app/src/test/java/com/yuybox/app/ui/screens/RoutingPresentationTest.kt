@@ -53,7 +53,7 @@ class RoutingPresentationTest {
         val path = "src/main/java/com/yuybox/app/ui/screens/RoutingScreen.kt"
         val source = listOf(File(path), File("app/$path"), File("YUY-Box/app/$path")).first { it.isFile }.readText()
         val globals = source.substringAfter("global-settings-title").substringBefore("分应用代理")
-        assertTrue(globals.contains("viewModel.selectScreen(AppScreen.SETTINGS)"))
+        assertTrue(globals.contains("viewModel.selectScreen(AppScreen.SETTINGS, openTunSettings = true)"))
         assertFalse(source.contains("copy(ipv6Mode"))
         assertFalse(source.contains("ipv6Mode.name"))
         val card = source.substringAfter("private fun RuleCard(").substringBefore("private fun RuleEditorDialog(")

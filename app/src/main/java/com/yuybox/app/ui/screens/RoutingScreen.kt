@@ -347,7 +347,7 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                 RoutingSettingRow(
                     YuyIcons.Tune, tr("IPv6 模式", "IPv6 mode"),
                     tr("在「我的 → TUN 与入站」修改", "Edit in Settings → TUN & inbounds"),
-                    Color(0xFF9863E9), onClick = { viewModel.selectScreen(AppScreen.SETTINGS) },
+                    Color(0xFF9863E9), onClick = { viewModel.selectScreen(AppScreen.SETTINGS, openTunSettings = true) },
                 ) {
                     val mode = when (ui.settings.ipv6Mode) {
                         Ipv6Mode.AUTO -> tr("自动", "Auto")

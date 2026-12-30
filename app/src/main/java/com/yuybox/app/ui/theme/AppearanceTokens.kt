@@ -164,3 +164,15 @@ internal fun presetColorScheme(palette: AppearancePalette, dark: Boolean): Color
         surfaceContainerHighest = accent.copy(alpha = if (dark) 0.13f else 0.06f).compositeOver(card),
     )
 }
+
+/** Keep the preset's accent visible even in a thumbnail without the full wallpaper. */
+internal fun themePreviewColors(preset: AppearancePalette): List<Color> {
+    val dark = preset == AppearancePalette.DARK_GLASS
+    val scheme = presetColorScheme(preset, dark)
+    val base = appearanceBackdropColors(preset, scheme, dark)
+    return when (preset) {
+        AppearancePalette.MINT, AppearancePalette.SAKURA ->
+            listOf(scheme.primaryContainer, scheme.background, scheme.primaryContainer)
+        else -> base
+    }
+}
