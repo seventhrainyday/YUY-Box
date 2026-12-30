@@ -838,12 +838,6 @@ private fun ConnectedButton(connected: Boolean, starting: Boolean, enabled: Bool
 private fun FloatingNavigation(current: AppScreen, onOpen: (AppScreen) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
-    val tabs = listOf(
-        Triple(AppScreen.DASHBOARD, tr("首页", "Home"), YuyIcons.Home),
-        Triple(AppScreen.PROFILES, tr("节点", "Nodes"), YuyIcons.Globe),
-        Triple(AppScreen.ROUTING, tr("规则", "Rules"), YuyIcons.Tune),
-        Triple(AppScreen.SETTINGS, tr("我的", "Mine"), YuyIcons.Person),
-    )
     val shape = MaterialTheme.shapes.extraLarge
     val highlight = Brush.linearGradient(listOf(scheme.primaryContainer, scheme.surfaceContainerHigh))
     val glowColor = glass.accent2(scheme).copy(alpha = .28f)
@@ -852,7 +846,7 @@ private fun FloatingNavigation(current: AppScreen, onOpen: (AppScreen) -> Unit) 
             Modifier.fillMaxWidth().selectableGroup().padding(5.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            tabs.forEach { (screen, label, icon) ->
+            navigationTabs.forEach { (screen, zh, en, icon) ->
                 val selected = current.navigationTab == screen
                 val fill = if (selected) Modifier.background(highlight, shape)
                     .border(1.dp, glass.outline(scheme, selected = true), shape) else Modifier
@@ -868,7 +862,7 @@ private fun FloatingNavigation(current: AppScreen, onOpen: (AppScreen) -> Unit) 
                 ) {
                     Icon(icon, null, Modifier.size(23.dp).then(glow),
                         tint = if (selected) scheme.primary else scheme.onSurfaceVariant)
-                    Text(label, fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    Text(tr(zh, en), fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant)
                 }

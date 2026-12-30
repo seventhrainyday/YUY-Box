@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.yuybox.app.ui.theme.AppearancePalette
@@ -31,6 +32,7 @@ class AppearancePickerTest {
                 }
             }
         }
+        compose.onNodeWithText("Offline", substring = true).assertDoesNotExist()
         AppearancePalette.entries.forEach { preset ->
             compose.onNodeWithContentDescription(preset.en).performClick().assertIsSelected()
             compose.runOnIdle { assertEquals(preset, selected.value) }

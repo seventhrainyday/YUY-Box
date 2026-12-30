@@ -1,10 +1,17 @@
 package com.yuybox.app.ui
 
 import com.yuybox.app.ui.state.AppScreen
+import com.yuybox.app.ui.icons.YuyIcons
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class AppNavigationTest {
+    @Test fun thumbnailsAndNavigationShareFourOrderedDestinations() {
+        assertEquals(listOf(AppScreen.DASHBOARD, AppScreen.PROFILES, AppScreen.ROUTING, AppScreen.SETTINGS),
+            navigationTabs.map { it.screen })
+        assertEquals(listOf(YuyIcons.Home, YuyIcons.Globe, YuyIcons.Tune, YuyIcons.Person), navigationTabs.map { it.icon })
+    }
+
     @Test fun eachScreenSelectsOneOfFourRootTabs() {
         val sections = mapOf(
             AppScreen.DASHBOARD to setOf(AppScreen.DASHBOARD),

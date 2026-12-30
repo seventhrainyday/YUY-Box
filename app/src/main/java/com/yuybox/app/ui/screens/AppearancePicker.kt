@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -45,15 +46,19 @@ import androidx.compose.ui.unit.sp
 import com.yuybox.app.ui.components.PillText
 import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.icons.YuyIcons
+import com.yuybox.app.ui.navigationTabs
+import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.theme.AppearancePalette
 import com.yuybox.app.ui.theme.LocalGlass
+import com.yuybox.app.ui.theme.customAccents
+import com.yuybox.app.ui.theme.withAccents
 import com.yuybox.app.ui.theme.themePreviewColors
 import com.yuybox.app.ui.theme.presetColorScheme
 import com.yuybox.app.ui.theme.tr
 
 /** Live selectable previews use the same palette resolution as the full UI. */
 @Composable
-internal fun ThemePalettePicker(palette: AppearancePalette?, onSelect: (AppearancePalette) -> Unit) {
+internal fun ThemePalettePicker(palette: AppearancePalette?, customAccent: Color? = null, onSelect: (AppearancePalette) -> Unit) {
     YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(tr("选择主题", "Choose theme"), style = MaterialTheme.typography.titleMedium)
@@ -64,7 +69,7 @@ internal fun ThemePalettePicker(palette: AppearancePalette?, onSelect: (Appearan
         AppearancePalette.entries.chunked(3).forEach { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 row.forEach { preset ->
-                    ThemePhonePreview(preset, selected = palette == preset, modifier = Modifier.weight(1f), onClick = { onSelect(preset) })
+                    ThemePhonePreview(preset, customAccent, selected = palette == preset, modifier = Modifier.weight(1f), onClick = { onSelect(preset) })
                 }
                 repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
             }
@@ -77,18 +82,21 @@ internal fun ThemePalettePicker(palette: AppearancePalette?, onSelect: (Appearan
 }
 
 @Composable
-private fun ThemePhonePreview(preset: AppearancePalette, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun ThemePhonePreview(preset: AppearancePalette, customAccent: Color?, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val dark = preset == AppearancePalette.DARK_GLASS
-    val scheme = presetColorScheme(preset, dark)
+    val accents = customAccent?.let(::customAccents)
+    val scheme = presetColorScheme(preset, dark).withAccents(preset, dark, accents)
     val maxWidth = (LocalConfiguration.current.screenHeightDp / 11).coerceIn(60, 90).dp
     val colors = themePreviewColors(preset)
     val glass = LocalGlass.current
-    val accent = glass.copy(palette = preset, dark = dark, accents = null).accent(scheme)
+    val accent = glass.copy(palette = preset, dark = dark, accents = accents).accent(scheme)
     val selectedRim = glass.outline(MaterialTheme.colorScheme, true)
     val label = tr(preset.zh, preset.en)
     Column(modifier.semantics { this.selected = selected; contentDescription = label }.clickable(role = Role.RadioButton, onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.widthIn(max = maxWidth).fillMaxWidth().border(if (selected) 2.dp else 0.dp, if (selected) selectedRim else Color.Transparent, RoundedCornerShape(glass.radius(14.dp))).padding(4.dp)) {
-            Box(Modifier.fillMaxWidth().aspectRatio(.52f).shadow(6.dp, MaterialTheme.shapes.small).clip(MaterialTheme.shapes.small).background(Brush.linearGradient(colors))) {
+            // The miniature contains illustrative labels, never the user's actual VPN status.
+            Box(Modifier.fillMaxWidth().aspectRatio(.52f).clearAndSetSemantics {}
+                .shadow(6.dp, MaterialTheme.shapes.small).clip(MaterialTheme.shapes.small).background(Brush.linearGradient(colors))) {
                 if (preset == AppearancePalette.TRANSPARENT) LocalWallpaper.current?.photo?.let {
                     Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alpha = .72f)
                 }
@@ -119,8 +127,14 @@ private fun ThemePhonePreview(preset: AppearancePalette, selected: Boolean, modi
                         Text(tr("选择节点  ›", "Choose profile  ›"), fontSize = 5.sp, lineHeight = 7.sp, maxLines = 1, color = scheme.onSurface)
                     }
                     Spacer(Modifier.weight(.09f))
-                    Row(Modifier.fillMaxWidth().background(scheme.surface.copy(alpha = .45f), CircleShape).padding(3.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        listOf(YuyIcons.Home, YuyIcons.Cloud, YuyIcons.Tune, YuyIcons.Article, YuyIcons.Settings).forEach { Icon(it, null, Modifier.size(6.dp), tint = scheme.onSurfaceVariant) }
+                    Row(Modifier.fillMaxWidth().background(scheme.surface.copy(alpha = .7f), CircleShape).padding(2.dp)) {
+                        navigationTabs.forEach { tab ->
+                            val home = tab.screen == AppScreen.DASHBOARD
+                            val fill = if (home) scheme.primaryContainer else Color.Transparent
+                            Box(Modifier.weight(1f).background(fill, CircleShape).padding(vertical = 1.dp), contentAlignment = Alignment.Center) {
+                                Icon(tab.icon, null, Modifier.size(6.dp), tint = if (home) scheme.primary else scheme.onSurfaceVariant)
+                            }
+                        }
                     }
                     Spacer(Modifier.height(3.dp))
                     Box(Modifier.fillMaxWidth(.34f).height(1.dp).background(scheme.onSurface.copy(alpha = .45f), CircleShape))

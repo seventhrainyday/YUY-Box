@@ -166,7 +166,7 @@ private fun AppearanceSettingsCard(
             dismissButton = { TextButton(onClick = { confirmSystemAccent = false }) { Text(tr("取消", "Cancel")) } },
         )
         if (dynamic) Text(tr("动态取色已开启，仅使用系统强调色。", "Dynamic accents are on. Your theme surfaces are unchanged."), style = MaterialTheme.typography.bodySmall)
-        ThemePalettePicker(appearance.activePalette, onSelect = appearance::previewPalette)
+        ThemePalettePicker(appearance.activePalette, appearance.options.accent, onSelect = appearance::previewPalette)
         if (previewing) Text(tr("可切换页面预览。请先应用或取消，再更换图片、动态取色或深浅模式。",
             "Visit other screens to preview. Apply or cancel before changing the image, dynamic accents or light mode."),
             style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
