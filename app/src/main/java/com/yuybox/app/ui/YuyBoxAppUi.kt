@@ -685,7 +685,11 @@ internal fun MainScaffold(
                         AppScreen.DASHBOARD -> DashboardScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.PROFILES -> ProfilesScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.CHAIN -> ChainBuilderScreen(ui, viewModel, Modifier.fillMaxSize())
-                        AppScreen.ROUTING -> RoutingScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.ROUTING -> RoutingScreen(
+                            ui, viewModel, Modifier.fillMaxSize(),
+                            onOpenGeo = { openSettings(SettingsEntry.GEO) },
+                            onOpenInbound = { openSettings(SettingsEntry.TUN) },
+                        )
                         AppScreen.DNS -> DnsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.SUBSCRIPTIONS -> SubscriptionsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.CONNECTIONS -> ConnectionsScreen(ui, viewModel, Modifier.fillMaxSize())

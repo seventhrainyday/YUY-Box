@@ -25,7 +25,9 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.lifecycle.ViewModelProvider
@@ -222,10 +224,32 @@ class ScreenPreviewTest {
                     RouteRule("d", RuleType.PACKAGE, "com.example.test", "测试应用", OutboundRefs.profile("missing"), enabled = false),
                 ))
             }
+            val ruleList = compose.onNodeWithTag("routing-rules", useUnmergedTree = true)
+            val templates = compose.onNodeWithTag("routing-templates").assertIsDisplayed().fetchSemanticsNode()
+            val tests = compose.onNodeWithTag("routing-diagnostics").assertIsDisplayed().fetchSemanticsNode()
+            assertEquals(templates.size.width, tests.size.width)
+            compose.onNodeWithText("16 模板 · 24 分类", useUnmergedTree = true).assertIsDisplayed()
+            capture("routing-light-fixture", AppScreen.ROUTING)
             for (badge in listOf("PROXY · 🇭🇰 香港 HK-01", "DIRECT · 直连", "BLOCK · 拒绝", "节点不存在 · missing")) {
+                ruleList.performScrollToNode(hasText(badge))
                 compose.onNodeWithText(badge, useUnmergedTree = true).assertIsDisplayed()
             }
-            capture("routing-light-fixture", AppScreen.ROUTING)
+            ruleList.performScrollToIndex(0)
+            compose.onNodeWithTag("routing-diagnostics").performClick()
+            compose.onNodeWithTag("route-test-input").assertIsDisplayed()
+            capture("routing-diagnostics-light", AppScreen.ROUTING)
+            // Only simulate offline. This in-memory fixture deliberately has no valid remote nodes.
+            compose.onNodeWithTag("route-test-input").performTextInput("youtube.com, example.org, youtube.com")
+            compose.onNodeWithTag("route-test-form").performScrollToNode(hasTestTag("route-test-manual"))
+            compose.onNodeWithTag("route-test-manual").performClick()
+            compose.waitUntil(20_000) { compose.onAllNodes(hasTestTag("route-test-export")).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("三核模拟 · 2").assertIsDisplayed()
+            compose.onNodeWithTag("route-test-results").performScrollToNode(hasText("youtube.com"))
+            compose.onNodeWithText("youtube.com").assertIsDisplayed()
+            compose.onNodeWithTag("route-test-results").performScrollToNode(hasText("example.org"))
+            compose.onNodeWithText("example.org").assertIsDisplayed()
+            compose.onNodeWithTag("route-test-back").performClick()
+            compose.onNodeWithTag("route-test-close").performClick()
             compose.onNodeWithText("直连 1").performClick()
             compose.onNodeWithText("DIRECT · 直连", useUnmergedTree = true).assertIsDisplayed()
             compose.onNodeWithText("BLOCK · 拒绝", useUnmergedTree = true).assertDoesNotExist()

@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -60,6 +61,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -79,14 +83,18 @@ import com.yuybox.app.ui.components.reorderHandle
 import com.yuybox.app.ui.state.AppRuleLogic
 import com.yuybox.app.ui.state.InstalledApp
 import com.yuybox.app.ui.state.MainViewModel
+import com.yuybox.app.ui.state.RouteFix
 import com.yuybox.app.ui.state.RulePreflightResult
 import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.state.testRoutes
 import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.config.CapabilityStatus
 import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineCapabilities
 import com.yuybox.core.config.EngineSelection
+import com.yuybox.core.config.RoutingCategory
+import com.yuybox.core.config.RoutingTemplate
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
@@ -192,8 +200,16 @@ private fun RuleDestination(ref: String, ui: UiState) {
 }
 
 @Composable
-fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+fun RoutingScreen(
+    ui: UiState,
+    viewModel: MainViewModel,
+    modifier: Modifier = Modifier,
+    onOpenGeo: () -> Unit,
+    onOpenInbound: () -> Unit,
+) {
     var templateDialog by remember { mutableStateOf<Boolean?>(null) }
+    var testing by remember { mutableStateOf(false) }
+    var revealRule by remember { mutableStateOf<String?>(null) }
     var addRuleOpen by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<RouteRule?>(null) }
     var pendingDeleteRule by remember { mutableStateOf<RouteRule?>(null) }
@@ -243,9 +259,43 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         RoutingTemplateDialog(ui, viewModel, undo, modifier, onDismiss = { templateDialog = null })
         return
     }
+    if (testing) {
+        RoutingDiagnosticsScreen(
+            ui, installedApps, appsLoadFailed, modifier,
+            onRetryApps = { appsLoadAttempt++ },
+            onTest = { targets, app, selfCheck -> viewModel.testRoutes(ui, targets, app, selfCheck) },
+            onDismiss = { testing = false },
+            onFix = { fix, number ->
+                testing = false
+                when (fix) {
+                    RouteFix.GEO, RouteFix.SRS -> onOpenGeo()
+                    RouteFix.INBOUND -> onOpenInbound()
+                    RouteFix.NODES -> viewModel.selectScreen(AppScreen.PROFILES)
+                    RouteFix.CONNECT -> viewModel.selectScreen(AppScreen.DASHBOARD)
+                    RouteFix.LOGS -> viewModel.selectScreen(AppScreen.LOGS)
+                    RouteFix.APP, RouteFix.RULES -> {
+                        ruleFilter = "all"
+                        val rule = number?.let { sortedRules.getOrNull(it - 1) }
+                        revealRule = rule?.id
+                        if (fix == RouteFix.APP) {
+                            if (rule != null && !rule.unreadable) editingRule = rule
+                            else { showVpnSettings = true; vpnMenuRequest++ }
+                        }
+                    }
+                }
+            },
+        )
+        return
+    }
+    LaunchedEffect(revealRule) {
+        val id = revealRule ?: return@LaunchedEffect
+        val index = visibleRules.indexOfFirst { it.id == id }
+        if (index >= 0) listState.scrollToItem(ruleStartIndex + index)
+        revealRule = null
+    }
     LazyColumn(
         state = listState,
-        modifier = modifier,
+        modifier = modifier.testTag("routing-rules"),
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -269,7 +319,23 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
             }
         }
         item(key = "rule-filters") {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Keep the tools and filters in one lazy item so drag indices still map to rule rows.
+                YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(0.dp), tone = GlassCardTone.RULE) {
+                    val templates = RoutingTemplate.entries.size
+                    val categories = RoutingCategory.entries.size
+                    RoutingToolRow(
+                        "routing-templates", YuyIcons.Article, tr("分流分类与模板", "Categories & templates"),
+                        tr("$templates 模板 · $categories 分类", "$templates templates · $categories categories"),
+                        enabled = !ui.ruleBatchSaving,
+                    ) { templateDialog = false }
+                    HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .10f))
+                    RoutingToolRow(
+                        "routing-diagnostics", YuyIcons.Speed, tr("分流规则测试", "Test routing rules"),
+                        tr("三核模拟 · 一键自检", "Compare engines · Self-check"),
+                        enabled = !ui.ruleBatchSaving,
+                    ) { testing = true }
+                }
                 val filters = listOf(
                     "all" to tr("全部", "All"), "proxy" to tr("代理", "Proxy"),
                     "direct" to tr("直连", "Direct"), "other" to tr("其他出站", "Other outbounds"),
@@ -315,19 +381,11 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                         }
                     }
                 }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { templateDialog = false }, enabled = !ui.ruleBatchSaving) {
-                        Icon(YuyIcons.Article, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(tr("分流分类与模板", "Categories & templates"))
-                    }
-                    Spacer(Modifier.weight(1f))
-                    if (ui.hasRuleUndo) {
-                        TextButton(onClick = { templateDialog = true }, enabled = !ui.ruleBatchSaving) {
-                            Text(tr("撤销模板", "Undo"))
-                        }
-                    } else if (ui.ruleBatchSaving) {
-                        Text(tr("正在保存…", "Saving…"), style = MaterialTheme.typography.labelSmall)
+                if (ui.ruleBatchSaving) {
+                    Text(tr("正在保存…", "Saving…"), style = MaterialTheme.typography.labelSmall)
+                } else if (ui.hasRuleUndo) {
+                    TextButton(onClick = { templateDialog = true }, modifier = Modifier.align(Alignment.End)) {
+                        Text(tr("撤销模板", "Undo template"))
                     }
                 }
                 filters.drop(3).firstOrNull { it.first == ruleFilter }?.let { (_, label) ->
@@ -674,6 +732,29 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                 "YUY-Box itself is not listed: it stays inside the VPN under sing-box; under Mihomo/Xray its own traffic is direct and the exit check shows the direct exit.",
             ),
         )
+    }
+}
+
+@Composable
+private fun RoutingToolRow(
+    tag: String, icon: ImageVector, title: String, subtitle: String, enabled: Boolean, onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 68.dp).testTag(tag)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(42.dp).background(scheme.primaryContainer, RoundedCornerShape(LocalGlass.current.radius(14.dp))),
+            contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = scheme.onPrimaryContainer, modifier = Modifier.size(25.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        }
+        Text("›", color = scheme.primary, fontSize = 26.sp)
     }
 }
 
