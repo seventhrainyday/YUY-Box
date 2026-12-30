@@ -5,6 +5,7 @@ import com.yuybox.core.model.DnsProtocol
 import com.yuybox.core.model.DnsServerConfig
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.IpStrategy
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
@@ -405,10 +406,40 @@ class XrayGeneratorHardBugTest {
         assertTrue(result.profileTags.isEmpty())
         assertTrue(result.groupTags.isEmpty())
         assertEquals(setOf("direct", "direct-lan", "block", "dns"), outbounds(json).keys)
-        assertEquals("ForceIP", outbounds(json).getValue("direct-lan")["settings"]!!.jsonObject["targetStrategy"]!!.jsonPrimitive.content)
+        assertEquals("ForceIPv4v6", freedomStrategy(outbounds(json).getValue("direct-lan")))
         assertNull(json["observatory"])
         assertNull(json["routing"]!!.jsonObject["balancers"])
         assertEquals("direct", result.finalTag)
+    }
+
+    private fun freedomStrategy(outbound: JsonObject) = outbound.getValue("streamSettings").jsonObject
+        .getValue("sockopt").jsonObject.getValue("domainStrategy").jsonPrimitive.content
+
+    @Test
+    fun freedomResolvesThroughConfiguredDnsAndEnforcesTheEffectiveAddressFamilies() {
+        val strategies = listOf(
+            Triple(IpStrategy.PREFER_IPV4, "UseIP", "ForceIPv4v6"),
+            Triple(IpStrategy.PREFER_IPV6, "UseIP", "ForceIPv6v4"),
+            Triple(IpStrategy.IPV4_ONLY, "UseIPv4", "ForceIPv4"),
+            Triple(IpStrategy.IPV6_ONLY, "UseIPv6", "ForceIPv6"),
+        )
+        for (mode in RouteMode.entries) for (fake in listOf(false, true)) {
+            val base = EngineFixtures.baseSettings(mode)
+            for ((preference, query, dial) in strategies) {
+                val settings = base.copy(ipv6Mode = Ipv6Mode.AUTO, dns = base.dns.copy(fakeIp = fake, strategy = preference))
+                val request = EngineFixtures.request(profiles = listOf(vless), settings = settings)
+                for (dual in listOf(true, false)) {
+                    if (!dual && preference == IpStrategy.IPV6_ONLY) continue // rejected by preflight
+                    val config = root(success(request.copy(platform = request.platform.copy(ipv6Available = dual))))
+                    assertEquals(if (dual) query else "UseIPv4", config.getValue("dns").jsonObject.getValue("queryStrategy").jsonPrimitive.content)
+                    for (tag in listOf("direct", "direct-lan")) {
+                        val outbound = outbounds(config).getValue(tag)
+                        assertEquals("freedom", outbound.getValue("protocol").jsonPrimitive.content)
+                        assertEquals(if (dual) dial else "ForceIPv4", freedomStrategy(outbound))
+                    }
+                }
+            }
+        }
     }
 
     @Test

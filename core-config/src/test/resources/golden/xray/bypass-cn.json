@@ -35,7 +35,7 @@
                 "tag": "dns-direct"
             }
         ],
-        "queryStrategy": "UseIPv4v6",
+        "queryStrategy": "UseIP",
         "disableFallback": false,
         "disableFallbackIfMatch": true
     },
@@ -82,13 +82,20 @@
     "outbounds": [
         {
             "tag": "direct",
-            "protocol": "freedom"
+            "protocol": "freedom",
+            "streamSettings": {
+                "sockopt": {
+                    "domainStrategy": "ForceIPv4v6"
+                }
+            }
         },
         {
             "tag": "direct-lan",
             "protocol": "freedom",
-            "settings": {
-                "targetStrategy": "ForceIP"
+            "streamSettings": {
+                "sockopt": {
+                    "domainStrategy": "ForceIPv4v6"
+                }
             }
         },
         {

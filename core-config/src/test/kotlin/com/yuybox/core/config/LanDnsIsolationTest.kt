@@ -74,7 +74,8 @@ class LanDnsIsolationTest {
                 assertEquals("true", dns["disableFallbackIfMatch"]?.jsonPrimitive?.content)
                 assertEquals("false", dns["disableFallback"]?.jsonPrimitive?.content)
                 val directLan = root.getValue("outbounds").jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "direct-lan" }
-                assertEquals("ForceIP", directLan.getValue("settings").jsonObject["targetStrategy"]?.jsonPrimitive?.content)
+                assertEquals("ForceIPv4v6", directLan.getValue("streamSettings").jsonObject
+                    .getValue("sockopt").jsonObject.getValue("domainStrategy").jsonPrimitive.content)
             }
         }
     }

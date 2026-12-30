@@ -724,15 +724,23 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
 
-        outbounds += buildJsonObject { put("tag", "direct"); put("protocol", "freedom") }
-        if (lanServers.isNotEmpty()) {
-            outbounds += buildJsonObject {
-                put("tag", "direct-lan")
-                put("protocol", "freedom")
-                // ForceIP 不允许内置 LAN DNS 失败后交给系统 resolver 重试（可能递归或泄漏）。
-                putJsonObject("settings") { put("targetStrategy", "ForceIP") }
+        // v26.9.30 的 DNS 模块只区分双栈和单栈。地址族偏好在实际拨号时执行，
+        // 首选地址族无记录时仍可查询另一族；Force 阻止失败后改用系统解析器。
+        val (queryStrategy, directStrategy) = when {
+            settings.ipv6Mode == Ipv6Mode.DISABLED || settings.dns.strategy == IpStrategy.IPV4_ONLY -> "UseIPv4" to "ForceIPv4"
+            settings.dns.strategy == IpStrategy.IPV6_ONLY -> "UseIPv6" to "ForceIPv6"
+            settings.dns.strategy == IpStrategy.PREFER_IPV6 -> "UseIP" to "ForceIPv6v4"
+            else -> "UseIP" to "ForceIPv4v6"
+        }
+        fun freedom(tag: String) = buildJsonObject {
+            put("tag", tag)
+            put("protocol", "freedom")
+            putJsonObject("streamSettings") {
+                putJsonObject("sockopt") { put("domainStrategy", directStrategy) }
             }
         }
+        outbounds += freedom("direct")
+        if (lanServers.isNotEmpty()) outbounds += freedom("direct-lan")
         outbounds += buildJsonObject { put("tag", "block"); put("protocol", "blackhole") }
         outbounds += buildJsonObject { put("tag", "dns"); put("protocol", "dns"); put("settings", buildJsonObject { }) }
 
@@ -1586,13 +1594,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
             if (dnsServers.isEmpty() && !fakeIpActive) {
                 err("DNS_EMPTY", "settings.dns", "远程与直连 DNS 都为空且 FakeIP 关闭，不能生成空 DNS servers", "至少配置一个可用 DNS 服务器，或开启 FakeIP")
             }
-        }
-        val queryStrategy = when {
-            settings.ipv6Mode == Ipv6Mode.DISABLED || settings.dns.strategy == IpStrategy.IPV4_ONLY -> "UseIPv4"
-            settings.dns.strategy == IpStrategy.IPV6_ONLY -> "UseIPv6"
-            settings.dns.strategy == IpStrategy.PREFER_IPV6 -> "UseIPv6v4"
-            settings.dns.strategy == IpStrategy.PREFER_IPV4 -> "UseIPv4v6"
-            else -> "UseIP"
         }
         val dnsObj = buildJsonObject {
             putJsonArray("servers") { dnsServers.forEach { add(it) } }

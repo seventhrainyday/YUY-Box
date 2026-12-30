@@ -2,16 +2,25 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -40,17 +49,38 @@ func dnsPeer(t *testing.T, tag string, count *atomic.Int32) int {
 			}
 			q := msg.Questions[0]
 			name := q.Name.String()
-			want := map[string]string{"empty.test.": "dns-remote", "empty.lan.": "dns-lan", "example.com.": "dns-direct"}
+			want := map[string]string{
+				"empty.test.": "dns-remote", "empty.lan.": "dns-lan", "example.com.": "dns-direct",
+				"only6.test.": "dns-remote", "unresolved.test.": "dns-remote", "absent.test.": "dns-remote",
+			}
 			if want[name] != tag {
 				t.Errorf("%s reached %s, want %s", name, tag, want[name])
 			}
-			msg.Response = true
-			if seen[q] || name == "example.com." {
-				var body dnsmessage.ResourceBody = &dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}}
-				if q.Type == dnsmessage.TypeAAAA {
-					body = &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 1, 0xd, 0xb8, 15: 1}}
+			if name == "only6.test." || name == "absent.test." || name == "unresolved.test." {
+				first := q
+				first.Type = dnsmessage.TypeA
+				if seen[q] || (q.Type == dnsmessage.TypeAAAA) != seen[first] {
+					t.Errorf("%s: expected A then AAAA once each, got %s", name, q.Type)
 				}
-				msg.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, TTL: 60}, Body: body}}
+			}
+			msg.Response = true
+			switch name {
+			case "only6.test.":
+				if q.Type == dnsmessage.TypeAAAA {
+					msg.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, TTL: 60},
+						Body: &dnsmessage.AAAAResource{AAAA: [16]byte{15: 1}}}}
+				}
+			case "absent.test.":
+				msg.RCode = dnsmessage.RCodeNameError
+			case "unresolved.test.": // NOERROR with no addresses in either family
+			default:
+				if seen[q] || name == "example.com." {
+					var body dnsmessage.ResourceBody = &dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}}
+					if q.Type == dnsmessage.TypeAAAA {
+						body = &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 1, 0xd, 0xb8, 15: 1}}
+					}
+					msg.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, TTL: 60}, Body: body}}
+				}
 			}
 			seen[q] = true
 			b, err := msg.Pack()
@@ -66,9 +96,85 @@ func dnsPeer(t *testing.T, tag string, count *atomic.Int32) int {
 	return conn.LocalAddr().(*net.UDPAddr).Port
 }
 
-// Load the generator's DNS policy verbatim except for the transport endpoints.
-// Only the test peers are reachable, via a local freedom outbound.
+// Fail the test before an unresolved domain can reach the host resolver, even
+// when running against a broken generator. Real loopback sockets remain in use.
+type loopbackDialer struct {
+	internet.DefaultSystemDialer
+	t *testing.T
+}
+
+func (d *loopbackDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destination, opts *internet.SocketConfig) (net.Conn, error) {
+	if !dest.Address.Family().IsIP() || !dest.Address.IP().IsLoopback() {
+		d.t.Error("freedom attempted an unresolved or non-loopback system dial")
+		return nil, errors.New("unexpected system dial")
+	}
+	return d.DefaultSystemDialer.Dial(ctx, src, dest, opts)
+}
+
+type dialFailure chan error
+
+func (f dialFailure) SubmitError(err error) { f <- err }
+
+func checkFreedomDNS(t *testing.T, inst *core.Instance, upstream *atomic.Int32) {
+	t.Helper()
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		c, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(4 * time.Second))
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(c, b); err == nil && string(b) == "ping" {
+			io.WriteString(c, "ipv6")
+		}
+	}()
+	d := inst.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+	for _, name := range []string{"only6.test", "unresolved.test", "absent.test"} {
+		t.Run(name, func(t *testing.T) {
+			before := upstream.Load()
+			failures := make(dialFailure, 1)
+			ctx := session.TrackedConnectionError(t.Context(), failures)
+			ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "mixed-in"})
+			dest := xnet.TCPDestination(xnet.DomainAddress(name), xnet.Port(listener.Addr().(*net.TCPAddr).Port))
+			link, err := d.Dispatch(ctx, dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer common.Interrupt(link.Reader)
+			defer common.Close(link.Writer)
+			_ = link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("ping")))
+			data, err := link.Reader.(buf.TimeoutReader).ReadMultiBufferTimeout(4 * time.Second)
+			defer buf.ReleaseMulti(data)
+			if name == "only6.test" {
+				if err != nil || data.String() != "ipv6" {
+					t.Errorf("no reply from AAAA-only peer: %v", err)
+				}
+			} else {
+				if !data.IsEmpty() || err == nil || err == buf.ErrReadTimeout {
+					t.Errorf("unresolved target did not close promptly: %v", err)
+				}
+				if len(failures) != 1 || !errors.Is(<-failures, internet.ErrFreedomDNS) {
+					t.Error("missing configured DNS failure at the outbound originator")
+				}
+			}
+			if count := upstream.Load() - before; count != 2 {
+				t.Errorf("want one A and one AAAA request, got %d DNS queries", count)
+			}
+		})
+	}
+}
+
+// Load the generated DNS policy and actual direct outbound. Substitute only
+// loopback upstream endpoints and route the fixture traffic to freedom.
 func TestAndroidDNS(t *testing.T) {
+	internet.UseAlternativeSystemDialer(&loopbackDialer{t: t})
+	defer internet.UseAlternativeSystemDialer(nil)
 	for _, golden := range []string{"chain-two-hop", "fakeip-dns"} {
 		t.Run(golden, func(t *testing.T) {
 			raw, err := os.ReadFile("testdata/" + golden + ".json")
@@ -92,10 +198,19 @@ func TestAndroidDNS(t *testing.T) {
 					s["port"] = dnsPeer(t, tag, peers[tag])
 				}
 			}
+			var freedom map[string]any
+			for _, item := range sample["outbounds"].([]any) {
+				if outbound := item.(map[string]any); outbound["tag"] == "direct" {
+					freedom = outbound
+				}
+			}
+			if freedom["protocol"] != "freedom" {
+				t.Fatal("missing generated direct outbound")
+			}
 			cfg := map[string]any{
 				"dns": sample["dns"], "fakeDns": sample["fakeDns"],
-				"outbounds": []any{map[string]string{"tag": "test", "protocol": "freedom"}},
-				"routing":   map[string]any{"rules": []any{map[string]string{"type": "field", "network": "udp", "outboundTag": "test"}}},
+				"outbounds": []any{freedom},
+				"routing":   map[string]any{"rules": []any{map[string]string{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}}},
 			}
 			data, err := json.Marshal(cfg)
 			if err != nil {
@@ -143,6 +258,7 @@ func TestAndroidDNS(t *testing.T) {
 					t.Fatalf("bootstrap must only query direct DNS, got %v, %v", ips, err)
 				}
 			}
+			checkFreedomDNS(t, inst, &remote)
 		})
 	}
 }

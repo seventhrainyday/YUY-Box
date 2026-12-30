@@ -172,13 +172,16 @@ SRC_DIR="$PATCHED_DIR"
 d7e095dc32594f860d01ddbb564a4560150de0a95982fc64f1f293c668c01122  app/dispatcher/default.go
 d2d939d4f4d93678aeb197ab376d84a0449e1f3d6ff9384fd450eb3cf0313635  app/dns/cache_controller.go
 f40f2b767d652117804dc1426eadf0af85af3a16ec8772e458cf9312e4fa740c  common/session/session.go
+da88b4394315870465f44684b58f1bc4177f12d440a3d4e7a4747a7de1332d88  proxy/freedom/freedom.go
 f75a647c784144a7e6d62aa7bdca2c72fa742e0a10795f6a076debbf7d4ac67c  proxy/tun/handler.go
 7a4150410943102d9b5884f86653f36d40e08a9a02cde0c26890a5fabdf9a8cb  proxy/tun/stack_gvisor.go
 b4194d5348c550cd8a2d8a5cdb1839633e75f618534e2205476daeac9398ac56  proxy/tun/udp_fullcone.go
+ed2825ff30a2bfdfacf8681cd1af81d96179103ccff0a0b0b42f4ea64db451d4  transport/internet/dialer.go
 EOF
   git init -q
   git apply --unidiff-zero "$ROOT/xray-jni/android-owner.patch"
   git apply --unidiff-zero "$ROOT/xray-jni/dns-cache.patch"
+  git apply --unidiff-zero --whitespace=error "$ROOT/xray-jni/freedom-dns.patch"
   cp "$ROOT/xray-jni/testdata/owner_udp_test.go" proxy/tun/
 )
 
