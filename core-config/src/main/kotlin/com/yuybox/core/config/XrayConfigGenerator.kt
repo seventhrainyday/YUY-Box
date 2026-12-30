@@ -1139,8 +1139,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
         }, outboundTag = if (lanServers.isEmpty()) "block" else "direct-lan", balancerTag = null)
         // FakeIP 下 GEOIP/IP-CIDR 规则（含 bypassCn geoip 半边）无法在 Xray 里插入 resolve 动作，
         // 生成期明确警告，不静默不命中。
+        val hasIpBasedRule = rules.any { it.enabled && (it.type == RuleType.IP_CIDR || it.type == RuleType.GEOIP) }
         if (fakeIpActive) {
-            val hasIpBasedRule = rules.any { it.enabled && (it.type == RuleType.IP_CIDR || it.type == RuleType.GEOIP) }
             if (hasIpBasedRule || (isRule && settings.bypassCn)) {
                 warn(
                     "FAKEIP_IP_RULE_NO_RESOLVE", "settings.dns.fakeIp",
@@ -1346,7 +1346,14 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }, outboundTag = "direct", balancerTag = null)
         }
         if (finalTag.isNotBlank()) {
-            routeRules += ruleObj({ put("network", "tcp,udp") }, outboundTag = if (finalIsBalancer) null else finalTag, balancerTag = if (finalIsBalancer) finalTag else null)
+            routeRules += ruleObj({
+                put("network", "tcp,udp")
+                // IPIfNonMatch only retries after a miss. Tell the patched router to defer this
+                // catch-all for domain targets while keeping the selected outbound or balancer.
+                if (isRule && !fakeIpActive && (hasIpBasedRule || settings.bypassLan || settings.bypassCn)) {
+                    put("ruleTag", "yuy-final-after-ip")
+                }
+            }, outboundTag = if (finalIsBalancer) null else finalTag, balancerTag = if (finalIsBalancer) finalTag else null)
         }
 
         // ------------------------------------------------------------ DNS

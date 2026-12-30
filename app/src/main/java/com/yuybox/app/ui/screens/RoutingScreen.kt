@@ -264,7 +264,7 @@ fun RoutingScreen(
         RoutingDiagnosticsScreen(
             ui, installedApps, appsLoadFailed, modifier,
             onRetryApps = { appsLoadAttempt++ },
-            onTest = { targets, app, selfCheck -> viewModel.testRoutes(ui, targets, app, selfCheck) },
+            onTest = { targets, app, mode -> viewModel.testRoutes(ui, targets, app, mode) },
             onDismiss = { testing = false },
             onFix = { fix, number ->
                 testing = false

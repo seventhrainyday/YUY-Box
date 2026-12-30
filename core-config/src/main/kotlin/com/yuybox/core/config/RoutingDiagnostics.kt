@@ -1,5 +1,6 @@
 package com.yuybox.core.config
 
+import com.yuybox.core.model.IpStrategy
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
@@ -44,6 +45,7 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
         .mapIndexed { i, r -> r.id to i + 1 }.toMap()
     // Equal sortOrder follows the original list order in all three generators.
     private val active = request.rules.filter { it.enabled }.sortedBy { it.sortOrder }
+    private val hasIpRules = active.any { it.type in IP_TYPES }
     private val values = active.associate { it.id to RuleValues.split(it.type, it.value) }
     private val compiled = KernelEngine.entries.associateWith { lazy { compile(it) } }
 
@@ -123,12 +125,13 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
         return Plan(emptyList(), default, tags, ruleIssues)
     }
 
-    /** Domain-only input supplies no DNS answer. App-only input must not guess past earlier target rules. */
+    /** The caller supplies DNS answers for this host only. Empty means unknown, never a negative IP match. */
     fun simulate(
         target: String,
         packageName: String? = null,
         port: Int = 443,
         protocol: String = "tls",
+        resolvedIps: List<String> = emptyList(),
     ): List<RoutingMatch> {
         val app = packageName?.trim()?.takeIf { it.isNotBlank() }
         val uid = app?.let { request.packageUidMap[it] }
@@ -142,27 +145,90 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
         }
         if (invalid != null) return KernelEngine.entries.map { RoutingMatch(it, null, null, null, null, invalid) }
         val flow = Flow(checkNotNull(host), app, uid, port, protocol.lowercase())
-        return KernelEngine.entries.map { simulate(it, flow) }
+        return KernelEngine.entries.map { simulate(it, flow, resolvedIps) }
     }
 
     /** Prediction for an actual routed probe only. The caller verifies its live, source-bound listener. */
-    fun simulateProbe(target: String): List<RoutingMatch> {
+    fun simulateProbe(target: String, resolvedIps: List<String> = emptyList()): List<RoutingMatch> {
         val host = normalizeHost(target)
         if (host.isNullOrEmpty() || !settings.localMixedEnabled || settings.routeMode != RouteMode.RULE) {
             return KernelEngine.entries.map { RoutingMatch(it, null, null, null, null, "拨测需要有效目标、规则模式与本地入站") }
         }
         val flow = Flow(host, null, null, 443, "tls", probe = true)
-        return KernelEngine.entries.map { simulate(it, flow) }
+        return KernelEngine.entries.map { simulate(it, flow, resolvedIps) }
     }
 
     private data class Flow(
         val host: String, val app: String?, val uid: Int?, val port: Int, val protocol: String, val probe: Boolean = false,
+        // null = the kernel has only a domain in this pass. Empty = it needs an address we couldn't verify.
+        val addresses: List<String>? = null,
+        val addressOnly: Boolean = false,
     ) {
         val ip = FakeIpRangeGuard.isIpLiteral(host)
-        val lan = ip && LanBypassRules.ranges(true).any { FakeIpRangeGuard.containsAddress(it, host) }
+        val domain = !ip && !addressOnly && host.isNotEmpty()
+        val lan get() = addresses.orEmpty().any { ip ->
+            LanBypassRules.ranges(true).any { FakeIpRangeGuard.containsAddress(it, ip) }
+        }
+
+        // Keep these ports aligned with the generated Mihomo sniffer block.
+        fun mayOverrideDestination() = when (protocol) {
+            "http" -> port == 80 || port in 8080..8880
+            "tls", "quic" -> port == 443 || port == 8443
+            else -> false
+        }
     }
 
-    private fun simulate(engine: KernelEngine, flow: Flow): RoutingMatch {
+    private fun usableAddresses(engine: KernelEngine, answers: List<String>): List<String> {
+        val ips = answers.map { it.trim().removeSurrounding("[", "]").lowercase() }.distinct()
+        // A cached synthetic address or malformed answer cannot be used as a real destination.
+        if (ips.any { !FakeIpRangeGuard.isIpLiteral(it) || FakeIpRangeGuard.overlapsFakeIpRange(it) }) return emptyList()
+        return ips.filter {
+            if (FakeIpRangeGuard.literalBytes(it)?.size == 16) ipv6 && settings.dns.strategy != IpStrategy.IPV4_ONLY
+            else engine == KernelEngine.MIHOMO || settings.dns.strategy != IpStrategy.IPV6_ONLY
+        }
+    }
+
+    private fun simulate(engine: KernelEngine, flow: Flow, answers: List<String>): RoutingMatch {
+        if (flow.ip) return evaluate(engine, flow.copy(addresses = listOf(flow.host)))
+        if (flow.host.isEmpty() || (!flow.probe && settings.serviceMode == ServiceMode.PROXY_ONLY)) return evaluate(engine, flow)
+        val ips = usableAddresses(engine, answers)
+        var uncertainMapping = false
+        if (settings.dns.fakeIp) {
+            // sing-box inserts resolve before the first IP rule and checks the full answer set.
+            // Xray uses AsIs. Mihomo clears the synthetic destination and uses no-resolve, except
+            // that the generated geosite:cn FakeIP filter gives the TUN a real address.
+            if (engine == KernelEngine.SING_BOX) return evaluate(engine, flow.copy(addresses = ips))
+            if (engine != KernelEngine.MIHOMO || flow.probe || !settings.bypassCn) return evaluate(engine, flow)
+            val realAddress = matches(engine, RuleType.GEOSITE, "cn", flow)
+            if (realAddress == false) return evaluate(engine, flow)
+            uncertainMapping = realAddress == null
+        } else if (engine == KernelEngine.XRAY && (flow.probe ||
+                (settings.sniffEnabled && flow.protocol in setOf("http", "tls", "quic")))) {
+            // IPIfNonMatch: domain, app, port etc. get a complete first pass. Only on a miss
+            // does Xray run the rules again with all addresses available to each IP matcher.
+            return evaluate(engine, flow) { evaluate(engine, flow.copy(addresses = ips, addressOnly = true)) }
+        } else if (flow.probe) {
+            // An HTTP CONNECT hostname is not a TUN packet with a concrete destination IP.
+            return evaluate(engine, flow)
+        }
+
+        // A real TUN connection has exactly one destination, not the union of all A and AAAA answers.
+        // Without Xray sniffing the kernel sees only that address, not the original DNS question.
+        val tun = flow.copy(addressOnly = engine == KernelEngine.XRAY)
+        if (ips.isEmpty()) return evaluate(engine, tun.copy(addresses = emptyList()))
+        val matches = ips.map { evaluate(engine, tun.copy(addresses = listOf(it))) }.distinct()
+        val result = matches.singleOrNull() ?: return RoutingMatch(engine, null, null, null, null,
+            "DNS 返回多个地址，命中的规则或出站不同，未确定实际目标地址")
+        if (result.outbound != null && engine == KernelEngine.MIHOMO &&
+            (uncertainMapping || (settings.sniffEnabled && flow.mayOverrideDestination())) && result != evaluate(engine, flow)) {
+            val reason = if (uncertainMapping) "无法核对 Mihomo 的 FakeIP 排除列表，命中结果未确定"
+                else "Mihomo 嗅探可能覆盖原目的 IP，命中结果未确定"
+            return RoutingMatch(engine, null, null, null, null, reason)
+        }
+        return result
+    }
+
+    private fun evaluate(engine: KernelEngine, flow: Flow, onMiss: (() -> RoutingMatch)? = null): RoutingMatch {
         val plan = compiled.getValue(engine).value
         fun unknown(reason: String) = RoutingMatch(engine, null, null, null, null, reason)
         plan.errors.firstOrNull()?.let { return unknown(it.reason) }
@@ -186,7 +252,7 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
             if (engine != KernelEngine.MIHOMO && flow.lan) return hit(OutboundRefs.DIRECT, "局域网 DNS 直连")
             if (engine != KernelEngine.SING_BOX) return hit(OutboundRefs.DNS, "内置 DNS 接管")
         }
-        if (!flow.ip && DnsServerRules.isLanDomain(host)) {
+        if (flow.domain && isLanDomain(host)) {
             return if (DnsServerRules.lanServers(request.platform, ipv6).isEmpty()) {
                 hit(OutboundRefs.BLOCK, "无可用的局域网 DNS")
             } else hit(OutboundRefs.DIRECT, "局域网名称保护").copy(outboundTag = if (engine == KernelEngine.MIHOMO) "DIRECT" else "direct-lan")
@@ -209,7 +275,7 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
             if (match == null && uncertain) {
                 val detail = when {
                     host.isEmpty() -> "请补充域名或 IP"
-                    !flow.ip && rule.type in IP_TYPES -> "需使用实际 DNS 解析结果"
+                    rule.type in IP_TYPES && flow.addresses?.isEmpty() == true -> "需使用实际 DNS 解析结果"
                     rule.type == RuleType.DOMAIN_REGEX -> "无法安全模拟此正则"
                     else -> "无法核对 Geo 数据或标签，请更新"
                 }
@@ -220,28 +286,44 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
                 return hit(rule.outbound.trim(), if (rule.invert) "命中取反条件" else "首条命中", rule, category)
             }
         }
-        if (settings.bypassLan && flow.lan) return hit(OutboundRefs.DIRECT, "绕过局域网", category = RoutingCategory.PRIVATE)
+        // sing-box inserts no resolve for bypassLan itself. It can reuse an earlier IP rule's result.
+        val lanBeforeResolve = settings.dns.fakeIp && engine == KernelEngine.SING_BOX && !flow.ip && !hasIpRules
+        if (settings.bypassLan && !lanBeforeResolve) {
+            if (host.isEmpty()) return unknown("绕过局域网需要域名或 IP")
+            if (flow.lan) return hit(OutboundRefs.DIRECT, "绕过局域网", category = RoutingCategory.PRIVATE)
+            if (flow.addresses?.isEmpty() == true) return unknown("绕过局域网未确定，需使用实际 DNS 解析结果")
+        }
         if (settings.bypassCn) {
             if (host.isEmpty()) return unknown("绕过大陆需要域名或 IP")
-            val kind = if (flow.ip) RuleType.GEOIP else RuleType.GEOSITE
-            when (matches(engine, kind, "cn", flow)) {
-                true -> return hit(OutboundRefs.DIRECT, "绕过大陆", category = RoutingCategory.CHINA)
-                null -> return unknown("无法核对大陆 Geo 数据，请更新")
-                false -> if (needsDns(engine, flow)) return unknown("绕过大陆的 GeoIP 条件需要实际 DNS 解析结果")
+            for (kind in listOf(RuleType.GEOSITE, RuleType.GEOIP)) {
+                when (matches(engine, kind, "cn", flow)) {
+                    true -> return hit(OutboundRefs.DIRECT, "绕过大陆", category = RoutingCategory.CHINA)
+                    null -> return unknown(if (kind == RuleType.GEOIP && flow.addresses?.isEmpty() == true)
+                        "绕过大陆的 GeoIP 条件未确定，需使用实际 DNS 解析结果" else "无法核对大陆 Geo 数据，请更新")
+                    false -> Unit
+                }
             }
         }
-        return hit(OutboundRefs.PROXY, "没有命中规则，使用默认出站")
+        return onMiss?.invoke() ?: hit(OutboundRefs.PROXY, "没有命中规则，使用默认出站")
     }
 
-    // sing-box inserts resolve before the first IP rule in FakeIP mode. The other generators
-    // don't resolve domain-only targets here (no-resolve / AsIs / catch-all on the first pass).
-    private fun needsDns(engine: KernelEngine, flow: Flow) = !flow.ip && settings.dns.fakeIp && engine == KernelEngine.SING_BOX
+    private fun Flow.matchIp(test: (String) -> Boolean?): Boolean? {
+        if (addresses == null) return false
+        if (addresses.isEmpty()) return null
+        var verdict: Boolean? = false
+        for (ip in addresses) when (test(ip)) {
+            true -> return true
+            null -> verdict = null
+            false -> Unit
+        }
+        return verdict
+    }
 
     private fun matches(engine: KernelEngine, type: RuleType, value: String, flow: Flow): Boolean? {
         val host = flow.host
         if (type in IP_TYPES || type in DOMAIN_TYPES) {
-            if (host.isEmpty() || (type in IP_TYPES && needsDns(engine, flow))) return null
-            if (flow.ip != (type in IP_TYPES)) return false
+            if (host.isEmpty()) return null
+            if (type in DOMAIN_TYPES && !flow.domain) return false
         }
         return when (type) {
             RuleType.DOMAIN, RuleType.DOMAIN_SUFFIX -> {
@@ -251,12 +333,13 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
             }
             RuleType.DOMAIN_KEYWORD -> host.contains(value.lowercase())
             RuleType.DOMAIN_REGEX -> compileRegex(value, engine)?.containsMatchIn(host)
-            RuleType.IP_CIDR -> FakeIpRangeGuard.containsAddress(value, host)
+            RuleType.IP_CIDR -> flow.matchIp { FakeIpRangeGuard.containsAddress(value, it) }
             RuleType.GEOSITE, RuleType.GEOIP -> {
                 val kind = if (type == RuleType.GEOSITE) RuleSetKind.GEOSITE else RuleSetKind.GEOIP
                 val name = if (engine == KernelEngine.SING_BOX) value else value.lowercase()
                 val tag = RuleSets.definition(kind, name)?.tag ?: return null
-                geo.matches(engine, tag, host)
+                if (type == RuleType.GEOIP) flow.matchIp { geo.matches(engine, tag, it) }
+                else geo.matches(engine, tag, host)
             }
             RuleType.INBOUND -> value == if (flow.probe) "mixed-in" else "tun-in"
             RuleType.PORT -> {
@@ -347,6 +430,8 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
 
         fun targets(text: String): List<String> = text.splitToSequence(separators)
             .filter { it.isNotBlank() }.distinctBy { normalizeHost(it) ?: it }.toList()
+
+        fun isLanDomain(host: String): Boolean = DnsServerRules.isLanDomain(host)
 
         /** Require the same winning rule as well as the same logical outbound, never compare engine-local tags. */
         fun agreement(matches: List<RoutingMatch>): Boolean? {

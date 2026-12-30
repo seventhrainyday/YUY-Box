@@ -33,7 +33,7 @@ internal data class RouteCheck(
     val expected: RoutingMatch? = null,
 )
 
-internal data class RouteSimulation(val input: String, val matches: List<RoutingMatch>) {
+internal data class RouteSimulation(val input: String, val matches: List<RoutingMatch>, val dnsCount: Int? = null) {
     val agreement = RoutingDiagnostics.agreement(matches)
 }
 

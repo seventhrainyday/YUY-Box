@@ -285,6 +285,7 @@
             {
                 "type": "field",
                 "network": "tcp,udp",
+                "ruleTag": "yuy-final-after-ip",
                 "outboundTag": "c_chainmain_1"
             }
         ]

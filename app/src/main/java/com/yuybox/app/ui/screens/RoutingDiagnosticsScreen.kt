@@ -55,6 +55,7 @@ import com.yuybox.app.ui.state.RouteCheck
 import com.yuybox.app.ui.state.RouteFix
 import com.yuybox.app.ui.state.RouteReport
 import com.yuybox.app.ui.state.RouteSimulation
+import com.yuybox.app.ui.state.RouteTestMode
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.state.routingSnapshot
 import com.yuybox.app.ui.theme.tr
@@ -67,7 +68,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private class RouteTestRequest(val live: Boolean)
+private class RouteTestRequest(val mode: RouteTestMode) {
+    val live = mode == RouteTestMode.SELF_CHECK
+}
 
 /** The form, application picker and report replace the list inside the same navigation scaffold.
  * Keep pasted targets, package names and live results in memory only. */
@@ -78,7 +81,7 @@ internal fun RoutingDiagnosticsScreen(
     appsLoadFailed: Boolean,
     modifier: Modifier,
     onRetryApps: () -> Unit,
-    onTest: suspend (List<String>, String?, Boolean) -> RouteReport,
+    onTest: suspend (List<String>, String?, RouteTestMode) -> RouteReport,
     onDismiss: () -> Unit,
     onFix: (RouteFix, Int?) -> Unit,
 ) {
@@ -119,7 +122,7 @@ internal fun RoutingDiagnosticsScreen(
                     targets.size > 100 -> error = tooMany
                     !running.live && targets.isEmpty() -> error = missing
                     else -> {
-                        val result = onTest(targets, pkg, running.live)
+                        val result = onTest(targets, pkg, running.mode)
                         ensureActive()
                         if (request === running) {
                             snapshot = ui
@@ -164,6 +167,7 @@ internal fun RoutingDiagnosticsScreen(
                 }
                 running != null -> YuyCard {
                     Text(if (running.live) tr("正在检查规则、出站与连通性…", "Checking rules, outbounds and connectivity…")
+                        else if (running.mode == RouteTestMode.SYSTEM_DNS) tr("正在查询系统 DNS 并模拟三核匹配…", "Resolving with system DNS and comparing engines…")
                         else tr("正在读取本地规则并模拟三核匹配…", "Reading local rules and comparing engines…"))
                     Spacer(Modifier.height(12.dp))
                     LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -203,8 +207,17 @@ internal fun RoutingDiagnosticsScreen(
                                     IconButton(onClick = { selectedApp = null }) { Icon(YuyIcons.Close, tr("清除应用", "Clear app")) }
                                 }
                             }
-                            Button(onClick = { request = RouteTestRequest(live = false) }, modifier = Modifier.fillMaxWidth().testTag("route-test-manual"),
-                                enabled = input.isNotBlank() || selectedApp != null) { Text(tr("三核模拟", "Compare engines")) }
+                            Button(onClick = { request = RouteTestRequest(RouteTestMode.OFFLINE) }, modifier = Modifier.fillMaxWidth().testTag("route-test-manual"),
+                                enabled = input.isNotBlank() || selectedApp != null) { Text(tr("离线模拟三核", "Compare offline")) }
+                            if (input.isNotBlank()) {
+                                Text(tr("可选查询会将输入的域名发给系统 DNS，用返回的 IP 模拟分流。结果可能与内核的 DNS 不同。",
+                                    "Optional lookup sends entered domains to system DNS. The returned IPs may differ from engine DNS."),
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                OutlinedButton(onClick = { request = RouteTestRequest(RouteTestMode.SYSTEM_DNS) },
+                                    modifier = Modifier.fillMaxWidth().testTag("route-test-dns")) {
+                                    Text(tr("查询系统 DNS 并模拟", "Compare with system DNS"))
+                                }
+                            }
                         }
                     }
                     item {
@@ -214,7 +227,7 @@ internal fun RoutingDiagnosticsScreen(
                                 "Review geo data, conflicts, apps and nodes. When connected, check built-in sites, exit IP and nodes, and log results. Pasted targets stay local. No rules are changed."),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                             Spacer(Modifier.height(10.dp))
-                            OutlinedButton(onClick = { request = RouteTestRequest(live = true) }, modifier = Modifier.fillMaxWidth().testTag("route-test-auto")) {
+                            OutlinedButton(onClick = { request = RouteTestRequest(RouteTestMode.SELF_CHECK) }, modifier = Modifier.fillMaxWidth().testTag("route-test-auto")) {
                                 Text(tr("一键自检", "Run self-check"))
                             }
                         }
@@ -297,6 +310,11 @@ private fun SimulationCard(sample: RouteSimulation, ui: UiState) {
         Text(sample.input.ifBlank { tr("仅应用", "App only") }, style = MaterialTheme.typography.titleMedium)
         Text(state, color = if (sample.agreement == true) scheme.primary else scheme.onSurfaceVariant,
             style = MaterialTheme.typography.labelLarge)
+        sample.dnsCount?.let { count ->
+            Text(if (count == 0) tr("系统 DNS 无可用结果，依赖 IP 的条件未确定", "No usable DNS answer. IP conditions remain uncertain.")
+                else tr("使用系统 DNS 返回的 $count 个地址模拟，内核解析结果可能不同", "Using $count system DNS answers. Engine DNS may differ."),
+                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        }
         for (match in sample.matches) {
             HorizontalDivider(Modifier.padding(vertical = 8.dp), color = scheme.onSurface.copy(alpha = .12f))
             MatchDetails(match, ui, match.engine.wire)

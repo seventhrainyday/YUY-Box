@@ -18,6 +18,7 @@ import com.yuybox.app.ui.state.RouteCheck
 import com.yuybox.app.ui.state.RouteFix
 import com.yuybox.app.ui.state.RouteReport
 import com.yuybox.app.ui.state.RouteSimulation
+import com.yuybox.app.ui.state.RouteTestMode
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.core.config.RoutingMatch
 import com.yuybox.core.model.KernelEngine
@@ -36,15 +37,15 @@ class RoutingDiagnosticsScreenTest {
     @Test fun appOnlySimulationAndLiveCheckUseDisjointInputsAndOfferExplicitRepair() {
         val app = InstalledApp("Fixture", "com.example.app", 10001)
         val rule = RouteRule("sample", RuleType.PACKAGE, app.packageName, outbound = OutboundRefs.DIRECT)
-        val calls = mutableListOf<Triple<List<String>, String?, Boolean>>()
+        val calls = mutableListOf<Triple<List<String>, String?, RouteTestMode>>()
         var repair: Pair<RouteFix, Int?>? = null
         compose.setContent {
             RoutingDiagnosticsScreen(
                 UiState(rules = listOf(rule)), listOf(app), false, Modifier.fillMaxSize(),
                 onRetryApps = {}, onDismiss = {}, onFix = { action, number -> repair = action to number },
-                onTest = { targets, selected, auto ->
-                    calls += Triple(targets, selected, auto)
-                    if (auto) {
+                onTest = { targets, selected, mode ->
+                    calls += Triple(targets, selected, mode)
+                    if (mode == RouteTestMode.SELF_CHECK) {
                         RouteReport(KernelEngine.XRAY, checks = listOf(
                             RouteCheck(CheckKind.APP, RouteProbeLevel.FAILED, "UID changed", RouteFix.APP, 1),
                         ))
@@ -64,13 +65,19 @@ class RoutingDiagnosticsScreenTest {
         compose.onNodeWithText("xray · #1 · PACKAGE").assertIsDisplayed()
         compose.onNodeWithTag("route-test-back").performClick()
         compose.onNodeWithTag("route-test-input").performTextInput("local.example")
+        compose.onNodeWithTag("route-test-form").performScrollToNode(hasTestTag("route-test-dns"))
+        compose.onNodeWithTag("route-test-dns").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("route-test-results")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("route-test-back").performClick()
         compose.onNodeWithTag("route-test-form").performScrollToNode(hasTestTag("route-test-auto"))
         compose.onNodeWithTag("route-test-auto").performClick()
         compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("route-test-results")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("route-test-results").performScrollToNode(hasText("UID changed"))
         compose.onNodeWithText("UID changed").assertIsDisplayed()
         compose.runOnIdle {
-            assertEquals(listOf(Triple(listOf(""), app.packageName, false), Triple(emptyList<String>(), null, true)), calls)
+            assertEquals(listOf(Triple(listOf(""), app.packageName, RouteTestMode.OFFLINE),
+                Triple(listOf("local.example"), app.packageName, RouteTestMode.SYSTEM_DNS),
+                Triple(emptyList<String>(), null, RouteTestMode.SELF_CHECK)), calls)
             assertEquals(null, repair)
         }
         compose.onNodeWithTag("route-test-results").performScrollToNode(hasText(RouteFix.APP.label, substring = true))

@@ -1,6 +1,7 @@
 package com.yuybox.core.config
 
 import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.IpStrategy
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
@@ -23,6 +24,8 @@ class RoutingDiagnosticsTest {
     private val selected = OutboundRefs.profile(base.selectedProfileId!!)
     private val video = RouteRule("video", RuleType.GEOSITE, "youtube", outbound = OutboundRefs.BLOCK)
     private val app = RouteRule("app", RuleType.PACKAGE, "com.example.app", outbound = OutboundRefs.DIRECT)
+    private val network = RouteRule("net", RuleType.IP_CIDR, "192.0.2.0/24", outbound = OutboundRefs.BLOCK)
+    private val answer = listOf("192.0.2.1")
 
     private fun diagnostics(vararg rules: RouteRule) = RoutingDiagnostics(base.copy(rules = rules.toList()), noGeo)
 
@@ -100,7 +103,7 @@ class RoutingDiagnosticsTest {
         for (id in listOf(group.id, profile.id)) {
             val request = base.copy(profiles = listOf(profile), groups = listOf(group), selectedProfileId = id)
             val test = RoutingDiagnostics(request, noGeo)
-            val hits = test.simulateProbe("example.org")
+            val hits = test.simulateProbe("example.org", resolvedIps = answer)
             hits.expect(OutboundRefs.group(group.id))
             val xray = EngineConfigs.generate(request, KernelEngine.XRAY) as EngineConfigResult.Success
             assertEquals(xray.profileTags.getValue(profile.id), hits.single { it.engine == KernelEngine.XRAY }.outboundTag)
@@ -115,7 +118,7 @@ class RoutingDiagnosticsTest {
         test.simulate("youtube.com").expect(null)
         val uid = app.copy(type = RuleType.UID, value = "10123")
         diagnostics(uid).simulate("example.org", "com.example.app").expect(OutboundRefs.DIRECT, 1)
-        diagnostics(uid).simulate("example.org").expect(selected)
+        diagnostics(uid).simulate("example.org", resolvedIps = answer).expect(selected)
         diagnostics(video, app.copy(sortOrder = 3)).simulate("", "com.example.app").expect(null)
         val missing = RoutingDiagnostics(base.copy(rules = listOf(app), packageUidMap = emptyMap()), noGeo)
         for (engine in KernelEngine.entries) {
@@ -206,7 +209,100 @@ class RoutingDiagnosticsTest {
         test.simulate("192.0.2.1").expect(OutboundRefs.DIRECT, 1)
         val domain = test.simulate("example.org")
         assertEquals(listOf(null, selected, selected), domain.map { it.outbound })
+        // Only sing-box inserts resolve, evaluating all DNS answers together before the first IP rule.
+        val mixed = listOf("203.0.113.1", "192.0.2.1")
+        for (resolved in listOf(test.simulate("example.org", resolvedIps = mixed), test.simulateProbe("example.org", mixed))) {
+            assertEquals(listOf(OutboundRefs.DIRECT, selected, selected), resolved.map { it.outbound })
+        }
         test.simulate("example.org", port = 853).expect(OutboundRefs.BLOCK)
+    }
+
+    @Test fun noAnswerNeverMeansIpMissEvenForInverseRulesOrImplicitLanBypass() {
+        val test = diagnostics(network)
+        for (ips in listOf(emptyList(), listOf("198.18.0.1"), listOf("bad"), listOf("192.0.2.1", "fc00::1"))) {
+            val matches = test.simulate("example.org", resolvedIps = ips)
+            matches.expect(null)
+            assertTrue(matches.all { "DNS" in it.reason && "example.org" !in it.reason })
+        }
+        diagnostics(network.copy(invert = true)).simulate("example.org").expect(null)
+        diagnostics().simulate("example.org").expect(null)
+        diagnostics(app, network.copy(sortOrder = 1)).simulate("example.org", app.value).expect(OutboundRefs.DIRECT, 1)
+        test.simulate("203.0.113.4", resolvedIps = answer).expect(selected)
+        test.simulate("", app.value, resolvedIps = answer).expect(null)
+    }
+
+    @Test fun tunKeepsRealDestinationAndXrayWithoutSniffingSeesOnlyTheIp() {
+        val name = RouteRule("host", RuleType.DOMAIN, "example.org", outbound = OutboundRefs.DIRECT)
+        val request = base.copy(settings = base.settings.copy(sniffEnabled = false), rules = listOf(network))
+        val test = RoutingDiagnostics(request, noGeo)
+        test.simulate("example.org", resolvedIps = answer).expect(OutboundRefs.BLOCK, 1)
+        test.simulate("example.org", resolvedIps = listOf("192.168.0.7")).expect(OutboundRefs.DIRECT)
+        test.simulate("example.org", resolvedIps = listOf("203.0.113.1")).expect(selected)
+        val withName = RoutingDiagnostics(request.copy(rules = listOf(name, network.copy(sortOrder = 1))), noGeo)
+        assertEquals(listOf(1, 1, 2), withName.simulate("example.org", resolvedIps = answer).map { it.number })
+    }
+
+    @Test fun xrayChecksTheEntireFirstPassBeforeAnyIpRuleAndMihomoSniffCanRemoveTheAddress() {
+        val name = RouteRule("host", RuleType.DOMAIN, "example.org", outbound = OutboundRefs.DIRECT, sortOrder = 1)
+        val test = diagnostics(network, name)
+        val matches = test.simulate("example.org", resolvedIps = answer)
+        assertEquals(listOf(1, null, 2), matches.map { it.number })
+        assertTrue("嗅探" in matches.single { it.engine == KernelEngine.MIHOMO }.reason)
+        assertNull(RoutingDiagnostics.agreement(matches))
+        assertEquals(listOf(null, null, 2), test.simulate("example.org").map { it.number })
+        test.simulate("example.org", resolvedIps = listOf("203.0.113.1")).expect(OutboundRefs.DIRECT, 2)
+        val appAfterIp = diagnostics(network, app.copy(sortOrder = 2))
+        val routed = appAfterIp.simulate("example.org", app.value, resolvedIps = answer)
+        assertEquals(app.id, routed.single { it.engine == KernelEngine.XRAY }.rule?.id)
+    }
+
+    @Test fun multiAddressTunCannotPickOneResultButXraySecondPassMatchesAnyAnswer() {
+        val ips = listOf("2001:db8::1", "192.0.2.1")
+        val test = diagnostics(network)
+        for (ordered in listOf(ips, ips.reversed())) {
+            val verdicts = test.simulate("example.org", resolvedIps = ordered)
+            assertEquals(listOf(null, null, OutboundRefs.BLOCK), verdicts.map { it.outbound })
+            assertTrue(verdicts.take(2).all { "多个地址" in it.reason })
+            val probe = test.simulateProbe("example.org", ordered)
+            assertEquals(listOf(selected, selected, OutboundRefs.BLOCK), probe.map { it.outbound })
+        }
+        val settings = base.settings.copy(sniffEnabled = false, dns = base.settings.dns.copy(strategy = IpStrategy.IPV4_ONLY))
+        val ipv4 = RoutingDiagnostics(base.copy(settings = settings, rules = listOf(network)), noGeo)
+        ipv4.simulate("example.org", resolvedIps = ips).expect(OutboundRefs.BLOCK, 1)
+        ipv4.simulate("example.org", resolvedIps = ips.take(1)).expect(null)
+        ipv4.simulate("example.org", resolvedIps = answer + "192.0.2.2").expect(OutboundRefs.BLOCK, 1)
+    }
+
+    @Test fun geoipReceivesRealAddressesAndBypassCnChecksBothHalves() {
+        val china = RouteRule("cn", RuleType.GEOIP, "cn", outbound = OutboundRefs.DIRECT)
+        val geo = RoutingGeoMatcher { _, tag, target ->
+            when (tag) {
+                "geosite-cn" -> target == "cn.example.org"
+                "geoip-cn" -> {
+                    assertTrue(FakeIpRangeGuard.isIpLiteral(target))
+                    if (target == "192.0.2.2") null else target == answer.single()
+                }
+                else -> error(tag)
+            }
+        }
+        val settings = base.settings.copy(bypassLan = false, sniffEnabled = false)
+        for (request in listOf(base.copy(settings = settings, rules = listOf(china)),
+                base.copy(settings = settings.copy(bypassCn = true)))) {
+            val test = RoutingDiagnostics(request, geo)
+            test.simulate("example.org").expect(null)
+            val hits = test.simulate("example.org", resolvedIps = answer)
+            hits.expect(OutboundRefs.DIRECT, if (request.rules.isEmpty()) null else 1)
+            assertTrue(hits.all { it.category == RoutingCategory.CHINA })
+            test.simulate("example.org", resolvedIps = listOf("203.0.113.1")).expect(selected)
+            val missing = test.simulate("example.org", resolvedIps = listOf("192.0.2.2"))
+            missing.expect(null)
+            assertTrue(missing.all { "Geo" in it.reason })
+        }
+        val byName = RoutingDiagnostics(base.copy(settings = settings.copy(sniffEnabled = true, bypassCn = true)), geo)
+        byName.simulate("cn.example.org").expect(OutboundRefs.DIRECT)
+        byName.simulate("example.org").expect(null)
+        val probe = byName.simulateProbe("example.org", answer)
+        assertEquals(listOf(selected, selected, OutboundRefs.DIRECT), probe.map { it.outbound })
     }
 
     @Test fun suffixBoundaryRegexAndPortRanges() {
@@ -218,7 +314,7 @@ class RoutingDiagnosticsTest {
         test.simulate("a.example.org").expect(OutboundRefs.DIRECT, 1)
         test.simulate("api10.example.com").expect(OutboundRefs.BLOCK, 2)
         test.simulate("badexample.org").expect(selected, 3)
-        test.simulate("example.net", port = 4444).expect(selected)
+        test.simulate("example.net", port = 4444, resolvedIps = answer).expect(selected)
         diagnostics(RouteRule("nested", RuleType.DOMAIN_REGEX, "(a+)+$")).simulate("example.org").expect(null)
     }
 
@@ -249,7 +345,7 @@ class RoutingDiagnosticsTest {
     @Test fun xrayUnreachableRulesReferToEditorRowsWithoutBlockingOtherMatches() {
         val protocol = RouteRule("private-protocol", RuleType.PROTOCOL, "tls", name = "private-label", outbound = OutboundRefs.BLOCK)
         val mixed = RouteRule("private-inbound", RuleType.INBOUND, "mixed-in", outbound = OutboundRefs.BLOCK, sortOrder = 1)
-        val fallback = RouteRule("fallback", RuleType.DOMAIN, "example.org", outbound = OutboundRefs.DIRECT, sortOrder = 2)
+        val fallback = network.copy(id = "fallback", outbound = OutboundRefs.DIRECT, sortOrder = 2)
         val settings = base.settings.copy(localMixedEnabled = false, sniffEnabled = false)
         val request = base.copy(settings = settings, rules = listOf(mixed, fallback, app.copy(enabled = false, sortOrder = -1), protocol))
         val test = RoutingDiagnostics(request, noGeo)
@@ -258,7 +354,7 @@ class RoutingDiagnosticsTest {
         assertEquals(listOf(2, 3), issues.map { it.number })
         assertTrue(issues.all { it.failed && it.code == "CONFIG" && "private" !in it.reason })
         assertTrue(test.inspect(KernelEngine.SING_BOX).isEmpty())
-        val hit = test.simulate("example.org").single { it.engine == KernelEngine.XRAY }
+        val hit = test.simulate("example.org", resolvedIps = answer).single { it.engine == KernelEngine.XRAY }
         assertEquals(4, hit.number)
         assertEquals(OutboundRefs.DIRECT, hit.outbound)
 
@@ -286,7 +382,7 @@ class RoutingDiagnosticsTest {
 
     @Test fun mihomoUsesCaseInsensitiveRegexButXrayAndSingBoxPreservePattern() {
         val test = diagnostics(RouteRule("case", RuleType.DOMAIN_REGEX, "^EXAMPLE[.]ORG$", outbound = OutboundRefs.BLOCK))
-        val matches = test.simulate("example.org")
+        val matches = test.simulate("example.org", resolvedIps = answer)
         assertEquals(listOf(selected, OutboundRefs.BLOCK, selected), matches.map { it.outbound })
         assertEquals(false, RoutingDiagnostics.agreement(matches))
     }

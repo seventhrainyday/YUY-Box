@@ -500,6 +500,10 @@ class XrayGeneratorHardBugTest {
         )
         val result = success(EngineFixtures.request(profiles = listOf(a, b), groups = listOf(group), selected = a.id))
         val root = root(result)
+        val final = rules(root).last()
+        assertEquals("yuy-final-after-ip", final.getValue("ruleTag").jsonPrimitive.content)
+        assertEquals(result.finalTag, final.getValue("balancerTag").jsonPrimitive.content)
+        assertFalse("outboundTag" in final)
         val balancer = root["routing"]!!.jsonObject["balancers"]!!.jsonArray[0].jsonObject
         assertEquals("leastPing", balancer["strategy"]!!.jsonObject["type"]!!.jsonPrimitive.content)
         assertEquals(result.profileTags.getValue(a.id), balancer["fallbackTag"]!!.jsonPrimitive.content)
@@ -669,6 +673,33 @@ class XrayGeneratorHardBugTest {
             profiles = listOf(vless), selected = null, settings = EngineFixtures.baseSettings(RouteMode.DIRECT),
         )))
         assertEquals("AsIs", direct["routing"]!!.jsonObject["domainStrategy"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun delayOnlyTheLastFallbackForActiveRuleModeIpConditions() {
+        val base = EngineFixtures.baseSettings().copy(bypassLan = false, bypassCn = false)
+        val request = EngineFixtures.request(listOf(vless), settings = base)
+        val ip = EngineFixtures.rule("ip", RuleType.IP_CIDR, "203.0.113.0/24", OutboundRefs.DIRECT)
+        val geo = EngineFixtures.rule("geo", RuleType.GEOIP, "cn", OutboundRefs.DIRECT)
+        val tag = "yuy-final-after-ip"
+        fun check(candidate: ConfigRequest, delayed: Boolean) {
+            val config = success(candidate)
+            val routes = rules(root(config))
+            assertEquals("tcp,udp", routes.last().getValue("network").jsonPrimitive.content)
+            assertEquals(config.finalTag, routes.last().getValue("outboundTag").jsonPrimitive.content)
+            assertEquals(if (delayed) listOf(routes.last()) else emptyList(),
+                routes.filter { it["ruleTag"]?.jsonPrimitive?.content == tag })
+        }
+        check(request, false)
+        check(request.copy(rules = listOf(ip.copy(enabled = false))), false)
+        check(request.copy(rules = listOf(ip)), true)
+        check(request.copy(rules = listOf(geo)), true)
+        check(request.copy(settings = base.copy(bypassLan = true)), true)
+        check(request.copy(settings = base.copy(bypassCn = true)), true)
+        check(request.copy(rules = listOf(ip), settings = base.copy(dns = base.dns.copy(fakeIp = true))), false)
+        for (mode in listOf(RouteMode.GLOBAL, RouteMode.DIRECT)) {
+            check(request.copy(rules = listOf(ip), settings = base.copy(routeMode = mode, bypassLan = true)), false)
+        }
     }
 
     @Test

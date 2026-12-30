@@ -43,11 +43,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-/** Immutable editor snapshot. The user initiates network activity only via the self-check action. */
+/** Immutable editor snapshot. Pasted domains only leave the app in the explicit DNS mode. */
 internal suspend fun MainViewModel.testRoutes(
-    state: UiState, targets: List<String>, selectedApp: String?, selfCheck: Boolean,
+    state: UiState, targets: List<String>, selectedApp: String?, mode: RouteTestMode,
 ): RouteReport = withContext(Dispatchers.IO) {
     require(state.settingsLoaded && !state.locked && !state.settingsUnreadable && targets.size <= 100)
+    val selfCheck = mode == RouteTestMode.SELF_CHECK
     // Automatic requests use fixed samples only, regardless of what is still in the manual form.
     val manualApp = selectedApp?.takeUnless { selfCheck || it.isBlank() }
     val inputs = when {
@@ -63,8 +64,9 @@ internal suspend fun MainViewModel.testRoutes(
     val hosts = (inputs + samples.map { it.host }).mapNotNull(RoutingDiagnostics::normalizeHost)
         .filter(String::isNotEmpty).distinct()
     val (ipInputs, domains) = hosts.partition(FakeIpRangeGuard::isIpLiteral)
+    val answers = routeDnsAnswers(mode, domains)
     // All live samples are domain names. Validate GeoIP ranges offline with a documentation address.
-    val ips = if (selfCheck) listOf("192.0.2.1") else ipInputs
+    val ips = if (selfCheck) listOf("192.0.2.1") else (ipInputs + answers.values.flatten()).distinct()
     val files = app.filesDir
     val generation = ServiceState.appliedGeneration.value
     val appliedHash = ServiceState.appliedConfigHash.value
@@ -79,7 +81,12 @@ internal suspend fun MainViewModel.testRoutes(
         cached += tag
         if (System.currentTimeMillis() - snapshot.lastModifiedMs > 7L * 86_400_000) oldSrs += tag
         val values = if (tag.startsWith("geoip-")) ips else domains
-        if (values.isNotEmpty()) srs[tag] = RoutingSrs.match(snapshot.bytes, values)
+        if (values.isNotEmpty()) srs[tag] = buildMap {
+            for (batch in values.chunked(512)) {
+                currentCoroutineContext().ensureActive()
+                putAll(RoutingSrs.match(snapshot.bytes, batch))
+            }
+        }
     }
     val dat = mutableMapOf<String, Map<String, Boolean?>>()
     val datTags = needed.mapTo(mutableSetOf()) { it.lowercase() }
@@ -89,7 +96,12 @@ internal suspend fun MainViewModel.testRoutes(
         else try {
             val available = availableGeoTags(files)
             dat.putAll(RoutingDat.match(File(files, GeoDataProvisioner.GEOSITE_FILE), false, datTags, domains))
-            dat.putAll(RoutingDat.match(File(files, GeoDataProvisioner.GEOIP_FILE), true, datTags, ips))
+            val geoIp = File(files, GeoDataProvisioner.GEOIP_FILE)
+            for (batch in ips.chunked(512)) {
+                for ((tag, matches) in RoutingDat.match(geoIp, true, datTags, batch)) {
+                    dat[tag] = dat[tag].orEmpty() + matches
+                }
+            }
             RoutingAssets(available, cached, status)
         } catch (_: Exception) {
             dat.clear()
@@ -131,10 +143,11 @@ internal suspend fun MainViewModel.testRoutes(
     if (!selfCheck) {
         val manual = inputs.map { input ->
             currentCoroutineContext().ensureActive()
-            val matches = diagnostic.simulate(input, manualApp)
+            val resolved = answers[RoutingDiagnostics.normalizeHost(input)]
+            val matches = diagnostic.simulate(input, manualApp, resolvedIps = resolved.orEmpty())
             val results = if (diagnostic === ownerExcluded) matches else matches.filter { it.engine == KernelEngine.SING_BOX } +
-                ownerExcluded.simulate(input, manualApp).filter { it.engine != KernelEngine.SING_BOX }
-            RouteSimulation(input, results)
+                ownerExcluded.simulate(input, manualApp, resolvedIps = resolved.orEmpty()).filter { it.engine != KernelEngine.SING_BOX }
+            RouteSimulation(input, results, resolved?.size)
         }
         return@withContext RouteReport(engine, simulations = manual)
     }

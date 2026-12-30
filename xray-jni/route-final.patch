@@ -1,0 +1,14 @@
+diff --git a/app/router/router.go b/app/router/router.go
+--- a/app/router/router.go
++++ b/app/router/router.go
+@@ -221,0 +222 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
++	tryIP := r.domainStrategy == Config_IpIfNonMatch && !skipDNSResolve && ctx.GetTargetDomain() != ""
+@@ -223,0 +225,5 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
++			// The app's explicit catch-all must not preempt the DNS pass.
++			// Keep it in that pass, including on DNS failure, to preserve the configured final.
++			if tryIP && rule.RuleTag == "yuy-final-after-ip" {
++				break
++			}
+@@ -228 +234 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
+-	if r.domainStrategy != Config_IpIfNonMatch || len(ctx.GetTargetDomain()) == 0 || skipDNSResolve {
++	if !tryIP {
