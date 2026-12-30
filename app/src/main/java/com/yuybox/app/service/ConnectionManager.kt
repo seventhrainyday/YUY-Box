@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.util.ConfigFingerprint
 import com.yuybox.app.system.ProcessRestart
 import com.yuybox.app.system.GuardRestorePolicy
 import com.yuybox.app.engine.EngineRegistry
@@ -336,6 +337,8 @@ object ConnectionManager {
                     selected != null -> selected.name
                     else -> result.finalTag
                 }
+                PersistentLog.append("INFO", "[route-fingerprint] generated engine=${engine.wire} " +
+                    "config=${ConfigFingerprint.id(result.content)} ${ConfigFingerprint.inputs(request)}")
                 BuildOutcome.Success(
                     configJson = result.content,
                     warnings = result.warnings + autoIpv6Warnings + subscriptionWarnings + ruleSkipWarnings,

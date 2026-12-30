@@ -1,12 +1,12 @@
 package com.yuybox.app.ui.state
 
 import com.yuybox.app.YuyBoxApp
-import com.yuybox.app.engine.TunFingerprint
 import com.yuybox.app.service.ActiveMeta
 import com.yuybox.app.service.ActiveSessionStore
 import com.yuybox.app.service.AppRouteHost
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.ServiceState
 import com.yuybox.app.service.YuyVpnService
 import com.yuybox.app.system.GeoDataProxyRoute
@@ -21,10 +21,7 @@ import com.yuybox.app.test.RouteProbeExpected
 import com.yuybox.app.test.RouteProbeLevel
 import com.yuybox.app.test.RouteProbes
 import com.yuybox.app.util.ConfigDataFingerprint
-import com.yuybox.app.util.ConfigHash
 import com.yuybox.core.config.ConfigRequest
-import com.yuybox.core.config.EngineConfigResult
-import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.FakeIpRangeGuard
 import com.yuybox.core.config.RoutingDiagnostics
 import com.yuybox.core.config.RoutingGeoMatcher
@@ -184,11 +181,18 @@ internal suspend fun MainViewModel.testRoutes(
         "配置可生成，未发现重复或完全遮蔽的规则", RouteFix.RULES)
     currentCoroutineContext().ensureActive()
     // Recreate the service fingerprint without publishing, downloading or initializing a native engine.
-    val expectedHash = fingerprint?.takeIf {
-        it == ConfigDataFingerprint.of(files) && checks.none { check ->
-            check.level == RouteProbeLevel.FAILED && (check.fix == dataFix || check.kind == CheckKind.APP)
-        }
-    }?.let { routeConfigHash(if (useSrs) request else nativeRequest, engine, it) }
+    val probeRequest = if (useSrs) request else nativeRequest
+    val blocked = when {
+        fingerprint != ConfigDataFingerprint.of(files) -> FingerprintBlock.DATA_CHANGED
+        checks.any { it.level == RouteProbeLevel.FAILED && it.fix == dataFix } -> FingerprintBlock.DATA_INVALID
+        checks.any { it.level == RouteProbeLevel.FAILED && it.kind == CheckKind.APP } -> FingerprintBlock.APP_BINDING
+        else -> null
+    }
+    val identity = RouteConfigIdentity.generate(probeRequest, engine, checkNotNull(fingerprint), blocked)
+    val expectedHash = identity.hash
+    val level = if (expectedHash == appliedHash) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN
+    ServiceState.appendLogs(listOf(LogLine(System.currentTimeMillis(), level, ServiceState.levelName(level),
+        identity.log(probeRequest, engine, appliedHash, generation))), force = true)
     val predicted = samples.associate { sample ->
         sample.host to current.simulateProbe(sample.host).first { it.engine == engine }
     }
@@ -224,13 +228,6 @@ internal suspend fun MainViewModel.testRoutes(
     ensureCurrent()
     check(fingerprint == ConfigDataFingerprint.of(files)) { "规则集已更改，请重新自检" }
     RouteReport(engine, checks.sortedByDescending { it.level.ordinal })
-}
-
-internal fun routeConfigHash(request: ConfigRequest, engine: KernelEngine, dataFingerprint: String): String? {
-    if (request.rules.any { it.unreadable }) return null
-    val config = EngineConfigs.generate(request, engine) as? EngineConfigResult.Success ?: return null
-    val settings = request.settings.resolvedIpv6(request.platform.ipv6Available)
-    return ConfigHash.of(engine, config.format, config.content, TunFingerprint.of(engine, settings), dataFingerprint)
 }
 
 /** Only compare a disconnected session with a complete publication, never a partly written marker. */
