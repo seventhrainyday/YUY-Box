@@ -49,6 +49,18 @@ class RoutingPresentationTest {
     }
 
     @Test
+    fun preflightValidatesOnIoAndCannotSaveACancelledCheck() {
+        val path = "src/main/java/com/yuybox/app/ui/screens/RoutingScreen.kt"
+        val source = listOf(File(path), File("app/$path"), File("YUY-Box/app/$path")).first { it.isFile }.readText()
+        val check = source.substringAfter("checking?.let { candidate ->").substringBefore("preflight?.let { result ->")
+        assertTrue(check.contains("withContext(Dispatchers.IO) { onPreflight(candidate) }"))
+        assertTrue(check.contains("onDismissRequest = { checking = null }"))
+        val guard = check.indexOf("if (checking !== candidate) return@LaunchedEffect")
+        assertTrue(guard >= 0 && check.indexOf("onSave(candidate)") > guard)
+        assertTrue(check.contains("current.locked || current.settingsUnreadable || result == null -> error"))
+    }
+
+    @Test
     fun ipv6RowNavigatesToTheSingleEditorAndDragHandleIsOutsideEditRegion() {
         val path = "src/main/java/com/yuybox/app/ui/screens/RoutingScreen.kt"
         val source = listOf(File(path), File("app/$path"), File("YUY-Box/app/$path")).first { it.isFile }.readText()

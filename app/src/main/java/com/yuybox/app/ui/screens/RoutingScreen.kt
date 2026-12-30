@@ -55,6 +55,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,6 +98,9 @@ import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleValues
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 private fun ruleTypeLabel(type: RuleType): String = when (type) {
@@ -811,6 +815,8 @@ private fun RuleEditorDialog(
     var appPickerOpen by remember(editorKey) { mutableStateOf(false) }
     var preflight by remember(editorKey) { mutableStateOf<RulePreflightResult?>(null) }
     var pendingSave by remember(editorKey) { mutableStateOf<RouteRule?>(null) }
+    var checking by remember(editorKey) { mutableStateOf<RouteRule?>(null) }
+    val latestUi by rememberUpdatedState(ui)
     // 当前内核（与连接时同一 EngineSelection 口径），用于标注/置灰不支持项与三核兼容徽标。
     val currentEngine = EngineSelection.resolve(
         ConfigRequest(
@@ -1006,15 +1012,16 @@ private fun RuleEditorDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
+            TextButton(enabled = checking == null, onClick = {
                 // 保存前规范化（去重、域名小写、去首尾点；DOMAIN_REGEX 按行保留逗号），并跑 EngineValidator 单规则预检。
+                if (checking != null) return@TextButton
                 val normalized = RuleValues.normalize(type, value)
                 if (normalized.isBlank()) {
                     error = valueRequiredMsg
                     return@TextButton
                 }
                 error = null
-                val candidate = (initial ?: RouteRule(id = "", type = type, value = normalized)).copy(
+                checking = (initial ?: RouteRule(id = "", type = type, value = normalized)).copy(
                     type = type,
                     value = normalized,
                     name = name.trim(),
@@ -1022,17 +1029,42 @@ private fun RuleEditorDialog(
                     invert = invert,
                     enabled = enabled,
                 )
-                val result = onPreflight(candidate)
-                if (result.messages.isEmpty()) {
-                    onSave(candidate)
-                } else {
-                    pendingSave = candidate
-                    preflight = result
-                }
             }) { Text(tr("保存", "Save")) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
     )
+    // Reading installed rule sets can hash and validate files. Keep the editor modal until it finishes.
+    checking?.let { candidate ->
+        val failed = tr("预检失败，未保存，请重试", "Preflight failed. Nothing was saved. Please retry.")
+        val stale = tr("配置已变化，请重新预检", "Configuration changed. Run preflight again.")
+        LaunchedEffect(candidate) {
+            val result = try {
+                withContext(Dispatchers.IO) { onPreflight(candidate) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (checking !== candidate) return@LaunchedEffect
+            checking = null
+            val current = latestUi
+            when {
+                current.locked || current.settingsUnreadable || result == null -> error = failed
+                ui.settings != current.settings || ui.rules != current.rules || ui.groups != current.groups ||
+                    ui.profiles != current.profiles || ui.geodataRevision != current.geodataRevision -> error = stale
+                result.messages.isEmpty() -> onSave(candidate)
+                else -> {
+                    pendingSave = candidate
+                    preflight = result
+                }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { checking = null },
+            title = { Text(tr("正在预检规则…", "Checking rule…")) },
+            confirmButton = { TextButton(onClick = { checking = null }) { Text(tr("取消", "Cancel")) } },
+        )
+    }
     // 保存前预检弹窗：error 阻断保存（不再「保存成功 reload 才爆」），warning 允许确认后保存。
     preflight?.let { result ->
         val preflightErrors = EngineCapabilities.errorsOf(result.messages)

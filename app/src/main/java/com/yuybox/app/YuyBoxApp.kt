@@ -140,10 +140,10 @@ class YuyBoxApp : Application() {
         ruleSetUpdater = RuleSetUpdater(filesDir, transferFor = { mode ->
             GeoDataTransfer(
                 mode = mode,
-                system = { OkHttpGeoDataTransport(SubscriptionHttpClients.system()) },
-                direct = { OkHttpGeoDataTransport(SubscriptionHttpClients.direct(this)) },
+                system = { RuleSetUpdater.transport(SubscriptionHttpClients.system()) },
+                direct = { RuleSetUpdater.transport(SubscriptionHttpClients.direct(this)) },
                 proxyRoute = ServiceState::geoProxyRoute,
-                proxyTransportFactory = { OkHttpGeoDataTransport(SubscriptionHttpClients.viaProxy(it)) },
+                proxyTransportFactory = { RuleSetUpdater.transport(SubscriptionHttpClients.viaProxy(it)) },
             )
         }, log = { level, message -> PersistentLog.append(level, message) })
         geoDataUpdater = GeoDataUpdater(
