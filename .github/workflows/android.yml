@@ -32,6 +32,10 @@ jobs:
         run: echo '7a9ce74cff467ca1bf60a4fcd9f05185acceda4d0f382434d393e17864262c5d  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check --strict
       - name: Evidence redaction check
         run: bash scripts/check-evidence-redaction.sh
+      - name: Test CI evidence counting
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Test redaction scanner against disguised logs
+        run: bash scripts/test-evidence-redaction.sh
       - name: Assert pinned kernel versions independently of AAR cache
         run: bash scripts/assert-kernel-versions.sh
 
@@ -130,6 +134,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Run instrumented ICU/startup smoke tests on Android emulator
+        id: emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 34
@@ -138,6 +143,20 @@ jobs:
           target: google_apis
           disable-animations: true
           script: ./gradlew --no-daemon :app:connectedDebugAndroidTest
+
+      - name: Count instrumented test results for this commit
+        if: always() && steps.emulator.outcome != 'skipped'
+        run: python3 scripts/summarize-test-results.py --commit "$GITHUB_SHA" --output instrumented-results.json app/build/outputs/androidTest-results/connected
+
+      - name: Upload instrumented evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: instrumented-evidence-${{ github.sha }}
+          path: |
+            instrumented-results.json
+            app/build/outputs/androidTest-results/connected/
+          if-no-files-found: error
 
   build:
     # 所有触发（含 fix/* push）都跑单测 + lint；APK 打包/断言/上传与 tag 发布由下方各步的 if 限定，
@@ -244,7 +263,25 @@ jobs:
         run: echo "sdk.dir=${ANDROID_HOME}" > local.properties
 
       - name: Unit tests (core-model, core-link, core-config, core-backup, app)
+        id: unit
         run: ./gradlew --no-daemon :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
+
+      - name: Count unit test results for this commit
+        if: always() && steps.unit.outcome != 'skipped'
+        run: >-
+          python3 scripts/summarize-test-results.py --commit "$GITHUB_SHA" --output unit-results.json
+          core-model/build/test-results/test core-link/build/test-results/test
+          core-config/build/test-results/test core-backup/build/test-results/test app/build/test-results/testDebugUnitTest
+
+      - name: Upload unit test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unit-evidence-${{ github.sha }}
+          path: |
+            unit-results.json
+            **/build/test-results/
+          if-no-files-found: error
 
       - name: Lint (Debug and Release)
         run: ./gradlew --no-daemon :app:lintDebug :app:lintRelease
