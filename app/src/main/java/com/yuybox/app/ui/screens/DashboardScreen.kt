@@ -185,6 +185,7 @@ private fun StatusHeroCard(
         }
     }
     val scheme = MaterialTheme.colorScheme
+    val dark = LocalGlass.current.dark
     val duration = dashboardUptime(connected, ui.startedAt, now)
     val currentName = when {
         connected -> ui.connectedProfileName.ifBlank { "—" }
@@ -194,7 +195,7 @@ private fun StatusHeroCard(
     YuyCard(Modifier.fillMaxWidth(), contentPadding=PaddingValues(14.dp), tone=GlassCardTone.FEATURE) {
         Row(verticalAlignment=Alignment.CenterVertically) {
             Box(Modifier.size(28.dp), contentAlignment=Alignment.Center) {
-                val dot = if(connected) Color(0xFF58E7F4) else scheme.outline
+                val dot = if(connected) { if(dark) Color(0xFF58E7F4) else com.yuybox.app.ui.theme.connectionDotColor(false,false) } else scheme.outline
                 Canvas(Modifier.size(28.dp)) {
                     drawCircle(Brush.radialGradient(listOf(dot.copy(alpha=.65f),Color.Transparent)))
                     drawCircle(dot, radius=4.dp.toPx())
@@ -223,8 +224,11 @@ private fun StatusHeroCard(
                 }
             }
             Column(horizontalAlignment=Alignment.End) {
-                val ms=selected?.takeIf { !connected || it.name==ui.connectedProfileName }?.id?.let { ui.latencies[it]?.let { record -> record.urlMs ?: record.tcpMs } }
-                LatencyBadge(ms)
+                val ms=selected?.takeIf { !connected || (it.name==ui.connectedProfileName && ui.pendingRestartNotice==null) }?.id?.let { nodeMeasuredLatency(ui,it) }
+                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                    LatencyBadge(ms)
+                    NodeSignalBars(ms)
+                }
                 Spacer(Modifier.height(4.dp))
                 Text("›", color=scheme.primary, fontSize=20.sp)
             }
