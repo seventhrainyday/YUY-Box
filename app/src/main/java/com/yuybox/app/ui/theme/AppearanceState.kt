@@ -244,22 +244,19 @@ internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composabl
     )
     val density = LocalDensity.current.density
     val backdropBlur = if (photo == null) 0 else options.photoBlur
-    val backdrop = rememberBlurredScene(scene, density, backdropBlur)
+    // Dimming, scrims and screen position only affect composition. Dragging a slider must not
+    // discard the current photo or start another pair of blurs for each tint change.
+    val source = scene.sampleSource()
+    val backdrop = rememberBlurredScene(source, density, backdropBlur)
     // An extra local blur must never reveal a sharper copy than the intentionally blurred photo.
     val frost = if (options.cardBlur == 0) 0 else backdropBlur + options.cardBlur
-    val sample = rememberBlurredScene(scene, density, frost)
+    val sample = rememberBlurredScene(source, density, frost)
     val typography = MaterialTheme.typography
     val photoType = remember(typography, glass.dark, density, glass.clear, photo != null) {
         if (glass.clear && photo != null) typography.withPhotoHalo(glass.photoInkHalo(), density) else typography
     }
     Box(Modifier.fillMaxSize().onGloballyPositioned { dimensions = it.size; origin = it.positionInRoot() }) {
-        Canvas(Modifier.matchParentSize()) {
-            when {
-                backdropBlur == 0 -> paintWallpaper(scene)
-                backdrop != null -> drawImage(backdrop, dstSize = scene.size)
-                else -> paintWallpaper(scene.copy(photo = null))
-            }
-        }
+        Canvas(Modifier.matchParentSize()) { paintWallpaper(scene, backdrop) }
         CompositionLocalProvider(LocalWallpaper provides scene, LocalFrostedSample provides sample) {
             MaterialTheme(typography = photoType) { content(photo != null) }
         }
@@ -269,7 +266,7 @@ internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composabl
 @Composable
 private fun rememberBlurredScene(scene: WallpaperScene, density: Float, blur: Int): ImageBitmap? {
     if (blur == 0) return null
-    // Never reuse a sample from a different image, color scheme or display size.
+    // Keep the last radius until its replacement is ready, but never show a different photo.
     return key(scene, density) {
         produceState<ImageBitmap?>(null, blur) { value = frostedSample(scene, density, blur) }.value
     }

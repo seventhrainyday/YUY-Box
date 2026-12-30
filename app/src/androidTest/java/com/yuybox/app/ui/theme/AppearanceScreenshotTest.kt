@@ -1,6 +1,7 @@
 package com.yuybox.app.ui.theme
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,14 +10,19 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -25,6 +31,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import com.yuybox.app.ui.components.BannerTone
@@ -47,6 +54,43 @@ import java.io.File
 @OptIn(ExperimentalTestApi::class)
 class AppearanceScreenshotTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun transparentPhotoProtectsTheCardButKeepsSurroundingPixelsUntinted() {
+        val dark = mutableStateOf(false)
+        val palette = AppearancePalette.TRANSPARENT
+        fun photo(color: Int) = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(color)
+        }.asImageBitmap()
+        val black = photo(android.graphics.Color.BLACK)
+        val white = photo(android.graphics.Color.WHITE)
+        compose.setContent {
+            val mode = if (dark.value) ThemeMode.DARK else ThemeMode.LIGHT
+            YuyBoxTheme(AppSettings(themeMode = mode), palette, MIN_CLEAR_OPACITY) {
+                val scene = WallpaperScene(listOf(Color.Blue, Color.Blue), dark.value, plain = true,
+                    photo = if (dark.value) white else black)
+                CompositionLocalProvider(LocalWallpaper provides scene) {
+                    Box(Modifier.size(180.dp).testTag("transparent-photo"),
+                        contentAlignment = Alignment.Center) {
+                        Canvas(Modifier.matchParentSize()) {
+                            paintWallpaper(scene.copy(size = IntSize(size.width.toInt(), size.height.toInt())))
+                        }
+                        YuyCard(Modifier.size(72.dp), tone = GlassCardTone.HERO) {}
+                    }
+                }
+            }
+        }
+        for (night in listOf(false, true)) {
+            compose.runOnIdle { dark.value = night }
+            val screen = compose.onNodeWithTag("transparent-photo").captureToImage().asAndroidBitmap()
+            val card = Color(screen.getPixel(screen.width / 2, screen.height / 2))
+            val scheme = presetColorScheme(palette, night)
+            for (ink in listOf(scheme.onSurface, scheme.onSurfaceVariant, scheme.primary)) {
+                assertTrue("dark=$night ink=$ink actual background=$card", contrastRatio(ink, card) >= 4.5f)
+            }
+            assertEquals(if (night) Color.White else Color.Black, Color(screen.getPixel(4, 4)))
+        }
+    }
 
     @Test
     fun captureSixPresetsInLightAndDarkAndPreserveCardAction() {

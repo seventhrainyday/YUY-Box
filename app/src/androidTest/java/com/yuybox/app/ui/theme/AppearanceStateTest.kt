@@ -2,9 +2,11 @@ package com.yuybox.app.ui.theme
 
 import android.content.Context
 import android.graphics.Bitmap
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
@@ -14,6 +16,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -117,5 +120,36 @@ class AppearanceStateTest {
         assertEquals(android.graphics.Color.BLACK, sharp.getPixel(31, 1))
         assertEquals(android.graphics.Color.WHITE, sharp.getPixel(32, 1))
         assertTrue((render(scene.copy(dim = 50)).getPixel(32, 1) and 255) in 126..129)
+    }
+
+    @Test fun pendingBlurAndLiveDimmingKeepPhotoAndUseEachTintExactlyOnce() = runBlocking {
+        val photo = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        photo.eraseColor(android.graphics.Color.RED)
+        val scene = WallpaperScene(listOf(Color.Blue, Color.Blue), dark = false, plain = true,
+            photo = photo.asImageBitmap(), size = IntSize(64, 64))
+        val source = scene.sampleSource()
+        val sample = requireNotNull(frostedSample(source, 1f, 9))
+        assertEquals(source, scene.copy(dark = true, accent = Color.Magenta).sampleSource())
+        fun center(frame: WallpaperScene, blurred: ImageBitmap?): Int {
+            val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, Canvas(bitmap.asImageBitmap()), Size(64f, 64f)) {
+                paintWallpaper(frame, blurred)
+            }
+            return bitmap.getPixel(32, 32)
+        }
+        // While waiting for the first nonzero radius, do not substitute the blue gradient.
+        assertEquals(android.graphics.Color.RED, center(scene, null))
+        for (dim in listOf(0, 24, 76, 100, 50)) {
+            val frame = scene.copy(dim = dim, origin = Offset(1f, 2f), scrim = Color.Blue.copy(alpha = .5f))
+            assertEquals(source, frame.sampleSource())
+            val pixel = center(frame, sample)
+            assertEquals(center(frame, null), pixel)
+            assertEquals((100 - dim) * 1.275f, android.graphics.Color.red(pixel).toFloat(), 2f)
+            assertTrue(android.graphics.Color.blue(pixel) in 126..129)
+        }
+        assertNotEquals(source, scene.copy(size = IntSize(65, 64)).sampleSource())
+        assertNotEquals(source, scene.copy(photo = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).asImageBitmap()).sampleSource())
+        assertNotEquals(source, scene.copy(photo = null).sampleSource())
+        assertEquals(android.graphics.Color.BLUE, center(scene.copy(photo = null), null))
     }
 }

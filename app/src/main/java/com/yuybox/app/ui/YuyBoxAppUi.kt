@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.windowInsetsPadding
 import com.yuybox.app.ui.theme.FrostedGlass
-import com.yuybox.app.ui.theme.LocalWallpaper
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -845,15 +844,12 @@ private fun FloatingNavigation(current: AppScreen, onOpen: (AppScreen) -> Unit) 
         Triple(AppScreen.ROUTING, tr("规则", "Rules"), YuyIcons.Tune),
         Triple(AppScreen.SETTINGS, tr("我的", "Mine"), YuyIcons.Person),
     )
-    // Keep icon contrast local to the capsule. The transparent wallpaper stays untouched.
-    val photoBacking = if (glass.clear && LocalWallpaper.current?.photo != null) glass.chrome(scheme)
-        else Color.Transparent
     val shape = MaterialTheme.shapes.extraLarge
     val highlight = Brush.linearGradient(listOf(scheme.primaryContainer, scheme.surfaceContainerHigh))
     val glowColor = glass.accent2(scheme).copy(alpha = .28f)
-    FrostedGlass(Modifier.fillMaxWidth().testTag("navigation-capsule"), CircleShape) {
+    FrostedGlass(Modifier.fillMaxWidth().testTag("navigation-capsule"), CircleShape, minimumPhotoOpacity = .82f) {
         Row(
-            Modifier.fillMaxWidth().background(photoBacking).selectableGroup().padding(5.dp),
+            Modifier.fillMaxWidth().selectableGroup().padding(5.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             tabs.forEach { (screen, label, icon) ->

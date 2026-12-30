@@ -10,8 +10,7 @@ class AppearanceContrastTest {
     @Test
     fun `scrim presets keep text and indicators legible at both opacity limits over photos`() {
         assertEquals(6, AppearancePalette.entries.map { it.wire }.toSet().size)
-        // The transparent preset uses a local ink halo, verified separately. It intentionally
-        // has no global scrim to place between the photo and the user.
+        // The transparent preset applies its tint inside the card, verified separately.
         for (palette in AppearancePalette.entries - AppearancePalette.TRANSPARENT) {
             assertEquals(palette, AppearancePalette.fromWire(palette.wire))
             for (dark in listOf(false, true)) {
@@ -55,6 +54,36 @@ class AppearanceContrastTest {
                             aa("$at status dot", dot, dot.copy(alpha = 0.16f).compositeOver(chrome), minimum = 3f)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun clearCardsProtectInkOverOppositePhotosEvenAtMinimumFill() {
+        val preset = AppearancePalette.TRANSPARENT
+        for (dark in listOf(false, true)) {
+            val source = if (dark) Color.White else Color.Black
+            val base = presetColorScheme(preset, dark)
+            for (custom in listOf(null, Color.Black, Color.White, Color.Gray, Color.Green, Color.Blue)) {
+                val pair = custom?.let(::customAccents)
+                val colors = base.withAccents(preset, dark, pair)
+                for (opacity in listOf(MIN_CLEAR_OPACITY, 16, MAX_GLASS_OPACITY)) {
+                    val glass = GlassTokens(opacity, dark, preset, accents = pair)
+                    assertEquals(Color.Transparent, glass.photoScrim(colors))
+                    assertEquals(Color.Transparent, glass.photoBacking(false))
+                    assertEquals(Color.Transparent, glass.copy(palette = AppearancePalette.LIQUID_GLASS).photoBacking(true))
+                    assertEquals(.94f, glass.photoBacking(true, .94f).alpha, 1f / 255f)
+                    // At both adverse extremes Darken/Lighten pick the backing color. Include
+                    // the fill and the brightest possible highlight in the physical draw order.
+                    val backing = glass.photoBacking(true).compositeOver(source)
+                    val fill = glass.card(colors, selected = false).compositeOver(backing)
+                    val card = if (dark) Color.White.copy(alpha = .04f).compositeOver(fill) else fill
+                    val at = "transparent dark=$dark custom=$custom opacity=$opacity"
+                    for (ink in listOf(colors.onSurface, colors.onSurfaceVariant, colors.primary, colors.tertiary, colors.error)) {
+                        aa("$at text $ink", ink, card)
+                    }
+                    aa("$at selected outline", glass.outline(colors, true), card, minimum = 3f)
                 }
             }
         }

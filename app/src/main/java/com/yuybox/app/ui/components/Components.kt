@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yuybox.app.ui.theme.FrostedGlass
 import com.yuybox.app.ui.theme.LocalGlass
+import com.yuybox.app.ui.theme.LocalWallpaper
 import com.yuybox.app.ui.theme.latencyColor
 
 /** Shape-only chrome: calling it never introduces another clickable or changes its child semantics. */
@@ -66,7 +67,7 @@ internal fun GlassCapsule(
     shape: Shape = CircleShape,
     content: @Composable () -> Unit,
 ) {
-    FrostedGlass(modifier, shape) { content() }
+    FrostedGlass(modifier, shape, minimumPhotoOpacity = minimumOpacity) { content() }
 }
 
 enum class GlassCardTone { STANDARD, FEATURE, PROFILE, RULE, HERO }
@@ -82,7 +83,8 @@ fun YuyCard(
 ) {
     val action = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
     FrostedGlass(modifier.then(action), MaterialTheme.shapes.extraLarge, selected) {
-        if (tone == GlassCardTone.HERO) {
+        // On a photo, keep the glass rim but don't paint a bright crest over the protected text.
+        if (tone == GlassCardTone.HERO && !(LocalGlass.current.clear && LocalWallpaper.current?.photo != null)) {
             val glass = LocalGlass.current
             val scheme = MaterialTheme.colorScheme
             val primary = glass.accent(scheme)

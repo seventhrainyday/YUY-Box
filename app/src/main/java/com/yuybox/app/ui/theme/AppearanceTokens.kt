@@ -85,11 +85,28 @@ internal data class GlassTokens(
 
     fun photoScrim(scheme: ColorScheme) = if (clear) Color.Transparent else scheme.background.copy(alpha = BACKDROP_SCRIM_OPACITY)
 
+    /** Bound the extremes only inside a glass surface. Darken/Lighten leaves pixels already
+     * on the safe side of the tint alone. This also works with both blur controls at zero. */
+    fun photoBacking(hasPhoto: Boolean, minimum: Float = 0f): Color {
+        if (!clear || !hasPhoto) return Color.Transparent
+        return if (dark) Color(0xFF111111).copy(alpha = minimum.coerceIn(.85f, 1f))
+            else Color(0xFFE9E9E9).copy(alpha = minimum.coerceIn(.70f, 1f))
+    }
+
+    // Against pure white (dark theme) or black (light), the local blend equals source-over.
+    // In the dark theme the brightest glass highlight can further reduce ink contrast.
+    fun protectedPhotoLimit(): Color {
+        val backing = photoBacking(true).compositeOver(if (dark) Color.White else Color.Black)
+        return if (dark) Color.White.copy(alpha = .04f).compositeOver(backing) else backing
+    }
+
     fun photoInkHalo() = if (dark) Color.Black else Color.White
 
     // One border only, independent of slider and selected state thickness.
     fun outline(scheme: ColorScheme, selected: Boolean) = if (selected) {
-        contrastTint(accent(scheme), dark, listOf(scheme.surfaceContainerHigh), minimum = 3f)
+        val surfaces = if (clear) listOf(scheme.surfaceContainerHigh, protectedPhotoLimit())
+            else listOf(scheme.surfaceContainerHigh)
+        contrastTint(accent(scheme), dark, surfaces, minimum = 3f)
     } else {
         Color.White.copy(alpha = if (dark) 0.48f else 0.70f)
     }

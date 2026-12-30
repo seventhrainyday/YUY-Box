@@ -16,11 +16,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.IntOffset
@@ -35,23 +37,33 @@ internal data class WallpaperScene(
     val accent: Color = Color(0xFF36D9FF), val accent2: Color = Color(0xFF8A51F5),
     val dim: Int = 0,
 )
-internal val LocalWallpaper = staticCompositionLocalOf<WallpaperScene?> { null }
+internal val LocalWallpaper = compositionLocalOf<WallpaperScene?> { null }
+
+/** Only pixels that enter the blur belong in the cache key. Photo colors don't depend on the
+ * palette, and the image crop depends on the size, not the position of the viewport. */
+internal fun WallpaperScene.sampleSource() = if (photo == null) copy(origin = Offset.Zero)
+    else WallpaperScene(emptyList(), dark = false, plain = true, photo = photo, size = size)
 
 /** The backdrop and its frosted samples share exactly the same scene and root coordinates. */
-internal fun DrawScope.paintWallpaper(scene: WallpaperScene) {
+internal fun DrawScope.paintWallpaper(scene: WallpaperScene, sample: ImageBitmap? = null) {
     val w = scene.size.width.toFloat().coerceAtLeast(1f)
     val h = scene.size.height.toFloat().coerceAtLeast(1f)
     val bounds = Size(w, h)
-    // Imported photos are opaque JPEGs. Draw the full resolution source unless the user has
-    // explicitly requested a blurred background. The card sample is separate and clipped.
-    scene.photo?.let { bitmap ->
+    if (sample != null) {
+        drawImage(sample, dstSize = scene.size)
+    } else if (scene.photo != null) {
+        // Keep the same image visible while the first nonzero blur radius is being computed.
+        val bitmap = scene.photo
         val scale = maxOf(w / bitmap.width, h / bitmap.height)
         val target = IntSize((bitmap.width * scale).roundToInt(), (bitmap.height * scale).roundToInt())
         drawImage(bitmap, dstOffset = IntOffset(((w - target.width) / 2).roundToInt(), ((h - target.height) / 2).roundToInt()), dstSize = target)
+    }
+    if (scene.photo != null) {
         if (scene.dim > 0) drawRect(Color.Black.copy(alpha = scene.dim.coerceIn(0, 100) / 100f), size = bounds)
-        drawRect(scene.scrim, size = bounds)
+        if (scene.scrim.alpha > 0f) drawRect(scene.scrim, size = bounds)
         return
     }
+    if (sample != null) return
     drawRect(Brush.verticalGradient(scene.colors, endY = h), size = bounds)
     if (!scene.plain) {
         fun orb(x: Float, y: Float, r: Float, color: Color) {
@@ -110,13 +122,14 @@ internal suspend fun frostedSample(scene: WallpaperScene, density: Float, blurDp
     image
 }
 
-internal val LocalFrostedSample = staticCompositionLocalOf<ImageBitmap?> { null }
+internal val LocalFrostedSample = compositionLocalOf<ImageBitmap?> { null }
 
 @Composable
 internal fun FrostedGlass(
     modifier: Modifier = Modifier,
     shape: Shape = MaterialTheme.shapes.extraLarge,
     selected: Boolean = false,
+    minimumPhotoOpacity: Float = 0f,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val glass = LocalGlass.current
@@ -135,7 +148,7 @@ internal fun FrostedGlass(
         if (scene != null && sample != null) {
             Canvas(Modifier.matchParentSize()) {
                 val offset = scene.origin - position
-                drawImage(sample, dstOffset = IntOffset(offset.x.roundToInt(), offset.y.roundToInt()), dstSize = scene.size)
+                translate(offset.x, offset.y) { paintWallpaper(scene, sample) }
             }
         }
         val highlight = when {
@@ -143,7 +156,11 @@ internal fun FrostedGlass(
             glass.dark -> .045f
             else -> .19f
         }
-        Box(Modifier.matchParentSize().background(fill).background(Brush.linearGradient(listOf(
+        val backing = glass.photoBacking(scene?.photo != null, minimumPhotoOpacity)
+        val underlay = if (backing == Color.Transparent) Modifier else Modifier.drawBehind {
+            drawRect(backing, blendMode = if (glass.dark) BlendMode.Darken else BlendMode.Lighten)
+        }
+        Box(Modifier.matchParentSize().then(underlay).background(fill).background(Brush.linearGradient(listOf(
             Color.White.copy(alpha = highlight), Color.Transparent, Color.White.copy(alpha = .04f),
         ))))
         content()

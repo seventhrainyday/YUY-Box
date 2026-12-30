@@ -89,8 +89,8 @@ internal fun AppearanceControls(appearance: AppearanceState, hasPhoto: Boolean, 
             }
             AppearanceSlider(appearance, tr("背景暗化", "Background dimming"), options.dim, 100, "%") { copy(dim = it) }
             if (glass.clear) {
-                Text(tr("背景模糊设为 0 时原图清晰显示，卡片磨砂可独立调整。",
-                    "Set background blur to 0 for a sharp image. Card blur is independent."),
+                Text(tr("背景模糊设为 0 时原图清晰显示。卡片磨砂可独立调整，调到最透明时仍保留局部衬底，方便阅读。",
+                    "Set background blur to 0 for a sharp image. Card blur is independent. A local tint keeps text readable even at minimum opacity."),
                     style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
             }
         }

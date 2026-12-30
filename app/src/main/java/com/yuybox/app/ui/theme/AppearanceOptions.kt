@@ -46,7 +46,9 @@ internal fun contrastTint(color: Color, dark: Boolean, surfaces: List<Color>, mi
  * with the selected preset, including its dark variant. */
 internal fun ColorScheme.withAccents(palette: AppearancePalette, dark: Boolean, accents: AccentPair?): ColorScheme {
     if (accents == null) return this
-    val photo = background.copy(alpha = BACKDROP_SCRIM_OPACITY).compositeOver(if (dark) Color.White else Color.Black)
+    val photo = if (palette == AppearancePalette.TRANSPARENT) {
+        GlassTokens(MIN_CLEAR_OPACITY, dark, palette).protectedPhotoLimit()
+    } else background.copy(alpha = BACKDROP_SCRIM_OPACITY).compositeOver(if (dark) Color.White else Color.Black)
     val surfaces = appearanceBackdropColors(palette, this, dark) +
         listOf(background, surfaceContainerHigh, photo, onPrimary, onTertiary)
     val ink = contrastTint(accents.primary, dark, surfaces)
