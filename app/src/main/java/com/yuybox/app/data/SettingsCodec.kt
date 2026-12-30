@@ -3,6 +3,7 @@ package com.yuybox.app.data
 import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.AppSettings
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.jsonObject
 
 enum class SettingsIssue { STORAGE, MALFORMED_JSON, WEB_DAV_PASSWORD, LAN_PASSWORD }
 
@@ -44,7 +45,17 @@ internal class SettingsCodec(
     private fun decode(raw: String?): Decoded {
         if (raw == null) return Decoded(SettingsReadState(AppSettings()))
         val stored = try {
-            AppJson.decodeFromString(AppSettings.serializer(), raw)
+            val element = AppJson.parseToJsonElement(raw)
+            val decoded = AppJson.decodeFromJsonElement(AppSettings.serializer(), element)
+            // 旧版本 encodeDefaults=true，把默认开启和用户主动开启都写成 true，
+            // 无法可靠区分；首次升级关闭监听并保留可见提示，要求重新明确开启。
+            if ("localMixedConsentVersion" !in element.jsonObject || decoded.localMixedConsentVersion < 1) {
+                decoded.copy(
+                    localMixedEnabled = false,
+                    localMixedConsentVersion = 1,
+                    localMixedMigrationNotice = decoded.localMixedEnabled || decoded.localMixedMigrationNotice,
+                )
+            } else decoded
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             return Decoded(SettingsReadState(null, setOf(SettingsIssue.MALFORMED_JSON)))

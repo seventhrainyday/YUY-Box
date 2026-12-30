@@ -25,6 +25,18 @@ object SubscriptionUpdateNotificationPolicy {
 
     fun shouldNotify(settings: AppSettings): Boolean = settings.notificationEnabled
 
+    fun buildWarningNotice(subscriptionName: String, warning: String, path: UpdatePath, isChinese: Boolean = true): SubscriptionFailureNotice {
+        val name = LogRedactor.redact(subscriptionName).trim().ifBlank { if (isChinese) "订阅" else "Subscription" }
+        val detail = LogRedactor.redact(warning).trim()
+        return SubscriptionFailureNotice(
+            title = if (isChinese) "订阅更新需要注意：$name" else "Subscription update needs attention: $name",
+            contentText = detail.take(180),
+            bigText = detail + "\n" + if (isChinese) "更新路径：${SubscriptionUpdatePolicy.routeLabel(path, true)}" else "Update path: ${SubscriptionUpdatePolicy.routeLabel(path, false)}",
+            path = path,
+            targetScreen = TARGET_SCREEN,
+        )
+    }
+
     fun buildFailureNotice(
         subscriptionName: String,
         reason: String,

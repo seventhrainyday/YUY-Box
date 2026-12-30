@@ -176,7 +176,9 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
             ui.settingsUnreadable -> SettingsRecoveryScreen(ui, viewModel)
             !ui.settingsLoaded -> LoadingSplash()
             ui.locked -> LockScreen(ui, viewModel)
-            else -> SettingsRecoveryBanner(ui) {
+            else -> SettingsRecoveryBanner(ui, onAcknowledgeMixed = {
+                viewModel.updateSettings { it.copy(localMixedMigrationNotice = false) }
+            }) {
                 MainScaffold(
                     ui, viewModel, appearance,
                     onChoosePhoto = { wallpaperPicker.launch("image/*") },
@@ -240,8 +242,9 @@ private fun SettingsRecoveryScreen(ui: UiState, viewModel: MainViewModel) {
 }
 
 @Composable
-private fun SettingsRecoveryBanner(ui: UiState, content: @Composable () -> Unit) {
-    if (ui.settingsIssues.isEmpty()) {
+private fun SettingsRecoveryBanner(ui: UiState, onAcknowledgeMixed: () -> Unit, content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    if (ui.settingsIssues.isEmpty() && !ui.settings.localMixedMigrationNotice && ui.subscriptionAlertBanners.isEmpty()) {
         content()
         return
     }
@@ -255,7 +258,21 @@ private fun SettingsRecoveryBanner(ui: UiState, content: @Composable () -> Unit)
                 if (SettingsIssue.LAN_PASSWORD in ui.settingsIssues) {
                     Text(tr("局域网共享密码无法解密：请在设置中重新输入密码，或关闭共享。", "The LAN sharing password could not be decrypted. Re-enter it in Settings or turn off sharing."))
                 }
-                Text(tr("无法解密的密文未被自动覆盖。", "Unreadable password data was not automatically overwritten."))
+                if (ui.settingsIssues.isNotEmpty()) {
+                    Text(tr("无法解密的密文未被自动覆盖。", "Unreadable password data was not automatically overwritten."))
+                }
+                if (ui.settings.localMixedMigrationNotice) {
+                    Text(tr("升级安全提示：旧版本本地 SOCKS/HTTP 入站已关闭，避免绕过分应用限制。如需手动代理或局域网共享，请到「设置 → TUN 与入站」重新开启；端口和共享凭据均保留。", "Upgrade notice: the legacy local SOCKS/HTTP inbound was turned off to prevent bypassing per-app restrictions. To use manual proxy clients or LAN sharing, re-enable it in Settings → TUN & inbounds. Your port and sharing credentials are preserved."))
+                    TextButton(onClick = onAcknowledgeMixed) { Text(tr("知道了，保持关闭", "Understood, keep it off")) }
+                }
+                ui.subscriptionAlertBanners.values.forEach { message -> Text(message) }
+                if (ui.subscriptionAlertBanners.isNotEmpty()) {
+                    TextButton(onClick = {
+                        context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        })
+                    }) { Text(tr("打开系统通知设置", "Open notification settings")) }
+                }
             }
         }
     }

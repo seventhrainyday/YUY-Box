@@ -143,6 +143,7 @@ object ServiceState {
      * （主页应用内横幅）。null=无；由 YuyVpnService 在通知未能送达时写入，用户可关闭。
      */
     val healthAlertBanner = MutableStateFlow<String?>(null)
+    val subscriptionAlertBanners = MutableStateFlow<Map<String, String>>(emptyMap())
     /**
      * 1.0.16 第三轮：lanShare 开启但 /proc 不可读、只能回退 127.0.0.1 loopback connect 时，
      * 「通配监听未校验」不能只留在日志 WARN——主页应用内横幅必须明示。null=无提示。

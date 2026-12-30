@@ -76,6 +76,7 @@ object YuyNotifications {
         GUARD("连接状态已隐藏（解锁查看详情）", "Connection status hidden (unlock for details)"),
         HEALTH("连接提醒（解锁查看详情）", "Connection alert (unlock for details)"),
         SUBSCRIPTION_FAILURE("订阅更新失败（解锁查看详情）", "Subscription update failed (unlock for details)"),
+        SUBSCRIPTION_WARNING("订阅更新需要注意（解锁查看详情）", "Subscription update needs attention (unlock for details)"),
         SELECTION_CHANGED("当前节点状态有变（解锁查看详情）", "Selected profile status changed (unlock for details)"),
     }
 

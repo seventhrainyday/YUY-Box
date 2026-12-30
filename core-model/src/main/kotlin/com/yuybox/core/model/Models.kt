@@ -365,8 +365,10 @@ data class AppSettings(
     val tunMtu: Int = 9000,
     val ipv6Mode: Ipv6Mode = Ipv6Mode.ENABLED,
     val sniffEnabled: Boolean = true,
-    /** 回环 SOCKS/HTTP 入站默认关闭；已持久化的显式设置继续生效。 */
+    /** 回环 SOCKS/HTTP 入站默认关闭；旧版本的默认开启须重新确认。 */
     val localMixedEnabled: Boolean = false,
+    val localMixedConsentVersion: Int = 1,
+    val localMixedMigrationNotice: Boolean = false,
     val localSocksPort: Int = 2080,
     val lanShareEnabled: Boolean = false,
     val lanUsername: String = "",

@@ -369,9 +369,9 @@ internal fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 SwitchRow(
                     title = tr("本地 SOCKS/HTTP 混合入站", "Local SOCKS/HTTP mixed inbound"),
-                    subtitle = tr("监听本机或局域网，便于手动设置代理与测试", "Listen locally or on LAN for manual proxy clients"),
+                    subtitle = tr("默认关闭；开启后其他本机应用可经此入站绕过分应用 VPN 限制", "Off by default. Enabling lets other local apps bypass per-app VPN restrictions through this inbound."),
                     checked = ui.settings.localMixedEnabled,
-                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(localMixedEnabled = checked) } },
+                    onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(localMixedEnabled = checked, localMixedMigrationNotice = false) } },
                 )
                 LabeledField(portText, { portText = it.filter { ch -> ch.isDigit() }.take(5) }, tr("本地入站端口", "Local inbound port"), keyboardType = KeyboardType.Number)
                 Spacer(Modifier.height(4.dp))
@@ -453,7 +453,7 @@ internal fun SettingsScreen(
                 subError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 Spacer(Modifier.height(6.dp))
                 SwitchRow(
-                    title = tr("订阅更新经代理 (proxy，仍受本地规则/路由影响)", "Update subscriptions via proxy (proxy)"),
+                    title = tr("订阅更新经当前选中代理 (proxy)", "Update subscriptions via selected proxy"),
                     subtitle = tr(
                         "默认直连；开启后经当前代理的本地 SOCKS/HTTP 入站下载，需要已连接且本地入站开启。单个订阅可在编辑里覆盖。",
                         "Direct by default; when on, downloads go through the active proxy's local SOCKS/HTTP inbound (requires a connection and local inbound). Each subscription can override this.",
@@ -563,7 +563,7 @@ internal fun SettingsScreen(
                 )
                 if (ui.about?.fallbackCipher == true) {
                     Spacer(Modifier.height(6.dp))
-                    InfoBanner(tr("注意：本机 Keystore 不可用，已回退到应用私有目录内的随机密钥（安全性弱于 Keystore）。", "Note: Keystore is unavailable; an app-private fallback key is in use."), tone = BannerTone.WARN)
+                    InfoBanner(tr("注意：本机正在使用应用私有目录内的随机备用密钥（曾发生 Keystore 异常，安全性弱于 Keystore）；为保持旧数据可读，暂保留此密钥。", "Note: an app-private fallback key is in use after a Keystore outage. It is retained to keep existing data readable and offers weaker protection than Keystore."), tone = BannerTone.WARN)
                 }
             }
         }
@@ -613,7 +613,7 @@ internal fun SettingsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 SwitchRow(
-                    title = tr("geodata 更新经代理 (proxy，仍受本地规则/路由影响)", "Update geodata via proxy (proxy)"),
+                    title = tr("geodata 更新经当前选中代理 (proxy)", "Update geodata via selected proxy"),
                     subtitle = tr(
                         "默认直连；开启后主文件与 .sha256 边车都经当前代理的本地 SOCKS/HTTP 入站下载，需要已连接且本地入站开启；不可用时明确失败，不回退直连。",
                         "Direct by default; when on, both the .dat files and their .sha256 sidecars go through the active proxy's local SOCKS/HTTP inbound (requires a connection and local inbound); if unavailable it fails explicitly without falling back to direct.",

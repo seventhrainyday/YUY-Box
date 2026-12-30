@@ -5,14 +5,15 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import com.yuybox.app.MainActivity
 import com.yuybox.app.R
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.service.YuyNotifications
+import com.yuybox.app.service.ServiceState
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.UpdatePath
 import java.util.Locale
+import kotlinx.coroutines.flow.update
 
 /**
  * 订阅更新失败通知（手动与定时更新共用）：
@@ -31,19 +32,34 @@ object SubscriptionNotifier {
         reason: String,
         path: UpdatePath?,
     ) {
-        runCatching {
-            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
-                PersistentLog.append("INFO", "[SUB] failure notification skipped: notifications disabled")
-                return
+        val isChinese = Locale.getDefault().language.startsWith("zh")
+        val notice = SubscriptionUpdateNotificationPolicy.buildFailureNotice(subscriptionName, reason, path, isChinese)
+        notifyNotice(context, subscriptionId, notice, isChinese, YuyNotifications.PublicAlert.SUBSCRIPTION_FAILURE)
+    }
+
+    fun notifyWarning(context: Context, subscriptionId: String, subscriptionName: String, warning: String, path: UpdatePath) {
+        val isChinese = Locale.getDefault().language.startsWith("zh")
+        val notice = SubscriptionUpdateNotificationPolicy.buildWarningNotice(subscriptionName, warning, path, isChinese)
+        notifyNotice(context, subscriptionId, notice, isChinese, YuyNotifications.PublicAlert.SUBSCRIPTION_WARNING)
+    }
+
+    fun notifyReloadFailure(context: Context, reason: String) {
+        val chinese = Locale.getDefault().language.startsWith("zh")
+        val detail = LogRedactor.redact(reason)
+        notifyNotice(context, "background-reload", SubscriptionFailureNotice(
+            title = if (chinese) "后台更新尚未生效" else "Background update not applied",
+            contentText = detail.take(180), bigText = detail, path = null,
+            targetScreen = SubscriptionUpdateNotificationPolicy.TARGET_SCREEN,
+        ), chinese, YuyNotifications.PublicAlert.SUBSCRIPTION_FAILURE)
+    }
+
+    private fun notifyNotice(context: Context, subscriptionId: String, notice: SubscriptionFailureNotice, isChinese: Boolean, publicAlert: YuyNotifications.PublicAlert) {
+        delivery(context, subscriptionId) {
+            if (!YuyNotifications.notificationsEnabled(context)) {
+                PersistentLog.append("WARN", "[SUB] failure notification unavailable: permission or channel disabled; showing in-app banner")
+                return@delivery false
             }
-            val isChinese = Locale.getDefault().language.startsWith("zh")
-            val notice = SubscriptionUpdateNotificationPolicy.buildFailureNotice(
-                subscriptionName = subscriptionName,
-                reason = reason,
-                path = path,
-                isChinese = isChinese,
-            )
-            val notificationId = BASE_NOTIFICATION_ID + (subscriptionId.hashCode() and 0x0FFF)
+            val notificationId = BASE_NOTIFICATION_ID
             val contentIntent = PendingIntent.getActivity(
                 context,
                 notificationId,
@@ -62,16 +78,35 @@ object SubscriptionNotifier {
                 .setContentIntent(contentIntent)
                 .setCategory(NotificationCompat.CATEGORY_ERROR)
             val notification = YuyNotifications.protectAlert(
-                builder, context, YuyNotifications.CHANNEL_MISC, YuyNotifications.PublicAlert.SUBSCRIPTION_FAILURE, isChinese,
+                builder, context, YuyNotifications.CHANNEL_MISC, publicAlert, isChinese,
             ).build()
             val manager = context.getSystemService(NotificationManager::class.java)
-            manager.notify(notificationId, notification)
-        }.onFailure {
-            runCatching {
-                PersistentLog.append("WARN", "[SUB] failure notification error: ${it.javaClass.simpleName}")
-            }
-        }
+            manager.notify(SubscriptionAlertIdentity.failureTag(subscriptionId), notificationId, notification)
+            true
+        }.failure("${notice.title}：${notice.bigText}")
     }
+
+    private fun delivery(context: Context, subscriptionId: String, post: () -> Boolean = { false }): SubscriptionAlertDelivery =
+        SubscriptionAlertDelivery(
+            post = {
+                runCatching(post).onFailure {
+                    PersistentLog.append("WARN", "[SUB] failure notification error: ${it.javaClass.simpleName}; showing in-app banner")
+                }.getOrDefault(false)
+            },
+            cancel = {
+                runCatching {
+                    context.getSystemService(NotificationManager::class.java)
+                        .cancel(SubscriptionAlertIdentity.failureTag(subscriptionId), BASE_NOTIFICATION_ID)
+                }.onFailure { PersistentLog.append("WARN", "[SUB] cancel notification failed: ${it.javaClass.simpleName}") }
+            },
+            fallback = { message ->
+                ServiceState.subscriptionAlertBanners.update { current ->
+                    if (message == null) current - subscriptionId else current + (subscriptionId to message)
+                }
+            },
+        )
+
+    fun clearFailure(context: Context, subscriptionId: String) = delivery(context, subscriptionId).recovered()
 
     /** 定时 Worker 自身异常（不是单个订阅失败）时也明确通知，避免后台静默失败。 */
     fun notifyWorkerError(context: Context, reason: String) {
@@ -90,8 +125,9 @@ object SubscriptionNotifier {
      */
     fun notifySelectionFallback(context: Context, notice: BackgroundSelectionFallbackPolicy.Notice) {
         runCatching {
-            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            if (!YuyNotifications.notificationsEnabled(context)) {
                 PersistentLog.append("INFO", "[SUB] selection fallback notification skipped: notifications disabled")
+                ServiceState.subscriptionAlertBanners.update { it + (SubscriptionAlertIdentity.SELECTION_TAG to LogRedactor.redact("${notice.title}：${notice.bigText}")) }
                 return
             }
             val notificationId = BASE_NOTIFICATION_ID + 0x0F00
@@ -116,10 +152,12 @@ object SubscriptionNotifier {
                 builder, context, YuyNotifications.CHANNEL_MISC, YuyNotifications.PublicAlert.SELECTION_CHANGED,
             ).build()
             val manager = context.getSystemService(NotificationManager::class.java)
-            manager.notify(notificationId, notification)
+            manager.notify(SubscriptionAlertIdentity.SELECTION_TAG, notificationId, notification)
+            ServiceState.subscriptionAlertBanners.update { it - SubscriptionAlertIdentity.SELECTION_TAG }
         }.onFailure {
             runCatching {
                 PersistentLog.append("WARN", "[SUB] selection fallback notification error: ${it.javaClass.simpleName}")
+                ServiceState.subscriptionAlertBanners.update { current -> current + (SubscriptionAlertIdentity.SELECTION_TAG to LogRedactor.redact("${notice.title}：${notice.bigText}")) }
             }
         }
     }
