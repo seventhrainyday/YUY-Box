@@ -68,18 +68,19 @@ object ProcessRestart {
         generation: String? = null,
     ) {
         val normalizedTarget = targetEngine?.trim().orEmpty()
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        check(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AUTO_CONNECT, enabled)
             .putString(KEY_TARGET_ENGINE, normalizedTarget)
-            .commit()
+            .commit()) { "Cannot save restart preferences" }
         // :restart 跳板与本主进程的 SharedPreferences 缓存互相不可见，恢复参数必须走磁盘文件；
         // prefs 仅保留给新主进程的 MainActivity consumeAutoConnect 兜底使用。
         writeRestoreRequest(context, enabled, normalizedTarget, generation)
         if (enabled) {
             // 1.0.16 第十四轮：与 beginRestoreRound 同代次，再次进入同轮时只刷新未终局状态，
             // 不能把本轮已写出的 started/failed 终局重置回 requested。
-            writeRestoreStatus(context, RestoreHandoffPolicy.STATUS_REQUESTED, generation)
+            check(writeRestoreStatus(context, RestoreHandoffPolicy.STATUS_REQUESTED, generation) ==
+                RestoreStatusWriteOutcome.WRITTEN) { "Cannot save restore request status" }
         } else {
             // 1.0.16 第十四轮：未请求恢复/abort 是明确终局 failed（不能写成 started 假成功）；
             // 走原子读-判-写，已有终局（含 started）不覆盖。
@@ -166,12 +167,10 @@ object ProcessRestart {
      */
     fun beginRestoreRound(context: Context, generation: String) {
         val app = context.applicationContext ?: context
-        runCatching {
-            withRestoreStatusLock(app) {
-                writeTrampolineGenerationLocked(app, generation)
-                // 新一轮开始：上一轮终局属于旧代次，明确重置为 requested。
-                writeTextAtomically(app, RESTORE_STATUS_FILE, RestoreHandoffPolicy.STATUS_REQUESTED)
-            }
+        withRestoreStatusLock(app) {
+            writeTrampolineGenerationLocked(app, generation)
+            // 新一轮开始：上一轮终局属于旧代次，明确重置为 requested。
+            writeTextAtomically(app, RESTORE_STATUS_FILE, RestoreHandoffPolicy.STATUS_REQUESTED)
         }
     }
 
@@ -278,33 +277,22 @@ object ProcessRestart {
                 .readText().trim().toLongOrNull()
         }.getOrNull() ?: 0L
 
-    fun writeSessionGeneration(context: Context, generation: Long) {
-        if (generation <= 0L) return
+    fun writeSessionGeneration(context: Context, generation: Long): Boolean {
+        if (generation <= 0L) return false
         val app = context.applicationContext ?: context
-        writeTextAtomically(app, SESSION_GENERATION_FILE, generation.toString())
+        // A disk error must not interrupt onStartCommand(STOP)/onRevoke before actual cleanup.
+        return persistStopState({ writeTextAtomically(app, SESSION_GENERATION_FILE, generation.toString()) })
     }
 
-    /**
-     * 1.0.16 第十二轮：状态/restore-request 文件原子写使用唯一临时文件名（tmp + pid + 纳秒），
-     * 写完再 rename 覆盖，避免并发写共用同一个 .tmp 互相覆盖/读到半截内容。
-     */
+    private fun persistStopState(vararg operations: () -> Unit): Boolean =
+        RestoreStateFiles.persistAll(*operations, onFailure = { failure ->
+            PersistentLog.append("ERROR", "[ENGINE] stop state persistence failed: ${failure.javaClass.simpleName}; cleanup continues")
+        })
+
+    /** Unique sibling temporary + fsync + atomic replacement; callers must handle persistence failure. */
     private fun writeTextAtomically(context: Context, name: String, text: String) {
         val app = context.applicationContext ?: context
-        runCatching {
-            val dir = app.filesDir
-            val file = java.io.File(dir, name)
-            val tmp = java.io.File(dir, "$name.tmp-${Process.myPid()}-${System.nanoTime()}")
-            try {
-                tmp.writeText(text)
-                if (file.exists()) file.delete()
-                if (!tmp.renameTo(file)) {
-                    tmp.copyTo(file, overwrite = true)
-                    tmp.delete()
-                }
-            } finally {
-                if (tmp.exists()) tmp.delete()
-            }
-        }
+        RestoreStateFiles.write(File(app.filesDir, name), text)
     }
 
     /** 26：用户主动停止标记（守卫看门狗据此不再自动恢复，只保持阻断等待用户操作）。 */
@@ -330,28 +318,27 @@ object ProcessRestart {
      * - trampoline generation 失效（已发出的跳板/看门狗恢复请求全部作废）；
      * - 清 auto-connect 标记，避免下一进程重启后自动复活连接。
      */
-    fun recordUserStop(context: Context) {
+    fun recordUserStop(context: Context): Boolean {
         val app = context.applicationContext ?: context
-        writeUserStopMarker(app)
-        // 1.0.16 第十三轮：先写 failed 终局，再清 restore-request enabled / 失效 generation，
-        // 顺序颠倒会让终局被后续清理覆盖或丢失。
-        // 1.0.16 第十四轮：终局受 token 约束，started 真终局绝不被用户停止覆盖；只更新仍属当前轮的未终局状态。
-        writeRestoreStatus(
-            app,
-            RestoreHandoffPolicy.failedStatus("user-stop"),
-            readTrampolineGeneration(app),
+        val currentGeneration = readTrampolineGeneration(app)
+        val aborted = GuardRestorePolicy.abortedGeneration(currentGeneration)
+        return persistStopState(
+            { writeUserStopMarker(app) },
+            // Preserve terminal ownership, then independently invalidate every restore fence.
+            {
+                check(writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"), currentGeneration) !=
+                    RestoreStatusWriteOutcome.FAILED) { "Cannot persist user-stop status" }
+            },
+            { withRestoreStatusLock(app) { writeTrampolineGenerationLocked(app, aborted) } },
+            { writeRestoreRequest(app, enabled = false, targetEngine = peekTargetEngine(app), generation = aborted) },
+            {
+                check(app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_AUTO_CONNECT, false)
+                    .remove(KEY_TARGET_ENGINE)
+                    .commit()) { "Cannot persist disabled auto-connect preference" }
+            },
         )
-        val target = peekTargetEngine(app)
-        val aborted = GuardRestorePolicy.abortedGeneration(readTrampolineGeneration(app))
-        writeTrampolineGeneration(app, aborted)
-        writeRestoreRequest(app, enabled = false, targetEngine = target, generation = aborted)
-        runCatching {
-            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_AUTO_CONNECT, false)
-                .remove(KEY_TARGET_ENGINE)
-                .commit()
-        }
     }
 
     /**
@@ -405,7 +392,10 @@ object ProcessRestart {
         }
         // 1.0.16 第十四轮：新一轮重启入口就生成唯一 token，并在同一把锁内把 generation + status=requested
         // 一起写入。上一轮终局属于旧代次，可被新轮次明确重置；此后所有更新都必须带同一轮 token 且未终局。
-        beginRestoreRound(app, roundGeneration)
+        if (runCatching { beginRestoreRound(app, roundGeneration) }.isFailure) {
+            abortRestart(app, "无法保存切内核恢复状态，已取消重启", false, onFailure, roundGeneration)
+            return
+        }
         PersistentLog.append(
             "INFO",
             "[ENGINE] process restart requested for engine switch (wasConnected=$wasConnected, vpnMode=$vpnMode); old process will exit",
@@ -425,8 +415,7 @@ object ProcessRestart {
             return
         }
         if (!wasConnected || !vpnMode) {
-            markAutoConnect(app, wasConnected, targetEngine, roundGeneration)
-            launchTrampolineAndKill(app, guardActive = false, onFailure = onFailure, roundGeneration = roundGeneration)
+            prepareAndLaunch(app, wasConnected, targetEngine, false, onFailure, roundGeneration)
             return
         }
         // 所有切核入口（含 UI）先登记 token，再派发；已有阻断也必须确认本轮所有权。
@@ -493,16 +482,14 @@ object ProcessRestart {
             // 残留 marker 会把「没有 VPN」误判为「守卫已阻断」，随后杀旧进程就会造成直连。
             if (GuardVpnService.isOwnedBlockingConfirmed(app, roundGeneration)) {
                 PersistentLog.append("INFO", "[ENGINE] guard VPN ready; proceeding with process restart")
-                markAutoConnect(app, true, targetEngine, roundGeneration)
-                launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
+                prepareAndLaunch(app, true, targetEngine, true, onFailure, roundGeneration)
             } else if (attempt < GUARD_WAIT_ATTEMPTS) {
                 waitGuardReady(app, attempt + 1, targetEngine, onFailure, roundGeneration)
             } else {
                 // 超时最后一刻再确认一次：守卫可能恰好在超时瞬间接管，此时必须继续重启而不是取消。
                 if (GuardVpnService.isOwnedBlockingConfirmed(app, roundGeneration)) {
                     PersistentLog.append("INFO", "[ENGINE] guard VPN became ready at timeout; proceeding with process restart")
-                    markAutoConnect(app, true, targetEngine, roundGeneration)
-                    launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
+                    prepareAndLaunch(app, true, targetEngine, true, onFailure, roundGeneration)
                 } else {
                     abortRestart(
                         app,
@@ -606,6 +593,24 @@ object ProcessRestart {
                 reason
             }
             runCatching { onFailure?.invoke(message) }
+        }
+    }
+
+    private fun prepareAndLaunch(
+        app: Context,
+        restore: Boolean,
+        targetEngine: String?,
+        guardActive: Boolean,
+        onFailure: ((String) -> Unit)?,
+        roundGeneration: String,
+    ) {
+        try {
+            markAutoConnect(app, restore, targetEngine, roundGeneration)
+            launchTrampolineAndKill(app, guardActive, onFailure, roundGeneration)
+        } catch (failure: Exception) {
+            PersistentLog.append("ERROR", "[ENGINE] restart state persistence failed: ${failure.javaClass.simpleName}")
+            abortRestart(app, "无法保存切内核恢复请求，已取消重启", guardActive, onFailure, roundGeneration)
+            RestartExitLock.release()
         }
     }
 
