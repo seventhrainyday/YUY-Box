@@ -60,6 +60,18 @@ def collect(output, app_log, package, serial=None):
                          collected=completed.returncode == 0 and bool(completed.stdout.strip()))
             if name == 'device-state.txt':
                 entry['collected'] = entry['collected'] and completed.stdout.strip() == b'device'
+            elif name == 'device-api.txt':
+                entry['collected'] = entry['collected'] and bool(
+                    re.fullmatch(rb'[1-9][0-9]*', completed.stdout.strip()))
+            elif name == 'device-abi.txt':
+                entry['collected'] = entry['collected'] and completed.stdout.strip() in (
+                    b'arm64-v8a', b'armeabi-v7a', b'armeabi', b'x86_64', b'x86',
+                    b'mips64', b'mips', b'riscv64')
+            elif name == 'package.txt':
+                # dumpsys can return exit 0 with an error instead of a package record.
+                entry['collected'] = entry['collected'] and bool(re.search(
+                    rb'^\s*Package \[' + re.escape(package.encode()) + rb'\]\s*\(',
+                    completed.stdout, re.MULTILINE))
         except subprocess.TimeoutExpired as error:
             write(name, error.output or b'')
             write(name + '.stderr', error.stderr or b'')
@@ -67,6 +79,7 @@ def collect(output, app_log, package, serial=None):
         except OSError as error:
             # Do not echo exception text, which may contain a private serial or host path.
             entry.update(collected=False, error=type(error).__name__)
+        entry['finished_at'] = datetime.now(timezone.utc).isoformat()
         report['commands'][name] = entry
     report['collection_complete'] = all(item['collected'] for item in report['commands'].values())
     report['acceptance'] = 'UNVERIFIED'

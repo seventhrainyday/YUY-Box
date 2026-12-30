@@ -32,7 +32,7 @@ python3 scripts/acceptance/collect-startup-evidence.py \
 
 默认包名为 `com.yuybox.app`；调试包用 `--package com.yuybox.app.debug`。全程显式绑定同一 ADB serial，读取 logcat 全缓冲快照、应用服务 dumpsys、包信息和设备 API/ABI；不会清空日志、启动/停止服务或重现故障。请在采集前保留现场，记录实际操作时间、已安装 APK 的 SHA-256/候选提交，以及日志导出与采集之间的时间差。目录必须新建且在仓库外，权限 0700、文件 0600。
 
-`collection.json` 保存时间、命令退出码和文件摘要；命令失败、缺工具、空输出、设备未授权或超时均为不完整并退出非零，超时已有输出仍保留。收齐文件只表示采集完成，验收状态始终 `UNVERIFIED`。checkout commit 不能证明已安装 APK 或导出日志属于该提交；必须人工关联同机同失败轮。logcat 可能已轮转，缺少 onStartCommand 不足以判断 Intent 丢失。原始文件包含隐私，必须在受控位置审阅、脱敏后再分享，不直接入库。
+`collection.json` 保存每条命令的起止时间、退出码和文件摘要；命令失败、缺工具、空输出、设备未授权或超时均为不完整并退出非零，超时已有输出仍保留。API 必须为正整数，ABI 必须为已知 Android ABI，包快照须包含与目标包名精确匹配的 `Package [包名] (...)` 记录；退出码为零的报错文本或其他包的记录不能算收齐。收齐文件只表示采集完成，验收状态始终 `UNVERIFIED`。checkout commit 不能证明已安装 APK 或导出日志属于该提交；必须人工关联同机同失败轮。logcat 可能已轮转，缺少 onStartCommand 不足以判断 Intent 丢失。原始文件包含隐私，必须在受控位置审阅、脱敏后再分享，不直接入库。
 
 ### 1. `apk-inventory.sh` — APK 事实清单
 
