@@ -214,8 +214,11 @@ class DnsFakeIpIpv6ConsistencyTest {
         val directFinal = base.copy(dns = base.dns.copy(finalTarget = DnsTarget.DIRECT))
         val root = json(success(request(directFinal), KernelEngine.XRAY).content)
         val servers = root["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
-        assertEquals("dns-direct", servers[0]["tag"]!!.jsonPrimitive.content)
-        assertEquals("true", servers[0]["finalQuery"]!!.jsonPrimitive.content)
+        val direct = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-direct" }
+        val lan = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-lan" }
+        assertTrue(servers.indexOf(lan) < servers.indexOf(direct))
+        assertEquals("true", direct["finalQuery"]!!.jsonPrimitive.content)
+        assertEquals("true", lan["skipFallback"]!!.jsonPrimitive.content)
         val remote = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-remote" }
         assertEquals("true", remote["skipFallback"]!!.jsonPrimitive.content)
         assertNull(remote["finalQuery"])

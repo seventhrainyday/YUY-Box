@@ -376,7 +376,8 @@ class XrayGeneratorHardBugTest {
         val json = root(result)
         assertTrue(result.profileTags.isEmpty())
         assertTrue(result.groupTags.isEmpty())
-        assertEquals(setOf("direct", "block", "dns"), outbounds(json).keys)
+        assertEquals(setOf("direct", "direct-lan", "block", "dns"), outbounds(json).keys)
+        assertEquals("ForceIP", outbounds(json).getValue("direct-lan")["settings"]!!.jsonObject["targetStrategy"]!!.jsonPrimitive.content)
         assertNull(json["observatory"])
         assertNull(json["routing"]!!.jsonObject["balancers"])
         assertEquals("direct", result.finalTag)
@@ -519,7 +520,11 @@ class XrayGeneratorHardBugTest {
             fields = mapOf(FieldKeys.PASSWORD to EngineFixtures.FAKE_PASSWORD, FieldKeys.SECURITY to "none",
                 FieldKeys.EXTRA_HEADERS to "X-Test: one", FieldKeys.PACKET_ENCODING to "xudp"))
         val gen = success(EngineFixtures.request(profiles = listOf(trojan), selected = trojan.id))
-        assertNull(outbounds(root(gen)).getValue("p_trojan")["streamSettings"])
+        val stream = outbounds(root(gen)).getValue("p_trojan")["streamSettings"]!!.jsonObject
+        assertNull(stream["security"])
+        assertNull(stream["tlsSettings"])
+        assertNull(stream["realitySettings"])
+        assertEquals("ForceIP", stream["sockopt"]!!.jsonObject["domainStrategy"]!!.jsonPrimitive.content)
         val warnings = gen.warnings.filter { it.code == EngineCapabilities.CODE_PARTIAL_FEATURE }.map { it.path }
         assertTrue("profiles[0].fields.extraHeaders" in warnings)
         assertTrue("profiles[0].fields.packetEncoding" in warnings)

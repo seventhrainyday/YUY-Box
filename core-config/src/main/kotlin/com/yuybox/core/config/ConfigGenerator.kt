@@ -1327,6 +1327,14 @@ private class Generator(private val request: ConfigRequest) {
                 }
             }
         }
+        // Chains are emitted below too: their group hops are references even when not the final group.
+        // Use the same parser as chain expansion so prefixed/node/group ID collisions stay consistent.
+        for (chain in groups.filter { it.type == GroupType.CHAIN }) {
+            for (member in chain.members) {
+                val (id, type) = parseChainMember(member) ?: continue
+                if (type == GroupType.SELECTOR || type == GroupType.URL_TEST) referencedGroupIds += id
+            }
+        }
         for ((index, group) in groups.withIndex()) {
             // CHAIN 组由链式代理构建器展开为显式出站链（见 ChainBuilder）；此处不按成员归组。
             if (group.type == GroupType.FOLDER || group.type == GroupType.CHAIN) continue

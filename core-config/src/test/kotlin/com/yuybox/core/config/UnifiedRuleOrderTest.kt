@@ -154,7 +154,7 @@ class UnifiedRuleOrderTest {
         // 1.0.16 #8：sing-box bypassLan 改为显式 ip_cidr（RFC1918+链路本地，三核同一 [LanBypassRules]）。
         val lan = rules.indexOfFirst {
             it["ip_cidr"]?.jsonArray?.any { cidr -> cidr.jsonPrimitive.content == "10.0.0.0/8" } == true &&
-                it["outbound"]?.jsonPrimitive?.content == "direct"
+                it["outbound"]?.jsonPrimitive?.content == "direct" && it["port"] == null
         }
         val cn = rules.indexOfFirst { it["rule_set"]?.jsonArray?.any { s -> s.jsonPrimitive.content == "geosite-cn" } == true }
         assertTrue("sing-box 保持 用户规则 → bypassLan → bypassCn", user >= 0 && lan > user && cn > lan)

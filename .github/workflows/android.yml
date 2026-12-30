@@ -290,6 +290,8 @@ jobs:
           YUYBOX_UPDATE_GOLDEN: ${{ inputs.refresh_config_goldens && '1' || '0' }}
           YUYBOX_DUMP_KERNEL_CONFIGS: '1'
           YUYBOX_STRICT_ENGINE_TESTS: '1'
+          # Execute the exporter's production generation assertions; this does not run a Linux data plane.
+          YUYBOX_LINUX_SMOKE_DIR: ${{ runner.temp }}/linux-smoke-configs
         run: ./gradlew --no-daemon --continue ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 
       - name: Export config goldens for review

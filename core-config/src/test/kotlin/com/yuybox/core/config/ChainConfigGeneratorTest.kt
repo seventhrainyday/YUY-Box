@@ -200,6 +200,29 @@ class ChainConfigGeneratorTest {
     }
 
     @Test
+    fun nestedChainRetainsReferencedUrlTestButDoesNotStartUnrelatedProbeGroup() {
+        val x = node("x", groupId = "ut")
+        val idle = node("idle", groupId = "unused")
+        val b = node("b")
+        val d = node("d")
+        val ut = ProxyGroup(id = "ut", name = "chain-first-hop", type = GroupType.URL_TEST)
+        val unused = ProxyGroup(id = "unused", name = "unreferenced", type = GroupType.URL_TEST)
+        val inner = chain("inner", listOf("group:ut", "b"))
+        val outer = chain("outer", listOf("group:inner", "d"))
+        val generated = ConfigGenerator.generate(request(listOf(x, idle, b, d), listOf(ut, unused, inner, outer), selected = "outer"))
+        assertTrue("config generation failed: $generated", generated is ConfigResult.Success)
+        generated as ConfigResult.Success
+        val outs = outbounds(generated)
+        assertEquals("urltest", outs.getValue("g_ut")["type"]!!.jsonPrimitive.content)
+        assertEquals(listOf("p_x"), outs.getValue("g_ut")["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("g_ut", detourOf(outs[ChainTags.hopTag("inner", 1)]))
+        assertEquals(ChainTags.hopTag("inner", 1), detourOf(outs[ChainTags.hopTag("outer", 1)]))
+        assertEquals(ChainTags.hopTag("outer", 1), generated.finalTag)
+        assertFalse(outs.containsKey("g_unused"))
+        assertFalse(generated.groupTags.containsKey("unused"))
+    }
+
+    @Test
     fun nestedChainCanBeFirstHopGroupAndItsDetourChainStaysIntact() {
         val a = node("a")
         val b = node("b")

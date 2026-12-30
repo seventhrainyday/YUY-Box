@@ -680,14 +680,17 @@ class EngineCapabilitiesTest {
         val pkgReq = request(listOf(ss("a")), rules = listOf(pkgRule), selected = "a")
         assertTrue(hasError(EngineCapabilities.validate(pkgReq, KernelEngine.XRAY), "UNSUPPORTED_RULE", "rules[0].type"))
         val mh = EngineCapabilities.validate(pkgReq, KernelEngine.MIHOMO)
-        assertTrue(EngineCapabilities.errorsOf(mh).isEmpty())
-        assertTrue(hasWarning(mh, EngineCapabilities.CODE_PARTIAL_FEATURE, "rules[0].type"))
+        assertTrue(hasError(mh, "ANDROID_PROCESS_LOOKUP_UNAVAILABLE", "rules[0].type"))
+        val capableMh = EngineCapabilities.validate(pkgReq.copy(platform = pkgReq.platform.copy(androidProcessLookupAvailable = true)), KernelEngine.MIHOMO)
+        assertTrue(EngineCapabilities.errorsOf(capableMh).isEmpty())
+        assertTrue(hasWarning(capableMh, EngineCapabilities.CODE_PARTIAL_FEATURE, "rules[0].type"))
         assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(pkgReq, KernelEngine.SING_BOX)).isEmpty())
 
         val uidRule = rule("r", RuleType.UID, "10123")
         val uidReq = request(listOf(ss("a")), rules = listOf(uidRule), selected = "a")
         assertTrue(hasError(EngineCapabilities.validate(uidReq, KernelEngine.XRAY), "UNSUPPORTED_RULE", "rules[0].type"))
-        assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(uidReq, KernelEngine.MIHOMO)).isEmpty())
+        assertTrue(hasError(EngineCapabilities.validate(uidReq, KernelEngine.MIHOMO), "ANDROID_PROCESS_LOOKUP_UNAVAILABLE", "rules[0].type"))
+        assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(uidReq.copy(platform = uidReq.platform.copy(androidProcessLookupAvailable = true)), KernelEngine.MIHOMO)).isEmpty())
         assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(uidReq, KernelEngine.SING_BOX)).isEmpty())
     }
 
