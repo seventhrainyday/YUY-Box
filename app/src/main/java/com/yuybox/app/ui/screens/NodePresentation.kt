@@ -1,6 +1,10 @@
 package com.yuybox.app.ui.screens
 
 import com.yuybox.app.data.ProfileOrder
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyProfile
+import java.util.Locale
 
 /** Live telemetry wins; unavailable and failed samples never become a successful measurement. */
 internal fun measuredNodeLatency(live: Int?, url: Int?, tcp: Int?): Int? =
@@ -15,6 +19,28 @@ internal fun explicitNodeFlag(name: String): String {
         }
     }
     return "◎"
+}
+
+/** Keep the transport visible. Only an explicit security setting adds the Reality label. */
+internal fun nodeProtocolLabel(profile: ProxyProfile): String {
+    val protocol = Protocols.displayName(profile.type)
+    val reality = profile.fieldBool(FieldKeys.REALITY) || profile.field(FieldKeys.SECURITY).trim().equals("reality", true)
+    return if (reality && profile.type in setOf(Protocols.VLESS, Protocols.VMESS, Protocols.TROJAN)) {
+        "$protocol · Reality"
+    } else protocol
+}
+
+/** A flag in the imported name can be searched in both supported UI languages. */
+internal fun matchesNodeSearch(profile: ProxyProfile, query: String): Boolean {
+    val term = query.trim()
+    if (term.isEmpty() || profile.name.contains(term, true) || profile.server.contains(term, true) ||
+        nodeProtocolLabel(profile).contains(term, true) || profile.tags.any { it.contains(term, true) }) return true
+    val flag = explicitNodeFlag(profile.name)
+    if (flag == "◎") return false
+    val iso = flag.codePoints().toArray().map { 'A' + (it - 0x1F1E6) }.joinToString("")
+    val region = Locale.Builder().setRegion(iso).build()
+    return iso.equals(term, true) || region.getDisplayCountry(Locale.SIMPLIFIED_CHINESE).contains(term, true) ||
+        region.getDisplayCountry(Locale.ENGLISH).contains(term, true)
 }
 
 /** No expiry information is not an expired subscription. */

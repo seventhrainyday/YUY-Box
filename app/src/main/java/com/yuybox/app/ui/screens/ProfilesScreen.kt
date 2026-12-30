@@ -186,7 +186,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     ) {
         if (query.isNotEmpty()) delay(220)
         value = withContext(Dispatchers.Default) {
-            val q = query.trim().lowercase()
+            val q = query.trim()
             val base = ui.profiles.asSequence()
                 .filter { profile ->
                     when {
@@ -195,13 +195,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                         else -> profile.groupId == filterGroup
                     }
                 }
-                .filter { profile ->
-                    q.isEmpty() ||
-                        profile.name.lowercase().contains(q) ||
-                        profile.server.lowercase().contains(q) ||
-                        Protocols.displayName(profile.type).lowercase().contains(q) ||
-                        profile.tags.any { it.lowercase().contains(q) }
-                }
+                .filter { matchesNodeSearch(it, q) }
                 .toList()
             when (sortMode) {
                 ProfileSort.MANUAL -> base
@@ -434,9 +428,10 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                         }
                         val manual = sortMode == ProfileSort.MANUAL
                         NodeSectionHeading(
-                            tr("全部节点", "All nodes") + " · " + filtered.size,
+                            tr("全部节点", "All nodes"),
                             if (manual) tr("按延迟排序 ↕", "By latency ↕") else tr("手动拖拽 ↕", "Manual order ↕"),
                             onAction = { sortMode = if (manual) ProfileSort.LATENCY else ProfileSort.MANUAL },
+                            count = filtered.size,
                         )
                         if (filtered.isEmpty()) EmptyState(
                             title = if (ui.profiles.isEmpty()) tr("还没有节点", "No profiles yet") else tr("没有匹配的节点", "No matching profiles"),
@@ -674,7 +669,7 @@ private fun ProfileCard(
     val liveDelayInfo = ui.profileTags[profile.id]?.let { ui.outboundDelays[it] }
     val liveDelay = liveDelayInfo?.delayMs?.takeIf { it > 0 }
     val delay = measuredNodeLatency(liveDelay, record?.urlMs, record?.tcpMs)
-    val initial = explicitNodeFlag(profile.name)
+    val initial = remember(profile.name) { explicitNodeFlag(profile.name) }
     Box {
     YuyCard(
         modifier = Modifier
@@ -692,30 +687,33 @@ private fun ProfileCard(
             NodeOrb(initial, if (selectionMode) 32 else 42)
             Spacer(Modifier.width(7.dp))
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
                         nodeDisplayName(profile.name, initial).ifBlank { profile.server.ifBlank { tr("未命名节点", "Unnamed") } },
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
                     )
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    NodePill(Protocols.displayName(profile.type))
                     if (isActive) {
                         val inUse = ui.serviceStatus == com.yuybox.app.service.ConnectionStatus.STARTED &&
                             ui.settings.routeMode != com.yuybox.core.model.RouteMode.DIRECT &&
                             ui.connectedProfileName.isNotBlank() && ui.connectedProfileName == profile.name &&
                             ui.pendingRestartNotice == null
                         Text(if (inUse) tr("● 当前使用", "● Active") else tr("● 已选择", "● Selected"),
-                            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+                            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.align(Alignment.CenterVertically), maxLines = 1)
                     }
-                    if (profile.source == ProfileSource.SUBSCRIPTION) NodePill(tr("订阅", "Subscription"))
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    NodeProtocolPill(profile)
+                    if (profile.source == ProfileSource.SUBSCRIPTION) {
+                        NodePill(tr("订阅", "Subscription"))
+                    }
                 }
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    profile.server + " · " + profile.port + tr(" 端口", " port"),
+                    profile.server.ifBlank { "—" } + if (profile.port in 1..65535) " · " + profile.port + tr(" 端口", " port") else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -803,7 +801,9 @@ private fun ProfileCard(
                 val nodeTraffic = ui.nodeTraffic[profile.id]
                 Text(
                     if (quota?.hasQuota == true) tr("订阅剩余 ", "Sub left ") + formatBytes(quota.remaining)
-                    else nodeTraffic?.let { tr("已用 ", "Used ") + formatBytes(it.uploadTotal + it.downloadTotal) } ?: "—",
+                    else nodeTraffic?.let { tr("已用 ", "Used ") + formatBytes(it.uploadTotal + it.downloadTotal) }
+                        ?: if (profile.subscriptionId != null) tr("订阅剩余 —", "Sub left —") else "—",
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

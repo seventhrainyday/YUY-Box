@@ -46,6 +46,8 @@ import com.yuybox.app.ui.theme.formatDateTime
 import com.yuybox.app.ui.theme.latencyColor
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.Protocols
 import kotlinx.coroutines.delay
 
 internal fun nodeMeasuredLatency(ui: UiState, id: String): Int? {
@@ -70,6 +72,19 @@ internal fun NodePill(text: String, accented: Boolean = false) {
     else Brush.horizontalGradient(listOf(scheme.primary.copy(alpha = 0.17f), scheme.secondary.copy(alpha = 0.13f)))
     Text(text, color = if (accented) scheme.onPrimary else scheme.primary, style = MaterialTheme.typography.labelSmall,
         modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(brush).padding(horizontal = 6.dp, vertical = 1.dp), maxLines = 1)
+}
+
+@Composable
+internal fun NodeProtocolPill(profile: ProxyProfile) {
+    val dark = LocalGlass.current.dark
+    val ink = when (profile.type) {
+        Protocols.HYSTERIA, Protocols.HYSTERIA2, Protocols.TUIC -> if (dark) Color(0xFFDFC0FF) else Color(0xFF481786)
+        Protocols.VLESS, Protocols.TROJAN -> if (dark) Color(0xFF83F4E0) else Color(0xFF004338)
+        else -> if (dark) Color(0xFF95E2FF) else Color(0xFF053A78)
+    }
+    Text(nodeProtocolLabel(profile), color = ink, style = MaterialTheme.typography.labelSmall,
+        modifier = Modifier.background(ink.copy(alpha = .10f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 6.dp, vertical = 1.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -106,9 +121,14 @@ internal fun NodeOrb(text: String?, size: Int) {
 }
 
 @Composable
-internal fun NodeSectionHeading(title: String, action: String, onAction: () -> Unit) {
+internal fun NodeSectionHeading(title: String, action: String, onAction: () -> Unit, count: Int? = null) {
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        if (count != null) {
+            Spacer(Modifier.width(8.dp))
+            NodePill(tr("共 $count 个", "$count total"))
+        }
+        Spacer(Modifier.weight(1f))
         Text(action, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surface.copy(alpha = 0.34f)).clickable(onClick = onAction).padding(horizontal = 10.dp, vertical = 5.dp))
     }
 }
@@ -116,8 +136,23 @@ internal fun NodeSectionHeading(title: String, action: String, onAction: () -> U
 @Composable
 internal fun NodeLatencyPill(delay: Int?) {
     val tint = latencyColor(delay)
-    Text(delay?.let { "ϟ " + it + "ms" } ?: "—", color = tint, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge,
-        modifier = Modifier.background(tint.copy(alpha = 0.17f), RoundedCornerShape(9.dp)).padding(horizontal = 8.dp, vertical = 1.dp))
+    Row(Modifier.background(tint.copy(alpha = .13f), RoundedCornerShape(9.dp)).padding(horizontal = 8.dp, vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        if (delay != null) Canvas(Modifier.width(9.dp).height(13.dp)) {
+            val w = size.width
+            val h = size.height
+            drawPath(Path().apply {
+                moveTo(w * .62f, 0f)
+                lineTo(0f, h * .56f)
+                lineTo(w * .45f, h * .56f)
+                lineTo(w * .27f, h)
+                lineTo(w, h * .38f)
+                lineTo(w * .55f, h * .38f)
+                close()
+            }, tint)
+        }
+        Text(delay?.let { "${it}ms" } ?: "—", color = tint, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+    }
 }
 
 @Composable

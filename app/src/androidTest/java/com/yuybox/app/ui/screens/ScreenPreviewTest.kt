@@ -9,6 +9,8 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.lifecycle.ViewModelProvider
@@ -16,6 +18,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import com.yuybox.app.data.LatencyRecord
 import com.yuybox.app.ui.MainScaffold
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.MainViewModel
@@ -24,14 +27,20 @@ import com.yuybox.app.ui.theme.AppearancePalette
 import com.yuybox.app.ui.theme.AppearanceState
 import com.yuybox.app.ui.theme.YuyBoxTheme
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.ProfileSource
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.SubscriptionInfo
 import com.yuybox.core.model.ThemeMode
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import java.io.File
 
-/** Actual screen compositions with an empty, disconnected fixture: no invented telemetry.
- * These emulator previews are layout evidence, never VPN or device acceptance evidence. */
+/** The five baseline screens use empty, disconnected state. Additional *-fixture captures use
+ * in-memory test inputs only. No profile, rule, measurement or subscription is saved to the app. */
 @OptIn(ExperimentalTestApi::class)
 class ScreenPreviewTest {
     @get:Rule val compose = createComposeRule()
@@ -49,6 +58,12 @@ class ScreenPreviewTest {
         val snapshot=mutableStateOf(UiState(settingsLoaded=true,settings=AppSettings(language="zh",themeMode=ThemeMode.DARK)))
         val folder=File(app.filesDir,"ui-screen-previews")
         assertTrue(folder.isDirectory || folder.mkdirs())
+        fun capture(name: String, screen: AppScreen) {
+            compose.waitForIdle()
+            compose.onNodeWithTag("nav-" + screen.name).assertIsDisplayed().assertIsSelected()
+            val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
+            File(folder, "$name.png").outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        }
         try {
             compose.setContent {
                 YuyBoxTheme(snapshot.value.settings,appearance.palette,appearance.opacity) {
@@ -65,11 +80,33 @@ class ScreenPreviewTest {
             )
             for((name,screen,mode) in cases) {
                 compose.runOnIdle { snapshot.value=snapshot.value.copy(selectedScreen=screen,settings=snapshot.value.settings.copy(themeMode=mode)) }
-                compose.waitForIdle()
-                compose.onNodeWithTag("nav-" + screen.name).assertIsDisplayed().assertIsSelected()
-                val bitmap=compose.onRoot().captureToImage().asAndroidBitmap()
-                File(folder,"$name.png").outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG,100,it)) }
+                capture(name, screen)
             }
+
+            val now = System.currentTimeMillis()
+            val nodes = listOf(
+                ProxyProfile("east", Protocols.VLESS, "🇭🇰 香港 HK-01", "east.example", 443,
+                    fields = mapOf(FieldKeys.REALITY to "true"), source = ProfileSource.SUBSCRIPTION, subscriptionId = "demo"),
+                ProxyProfile("west", Protocols.HYSTERIA2, "🇯🇵 日本 JP-02", "west.example", 443),
+                ProxyProfile("south", Protocols.TROJAN, "🇸🇬 新加坡 SG-01", "south.example", 443),
+                ProxyProfile("other", Protocols.VMESS, "未测速节点", "other.example", 443),
+            )
+            compose.runOnIdle {
+                snapshot.value = snapshot.value.copy(
+                    selectedScreen = AppScreen.PROFILES, settings = snapshot.value.settings.copy(selectedProfileId = "east"),
+                    profiles = nodes, subscriptions = listOf(Subscription("demo", "布局测试订阅", "https://demo.example/",
+                        info = SubscriptionInfo(download = 3L shl 30, total = 8L shl 30, expireEpochSeconds = now / 1000 + 259200))),
+                    latencies = nodes.zip(listOf(38, 56, 62)).associate { (node, delay) ->
+                        node.id to LatencyRecord(node.id, delay, null, now)
+                    },
+                )
+            }
+            compose.onNodeWithText("按延迟排序 ↕").performClick()
+            compose.onNodeWithText("优选节点").assertIsDisplayed()
+            compose.onNodeWithText("● 已选择", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithText("● 当前使用", useUnmergedTree = true).assertDoesNotExist()
+            compose.onNodeWithText("VLESS · Reality", useUnmergedTree = true).assertIsDisplayed()
+            capture("nodes-light-fixture", AppScreen.PROFILES)
         } finally {
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
                 if(originalPalette==null) appearance.followSystemPalette() else appearance.selectPalette(originalPalette)

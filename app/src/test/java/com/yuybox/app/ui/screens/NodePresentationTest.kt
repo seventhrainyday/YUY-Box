@@ -2,6 +2,11 @@ package com.yuybox.app.ui.screens
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyProfile
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NodePresentationTest {
@@ -20,6 +25,27 @@ class NodePresentationTest {
         assertEquals("🇭🇰", explicitNodeFlag("Premium 🇭🇰 HK node"))
         assertEquals("◎", explicitNodeFlag("unlocated.example"))
         assertEquals("◎", explicitNodeFlag("🇭"))
+    }
+
+    @Test fun onlyExplicitFlagsAddSearchTermsAndExistingMatchesRemainAvailable() {
+        val profile = ProxyProfile("a", Protocols.HYSTERIA2, "🇯🇵 East", "node.example", tags = listOf("fast"))
+        for (term in listOf(" jp ", "日本", "Japan", "EAST", "node.example", "hysteria", "FAST", "")) {
+            assertTrue(term, matchesNodeSearch(profile, term))
+        }
+        assertFalse(matchesNodeSearch(profile.copy(name = "East"), "Japan"))
+        assertFalse(matchesNodeSearch(profile, "Singapore"))
+    }
+
+    @Test fun protocolSearchAndBadgeOnlyShowExplicitReality() {
+        val plain = ProxyProfile("a", Protocols.VLESS)
+        assertEquals("VLESS", nodeProtocolLabel(plain))
+        assertFalse(matchesNodeSearch(plain, "reality"))
+        for (field in listOf(FieldKeys.REALITY to "on", FieldKeys.SECURITY to "REALITY")) {
+            val secured = plain.copy(fields = mapOf(field))
+            assertEquals("VLESS · Reality", nodeProtocolLabel(secured))
+            assertTrue(matchesNodeSearch(secured, "reality"))
+            assertFalse(matchesNodeSearch(secured.copy(type = Protocols.WIREGUARD), "reality"))
+        }
     }
 
     @Test fun missingExpiryIsUnknownAndPartialDaysRoundUp() {
