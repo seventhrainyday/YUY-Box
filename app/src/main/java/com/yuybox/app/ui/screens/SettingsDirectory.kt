@@ -28,6 +28,11 @@ internal enum class SettingsEntry(val zh: String, val en: String, val screen: Ap
 
 internal val settingsShortcuts = listOf(SettingsEntry.APPEARANCE, SettingsEntry.LOGS, SettingsEntry.UPDATE)
 
+// Appearance also opens Logs and About from its own toolbar. Keep that editor as the
+// immediate parent, without carrying a stale return target into unrelated destinations.
+internal fun SettingsEntry?.linksTo(screen: AppScreen): Boolean =
+    this?.screen == screen || (this == SettingsEntry.APPEARANCE && (screen == AppScreen.LOGS || screen == AppScreen.ABOUT))
+
 internal enum class SettingsGroup(val zh: String, val en: String, val links: List<SettingsEntry>) {
     CONNECTION("连接与节点", "Connection & nodes", listOf(
         SettingsEntry.SERVICE, SettingsEntry.TUN, SettingsEntry.SPEED, SettingsEntry.NODES, SettingsEntry.CHAIN,

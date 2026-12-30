@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
@@ -26,6 +27,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.assertIsSelected
@@ -145,12 +147,33 @@ class ScreenPreviewTest {
             compose.onNodeWithTag("editor-TUN").assertIsDisplayed()
             checkNavigation(AppScreen.SETTINGS)
             compose.onNodeWithTag("settings-back").performClick()
+            for (group in SettingsGroup.entries) {
+                compose.onNodeWithTag("settings-menu").performScrollToKey(group.name)
+                compose.onNode(hasText(group.zh) and hasAnyAncestor(hasTestTag("settings-menu"))).assertIsDisplayed()
+                group.links.forEach { entry ->
+                    compose.onNodeWithTag("settings-" + entry.name).assertIsDisplayed().assertHasClickAction()
+                }
+                if (group == SettingsGroup.ROUTES) capture("mine-middle-light", AppScreen.SETTINGS)
+            }
             compose.runOnIdle { snapshot.value = snapshot.value.copy(settings = snapshot.value.settings.copy(themeMode = ThemeMode.DARK)) }
-            compose.onNodeWithTag("settings-menu").performScrollToNode(hasTestTag("settings-ABOUT"))
-            compose.onNodeWithTag("settings-ABOUT").assertIsDisplayed()
+            val about = compose.onNodeWithTag("settings-ABOUT").assertIsDisplayed()
+            val aboutBounds = about.fetchSemanticsNode().boundsInRoot
             compose.onNodeWithTag("settings-BACKUP").assertIsDisplayed()
             compose.onNodeWithTag("settings-PREVIEW").assertIsDisplayed()
             capture("mine-data-dark", AppScreen.SETTINGS)
+            about.performClick()
+            compose.runOnIdle {
+                assertEquals(AppScreen.ABOUT, model.ui.value.selectedScreen)
+                snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.ABOUT)
+            }
+            checkNavigation(AppScreen.SETTINGS)
+            compose.onNodeWithTag("settings-back").assertIsDisplayed().performClick()
+            compose.runOnIdle {
+                assertEquals(AppScreen.SETTINGS, model.ui.value.selectedScreen)
+                snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.SETTINGS)
+            }
+            assertEquals("Returning from About lost the menu position", aboutBounds,
+                compose.onNodeWithTag("settings-ABOUT").assertIsDisplayed().fetchSemanticsNode().boundsInRoot)
             compose.onNodeWithTag("settings-menu").performScrollToNode(hasTestTag("settings-GEO"))
             compose.onNodeWithTag("settings-GEO").performClick()
             compose.onNodeWithTag("editor-GEO").assertIsDisplayed()
@@ -173,7 +196,14 @@ class ScreenPreviewTest {
                 snapshot.value = snapshot.value.copy(selectedScreen = model.ui.value.selectedScreen)
             }
             checkNavigation(AppScreen.SETTINGS)
+            compose.onNodeWithTag("settings-back").assertIsDisplayed().performClick()
+            compose.runOnIdle {
+                assertEquals(AppScreen.SETTINGS, model.ui.value.selectedScreen)
+                snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.SETTINGS)
+            }
+            compose.onNodeWithTag("open-logs").assertIsDisplayed()
             compose.onNodeWithTag("nav-SETTINGS").performClick()
+            compose.onNodeWithTag("quick-APPEARANCE").assertIsDisplayed()
             compose.runOnIdle {
                 assertEquals(AppScreen.SETTINGS, model.ui.value.selectedScreen)
                 assertEquals(AppearancePalette.TRANSPARENT, appearance.preview)

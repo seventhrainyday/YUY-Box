@@ -2,7 +2,7 @@
 set -euo pipefail
 # Read only fixed preview files from this disposable debug app.
 mkdir -p ui-screen-previews
-for screen in home-dark home-light nodes-light routing-light mine-light mine-data-dark theme-picker-light nodes-light-fixture routing-light-fixture \
+for screen in home-dark home-light nodes-light routing-light mine-light mine-middle-light mine-data-dark theme-picker-light nodes-light-fixture routing-light-fixture \
   routing-diagnostics-light routing-templates-light routing-categories-transparent-dark; do
   preview="ui-screen-previews/$screen.png"
   adb exec-out run-as com.yuybox.app.debug cat "files/ui-screen-previews/$screen.png" > "$preview"

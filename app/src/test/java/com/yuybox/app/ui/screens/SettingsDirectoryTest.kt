@@ -32,4 +32,14 @@ class SettingsDirectoryTest {
         assertEquals(AppScreen.BACKUP, SettingsEntry.BACKUP.screen)
         assertEquals(screens.size, screens.distinct().size)
     }
+
+    @Test fun backTargetsAreSpecificToTheSelectedEntryIncludingTheAppearanceToolbar() {
+        for (entry in SettingsEntry.entries + null) {
+            val expected = when (entry) {
+                SettingsEntry.APPEARANCE -> setOf(AppScreen.LOGS, AppScreen.ABOUT)
+                else -> setOfNotNull(entry?.screen)
+            }
+            assertEquals(entry?.name, expected, AppScreen.entries.filter { entry.linksTo(it) }.toSet())
+        }
+    }
 }

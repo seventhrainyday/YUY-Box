@@ -115,9 +115,11 @@ import com.yuybox.app.ui.screens.DnsScreen
 import com.yuybox.app.ui.screens.LogsScreen
 import com.yuybox.app.ui.screens.ProfilesScreen
 import com.yuybox.app.ui.screens.RoutingScreen
+import com.yuybox.app.ui.screens.SettingsBackButton
 import com.yuybox.app.ui.screens.SettingsEntry
 import com.yuybox.app.ui.screens.SettingsScreen
 import com.yuybox.app.ui.screens.SubscriptionsScreen
+import com.yuybox.app.ui.screens.linksTo
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
@@ -529,12 +531,13 @@ internal fun MainScaffold(
     }
     // A linked screen opened from the directory returns to the same scroll position. A tab
     // or drawer navigation starts a fresh visit, including a direct IPv6 shortcut to TUN.
+    val linkedScreen = settingsPage.linksTo(ui.selectedScreen)
     LaunchedEffect(ui.selectedScreen) {
-        if (ui.selectedScreen != (settingsPage?.screen ?: AppScreen.SETTINGS)) settingsPage = null
+        if (!linkedScreen && ui.selectedScreen != (settingsPage?.screen ?: AppScreen.SETTINGS)) settingsPage = null
     }
-    val inSettingsChild = (ui.selectedScreen == AppScreen.SETTINGS && editor != null) ||
-        ui.selectedScreen == settingsPage?.screen
-    BackHandler(enabled = inSettingsChild && appearance.preview == null && !drawerState.isOpen) { openSettings(null) }
+    val inSettingsChild = linkedScreen || (ui.selectedScreen == AppScreen.SETTINGS && editor != null)
+    val returnFromSettings = { openSettings(editor.takeIf { linkedScreen }) }
+    BackHandler(enabled = inSettingsChild && appearance.preview == null && !drawerState.isOpen, onBack = returnFromSettings)
     BackHandler(enabled = appearance.preview != null && !drawerState.isOpen, onBack = appearance::cancelPreview)
     AppearanceBackdrop(appearance) { hasPhoto ->
         ModalNavigationDrawer(
@@ -630,13 +633,14 @@ internal fun MainScaffold(
                             }
                         },
                         navigationIcon = {
-                            GlassCapsule {
-                                IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                    Icon(YuyIcons.Menu, contentDescription = tr("打开菜单", "Open menu"))
-                                }
+                            if (linkedScreen) {
+                                SettingsBackButton(returnFromSettings, toAppearance = editor == SettingsEntry.APPEARANCE)
+                            } else {
+                                OpenMenuButton { scope.launch { drawerState.open() } }
                             }
                         },
                         actions = {
+                            if (linkedScreen) OpenMenuButton { scope.launch { drawerState.open() } }
                             if (ui.settings.appLockEnabled) {
                                 GlassCapsule {
                                     IconButton(onClick = { viewModel.lockNow() }) {
@@ -707,6 +711,15 @@ internal fun MainScaffold(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun OpenMenuButton(onClick: () -> Unit) {
+    GlassCapsule {
+        IconButton(onClick = onClick) {
+            Icon(YuyIcons.Menu, contentDescription = tr("打开菜单", "Open menu"))
         }
     }
 }

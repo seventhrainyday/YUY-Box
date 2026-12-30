@@ -281,10 +281,10 @@ internal fun SettingsScreen(
 }
 
 @Composable
-private fun SettingsBackButton(onBack: () -> Unit) {
+internal fun SettingsBackButton(onBack: () -> Unit, toAppearance: Boolean = false) {
     GlassCapsule {
         IconButton(onClick = onBack, modifier = Modifier.testTag("settings-back")) {
-            val label = tr("返回我的", "Back to Mine")
+            val label = if (toAppearance) tr("返回外观", "Back to Appearance") else tr("返回我的", "Back to Mine")
             Text("‹", fontSize = 32.sp, modifier = Modifier.clearAndSetSemantics { contentDescription = label })
         }
     }
