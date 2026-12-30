@@ -2,6 +2,11 @@ package com.yuybox.app.ui.screens
 
 import com.yuybox.app.ui.icons.YuyIcons
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -13,6 +18,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -20,6 +26,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
@@ -110,6 +117,7 @@ import kotlinx.coroutines.isActive
 
 @Composable
 fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+    val motion = dashboardMotionEnabled(ui.serviceStatus)
     val profilesById = remember(ui.profiles) { ui.profiles.associateBy { it.id } }
     val selected = ui.settings.selectedProfileId?.let { profilesById[it] }
     val selectedChain = remember(ui.groups, ui.settings.selectedProfileId) {
@@ -172,9 +180,9 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
             }
         }
         item(key = "hero") { StatusHeroCard(ui, viewModel, selected, selectedChain, profilesById) }
-        item(key = "traffic") { TrafficCards(ui.serviceStatus, ui.startedAt, viewModel, dashboardChartHeight(availableDp)) }
+        item(key = "traffic") { TrafficCards(ui.serviceStatus, ui.startedAt, viewModel, dashboardChartHeight(availableDp), motion) }
         item(key = "kernel-route") { KernelAndRoutes(ui, viewModel) }
-        item(key = "power") { PowerOrb(ui, viewModel) }
+        item(key = "power") { PowerOrb(ui, viewModel, motion) }
         item(key = "quick") { QuickToggles(ui, viewModel) }
         item(key = "chain") { ChainCard(ui, selected, selectedChain, viewModel) }
         item(key = "latency") { LatencyCard(ui, viewModel, selected, selectedChain) }
@@ -196,7 +204,7 @@ private fun StatusHeroCard(
         }
     }
     val scheme = MaterialTheme.colorScheme
-    val dark = LocalGlass.current.dark
+    val glass = LocalGlass.current
     val duration = dashboardUptime(connected, ui.startedAt, now)
     val running by com.yuybox.app.service.ServiceState.engine.collectAsStateWithLifecycle()
     val engine = remember(connected, running, ui.settings, ui.groups, ui.profiles) {
@@ -215,7 +223,7 @@ private fun StatusHeroCard(
     YuyCard(Modifier.fillMaxWidth(), contentPadding=PaddingValues(horizontal=14.dp, vertical=9.dp), tone=GlassCardTone.HERO) {
         Row(verticalAlignment=Alignment.CenterVertically) {
             Box(Modifier.size(28.dp), contentAlignment=Alignment.Center) {
-                val dot = if(connected) { if(dark) Color(0xFF58E7F4) else com.yuybox.app.ui.theme.connectionDotColor(false,false) } else scheme.outline
+                val dot = if (connected) scheme.primary else scheme.outline
                 Canvas(Modifier.size(28.dp)) {
                     drawCircle(Brush.radialGradient(listOf(dot.copy(alpha=.65f),Color.Transparent)))
                     drawCircle(dot, radius=4.dp.toPx())
@@ -234,7 +242,7 @@ private fun StatusHeroCard(
                 }, style=MaterialTheme.typography.bodySmall, color=scheme.onSurfaceVariant)
             }
             val vpn = (if (connected) ui.connectedServiceMode else ui.settings.serviceMode.name) == ServiceMode.VPN.name
-            GlassCapsule(shape = RoundedCornerShape(11.dp)) {
+            GlassCapsule(shape = RoundedCornerShape(glass.radius(11.dp))) {
                 Row(Modifier.padding(horizontal = 9.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Icon(if (vpn) YuyIcons.Lock else YuyIcons.Globe, null, Modifier.size(14.dp), tint = scheme.primary)
@@ -245,7 +253,7 @@ private fun StatusHeroCard(
         Spacer(Modifier.height(6.dp))
         HorizontalDivider(color=scheme.outline.copy(alpha=.18f))
         Row(Modifier.fillMaxWidth().clickable { viewModel.selectScreen(AppScreen.PROFILES) }.padding(vertical=5.dp), verticalAlignment=Alignment.CenterVertically) {
-            GlassCapsule(shape=RoundedCornerShape(14.dp)) {
+            GlassCapsule(shape=RoundedCornerShape(glass.radius(14.dp))) {
                 Icon(YuyIcons.Share, null, Modifier.padding(10.dp).size(24.dp), tint=scheme.primary)
             }
             Spacer(Modifier.width(10.dp))
@@ -347,7 +355,7 @@ private fun KernelAndRoutes(ui: UiState,viewModel: MainViewModel) {
     val scheme=MaterialTheme.colorScheme
     Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
         Text(tr("内核 Kernel","Kernel"),color=scheme.onSurfaceVariant,style=MaterialTheme.typography.bodySmall)
-        GlassCapsule(Modifier.fillMaxWidth(),shape=RoundedCornerShape(20.dp)) {
+        GlassCapsule(Modifier.fillMaxWidth(),shape=RoundedCornerShape(LocalGlass.current.radius(20.dp))) {
             Row(Modifier.padding(4.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                 KernelEngine.entries.forEach { engine ->
                     NeonSegment(com.yuybox.app.engine.EngineRegistry.displayName(engine),ui.settings.defaultEngine==engine,Modifier.weight(1f)) {
@@ -382,17 +390,19 @@ private fun NeonSegment(
     label: String, selected: Boolean, modifier: Modifier = Modifier, icon: ImageVector? = null, onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val dark = LocalGlass.current.dark
-    val shape = RoundedCornerShape(15.dp)
+    val glass = LocalGlass.current
+    val accent = glass.accent(scheme)
+    val secondary = glass.accent2(scheme)
+    val shape = RoundedCornerShape(glass.radius(15.dp))
     val foreground = if (selected) Color.White else scheme.onSurfaceVariant
     val decoration = when {
         selected -> Modifier
-            .shadow(8.dp, shape, ambientColor = scheme.primary, spotColor = scheme.tertiary)
-            .background(Brush.horizontalGradient(dashboardSegmentFill(scheme, dark)), shape)
+            .shadow(8.dp, shape, ambientColor = accent, spotColor = secondary)
+            .background(Brush.horizontalGradient(dashboardSegmentFill(scheme, glass.dark)), shape)
             .clip(shape).drawBehind {
                 // Concentrate the neon on the rim, outside the text area.
-                val radius = size.height * .76f
-                for ((x, color) in listOf(0f to Color(0xFF20E7FF), size.width to Color(0xFFAA45FF))) {
+                val radius = minOf(size.height * .64f, size.width * .18f)
+                for ((x, color) in listOf(0f to accent, size.width to secondary)) {
                     val origin = Offset(x, size.height * .5f)
                     drawCircle(Brush.radialGradient(listOf(color.copy(alpha = .60f), color.copy(alpha = 0f)),
                         origin, radius), radius, origin)
@@ -400,7 +410,7 @@ private fun NeonSegment(
                 drawRect(Brush.verticalGradient(0f to Color.White.copy(alpha = .32f), .19f to Color.Transparent,
                     .81f to Color.Transparent, 1f to Color.White.copy(alpha = .18f)))
             }
-            .border(1.3.dp, Brush.linearGradient(listOf(Color(0xFF68F5FF), Color.White, Color(0xFFC17AFF))), shape)
+            .border(1.3.dp, Brush.linearGradient(listOf(accent, Color.White, secondary)), shape)
         icon != null -> Modifier.background(scheme.surface.copy(alpha = .24f), shape)
             .border(.8.dp, scheme.outline.copy(alpha = .45f), shape)
         else -> Modifier
@@ -418,44 +428,72 @@ private fun NeonSegment(
 }
 
 @Composable
-private fun PowerOrb(ui:UiState,viewModel:MainViewModel) {
-    val connected=ui.serviceStatus==ConnectionStatus.STARTED
-    val starting=ui.serviceStatus==ConnectionStatus.STARTING
-    val scheme=MaterialTheme.colorScheme
+private fun PowerOrb(ui: UiState, viewModel: MainViewModel, motion: Boolean) {
+    val connected = ui.serviceStatus == ConnectionStatus.STARTED
+    val starting = ui.serviceStatus == ConnectionStatus.STARTING
+    val scheme = MaterialTheme.colorScheme
+    val glass = LocalGlass.current
     val action = connectionAction(ui.serviceStatus, ui.busy)
     val hint = when (action) {
         ConnectionAction.WAIT -> tr("请稍候", "Please wait")
         ConnectionAction.CONNECT -> tr("点击连接", "Tap to connect")
         ConnectionAction.DISCONNECT -> tr("点击断开", "Tap to disconnect")
     }
-    val ring=if(connected || starting) listOf(Color(0xFF52E8FF),Color(0xFF8154FF),Color(0xFFC575FF),Color(0xFF52E8FF)) else listOf(Color(0xFF526980),Color(0xFF343B65),Color(0xFF526980))
-    Box(Modifier.fillMaxWidth().height(142.dp),contentAlignment=Alignment.Center) {
-        Canvas(Modifier.fillMaxWidth().height(142.dp)) {
-            drawOval(Brush.horizontalGradient(ring.map { it.copy(alpha=.3f) }), topLeft=Offset(size.width*.08f,size.height*.35f),size=Size(size.width*.84f,size.height*.48f),style=Stroke(1.dp.toPx()))
-            if (connected || starting) {
-                for ((side, color) in listOf(-1 to ring.first(), 1 to ring[2])) {
-                    val origin = center + Offset(side * size.height * .36f, 0f)
-                    val radius = size.height * .53f
-                    drawCircle(Brush.radialGradient(listOf(color.copy(alpha = .52f), color.copy(alpha = 0f)),
-                        origin, radius), radius, origin)
-                }
-                drawOval(Brush.horizontalGradient(ring.map { it.copy(alpha = .22f) }),
-                    topLeft = Offset(size.width * .15f, size.height * .28f),
-                    size = Size(size.width * .70f, size.height * .62f), style = Stroke(.7.dp.toPx()))
+    val lit = connected || starting
+    val ring = if (lit) {
+        listOf(glass.accent(scheme), glass.accent2(scheme), glass.accent(scheme))
+    } else {
+        listOf(scheme.outlineVariant, scheme.secondaryContainer, scheme.outlineVariant)
+    }
+    val breath = if (motion) {
+        rememberInfiniteTransition(label = "connection").animateFloat(
+            initialValue = 0f, targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "halo",
+        )
+    } else null
+    Box(Modifier.fillMaxWidth().height(142.dp), contentAlignment = Alignment.Center) {
+        // Cache the shaders and animate only the outer glow. The button and its hit box stay still.
+        Spacer(Modifier.matchParentSize().drawWithCache {
+            val orbit = Brush.horizontalGradient(ring)
+            val rim = Brush.sweepGradient(listOf(ring[1], ring.first(), ring[1]))
+            val halo = listOf(-1 to ring.first(), 1 to ring[1]).map { (side, color) ->
+                val origin = Offset(size.width / 2f + side * size.height * .36f, size.height / 2f)
+                val brush = Brush.radialGradient(listOf(color, color.copy(alpha = 0f)), origin, size.height * .54f)
+                origin to brush
             }
-            drawCircle(Brush.sweepGradient(ring),radius=size.height*.43f,style=Stroke(1.dp.toPx()))
-            drawCircle(Brush.sweepGradient(ring),radius=size.height*.38f,style=Stroke(5.dp.toPx()))
-            if (connected || starting) drawCircle(Color.White.copy(alpha = .77f), radius = size.height * .38f,
-                style = Stroke(.9.dp.toPx()))
-            drawCircle(Brush.sweepGradient(ring.map { it.copy(alpha=.25f) }),radius=size.height*.39f,style=Stroke(15.dp.toPx()))
-        }
-        Box(Modifier.size(99.dp).clip(CircleShape).background(Brush.radialGradient(listOf(scheme.surfaceContainerHigh,scheme.background))).border(1.dp,Brush.sweepGradient(ring.map { it.copy(alpha=.5f) }),CircleShape).clickable(enabled=action != ConnectionAction.WAIT) {
-            if(connected || starting) viewModel.disconnect() else viewModel.connect()
-        }.semantics { contentDescription=hint },contentAlignment=Alignment.Center) {
-            Column(horizontalAlignment=Alignment.CenterHorizontally) {
-                Icon(YuyIcons.PowerSettingsNew,null,Modifier.size(27.dp),tint=if(connected) scheme.primary else scheme.onSurfaceVariant)
-                Text(connectionTitle(ui.serviceStatus),fontSize=14.sp,lineHeight=18.sp)
-                Text(hint,fontSize=10.sp,lineHeight=14.sp,color=scheme.onSurfaceVariant)
+            onDrawBehind {
+                val pulse = breath?.value ?: .5f
+                drawOval(orbit, topLeft = Offset(size.width * .08f, size.height * .35f), alpha = .3f,
+                    size = Size(size.width * .84f, size.height * .48f), style = Stroke(1.dp.toPx()))
+                if (lit) {
+                    scale(.93f + .14f * pulse) {
+                        for ((origin, brush) in halo) {
+                            drawCircle(brush, size.height * .54f, origin, alpha = .34f + .36f * pulse)
+                        }
+                    }
+                    drawOval(orbit, topLeft = Offset(size.width * .15f, size.height * .28f), alpha = .22f,
+                        size = Size(size.width * .70f, size.height * .62f), style = Stroke(.7.dp.toPx()))
+                }
+                drawCircle(rim, size.height * .43f, style = Stroke(1.dp.toPx()))
+                drawCircle(rim, size.height * .38f, style = Stroke(5.dp.toPx()))
+                if (lit) drawCircle(Color.White.copy(alpha = .77f), size.height * .38f, style = Stroke(.9.dp.toPx()))
+                drawCircle(rim, size.height * .39f, alpha = .16f + .18f * pulse, style = Stroke(15.dp.toPx()))
+            }
+        })
+        Box(
+            Modifier.size(99.dp).clip(CircleShape)
+                .background(Brush.radialGradient(listOf(scheme.surfaceContainerHigh, scheme.background)))
+                .border(1.dp, Brush.sweepGradient(ring.map { it.copy(alpha = .5f) }), CircleShape)
+                .clickable(enabled = action != ConnectionAction.WAIT, role = Role.Button) {
+                    if (connected || starting) viewModel.disconnect() else viewModel.connect()
+                }.semantics { contentDescription = hint },
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(YuyIcons.PowerSettingsNew, null, Modifier.size(27.dp),
+                    tint = if (connected) scheme.primary else scheme.onSurfaceVariant)
+                Text(connectionTitle(ui.serviceStatus), fontSize = 14.sp, lineHeight = 18.sp)
+                Text(hint, fontSize = 10.sp, lineHeight = 14.sp, color = scheme.onSurfaceVariant)
             }
         }
     }
@@ -473,7 +511,9 @@ private fun buildChainNames(selected: ProxyProfile, profilesById: Map<String, Pr
 }
 
 @Composable
-private fun TrafficCards(status: ConnectionStatus, startedAt: Long, viewModel: MainViewModel, chartHeight: Int) {
+private fun TrafficCards(
+    status: ConnectionStatus, startedAt: Long, viewModel: MainViewModel, chartHeight: Int, motion: Boolean,
+) {
     // UI only: read the existing stream, no new engine polling or persisted history.
     val traffic by viewModel.trafficFlow.collectAsStateWithLifecycle()
     val latestTraffic by rememberUpdatedState(traffic)
@@ -518,7 +558,8 @@ private fun TrafficCards(status: ConnectionStatus, startedAt: Long, viewModel: M
             Spacer(Modifier.width(12.dp))
             Text("● "+tr("上传","Up"),fontSize=10.sp,lineHeight=14.sp,color=colors.upload)
         }
-        TrafficChart(points,scheme.outline.copy(alpha=.15f),colors.upload,colors.download,Modifier.fillMaxWidth().height(chartHeight.dp))
+        TrafficChart(points, scheme.outline.copy(alpha = .15f), colors.upload, colors.download,
+            Modifier.fillMaxWidth().height(chartHeight.dp), animate = motion && available)
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
             listOf("−29s","−20s","−10s",tr("实时","Live")).forEach { Text(it,fontSize=9.sp,lineHeight=12.sp,color=scheme.onSurfaceVariant) }
         }

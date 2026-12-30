@@ -2,11 +2,14 @@ package com.yuybox.app.ui.screens
 
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.ThemeMode
+import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.DarkColors
 import com.yuybox.app.ui.theme.LightColors
 import com.yuybox.app.ui.theme.AppearancePalette
 import com.yuybox.app.ui.theme.contrastRatio
+import com.yuybox.app.ui.theme.customAccents
+import com.yuybox.app.ui.theme.withAccents
 import com.yuybox.app.ui.theme.presetColorScheme
 import androidx.compose.ui.graphics.Color
 import com.yuybox.core.model.KernelEngine
@@ -15,6 +18,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DashboardPresentationTest {
+    @Test fun motionRequiresALiveSessionAnInteractiveDeviceAndFullPower() {
+        val started = ConnectionStatus.STARTED
+        assertTrue(dashboardMotionAllowed(started, interactive = true, powerSave = false, animationsEnabled = true))
+        for (status in ConnectionStatus.entries.filterNot { it == started }) {
+            assertFalse(status.name, dashboardMotionAllowed(status, true, false, true))
+        }
+        assertFalse(dashboardMotionAllowed(started, interactive = false, powerSave = false, animationsEnabled = true))
+        assertFalse(dashboardMotionAllowed(started, interactive = true, powerSave = true, animationsEnabled = true))
+        assertFalse(dashboardMotionAllowed(started, interactive = true, powerSave = false, animationsEnabled = false))
+    }
+
+    @Test fun userAccentReachesBothTrafficDirectionsWithoutWashingOutSegmentLabels() {
+        for (palette in AppearancePalette.entries) for (dark in listOf(false, true)) {
+            for (accent in listOf(Color.White, Color.Black, Color.Yellow, Color.Blue, Color.Red)) {
+                val scheme = presetColorScheme(palette, dark).withAccents(palette, dark, customAccents(accent))
+                assertEquals(scheme.primary, TrafficColors(scheme).download)
+                assertEquals(scheme.tertiary, TrafficColors(scheme).upload)
+                for (color in dashboardSegmentFill(scheme, dark)) {
+                    assertTrue("$palette dark=$dark accent=$accent", contrastRatio(Color.White, color) >= 4.5f)
+                }
+            }
+        }
+    }
+
     @Test fun selectedControlsKeepWhiteLabelsReadableAcrossAllPresets() {
         for (palette in AppearancePalette.entries) for (dark in listOf(false, true)) {
             val scheme = presetColorScheme(palette, dark)

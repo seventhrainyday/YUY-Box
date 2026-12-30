@@ -2,9 +2,22 @@ package com.yuybox.app.ui.components
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TrafficChartTest {
+    @Test fun highlightsOnlyFollowExistingPathsWithMeasuredTrafficInThatDirection() {
+        val idle = TrafficPoint(0, 0)
+        val download = TrafficPoint(0, 12)
+        assertFalse(trafficHasMotion(emptyList(), TrafficPoint::down))
+        assertFalse(trafficHasMotion(listOf(download), TrafficPoint::down))
+        assertFalse(trafficHasMotion(listOf(idle, idle), TrafficPoint::down))
+        assertFalse(trafficHasMotion(listOf(idle, download), TrafficPoint::up))
+        assertTrue(trafficHasMotion(listOf(idle, download), TrafficPoint::down))
+        assertTrue(trafficHasMotion(listOf(TrafficPoint(Long.MAX_VALUE, 0), idle), TrafficPoint::up))
+    }
+
     @Test fun trendsUseOnlyAdjacentSamplesAndNeverExtrapolateFromMissingOrZeroRates() {
         val baseline = TrafficPoint(200, 100)
         val points = listOf(TrafficPoint(1, 1), baseline, TrafficPoint(150, 112))
