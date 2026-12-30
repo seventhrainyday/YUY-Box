@@ -679,7 +679,8 @@ internal fun MainScaffold(
 private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
     val status = ui.serviceStatus
     val connected = status == ConnectionStatus.STARTED
-    val starting = status == ConnectionStatus.STARTING || ui.busy
+    val starting = status == ConnectionStatus.STARTING
+    val action = connectionAction(status, ui.busy)
     val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
     val traffic by viewModel.trafficFlow.collectAsStateWithLifecycle()
@@ -697,14 +698,14 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
         },
         label = "statusColor",
     )
-    val pulse by rememberInfiniteTransition(label = "connectPulse").animateFloat(
+    val pulse = if (starting) rememberInfiniteTransition(label = "connectPulse").animateFloat(
         initialValue = 0.92f,
         targetValue = 1.06f,
         animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
         label = "pulse",
-    )
+    ).value else 1f
     GlassCapsule(
-        Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp),
+        Modifier.fillMaxWidth().padding(bottom = 5.dp),
         // Fixed corners keep the side controls clear if large fonts make the bar unusually tall.
         shape = RoundedCornerShape(28.dp),
     ) {
@@ -718,15 +719,15 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
             ) {
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
-                        .scale(if (starting) pulse else 1f)
+                        .size(24.dp)
+                        .scale(pulse)
                         .background(statusColor.copy(alpha = 0.16f), CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(Modifier.size(10.dp).background(statusColor, CircleShape))
                 }
                 Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f).clickable { viewModel.selectScreen(AppScreen.DASHBOARD) }) {
                     Text(
                         text = when (status) {
                             ConnectionStatus.STARTED -> tr("已连接", "Connected")
@@ -743,7 +744,8 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
                         text = when {
                             connected || status == ConnectionStatus.STARTING ->
                                 currentLabel
-                            status == ConnectionStatus.FAILED -> ui.serviceError ?: tr("查看错误详情", "See error")
+                            status == ConnectionStatus.FAILED -> ui.serviceError?.takeIf { it.isNotBlank() } ?: tr("查看错误详情", "See error")
+                            status == ConnectionStatus.STOPPING -> tr("请等待服务停止", "Waiting for shutdown")
                             else -> tr(
                                 "点击右侧按钮连接（手动停止后不会自动重连）",
                                 "Tap to connect (manual stop disables auto-reconnect)",
@@ -756,7 +758,7 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
                     )
                     if (connected) {
                         Text(
-                            text = "↑ ${formatSpeed(traffic.uplinkBps)}  ↓ ${formatSpeed(traffic.downlinkBps)}  ·  ${tr("会话", "Session")} ${formatBytes(traffic.uploadTotal + traffic.downloadTotal)}",
+                            text = if (!traffic.available) tr("流量暂不可用", "Traffic unavailable") else "↑ ${formatSpeed(traffic.uplinkBps)}  ↓ ${formatSpeed(traffic.downlinkBps)}  ·  ${tr("会话", "Session")} ${formatBytes(traffic.uploadTotal + traffic.downloadTotal)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = scheme.onSurfaceVariant,
                             maxLines = 1,
@@ -768,9 +770,13 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
                 ConnectedButton(
                     connected = connected,
                     starting = starting,
-                    busy = ui.busy,
+                    enabled = action != ConnectionAction.WAIT,
                     onClick = {
-                        if (connected || status == ConnectionStatus.STARTING) viewModel.disconnect() else viewModel.connect()
+                        when (action) {
+                            ConnectionAction.CONNECT -> viewModel.connect()
+                            ConnectionAction.DISCONNECT -> viewModel.disconnect()
+                            ConnectionAction.WAIT -> Unit
+                        }
                     },
                 )
             }
@@ -779,13 +785,13 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
 }
 
 @Composable
-private fun ConnectedButton(connected: Boolean, starting: Boolean, busy: Boolean, onClick: () -> Unit) {
+private fun ConnectedButton(connected: Boolean, starting: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val scale by animateFloatAsState(if (starting) 1.04f else 1f, label = "buttonScale")
     Surface(
         onClick = onClick,
-        enabled = !busy || connected || starting,
-        modifier = Modifier.size(56.dp).scale(scale),
+        enabled = enabled,
+        modifier = Modifier.size(48.dp).scale(scale),
         shape = CircleShape,
         color = if (connected) scheme.primary else if (starting) scheme.tertiaryContainer else scheme.primaryContainer,
         contentColor = if (connected) scheme.onPrimary else if (starting) scheme.onTertiaryContainer else scheme.onPrimaryContainer,
@@ -793,15 +799,11 @@ private fun ConnectedButton(connected: Boolean, starting: Boolean, busy: Boolean
         shadowElevation = 1.dp,
     ) {
         Box(contentAlignment = Alignment.Center) {
-            if (starting && !connected) {
-                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.5.dp, color = scheme.onTertiaryContainer)
-            } else {
-                Icon(
-                    YuyIcons.PowerSettingsNew,
-                    contentDescription = if (connected) tr("断开连接", "Disconnect") else tr("连接", "Connect"),
-                    modifier = Modifier.size(26.dp),
+        Icon(
+                YuyIcons.PowerSettingsNew,
+                contentDescription = if (!enabled) tr("请稍候", "Please wait") else if (connected || starting) tr("断开连接", "Disconnect") else tr("连接", "Connect"),
+                modifier = Modifier.size(26.dp),
                 )
-            }
         }
     }
 }
@@ -817,22 +819,16 @@ private fun FloatingNavigation(ui: UiState, viewModel: MainViewModel) {
         Triple(AppScreen.SETTINGS,tr("我的","Mine"),YuyIcons.Person),
     )
     Column(Modifier.navigationBarsPadding().padding(horizontal=16.dp).padding(bottom=8.dp)) {
-        if(ui.selectedScreen!=AppScreen.DASHBOARD && (ui.serviceStatus==ConnectionStatus.STARTED || ui.serviceStatus==ConnectionStatus.STARTING)) {
-            Row(Modifier.fillMaxWidth().padding(bottom=6.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
-                GlassCapsule {
-                    TextButton(onClick=viewModel::disconnect) { Text(tr("断开连接","Disconnect"),fontSize=11.sp) }
-                }
-            }
-        }
+        if (ui.selectedScreen != AppScreen.DASHBOARD) ConnectionBar(ui, viewModel)
         FrostedGlass(Modifier.fillMaxWidth(),CircleShape) {
             Row(Modifier.fillMaxWidth().padding(5.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)) {
                 entries.forEach { (screen,label,icon) ->
                     val selected=ui.selectedScreen==screen
                     val shape=RoundedCornerShape(28.dp)
                     val fill=if(selected) listOf(scheme.primary.copy(alpha=.4f),scheme.tertiary.copy(alpha=.25f)) else listOf(Color.Transparent,Color.Transparent)
-                    Column(Modifier.weight(1f).clip(shape).background(Brush.linearGradient(fill)).clickable {viewModel.selectScreen(screen)}.padding(vertical=7.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+                    Column(Modifier.weight(1f).clip(shape).background(Brush.linearGradient(fill)).clickable {viewModel.selectScreen(screen)}.padding(vertical=5.dp),horizontalAlignment=Alignment.CenterHorizontally) {
                         Icon(icon,null,Modifier.size(23.dp),tint=if(selected) scheme.primary else scheme.onSurfaceVariant)
-                        Text(label,fontSize=11.sp,color=if(selected) scheme.primary else scheme.onSurfaceVariant)
+                        Text(label,fontSize=11.sp,lineHeight=15.sp,color=if(selected) scheme.primary else scheme.onSurfaceVariant)
                     }
                 }
             }
