@@ -13,6 +13,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -168,12 +175,16 @@ internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composabl
     val photo by produceState<ImageBitmap?>(null, appearance, version) { value = appearance.readPhoto() }
     val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
-    val gradient = Brush.verticalGradient(appearanceBackdropColors(appearance.palette, scheme, glass.dark))
-    Box(Modifier.fillMaxSize().background(gradient)) {
-        photo?.let { image ->
-            Image(image, contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)
-            Box(Modifier.matchParentSize().background(glass.photoScrim(scheme)))
-        }
-        content(photo != null)
+    var dimensions by remember { mutableStateOf(IntSize.Zero) }
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    val scene = WallpaperScene(
+        appearanceBackdropColors(appearance.palette, scheme, glass.dark), glass.dark,
+        appearance.palette == AppearancePalette.PURE_WHITE,
+        photo, glass.photoScrim(scheme), dimensions, origin,
+        scheme.primary, scheme.tertiary,
+    )
+    Box(Modifier.fillMaxSize().onGloballyPositioned { dimensions=it.size; origin=it.positionInRoot() }) {
+        Canvas(Modifier.matchParentSize()) { paintWallpaper(scene) }
+        CompositionLocalProvider(LocalWallpaper provides scene) { content(photo != null) }
     }
 }

@@ -52,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.yuybox.app.ui.theme.FrostedGlass
 import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.latencyColor
 
@@ -63,34 +64,11 @@ internal fun GlassCapsule(
     shape: Shape = CircleShape,
     content: @Composable () -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    val glass = LocalGlass.current
-    Surface(
-        modifier = modifier,
-        shape = shape,
-        color = glass.chrome(scheme, minimumOpacity),
-        contentColor = scheme.onSurface,
-        border = BorderStroke(1.dp, glass.outline(scheme, selected = false)),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        content = content,
-    )
+    FrostedGlass(modifier, shape) { content() }
 }
 
-/** Accent is part of the single card surface, never a second background or extra control. */
 enum class GlassCardTone { STANDARD, FEATURE, PROFILE, RULE }
 
-/**
- * 全 App 统一的单层卡片：一个 Surface 同时承担背景、圆角与 1dp 描边，不绘制投影。
- *
- * 设计约束（避免双层边框/灰带/直角浅色块）：
- * - 不叠外层容器，也不在内容区放任何独立背景矩形；
- * - 不设置 tonalElevation（它会让 Material3 在 Surface 内再叠一层带色调的表面，
- *   在动态取色下与容器色不一致，看起来像内层面板/直角浅色块）；
- * - 不绘制阴影（shadowElevation = 0），层次完全靠 1dp 低透明度描边与背景色差，
- *   浅色主题四周不出现灰影/灰带；
- * - selected 只换容器色与描边色，不改变描边宽度，避免选中/未选中卡片边框厚薄不一。
- */
 @Composable
 fun YuyCard(
     modifier: Modifier = Modifier,
@@ -100,45 +78,9 @@ fun YuyCard(
     tone: GlassCardTone = GlassCardTone.STANDARD,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    val shape = MaterialTheme.shapes.large
-    val glass = LocalGlass.current
-    val tint = when (tone) {
-        GlassCardTone.STANDARD -> null
-        GlassCardTone.FEATURE, GlassCardTone.PROFILE -> scheme.primary
-        GlassCardTone.RULE -> scheme.secondary
-    }
-    val container = glass.card(scheme, selected, tint)
-    val border = BorderStroke(1.dp, glass.outline(scheme, selected))
-    val contentColor = if (selected) scheme.onPrimaryContainer else scheme.onSurface
-    if (onClick != null) {
-        // 使用 Surface 自带的 onClick 重载：Material3 会把涟漪裁剪在 shape 内，避免溢出圆角。
-        Surface(
-            onClick = onClick,
-            modifier = modifier,
-            shape = shape,
-            color = container,
-            contentColor = contentColor,
-            border = border,
-            tonalElevation = 0.dp,
-            shadowElevation = 0.dp,
-        ) {
-            Column(Modifier.padding(contentPadding), content = content)
-        }
-    } else {
-        Surface(
-            modifier = modifier,
-            shape = shape,
-            color = container,
-            contentColor = contentColor,
-            border = border,
-            tonalElevation = 0.dp,
-            // 不绘制 Material 阴影：Surface 阴影在委派边界外画，会与 1dp 描边叠加成
-            // 一圈不均匀的灰带（底部更厚）。层次改由描边 + 容器色差承担。
-            shadowElevation = 0.dp,
-        ) {
-            Column(Modifier.padding(contentPadding), content = content)
-        }
+    val action = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
+    FrostedGlass(modifier.then(action), MaterialTheme.shapes.extraLarge, selected) {
+        Column(Modifier.fillMaxWidth().padding(contentPadding), content=content)
     }
 }
 

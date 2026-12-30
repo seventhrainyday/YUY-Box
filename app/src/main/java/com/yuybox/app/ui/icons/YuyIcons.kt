@@ -11,6 +11,9 @@ import androidx.compose.ui.unit.dp
  * 路径数据来自 Material Design Icons（Apache-2.0）。
  */
 object YuyIcons {
+    val Notifications: ImageVector by lazy { build("Notifications", "M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.9,2 2,2zM18,16v-5c0,-3.07 -1.63,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5S10.5,3.17 10.5,4v0.68C7.64,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z") }
+    val Person: ImageVector by lazy { build("Person", "M12,12c2.21,0 4,-1.79 4,-4s-1.79,-4 -4,-4 -4,1.79 -4,4 1.79,4 4,4zM12,14c-2.67,0 -8,1.34 -8,4v2h16v-2c0,-2.66 -5.33,-4 -8,-4z") }
+
     val Add: ImageVector by lazy { build("Add", "M19,13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z") }
     val ArrowDownward: ImageVector by lazy { build("ArrowDownward", "M20,12l-1.41,-1.41L13,16.17V4h-2v12.17l-5.58,-5.59L4,12l8,8 8,-8z") }
     val ArrowDropDown: ImageVector by lazy { build("ArrowDropDown", "M7,10l5,5 5,-5z") }

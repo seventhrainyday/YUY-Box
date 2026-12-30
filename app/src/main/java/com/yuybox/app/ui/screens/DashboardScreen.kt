@@ -2,6 +2,29 @@ package com.yuybox.app.ui.screens
 
 import com.yuybox.app.ui.icons.YuyIcons
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.sp
+import com.yuybox.app.ui.theme.LocalGlass
+import com.yuybox.app.ui.components.GlassCapsule
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -85,9 +108,10 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
     }
     LazyColumn(
         modifier = modifier,
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        item(key = "brand") { DashboardHeader(viewModel) }
         if (ui.serviceStatus == ConnectionStatus.FAILED && !ui.serviceError.isNullOrBlank()) {
             item(key = "failed") { InfoBanner(ui.serviceError!!, tone = BannerTone.ERROR) }
         }
@@ -138,6 +162,8 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
         }
         item(key = "hero") { StatusHeroCard(ui, viewModel, selected, selectedChain, profilesById) }
         item(key = "traffic") { TrafficCards(ui.serviceStatus, ui.startedAt, viewModel) }
+        item(key = "kernel-route") { KernelAndRoutes(ui, viewModel) }
+        item(key = "power") { PowerOrb(ui, viewModel) }
         item(key = "quick") { QuickToggles(ui, viewModel) }
         item(key = "chain") { ChainCard(ui, selected, selectedChain, viewModel) }
         item(key = "latency") { LatencyCard(ui, viewModel, selected, selectedChain) }
@@ -148,135 +174,171 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
 
 @Composable
 private fun StatusHeroCard(
-    ui: UiState,
-    viewModel: MainViewModel,
-    selected: ProxyProfile?,
-    selectedChain: ProxyGroup?,
-    profilesById: Map<String, ProxyProfile>,
+    ui: UiState, viewModel: MainViewModel, selected: ProxyProfile?,
+    selectedChain: ProxyGroup?, profilesById: Map<String, ProxyProfile>,
 ) {
-    val status = ui.serviceStatus
-    val connected = status == ConnectionStatus.STARTED
+    val connected = ui.serviceStatus == ConnectionStatus.STARTED
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(status, ui.startedAt) {
-        while (status == ConnectionStatus.STARTED && ui.startedAt > 0) {
-            now = System.currentTimeMillis()
-            delay(1000)
+    LaunchedEffect(ui.serviceStatus, ui.startedAt) {
+        while (ui.serviceStatus == ConnectionStatus.STARTED && ui.startedAt > 0) {
+            now = System.currentTimeMillis(); delay(1000)
         }
     }
     val scheme = MaterialTheme.colorScheme
-    val (badge, badgeContent) = when (status) {
-        ConnectionStatus.STARTED -> scheme.primaryContainer to scheme.onPrimaryContainer
-        ConnectionStatus.STARTING, ConnectionStatus.STOPPING -> scheme.tertiaryContainer to scheme.onTertiaryContainer
-        ConnectionStatus.FAILED -> scheme.errorContainer to scheme.onErrorContainer
-        ConnectionStatus.STOPPED -> scheme.secondaryContainer to scheme.onSecondaryContainer
+    val duration = dashboardUptime(connected, ui.startedAt, now)
+    val currentName = when {
+        connected -> ui.connectedProfileName.ifBlank { "—" }
+        ui.settings.routeMode == RouteMode.DIRECT -> tr("直连", "Direct")
+        else -> selectedChain?.name ?: selected?.name ?: tr("选择节点", "Select a node")
     }
-    YuyCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp), tone = GlassCardTone.FEATURE) {
-        PillText(tr("连接状态", "Connection status"), container = badge, content = badgeContent)
-        Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = when {
-                        connected -> tr("隧道已建立", "Tunnel active")
-                        status == ConnectionStatus.STARTING -> tr("正在建立隧道", "Starting tunnel")
-                        status == ConnectionStatus.STOPPING -> tr("正在停止…", "Stopping…")
-                        status == ConnectionStatus.FAILED -> tr("连接失败", "Connection failed")
-                        else -> tr("未连接", "Not connected")
-                    },
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = when {
-                        selected == null && selectedChain == null && ui.settings.routeMode != RouteMode.DIRECT ->
-                            tr("还没有选择节点，请到「节点」页导入并选中一个", "No profile selected. Import one in Profiles")
-                        ui.settings.routeMode == RouteMode.DIRECT ->
-                            tr("直连模式：不经过任何代理节点", "Direct mode: bypass all proxies")
-                        selectedChain != null ->
-                            "${selectedChain.name} · " + tr("链式链路 ${selectedChain.members.size} 跳", "chain ${selectedChain.members.size} hops")
-                        selected != null -> "${selected.name} · ${Protocols.displayName(selected.type)}"
-                        else -> ""
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+    YuyCard(Modifier.fillMaxWidth(), contentPadding=PaddingValues(14.dp), tone=GlassCardTone.FEATURE) {
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Box(Modifier.size(28.dp), contentAlignment=Alignment.Center) {
+                val dot = if(connected) Color(0xFF58E7F4) else scheme.outline
+                Canvas(Modifier.size(28.dp)) {
+                    drawCircle(Brush.radialGradient(listOf(dot.copy(alpha=.65f),Color.Transparent)))
+                    drawCircle(dot, radius=4.dp.toPx())
+                    drawCircle(Color.White.copy(alpha=.9f), radius=2.dp.toPx())
+                }
             }
-            Column(horizontalAlignment = Alignment.End) {
-                PillText(
-                    when (ui.settings.serviceMode) {
-                        ServiceMode.VPN -> tr("VPN 模式", "VPN mode")
-                        ServiceMode.PROXY_ONLY -> tr("仅代理", "Proxy only")
-                    },
-                )
-                if (connected && ui.startedAt > 0) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        formatDuration(now - ui.startedAt),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text(connectionTitle(ui.serviceStatus), fontSize=26.sp, fontWeight=FontWeight.Bold, color=if(connected) scheme.primary else scheme.onSurface)
+                Text(if(connected) tr("已保持连接 ", "Connected for ")+duration else tr("轻触下方电源连接", "Tap power to connect"), style=MaterialTheme.typography.bodySmall, color=scheme.onSurfaceVariant)
+            }
+            PillText(if((if(connected) ui.connectedServiceMode else ui.settings.serviceMode.name)==ServiceMode.VPN.name) "TUN / VPN" else tr("仅代理", "Proxy"))
+        }
+        Spacer(Modifier.height(10.dp))
+        HorizontalDivider(color=scheme.outline.copy(alpha=.18f))
+        Row(Modifier.fillMaxWidth().clickable { viewModel.selectScreen(AppScreen.PROFILES) }.padding(vertical=10.dp), verticalAlignment=Alignment.CenterVertically) {
+            GlassCapsule(shape=RoundedCornerShape(14.dp)) {
+                Icon(YuyIcons.Share, null, Modifier.padding(10.dp).size(24.dp), tint=scheme.primary)
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(tr("当前节点", "Current node"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelSmall)
+                Text(currentName, maxLines=1, overflow=TextOverflow.Ellipsis, fontWeight=FontWeight.SemiBold, fontSize=19.sp)
+                if(selected!=null && selectedChain==null && ui.settings.routeMode!=RouteMode.DIRECT && (!connected || selected.name==ui.connectedProfileName)) {
+                    PillText(Protocols.displayName(selected.type))
+                }
+            }
+            Column(horizontalAlignment=Alignment.End) {
+                val ms=selected?.takeIf { !connected || it.name==ui.connectedProfileName }?.id?.let { ui.latencies[it]?.let { record -> record.urlMs ?: record.tcpMs } }
+                LatencyBadge(ms)
+                Spacer(Modifier.height(4.dp))
+                Text("›", color=scheme.primary, fontSize=20.sp)
+            }
+        }
+        HorizontalDivider(color=scheme.outline.copy(alpha=.18f))
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth()) {
+            Column(Modifier.weight(1f).clickable { viewModel.checkExitIp() }) {
+                Text(tr("出口 IP", "Exit IP"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelMedium)
+                Text(ui.exitIp?.ip ?: "—", fontSize=16.sp, maxLines=1)
+                Text(ui.exitIp?.country?.ifBlank { "—" } ?: tr("轻触检测", "Tap to check"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelSmall)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(tr("运行时长", "Uptime"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelMedium)
+                Text(duration, fontSize=16.sp)
+                val engine by com.yuybox.app.service.ServiceState.engine.collectAsStateWithLifecycle()
+                Text(com.yuybox.app.engine.EngineRegistry.displayName(engine), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun connectionTitle(status: ConnectionStatus): String = when(status) {
+    ConnectionStatus.STARTED -> tr("已连接", "Connected")
+    ConnectionStatus.STARTING -> tr("连接中", "Connecting")
+    ConnectionStatus.STOPPING -> tr("正在停止", "Stopping")
+    ConnectionStatus.FAILED -> tr("连接失败", "Failed")
+    else -> tr("未连接", "Disconnected")
+}
+
+@Composable
+private fun DashboardHeader(viewModel: MainViewModel) {
+    val scheme=MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(vertical=8.dp),verticalAlignment=Alignment.CenterVertically) {
+        GlassCapsule(Modifier.size(54.dp)) {
+            Image(painterResource(com.yuybox.app.R.drawable.ic_launcher_foreground),null,Modifier.fillMaxSize())
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text("YUY-Box", fontSize=25.sp,fontWeight=FontWeight.Bold, style=TextStyle(brush=Brush.linearGradient(listOf(scheme.onSurface,scheme.primary,scheme.tertiary))))
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                Text(tr("轻量·高速·稳定", "Light · Fast · Stable"),fontSize=11.sp,color=scheme.onSurfaceVariant)
+                Spacer(Modifier.width(5.dp))
+                PillText("v"+com.yuybox.app.BuildConfig.VERSION_NAME)
+            }
+        }
+        GlassCapsule { IconButton(onClick={viewModel.selectScreen(AppScreen.SETTINGS)}) { Icon(YuyIcons.Settings,tr("设置","Settings")) } }
+        Spacer(Modifier.width(8.dp))
+        val context=LocalContext.current
+        GlassCapsule { IconButton(onClick={context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,context.packageName))}) { Icon(YuyIcons.Notifications,tr("通知设置","Notification settings")) } }
+    }
+}
+
+@Composable
+private fun KernelAndRoutes(ui: UiState,viewModel: MainViewModel) {
+    val scheme=MaterialTheme.colorScheme
+    Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+        Text(tr("内核 Kernel","Kernel"),color=scheme.onSurfaceVariant,style=MaterialTheme.typography.bodyMedium)
+        GlassCapsule(Modifier.fillMaxWidth(),shape=RoundedCornerShape(20.dp)) {
+            Row(Modifier.padding(4.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                KernelEngine.entries.forEach { engine ->
+                    NeonSegment(com.yuybox.app.engine.EngineRegistry.displayName(engine),ui.settings.defaultEngine==engine,Modifier.weight(1f)) {
+                        viewModel.updateSettings { it.copy(defaultEngine=engine) }
+                    }
                 }
             }
         }
-        Spacer(Modifier.height(14.dp))
-        Text(tr("路由模式", "Route mode"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            RouteMode.values().forEach { mode ->
-                FilterChip(
-                    selected = ui.settings.routeMode == mode,
-                    onClick = { viewModel.updateSettings { it.copy(routeMode = mode) } },
-                    label = {
-                        Text(
-                            when (mode) {
-                                RouteMode.GLOBAL -> tr("全局", "Global")
-                                RouteMode.RULE -> tr("规则", "Rule")
-                                RouteMode.DIRECT -> tr("直连", "Direct")
-                            },
-                        )
-                    },
-                    leadingIcon = if (ui.settings.routeMode == mode) {
-                        { androidx.compose.material3.Icon(YuyIcons.Check, contentDescription = null) }
-                    } else {
-                        null
-                    },
-                )
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Text(tr("路由模式","Route mode"),Modifier.weight(1f),color=scheme.onSurfaceVariant)
+            TextButton(onClick={viewModel.selectScreen(AppScreen.ROUTING)}) { Text(tr("更多规则 ›","More rules ›")) }
+        }
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            listOf(RouteMode.RULE,RouteMode.GLOBAL,RouteMode.DIRECT).forEach { mode ->
+                NeonSegment(when(mode) { RouteMode.RULE->tr("☷ 规则","☷ Rule"); RouteMode.GLOBAL->tr("◎ 全局","◎ Global"); RouteMode.DIRECT->tr("⇥ 直连","⇥ Direct") },ui.settings.routeMode==mode,Modifier.weight(1f)) { viewModel.updateSettings { it.copy(routeMode=mode) } }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        when (ui.settings.routeMode) {
-            RouteMode.GLOBAL -> InfoBanner(
-                tr(
-                    "全局模式下自定义路由规则不生效：全部流量都走所选节点。需要分流请切到「规则」模式。",
-                    "Global mode ignores your custom routing rules: all traffic goes through the selected profile. Switch to Rule mode for split routing.",
-                ),
-                tone = BannerTone.WARN,
-            )
-            RouteMode.DIRECT -> InfoBanner(
-                tr(
-                    "直连模式：全部流量直接出网，路由规则与代理节点都不生效。",
-                    "Direct mode: all traffic goes out directly; routing rules and proxies are inactive.",
-                ),
-                tone = BannerTone.WARN,
-            )
-            RouteMode.RULE -> InfoBanner(
-                tr(
-                    "规则模式：按规则顺序匹配，未匹配的流量走所选节点。",
-                    "Rule mode: traffic is matched in rule order; unmatched traffic uses the selected profile.",
-                ),
-                tone = BannerTone.INFO,
-            )
+        if(ui.settings.routeMode!=RouteMode.RULE) InfoBanner(
+            if(ui.settings.routeMode==RouteMode.GLOBAL) tr("全局模式：自定义路由规则不生效。","Global mode: custom routing rules are inactive.") else tr("直连模式：代理节点与路由规则均不生效。","Direct mode: proxy nodes and routing rules are inactive."), tone=BannerTone.WARN)
+    }
+}
+
+@Composable
+private fun NeonSegment(label:String,selected:Boolean,modifier:Modifier=Modifier,onClick:()->Unit) {
+    val scheme=MaterialTheme.colorScheme
+    val shape=RoundedCornerShape(15.dp)
+    val colors=if(selected) listOf(scheme.primary.copy(alpha=.7f),scheme.tertiary.copy(alpha=.8f)) else listOf(Color.Transparent,Color.Transparent)
+    Box(modifier.clip(shape).background(Brush.linearGradient(colors)).border(.8.dp,if(selected) scheme.primary else scheme.outline.copy(alpha=.25f),shape).clickable(onClick=onClick).padding(vertical=11.dp),contentAlignment=Alignment.Center) {
+        Text(label,fontSize=14.sp,fontWeight=if(selected) FontWeight.SemiBold else FontWeight.Normal,color=if(selected && !LocalGlass.current.dark) Color.White else scheme.onSurface,maxLines=1)
+    }
+}
+
+@Composable
+private fun PowerOrb(ui:UiState,viewModel:MainViewModel) {
+    val connected=ui.serviceStatus==ConnectionStatus.STARTED
+    val starting=ui.serviceStatus==ConnectionStatus.STARTING
+    val scheme=MaterialTheme.colorScheme
+    val ring=if(connected || starting) listOf(Color(0xFF52E8FF),Color(0xFF8154FF),Color(0xFFC575FF),Color(0xFF52E8FF)) else listOf(Color(0xFF526980),Color(0xFF343B65),Color(0xFF526980))
+    Box(Modifier.fillMaxWidth().height(170.dp),contentAlignment=Alignment.Center) {
+        Canvas(Modifier.fillMaxWidth().height(170.dp)) {
+            drawOval(Brush.horizontalGradient(ring.map { it.copy(alpha=.3f) }), topLeft=Offset(size.width*.08f,size.height*.35f),size=Size(size.width*.84f,size.height*.48f),style=Stroke(1.dp.toPx()))
+            drawCircle(Brush.radialGradient(listOf(ring.first().copy(alpha=if(connected) .28f else .08f),Color.Transparent)),radius=size.height*.6f)
+            drawCircle(Brush.sweepGradient(ring),radius=size.height*.43f,style=Stroke(1.dp.toPx()))
+            drawCircle(Brush.sweepGradient(ring),radius=size.height*.38f,style=Stroke(5.dp.toPx()))
+            drawCircle(Brush.sweepGradient(ring.map { it.copy(alpha=.25f) }),radius=size.height*.39f,style=Stroke(15.dp.toPx()))
         }
-        if (selected != null && selected.detourProfileId != null) {
-            Spacer(Modifier.height(8.dp))
-            val chainNames = buildChainNames(selected, profilesById)
-            Text(
-                tr("链式代理：", "Chain: ") + chainNames.joinToString(" → "),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        Box(Modifier.size(118.dp).clip(CircleShape).background(Brush.radialGradient(listOf(scheme.surfaceContainerHigh,scheme.background))).border(1.dp,Brush.sweepGradient(ring.map { it.copy(alpha=.5f) }),CircleShape).clickable(enabled=!ui.busy || connected || starting) {
+            if(connected || starting) viewModel.disconnect() else viewModel.connect()
+        }.semantics { contentDescription=if(connected || starting) "Disconnect / 断开连接" else "Connect / 连接" },contentAlignment=Alignment.Center) {
+            Column(horizontalAlignment=Alignment.CenterHorizontally) {
+                Icon(YuyIcons.PowerSettingsNew,null,Modifier.size(32.dp),tint=if(connected) scheme.primary else scheme.onSurfaceVariant)
+                Text(connectionTitle(ui.serviceStatus),fontSize=15.sp)
+                Text(if(connected || starting) tr("点击断开","Tap to disconnect") else tr("点击连接","Tap to connect"),fontSize=10.sp,color=scheme.onSurfaceVariant)
+            }
         }
     }
 }
@@ -313,44 +375,35 @@ private fun TrafficCards(status: ConnectionStatus, startedAt: Long, viewModel: M
         }
     }
     val scheme = MaterialTheme.colorScheme
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            MetricCard(tr("上行", "Upload"), formatSpeed(traffic.uplinkBps), YuyIcons.ArrowUpward, Modifier.weight(1f))
-            MetricCard(tr("下行", "Download"), formatSpeed(traffic.downlinkBps), YuyIcons.ArrowDownward, Modifier.weight(1f))
-            MetricCard(tr("会话流量", "Session"), formatBytes(traffic.uploadTotal + traffic.downloadTotal), null, Modifier.weight(1f))
+    YuyCard(Modifier.fillMaxWidth(),contentPadding=PaddingValues(14.dp),tone=GlassCardTone.FEATURE) {
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            TrafficMetric(tr("上传","Upload"), if(traffic.available) formatSpeed(traffic.uplinkBps) else "—", if(traffic.available) "↑ "+formatBytes(traffic.uploadTotal) else "—",YuyIcons.ArrowUpward,scheme.primary,Modifier.weight(1f))
+            TrafficMetric(tr("下载","Download"),if(traffic.available) formatSpeed(traffic.downlinkBps) else "—",if(traffic.available) "↓ "+formatBytes(traffic.downloadTotal) else "—",YuyIcons.ArrowDownward,scheme.tertiary,Modifier.weight(1f))
+            TrafficMetric(tr("总流量","Total"),if(traffic.available) formatBytes(traffic.uploadTotal+traffic.downloadTotal) else "—",tr("本次会话","Session"),null,scheme.onSurfaceVariant,Modifier.weight(1f))
         }
-        YuyCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp), tone = GlassCardTone.FEATURE) {
-            Text(tr("实时流量曲线", "Live traffic"), style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(4.dp))
-            if (points.isEmpty()) {
-                Text(
-                    if (status == ConnectionStatus.STARTED) tr("等待流量采样…", "Waiting for traffic samples…")
-                    else tr("连接后显示最近 30 个采样点。", "Shows up to 30 samples after connecting."),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant,
-                )
-            } else {
-                TrafficChart(
-                    points = points,
-                    guide = scheme.outline.copy(alpha = 0.20f),
-                    upload = scheme.tertiary,
-                    download = scheme.primary,
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    tr("虚线：上行 · 实线：下行", "Dashed: upload · Solid: download"),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onSurfaceVariant,
-                )
-                val peak = formatSpeed(trafficPeak(points))
-                Text(
-                    tr("共用刻度：0–$peak", "Shared scale: 0–$peak"),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onSurfaceVariant,
-                )
-            }
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
+            Text("● "+tr("下载","Down"),fontSize=10.sp,color=scheme.primary)
+            Spacer(Modifier.width(12.dp))
+            Text("● "+tr("上传","Up"),fontSize=10.sp,color=scheme.tertiary)
         }
+        TrafficChart(points,scheme.outline.copy(alpha=.15f),scheme.tertiary,scheme.primary,Modifier.fillMaxWidth().height(76.dp))
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+            listOf("−30s","−20s","−10s",tr("实时","Live")).forEach { Text(it,fontSize=9.sp,color=scheme.onSurfaceVariant) }
+        }
+        if(points.isEmpty()) Text(if(status==ConnectionStatus.STARTED) tr("等待流量采样…","Waiting for samples…") else tr("连接后显示实时流量","Connect to see live traffic"),fontSize=10.sp,color=scheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun TrafficMetric(title:String,value:String,detail:String,icon:androidx.compose.ui.graphics.vector.ImageVector?,accent:Color,modifier:Modifier) {
+    Column(modifier) {
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            if(icon!=null) { Icon(icon,null,Modifier.size(19.dp),tint=accent); Spacer(Modifier.width(3.dp)) }
+            Text(title,fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text(value,fontSize=16.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
+        Text(detail,fontSize=9.sp,color=accent,maxLines=1,overflow=TextOverflow.Ellipsis)
     }
 }
 

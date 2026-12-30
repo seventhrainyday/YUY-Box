@@ -70,7 +70,7 @@ class RestoreDiffTest {
                 subscription("s-d", "SD 新增"),
             ),
             settings = AppSettings(
-                themeMode = ThemeMode.DARK,
+                themeMode = ThemeMode.LIGHT,
                 bypassCn = true,
                 dns = DnsSettings(fakeIp = true),
             ),
@@ -147,7 +147,7 @@ class RestoreDiffTest {
     @Test
     fun settingsOnlyChangeIsCounted() {
         val current = BackupPayload(settings = AppSettings())
-        val incoming = BackupPayload(settings = AppSettings(themeMode = ThemeMode.DARK))
+        val incoming = BackupPayload(settings = AppSettings(themeMode = ThemeMode.LIGHT))
 
         val diff = BackupCodec.preview(current, incoming)
 

@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -48,26 +49,34 @@ internal fun TrafficChart(
         if (points.isEmpty()) return@Canvas
         val peak = trafficPeak(points)
         val first = TRAFFIC_WINDOW_SAMPLES - points.size
-        fun series(color: Color, dashed: Boolean, rate: (TrafficPoint) -> Long) {
-            val path = Path()
-            points.forEachIndexed { index, point ->
-                val x = left + (index + first) * step
-                val y = bottom - height * trafficFraction(rate(point), peak)
-                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        fun series(color: Color, rate: (TrafficPoint) -> Long) {
+            val positions=points.mapIndexed { index, point ->
+                Offset(left+(index+first)*step,bottom-height*trafficFraction(rate(point),peak))
             }
-            if (points.size == 1) {
-                drawCircle(color, radius = if (dashed) 1.dp.toPx() else inset,
-                    center = Offset(right, bottom - height * trafficFraction(rate(points.single()), peak)))
-            } else {
-                drawPath(path, color, style = Stroke(
-                    width = 2.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round,
-                    pathEffect = if (dashed) PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 5.dp.toPx())) else null,
-                ))
+            val path=Path().apply {
+                moveTo(positions.first().x,positions.first().y)
+                positions.zipWithNext().forEach { (a,b) ->
+                    val mid=(a.x+b.x)/2
+                    cubicTo(mid,a.y,mid,b.y,b.x,b.y)
+                }
             }
+            if(positions.size>1) {
+                val area=Path().apply {
+                    addPath(path)
+                    lineTo(positions.last().x,bottom)
+                    lineTo(positions.first().x,bottom)
+                    close()
+                }
+                drawPath(area,Brush.verticalGradient(listOf(color.copy(alpha=.30f),Color.Transparent)))
+                drawPath(path,color.copy(alpha=.13f),style=Stroke(7.dp.toPx(),cap=StrokeCap.Round))
+                drawPath(path,color,style=Stroke(1.8.dp.toPx(),cap=StrokeCap.Round))
+            }
+            val endpoint=positions.last()
+            drawCircle(Brush.radialGradient(listOf(color.copy(alpha=.8f),Color.Transparent),endpoint,7.dp.toPx()),7.dp.toPx(),endpoint)
+            drawCircle(color,2.5.dp.toPx(),endpoint)
+            drawCircle(Color.White.copy(alpha=.9f),1.dp.toPx(),endpoint)
         }
-        series(download, dashed = false, TrafficPoint::down)
-        series(upload, dashed = true, TrafficPoint::up)
+        series(download, TrafficPoint::down)
+        series(upload, TrafficPoint::up)
     }
 }

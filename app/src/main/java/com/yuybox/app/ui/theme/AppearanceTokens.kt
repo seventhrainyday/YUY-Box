@@ -39,7 +39,7 @@ internal enum class AppearancePalette(val wire: String, val zh: String, val en: 
 }
 
 internal const val MIN_GLASS_OPACITY = 45
-internal const val DEFAULT_GLASS_OPACITY = 76
+internal const val DEFAULT_GLASS_OPACITY = 72
 internal const val MAX_GLASS_OPACITY = 100
 
 /** Keep photos visible in gutters; even black/white photos cannot exceed these backdrop bounds. */
@@ -63,9 +63,9 @@ internal data class GlassTokens(val opacity: Int, val dark: Boolean) {
 
     // One border only, independent of slider and selected state thickness.
     fun outline(scheme: ColorScheme, selected: Boolean) = if (selected) {
-        scheme.primary.copy(alpha = 0.72f)
+        Color(0xFF25E1F5)
     } else {
-        scheme.outline.copy(alpha = if (dark) 0.30f else 0.23f)
+        Color.White.copy(alpha = if (dark) 0.48f else 0.70f)
     }
 }
 
@@ -91,8 +91,8 @@ private data class PaletteColors(
 
 private val presetColors = mapOf(
     AppearancePalette.LIQUID_GLASS to PaletteColors(
-        Color(0xFF3E438D), Color(0xFFDFE2FF), Color(0xFFF4F5FE), Color(0xFFE5E8F9),
-        Color(0xFFC2C8FF), Color(0xFF343A69), Color(0xFF101424), Color(0xFF252C45),
+        Color(0xFF0749AE), Color(0xFF9DDCF4), Color(0xFF99BDF5), Color(0xFFC3D8F5),
+        Color(0xFF66E5FF), Color(0xFF253A78), Color(0xFF02081D), Color(0xFF142342),
     ),
     AppearancePalette.PURE_WHITE to PaletteColors(
         Color(0xFF33465F), Color(0xFFDFE6F0), Color.White, Color(0xFFF2F4F7),
@@ -112,9 +112,9 @@ private val presetColors = mapOf(
 internal fun appearanceBackdropColors(palette: AppearancePalette?, scheme: ColorScheme, dark: Boolean): List<Color> =
     when (palette) {
         AppearancePalette.LIQUID_GLASS -> if (dark) {
-            listOf(Color(0xFF101A32), Color(0xFF221A36), Color(0xFF13172B))
+            listOf(Color(0xFF020619), Color(0xFF071331), Color(0xFF080321))
         } else {
-            listOf(Color(0xFFEBF0FF), Color(0xFFF3EAFE), Color(0xFFEAF0FF))
+            listOf(Color(0xFF7CBFF3), Color(0xFFB3AAF1), Color(0xFF75B5EF))
         }
         AppearancePalette.PURE_WHITE -> if (dark) listOf(scheme.background, scheme.background) else listOf(Color.White, Color.White)
         else -> listOf(scheme.background, scheme.surfaceContainerLow, scheme.background)
@@ -127,8 +127,8 @@ internal fun presetColorScheme(palette: AppearancePalette, dark: Boolean): Color
     val selected = if (dark) p.darkSelected else p.lightSelected
     val background = if (dark) p.darkBackground else p.lightBackground
     val card = if (dark) p.darkCard else p.lightCard
-    val content = if (dark) Color(0xFFF6EFF5) else Color(0xFF211C22)
-    val secondary = if (dark) Color(0xFFDBCFDB) else Color(0xFF3A333D)
+    val content = if (dark) Color(0xFFF0F5FF) else Color(0xFF071C40)
+    val secondary = if (dark) Color(0xFFB7C8E7) else Color(0xFF263F68)
     val tone2 = if (dark) Color(0xFFAAB3C8) else Color(0xFF3C495D)
     val tone2Background = if (dark) Color(0xFF333D51) else Color(0xFFDFE8F5)
     val softOutline = if (dark) Color(0xFF5B5462) else Color(0xFFB9ACB9)
@@ -142,7 +142,7 @@ internal fun presetColorScheme(palette: AppearancePalette, dark: Boolean): Color
         onSecondary = if (dark) Color(0xFF17101B) else Color.White,
         secondaryContainer = tone2Background,
         onSecondaryContainer = content,
-        tertiary = if (dark) Color(0xFFF3CD90) else Color(0xFF62441E),
+        tertiary = if (dark) Color(0xFFC795FF) else Color(0xFF642CAF),
         tertiaryContainer = if (dark) Color(0xFF4D381E) else Color(0xFFFFE4BB),
         onTertiary = if (dark) Color(0xFF201306) else Color.White,
         onTertiaryContainer = content,

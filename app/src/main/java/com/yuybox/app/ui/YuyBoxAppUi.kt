@@ -15,6 +15,16 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.WindowInsetsSides
+import com.yuybox.app.ui.theme.FrostedGlass
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -577,7 +587,7 @@ private fun MainScaffold(
                 containerColor = Color.Transparent,
                 contentColor = scheme.onBackground,
                 topBar = {
-                    CenterAlignedTopAppBar(
+                    if (ui.selectedScreen !in listOf(AppScreen.DASHBOARD, AppScreen.PROFILES, AppScreen.ROUTING)) CenterAlignedTopAppBar(
                         title = {
                             GlassCapsule {
                                 Text(
@@ -610,7 +620,8 @@ private fun MainScaffold(
                         ),
                     )
                 },
-                bottomBar = { ConnectionBar(ui, viewModel) },
+                bottomBar = { FloatingNavigation(ui, viewModel) },
+                contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 snackbarHost = { SnackbarHost(snackbarHostState) },
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) {
@@ -624,9 +635,24 @@ private fun MainScaffold(
                         AppScreen.CONNECTIONS -> ConnectionsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.LOGS -> LogsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.BACKUP -> BackupScreen(ui, viewModel, Modifier.fillMaxSize())
-                        AppScreen.SETTINGS -> SettingsScreen(
-                            ui, viewModel, appearance, hasPhoto, onChoosePhoto, onClearPhoto, Modifier.fillMaxSize(),
-                        )
+                        AppScreen.SETTINGS -> Column(Modifier.fillMaxSize()) {
+                            androidx.compose.foundation.lazy.LazyRow(
+                                contentPadding=PaddingValues(horizontal=16.dp,vertical=6.dp),
+                                horizontalArrangement=Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(drawerEntries.size) { index ->
+                                    val entry=drawerEntries[index]
+                                    GlassCapsule {
+                                        TextButton(onClick={viewModel.selectScreen(entry.screen)}) {
+                                            Icon(entry.icon,null,Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(tr(entry.zh,entry.en),fontSize=12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                            SettingsScreen(ui,viewModel,appearance,hasPhoto,onChoosePhoto,onClearPhoto,Modifier.weight(1f))
+                        }
                         AppScreen.CONFIG_PREVIEW -> ConfigPreviewScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.ABOUT -> AboutScreen(ui, viewModel, Modifier.fillMaxSize())
                     }
@@ -762,6 +788,40 @@ private fun ConnectedButton(connected: Boolean, starting: Boolean, busy: Boolean
                     contentDescription = if (connected) tr("断开连接", "Disconnect") else tr("连接", "Connect"),
                     modifier = Modifier.size(26.dp),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingNavigation(ui: UiState, viewModel: MainViewModel) {
+    val scheme=MaterialTheme.colorScheme
+    val entries=listOf(
+        Triple(AppScreen.DASHBOARD,tr("首页","Home"),YuyIcons.Home),
+        Triple(AppScreen.PROFILES,tr("节点","Nodes"),YuyIcons.Dns),
+        Triple(AppScreen.ROUTING,tr("规则","Rules"),YuyIcons.Tune),
+        Triple(AppScreen.LOGS,tr("日志","Logs"),YuyIcons.Article),
+        Triple(AppScreen.SETTINGS,tr("我的","Mine"),YuyIcons.Person),
+    )
+    Column(Modifier.navigationBarsPadding().padding(horizontal=16.dp).padding(bottom=8.dp)) {
+        if(ui.selectedScreen!=AppScreen.DASHBOARD && (ui.serviceStatus==ConnectionStatus.STARTED || ui.serviceStatus==ConnectionStatus.STARTING)) {
+            Row(Modifier.fillMaxWidth().padding(bottom=6.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.End) {
+                GlassCapsule {
+                    TextButton(onClick=viewModel::disconnect) { Text(tr("断开连接","Disconnect"),fontSize=11.sp) }
+                }
+            }
+        }
+        FrostedGlass(Modifier.fillMaxWidth(),CircleShape) {
+            Row(Modifier.fillMaxWidth().padding(5.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)) {
+                entries.forEach { (screen,label,icon) ->
+                    val selected=ui.selectedScreen==screen
+                    val shape=RoundedCornerShape(28.dp)
+                    val fill=if(selected) listOf(scheme.primary.copy(alpha=.4f),scheme.tertiary.copy(alpha=.25f)) else listOf(Color.Transparent,Color.Transparent)
+                    Column(Modifier.weight(1f).clip(shape).background(Brush.linearGradient(fill)).clickable {viewModel.selectScreen(screen)}.padding(vertical=7.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+                        Icon(icon,null,Modifier.size(23.dp),tint=if(selected) scheme.primary else scheme.onSurfaceVariant)
+                        Text(label,fontSize=11.sp,color=if(selected) scheme.primary else scheme.onSurfaceVariant)
+                    }
+                }
             }
         }
     }

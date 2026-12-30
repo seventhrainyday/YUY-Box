@@ -351,8 +351,8 @@ enum class PerAppVpnMode {
 @Serializable
 data class AppSettings(
     // 外观与语言
-    val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val dynamicColor: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val dynamicColor: Boolean = false,
     val language: String = "system", // system / zh / en
     // 日志
     val logLevel: LogLevel = LogLevel.INFO,
