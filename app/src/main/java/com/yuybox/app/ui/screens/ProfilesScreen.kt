@@ -75,6 +75,7 @@ import com.yuybox.app.ui.theme.formatBytes
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -103,6 +104,8 @@ import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.ui.state.ImportReport
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.state.enabledProfiles
+import com.yuybox.app.ui.state.routingSnapshot
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.GroupType
@@ -232,17 +235,20 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     }
 
     val density = LocalGlass.current.nodeDensity
-    val online = ui.profiles.count { it.usable && nodeMeasuredLatency(ui, it.id) != null }
+    // A saved measurement must not put a disabled subscription back into the preferred list.
+    val eligible = remember(ui.profiles, ui.subscriptions) {
+        ui.routingSnapshot().enabledProfiles().filter { it.usable }.mapTo(hashSetOf()) { it.id }
+    }
+    val online = eligible.filterTo(hashSetOf()) { nodeMeasuredLatency(ui, it) != null }
     val preferredIds = if (sortMode == ProfileSort.LATENCY) {
-        filtered.filter { it.usable && nodeMeasuredLatency(ui, it.id) != null }.take(3).map { it.id }.toSet()
+        filtered.asSequence().map { it.id }.filter { it in online }.take(3).toSet()
     } else emptySet()
-    val preferred = filtered.filter { it.id in preferredIds }
-    val otherProfiles = filtered.filter { it.id !in preferredIds }
-    Box(modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize()) {
+    val (preferred, otherProfiles) = filtered.partition { it.id in preferredIds }
+    Column(modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.fillMaxWidth().weight(1f)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(tr("节点", "Nodes"), fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                NodePill(tr("$online 在线", "$online online"), accented = true)
+                NodePill(tr("${online.size} 在线", "${online.size} online"), accented = true)
                 Spacer(Modifier.weight(1f))
                 NodeRoundButton(YuyIcons.Refresh, tr("更新全部订阅", "Refresh all subscriptions"), enabled = !ui.busy && !ui.refreshingSubscriptions && ui.subscriptions.any { it.enabled }) {
                     viewModel.updateAllSubscriptions()
@@ -366,8 +372,8 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 InfoBanner(progress.label + " " + progress.done + "/" + progress.total, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp), tone = BannerTone.INFO)
             }
             LazyColumn(
-                state = listState, modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 76.dp),
+                state = listState, modifier = Modifier.weight(1f).testTag("node-list"),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(density.listGap),
             ) {
                 item(key = "subscriptions") {
@@ -391,7 +397,9 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 item(key = "preferred") {
                     Column(verticalArrangement = Arrangement.spacedBy(density.preferredGap)) {
                         if (preferred.isNotEmpty()) {
-                            NodeSectionHeading(tr("优选节点", "Preferred nodes"), tr("按延迟排序 ↕", "By latency ↕"), onAction = { filtersOpen = !filtersOpen })
+                            NodeSectionHeading(tr("优选节点", "Preferred nodes"),
+                                tr("手动拖拽 ↕", "Manual order ↕"), onAction = { sortMode = ProfileSort.MANUAL },
+                                count = preferred.size)
                             preferred.forEach { profile ->
                                 ProfileCard(
                                     profile = profile,
@@ -431,13 +439,18 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                                 )
                             }
                         }
-                        val manual = sortMode == ProfileSort.MANUAL
-                        NodeSectionHeading(
-                            tr("全部节点", "All nodes"),
-                            if (manual) tr("按延迟排序 ↕", "By latency ↕") else tr("手动拖拽 ↕", "Manual order ↕"),
-                            onAction = { sortMode = if (manual) ProfileSort.LATENCY else ProfileSort.MANUAL },
-                            count = filtered.size,
-                        )
+                        if (preferred.isEmpty()) {
+                            val manual = sortMode == ProfileSort.MANUAL
+                            NodeSectionHeading(
+                                tr("全部节点", "All nodes"),
+                                if (manual) tr("按延迟排序 ↕", "By latency ↕") else tr("手动拖拽 ↕", "Manual order ↕"),
+                                onAction = { sortMode = if (manual) ProfileSort.LATENCY else ProfileSort.MANUAL },
+                                count = filtered.size,
+                            )
+                        } else if (otherProfiles.isNotEmpty()) {
+                            NodeSectionHeading(tr("其他节点", "Other nodes"), tr("筛选和排序", "Filter and sort"),
+                                onAction = { filtersOpen = !filtersOpen }, count = otherProfiles.size)
+                        }
                         if (filtered.isEmpty()) EmptyState(
                             title = if (ui.profiles.isEmpty()) tr("还没有节点", "No profiles yet") else tr("没有匹配的节点", "No matching profiles"),
                             subtitle = if (ui.profiles.isEmpty()) tr("点右上角更多菜单导入节点或添加订阅", "Open the top-right menu to import nodes or add subscriptions") else tr("试试清空搜索或切换分组筛选", "Clear search or switch group filters"), icon = YuyIcons.Search,
@@ -498,8 +511,11 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 }
             }
         }
-        GlassCapsule(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)) {
-            Row(Modifier.clickable(enabled = filtered.any { it.usable } && ui.testProgress == null) { viewModel.testBatchTcp(filtered.map { it.id }) }.padding(horizontal = 18.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Measure the floating action outside the scroll viewport so it cannot cover a row.
+        GlassCapsule(Modifier.padding(vertical = 7.dp).testTag("node-latency-action")) {
+            Row(Modifier.clickable(enabled = filtered.any { it.id in eligible } && ui.testProgress == null) {
+                viewModel.testBatchTcp(filtered.map { it.id }.filter { it in eligible })
+            }.padding(horizontal = 18.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(YuyIcons.Speed, contentDescription = null, modifier = Modifier.size(20.dp))
                 Text(if (query.isBlank() && filterGroup == null) tr("测速 · 全部延迟", "Test · All latencies") else tr("测速 · 筛选结果", "Test · Filtered"), style = MaterialTheme.typography.labelLarge)
             }
@@ -715,7 +731,8 @@ private fun ProfileCard(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     NodeProtocolPill(profile)
                     if (profile.source == ProfileSource.SUBSCRIPTION) {
-                        NodePill(tr("订阅", "Subscription"))
+                        val disabled = ui.subscriptions.any { it.id == profile.subscriptionId && !it.enabled }
+                        NodePill(if (disabled) tr("订阅已禁用", "Subscription disabled") else tr("订阅", "Subscription"))
                     }
                 }
                 Spacer(Modifier.height(2.dp))

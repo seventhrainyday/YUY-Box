@@ -15,6 +15,7 @@ import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.onNodeWithTag
@@ -151,13 +152,24 @@ class ScreenPreviewTest {
             }
             compose.onNodeWithText("按延迟排序 ↕").performClick()
             compose.onNodeWithText("优选节点").assertIsDisplayed()
+            compose.onNodeWithText("共 3 个").assertIsDisplayed()
+            compose.onNodeWithText("其他节点").assertIsDisplayed()
+            compose.onNodeWithText("共 1 个").assertIsDisplayed()
             compose.onNodeWithText("● 已选择", useUnmergedTree = true).assertIsDisplayed()
             compose.onNodeWithText("● 当前使用", useUnmergedTree = true).assertDoesNotExist()
             compose.onNodeWithText("VLESS · Reality", useUnmergedTree = true).assertIsDisplayed()
+            val list = compose.onNodeWithTag("node-list").fetchSemanticsNode().boundsInRoot
+            val testButton = compose.onNodeWithTag("node-latency-action").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertTrue("Latency action obscures a node", list.bottom <= testButton.top)
             capture("nodes-light-fixture", AppScreen.PROFILES)
 
+            val original = snapshot.value.subscriptions.single()
+            compose.runOnIdle { snapshot.value = snapshot.value.copy(subscriptions = listOf(original.copy(enabled = false))) }
+            compose.onNodeWithText("2 在线").assertIsDisplayed()
+            compose.onAllNodes(hasText("共 2 个")).assertCountEquals(2)
+
             compose.runOnIdle {
-                snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.ROUTING, rules = listOf(
+                snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.ROUTING, subscriptions = listOf(original), rules = listOf(
                     RouteRule("a", RuleType.PACKAGE, "com.android.settings", "设置 走代理", OutboundRefs.profile("east")),
                     RouteRule("b", RuleType.PACKAGE, "com.android.systemui", "系统界面 直连", OutboundRefs.DIRECT),
                     RouteRule("c", RuleType.PACKAGE, "com.android.providers.downloads", "下载 拒绝", OutboundRefs.BLOCK),
