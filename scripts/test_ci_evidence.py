@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 
@@ -83,6 +84,51 @@ class CiEvidenceTest(unittest.TestCase):
 
     def test_missing_api_artifact_is_rejected(self):
         shutil.rmtree(self.api34)
+        self.rejected()
+
+    def test_symlink_file_is_rejected_even_with_matching_content(self):
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / "config"
+            target.write_bytes(self.config.read_bytes())
+            self.config.unlink()
+            self.config.symlink_to(target)
+            self.rejected()
+
+    def test_symlink_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as outside:
+            original = self.unit / "core-model"
+            target = Path(outside) / "module"
+            shutil.move(original, target)
+            original.symlink_to(target, target_is_directory=True)
+            self.rejected()
+
+    def test_symlink_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as outside:
+            link = Path(outside) / "evidence"
+            link.symlink_to(self.root, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                module.verify(link, SHA)
+
+    def test_unreadable_subtree_is_rejected(self):
+        def inaccessible(root, *, onerror, **kwargs):
+            onerror(PermissionError("unreadable subtree"))
+            return iter(())
+        with patch.object(module.os, "walk", side_effect=inaccessible):
+            self.rejected()
+
+    def test_extra_file_outside_test_roots_is_rejected(self):
+        for folder in (self.root, self.unit, self.api34, self.parser.parent,
+                       self.api34 / "appearance-screenshots"):
+            with self.subTest(folder=folder.name):
+                extra = folder / "unexpected.txt"
+                extra.write_text("unreported")
+                self.rejected()
+                extra.unlink()
+
+    def test_unexpected_artifact_is_rejected(self):
+        extra = self.root / ("unit-evidence-" + "b" * 40)
+        extra.mkdir()
+        (extra / "unit-results.json").write_text("{}")
         self.rejected()
 
     def test_wrong_device_is_rejected(self):

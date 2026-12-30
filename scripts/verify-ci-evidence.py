@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -36,6 +37,42 @@ PARSER_FILES = {
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def verify_tree(root, commit):
+    """Reject links/special files before opening evidence, and enforce artifact roots."""
+    require(not any(p.is_symlink() for p in (root, *root.parents)), 'Symlink evidence root')
+    require(root.is_dir(), 'Missing evidence root')
+    unit = f'unit-evidence-{commit}'
+    native = f'native-parser-evidence-{commit}'
+    allowed_files = {'run.json', f'{unit}/unit-results.json',
+                     f'{native}/native-config-parser-results.txt'}
+    allowed_files.update(f'{native}/{name}' for _, name in PARSER_FILES)
+    allowed_roots = [f'{unit}/{name}/' for name in UNIT_ROOTS]
+    for api in (26, 34):
+        folder = f'instrumented-evidence-{commit}-api{api}'
+        allowed_files.update(f'{folder}/{name}' for name in
+                             ('instrumented-results.json', 'instrumented-device.txt'))
+        allowed_files.update(f'{folder}/appearance-screenshots/{name}' for name in
+                             (*SCREENSHOTS, 'manifest.txt', 'commit.txt'))
+        allowed_roots.append(f'{folder}/app/build/outputs/androidTest-results/connected/')
+    def traversal_error(error):
+        raise error
+
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=traversal_error):
+        for name in dirs + files:
+            path = Path(directory) / name
+            require(not path.is_symlink(), 'Symlink in evidence tree')
+            require(path.is_dir() or path.is_file(), 'Special file in evidence tree')
+            relative = path.relative_to(root).as_posix()
+            if path.is_file():
+                require(relative in allowed_files or any(relative.startswith(p) for p in allowed_roots),
+                        'Unexpected file outside evidence roots')
+            else:
+                prefix = relative + '/'
+                require(any(p.startswith(prefix) for p in allowed_files) or
+                        any(p.startswith(prefix) or prefix.startswith(p) for p in allowed_roots),
+                        'Unexpected directory outside evidence roots')
 
 
 def verify_png(path):
@@ -104,6 +141,7 @@ def verify_tests(directory, kind, commit, required_roots):
 
 def verify(root, commit):
     require(bool(re.fullmatch(r'[0-9a-f]{40}', commit)), 'Full commit SHA required')
+    verify_tree(root, commit)
     result = {'commit': commit, 'unit': verify_tests(root / f'unit-evidence-{commit}',
               'unit', commit, UNIT_ROOTS)}
     for api in (26, 34):
