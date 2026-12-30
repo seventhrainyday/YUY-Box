@@ -13,7 +13,7 @@
 - 应用 versionName（versionCode）：
 - APK 路径 / ABI / SHA-256：
 - commit / tag：
-- 当前内核与版本（sing-box 1.14.11 / Mihomo v1.19.0 / Xray v26.9.30）：
+- 当前内核与版本（sing-box 1.14.12 / Mihomo v1.19.36 / Xray v26.12.22）：
 - 路由模式（全局 / 规则 / 直连）：
 - 节点/链式组（脱敏标识；不含凭据与真实地址）：
 - 服务端/测试目标（脱敏，如节点 A=前端、节点 B=落地）：

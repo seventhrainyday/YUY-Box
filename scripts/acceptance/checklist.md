@@ -3,15 +3,14 @@
 > 使用前先填写设备、APK SHA-256、commit、内核版本。每项完成后把证据放到 `evidence/<run-id>/<device>/<item-id>/`，
 > 并在 `ACCEPTANCE.md` 对应行填写状态与证据路径。**没有证据的项保持未实测；环境限制项写原因，不能写成通过。**
 >
-> 当前（2026-12-27）：代码/单测/golden、三 ABI AAR 与 Debug/Release APK 以及开发容器官方二进制解析已通过（详见 `ACCEPTANCE.md` 1.1/第 4 节）；
-> 但手机操控未开启、无 Redroid、无真实代理服务端，**所有真机数据面条目仍未实测**。arm64 Release APK 已复制到手机 `/sdcard/Download/DSH-Go/`，尚未安装/执行。
+> 1.0.18 的设备复验还包括[「我的」、分流自检与 Geo 更新](../../docs/1.0.18-validation.md)。每次重新构建都要记录同一提交的 CI 与签名证据，历史结果见 ACCEPTANCE.md 1.1。
 
 ## 0. 基线
 
 - [ ] 记录 `run-meta.md`：设备/Android/APK versionName+versionCode/SHA-256/ABI/commit/tag
 - [ ] `scripts/acceptance/apk-inventory.sh <apk>` 输出保存
 - [ ] 单元测试全量通过并记录总数（`./gradlew :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest`）
-- [ ] 三内核配置解析校验记录（`scripts/validate-kernel-configs.sh --report …`；开发容器已跑通但报告待归档；仅补充证据，不替代真机）
+- [ ] 三内核配置解析校验记录（`scripts/validate-kernel-configs.sh --report …`，只计入补充证据）
 - [ ] 准备真实测试节点：每个内核至少一个可连通节点；两个落地 IP 不同的节点（链式用）；真实 XHTTP/VLESS Encryption/Reality 服务端；真实 Clash 订阅；可控局域网主机
 
 ## 1. 三内核 × 三模式 × 四探测（36 项）
@@ -41,7 +40,7 @@
 ## 4. Mihomo 专有
 
 - [ ] MH-CLASH-IMPORT：Clash 订阅 proxies 原样导入（字段保留、无解析错误）
-- [ ] MH-RULESET：规则分流（Mihomo 用内置 `GEOSITE/GEOIP`，非 `.srs`；直接/代理命中与日志；`.srs` 应明确报错）
+- [ ] MH-RULESET：规则分流（Mihomo 使用已校验的本地 DAT；直接/代理命中与日志；`.srs` 应明确报错）
 
 ## 5. 运行中切换内核（全部有序切换）
 
@@ -56,8 +55,9 @@
 
 ## 6. 分应用 / FakeIP / 绕过局域网（每内核各 4 项）
 
-- [ ] PA-SB（按应用路由规则命中）；PA-MH（当前 Android 宿主无 owner 查询，PACKAGE/UID 规则须明确报错、不启动）
-- [ ] PA-XR（Xray 不支持 PACKAGE/UID 路由规则：验证生成期明确报错不启动，不期待分流成功）
+- [ ] PA-SB 在 VPN 规则模式下测试指定应用依次走指定节点、直连、拒绝。用另一 UID 的对照应用确认未误命中，核对日志中包名或 UID、规则、出站与实际结果。不存在的出站必须明确报错。
+- [ ] PA-MH 重复同一流程，再检查指向同一出站的不同规则能通过日志序号区分。
+- [ ] PA-XR 重复同一流程，核对 TUN 的 PACKAGE / UID 命中，直连规则不能改变系统分应用名单。
 - [ ] PV-SB / PV-MH / PV-XR（VPN 分应用白名单/黑名单）
 - [ ] FK-SB / FK-MH / FK-XR（FakeIP 域名规则）
 - [ ] BL-SB / BL-MH / BL-XR（绕过局域网）
@@ -68,14 +68,14 @@
 - [ ] UN-SB-VLESSENC
 - [ ] UN-SB-TSUBASA
 - [ ] UN-MH-MATRIX（按已合并的 `EngineCapabilities` 矩阵逐项勾选：AnyTLS/Naive/XHTTP/ECH/PROTOCOL 规则/.srs 规则集/链式组跳等）
-- [ ] UN-XR-MATRIX（同上：Hysteria1/TUIC/AnyTLS/Naive/SSH/PACKAGE/UID/invert/.srs/链式组跳等）
+- [ ] UN-XR-MATRIX（同上：Hysteria1/TUIC/AnyTLS/Naive/SSH/invert/.srs/链式组跳等）
 - [ ] UN-ANY-CHAIN（缺失跳/重复跳/环/自引用/少于两跳）
 - [ ] UN-ANY-RULESET（规则集缺失/非法规则值）
 - [ ] UN-ANY-OUTBOUND（规则引用不存在/禁用的节点或分组）
 
 ## 8. 覆盖安装与数据保留
 
-- [ ] UP-1：旧版本签名包 → 三内核签名包覆盖安装（同签名），旧数据完整保留、无崩溃
+- [ ] UP-1：1.0.17 → 1.0.18 覆盖安装（同签名），旧数据完整保留、无崩溃
 - [ ] UP-2：旧版备份文件在新版本恢复（安全字段默认不导入、旧数据可用）
 
 ## 9. 三内核版本展示与日志头

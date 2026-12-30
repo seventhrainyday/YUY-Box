@@ -1,6 +1,7 @@
 # 功能矩阵（FEATURE_MATRIX）
 
-> 状态以 2026-12 全仓审计修复后的 `fix/1.0.16` 与 2026-12-30 热修 `fix/1.0.17` 为准（验证完成：HEAD `2f29fb4`，1292 单测，已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674））；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
+> 当前开发分支为 `fix/1.0.18`，见 [当前审计](docs/1.0.18-audit.md) 和 [真机复验清单](docs/1.0.18-validation.md)。
+> 下列历史验证记录以 2026-12 全仓审计修复后的 `fix/1.0.16` 与 2026-12-30 热修 `fix/1.0.17` 为准（验证完成：HEAD `2f29fb4`，1292 单测，已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674））；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
 > 状态含义：**完成** = 代码 + 单测；**部分** = 有实现但有已知限制/缺实测；**未做/未验证** = 尚未实现或未做真机验证。
 > 参考对象仅限 NekoBox 公开界面结构与 sing-box 官方文档；不复制其代码/素材/商标。
 > **1.0.14 真机状态**：1.0.14 完成归因滑动窗口/代次、lanShare 同端口 reload、通知浅深字色、TCP protect、省电退避/日志批写；1.0.14 已合并 main/tag v1.0.14 由 GitHub Actions 发 Release（签名证书核对 64181674…）；真机项与覆盖安装 1.0.13→1.0.14 待用户验收（ACCEPTANCE 3.16），不得写成“已通过真机”。
@@ -168,10 +169,10 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 | A15 | SOCKS / HTTP 代理出站 | 完成 | 单测 |
 | A16 | Direct / Block / DNS 出站 | 完成 | hijack-dns 全模式无条件插入 |
 | A17 | Selector / URLTest 分组出站 | 部分（按内核） | sing-box：selector/urltest 完整；Mihomo：`select`/`url-test`；**Xray：无 selector（生成时固定为当前成员，运行时不可切换），URLTest 用 balancer+observatory 近似（矩阵 PARTIAL，生成 warning）**；直连模式不生成 urltest；同组选节点走 `selectOutbound`；真机未实测 |
-| A18 | 链式代理（三内核） | 完成（代码+单测；真机未实测） | **sing-box：outbound `detour`；Mihomo：`dialer-proxy`；Xray：`streamSettings.sockopt.dialerProxy`（v26.9.30 已移除 `proxySettings`）**。CHAIN 组显式展开（`ChainTags`，末跳为出口）、环/重复/缺失/自引用/组跳非法/节点 detour 冲突均在生成期报错不直连；订阅刷新重映射 CHAIN members/规则/选中项；链式构建器与逐跳测速见 B11；Xray/Mihomo 生成器当前只接受节点跳，sing-box 支持首跳组跳；真机数据面未实测 |
+| A18 | 链式代理（三内核） | 完成（代码+单测；真机未实测） | **sing-box：outbound `detour`；Mihomo：`dialer-proxy`；Xray：`streamSettings.sockopt.dialerProxy`（当前版本不再支持 `proxySettings`）**。CHAIN 组显式展开（`ChainTags`，末跳为出口）、环/重复/缺失/自引用/组跳非法/节点 detour 冲突均在生成期报错不直连；订阅刷新重映射 CHAIN members/规则/选中项；链式构建器与逐跳测速见 B11；Xray/Mihomo 生成器当前只接受节点跳，sing-box 支持首跳组跳；真机数据面未实测 |
 | A19 | 多路复用 mux | 部分（按内核） | sing-box/Mihomo：smux/yamux/h2mux；**Xray 仅 mux.cool**（矩阵 PARTIAL）；core-config 输出 |
 | A20 | uTLS 指纹 | 完成 | 与证书 pin 分离（不再错映射）；三内核均支持 uTLS/fingerprint；Mihomo/Xray 的 pin 语义差异见三内核矩阵 |
-| A21 | ECH | 部分（按内核） | sing-box（裸 base64 自动包 PEM；订阅数组换行连接）/Xray 支持；**Mihomo v1.19.0 不支持 ECH**，矩阵/生成期报错 |
+| A21 | ECH | 部分（按内核） | sing-box（裸 base64 自动包 PEM；订阅数组换行连接）/Xray 支持；**Mihomo 生成器暂不支持 ECH**，矩阵/生成期报错 |
 | A22 | tsubasa endpoint（私有分支） | 未做 | 预留类型；三内核解析/生成阶段均拒绝（`EngineGoldenTest` 三内核拒绝用例） |
 
 ## B. 节点管理

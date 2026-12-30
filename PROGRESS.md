@@ -2,7 +2,11 @@
 
 > 每次发版请同步更新本文件、`FEATURE_MATRIX.md` 与 `README.md`。
 
-## 当前状态（v1.0.3，含 2026-12 全仓审计修复 + 残留修复 + 启动闪退修复）
+## 1.0.18 开发分支
+
+当前分支 fix/1.0.18 使用 sing-box 1.14.12、Mihomo v1.19.36 和 Xray v26.12.22。「我的」分七组，常用入口置顶。规则页提供分类模板、手动模拟和连通性自检。代码与测试范围见 [审计表](docs/1.0.18-audit.md)，设备待验项目见 [验证清单](docs/1.0.18-validation.md)。核对 CI 时要使用与被测 APK 一致的完整提交号。
+
+## 历史状态（v1.0.3，含 2026-12 全仓审计修复 + 残留修复 + 启动闪退修复）
 
 - 内核：sing-box **1.14.11**（`scripts/build-libbox.sh` 唯一构建入口，GitHub Actions 从源码构建并缓存）。
 - 协议：Shadowsocks（含 2022/插件）、VMess、VLESS（Reality/Vision/WS/gRPC/HTTPUpgrade/HTTP）、Trojan、Hysteria、Hysteria2、TUIC、WireGuard endpoint、AnyTLS、Naive、SSH、SOCKS、HTTP；XHTTP/kcp 保留节点并标 `unsupportedReason`，配置生成阶段拦截。

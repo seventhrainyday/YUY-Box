@@ -2,7 +2,7 @@
 
 > 全新项目（GPL-3.0-or-later），不基于 NekoBox 源码。参考的仅是 NekoBox 与
 > sing-box 官方 Android 客户端的公开交互结构与 libbox 公共 API。
-> 内核：sing-box **v1.14.11**，以官方 `libbox.aar` 形式集成。
+> 当前构建使用 sing-box 1.14.12 / Mihomo v1.19.36 / Xray v26.12.22。下文的 libbox 调用流程仅适用于 sing-box。
 
 ## 1. 模块划分与文件归属
 
@@ -10,9 +10,9 @@
 |---|---|---|---|
 | `:core-model` | `com.yuybox.core.model` | 节点/分组/订阅/规则/设置数据模型、协议常量、规则集定义、统一 JSON | `core-model/**` |
 | `:core-link` | `com.yuybox.core.link` | 分享链接解析/生成、订阅内容解析（base64/Clash YAML/sing-box JSON）、订阅流量头解析、链接脱敏 | `core-link/**` |
-| `:core-config` | `com.yuybox.core.config` | sing-box 1.14 配置生成、生成期校验、错误定位、脱敏、日志脱敏 | `core-config/**` |
+| `:core-config` | `com.yuybox.core.config` | 三内核配置生成、生成期校验、错误定位、脱敏、日志脱敏 | `core-config/**` |
 | `:core-backup` | `com.yuybox.core.backup` | 备份包模型、本地备份加解密、恢复差异、WebDAV 客户端 | `core-backup/**` |
-| `:app` | `com.yuybox.app` | Android 应用：Room/DataStore、libbox 服务、VpnService、WorkManager、Compose UI、系统集成 | 按子包划分（见下） |
+| `:app` | `com.yuybox.app` | Android 应用：Room/DataStore、内核会话管理、VpnService、WorkManager、Compose UI、系统集成 | 按子包划分（见下） |
 | `scripts/` | — | 可复现构建脚本 | 文档负责人 |
 
 `:app` 内部包：
@@ -29,6 +29,8 @@
 契约（本文件 + `core-model`），再通知相关子代理。
 
 ## 2. 数据流
+
+EngineSelection 根据全局设置与节点覆盖选择内核。EngineConfigs 分派到各自的生成器，输出 sing-box JSON、Mihomo YAML 或 Xray JSON。VpnService 管理 TUN 和连接归属查询，Mihomo、Xray 使用项目内 JNI 适配层。按应用规则决定进入 VPN 后的出站，系统分应用名单决定哪些流量进入 VPN。下图以 sing-box 为例。
 
 ```
 链接/订阅/二维码/文件/深链接
@@ -104,13 +106,12 @@ object ConfigGenerator {
 - 每个节点 tag = `p_<id 去连字符>`；每个组 tag = `g_<id 去连字符>`。
 - 生成前收集所有 tag，重复直接报错（`DUPLICATE_TAG`）。
 - `Rule.outbound` 只允许：`direct`、`block`、`dns`、`proxy`、`profile:<存在 id>`、`group:<存在 id>`；
-  组必须是 `SELECTOR`/`URL_TEST`（`FOLDER` 不能作为出站，报 `GROUP_NOT_OUTBOUND`）。
+  组必须是 SELECTOR、URL_TEST 或 CHAIN（`FOLDER` 不能作为出站，报 `GROUP_NOT_OUTBOUND`）。
 - 规则引用不存在的出站 → `MISSING_OUTBOUND`，**在配置生成阶段拦截**，不交给内核。
 - 链式代理 `detourProfileId` 必须存在且不能形成环（`DETOUR_CYCLE` / `MISSING_DETOUR`）。
 - 选中节点不存在/已禁用 → `NO_ACTIVE_PROFILE`。
 - 协议不支持的传输（如 `network=xhttp`）→ `UNSUPPORTED_TRANSPORT`，附可读说明。
-- 未下载的规则集：对应规则跳过并产生 warning（`RULESET_MISSING`），不会生成指向不存在文件的
-  rule_set；连接不因此失败。
+- 规则所需的 SRS 缺失或校验不通过时，连接准备阶段尝试重新下载。仍不可用时阻止生成，返回 RULESET_MISSING。
 - 规则集有效标签从 `availableRuleSets` 判断；本地路径 `ruleSetDir/<fileName>`，只生成
   `type: local, format: binary` 的 rule_set。
 
@@ -138,7 +139,7 @@ object ConfigGenerator {
 - 本地 `mixed` 入站（`127.0.0.1:<port>`；局域网共享时 `0.0.0.0:<port>` 并可带用户名密码）。
 - PROXY_ONLY 服务模式不生成 tun，仅 mixed 入站。
 
-### 3.4 出站 / 端点映射（sing-box 1.14.11）
+### 3.4 出站 / 端点映射（sing-box 1.14.12）
 
 | 协议 | 配置形态 | 关键字段 |
 |---|---|---|
@@ -160,7 +161,7 @@ object ConfigGenerator {
 公共字段：`detour`（来自 `detourProfileId` → 其 tag）、`multiplex`（`mux=smux|yamux|h2mux`）、
 TLS（`enabled/server_name/insecure/alpn/utls{fingerprint}/reality{public_key,short_id}/ech`）。
 传输：`ws/path+headers+early_data`、`grpc/service_name`、`httpupgrade/path+host`、`http`、`quic`。
-**XHTTP**：sing-box 1.14.11 无此传输（`transport/` 中只有 HTTP/WS/gRPC/QUIC/HTTPUpgrade），
+**XHTTP**：sing-box 1.14.12 无此传输（`transport/` 中只有 HTTP/WS/gRPC/QUIC/HTTPUpgrade），
 解析器保留节点并给出明确不支持提示，生成配置时报错，不得静默改成其他传输。
 
 分组：`selector`（`outbounds` 为成员 tag）与 `urltest`（`outbounds`、`url`、`interval`、
@@ -261,7 +262,7 @@ Room 表：
   `name`、`type`、`sortOrder`、`groupId`、`subscriptionId`、`updatedAt`。
   名称/类型明文索引用于快速列表；筛选在内存 + 后台 Dispatchers.Default。
 - `groups`：`id` PK、`payload`（加密）。
-- `rules`：`id` PK、`payload`（不敏感，但统一 JSON）。
+- `rules`：`id` PK、`payload`（加密，升级时迁移旧明文记录）。
 - `subscriptions`：`id` PK、`payload`（加密，包含 URL）、`name`、`lastUpdatedAt`。
 - `latency`（可选缓存）：`profileId` PK、`tcpMs`、`urlMs`、`testedAt`。
 
@@ -274,8 +275,8 @@ DataStore Preferences：`app_settings_json`（`AppSettings` JSON）。订阅 URL
   逐个订阅下载（ETag/If-Modified-Since）→ 解析 → 对比旧节点 → **事务内**替换该订阅的节点；
   失败不动旧数据，只写 `lastError`。手动节点（`source=MANUAL` 且 subscriptionId=null）
   永远不被订阅更新触碰。
-- `RuleSetUpdateWorker`：下载常用 `.srs` 到 `files/rulesets/`，先写 `.tmp`，成功后原子替换，
-  失败保留旧文件。
+- `RuleSetUpdateWorker`：每 12 小时从固定 HTTPS 源刷新已缓存的 SRS。校验类型和完整结构，将来源与标签绑定到本地摘要，原子替换文件。失败保留旧版。未被引用的 GFW 及其属性缓存不再刷新。
+- GeoDataUpdateWorker 每 12 小时检查 DAT。自动模式先走系统默认网络，传输失败且本应用已连接时尝试当前代理。强制代理与强制直连不切换通道。可选镜像只提供 DAT 文件，校验值仍来自官方源。
 - 无空闲轮询；UI 统计刷新由 CommandClient 状态流驱动并节流到 500ms–1s；
   日志使用有界队列（RingBuffer），超出上限丢弃最旧行。
 
@@ -293,7 +294,7 @@ DataStore Preferences：`app_settings_json`（`AppSettings` JSON）。订阅 URL
 
 ## 8. 已知内核限制
 
-- sing-box 1.14.11 不支持 XHTTP 传输 → 保留解析、生成时明确报错（降级）。
+- sing-box 1.14.12 不支持 XHTTP 传输 → 保留解析、生成时明确报错（降级）。
 - tsubasa endpoint：仅预留类型与扩展接口，等待从用户私有分支移植（未实现）。
 - 设备实测需要真实节点凭据；仓库只含假凭据测试，真实连接验收在设备上用测试凭据完成，
   测试日志与仓库不保留真实凭据。

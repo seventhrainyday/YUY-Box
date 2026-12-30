@@ -1,9 +1,9 @@
 # YUY-Box 三内核功能矩阵（矩阵数据与生成前校验的依据）
 
 > 版本钉定（2026-12）：
-> - **sing-box 1.14.11**（仓库 `scripts/build-libbox.sh` 唯一构建入口；行为核对 `option/`、`transport/v2ray*`、`docs/schema.json`）
-> - **Mihomo v1.19.0**（`adapter/outbound/*.go`、`rules/parser.go`、`docs/config.yaml`）
-> - **Xray-core v26.9.30**（`infra/conf/*.go`、`proxy/*`、`transport/internet/*`）
+> - **sing-box 1.14.12**（仓库 `scripts/build-libbox.sh` 唯一构建入口；行为核对 `option/`、`transport/v2ray*`、`docs/schema.json`）
+> - **Mihomo v1.19.36**（`adapter/outbound/*.go`、`rules/parser.go`、`docs/config.yaml`）
+> - **Xray-core v26.12.22**（`infra/conf/*.go`、`proxy/*`、`transport/internet/*`）
 >
 > 机器可读版本由 `com.yuybox.core.config.EngineCapabilities` 提供：
 > `entries` / `capability(engine, key)` / `matrixMarkdown()`。
@@ -17,7 +17,7 @@
 
 ## 1. 协议（出站）
 
-| 协议 | sing-box 1.14.11 | Mihomo v1.19.0 | Xray v26.9.30 |
+| 协议 | sing-box 1.14.12 | Mihomo v1.19.36 | Xray v26.12.22 |
 |---|---|---|---|
 | Shadowsocks（含 2022） | ✅（含 SIP003 插件） | ✅（含 2022；obfs/v2ray-plugin/shadow-tls/restls） | ✅（含 2022；无 SIP003 插件） |
 | VMess | ✅ | ✅ | ✅ |
@@ -41,9 +41,9 @@
 | TCP / RAW | ✅ | ✅ | ✅ |
 | WebSocket | ✅ | ✅ | ✅ |
 | gRPC | ✅ | ✅ | ✅（上游标 deprecated） |
-| HTTP / H2 传输 | ✅ | 🟡 VLESS/VMess 支持；Trojan 不支持 | ❌ v26.9.30 已移除 |
+| HTTP / H2 传输 | ✅ | 🟡 VLESS/VMess 支持；Trojan 不支持 | ❌ 当前版本不支持 |
 | HTTPUpgrade | ✅ | 🟡 ws + `v2ray-http-upgrade` | ✅ |
-| QUIC（V2Ray） | ✅ | ❌ | ❌ v26.9.30 已移除 |
+| QUIC（V2Ray） | ✅ | ❌ | ❌ 当前版本不支持 |
 | XHTTP / SplitHTTP | ❌ | ❌ | ✅ |
 | mKCP | ❌ | ❌ | ✅ |
 | TLS | ✅ | ✅ | ✅ |
@@ -83,11 +83,11 @@
 | 按应用 VPN 白名单/黑名单 | ✅ VpnService 层 | ✅ VpnService 层 | ✅ VpnService 层 |
 | 路由规则 PACKAGE | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
 | 路由规则 UID | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
-| 链式（节点 detour） | ✅ detour | ✅ dialer-proxy | ✅ sockopt.dialerProxy（v26.9.30 移除 proxySettings） |
+| 链式（节点 detour） | ✅ detour | ✅ dialer-proxy | ✅ sockopt.dialerProxy（当前版本不再支持 proxySettings） |
 | 链式跳引用代理组 | ✅ | ❌（生成器只接受节点跳） | ❌（dialerProxy 只能单出站 tag） |
 | selector 组 | ✅ | ✅ | 🟡 无 selector；final 取当前选中节点，规则不能引用动态 selector |
 | urltest 组 | ✅ | ✅ | 🟡 balancer + observatory 近似 |
-| TUN | ✅ | ✅ | ✅ v26.9.30 proxy/tun（Android 传 VpnService fd） |
+| TUN | ✅ | ✅ | ✅ v26.12.22 proxy/tun（Android 传 VpnService fd） |
 | Clash API 遥测 | ✅ | ✅ | ❌ |
 | 流量统计 | ✅ | ✅ | 🟡 stats gRPC 流量计数 |
 | 连接列表（目标/规则/出站/进程） | ✅ | ✅ | ❌ 原生不可得，UI 必须明示 |
