@@ -581,6 +581,10 @@ private class Generator(private val request: ConfigRequest) {
         }
         if (profile.server.isBlank()) err("MISSING_FIELD", "server", "缺少服务器地址", "填写域名或 IP")
         else if (!isValidHostName(profile.server)) err("INVALID_FIELD", "server", "服务器地址格式非法", "填写域名或 IP")
+        if (DnsServerRules.isLanDomain(profile.server) &&
+            DnsServerRules.lanServers(request.platform, ipv6Enabled).isEmpty()) {
+            err("DNS_LAN_UNAVAILABLE", "server", "节点使用局域网域名，但底层网络没有可用的私网 DNS；已拒绝向公网 DNS 查询", "连接提供私网 DNS 的局域网，或把节点服务器改为 IP")
+        }
         if (profile.port !in 1..65535) err("INVALID_PORT", "port", "端口必须在 1 到 65535 之间", "检查链接或手动填写端口")
 
         fun require(key: String, label: String) {
@@ -2678,8 +2682,12 @@ private class Generator(private val request: ConfigRequest) {
         val type = profile.type.lowercase()
         val host = profile.server.trim().removePrefix("[").removeSuffix("]")
         val hostIsIp = isIpLiteral(host)
-        // 节点按设置解析服务器域名：resolveProxyDomainsVia=REMOTE 用 dns-remote，否则 dns-direct。
-        val nodeDomainResolver = if (!isDirectMode && settings.dns.resolveProxyDomainsVia == DnsTarget.REMOTE) "dns-remote" else "dns-direct"
+        // 显式 domain_resolver 不经过 DNS 规则；LAN 节点必须单独选私网 resolver。
+        val nodeDomainResolver = when {
+            DnsServerRules.isLanDomain(host) -> "dns-lan"
+            !isDirectMode && settings.dns.resolveProxyDomainsVia == DnsTarget.REMOTE -> "dns-remote"
+            else -> "dns-direct"
+        }
         val commonDetour: (kotlinx.serialization.json.JsonObjectBuilder) -> Unit = { builder ->
             if (detourTag != null) builder.put("detour", detourTag)
         }
@@ -2692,6 +2700,7 @@ private class Generator(private val request: ConfigRequest) {
             put("tag", tag)
             if (type == Protocols.WIREGUARD) {
                 put("type", "wireguard")
+                if (!hostIsIp) put("domain_resolver", nodeDomainResolver)
                 val addresses = splitValues(profile.field(FieldKeys.LOCAL_ADDRESS)).map { normalizeCidr(it) }
                 putJsonArray("address") { addresses.forEach { add(JsonPrimitive(it)) } }
                 put("private_key", profile.field(FieldKeys.PRIVATE_KEY).trim())

@@ -72,4 +72,27 @@ class NativeParserSamplesTest {
             sample("wireguard-custom-ranges", EngineFixtures.request(listOf(wg)), engine)
         }
     }
+
+    @Test fun lanNodeBootstrapAndWireGuardEndpointResolver() {
+        val node = EngineFixtures.profile("lan-node", Protocols.VLESS, server = "proxy.home.arpa",
+            fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID))
+        val wg = EngineFixtures.profile("lan-wg", Protocols.WIREGUARD, server = "wg.lan", fields = mapOf(
+            FieldKeys.PRIVATE_KEY to "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            FieldKeys.PEER_PUBLIC_KEY to "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            FieldKeys.LOCAL_ADDRESS to "10.0.0.2/32", "allowedIPs" to "10.1.0.0/16",
+        ))
+        for (engine in KernelEngine.entries) {
+            val base = EngineFixtures.request(listOf(node))
+            sample("lan-node-bootstrap", base.copy(
+                platform = base.platform.copy(lanDnsServers = listOf("192.168.1.53")),
+            ), engine)
+            // Xray rejects domain-based WireGuard peers because its native endpoint
+            // resolver cannot honor the configured DNS path. The other two support it.
+            if (engine == KernelEngine.XRAY) continue
+            val wgBase = EngineFixtures.request(listOf(wg))
+            sample("lan-wireguard-endpoint-bootstrap", wgBase.copy(
+                platform = wgBase.platform.copy(lanDnsServers = listOf("192.168.1.53")),
+            ), engine)
+        }
+    }
 }

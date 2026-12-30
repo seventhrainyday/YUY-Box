@@ -308,6 +308,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 continue
             }
             if (profile.server.isBlank()) addFieldProblem(profile, "MISSING_FIELD", "server", "节点缺少服务器地址")
+            if (DnsServerRules.isLanDomain(profile.server) && lanServers.isEmpty()) {
+                addFieldProblem(profile, "DNS_LAN_UNAVAILABLE", "server", "节点使用局域网域名，但底层网络没有可用的私网 DNS；已拒绝向公网 DNS 查询", "连接提供私网 DNS 的局域网，或把节点服务器改为 IP")
+            }
             if (profile.port !in 1..65535) addFieldProblem(profile, "INVALID_FIELD", "port", "端口必须在 1..65535")
             fun need(key: String, label: String) {
                 if (profile.field(key).isBlank()) addFieldProblem(profile, "MISSING_FIELD", key, "缺少$label")

@@ -127,4 +127,73 @@ class LanDnsIsolationTest {
             }
         }
     }
+
+    @Test
+    fun lanProxyBootstrapCannotBypassPrivateResolverPolicy() {
+        for (engine in KernelEngine.entries) {
+            val base = request(RouteMode.RULE, false, listOf("192.168.1.53"))
+            val req = base.copy(profiles = base.profiles.map { it.copy(server = "proxy.home.arpa") })
+            val generated = success(req, engine)
+            when (engine) {
+                KernelEngine.SING_BOX -> {
+                    val outbounds = Json.parseToJsonElement(generated.content).jsonObject.getValue("outbounds").jsonArray
+                    val node = outbounds.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "p_node" }
+                    assertEquals("dns-lan", node["domain_resolver"]?.jsonPrimitive?.content)
+                }
+                KernelEngine.MIHOMO -> {
+                    val bootstrap = generated.content.substringAfter("proxy-server-nameserver:")
+                        .lineSequence().drop(1).takeWhile { it.startsWith("    ") }.joinToString("\n")
+                    assertTrue(bootstrap.contains("udp://192.168.1.53:53#DIRECT"))
+                    assertFalse(bootstrap.contains("223.5.5.5"))
+                    assertTrue(generated.warnings.any { it.code == "DNS_LAN_BOOTSTRAP_FORCED_PRIVATE" })
+                }
+                KernelEngine.XRAY -> {
+                    val dns = Json.parseToJsonElement(generated.content).jsonObject.getValue("dns").jsonObject
+                    val servers = dns.getValue("servers").jsonArray.map { it.jsonObject }
+                    assertEquals("dns-lan", servers.first()["tag"]?.jsonPrimitive?.content)
+                    assertFalse(servers.filter { it["tag"]?.jsonPrimitive?.content != "dns-lan" }
+                        .any { it["domains"]?.jsonArray?.any { domain -> domain.jsonPrimitive.content.contains("proxy.home.arpa") } == true })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun lanProxyWithoutPrivateDnsFailsBeforeConnecting() {
+        for (engine in KernelEngine.entries) {
+            val base = request(RouteMode.RULE, false, emptyList())
+            val req = base.copy(profiles = base.profiles.map { it.copy(server = "proxy.lan") })
+            val result = EngineConfigs.generate(req, engine)
+            assertTrue("$engine: $result", result is EngineConfigResult.Failure)
+            assertTrue((result as EngineConfigResult.Failure).errors.any { it.code.endsWith("DNS_LAN_UNAVAILABLE") })
+        }
+    }
+
+    @Test
+    fun mihomoLanBootstrapOverridesRemoteResolverWithVisibleWarning() {
+        val base = request(RouteMode.GLOBAL, false, listOf("192.168.1.53"))
+        val req = base.copy(
+            profiles = base.profiles.map { it.copy(server = "proxy.lan") },
+            settings = base.settings.copy(dns = base.settings.dns.copy(resolveProxyDomainsVia = DnsTarget.REMOTE)),
+        )
+        val generated = success(req, KernelEngine.MIHOMO)
+        val bootstrap = generated.content.substringAfter("proxy-server-nameserver:")
+            .lineSequence().drop(1).takeWhile { it.startsWith("    ") }.joinToString("\n")
+        assertTrue(bootstrap.contains("udp://192.168.1.53:53#DIRECT"))
+        assertFalse(bootstrap.contains("1.1.1.1"))
+        assertTrue(generated.warnings.any { it.code == "DNS_LAN_BOOTSTRAP_FORCED_PRIVATE" })
+    }
+
+    @Test
+    fun singBoxWireGuardLanPeerUsesPrivateBootstrapResolver() {
+        val profile = EngineFixtures.profile("wg", Protocols.WIREGUARD, server = "wg.lan", port = 51820, fields = mapOf(
+            FieldKeys.PRIVATE_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY + "=",
+            FieldKeys.PEER_PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY + "=",
+            FieldKeys.LOCAL_ADDRESS to "10.0.0.2/32",
+        ))
+        val base = EngineFixtures.request(listOf(profile))
+        val generated = success(base.copy(platform = base.platform.copy(lanDnsServers = listOf("192.168.1.53"))), KernelEngine.SING_BOX)
+        val endpoint = Json.parseToJsonElement(generated.content).jsonObject.getValue("endpoints").jsonArray.single().jsonObject
+        assertEquals("dns-lan", endpoint["domain_resolver"]?.jsonPrimitive?.content)
+    }
 }

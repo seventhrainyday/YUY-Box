@@ -1207,7 +1207,20 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             )
         }
         // 解析代理服务器域名：resolveProxyDomainsVia=REMOTE 时使用远程 DNS 列表；不再只给警告。
-        val proxyServerNameservers: List<String> = if (!isDirect && dns.resolveProxyDomainsVia == DnsTarget.REMOTE) {
+        val lanProxyProfiles = profiles.withIndex().filter { (_, profile) ->
+            profile.enabled && profile.id in proxyTags && DnsServerRules.isLanDomain(profile.server)
+        }
+        val proxyServerNameservers: List<String> = if (lanProxyProfiles.isNotEmpty()) {
+            if (lanServers.isEmpty()) {
+                for ((index, _) in lanProxyProfiles) {
+                    err("DNS_LAN_UNAVAILABLE", "profiles[$index].server", "节点使用局域网域名，但底层网络没有可用的私网 DNS；已拒绝向公网 DNS 查询", "连接提供私网 DNS 的局域网，或把节点服务器改为 IP")
+                }
+            } else {
+                // v1.19.0 的代理服务器引导解析没有独立 nameserver-policy。
+                warn("DNS_LAN_BOOTSTRAP_FORCED_PRIVATE", "settings.dns.resolveProxyDomainsVia", "存在局域网域名节点：Mihomo 全部节点的引导解析强制使用底层私网 DNS，避免局域网名称发送到公网")
+            }
+            lanDnsList
+        } else if (!isDirect && dns.resolveProxyDomainsVia == DnsTarget.REMOTE) {
             if (!isIp(DnsServerRules.normalizeHost(dns.remote.host))) {
                 err("DNS_BOOTSTRAP_INVALID", "settings.dns.remote.host", "经代理解析节点域名时远程 DNS 必须为 IP，避免 DNS 自身解析形成环")
             }
