@@ -149,7 +149,7 @@ class MihomoGeneratorHardBugTest {
             val index = yaml.indexOf("\"$suffix\":")
             assertTrue("LAN suffix $suffix 应进入 nameserver-policy：\n$yaml", index >= 0)
             val block = yaml.substring(index, minOf(yaml.length, index + 120))
-            assertTrue("LAN suffix $suffix 应使用直连 DNS：$block", block.contains("223.5.5.5"))
+            assertTrue("LAN suffix $suffix 应使用直连 DNS：$block", block.contains("192.168.1.1:53#DIRECT"))
         }
     }
 
@@ -162,9 +162,59 @@ class MihomoGeneratorHardBugTest {
                 resolveProxyDomainsVia = DnsTarget.REMOTE,
             ),
         )
-        val yaml = success(request(settings = settings)).content
-        assertTrue("remote DNS endpoint 域名应由 default-nameserver 直连 bootstrap：\n$yaml", yaml.contains("default-nameserver:") && yaml.contains("223.5.5.5"))
-        assertTrue("代理节点域名解析应选 REMOTE DNS：\n$yaml", yaml.contains("proxy-server-nameserver:") && yaml.contains("remote-dns.example.com"))
+        val errors = failure(request(settings = settings)).errors
+        assertTrue(errors.any { it.code == "DNS_BOOTSTRAP_INVALID" && it.path == "settings.dns.remote.host" })
+        assertTrue(errors.any { it.code == "DNS_BOOTSTRAP_INVALID" && it.path == "profiles[0].server" })
+        val ipNode = node().copy(server = "203.0.113.10")
+        val valid = settings.copy(dns = settings.dns.copy(remote = settings.dns.remote.copy(host = "1.1.1.1")))
+        val yaml = success(request(settings = valid, profiles = listOf(ipNode))).content
+        assertTrue(yaml.contains("proxy-server-nameserver:") && yaml.contains("1.1.1.1"))
+    }
+
+    @Test
+    fun realitySecurityAliasIsNeverDowngradedAndResidualKeysDoNotEnableIt() {
+        for (switch in listOf(mapOf(FieldKeys.SECURITY to " ReAlItY "), mapOf(FieldKeys.REALITY to "true"))) {
+            val profile = node().copy(fields = node().fields + switch + mapOf(
+                FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY,
+                FieldKeys.SHORT_ID to "0123abcd",
+            ))
+            val yaml = success(request(profiles = listOf(profile))).content
+            assertTrue(yaml.contains("reality-opts:"))
+            assertTrue(yaml.contains("client-fingerprint: \"chrome\""))
+            assertTrue(yaml.contains(EngineFixtures.FAKE_REALITY_PUBLIC_KEY))
+        }
+        val residual = node().copy(fields = node().fields + mapOf(FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY))
+        assertFalse(success(request(profiles = listOf(residual))).content.contains("reality-opts:"))
+    }
+
+    @Test
+    fun realityRequiresValidKeySniAndTlsWithoutSilentFallback() {
+        val profile = node().copy(fields = node().fields + mapOf(
+            FieldKeys.SECURITY to "reality", FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY,
+        ))
+        for ((field, value) in listOf(
+            FieldKeys.PUBLIC_KEY to "", FieldKeys.PUBLIC_KEY to "short-key",
+            FieldKeys.SHORT_ID to "abc", FieldKeys.SHORT_ID to "zz", FieldKeys.SHORT_ID to "012345678901234567",
+            FieldKeys.SNI to "", FieldKeys.TLS to "false",
+        )) {
+            val errors = failure(request(profiles = listOf(profile.copy(fields = profile.fields + (field to value))))).errors
+            assertTrue(errors.toString(), errors.any { it.path == "profiles[0].fields.$field" })
+        }
+        for (type in listOf(Protocols.SHADOWSOCKS, Protocols.WIREGUARD, Protocols.SOCKS, Protocols.HTTP)) {
+            val errors = failure(request(profiles = listOf(profile.copy(type = type)))).errors
+            assertTrue(errors.toString(), errors.any { it.path == "profiles[0].fields.reality" && it.code.contains("UNSUPPORTED_FEATURE") })
+        }
+    }
+
+    @Test
+    fun androidMihomoAppRulesRequireRealOwnerLookupCapability() {
+        val req = request(rules = listOf(EngineFixtures.rule("app", RuleType.PACKAGE, "com.example.app", OutboundRefs.PROXY)))
+        val unsupported = req.copy(platform = ConfigPlatform(lanDnsServers = listOf("192.168.1.1")))
+        assertTrue(failure(unsupported).errors.any { it.code.contains("ANDROID_PROCESS_LOOKUP_UNAVAILABLE") })
+        val desktop = success(req.copy(platform = unsupported.platform.copy(isAndroid = false), packageUidMap = mapOf("com.example.app" to 10123)))
+        assertTrue(desktop.content.contains("UID,10123,"))
+        val inactive = success(unsupported.copy(settings = unsupported.settings.copy(routeMode = RouteMode.GLOBAL)))
+        assertTrue(inactive.warnings.any { it.code == "RULE_DEGRADED_INACTIVE" && it.message.contains("socket owner") })
     }
 
     @Test

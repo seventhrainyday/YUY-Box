@@ -3,7 +3,7 @@ package com.yuybox.app.engine.mihomo
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
-import com.yuybox.app.engine.mihomoLocalIpv6Exclusions
+import com.yuybox.app.engine.localIpv6ExclusionsWithoutFakeIp
 import com.yuybox.app.engine.withIpv6Capture
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
@@ -77,7 +77,7 @@ internal object MihomoSession {
     fun buildTunRequest(settings: AppSettings): TunRequest? {
         if (settings.serviceMode != ServiceMode.VPN) return null
         val exclude6 = if (settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
-            mihomoLocalIpv6Exclusions
+            localIpv6ExclusionsWithoutFakeIp
         } else {
             emptyList()
         }

@@ -43,6 +43,8 @@ import java.net.Inet6Address
  * 校验失败不会触碰正在运行的连接或旧配置。
  */
 object ConnectionManager {
+    fun lanDnsServers(context: Context): List<String> = LanDnsNetworkPolicy.read(context)
+
     /**
      * 「仅本次跳过」的规则 id 进程内会话状态（纯 id，不存 rules[N] 下标）。
      *
@@ -287,7 +289,8 @@ object ConnectionManager {
             ruleSetDir = app.ruleSetUpdater.directoryPath(),
             availableRuleSets = app.ruleSetUpdater.cachedTags(),
             workingDir = app.filesDir.absolutePath,
-            platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available),
+            platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available,
+                lanDnsServers = lanDnsServers(app)),
             packageUidMap = packageUidMap(app, rules),
             geoDataAvailable = runCatching {
                 com.yuybox.app.system.GeoDataProvisioner.status(app.filesDir).state == com.yuybox.app.system.GeoDataState.READY

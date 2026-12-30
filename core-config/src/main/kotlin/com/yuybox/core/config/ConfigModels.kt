@@ -12,6 +12,10 @@ data class ConfigPlatform(
     val tunAvailable: Boolean = true,
     /** 当前网络是否具备全局 IPv6（供 Ipv6Mode.AUTO 解析）。 */
     val ipv6Available: Boolean = true,
+    /** 当前非 VPN 底层网络提供的 DNS；生成器只采纳私网地址用于 LAN 名称，绝不猜路由器地址。 */
+    val lanDnsServers: List<String> = emptyList(),
+    /** Android Mihomo 必须具备真实 socket owner 查询桥接才可启用进程规则；当前宿主未接通。 */
+    val androidProcessLookupAvailable: Boolean = false,
 )
 
 data class ConfigRequest(

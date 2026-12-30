@@ -16,7 +16,7 @@ internal fun TunRequest.withIpv6Capture(mode: Ipv6Mode): TunRequest = when (mode
 }
 
 /** fc00::/7 减 fc00::/18（FakeIP）：从第 8 位至 18 位依次取兄弟前缀，再排除链路本地。 */
-internal val mihomoLocalIpv6Exclusions = listOf(
+internal val localIpv6ExclusionsWithoutFakeIp = listOf(
     Cidr("fc00:4000::", 18), Cidr("fc00:8000::", 17), Cidr("fc01::", 16), Cidr("fc02::", 15),
     Cidr("fc04::", 14), Cidr("fc08::", 13), Cidr("fc10::", 12), Cidr("fc20::", 11),
     Cidr("fc40::", 10), Cidr("fc80::", 9), Cidr("fd00::", 8), Cidr("fe80::", 10),

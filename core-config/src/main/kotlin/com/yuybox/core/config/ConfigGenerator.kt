@@ -1329,6 +1329,7 @@ private class Generator(private val request: ConfigRequest) {
         for ((index, group) in groups.withIndex()) {
             // CHAIN 组由链式代理构建器展开为显式出站链（见 ChainBuilder）；此处不按成员归组。
             if (group.type == GroupType.FOLDER || group.type == GroupType.CHAIN) continue
+            if (group.type == GroupType.URL_TEST && group.id !in referencedGroupIds && group.id != finalGroupId) continue
             // 未引用且参数无效的组：validateGroups 已给 GROUP_PARAM_INVALID warning，这里跳过不写出坏参数出站。
             if (group.id in invalidGroupIds) continue
             val members = profiles.withIndex()
@@ -1986,9 +1987,21 @@ private class Generator(private val request: ConfigRequest) {
         // .lan / .local / .home.arpa / .internal / localhost 永远直连，不走代理也不落入 FakeIP。
         jsonRules += buildJsonObject {
             putJsonArray("domain_suffix") { DnsServerRules.LAN_DOMAIN_SUFFIXES.forEach { add(JsonPrimitive(it)) } }
+            if (DnsServerRules.lanServers(request.platform, settings.ipv6Mode != Ipv6Mode.DISABLED).isEmpty()) {
+                put("action", "reject")
+            } else {
+                put("action", "route")
+                put("outbound", "direct-lan")
+            }
+        }
+        // 公网 DNS 才劫持；私网 DNS 在所有模式下直达底层网络，不落入 GLOBAL 代理出口。
+        jsonRules += buildJsonObject {
+            putJsonArray("ip_cidr") { LanBypassRules.dnsBypassRanges(ipv6Enabled).forEach { add(JsonPrimitive(it)) } }
+            putJsonArray("port") { add(JsonPrimitive(53)) }
             put("action", "route")
             put("outbound", "direct")
         }
+        addWarning("BUILTIN_SAFETY_RULE_PRIORITY", "rules", "DNS 劫持、假 IP 拒绝、LAN 名称/私网 DNS 保护先于用户规则；规则模式 FakeIP 开启时还会优先拒绝 DoT 853")
         // IPv6 DISABLED 真阻断：TUN 若捕获到 IPv6 流量（::/0），在路由层直接 reject，
         // 不只依赖「不分配 IPv6 地址 + AAAA 空应答」（应用仍可能拿到 AAAA 缓存或使用 IPv6 字面量）。
         if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
@@ -2000,20 +2013,15 @@ private class Generator(private val request: ConfigRequest) {
         // FakeIP 下 GEOIP / IP-CIDR 规则：FakeIP 开启时目标地址已被还原成域名，IP 规则不会直接命中。
         // 这里插入非终结 resolve 动作，让 sing-box 先按 DNS 规则解析出真实 IP 再继续匹配后续 IP 规则；
         // 绕过大陆的 geoip-cn 半边同理（不然它会被静默跳过）。
-        val hasIpBasedUserRule = isRuleMode && rules.any {
-            it.enabled && (it.type == RuleType.IP_CIDR || it.type == RuleType.GEOIP)
-        }
-        if (isRuleMode && settings.dns.fakeIp && (hasIpBasedUserRule || settings.bypassCn)) {
+        var ipResolutionInserted = false
+        fun ensureIpResolution() {
+            if (!settings.dns.fakeIp || ipResolutionInserted) return
+            ipResolutionInserted = true
             jsonRules += buildJsonObject { put("action", "resolve") }
-            val detail = when {
-                hasIpBasedUserRule && settings.bypassCn -> "用户 GEOIP/IP-CIDR 规则与绕过大陆 geoip 半边"
-                hasIpBasedUserRule -> "用户 GEOIP/IP-CIDR 规则"
-                else -> "绕过大陆 geoip 半边"
-            }
             addWarning(
                 "FAKEIP_IP_RULE_RESOLVE",
                 "settings.dns.fakeIp",
-                "FakeIP 开启时 $detail 需要解析真实 IP 才能命中，已插入非终结 resolve 动作",
+                "FakeIP 的真实 IP 解析放在首条需要它的 IP/GEOIP 规则之前，前序已命中的域名/应用规则不会额外解析",
                 "如需严格控制解析行为，可改用域名规则或关闭 FakeIP",
             )
         }
@@ -2059,6 +2067,7 @@ private class Generator(private val request: ConfigRequest) {
                 }
                 val action = resolveRuleAction(rule.outbound, path) ?: continue
                 val condition = conditionFor(rule, path, values) ?: continue
+                if (rule.type == RuleType.IP_CIDR || rule.type == RuleType.GEOIP) ensureIpResolution()
                 val inverted = LinkedHashMap<String, JsonElement>(condition)
                 if (rule.invert) inverted["invert"] = JsonPrimitive(true)
                 for ((key, value) in actionObject(action)) inverted[key] = value
@@ -2089,6 +2098,7 @@ private class Generator(private val request: ConfigRequest) {
                     val definition = RuleSets.definition(kind, name) ?: continue
                     if (definition.tag in request.availableRuleSets) {
                         usedRuleSets.putIfAbsent(definition.tag, RuleSetFile(definition.tag, definition.fileName, definition.url))
+                        if (kind == RuleSetKind.GEOIP) ensureIpResolution()
                         jsonRules += buildJsonObject {
                             putJsonArray("rule_set") { add(JsonPrimitive(definition.tag)) }
                             put("action", "route")
@@ -2143,6 +2153,20 @@ private class Generator(private val request: ConfigRequest) {
         val dns = settings.dns
         val dnsRules = ArrayList<JsonObject>()
         val servers = ArrayList<JsonObject>()
+        val lanServers = DnsServerRules.lanServers(request.platform, settings.ipv6Mode != Ipv6Mode.DISABLED)
+        if (lanServers.isEmpty()) {
+            addWarning("DNS_LAN_UNAVAILABLE", "platform.lanDnsServers", "当前底层网络未提供可用的私网 DNS：局域网域名解析和连接会明确拒绝，不会转发到公网 DNS", "连接提供私网 DNS 的局域网后重连")
+        } else {
+            servers += buildJsonObject {
+                put("type", "udp")
+                put("tag", "dns-lan")
+                put("server", lanServers.first())
+                put("server_port", 53)
+                put("detour", "direct")
+            }
+        }
+        // 必须先于用户规则，且 FakeIP 开关不影响 LAN 隔离。
+        dnsRules += dnsLanDirectRule()
         if (dns.remote.detour == DnsDetour.DIRECT && dns.finalTarget == DnsTarget.REMOTE && !isDirectMode) {
             addWarning("DNS_REMOTE_DETOUR_DIRECT", "settings.dns.remote.detour", "DNS final/规则可选择远程服务器，但该服务器配置为 DIRECT detour，查询不会经代理", "如需经代理查询，请选择 PROXY，并确认对应出站可用")
         }
@@ -2214,7 +2238,6 @@ private class Generator(private val request: ConfigRequest) {
             if (suppressedQueryTypes.isNotEmpty()) dnsRules += dnsPredefinedRule(suppressedQueryTypes)
             if (dns.fakeIp) {
                 dnsRules += dnsHttpsHintRule()
-                dnsRules += dnsLanDirectRule()
                 dnsRules += dnsFakeIpRouteRule(fakeIpQueryTypes)
             }
             return buildJsonObject {
@@ -2320,7 +2343,6 @@ private class Generator(private val request: ConfigRequest) {
             // HTTPS/SVCB 记录不交给 FakeIP，统一返回空应答，避免客户端用 DNS hint 绕过 FakeIP 映射。
             dnsRules += dnsHttpsHintRule()
             // 局域网域名不分配 FakeIP，走直连 DNS。
-            dnsRules += dnsLanDirectRule()
         }
         if (dns.finalTarget == DnsTarget.REJECT) {
             // 先于 FakeIP 规则：final=REJECT 不能被 FakeIP 的 A/AAAA 路由架空。
@@ -2366,11 +2388,15 @@ private class Generator(private val request: ConfigRequest) {
         put("rcode", "NOERROR")
     }
 
-    /** 局域网域名（.lan/.local/.home.arpa/.internal/localhost）不分配 FakeIP，走直连 DNS。 */
+    /** LAN 仅使用底层网络私网 DNS，未提供时明确拒绝；绝不使用公网 dns-direct。 */
     private fun dnsLanDirectRule(): JsonObject = buildJsonObject {
         putJsonArray("domain_suffix") { DnsServerRules.LAN_DOMAIN_SUFFIXES.forEach { add(JsonPrimitive(it)) } }
-        put("action", "route")
-        put("server", "dns-direct")
+        if (DnsServerRules.lanServers(request.platform, settings.ipv6Mode != Ipv6Mode.DISABLED).isEmpty()) {
+            put("action", "reject")
+        } else {
+            put("action", "route")
+            put("server", "dns-lan")
+        }
     }
 
     private fun dnsFakeIpRouteRule(queryTypes: List<String>): JsonObject = buildJsonObject {
@@ -2571,6 +2597,13 @@ private class Generator(private val request: ConfigRequest) {
             // 即使 resolveProxyDomainsVia=REMOTE 也不把直连目标的解析交给远程 DNS。
             put("domain_resolver", "dns-direct")
         }
+        if (DnsServerRules.lanServers(request.platform, settings.ipv6Mode != Ipv6Mode.DISABLED).isNotEmpty()) {
+            list += buildJsonObject {
+                put("type", "direct")
+                put("tag", "direct-lan")
+                put("domain_resolver", "dns-lan")
+            }
+        }
         list += buildJsonObject {
             // sing-box 1.14.11 仍支持 legacy block 出站（已核实；规则层用 action reject），保留以兼容既有 golden。
             put("type", "block")
@@ -2587,20 +2620,7 @@ private class Generator(private val request: ConfigRequest) {
         for (outbound in chainOutbounds.values) {
             list += outbound
         }
-        // 内部自动测速组：只含可测节点（排除 endpoint 与不可用节点），供 UI 触发 URL 测速并回传延迟。
-        val allTags = generatedProfiles.values
-            .filter { !it.isEndpoint && it.profile.usable }
-            .map { it.tag }
-        if (allTags.isNotEmpty() && !isDirectMode) {
-            list += buildJsonObject {
-                put("type", "urltest")
-                put("tag", AUTO_TEST_GROUP_TAG)
-                putJsonArray("outbounds") { allTags.forEach { add(JsonPrimitive(it)) } }
-                put("url", settings.testUrl.ifBlank { DEFAULT_TEST_URL })
-                put("interval", "10m")
-                put("tolerance", 50)
-            }
-        }
+        // 单节点测速使用内核现有 URLTest API；未被路由引用的 yuy_auto 没有消费者，不创建常驻探测组。
         return buildJsonArray { list.forEach { add(it) } }
     }
 
@@ -3215,7 +3235,7 @@ private class Generator(private val request: ConfigRequest) {
         private const val MAX_URL_TEST_INTERVAL_SECONDS = 86_400
         private const val MAX_URL_TEST_TOLERANCE_MS = 60_000
         private const val INVALID_MUX = "__invalid__"
-        private val RESERVED_TAGS = setOf("direct", "block", "dns", AUTO_TEST_GROUP_TAG)
+        private val RESERVED_TAGS = setOf("direct", "direct-lan", "block", "dns", AUTO_TEST_GROUP_TAG)
         private val V2RAY_TRANSPORT_PROTOCOLS = setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)
         private val V2RAY_NETWORKS = setOf("", "tcp", "ws", "grpc", "http", "httpupgrade", "quic")
         private val VMESS_SECURITY = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb")

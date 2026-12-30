@@ -422,7 +422,7 @@ class SingBoxGeneratorHardBugTest {
     }
 
     @Test
-    fun yuyAutoOnlyContainsTestableNodes() {
+    fun unusedYuyAutoDoesNotKeepProbingAllNodes() {
         val ss = EngineFixtures.profile(
             id = "ss", type = Protocols.SHADOWSOCKS, port = 8388,
             fields = mapOf(FieldKeys.METHOD to "aes-256-gcm", FieldKeys.PASSWORD to fakePassword),
@@ -437,10 +437,7 @@ class SingBoxGeneratorHardBugTest {
         )
         val root = parse(success(req(listOf(ss, wg), selected = "ss")))
         val auto = root["outbounds"]!!.jsonArray.map { it.jsonObject }.firstOrNull { it["tag"]?.jsonPrimitive?.content == "yuy_auto" }
-        assertTrue("应生成 yuy_auto", auto != null)
-        val tags = auto!!["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content }
-        assertTrue("可测节点应在 yuy_auto：$tags", "p_ss" in tags)
-        assertFalse("endpoint 不可测，不应进 yuy_auto：$tags", "p_wg" in tags)
+        assertNull("没有消费者的 yuy_auto 不得自动探测所有节点", auto)
     }
 
     @Test

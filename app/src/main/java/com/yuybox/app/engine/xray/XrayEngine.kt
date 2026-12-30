@@ -19,6 +19,7 @@ import com.yuybox.app.engine.EngineTraffic
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
 import com.yuybox.app.engine.withIpv6Capture
+import com.yuybox.app.engine.localIpv6ExclusionsWithoutFakeIp
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
@@ -843,7 +844,7 @@ internal fun buildXrayTunRequest(settings: AppSettings): TunRequest {
         }
     }
     val ipv6Exclude = if (settings.ipv6Mode == Ipv6Mode.PROXY_ONLY) {
-        listOf(Cidr("fc00::", 7), Cidr("fe80::", 10))
+        localIpv6ExclusionsWithoutFakeIp
     } else {
         emptyList()
     }

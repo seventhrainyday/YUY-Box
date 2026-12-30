@@ -165,7 +165,7 @@ class DnsFakeIpIpv6ConsistencyTest {
         val servers = json(success(request(remoteFinal), KernelEngine.XRAY).content)["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
         val direct = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-direct" }
         assertEquals("REMOTE final 时直连服务器不得作为 fallback", "true", direct["skipFallback"]!!.jsonPrimitive.content)
-        val lanDns = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-direct" }
+        val lanDns = servers.first { it["tag"]!!.jsonPrimitive.content == "dns-lan" }
         val domains = lanDns["domains"]!!.jsonArray.map { it.jsonPrimitive.content }
         assertTrue("LAN suffix 应由直连 DNS 处理：$domains", listOf("domain:lan", "domain:local", "domain:home.arpa", "domain:internal", "domain:localhost").all { it in domains })
     }
@@ -263,7 +263,7 @@ class DnsFakeIpIpv6ConsistencyTest {
                         ) == true
                     }
                     assertNotNull("sing-box 缺少局域网域名常驻直连：$rules", lan)
-                    assertEquals("direct", lan!!["outbound"]!!.jsonPrimitive.content)
+                    assertEquals("direct-lan", lan!!["outbound"]!!.jsonPrimitive.content)
                     val hijack = rules.first { it["action"]?.jsonPrimitive?.content == "hijack-dns" }
                     assertEquals("false", hijack["ip_is_private"]!!.jsonPrimitive.content)
                 }
@@ -338,7 +338,8 @@ class DnsFakeIpIpv6ConsistencyTest {
         val destOverride = tun["sniffing"]!!.jsonObject["destOverride"]!!.jsonArray.map { it.jsonPrimitive.content }
         assertEquals("fakedns", destOverride.first())
         val servers = root["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
-        assertEquals("dns-fakeip", servers.first()["tag"]!!.jsonPrimitive.content)
+        assertEquals("dns-lan", servers.first()["tag"]!!.jsonPrimitive.content)
+        assertEquals("dns-fakeip", servers[1]["tag"]!!.jsonPrimitive.content)
     }
 
     @Test

@@ -192,7 +192,7 @@ class UnifiedRuleOrderTest {
                         assertTrue("$mode sing-box 不生成 bypassLan（三核统一）",
                             rules.none {
                                 it["ip_cidr"]?.jsonArray?.any { cidr -> cidr.jsonPrimitive.content == "10.0.0.0/8" } == true &&
-                                    it["outbound"]?.jsonPrimitive?.content == "direct"
+                                    it["outbound"]?.jsonPrimitive?.content == "direct" && it["port"] == null
                             })
                         assertTrue("$mode sing-box 不生成用户规则",
                             rules.none {

@@ -381,7 +381,7 @@ internal class EngineValidator(
                         "把传输改为 tcp/xhttp/grpc，或关闭 REALITY",
                     )
                 }
-                if (engine == KernelEngine.MIHOMO && type in setOf(Protocols.VLESS, Protocols.VMESS) && network == "ws") {
+                if (engine == KernelEngine.MIHOMO && type in setOf(Protocols.VLESS, Protocols.VMESS, Protocols.TROJAN) && network in setOf("ws", "httpupgrade")) {
                     error(
                         "UNSUPPORTED_TRANSPORT", "fields.${FieldKeys.NETWORK}",
                         "Mihomo v1.19.0 的 REALITY 不能与 WebSocket 组合（ws 分支不读取 reality-opts）",
@@ -753,7 +753,19 @@ internal class EngineValidator(
             ruleError("INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")
             return
         }
+        if (engine == KernelEngine.MIHOMO && rule.type == RuleType.DOMAIN_REGEX && values.any { ',' in it }) {
+            ruleError("INVALID_RULE", "$path.value", "Mihomo 的规则使用逗号分隔字段，不能安全表示含逗号的 DOMAIN-REGEX", "改写为不含逗号的等价正则，或使用 sing-box/Xray")
+        }
         val ruleCap = EngineCapabilities.ruleType(engine, rule.type)
+        if (engine == KernelEngine.MIHOMO && request.platform.isAndroid &&
+            !request.platform.androidProcessLookupAvailable && rule.type in setOf(RuleType.PACKAGE, RuleType.UID)
+        ) {
+            ruleError(
+                "ANDROID_PROCESS_LOOKUP_UNAVAILABLE", "$path.type",
+                "当前 Mihomo Android 宿主未接通 socket owner/UID 查询，无法可靠匹配按应用规则",
+                "切换 sing-box，或删除该规则并使用 VPN 分应用名单；find-process-mode 不代表查询能力已接通",
+            )
+        }
         val outboundRef = rule.outbound.trim()
         val xrayAppDirect = engine == KernelEngine.XRAY &&
             (rule.type == RuleType.PACKAGE || rule.type == RuleType.UID) &&

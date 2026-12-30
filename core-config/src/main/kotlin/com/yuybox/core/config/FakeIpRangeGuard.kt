@@ -89,6 +89,12 @@ object FakeIpRangeGuard {
         return parseIpv6(value) != null
     }
 
+    internal fun containsAddress(cidr: String, address: String): Boolean {
+        val network = parseCidr(cidr) ?: return false
+        val host = parseCidr(address) ?: return false
+        return network.bits == host.bits && network.start <= host.start && host.end <= network.end
+    }
+
     private fun overlaps(a: Net, b: Net): Boolean =
         a.bits == b.bits && a.start <= b.end && b.start <= a.end
 

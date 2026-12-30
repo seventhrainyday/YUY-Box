@@ -63,7 +63,7 @@ class XrayGeneratorHardBugTest {
         root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
 
     private fun wireGuard(id: String = "wg", extra: Map<String, String> = emptyMap()) = EngineFixtures.profile(
-        id = id, type = Protocols.WIREGUARD, port = 51820,
+        id = id, type = Protocols.WIREGUARD, server = "198.51.100.50", port = 51820,
         fields = mapOf(FieldKeys.PRIVATE_KEY to "private-key-placeholder", FieldKeys.PEER_PUBLIC_KEY to "peer-key-placeholder",
             FieldKeys.LOCAL_ADDRESS to "10.0.0.2/32") + extra,
     )

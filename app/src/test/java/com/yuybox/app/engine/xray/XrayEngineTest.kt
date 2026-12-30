@@ -925,7 +925,22 @@ class XrayEngineTest {
 
         val proxyOnly = buildXrayTunRequest(AppSettings(ipv6Mode = Ipv6Mode.PROXY_ONLY))
         assertEquals(listOf(Cidr("fdfe:dcba:9876::1", 126)), proxyOnly.ipv6Addresses)
-        assertEquals(listOf(Cidr("fc00::", 7), Cidr("fe80::", 10)), proxyOnly.ipv6ExcludeRoutes)
+        assertEquals(12, proxyOnly.ipv6ExcludeRoutes.size)
+        fun excluded(ip: String): Boolean {
+            val bytes = java.net.InetAddress.getByName(ip).address
+            return proxyOnly.ipv6ExcludeRoutes.any { cidr ->
+                val network = java.net.InetAddress.getByName(cidr.address).address
+                (0 until cidr.prefix).all { bit ->
+                    val mask = 128 shr (bit % 8)
+                    (network[bit / 8].toInt() and mask) == (bytes[bit / 8].toInt() and mask)
+                }
+            }
+        }
+        assertFalse("FakeIP first address must remain in TUN", excluded("fc00::1"))
+        assertFalse("FakeIP last address must remain in TUN", excluded("fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff"))
+        assertTrue(excluded("fc00:4000::"))
+        assertTrue(excluded("fd00::53"))
+        assertTrue(excluded("fe80::1"))
 
         val noIpDns = buildXrayTunRequest(
             AppSettings(

@@ -1,0 +1,130 @@
+package com.yuybox.core.config
+
+import com.yuybox.core.model.DnsRule
+import com.yuybox.core.model.DnsRuleType
+import com.yuybox.core.model.DnsTarget
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.RouteMode
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.*
+import org.junit.Test
+
+/** 仅验证生产配置生成，不将配置结构断言称为真机 DNS/抓包验收。 */
+class LanDnsIsolationTest {
+    private fun request(mode: RouteMode, fakeIp: Boolean, resolvers: List<String>): ConfigRequest {
+        val node = EngineFixtures.profile("node", Protocols.VLESS, server = "203.0.113.10", fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID))
+        val base = EngineFixtures.request(listOf(node))
+        return base.copy(
+            platform = base.platform.copy(lanDnsServers = resolvers),
+            settings = base.settings.copy(routeMode = mode, dns = base.settings.dns.copy(fakeIp = fakeIp)),
+        )
+    }
+
+    private fun success(request: ConfigRequest, engine: KernelEngine): EngineConfigResult.Success {
+        val result = EngineConfigs.generate(request, engine)
+        assertTrue(result.toString(), result is EngineConfigResult.Success)
+        return result as EngineConfigResult.Success
+    }
+
+    @Test
+    fun lanResolversMustBePrivateLiteralAndOutsideFakeIpPools() {
+        val platform = ConfigPlatform(lanDnsServers = listOf(
+            "192.168.1.1", "10.0.0.53", "172.20.0.53", "fd12::53", "192.168.1.1",
+            "223.5.5.5", "1.1.1.1", "127.0.0.1", "fc00::53", "198.18.0.1", "2001:2::53",
+            "router.lan", "192.168.1.1/24", "192.168.1.1#PROXY", "fe80::53%wlan0",
+        ))
+        assertEquals(listOf("192.168.1.1", "10.0.0.53", "172.20.0.53", "fd12::53"), DnsServerRules.lanServers(platform, true))
+        assertEquals(listOf("192.168.1.1", "10.0.0.53", "172.20.0.53"), DnsServerRules.lanServers(platform, false))
+    }
+
+    @Test
+    fun allModesAndFakeIpStatesUseOnlyUnderlyingPrivateDnsForLan() {
+        for (mode in RouteMode.values()) for (fakeIp in listOf(false, true)) for (engine in KernelEngine.values()) {
+            val generated = success(request(mode, fakeIp, listOf("192.168.1.53")), engine)
+            assertFalse(generated.warnings.any { it.code == "DNS_LAN_UNAVAILABLE" })
+            if (engine == KernelEngine.MIHOMO) {
+                val policy = generated.content.substringAfter("nameserver-policy:")
+                for (suffix in DnsServerRules.LAN_DOMAIN_SUFFIXES) {
+                    assertTrue(policy.contains("+.$suffix"))
+                }
+                assertTrue(policy.contains("udp://192.168.1.53:53#DIRECT"))
+                assertFalse(policy.contains("223.5.5.5"))
+                continue
+            }
+            val root = Json.parseToJsonElement(generated.content).jsonObject
+            val dns = root.getValue("dns").jsonObject
+            val lan = dns.getValue("servers").jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "dns-lan" }
+            if (engine == KernelEngine.SING_BOX) {
+                assertEquals("192.168.1.53", lan["server"]?.jsonPrimitive?.content)
+                assertEquals("direct", lan["detour"]?.jsonPrimitive?.content)
+                val rule = dns.getValue("rules").jsonArray.first().jsonObject
+                assertEquals("dns-lan", rule["server"]?.jsonPrimitive?.content)
+                val directLan = root.getValue("outbounds").jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "direct-lan" }
+                assertEquals("dns-lan", directLan["domain_resolver"]?.jsonPrimitive?.content)
+            } else {
+                assertEquals("192.168.1.53", lan["address"]?.jsonPrimitive?.content)
+                assertEquals("true", lan["finalQuery"]?.jsonPrimitive?.content)
+                assertEquals("true", lan["skipFallback"]?.jsonPrimitive?.content)
+                assertEquals("true", dns["disableFallbackIfMatch"]?.jsonPrimitive?.content)
+                assertEquals("true", dns["disableFallback"]?.jsonPrimitive?.content)
+                val directLan = root.getValue("outbounds").jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "direct-lan" }
+                assertEquals("ForceIP", directLan.getValue("settings").jsonObject["targetStrategy"]?.jsonPrimitive?.content)
+            }
+        }
+    }
+
+    @Test
+    fun unavailablePrivateDnsRefusesLanWithoutSendingToPublicUpstream() {
+        for (engine in KernelEngine.values()) {
+            val generated = success(request(RouteMode.GLOBAL, false, listOf("1.1.1.1", "fc00::53")), engine)
+            assertTrue(generated.warnings.any { it.code == "DNS_LAN_UNAVAILABLE" })
+            if (engine == KernelEngine.MIHOMO) {
+                assertTrue(generated.content.contains("rcode://refused"))
+                assertTrue(generated.content.contains("DOMAIN-SUFFIX,lan,REJECT"))
+            } else {
+                val root = Json.parseToJsonElement(generated.content).jsonObject
+                val rulesKey = if (engine == KernelEngine.SING_BOX) "route" else "routing"
+                val rules = root.getValue(rulesKey).jsonObject.getValue("rules").jsonArray.map { it.jsonObject }
+                if (engine == KernelEngine.SING_BOX) {
+                    val rule = root.getValue("dns").jsonObject.getValue("rules").jsonArray.first().jsonObject
+                    assertEquals("reject", rule["action"]?.jsonPrimitive?.content)
+                    assertTrue(rules.any { it["domain_suffix"] != null && it["action"]?.jsonPrimitive?.content == "reject" })
+                } else {
+                    val tagRoute = rules.first { it["inboundTag"]?.jsonArray?.any { tag -> tag.jsonPrimitive.content == "dns-lan" } == true }
+                    assertEquals("block", tagRoute["outboundTag"]?.jsonPrimitive?.content)
+                    val lan = root.getValue("dns").jsonObject.getValue("servers").jsonArray.first().jsonObject
+                    assertEquals("dns-lan", lan["tag"]?.jsonPrimitive?.content)
+                    assertEquals("true", lan["finalQuery"]?.jsonPrimitive?.content)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun explicitUserRemoteLanDomainCannotEscapeLanPolicy() {
+        for (engine in KernelEngine.values()) {
+            val base = request(RouteMode.RULE, false, listOf("192.168.1.53"))
+            val req = base.copy(settings = base.settings.copy(dns = base.settings.dns.copy(
+                rules = listOf(DnsRule("lan-user", DnsRuleType.DOMAIN, "router.home.arpa", DnsTarget.REMOTE)),
+            )))
+            val generated = success(req, engine)
+            if (engine == KernelEngine.MIHOMO) {
+                val block = generated.content.substringAfter("\"router.home.arpa\":").substringBefore("\n    \"")
+                assertTrue(block.contains("192.168.1.53"))
+                assertFalse(block.contains("1.1.1.1"))
+            } else if (engine == KernelEngine.XRAY) {
+                val dns = Json.parseToJsonElement(generated.content).jsonObject.getValue("dns").jsonObject
+                val remote = dns.getValue("servers").jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "dns-remote" }
+                assertFalse(remote["domains"]?.jsonArray?.any { it.jsonPrimitive.content.contains("router.home.arpa") } == true)
+            } else {
+                val dns = Json.parseToJsonElement(generated.content).jsonObject.getValue("dns").jsonObject
+                assertEquals("dns-lan", dns.getValue("rules").jsonArray.first().jsonObject["server"]?.jsonPrimitive?.content)
+            }
+        }
+    }
+}

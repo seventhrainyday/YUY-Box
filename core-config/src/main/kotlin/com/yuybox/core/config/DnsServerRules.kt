@@ -14,6 +14,19 @@ internal object DnsServerRules {
     /** 局域网域名常驻过滤（三内核一致）：规则/全局/直连模式都直连，避免 LAN 名字落入代理或 FakeIP。 */
     val LAN_DOMAIN_SUFFIXES = listOf("lan", "local", "home.arpa", "internal", "localhost")
 
+    /** 只接受真实私网 DNS；公网/环回/假 IP 不得成为局域网名称的明文上游。IPv6 scope 地址另需平台绑定，暂不接受。 */
+    fun lanServers(platform: ConfigPlatform, ipv6Enabled: Boolean): List<String> =
+        platform.lanDnsServers.map(::normalizeHost).filter { host ->
+            isIpLiteral(host) && !FakeIpRangeGuard.overlapsFakeIpRange(host) &&
+                (LanBypassRules.IPV4.any { FakeIpRangeGuard.containsAddress(it, host) } ||
+                    (ipv6Enabled && FakeIpRangeGuard.containsAddress("fc00::/7", host)))
+        }.distinct()
+
+    fun isLanDomain(value: String): Boolean {
+        val domain = value.trim().lowercase().trimEnd('.').removePrefix("+.").removePrefix("*.").trimStart('.')
+        return LAN_DOMAIN_SUFFIXES.any { domain == it || domain.endsWith(".$it") }
+    }
+
     /** DNS 关键字规则禁止的前缀（防止把关键字注入成 geosite:/regexp: 等匹配器）。 */
     val DNS_RULE_PREFIXES = listOf(
         "geosite:", "geoip:", "regexp:", "domain:", "full:", "keyword:", "ext:", "include:",

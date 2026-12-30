@@ -62,7 +62,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
     private val UTLS_FINGERPRINTS = setOf(
         "chrome", "firefox", "safari", "edge", "ios", "android", "random", "randomized", "360", "qq",
     )
-    private val XRAY_INBOUND_TAGS = setOf("tun-in", "mixed-in", "dns-remote", "dns-direct", "dns")
+    private val XRAY_INBOUND_TAGS = setOf("tun-in", "mixed-in", "dns-remote", "dns-direct", "dns-lan", "dns")
     private val KCP_HEADER_TYPES = setOf("none", "srtp", "utp", "wechat-video", "dtls", "wireguard")
     private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 
@@ -124,6 +124,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         val warnings = EngineCapabilities.warningsOf(issues).toMutableList()
 
         val settings = request.settings.resolvedIpv6(request.platform.ipv6Available)
+        val lanServers = DnsServerRules.lanServers(request.platform, settings.ipv6Mode != Ipv6Mode.DISABLED)
         val profiles = request.profiles
         val groups = request.groups
         val rules = request.rules
@@ -150,6 +151,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
         fun warn(code: String, path: String, message: String, hint: String = "") {
             warnings += ConfigMessage(code, path, message, hint)
         }
+        if (lanServers.isEmpty()) {
+            warn("DNS_LAN_UNAVAILABLE", "platform.lanDnsServers", "当前底层网络未提供可用的私网 DNS：局域网域名解析和连接会明确拒绝，不会转发到公网 DNS", "连接提供私网 DNS 的局域网后重连")
+        }
         // 1.0.16 #4：lanShare 开启但 localMixed 关闭 → 不会生成 mixed-in 入站（无本地监听），
         // 三核统一 WARN、不阻断。EngineCapabilities.validate 已给同一份，按 code 去重后再补。
         EngineCapabilities.lanShareNoInboundWarning(settings)?.let { msg ->
@@ -174,6 +178,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         // 1.0.10 起直连模式与 sing-box/Mihomo 保持一致：保留 FakeIP 映射/嗅探（切直连后旧假 IP 可还原域名，
         // 无映射假 IP 由路由 blackhole 兜底快速失败）；Xray FakeIP 依赖 sniffing 还原域名，开启 FakeIP 时强制嗅探。
         val fakeIpActive = settings.dns.fakeIp
+        warn("BUILTIN_SAFETY_RULE_PRIORITY", "rules", "DNS 查询出口、假 IP 拒绝、LAN 名称/私网 DNS 保护先于用户规则；规则模式 FakeIP 开启时还会优先拒绝 DoT 853")
         val selectedId = request.selectedProfileId?.trim().orEmpty()
 
         // ------------------------------------------------------------ 选中项
@@ -336,6 +341,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     need(FieldKeys.PRIVATE_KEY, "私钥")
                     need(FieldKeys.PEER_PUBLIC_KEY, "对端公钥")
                     need(FieldKeys.LOCAL_ADDRESS, "本地地址")
+                    if (!DnsServerRules.isIpLiteral(profile.server)) {
+                        addFieldProblem(profile, "DNS_BOOTSTRAP_INVALID", "server", "Xray WireGuard 自行解析 endpoint，无法兑现指定的节点 DNS 路径；请使用 IP 地址")
+                    }
                 }
                 else -> Unit
             }
@@ -713,6 +721,14 @@ object XrayConfigGenerator : EngineConfigGenerator {
         }
 
         outbounds += buildJsonObject { put("tag", "direct"); put("protocol", "freedom") }
+        if (lanServers.isNotEmpty()) {
+            outbounds += buildJsonObject {
+                put("tag", "direct-lan")
+                put("protocol", "freedom")
+                // ForceIP 不允许内置 LAN DNS 失败后交给系统 resolver 重试（可能递归或泄漏）。
+                putJsonObject("settings") { put("targetStrategy", "ForceIP") }
+            }
+        }
         outbounds += buildJsonObject { put("tag", "block"); put("protocol", "blackhole") }
         outbounds += buildJsonObject { put("tag", "dns"); put("protocol", "dns"); put("settings", buildJsonObject { }) }
 
@@ -845,7 +861,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 }
                 else -> buildJsonObject { }
             }
-            val finalStream = if (network != "tcp" || tlsLike || dialerProxy != null || type == Protocols.HYSTERIA2 || network == "tcp" && f(FieldKeys.HEADER_TYPE).equals("http", true)) {
+            val resolveNodeViaDns = type != Protocols.WIREGUARD && !DnsServerRules.isIpLiteral(server)
+            val finalStream = if (resolveNodeViaDns || network != "tcp" || tlsLike || dialerProxy != null || type == Protocols.HYSTERIA2 || network == "tcp" && f(FieldKeys.HEADER_TYPE).equals("http", true)) {
                 buildJsonObject {
                     if (network != "tcp") put("network", network)
                     if (reality) {
@@ -926,7 +943,10 @@ object XrayConfigGenerator : EngineConfigGenerator {
                             }
                         }
                     }
-                    if (dialerProxy != null) putJsonObject("sockopt") { put("dialerProxy", dialerProxy) }
+                    if (dialerProxy != null || resolveNodeViaDns) putJsonObject("sockopt") {
+                        if (dialerProxy != null) put("dialerProxy", dialerProxy)
+                        if (resolveNodeViaDns) put("domainStrategy", "ForceIP")
+                    }
                 }
             } else null
             return buildJsonObject {
@@ -1063,6 +1083,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
 
+        if (selectedProfile != null && selectedGroup != null && !isDirect) {
+            warn("SELECTED_MEMBER_USES_GROUP", "selectedProfileId", "当前默认出站由所属分组决定，不保证固定走选中的成员节点", "如需固定节点，请移到普通文件夹或取消分组")
+        }
         // ------------------------------------------------------------ 规则
         val routeRules = ArrayList<JsonObject>()
         fun ruleObj(
@@ -1089,6 +1112,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
         routeRules += ruleObj({
             putJsonArray("inboundTag") { add(JsonPrimitive("dns-direct")) }
         }, outboundTag = "direct", balancerTag = null)
+        routeRules += ruleObj({
+            putJsonArray("inboundTag") { add(JsonPrimitive("dns-lan")) }
+        }, outboundTag = if (lanServers.isEmpty()) "block" else "direct", balancerTag = null)
         // FakeIP 地址段兜底（FakeIP 开/关、直连/规则/全局都生效）：FakeIP 开启时若 sniffing 未能还原
         // 域名（记录缺失/跨内核残留），或 FakeIP 关闭/直连模式下客户端仍缓存旧假 IP，一律 blackhole，
         // 绝不把 198.18/fc00::/18/2001:2 假 IP 发给节点或直连。
@@ -1122,7 +1148,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             putJsonArray("domain") {
                 DnsServerRules.LAN_DOMAIN_SUFFIXES.forEach { add(JsonPrimitive("domain:$it")) }
             }
-        }, outboundTag = "direct", balancerTag = null)
+        }, outboundTag = if (lanServers.isEmpty()) "block" else "direct-lan", balancerTag = null)
         // IPv6 DISABLED 真阻断：TUN 捕获到 IPv6（::/0）直接 block，不只靠 AAAA 空应答。
         if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
             routeRules += ruleObj({
@@ -1339,10 +1365,21 @@ object XrayConfigGenerator : EngineConfigGenerator {
         val dnsServers = ArrayList<JsonObject>()
         val remoteDomainRules = ArrayList<String>()
         val directDomainRules = ArrayList<String>()
+        val nodeBootstrapDomains = profiles.filter { it.id in referencedOutboundIds && it.id in validProfileIds }
+            .map { it.server.trim().lowercase() }.filter { !DnsServerRules.isIpLiteral(it) && !DnsServerRules.isLanDomain(it) }.toSet()
+        directDomainRules += nodeBootstrapDomains.map { "full:$it" }
         run {
             val dns = settings.dns
-            // LAN 名称须命中直连 DNS 列表，不仅是路由层 direct；否则 FakeDNS/remote fallback 仍可能接管。
-            directDomainRules += DnsServerRules.LAN_DOMAIN_SUFFIXES.map { "domain:$it" }
+            // LAN 服务器排在所有用户/公网服务器前，失败时 finalQuery 禁止转发给其它上游。
+            // 无私网 DNS 时 loopback 仅用于建立可被 dns-lan tag 明确 blackhole 的查询，绝不实际发包。
+            dnsServers += buildJsonObject {
+                put("address", lanServers.firstOrNull() ?: "127.0.0.1")
+                put("tag", "dns-lan")
+                putJsonArray("domains") { DnsServerRules.LAN_DOMAIN_SUFFIXES.forEach { add(JsonPrimitive("domain:$it")) } }
+                put("finalQuery", true)
+                put("skipFallback", true)
+                put("timeoutMs", 250)
+            }
             // Xray 无法把「解析代理服务器域名」单独指定走远程 DNS：所有出站域名解析共用 dns 模块。
             // 明确报错而不是静默按直连/远程混合行为生成。
             if (!isDirect && dns.resolveProxyDomainsVia == DnsTarget.REMOTE) {
@@ -1362,6 +1399,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
             if (dns.remote.detour == DnsDetour.PROXY) {
                 warn("DNS_REMOTE_DETOUR_UNSUPPORTED", "settings.dns.remote.detour", "Xray DNS 服务器配置不支持按 DNS detour 经代理发送，remote DNS 查询可能直连", "改用支持 DNS detour 的内核或选择 DIRECT")
+            }
+            if (dns.direct.detour == DnsDetour.PROXY) {
+                warn("DNS_DIRECT_DETOUR_UNSUPPORTED", "settings.dns.direct.detour", "Xray 的直连 DNS 固定直连，PROXY detour 不生效", "将直连 DNS detour 改为 DIRECT，或切换支持该配置的内核")
             }
             if (dns.fakeIp) {
                 warn("DNS_HTTPS_SVCB_SUPPRESSED", "settings.dns.fakeIp", "FakeIP 模式下 HTTPS/SVCB 查询类型可能被抑制或无法按配置兑现；Xray fakeDns 不保证该行为")
@@ -1385,6 +1425,10 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 skipFallback: Boolean = false,
             ): Boolean {
                 if (server.host.isBlank()) return false
+                if (!DnsServerRules.isIpLiteral(server.host)) {
+                    err("DNS_BOOTSTRAP_INVALID", "settings.dns.$tag.host", "Xray DNS 上游必须使用 IP 地址：当前宿主未提供独立的 DNS endpoint bootstrap，不能回落系统解析", "将 DNS host 改为 IP 地址，或切换支持独立 bootstrap 的内核")
+                    return false
+                }
                 if (!DnsServerRules.isValidHost(server.host)) {
                     err("INVALID_FIELD", "settings.dns.$tag.host", "DNS 服务器地址包含非法字符或格式错误", "只填写 IP 或域名，不要包含空白、/、?、# 等字符")
                     return false
@@ -1463,9 +1507,16 @@ object XrayConfigGenerator : EngineConfigGenerator {
                         }
                     }
                 }
+                val isolated = mapped.filterNot { value ->
+                    val isLan = (value.startsWith("full:") || value.startsWith("domain:")) && DnsServerRules.isLanDomain(value.substringAfter(':'))
+                    if (isLan) warn("DNS_LAN_POLICY_FORCED_DIRECT", path, "局域网名称只使用底层网络私网 DNS，忽略冲突的用户 DNS 目标")
+                    val isBootstrap = value.startsWith("full:") && value.substringAfter(':') in nodeBootstrapDomains
+                    if (isBootstrap && rule.target != DnsTarget.DIRECT) warn("DNS_PROXY_BOOTSTRAP_FORCED_DIRECT", path, "节点服务器域名固定使用指定的直连 DNS，覆盖冲突的用户 DNS 目标")
+                    isLan || isBootstrap
+                }
                 when (rule.target) {
-                    DnsTarget.REMOTE -> remoteDomainRules += mapped
-                    DnsTarget.DIRECT -> directDomainRules += mapped
+                    DnsTarget.REMOTE -> remoteDomainRules += isolated
+                    DnsTarget.DIRECT -> directDomainRules += isolated
                     DnsTarget.REJECT -> err("UNSUPPORTED_DNS_RULE", path, "Xray DNS 不支持 REJECT 目标", "改用其他目标或内核")
                 }
             }
@@ -1533,6 +1584,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
         val dnsObj = buildJsonObject {
             putJsonArray("servers") { dnsServers.forEach { add(it) } }
             put("queryStrategy", queryStrategy)
+            // 匹配上游失败就是失败，不尝试其它服务器；remote 失败不能落到 direct 明文。
+            put("disableFallback", true)
+            put("disableFallbackIfMatch", true)
             if (!settings.dns.cache) put("disableCache", true)
         }
         // Xray v26.9.30 的 top-level fakeDns 格式是 FakeDNSConfig：对象 {"ipPool","poolSize"} 或

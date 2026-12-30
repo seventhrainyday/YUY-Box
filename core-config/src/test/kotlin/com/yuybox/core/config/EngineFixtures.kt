@@ -140,6 +140,8 @@ internal object EngineFixtures {
         ruleSetDir = RULE_SET_DIR,
         availableRuleSets = availableRuleSets,
         workingDir = WORKING_DIR,
+        // 模拟平台能力与私网 DNS；生产默认无 Android owner 查询桥接，不得用本夹具冒充真机证据。
+        platform = ConfigPlatform(lanDnsServers = listOf("192.168.1.1"), androidProcessLookupAvailable = true),
     )
 
     // ------------------------------------------------------------ sing-box 旧 golden 夹具（逐字段对齐 ConfigGeneratorTest）
