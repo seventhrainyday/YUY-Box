@@ -89,11 +89,13 @@ class AppearanceScreenshotTest {
             }
         }
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val folder = File(context.getExternalFilesDir(null) ?: context.filesDir, "appearance-screenshots")
+        val folder = File(context.filesDir, "appearance-screenshots")
         assertTrue(folder.isDirectory || folder.mkdirs())
+        val captured = mutableListOf<String>()
         fun capture(name: String) {
             val png = compose.onNodeWithTag("appearance-fixture").captureToImage().asAndroidBitmap()
             File(folder, "$name.png").outputStream().use { assertTrue(png.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            captured += "$name.png"
         }
         for (preset in AppearancePalette.entries) {
             for (theme in listOf(ThemeMode.LIGHT, ThemeMode.DARK)) {
@@ -109,5 +111,6 @@ class AppearanceScreenshotTest {
         compose.onNodeWithText("Node A").performClick()
         compose.onNodeWithTag("capsule-menu").performClick()
         compose.runOnIdle { assertEquals(1, clicks); assertEquals(1, navigationClicks) }
+        File(folder, "manifest.txt").writeText(captured.joinToString("\n", postfix = "\n"))
     }
 }

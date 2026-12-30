@@ -26,7 +26,7 @@ env:
   NDK_VERSION: '28.0.13004108'
 
 concurrency:
-  group: android-ci-${{ github.ref }}
+  group: android-ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -45,6 +45,8 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Test redaction scanner against disguised logs
         run: bash scripts/test-evidence-redaction.sh
+      - name: Test screenshot evidence collection
+        run: bash scripts/test-collect-appearance-screenshots.sh
       - name: Assert pinned kernel versions independently of AAR cache
         run: bash scripts/assert-kernel-versions.sh
 
@@ -151,7 +153,9 @@ jobs:
           profile: pixel_6
           target: google_apis
           disable-animations: true
-          script: ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:connectedDebugAndroidTest
+          script: |
+            ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:connectedDebugAndroidTest
+            bash scripts/collect-appearance-screenshots.sh
 
       - name: Export dependency metadata from emulator configuration
         if: always() && inputs.record_dependency_hashes
@@ -173,6 +177,7 @@ jobs:
           path: |
             instrumented-results.json
             app/build/outputs/androidTest-results/connected/
+            appearance-screenshots/
           if-no-files-found: error
 
   build:
