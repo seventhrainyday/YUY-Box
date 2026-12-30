@@ -245,29 +245,32 @@ object ConnectionManager {
         val rules = RuleSkipState.effectiveRules(allRules, effectiveSkippedRuleIds)
         // 只要跳过生效，每次构建都要显式提示（不能静默复用上一次的跳过决定）。
         val ruleSkipWarnings = listOfNotNull(RuleDegradePolicy.skippedNotice(effectiveSkippedRuleIds, allRules))
-        val needed = neededRuleSetTags(settings, rules)
-        if (ensureRuleSets && needed.isNotEmpty()) {
-            val failed = app.ruleSetUpdater.ensureAvailable(needed, settings.geoDataMode)
-            if (failed.isNotEmpty()) {
-                Log.w(TAG, LogRedactor.redact("rule sets unavailable (old cache kept): $failed"))
-            }
-        }
         val baseRequest = ConfigRequest(
             profiles = profiles,
             groups = groups,
             rules = rules,
             selectedProfileId = selectionId,
             settings = effectiveSettings,
-            ruleSetDir = app.ruleSetUpdater.directoryPath(),
-            availableRuleSets = app.ruleSetUpdater.cachedTags(),
+            ruleSetDir = app.ruleSetUpdater.directory.absolutePath,
             workingDir = app.filesDir.absolutePath,
-            geoDataAvailable = runCatching {
-                com.yuybox.app.system.GeoDataProvisioner.status(app.filesDir).state == com.yuybox.app.system.GeoDataState.READY
-            }.getOrDefault(false),
         )
         val engine = EngineSelection.resolve(baseRequest)
+        val availableSrs = baseRequest.connectionRuleSets(
+            engine, ensureRuleSets,
+            ensure = { needed ->
+                val failed = app.ruleSetUpdater.ensureAvailable(needed, settings.geoDataMode)
+                if (failed.isNotEmpty()) {
+                    Log.w(TAG, LogRedactor.redact("rule sets unavailable (old cache kept): $failed"))
+                }
+            },
+            cached = app.ruleSetUpdater::cachedTags,
+        )
         val host = AppRouteHost.read(app, rules, effectiveSettings, excludeSelf = engine != KernelEngine.SING_BOX)
         val request = baseRequest.copy(
+            availableRuleSets = availableSrs,
+            geoDataAvailable = engine != KernelEngine.SING_BOX && runCatching {
+                com.yuybox.app.system.GeoDataProvisioner.status(app.filesDir).state == com.yuybox.app.system.GeoDataState.READY
+            }.getOrDefault(false),
             platform = host.platform.copy(
                 ipv6Available = ipv6Available,
                 lanDnsServers = lanDnsServers(app),
