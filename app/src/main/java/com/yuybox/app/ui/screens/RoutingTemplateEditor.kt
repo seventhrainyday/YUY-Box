@@ -92,7 +92,7 @@ internal fun TemplateEditor(
             }
         }
         item("geo") {
-            RoutingGeoStatus(ui, assets, draft.tags, chosen == RoutingTemplate.GFW, onUpdateGeo, onSelectMode, onSaveMirror)
+            RoutingGeoStatus(ui, assets, draft.tags, onUpdateGeo, onSelectMode, onSaveMirror)
         }
         if (chosen != null) {
             items(cards, key = { it.name }) { item ->

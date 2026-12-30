@@ -172,9 +172,9 @@ internal class GeoDataUpdater(
         // 先取两边的 SHA256 边车（很小），哈希没变就不下载主文件。边车与主文件走同一路径（直连/经代理）。
         val baseSum = downloads.checksum(sources.geositeUrl, sources.geositeChecksumUrl, "geosite")
         val geoipSum = downloads.checksum(sources.geoipUrl, sources.geoipChecksumUrl, "geoip")
-        // Ordinary DLC installations have no dependency on the supplemental provider. Once
-        // selected, keep GFW on subsequent scheduled updates, even when only the DLC changed.
-        val gfwSum = if (includeGfw || currentMeta?.gfwSourceSha256 != null || markerText.startsWith(GFW_VERSION)) {
+        // The caller supplies current route/DNS references or an explicit template request.
+        // An old installation describes the bytes on disk, even after a rule has been undone.
+        val gfwSum = if (includeGfw) {
             requireHttps(sources.gfwUrl, "GFW")
             downloads.checksum(sources.gfwUrl, sources.gfwUrl + ".sha256sum", "GFW")
         } else null

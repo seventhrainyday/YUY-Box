@@ -1,7 +1,14 @@
 package com.yuybox.app.system
 
 import com.yuybox.app.sub.LocalProxyEndpoint
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.DnsRule
+import com.yuybox.core.model.DnsRuleType
+import com.yuybox.core.model.DnsSettings
 import com.yuybox.core.model.GeoDataMode
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleSets
+import com.yuybox.core.model.RuleType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -23,7 +30,7 @@ class GeoDataUpdaterTest {
 
     private val dateMs = Instant.parse("2026-12-28T00:00:00Z").toEpochMilli()
 
-    @Test fun gfwAddsOnlyItsOwnRecordAndSurvivesScheduledUpdatesAndRestarts() {
+    @Test fun referencedGfwAddsOnlyItsOwnRecordAndSurvivesScheduledUpdatesAndRestarts() {
         val dir = tempDir("geodata-gfw-upgrade")
         try {
             val base = validDat("CN") + validDat("geolocation-!cn")
@@ -50,29 +57,98 @@ class GeoDataUpdaterTest {
             assertEquals(sha256(base + gfw), meta.geositeSha256)
 
             http.calls.clear()
-            val cached = updater(dir, http).updateBlocking()
+            val cached = updater(dir, http).updateBlocking(includeGfw = true)
             assertTrue(cached.success && !cached.changed)
             assertEquals(setOf(sources.geositeChecksumUrl, sources.geoipChecksumUrl, sources.gfwUrl + ".sha256sum"), http.calls.toSet())
 
             val unrelated = supplement + validDat("unrelated")
             http.serve(sources.gfwUrl, sources.gfwUrl + ".sha256sum", unrelated)
-            val sameRules = updater(dir, http).updateBlocking()
+            val sameRules = updater(dir, http).updateBlocking(includeGfw = true)
             assertTrue(sameRules.success && !sameRules.changed)
             assertEquals(meta.copy(gfwSourceSha256 = sha256(unrelated)), GeoDataProvisioner.readMeta(dir))
             http.calls.clear()
-            assertTrue(updater(dir, http).updateBlocking().success)
+            assertTrue(updater(dir, http).updateBlocking(includeGfw = true).success)
             assertFalse(sources.gfwUrl in http.calls)
 
             val updated = base + validDat("GitHub")
             http.serve(sources.geositeUrl, sources.geositeChecksumUrl, updated)
-            assertTrue(updater(dir, http).updateBlocking().changed)
+            assertTrue(updater(dir, http).updateBlocking(includeGfw = true).changed)
             assertBytes(updated + gfw, File(dir, "geosite.dat"))
             val newGfw = gfwRecord("replacement.example")
             http.serve(sources.gfwUrl, sources.gfwUrl + ".sha256sum", newGfw)
-            assertTrue(updater(dir, http).updateBlocking().changed)
+            assertTrue(updater(dir, http).updateBlocking(includeGfw = true).changed)
             assertBytes(updated + newGfw, File(dir, "mihomo/geosite.dat"))
             assertTrue("geosite-gfw" in availableGeoTags(dir))
             assertNoWorkLeftovers(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun removingLastGfwReferenceRevertsToVerifiedBaseEvenIfSupplementIsOffline() {
+        val dir = tempDir("geodata-gfw-remove")
+        try {
+            val base = validDat("CN") + validDat("youtube")
+            val gfw = gfwRecord("proxy.example")
+            val http = FakeTransport()
+            http.serve(sources.geositeUrl, sources.geositeChecksumUrl, base)
+            http.serve(sources.geoipUrl, sources.geoipChecksumUrl, validDat("CN"))
+            http.serve(sources.gfwUrl, sources.gfwUrl + ".sha256sum", gfw)
+            val rule = RouteRule("r", RuleType.GEOSITE, "GFW")
+            val dns = DnsRule("d", DnsRuleType.GEOSITE, "youtube, gfw")
+            fun refresh(rules: List<RouteRule>, dnsRules: List<DnsRule>): GeoDataUpdateResult {
+                val settings = AppSettings(dns = DnsSettings(rules = dnsRules))
+                return updater(dir, http).updateBlocking(includeGfw = RuleSets.requiresGfw(settings, rules))
+            }
+            assertTrue(refresh(listOf(rule), emptyList()).changed)
+            http.put(sources.gfwUrl + ".sha256sum", byteArrayOf(), code = 503)
+            assertFalse(refresh(emptyList(), listOf(dns)).success)
+            val previous = GeoDataProvisioner.readMeta(dir)
+            assertTrue(previous?.gfwSourceSha256 != null)
+
+            // A failed removal keeps the full working install, even when the supplement is offline.
+            http.calls.clear()
+            val failed = updater(dir, http, beforeTargetCommit = { if (it == 2) throw IOException("disk") })
+                .updateBlocking(includeGfw = false)
+            assertFalse(failed.success)
+            assertEquals(previous, GeoDataProvisioner.readMeta(dir))
+            assertBytes(base + gfw, File(dir, "geosite.dat"))
+            assertBytes(base + gfw, File(dir, "mihomo/geosite.dat"))
+
+            val removed = refresh(emptyList(), listOf(dns.copy(enabled = false)))
+            assertTrue(removed.message, removed.success && removed.changed)
+            assertFalse(removed.version.orEmpty().startsWith("v2fly-gfw-"))
+            val clean = requireNotNull(GeoDataProvisioner.readMeta(dir))
+            assertEquals(null, clean.gfwSourceSha256)
+            assertEquals(sha256(base), clean.geositeSha256)
+            assertEquals(removed.version, GeoDataProvisioner.readMarkerText(dir))
+            assertBytes(base, File(dir, "geosite.dat"))
+            assertBytes(base, File(dir, "mihomo/geosite.dat"))
+            assertFalse("geosite-gfw" in availableGeoTags(dir))
+            assertTrue(http.calls.all { it in setOf(sources.geositeChecksumUrl, sources.geoipChecksumUrl, sources.geositeUrl) })
+
+            val unchanged = refresh(listOf(rule.copy(enabled = false)), emptyList())
+            assertTrue(unchanged.success && !unchanged.changed)
+            http.serve(sources.gfwUrl, sources.gfwUrl + ".sha256sum", gfw)
+            assertTrue(refresh(emptyList(), listOf(dns)).changed)
+            assertBytes(base + gfw, File(dir, "geosite.dat"))
+            assertNoWorkLeftovers(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun staleGfwMarkerWithoutMetadataCannotEnableSupplementDuringRecovery() {
+        val dir = tempDir("geodata-gfw-stale-marker")
+        try {
+            File(dir, GeoDataProvisioner.MARKER_FILE).writeText("v2fly-gfw-old")
+            val http = FakeTransport()
+            http.serve(sources.geositeUrl, sources.geositeChecksumUrl, validDat("CN"))
+            http.serve(sources.geoipUrl, sources.geoipChecksumUrl, validDat("CN"))
+            val result = updater(dir, http).updateBlocking(includeGfw = false)
+            assertTrue(result.message, result.success && result.changed)
+            assertFalse(http.calls.any { it.startsWith(sources.gfwUrl) })
+            assertEquals(setOf("geosite-cn", "geoip-cn"), availableGeoTags(dir))
         } finally {
             dir.deleteRecursively()
         }
@@ -96,7 +172,7 @@ class GeoDataUpdaterTest {
             assertTrue(updater(dir, http).updateBlocking(includeGfw = true).success)
             val meta = GeoDataProvisioner.readMeta(dir)
             fun reject() {
-                val result = updater(dir, http).updateBlocking()
+                val result = updater(dir, http).updateBlocking(includeGfw = true)
                 assertFalse(result.message, result.success || result.changed)
                 assertTrue(result.message, result.message.contains("GFW"))
                 assertEquals(meta, GeoDataProvisioner.readMeta(dir))

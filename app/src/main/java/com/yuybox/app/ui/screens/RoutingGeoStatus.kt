@@ -36,10 +36,15 @@ import com.yuybox.app.ui.theme.FrostedGlass
 import com.yuybox.app.ui.theme.AppLanguage
 import com.yuybox.app.ui.theme.LocalAppLanguage
 import com.yuybox.core.model.GeoDataMode
+import com.yuybox.core.model.RuleSets
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.config.LogRedactor
 
 internal enum class GeoPhase { READING, UPDATING, NOT_INSTALLED, INVALID, INCOMPLETE, READY, FAILED }
+
+// A draft has not replaced the saved rules yet. Show the same GFW dependency as updateGeoData.
+internal fun geoRefreshTags(ui: UiState, draftTags: Set<String>): Set<String> =
+    if (RuleSets.requiresGfw(ui.settings, ui.rules)) draftTags + "geosite-gfw" else draftTags
 
 internal fun geoPhase(ui: UiState, assets: RoutingAssets?, requiredTags: Set<String>): GeoPhase = when {
     ui.geodataBusy -> GeoPhase.UPDATING
@@ -56,12 +61,13 @@ internal fun geoPhase(ui: UiState, assets: RoutingAssets?, requiredTags: Set<Str
 internal fun RoutingGeoStatus(
     ui: UiState,
     assets: RoutingAssets?,
-    requiredTags: Set<String>,
-    includeGfw: Boolean,
+    draftTags: Set<String>,
     onUpdate: () -> Unit,
     onSelectMode: (GeoDataMode) -> Unit,
     onSaveMirror: (String) -> Unit,
 ) {
+    val requiredTags = remember(ui.settings, ui.rules, draftTags) { geoRefreshTags(ui, draftTags) }
+    val includeGfw = "geosite-gfw" in requiredTags
     val phase = geoPhase(ui, assets, requiredTags)
     val pending = phase == GeoPhase.READING || phase == GeoPhase.UPDATING
     val retry = phase == GeoPhase.FAILED || phase == GeoPhase.INVALID
@@ -84,6 +90,7 @@ internal fun RoutingGeoStatus(
     }?.takeIf { it.isNotBlank() }
     val hint = when {
         pending -> null
+        includeGfw && "geosite-gfw" !in draftTags -> tr("当前路由或 DNS 仍使用 GFW，更新时会保留。", "Saved routing or DNS rules still use GFW. Updates will include it.")
         includeGfw && "geosite-gfw" in missing -> tr("更新时将从 MetaCubeX 补充 GFW", "Update to add GFW from MetaCubeX")
         retry && assets?.geoTags?.isEmpty() == true -> tr("暂无可用数据", "No usable data")
         else -> null

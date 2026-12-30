@@ -9,6 +9,10 @@ import com.yuybox.app.system.GeoDataUpdateResult
 import com.yuybox.app.ui.state.RoutingAssets
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.state.runGeoUpdate
+import com.yuybox.core.model.DnsRule
+import com.yuybox.core.model.DnsRuleType
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -22,6 +26,24 @@ class RoutingGeoStatusTest {
     private val tags = setOf("geosite-cn", "geoip-cn")
     private val status = GeoDataStatus(GeoDataState.READY, updatedAtMs = 123456L)
     private val valid = RoutingAssets(tags, emptySet(), status)
+
+    @Test fun gfwIndicatorFollowsDraftAndSavedReferencesAcrossSwitchAndUndo() {
+        val plain = UiState()
+        val gfwTags = setOf("geosite-gfw")
+        assertEquals(gfwTags, geoRefreshTags(plain, gfwTags))
+        assertEquals(tags, geoRefreshTags(plain, tags))
+        val rule = RouteRule("route", RuleType.GEOSITE, "GFW")
+        val active = plain.copy(rules = listOf(rule))
+        val current = geoRefreshTags(active, tags)
+        assertEquals(tags + gfwTags, current)
+        assertEquals(GeoPhase.INCOMPLETE, geoPhase(active, valid, current))
+        val dns = DnsRule("dns", DnsRuleType.GEOSITE, "apple, gfw")
+        val retained = plain.copy(settings = plain.settings.copy(dns = plain.settings.dns.copy(rules = listOf(dns))))
+        assertEquals(current, geoRefreshTags(retained, tags))
+        val disabled = plain.copy(rules = listOf(rule.copy(enabled = false)))
+        assertEquals(tags, geoRefreshTags(disabled, tags))
+        assertEquals(GeoPhase.READY, geoPhase(plain, valid, geoRefreshTags(plain, tags)))
+    }
 
     @Test fun onlyVerifiedTagsEnableReadyAndUnrelatedFailuresStaySeparate() {
         val ui = UiState(actionError = "some other error")
