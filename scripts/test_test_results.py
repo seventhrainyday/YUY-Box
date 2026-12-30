@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("test_results", Path(__file__).with_name("summarize-test-results.py"))
 module = importlib.util.module_from_spec(spec)
@@ -9,6 +10,14 @@ spec.loader.exec_module(module)
 
 
 class TestResultsTest(unittest.TestCase):
+    def test_commit_must_match_full_checked_out_head(self):
+        head = "a" * 40
+        with patch.object(module.subprocess, "check_output", return_value=head + "\n"):
+            self.assertEqual(head, module.validate_commit(head))
+            for invalid in ("b" * 40, head[:7], "HEAD", ""):
+                with self.assertRaises(ValueError):
+                    module.validate_commit(invalid)
+
     def test_counts_actual_cases_once_and_ignores_untrusted_totals(self):
         with tempfile.TemporaryDirectory() as root:
             Path(root, "TEST-sample.xml").write_text(

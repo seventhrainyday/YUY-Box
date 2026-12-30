@@ -2,6 +2,7 @@
 """Count actual JUnit cases and bind CI evidence to the checked-out commit."""
 import argparse
 import json
+import subprocess
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -29,13 +30,21 @@ def summarize(roots):
     return dict(modules=modules, totals=totals)
 
 
+def validate_commit(commit):
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if commit != head:
+        raise ValueError("Evidence commit must equal the full checked-out HEAD")
+    return head
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("roots", nargs="+")
     args = parser.parse_args()
-    report = dict(commit=args.commit, **summarize(args.roots))
+    commit = validate_commit(args.commit)
+    report = dict(commit=commit, **summarize(args.roots))
     encoded = json.dumps(report, indent=2) + "\n"
     Path(args.output).write_text(encoded)
     print(encoded, end="")
