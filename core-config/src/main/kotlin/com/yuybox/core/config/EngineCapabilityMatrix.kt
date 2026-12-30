@@ -19,12 +19,12 @@ import com.yuybox.core.model.RuleType
  *
  * 依据的上游版本（2026-12 固定）：
  * - sing-box v1.14.12（option 目录、transport/v2ray 目录、docs/schema.json）
- * - Mihomo v1.19.0（adapter/outbound 目录、rules/parser.go、docs/config.yaml）
+ * - Mihomo v1.19.36（adapter/outbound 目录、rules/parser.go、docs/config.yaml）
  * - Xray-core v26.9.30（infra/conf 目录、proxy 目录、transport/internet 目录）
  */
 internal object EngineMatrix {
     private const val SB = "sing-box v1.14.12"
-    private const val MH = "mihomo v1.19.0"
+    private const val MH = "mihomo v1.19.36"
     private const val XR = "Xray-core v26.9.30"
 
     private fun ok(detail: String = "", evidence: String = ""): Capability =
@@ -107,7 +107,7 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.PROTOCOL, "protocol.anytls", "AnyTLS",
-            ok("", SB), no("v1.19.0 adapter/outbound 无 anytls", MH),
+            ok("", SB), no("v1.19.36 adapter/outbound 无 anytls", MH),
             no("Xray-core v26.9.30 无 anytls 出站", XR),
         ),
         row(
@@ -148,7 +148,7 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.TRANSPORT, "transport.http", "HTTP / H2 传输",
-            ok("", SB), part("VLESS/VMess 支持 network: http/h2；Trojan v1.19.0 只支持 tcp/ws/grpc", MH),
+            ok("", SB), part("VLESS/VMess 支持 network: http/h2；Trojan v1.19.36 只支持 tcp/ws/grpc", MH),
             no("v26.9.30 已移除 HTTP/2 传输（transport_internet.go 返回 removed feature），请改用 xhttp", XR),
         ),
         row(
@@ -157,17 +157,17 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.TRANSPORT, "transport.quic", "QUIC 传输（V2Ray）",
-            ok("transport/v2rayquic", SB), no("v1.19.0 无 QUIC 传输", MH),
+            ok("transport/v2rayquic", SB), no("v1.19.36 无 QUIC 传输", MH),
             no("v26.9.30 已移除 QUIC 传输，xhttp h3 替代", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "transport.xhttp", "XHTTP / SplitHTTP 传输",
             no("sing-box 1.14.12 无 xhttp（现有生成器已硬编码拦截）", SB),
-            no("v1.19.0 无 xhttp/splithttp", MH), ok("splithttp", XR),
+            no("v1.19.36 无 xhttp/splithttp", MH), ok("splithttp", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "transport.kcp", "mKCP 传输",
-            no("sing-box 无 kcp", SB), no("v1.19.0 无 kcp", MH), ok("mkcp", XR),
+            no("sing-box 无 kcp", SB), no("v1.19.36 无 kcp", MH), ok("mkcp", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.tls", "TLS",
@@ -190,7 +190,7 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.ech", "ECH",
-            ok("outbound tls.ech", SB), no("v1.19.0 无 ECH 配置", MH), ok("tlsSettings.echConfigList", XR),
+            ok("outbound tls.ech", SB), no("v1.19.36 无 ECH 配置", MH), ok("tlsSettings.echConfigList", XR),
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.cert_pin", "证书 pin",
@@ -201,7 +201,7 @@ internal object EngineMatrix {
         row(
             CapabilityCategory.TRANSPORT, "feature.vless_encryption", "VLESS Encryption",
             no("v1.14.12 VLESSOutboundOptions 无 encryption 字段", SB),
-            no("v1.19.0 VlessOption 无 encryption 字段", MH),
+            no("v1.19.36 VlessOption 无 encryption 字段", MH),
             ok("mlkem768x25519plus（native/xorpub/random，1rtt/0rtt）", XR),
         ),
         row(
@@ -256,7 +256,7 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.RULE, "rule.protocol", "PROTOCOL（嗅探协议）规则",
-            ok("", SB), no("v1.19.0 rules/parser.go 无嗅探协议规则（仅 NETWORK tcp/udp）", MH),
+            ok("", SB), no("v1.19.36 rules/parser.go 无嗅探协议规则（仅 NETWORK tcp/udp）", MH),
             part("routing.protocol 只认 http / tls / quic / bittorrent，且需 inbound sniffing", XR),
         ),
         row(
@@ -535,14 +535,14 @@ internal object EngineMatrix {
                 "ws" -> ok("", "adapter/outbound/vless.go / vmess.go / trojan.go")
                 "grpc" -> ok("", "adapter/outbound/*.go")
                 "http" -> if (t == Protocols.TROJAN) {
-                    no("Mihomo v1.19.0 TrojanOption 只处理 ws/grpc/tcp，不支持 http/h2 传输", "adapter/outbound/trojan.go")
+                    no("Mihomo v1.19.36 TrojanOption 只处理 ws/grpc/tcp，不支持 http/h2 传输", "adapter/outbound/trojan.go")
                 } else {
                     ok("network: http（VLESS/VMess）", "adapter/outbound/vless.go / vmess.go")
                 }
                 "httpupgrade" -> part("用 network: ws + ws-opts.v2ray-http-upgrade: true 表示（不是独立 network）", "adapter/outbound/*.go WSOptions")
-                "quic" -> no("Mihomo v1.19.0 无 QUIC 传输", "adapter/outbound")
-                "xhttp" -> no("Mihomo v1.19.0 无 XHTTP/SplitHTTP 传输", "adapter/outbound")
-                "kcp" -> no("Mihomo v1.19.0 无 mKCP", "adapter/outbound")
+                "quic" -> no("Mihomo v1.19.36 无 QUIC 传输", "adapter/outbound")
+                "xhttp" -> no("Mihomo v1.19.36 无 XHTTP/SplitHTTP 传输", "adapter/outbound")
+                "kcp" -> no("Mihomo v1.19.36 无 mKCP", "adapter/outbound")
                 else -> no("不支持的传输方式「$network」", "")
             }
             KernelEngine.XRAY -> when (n) {
@@ -563,7 +563,7 @@ internal object EngineMatrix {
         RuleType.IP_CIDR, RuleType.PORT -> ok("", "")
         RuleType.PROTOCOL -> when (engine) {
             KernelEngine.SING_BOX -> ok("route rule protocol（嗅探后匹配）", "sing-box route rule")
-            KernelEngine.MIHOMO -> no("v1.19.0 rules/parser.go 无嗅探协议规则（只有 NETWORK tcp/udp）", "rules/parser.go")
+            KernelEngine.MIHOMO -> no("v1.19.36 rules/parser.go 无嗅探协议规则（只有 NETWORK tcp/udp）", "rules/parser.go")
             KernelEngine.XRAY -> part("routing.protocol 只认 http / tls / quic / bittorrent，且需 inbound sniffing", "infra/conf/router.go")
         }
         RuleType.INBOUND -> when (engine) {
@@ -678,7 +678,7 @@ internal object EngineMatrix {
                         when (eng) {
                             KernelEngine.XRAY -> ok("Xray REALITY 支持 mldsa65Verify（ML-DSA-65 证书签名验证）", XR)
                             KernelEngine.SING_BOX -> no("sing-box 1.14.12 的 REALITY 选项没有 mldsa65Verify（ML-DSA-65 证书验证）", SB)
-                            KernelEngine.MIHOMO -> no("Mihomo v1.19.0 的 REALITY 选项只有 public-key/short-id，没有 mldsa65Verify（ML-DSA-65）", MH)
+                            KernelEngine.MIHOMO -> no("Mihomo v1.19.36 的 REALITY 选项只有 public-key/short-id，没有 mldsa65Verify（ML-DSA-65）", MH)
                         }
                     },
                 )

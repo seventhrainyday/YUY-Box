@@ -215,7 +215,7 @@ class MihomoEngine internal constructor(
     /**
      * 同内核 reload。
      *
-     * Mihomo v1.19.0 cmfa 构建禁用 Clash API `/configs`、`/restart`，JNI 只暴露 start/stop，
+     * Mihomo v1.19.36 cmfa 构建禁用 Clash API `/configs`、`/restart`，JNI 只暴露 start/stop，
      * 因此仍是 stop→start；但 **VPN 模式下保留原有 TUN fd**：VpnService 不被关闭/重建，
      * 新内核启动前 TUN 仍在，新连接被丢弃/失败而不会绕过 TUN 直连（失败允许、直连禁止）。
      * 若切到非 VPN 模式才关闭 TUN；启动失败时用同一 fd 恢复旧配置，恢复失败由服务层回滚。
@@ -544,7 +544,7 @@ class MihomoEngine internal constructor(
     private suspend fun trafficLoop(api: ClashApiClient) = coroutineScope {
         while (currentCoroutineContext().isActive && !stopping) {
             if (host?.isInteractive() != true) {
-                // Native v1.19.0 always pushes /traffic every second. Unsubscribe while asleep;
+                // Native v1.19.36 always pushes /traffic every second. Unsubscribe while asleep;
                 // the existing ten-second /connections snapshots provide totals and average rates.
                 delay(trafficPowerCheckMs)
                 continue

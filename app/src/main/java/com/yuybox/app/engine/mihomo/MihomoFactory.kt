@@ -7,8 +7,8 @@ import com.yuybox.app.engine.EngineFactory
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.KernelEngine
 
-/** Mihomo v1.19.0（与 EngineCapabilities.MIHOMO_VERSION 去掉前缀 v / BuildConfig.MIHOMO_VERSION 对齐）。 */
-internal const val MIHOMO_DEFAULT_VERSION: String = "1.19.0"
+/** Mihomo v1.19.36（与 EngineCapabilities.MIHOMO_VERSION 去掉前缀 v / BuildConfig.MIHOMO_VERSION 对齐）。 */
+internal const val MIHOMO_DEFAULT_VERSION: String = "1.19.36"
 
 internal fun normalizeMihomoVersion(raw: String): String = raw.trim().removePrefix("v")
 

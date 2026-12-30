@@ -45,7 +45,7 @@ class ActiveSessionStoreTest {
         profileName = "新节点",
         engine = KernelEngine.MIHOMO,
         format = ConfigFormat.MIHOMO_YAML,
-        version = "1.19.0",
+        version = "1.19.36",
     )
 
     @Before

@@ -246,7 +246,7 @@ class EngineSessionSwitchTest {
             finalTag = "p_p2",
             engine = KernelEngine.MIHOMO,
             format = ConfigFormat.MIHOMO_YAML,
-            version = "1.19.0",
+            version = "1.19.36",
         )
         val dir = Files.createTempDirectory("yuybox-switch").toFile()
         try {

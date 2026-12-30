@@ -24,13 +24,13 @@ class MihomoFactoryTest {
 
     @Test
     fun versionFallsBackBeforeInitAndWhenNativeLoadFails() {
-        assertEquals("1.19.0", MihomoFactory.version)
+        assertEquals("1.19.36", MihomoFactory.version)
         MihomoFactory.initializeProbe { throw UnsatisfiedLinkError("libmihomo.so missing") }
         val error = MihomoFactory.initError
         assertNotNull(error)
         assertTrue(error!!.contains("Mihomo 内核初始化失败"))
         // 初始化失败不影响版本号的兜底展示。
-        assertEquals("1.19.0", MihomoFactory.version)
+        assertEquals("1.19.36", MihomoFactory.version)
         val thrown = runCatching { MihomoFactory.create() }.exceptionOrNull()
         assertTrue(thrown is IllegalStateException)
         assertEquals(error, thrown!!.message)
@@ -47,7 +47,7 @@ class MihomoFactoryTest {
         // 已失败后再次 initialize 不重复探测、不覆盖失败原因。
         MihomoFactory.initializeProbe {
             probeCalls++
-            "1.19.0"
+            "1.19.36"
         }
         assertEquals(1, probeCalls)
         assertNotNull(MihomoFactory.initError)
@@ -58,9 +58,9 @@ class MihomoFactoryTest {
 
     @Test
     fun initializeSuccessReportsVersionAndCreatesEngine() {
-        MihomoFactory.initializeProbe { "v1.19.0" }
+        MihomoFactory.initializeProbe { "v1.19.36" }
         assertNull(MihomoFactory.initError)
-        assertEquals("1.19.0", MihomoFactory.version)
+        assertEquals("1.19.36", MihomoFactory.version)
         val engine = MihomoFactory.create()
         assertEquals(KernelEngine.MIHOMO, engine.id)
         assertEquals(ConfigFormat.MIHOMO_YAML, engine.format)
@@ -78,7 +78,7 @@ class MihomoFactoryTest {
 
     @Test
     fun validateConfigRejectsEmptyAndNonMihomoYamlWithoutNativeCheck() {
-        MihomoFactory.initializeProbe { "1.19.0" }
+        MihomoFactory.initializeProbe { "1.19.36" }
         assertNull(MihomoFactory.initError)
         val empty = MihomoFactory.validateConfig("   ")
         assertNotNull(empty)

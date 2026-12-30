@@ -4,7 +4,7 @@ package com.yuybox.core.model
 const val KERNEL_VERSION: String = "1.14.12"
 
 /** Mihomo 内核版本（与 scripts/build-mihomo.sh 的 MIHOMO_TAG、BuildConfig.MIHOMO_VERSION 对齐，CI 断言）。 */
-const val MIHOMO_VERSION: String = "1.19.0"
+const val MIHOMO_VERSION: String = "1.19.36"
 
 /** Xray 内核版本（与 scripts/build-xray.sh 的 XRAY_TAG、BuildConfig.XRAY_VERSION 对齐，CI 断言）。 */
 const val XRAY_VERSION: String = "26.9.30"

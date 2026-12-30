@@ -109,7 +109,7 @@ class MihomoEngineTest {
             return failStop
         }
 
-        override fun version(): String = "v1.19.0"
+        override fun version(): String = "v1.19.36"
     }
 
     private class FakeHost : EngineHost {
@@ -219,7 +219,7 @@ class MihomoEngineTest {
             val path = request.path.substringBefore('?')
             return when {
                 request.method == "GET" && path == "/version" ->
-                    FakeHttpResponse(200, "{\"version\":\"v1.19.0\",\"meta\":true}")
+                    FakeHttpResponse(200, "{\"version\":\"v1.19.36\",\"meta\":true}")
                 request.method == "GET" && path == "/traffic" ->
                     FakeHttpResponse(200, "{\"up\":5,\"down\":6}\n")
                 request.method == "GET" && path == "/logs" ->

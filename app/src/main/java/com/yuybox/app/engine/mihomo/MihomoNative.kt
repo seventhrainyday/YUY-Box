@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * - [start] 返回 null 表示成功，否则返回可读错误文本；
  * - [stop] 停止内核并释放监听/TUN；返回 null 表示成功，否则返回错误文本；
- * - [version] 返回构建时注入的版本号（v1.19.0）。
+ * - [version] 返回构建时注入的版本号（v1.19.36）。
  */
 @Keep
 object MihomoNative {

@@ -60,7 +60,7 @@ jobs:
       matrix:
         include:
           - {name: libbox, script: libbox, version: '1.14.12', source: 'scripts/libbox/**'}
-          - {name: libmihomo, script: mihomo, version: '1.19.0', source: 'mihomo-jni/**'}
+          - {name: libmihomo, script: mihomo, version: '1.19.36', source: 'mihomo-jni/**'}
           - {name: libxray, script: xray, version: '26.9.30', source: 'xray-jni/**', fixtures: 'core-config/src/test/resources/golden/xray/*.json'}
     name: Native build and owner tests (${{ matrix.name }})
     steps:
@@ -144,13 +144,13 @@ jobs:
           path: app/libs/libbox.aar
           key: libbox-1.14.12-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh', 'scripts/libbox/**') }}
 
-      - name: Cache libmihomo.aar (Mihomo 1.19.0)
+      - name: Cache libmihomo.aar (Mihomo 1.19.36)
         id: libmihomo-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           fail-on-cache-miss: true
           path: app/libs/libmihomo.aar
-          key: libmihomo-1.19.0-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
+          key: libmihomo-1.19.36-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
 
       - name: Cache libxray.aar (Xray 26.9.30)
         id: libxray-cache
@@ -280,13 +280,13 @@ jobs:
           path: app/libs/libbox.aar
           key: libbox-1.14.12-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh', 'scripts/libbox/**') }}
 
-      - name: Cache libmihomo.aar (Mihomo 1.19.0)
+      - name: Cache libmihomo.aar (Mihomo 1.19.36)
         id: libmihomo-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           fail-on-cache-miss: true
           path: app/libs/libmihomo.aar
-          key: libmihomo-1.19.0-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
+          key: libmihomo-1.19.36-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
 
       - name: Cache libxray.aar (Xray 26.9.30)
         id: libxray-cache

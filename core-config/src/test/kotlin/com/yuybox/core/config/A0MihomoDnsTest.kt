@@ -366,7 +366,10 @@ class A0MihomoDnsTest {
 
     @Test
     fun ruleFakeIpWithoutBypassCnDoesNotAddCnDirectOrFilter() {
-        val yaml = success(scenario(RouteMode.RULE, bypassCn = false, fakeIp = true)).content
+        val result = success(scenario(RouteMode.RULE, bypassCn = false, fakeIp = true))
+        assertTrue(result.warnings.any { it.code == "DNS_HTTPS_SVCB_FILTER_EXEMPT" })
+        assertTrue(result.warnings.none { it.code == "DNS_HTTPS_SVCB_UNSUPPORTED" })
+        val yaml = result.content
         val rules = block(yaml, "rules")
         val dns = block(yaml, "dns")
         assertTrue("bypassCn 关闭不得生成国内直连路由:\n$rules", !rules.contains("GEOSITE,cn,DIRECT") && !rules.contains("GEOIP,cn,DIRECT"))

@@ -164,7 +164,7 @@ class EngineCapabilitiesTest {
 
     @Test
     fun transportMatrixCoversXhttpAndroidAndRemovedXrayTransports() {
-        // XHTTP：sing-box 不支持，Mihomo v1.19.0 不支持，Xray 支持
+        // XHTTP：sing-box 不支持，Mihomo v1.19.36 不支持，Xray 支持
         assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.transport(KernelEngine.SING_BOX, Protocols.VLESS, "xhttp"))
         assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.transport(KernelEngine.MIHOMO, Protocols.VLESS, "xhttp"))
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.transport(KernelEngine.XRAY, Protocols.VLESS, "xhttp"))
@@ -213,7 +213,7 @@ class EngineCapabilitiesTest {
     fun matrixMarkdownIsGeneratedFromEntries() {
         val markdown = EngineCapabilities.matrixMarkdown()
         assertTrue(markdown.contains("sing-box 1.14.12"))
-        assertTrue(markdown.contains("Mihomo v1.19.0"))
+        assertTrue(markdown.contains("Mihomo v1.19.36"))
         assertTrue(markdown.contains("Xray v26.9.30"))
         assertTrue(markdown.contains("XHTTP / SplitHTTP"))
         assertTrue(markdown.contains("VLESS Encryption"))

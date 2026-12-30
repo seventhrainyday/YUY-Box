@@ -63,6 +63,7 @@ proxies:
     reality-opts:
       public-key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
       short-id: "0123abcd"
+      support-x25519mlkem768: true
   - name: "p_s1833d15143d93248af1abbd6fb45e547"
     server: "198.51.100.22"
     port: 443

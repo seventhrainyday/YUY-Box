@@ -1,15 +1,12 @@
 diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
-index 7e7c683..0274d8d 100644
+index 1f27b3b..1d2c465 100644
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
-@@ -74 +74 @@ type tunnel struct{}
--var AppRouteResult func(*C.Metadata, C.Rule, string)
-+var AppRouteResult func(*C.Metadata, C.Rule, string, error)
-@@ -433,0 +434 @@ func handleUDPConn(packet C.PacketAdapter) {
+@@ -510,0 +511 @@ func handleUDPConn(packet C.PacketAdapter) {
 +				reportDialFailure(metadata, rule, proxy, err)
-@@ -575,0 +577 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -649,0 +651 @@ func handleTCPConn(connCtx C.ConnContext) {
 +		reportDialFailure(metadata, rule, proxy, err)
-@@ -591,0 +594,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -665,0 +668,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 +// Report only the final error, never a transient retry or an unauthenticated success.
 +func reportDialFailure(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {
 +	if metadata.OwnerSession != 0 && metadata.Uid != 0 && AppRouteResult != nil {
@@ -17,9 +14,3 @@ index 7e7c683..0274d8d 100644
 +	}
 +}
 +
-@@ -602 +611 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
--		AppRouteResult(metadata, rule, remoteConn.Chains().Last())
-+		AppRouteResult(metadata, rule, remoteConn.Chains().Last(), nil)
-@@ -630 +639 @@ func rejectAndroidRoute(metadata *C.Metadata, rule C.Rule, reason string) (C.Pro
--		AppRouteResult(metadata, rule, "")
-+		AppRouteResult(metadata, rule, "", nil)

@@ -25,7 +25,7 @@ import com.yuybox.core.model.TunStack
 import java.util.Base64
 
 /**
- * Mihomo v1.19.0 YAML 配置生成器（Clash Meta 配置格式）。
+ * Mihomo v1.19.36 YAML 配置生成器（Clash Meta 配置格式）。
  *
  * 生成前运行 [EngineCapabilities.validate]；矩阵 error 或本生成器字段级错误一律 Failure，
  * 不静默丢弃节点/规则。遥测通过运行时注入的 127.0.0.1 随机端口 + 随机 secret 的 Clash API，
@@ -288,7 +288,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.CERT_PIN_SHA256, "Mihomo 的 certificate pin 是证书 DER SHA-256，当前 SPKI pin 无法安全转换")
             }
             if (p.field(FieldKeys.ECH_CONFIG).isNotBlank()) {
-                fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.ECH_CONFIG, "Mihomo v1.19.0 不支持 ECH")
+                fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.ECH_CONFIG, "YUY-Box 暂未接入 Mihomo 的 ECH 配置")
             }
             val reality = realityEnabled(p)
             if (!reality) {
@@ -349,7 +349,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 }
             }
             if (type == Protocols.VLESS && p.field(FieldKeys.ENCRYPTION).isNotBlank() && !p.field(FieldKeys.ENCRYPTION).equals("none", true)) {
-                fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.ENCRYPTION, "Mihomo v1.19.0 不支持 VLESS Encryption")
+                fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.ENCRYPTION, "YUY-Box 暂未接入 Mihomo 的 VLESS Encryption")
             }
             if (type != Protocols.HYSTERIA && type != Protocols.HYSTERIA2 && p.field(FieldKeys.HOP_INTERVAL).isNotBlank()) {
                 fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.HOP_INTERVAL, "只有 Hysteria/Hysteria2 支持 hop interval")
@@ -439,6 +439,8 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     m["reality-opts"] = linkedMapOf(
                         "public-key" to checkNotNull(realityPublicKey(p.field(FieldKeys.PUBLIC_KEY))),
                         "short-id" to p.field(FieldKeys.SHORT_ID).trim(),
+                        // v1.19.36 strips the hybrid key share unless this option is set.
+                        "support-x25519mlkem768" to true,
                     )
                 }
             }
@@ -617,7 +619,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     val reserved = split(f(FieldKeys.RESERVED)).mapNotNull { it.toIntOrNull()?.takeIf { v -> v in 0..255 } }
                     if (reserved.isNotEmpty()) m["reserved"] = reserved
                     f(FieldKeys.MTU).toIntOrNull()?.takeIf { it > 0 }?.let { m["mtu"] = it }
-                    // v1.19.0 honors custom ranges only through peers[].allowed-ips.
+                    // v1.19.36 honors custom ranges only through peers[].allowed-ips.
                     val allowedRaw = p.fields["allowedIPs"] ?: p.fields["allowedIps"]
                     if (allowedRaw != null) {
                         val peer = LinkedHashMap<String, Any?>()
@@ -1036,10 +1038,10 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                         RuleType.DOMAIN_KEYWORD -> "DOMAIN-KEYWORD"
                         RuleType.DOMAIN_REGEX -> "DOMAIN-REGEX"
                         RuleType.PORT -> "DST-PORT"
-                        // 矩阵与校验器口径：Mihomo v1.19.0 没有嗅探协议规则（NETWORK 只支持 tcp/udp），
+                        // 矩阵与校验器口径：Mihomo v1.19.36 没有嗅探协议规则（NETWORK 只支持 tcp/udp），
                         // 不再把 PROTOCOL 误映射成 NETWORK。
                         RuleType.PROTOCOL -> {
-                            err(EngineCapabilities.CODE_UNSUPPORTED_RULE, "$path.type", "Mihomo v1.19.0 无嗅探协议规则（NETWORK 只支持 tcp/udp），不能生成 PROTOCOL 规则", "改用其他规则类型，或切换内核")
+                            err(EngineCapabilities.CODE_UNSUPPORTED_RULE, "$path.type", "Mihomo v1.19.36 无嗅探协议规则（NETWORK 只支持 tcp/udp），不能生成 PROTOCOL 规则", "改用其他规则类型，或切换内核")
                             null
                         }
                         RuleType.GEOSITE -> "GEOSITE"
@@ -1091,7 +1093,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         // DNS
         val dns = settings.dns
         if (dns.fakeIp) {
-            warn("DNS_HTTPS_SVCB_UNSUPPORTED", "settings.dns.fakeIp", "Mihomo v1.19.0 不提供可配置的 HTTPS/SVCB 空应答抑制，无法保证与 sing-box 的抑制行为一致", "需要严格抑制时使用 sing-box")
+            // v1.19.36 dns/middleware.go withFakeIP responds with an empty answer
+            // for HTTPS and SVCB. Entries on fake-ip-filter bypass that middleware.
+            warn("DNS_HTTPS_SVCB_FILTER_EXEMPT", "settings.dns.fakeIp", "Mihomo 会对 FakeIP 域名的 HTTPS/SVCB 查询返回空应答。列入 FakeIP 排除列表的域名仍按实际 DNS 策略解析。")
             if (!isRule) warn("DNS_DOT_853_UNMITIGATED", "settings.dns.fakeIp", "当前模式只劫持 53，未自动拒绝 DoT 853；客户端 DoT 可绕过 DNS 规则", "在客户端关闭 DoT，或使用规则模式")
         }
         val remoteProxy = if (!isDirect) finalTag.takeIf { it.isNotBlank() && it != "DIRECT" } else null
@@ -1260,7 +1264,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                     err("DNS_LAN_UNAVAILABLE", "profiles[$index].server", "节点使用局域网域名，但底层网络没有可用的私网 DNS；已拒绝向公网 DNS 查询", "连接提供私网 DNS 的局域网，或把节点服务器改为 IP")
                 }
             } else {
-                // v1.19.0 的代理服务器引导解析没有独立 nameserver-policy。
+                // 保持旧配置的私网引导策略，避免仅按后缀匹配时向默认解析器泄露局域网节点名。
                 warn("DNS_LAN_BOOTSTRAP_FORCED_PRIVATE", "settings.dns.resolveProxyDomainsVia", "存在局域网域名节点：Mihomo 全部节点的引导解析强制使用底层私网 DNS，避免局域网名称发送到公网")
             }
             lanDnsList

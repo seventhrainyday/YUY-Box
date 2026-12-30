@@ -180,6 +180,7 @@ class MihomoGeneratorHardBugTest {
             ))
             val yaml = success(request(profiles = listOf(profile))).content
             assertTrue(yaml.contains("reality-opts:"))
+            assertTrue(yaml.contains("support-x25519mlkem768: true"))
             assertTrue(yaml.contains("client-fingerprint: \"chrome\""))
             assertTrue(yaml.contains(EngineFixtures.FAKE_REALITY_PUBLIC_KEY))
         }
@@ -238,6 +239,7 @@ class MihomoGeneratorHardBugTest {
         val yaml = success(request(profiles = listOf(profile))).content
         assertTrue(yaml.contains("tls: true"))
         assertFalse(yaml.contains("reality-opts:"))
+        assertFalse(yaml.contains("support-x25519mlkem768"))
     }
 
     @Test

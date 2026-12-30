@@ -62,7 +62,7 @@ android {
         // 三内核版本：与 core-model 的 KERNEL_VERSION / MIHOMO_VERSION / XRAY_VERSION 以及
         // scripts/build-*.sh 的钉版变量由 scripts/assert-kernel-versions.sh 在 CI 断言一致。
         buildConfigField("String", "LIBBOX_VERSION", "\"1.14.12\"")
-        buildConfigField("String", "MIHOMO_VERSION", "\"1.19.0\"")
+        buildConfigField("String", "MIHOMO_VERSION", "\"1.19.36\"")
         buildConfigField("String", "XRAY_VERSION", "\"26.9.30\"")
         // 检查更新只查询本项目仓库；仓库地址在发版前由发布负责人确认。
         buildConfigField("String", "UPDATE_REPO", "\"seventhrainyday/YUY-Box\"")
@@ -170,7 +170,7 @@ dependencies {
 
     // sing-box 1.14.12 官方 libcore（gomobile AAR），见 app/libs/README.md 与 scripts/build-libbox.sh
     implementation(files("libs/libbox.aar"))
-    // Mihomo 1.19.0 / Xray 26.9.30（gomobile AAR），见 app/libs/README.md 与对应 scripts/build-*.sh
+    // Mihomo 1.19.36 / Xray 26.9.30（gomobile AAR），见 app/libs/README.md 与对应 scripts/build-*.sh
     implementation(files("libs/libmihomo.aar"))
     implementation(files("libs/libxray.aar"))
 

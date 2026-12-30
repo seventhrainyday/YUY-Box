@@ -63,6 +63,7 @@ proxies:
     reality-opts:
       public-key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
       short-id: "0123abcd"
+      support-x25519mlkem768: true
   - name: "p_chainexit"
     server: "198.51.100.11"
     port: 443
@@ -84,6 +85,7 @@ proxies:
     reality-opts:
       public-key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
       short-id: "0123abcd"
+      support-x25519mlkem768: true
   - name: "c_chainmain_1"
     server: "198.51.100.11"
     port: 443

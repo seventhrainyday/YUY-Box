@@ -39,7 +39,7 @@ class ActiveMetaCompatTest {
             mode = "VPN",
             engine = KernelEngine.MIHOMO,
             format = ConfigFormat.MIHOMO_YAML,
-            version = "1.19.0",
+            version = "1.19.36",
         )
         val decoded = AppJson.decodeFromString(ActiveMeta.serializer(), AppJson.encodeToString(ActiveMeta.serializer(), meta))
         assertEquals(meta, decoded)

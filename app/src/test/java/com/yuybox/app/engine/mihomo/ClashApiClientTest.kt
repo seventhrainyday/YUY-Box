@@ -37,9 +37,9 @@ class ClashApiClientTest {
     @Test
     fun versionSendsBearerSecret() {
         FakeHttpServer().use { api ->
-            api.responder = { FakeHttpResponse(200, "{\"version\":\"v1.19.0\",\"meta\":true}") }
+            api.responder = { FakeHttpResponse(200, "{\"version\":\"v1.19.36\",\"meta\":true}") }
             val client = ClashApiClient(api.baseUrl, "test-secret")
-            assertEquals("v1.19.0", client.version())
+            assertEquals("v1.19.36", client.version())
             val request = api.requests.single()
             assertEquals("GET", request.method)
             assertEquals("/version", request.path)
@@ -227,7 +227,7 @@ class ClashApiClientTest {
         FakeHttpServer().use { api ->
             api.responder = { request ->
                 if (request.path == "/traffic") FakeHttpResponse(200, "{\"up\":11,\"down\":22}\n", keepOpen = true)
-                else FakeHttpResponse(200, "{\"version\":\"v1.19.0\"}")
+                else FakeHttpResponse(200, "{\"version\":\"v1.19.36\"}")
             }
             val client = ClashApiClient(api.baseUrl, "test-secret")
             val stream = client.trafficStream()
@@ -236,11 +236,11 @@ class ClashApiClientTest {
             try {
                 val reader = executor.submit { runCatching { stream.read { sampled.countDown() } } }
                 assertTrue("live stream must deliver its first sample", sampled.await(5, TimeUnit.SECONDS))
-                assertEquals("v1.19.0", client.version())
+                assertEquals("v1.19.36", client.version())
                 val close = executor.submit { stream.close() }
                 close.get(4, TimeUnit.SECONDS)
                 reader.get(4, TimeUnit.SECONDS)
-                assertEquals("closing traffic must leave the shared client usable", "v1.19.0", client.version())
+                assertEquals("closing traffic must leave the shared client usable", "v1.19.36", client.version())
                 assertEquals("/traffic", api.requests.first().path)
                 assertEquals("Bearer test-secret", api.requests.first().auth)
             } finally {

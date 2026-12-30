@@ -4,21 +4,21 @@
 #   app/libs/libmihomo.aar（AndroidManifest.xml + jni/<abi>/libmihomo.so + 空 classes.jar）。
 #
 # 概要：
-#   1. clone/fetch 钉版 tag 到 WORK，校验 commit（v1.19.0 钉死 613becd8eac3bfe1f3584c186b78f77760263311）；
+#   1. clone/fetch 钉版 tag 到 WORK，校验 commit（v1.19.36 钉死 d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0）；
 #   2. 复制 mihomo-jni/ 到 WORK/wrapper，加本地 replace 指向校验过的源码，go mod tidy；
 #   3. 用 NDK clang（linux-aarch64 或 linux-x86_64 prebuilt）+ JDK jni.h 头文件，
 #      CGO_ENABLED=1 GOOS=android 交叉编译 -buildmode=c-shared；
-#   4. tags=with_gvisor,cmfa，ldflags 注入 constant.Version=v1.19.0。
+#   4. tags=with_gvisor,cmfa，ldflags 注入 constant.Version=v1.19.36。
 #
 # 依赖（脚本只探测，不写死本机路径）：
-#   - Go >= 1.20（本机实测 1.26）
+#   - Go >= 1.27（固定 Xray 互通测试依赖）
 #   - Android NDK 28（ANDROID_NDK_HOME 可显式指定；否则探测 ANDROID_HOME/ndk/28.0.13004108 等）
 #   - JDK 的 jni.h（JAVA17_HOME / JAVA_HOME，其次探测 /usr/lib/jvm/*）
 #
 # 可选环境变量：
-#   MIHOMO_TAG      默认 v1.19.0（版本号 ldflags 固定为 v1.19.0）
+#   MIHOMO_TAG      默认 v1.19.36（版本号 ldflags 固定为 v1.19.36）
 #   MIHOMO_REPO     mihomo git 仓库地址，默认 https://github.com/MetaCubeX/mihomo.git
-#   MIHOMO_COMMIT   期望 commit；v1.19.0 默认钉死
+#   MIHOMO_COMMIT   期望 commit；v1.19.36 默认钉死
 #   TARGETS         默认 "arm64-v8a armeabi-v7a x86_64"（逗号或空格分隔）
 #   ANDROID_API     NDK API level，默认 24（minSdk 24）
 #   WORK            构建目录，默认 ${TMPDIR:-/tmp}/yuybox-mihomo-build
@@ -29,7 +29,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MIHOMO_TAG="${MIHOMO_TAG:-v1.19.0}"
+MIHOMO_TAG="${MIHOMO_TAG:-v1.19.36}"
 MIHOMO_REPO="${MIHOMO_REPO:-https://github.com/MetaCubeX/mihomo.git}"
 TARGETS="${TARGETS:-arm64-v8a armeabi-v7a x86_64}"
 TARGETS="${TARGETS//,/ }"
@@ -37,7 +37,7 @@ ANDROID_API="${ANDROID_API:-24}"
 GO_BUILD_P="${GO_BUILD_P:-1}"
 WORK="${WORK:-${TMPDIR:-/tmp}/yuybox-mihomo-build}"
 OUT_AAR="${OUT_AAR:-$ROOT/app/libs/libmihomo.aar}"
-MIHOMO_V1_19_0_COMMIT="613becd8eac3bfe1f3584c186b78f77760263311"
+MIHOMO_V1_19_36_COMMIT="d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0"
 
 die() { echo "error: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
@@ -70,7 +70,7 @@ find_go() {
   done
   return 1
 }
-find_go || die "go not found (install Go >= 1.20 or add it to PATH)"
+find_go || die "go not found (install Go >= 1.27 or add it to PATH)"
 GO_VERSION="$(go version | awk '{print $3}')"
 GO_VER_NUM="${GO_VERSION#go}"
 GO_MAJOR="${GO_VER_NUM%%.*}"
@@ -79,8 +79,8 @@ GO_MINOR="${GO_MINOR%%.*}"
 GO_MINOR="${GO_MINOR%%[!0-9]*}"
 case "$GO_MAJOR" in ''|*[!0-9]*) die "cannot parse go version: $GO_VERSION" ;; esac
 case "$GO_MINOR" in ''|*[!0-9]*) GO_MINOR=0 ;; esac
-if [ "$GO_MAJOR" -lt 1 ] || { [ "$GO_MAJOR" -eq 1 ] && [ "$GO_MINOR" -lt 20 ]; }; then
-  die "Go >= 1.20 required, found $GO_VERSION"
+if [ "$GO_MAJOR" -lt 1 ] || { [ "$GO_MAJOR" -eq 1 ] && [ "$GO_MINOR" -lt 27 ]; }; then
+  die "Go >= 1.27 required, found $GO_VERSION"
 fi
 log "Go: $GO_VERSION ($(command -v go))"
 export GOGC="${GOGC:-40}"
@@ -174,52 +174,39 @@ git -C "$SRC" fetch --depth 1 --force origin "refs/tags/$MIHOMO_TAG"
 git -C "$SRC" checkout -q --force --detach FETCH_HEAD
 ACTUAL_COMMIT="$(git -C "$SRC" rev-parse HEAD)"
 EXPECTED_COMMIT="${MIHOMO_COMMIT:-}"
-if [ -z "$EXPECTED_COMMIT" ] && [ "$MIHOMO_TAG" = "v1.19.0" ]; then
-  EXPECTED_COMMIT="$MIHOMO_V1_19_0_COMMIT"
-fi
-if [ -n "$EXPECTED_COMMIT" ]; then
-  [ "$ACTUAL_COMMIT" = "$EXPECTED_COMMIT" ] || die "mihomo $MIHOMO_TAG commit mismatch: expected $EXPECTED_COMMIT, got $ACTUAL_COMMIT"
-else
-  log "warning: no pinned commit for $MIHOMO_TAG; using $ACTUAL_COMMIT"
-fi
+[ "$MIHOMO_TAG" = v1.19.36 ] || die "Android owner patch requires pinned v1.19.36"
+[ "$ACTUAL_COMMIT" = "$MIHOMO_V1_19_36_COMMIT" ] || die "unexpected mihomo source commit: $ACTUAL_COMMIT"
+[ -z "$EXPECTED_COMMIT" ] || [ "$ACTUAL_COMMIT" = "$EXPECTED_COMMIT" ] || die "MIHOMO_COMMIT mismatch"
 log "mihomo source: $MIHOMO_TAG -> $ACTUAL_COMMIT"
-# CMFA natively ignores resolver errors and can reuse a UDP mapping across
-# owners. Apply only to this verified temporary checkout; drift is fatal.
-[ "$ACTUAL_COMMIT" = "$MIHOMO_V1_19_0_COMMIT" ] || die "Android owner patch requires pinned v1.19.0"
+# Hash every tracked file with its relative path, in Git index order, before
+# and after the zero-context patches. Reject extra files in a reused checkout.
+source_digest() (
+  cd "$SRC"
+  git ls-files -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1
+)
+[ -z "$(git -C "$SRC" ls-files --others)" ] || die "unexpected files in mihomo checkout"
+[ "$(source_digest)" = 4a6e79af5c76a4eddbaf9554bd58d4f038d76f489db37297539a062b47a3d097 ] || die "mihomo source checksum mismatch"
 git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/android-owner.patch"
 git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/reality-compat.patch"
 git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/dial-failure.patch"
+
+[ "$(source_digest)" = f34be457b710f1e6a874f2d13b26e8f9a27c084b77a501c5c0acff840f423541 ] || die "patched mihomo checksum mismatch"
 
 # --- 复制 wrapper 到 WORK，并把 mihomo 模块指向校验过的源码 ---
 BUILD_DIR="$WORK/wrapper"
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 cp -R "$ROOT/mihomo-jni/." "$BUILD_DIR/"
-rm -f "$BUILD_DIR/go.sum"
+cp "$SRC/go.sum" "$BUILD_DIR/go.sum"
 (
   cd "$BUILD_DIR"
   go mod edit -replace="github.com/metacubex/mihomo=$SRC"
   log "go mod tidy"
   go mod tidy || die "go mod tidy failed"
-  grep -Fxq 'github.com/metacubex/utls v1.8.8 h1:7fiMYahL+tT1I/vG1MWidv88r/3A5NnPrurjzApZGyQ=' go.sum || die "unexpected uTLS module checksum"
-  [ "$(go list -m -f '{{.Version}}' github.com/metacubex/utls)" = v1.8.8 ] || die "unexpected uTLS version"
+  [ "$(go list -m -f '{{.Version}} {{.Sum}}' github.com/metacubex/utls)" = 'v1.9.0-alpha.1 h1:0tE4Pi5eoGnhEvS+ZZvVhEpZh5Ugo2nDQM+69g4SFaM=' ] || die "unexpected upstream uTLS module"
+  # v0.4.30 already forwards Attach(nil). TestAppRouteGVisorDetach checks it.
+  [ "$(go list -m -f '{{.Version}} {{.Sum}}' github.com/metacubex/sing-tun)" = 'v0.4.30 h1:I2uduvwspsREhnEJ3PAOZKE/tIYgwy2TN/ipPWTBjNA=' ] || die "unexpected sing-tun module"
 ) || die "go mod tidy failed"
-
-# A nil dispatcher must reach the underlying gVisor endpoint on shutdown.
-# Otherwise its reader can consume packets from the next session on the same TUN.
-(
-  set -euo pipefail
-  cd "$BUILD_DIR"
-  module=github.com/metacubex/sing-tun
-  version="$(go list -m -f '{{.Version}} {{.Sum}}' "$module")"
-  [ "$version" = 'v0.4.2 h1:fwrQp3P536Pswu6gR1FJ+8GH55e+t2+B8LHIjwRtWbc=' ] || die "unexpected sing-tun module"
-  source_dir="$(go list -m -f '{{.Dir}}' "$module")"
-  tun_dir="$(mktemp -d "$WORK/sing-tun.XXXXXXXX")"
-  cp -R "$source_dir/." "$tun_dir/"
-  chmod -R u+w "$tun_dir"
-  git -C "$tun_dir" apply --unidiff-zero "$ROOT/mihomo-jni/sing-tun-detach.patch"
-  go mod edit -replace="$module=$tun_dir"
-)
 
 # Exercise the same patched cmfa dispatch before building any ABI. Only the
 # Android owner is substituted; the tests verify real TCP/UDP loopback I/O.
@@ -236,9 +223,14 @@ rm -f "$BUILD_DIR/go.sum"
 (
   set -e
   cd "$BUILD_DIR"
+export GOTOOLCHAIN=go1.27.5
   cp go.mod interop.mod
   cp go.sum interop.sum
-  go mod edit -modfile=interop.mod -require=github.com/xtls/reality@v0.0.0-20260908062103-8cdf7bf9c7f0
+  go mod edit -modfile=interop.mod -go=1.27 -require=github.com/xtls/reality@v0.0.0-20261108101329-4bb46b2afd8b
+  cat >>interop.sum <<'SUM'
+github.com/xtls/reality v0.0.0-20261108101329-4bb46b2afd8b h1:fAn11r21QiUY2oAGwENWb5ummjhWwMcs2WzkbjDMh+k=
+github.com/xtls/reality v0.0.0-20261108101329-4bb46b2afd8b/go.mod h1:ptlSkJ8k/7IDauNH0SA96JPOo+nYGLTv2Y3UMpwvAsY=
+SUM
   go test -mod=mod -modfile=interop.mod -count=1 -p "$GO_BUILD_P" -ldflags '-checklinkname=0' -v testdata/reality_test.go
 )
 
@@ -299,7 +291,7 @@ for abi in $TARGETS; do
       -trimpath \
       -buildvcs=false \
       -tags 'with_gvisor,cmfa' \
-      -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.0 -checklinkname=0 -s -w -buildid=' \
+      -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.36 -checklinkname=0 -s -w -buildid=' \
       -p "$GO_BUILD_P" \
       -o "$SO_ROOT/$abi/libmihomo.so" \
       .

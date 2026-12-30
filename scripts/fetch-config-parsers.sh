@@ -9,7 +9,7 @@ fetch() {
   printf '%s  %s\n' "$digest" "$destination/$name" | sha256sum --check --strict
 }
 fetch https://github.com/SagerNet/sing-box/releases/download/v1.14.12/sing-box-1.14.12-linux-amd64.tar.gz sing-box.tar.gz 46c37c49897680f296d2af2b142ddc02fce6f9db139ffbf51b61389f6c22be2a
-fetch https://github.com/MetaCubeX/mihomo/releases/download/v1.19.0/mihomo-linux-amd64-compatible-v1.19.0.gz mihomo.gz be743f8c04b8af8911086618fa2ca9c52bed414658266d1ba8e2ab78ad4e7b60
+fetch https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-amd64-compatible-v1.19.36.gz mihomo.gz fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69
 fetch https://github.com/XTLS/Xray-core/releases/download/v26.9.30/Xray-linux-64.zip xray.zip f851110beaff16e78d643f0ccfd9524b4a44dfd59bae3e34bb52bba378f7690e
 tar -xzf "$destination/sing-box.tar.gz" -C "$destination" --strip-components=1 sing-box-1.14.12-linux-amd64/sing-box
 gzip -dc "$destination/mihomo.gz" > "$destination/mihomo"

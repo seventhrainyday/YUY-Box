@@ -162,7 +162,7 @@ internal class ClashApiClient(
     }
 
     /**
-     * v1.19.0 hub/route/server.go: traffic() fixes its ticker at one second; no interval query exists.
+     * v1.19.36 hub/route/server.go: traffic() fixes its ticker at one second; no interval query exists.
      * The finite read timeout bounds close() even when disconnect waits for a blocked reader.
      */
     fun trafficStream(): Stream = Stream("/traffic", timeoutMs = TRAFFIC_READ_TIMEOUT_MS)
@@ -229,7 +229,7 @@ internal class ClashApiClient(
 /**
  * Clash API JSON 解析（纯函数，便于 JVM 单测）。字段缺失/非法时返回空值，不抛异常。
  *
- * 上游依据（Mihomo v1.19.0）：
+ * 上游依据（Mihomo v1.19.36）：
  * - `/proxies`：hub/route/proxies.go + adapter/adapter.go（history/now/all/type）；
  * - `/connections`：tunnel/statistic/manager.go（uploadTotal/downloadTotal/memory/connections）
  *   与 constant/metadata.go（network/sourceIP/sourcePort/destinationIP/destinationPort/host/...）；

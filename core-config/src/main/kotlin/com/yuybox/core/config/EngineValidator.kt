@@ -383,7 +383,7 @@ internal class EngineValidator(
                 if (engine == KernelEngine.MIHOMO && type in setOf(Protocols.VLESS, Protocols.VMESS, Protocols.TROJAN) && network in setOf("ws", "httpupgrade")) {
                     error(
                         "UNSUPPORTED_TRANSPORT", "fields.${FieldKeys.NETWORK}",
-                        "Mihomo v1.19.0 的 REALITY 不能与 WebSocket 组合（ws 分支不读取 reality-opts）",
+                        "Mihomo v1.19.36 的 REALITY 不能与 WebSocket 组合（ws 分支不读取 reality-opts）",
                         "改用 tcp/http/grpc，或切换内核",
                     )
                 }

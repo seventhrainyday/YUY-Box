@@ -43,20 +43,71 @@ func init() {
 		return s != nil && s.epoch == epoch
 	}
 	tunnel.AppRouteResult = reportAndroidRoute
+	tunnel.AppRouteNeedsOwner = needsOwner
+}
+
+// v1.19.36 wraps each top-level rule for statistics and no longer exposes
+// ShouldFindProcess. Inspect the actual operands, never a formatted payload
+// which can contain arbitrary domain or regular expression text.
+func children(rule M.Rule) []M.Rule {
+	if wrapper, ok := rule.(M.RuleWrapper); ok {
+		rule = wrapper.Unwrap()
+	}
+	if logic, ok := rule.(interface{ Children() []M.Rule }); ok {
+		return logic.Children()
+	}
+	return nil
+}
+
+func needsOwner(rule M.Rule) bool {
+	switch rule.RuleType() {
+	case M.Uid, M.ProcessName, M.ProcessPath, M.ProcessNameRegex, M.ProcessPathRegex, M.ProcessNameWildcard, M.ProcessPathWildcard:
+		return true
+	case M.AND, M.OR, M.NOT, M.SubRules:
+		for _, child := range children(rule) {
+			if needsOwner(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func supportedUIDRule(rule M.Rule) bool {
+	if rule.RuleType() == M.Uid {
+		return true
+	}
+	args := children(rule)
+	if rule.RuleType() != M.NOT || len(args) != 1 {
+		return false
+	}
+	if args[0].RuleType() == M.Uid {
+		return true
+	}
+	if args[0].RuleType() != M.OR {
+		return false
+	}
+	uids := children(args[0])
+	for _, uid := range uids {
+		if uid.RuleType() != M.Uid {
+			return false
+		}
+	}
+	return len(uids) > 0
 }
 
 func makeRouteSession(cfg *config.Config, hasTun bool, epoch uint64) (*routeSession, error) {
 	s := &routeSession{epoch: epoch, lookup: lookupUid, report: reportRoute}
 	for index, rule := range cfg.Rules {
-		if !rule.ShouldFindProcess() {
+		if !needsOwner(rule) {
 			continue
 		}
-		if !features.CMFA || epoch == 0 || !hasTun || cfg.General.Mode != tunnel.Rule || !cfg.General.FindProcessMode.Always() {
+		if !features.CMFA || epoch == 0 || !hasTun || cfg.General.Mode != tunnel.Rule || cfg.General.FindProcessMode != process.FindProcessAlways {
 			return nil, errors.New("Mihomo app rules require Android socket owner, TUN and find-process-mode: always")
 		}
 		// A process-name rule has no safe fallback when the Android host only
 		// returns a UID. The generator emits UID or NOT(UID / OR(UID...)).
-		if rule.RuleType() != M.Uid && (rule.RuleType() != M.NOT || !strings.Contains(rule.Payload(), "Uid,") || strings.Contains(rule.Payload(), "Process")) {
+		if !supportedUIDRule(rule) {
 			return nil, errors.New("Android app rule requires an exact UID mapping")
 		}
 		if s.appRules == nil {
@@ -113,10 +164,8 @@ func reportAndroidRoute(m *M.Metadata, rule M.Rule, outbound string, dialErr err
 	name := "NO_MATCH"
 	if rule != nil {
 		name = rule.RuleType().String()
-		if rule.ShouldFindProcess() {
-			if label, ok := s.appRules[rule]; ok {
-				name = label
-			}
+		if label, ok := s.appRules[rule]; ok {
+			name = label
 		}
 	}
 	if outbound == "" {

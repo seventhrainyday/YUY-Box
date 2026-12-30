@@ -22,7 +22,7 @@
 #   # 1) 由测试导出示例配置（需要 C/D/A 生成器已合并）：
 #   YUYBOX_DUMP_KERNEL_CONFIGS=1 ./gradlew :core-config:test --tests '*EngineGoldenTest*'
 #   SINGBOX_BIN=/tmp/sing-box-1.14.12/sing-box \
-#   MIHOMO_BIN=/tmp/mihomo-v1.19.0/mihomo \
+#   MIHOMO_BIN=/tmp/mihomo-v1.19.36/mihomo \
 #   XRAY_BIN=/tmp/xray-v26.9.30/xray \
 #     scripts/validate-kernel-configs.sh --report evidence/kernel-config-validate.txt
 #
@@ -41,7 +41,7 @@ SAMPLES_DIR="${YUYBOX_CONFIG_SAMPLES_DIR:-$ROOT/core-config/build/kernel-config-
 GEO_ASSET_DIR="${YUYBOX_GEO_ASSET_DIR:-$ROOT/app/src/main/assets/geodata}"
 MIHOMO_VALIDATE_HOME="${YUYBOX_VALIDATE_MIHOMO_HOME:-$ROOT/core-config/build/validate-mihomo-home}"
 SINGBOX_EXPECTED="${SINGBOX_EXPECTED:-1.14.12}"
-MIHOMO_EXPECTED="${MIHOMO_EXPECTED:-v1.19.0}"
+MIHOMO_EXPECTED="${MIHOMO_EXPECTED:-v1.19.36}"
 XRAY_EXPECTED="${XRAY_EXPECTED:-v26.9.30}"
 
 MODE="samples"

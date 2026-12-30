@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/base64"
 	"io"
 	"log"
@@ -41,7 +40,7 @@ func TestAndroidRealityPeer(t *testing.T) {
 		ok        bool
 	}{{"valid", "0023Ab", true}, {"wrong_short_id", "0023ac", false}} {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := outbound.RealityOptions{PublicKey: base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()), ShortID: tc.sid}
+			opts := outbound.RealityOptions{PublicKey: base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()), ShortID: tc.sid, SupportX25519MLKEM768: true}
 			rc, err := opts.Parse()
 			if err != nil {
 				t.Fatal(err)
@@ -74,7 +73,11 @@ func TestAndroidRealityPeer(t *testing.T) {
 			}
 			defer raw.Close()
 			_ = raw.SetDeadline(time.Now().Add(14 * time.Second))
-			conn, err := client.GetRealityConn(ctx, raw, "chrome", &tls.Config{ServerName: sni}, rc)
+			fp, supported := client.GetFingerprint("chrome")
+			if !supported || !rc.SupportX25519MLKEM768 {
+				t.Fatal("Mihomo REALITY Chrome hybrid fingerprint unavailable")
+			}
+			conn, err := client.GetRealityConn(ctx, raw, fp, sni, rc)
 			if !tc.ok {
 				if err == nil || conn != nil {
 					t.Fatal("accepted mismatched short id")

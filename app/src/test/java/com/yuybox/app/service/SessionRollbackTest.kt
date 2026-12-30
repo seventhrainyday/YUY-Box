@@ -40,7 +40,7 @@ class SessionRollbackTest {
         groupName = "新分组",
         engine = KernelEngine.MIHOMO,
         format = ConfigFormat.MIHOMO_YAML,
-        version = "1.19.0",
+        version = "1.19.36",
     )
 
     @Before
@@ -78,7 +78,7 @@ class SessionRollbackTest {
         // 模拟切内核尝试：新 meta 先被提交
         SessionRollback.applyMetaToState(newMeta)
         assertEquals(KernelEngine.MIHOMO, ServiceState.engine.value)
-        assertEquals("1.19.0", ServiceState.engineVersion.value)
+        assertEquals("1.19.36", ServiceState.engineVersion.value)
         assertEquals("新节点", ServiceState.connectedProfileName.value)
         assertEquals("新分组", ServiceState.connectedGroupName.value)
         assertEquals("p_p2", ServiceState.profileTags.value["p2"])

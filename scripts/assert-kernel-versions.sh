@@ -9,7 +9,7 @@
 #   scripts/build-libbox.sh 中的 SING_BOX_TAG
 #   scripts/build-mihomo.sh 中的 MIHOMO_TAG
 #   scripts/build-xray.sh   中的 XRAY_TAG
-# 取值可为 v1.19.0 或 1.19.0，也支持 VAR="${VAR:-v1.19.0}" 写法；断言前统一去掉前导 v。
+# 取值可为 v1.19.36 或 1.19.36，也支持 VAR="${VAR:-v1.19.36}" 写法；断言前统一去掉前导 v。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,7 +19,7 @@ fail() { echo "::error::$*" >&2; exit 1; }
 
 # 期望版本（与 BuildConfig / core-model 常量 / 脚本钉版一致）。
 LIBBOX_VERSION="1.14.12"
-MIHOMO_VERSION="1.19.0"
+MIHOMO_VERSION="1.19.36"
 XRAY_VERSION="26.9.30"
 
 extract_tag() {

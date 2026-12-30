@@ -11,7 +11,7 @@
 //   }
 //
 //   start/stop return null on success, or a non-null error message on failure.
-//   version returns the embedded mihomo version ("v1.19.0").
+//   version returns the embedded mihomo version ("v1.19.36").
 //
 // JNI C symbols (jni.c):
 //   Java_com_yuybox_app_engine_mihomo_MihomoNative_start
@@ -54,11 +54,11 @@
 //   initialized, so Kotlin must call it off the main thread.
 //
 // Build notes:
-//   The module is built against the pinned mihomo v1.19.0 source by
+//   The module is built against the pinned mihomo v1.19.36 source by
 //   scripts/build-mihomo.sh (local `replace github.com/metacubex/mihomo=<src>`
-//   is added in the build copy; the repo go.mod keeps `require ... v1.19.0`).
-//   Tags: with_gvisor,cmfa. Ldflags set constant.Version=v1.19.0 and
-//   -checklinkname=0 (mihomo v1.19.0 uses //go:linkname).
+//   is added in the build copy; the repo go.mod keeps `require ... v1.19.36`).
+//   Tags: with_gvisor,cmfa. Ldflags set constant.Version=v1.19.36 and
+//   -checklinkname=0 (mihomo v1.19.36 uses //go:linkname).
 
 package main
 
@@ -82,7 +82,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	mihomoC "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
@@ -311,7 +311,7 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	return nil
 }
 
-// These prefixes must match MihomoSession.buildTunRequest. v1.19.0 derives
+// These prefixes must match MihomoSession.buildTunRequest. v1.19.36 derives
 // IPv4 from the fake-IP pool and can clear IPv6 during interface detection.
 // Android still captures IPv6 when outbound IPv6 is disabled so the reject
 // rule can handle it. Binding the interface must not enable AAAA or egress.

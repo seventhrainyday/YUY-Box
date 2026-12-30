@@ -1,34 +1,50 @@
 diff --git a/constant/metadata.go b/constant/metadata.go
-index 5436298..eb3ecd8 100644
+index 8bee26c..a5964d9 100644
 --- a/constant/metadata.go
 +++ b/constant/metadata.go
-@@ -156,2 +156,3 @@ type Metadata struct {
+@@ -221,2 +221,3 @@ type Metadata struct {
 -	RawSrcAddr net.Addr `json:"-"`
 -	RawDstAddr net.Addr `json:"-"`
 +	OwnerSession uint64   `json:"-"`
 +	RawSrcAddr   net.Addr `json:"-"`
 +	RawDstAddr   net.Addr `json:"-"`
+diff --git a/listener/listener.go b/listener/listener.go
+index 3a0a8aa..d5ccd92 100644
+--- a/listener/listener.go
++++ b/listener/listener.go
+@@ -497,0 +498,8 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
++var androidTunError error
++
++func AndroidTunError() error {
++	tunMux.Lock()
++	defer tunMux.Unlock()
++	return androidTunError
++}
++
+@@ -508,0 +517 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
++		androidTunError = err
 diff --git a/rules/common/uid.go b/rules/common/uid.go
-index c80632b..7f19b3e 100644
+index 535565c..fc7fb8e 100644
 --- a/rules/common/uid.go
 +++ b/rules/common/uid.go
-@@ -48,0 +49 @@ func (u *Uid) Match(metadata *C.Metadata) (bool, string) {
+@@ -51,0 +52 @@ func (u *Uid) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, strin
 +		return false, ""
 diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
-index b1b4add..6992e0d 100644
+index 9821fe5..9397cd6 100644
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
-@@ -72,0 +73,17 @@ type tunnel struct{}
-+// CMFA host hooks are installed once, before any listeners start.
-+var AppRouteResult func(*C.Metadata, C.Rule, string)
+@@ -72,0 +73,18 @@ var (
++// Android host hooks are installed once, before any listeners start.
++var AppRouteResult func(*C.Metadata, C.Rule, string, error)
 +var AppRouteCurrent func(uint64) bool
++var AppRouteNeedsOwner func(C.Rule) bool
 +
 +// Resolve the socket before FakeIP, sniffing or NAT can replace its tuple.
 +func prepareOwner(m *C.Metadata) bool {
 +	if !features.CMFA || m.Type != C.TUN {
 +		return true
 +	}
-+	name, err := P.FindPackageName(m)
++	name, err := process.FindPackageName(m)
 +	if err != nil {
 +		return false
 +	}
@@ -36,81 +52,80 @@ index b1b4add..6992e0d 100644
 +	return true
 +}
 +
-@@ -368,0 +386,5 @@ func handleUDPConn(packet C.PacketAdapter) {
+@@ -324,0 +343,3 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
++	if features.CMFA && metadata.Type == C.TUN && (AppRouteCurrent == nil || !AppRouteCurrent(metadata.OwnerSession)) {
++		return nil, nil, errors.New("stale TUN owner session")
++	}
+@@ -335 +356 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+-		attemptProcessLookup = metadata.Type != C.INNER
++		attemptProcessLookup = metadata.Type != C.INNER && !features.CMFA
+@@ -433,0 +455,4 @@ func handleUDPConn(packet C.PacketAdapter) {
 +	if !prepareOwner(metadata) {
 +		packet.Drop()
 +		return
 +	}
-+
-@@ -385,0 +408,4 @@ func handleUDPConn(packet C.PacketAdapter) {
+@@ -447,0 +473,4 @@ func handleUDPConn(packet C.PacketAdapter) {
 +	if metadata.OwnerSession != 0 {
-+		// UDP mappings outlive a reload, even across sessions without UID rules.
-+		key = fmt.Sprintf("%s/%d/%d/%s", key, metadata.OwnerSession, metadata.Uid, metadata.RawDstAddr)
++		// A UDP sender can survive reload, including across sessions without UID rules.
++		key = fmt.Sprintf("%s/%d/%d/%s", key, metadata.OwnerSession, metadata.Uid, metadata.AddrPort())
 +	}
-@@ -454,0 +481,4 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -519,0 +549,3 @@ func handleTCPConn(connCtx C.ConnContext) {
 +	if !prepareOwner(metadata) {
 +		return
 +	}
-+
-@@ -570,0 +601,3 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+@@ -642,0 +675,3 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 +	if metadata.OwnerSession != 0 && metadata.Uid != 0 && AppRouteResult != nil {
-+		AppRouteResult(metadata, rule, remoteConn.Chains().Last())
++		AppRouteResult(metadata, rule, remoteConn.Chains().Last(), nil)
 +	}
-@@ -592,0 +626,9 @@ func shouldResolveIP(rule C.Rule, metadata *C.Metadata) bool {
-+// The Android generator always emits a final rule. Never skip a matched
-+// rule or use the implicit DIRECT fallback when its outbound is unavailable.
+@@ -660,0 +696,8 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
++// Never skip a matched Android rule or use the implicit DIRECT fallback.
 +func rejectAndroidRoute(metadata *C.Metadata, rule C.Rule, reason string) (C.Proxy, C.Rule, error) {
 +	if metadata.OwnerSession != 0 && metadata.Uid != 0 && AppRouteResult != nil {
-+		AppRouteResult(metadata, rule, "")
++		AppRouteResult(metadata, rule, "", nil)
 +	}
 +	return nil, nil, errors.New(reason)
 +}
 +
-@@ -598 +640 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
--		attemptProcessLookup = metadata.Type != C.INNER
-+		attemptProcessLookup = metadata.Type != C.INNER && !features.CMFA
-@@ -599,0 +642,3 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
-+	if features.CMFA && metadata.Type == C.TUN && (AppRouteCurrent == nil || !AppRouteCurrent(metadata.OwnerSession)) {
-+		return nil, nil, errors.New("stale TUN owner session")
-+	}
-@@ -648,0 +694,8 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
-+		appRule := features.CMFA && rule.ShouldFindProcess()
-+		if appRule && metadata.Type != C.TUN {
-+			// An inverted UID rule must never capture INNER or shared proxy traffic.
-+			continue
+@@ -670,0 +714,14 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
++			if features.CMFA {
++				if AppRouteNeedsOwner == nil {
++					return nil, nil, errors.New("Android rule validator unavailable")
++				}
++				if AppRouteNeedsOwner(rule) {
++					// An inverted UID must never capture INNER or shared proxy traffic.
++					if metadata.Type != C.TUN {
++						continue
++					}
++					if metadata.Uid == 0 {
++						return nil, nil, errors.New("TUN socket owner unavailable")
++					}
++				}
++			}
+@@ -673,0 +731,3 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
++					if features.CMFA {
++						return rejectAndroidRoute(metadata, rule, "rule outbound unavailable")
++					}
+@@ -679,0 +740,3 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
++						if features.CMFA {
++							return rejectAndroidRoute(metadata, rule, "rule cannot use PASS")
++						}
+@@ -683,0 +747,3 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
++						if features.CMFA {
++							return rejectAndroidRoute(metadata, rule, "rule cannot use REMATCH")
++						}
+@@ -691,0 +758,3 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
++					if features.CMFA {
++						return rejectAndroidRoute(metadata, rule, "rule outbound does not support UDP")
++					}
+@@ -715,0 +785,3 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
++		if features.CMFA {
++			return rejectAndroidRoute(metadata, nil, "no matching outbound rule")
 +		}
-+		if appRule && metadata.Uid == 0 {
-+			return nil, nil, errors.New("TUN socket owner unavailable")
-+		}
-@@ -651,0 +705,3 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
-+				if features.CMFA {
-+					return rejectAndroidRoute(metadata, rule, "rule outbound unavailable")
-+				}
-@@ -663,0 +720,3 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
-+				if features.CMFA {
-+					return rejectAndroidRoute(metadata, rule, "rule cannot use PASS")
-+				}
-@@ -668,0 +728,3 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
-+				if features.CMFA {
-+					return rejectAndroidRoute(metadata, rule, "rule outbound does not support UDP")
-+				}
-@@ -676,0 +739,3 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
-+	if features.CMFA {
-+		return rejectAndroidRoute(metadata, nil, "no matching outbound rule")
-+	}
-diff --git a/listener/listener.go b/listener/listener.go
-index 2e25c8b..645c0d1 100644
---- a/listener/listener.go
-+++ b/listener/listener.go
-@@ -496,0 +497,9 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
-+var androidTunError error
+diff --git a/rules/logic/logic.go b/rules/logic/logic.go
+index 3c372e0..9b96279 100644
+--- a/rules/logic/logic.go
++++ b/rules/logic/logic.go
+@@ -174,0 +175,3 @@ func (logic *Logic) parsePayload(payload string, parseRule common.ParseRuleFunc)
++// Children exposes compiled operands for Android rule validation, without parsing Payload's display text.
++func (logic *Logic) Children() []C.Rule { return logic.rules }
 +
-+// AndroidTunError preserves the cause for the JNI caller before teardown resets the listener.
-+func AndroidTunError() error {
-+	tunMux.Lock()
-+	defer tunMux.Unlock()
-+	return androidTunError
-+}
-+
-@@ -507,0 +517 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
-+		androidTunError = err

@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/metacubex/mihomo/component/dialer"
 	"io"
 	"net"
 	"net/netip"
@@ -54,14 +53,14 @@ func TestAppRouteAndroidTunAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 			tun := &cfg.General.Tun
-			pool := tunnel.FakeIPRange()
+			pool := cfg.DNS.FakeIPRange
 			if len(tun.Inet4Address) != 1 || !pool.Contains(tun.Inet4Address[0].Addr()) {
 				t.Fatalf("expected pinned parser to use the fake-IP pool, got %v", tun.Inet4Address)
 			}
 			if err := configureAndroidTun(tun, true, 77); err != nil {
 				t.Fatal(err)
 			}
-			if len(tun.Inet4Address) != 1 || tun.Inet4Address[0].String() != "172.19.0.1/30" || tunnel.FakeIPRange() != pool || tun.FileDescriptor != 77 {
+			if len(tun.Inet4Address) != 1 || tun.Inet4Address[0].String() != "172.19.0.1/30" || cfg.DNS.FakeIPRange != pool || tun.FileDescriptor != 77 {
 				t.Fatalf("%s %s: wrong TUN address, fd or fake-IP range", mode, stack)
 			}
 			if configureAndroidTun(tun, true, 0) == nil || configureAndroidTun(tun, true, 78) == nil || configureAndroidTun(tun, false, 77) == nil {
@@ -388,6 +387,8 @@ func TestAppRouteRequiresExactUID(t *testing.T) {
 		{"NOT,((OR,((UID,10123),(UID,10124)))),DIRECT", true},
 		{"PROCESS-NAME,com.example.app,DIRECT", false},
 		{"NOT,((PROCESS-NAME,com.example.app)),DIRECT", false},
+		{"NOT,((OR,((UID,10123),(DOMAIN,example.org)))),DIRECT", false},
+		{"NOT,((OR,((UID,10123),(PROCESS-NAME,com.example.app)))),DIRECT", false},
 	} {
 		cfg, err := config.Parse([]byte("mode: rule\nfind-process-mode: always\nrules:\n  - " + tc.rule + "\n"))
 		if err != nil {
@@ -405,12 +406,12 @@ type failedRealityProxy struct {
 	attempts chan M.NetWork
 }
 
-func (p failedRealityProxy) DialContext(context.Context, *M.Metadata, ...dialer.Option) (M.Conn, error) {
+func (p failedRealityProxy) DialContext(context.Context, *M.Metadata) (M.Conn, error) {
 	p.attempts <- M.TCP
 	return nil, errors.New("connect error: REALITY authentication failed")
 }
 
-func (p failedRealityProxy) ListenPacketContext(context.Context, *M.Metadata, ...dialer.Option) (M.PacketConn, error) {
+func (p failedRealityProxy) ListenPacketContext(context.Context, *M.Metadata) (M.PacketConn, error) {
 	p.attempts <- M.UDP
 	return nil, errors.New("REALITY authentication failed")
 }

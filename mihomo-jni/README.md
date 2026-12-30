@@ -1,21 +1,23 @@
 # mihomo-jni
 
 YUY-Box 自建 Mihomo JNI 薄封装（源码，无预编译二进制）。由 `scripts/build-mihomo.sh`
-从钉版 `MetaCubeX/mihomo` `v1.19.0` 源码交叉编译为 `libmihomo.so`，并打包到
+从钉版 `MetaCubeX/mihomo` `v1.19.36` 源码交叉编译为 `libmihomo.so`，并打包到
 `app/libs/libmihomo.aar`。
 
 ## 文件
 
 | 文件 | 作用 |
 | --- | --- |
-| `go.mod` | module `yuybox/mihomo-jni`，`go 1.20`，`require github.com/metacubex/mihomo v1.19.0`，复制了上游的 `replace github.com/sagernet/sing => github.com/metacubex/sing v0.0.0-20241121030428-33b6ebc52000` |
+| `go.mod` | module `yuybox/mihomo-jni`，`go 1.20`，`require github.com/metacubex/mihomo v1.19.36`，复制了上游的 `replace google.golang.org/protobuf => github.com/metacubex/protobuf-go v0.0.0-20260306035419-7ceee0674686` |
 | `main.go` | `package main` + cgo 导出 `GoMihomoStart/GoMihomoStop/GoMihomoVersion`；配置清洗、TUN fd 注入、生命周期管理 |
 | `owner.go` / `android-owner.patch` | 注册 CMFA 宿主查询，TUN 归属与会话校验、UDP 复用隔离、内核出站日志 |
 | `owner_test.go` | 注入测试 UID，冷构建用独立回环 SOCKS 和直连监听器核对 TCP 响应、UDP 投递和拒绝 |
 | `jni.c` | JNI C shim，定义 `Java_com_yuybox_app_engine_mihomo_MihomoNative_{start,stop,version}`；字符串用 `GetStringUTFChars`/`NewStringUTF` 并释放/检查异常 |
 | `../scripts/build-mihomo.sh` | 构建三 ABI 并输出 AAR |
 
-`go.sum` 不提交，由构建脚本在 `WORK/wrapper` 中 `go mod tidy` 生成。
+`go.sum` 从校验过的上游源码复制后在 `WORK/wrapper` 中执行 `go mod tidy`。构建需要 Go 1.27 或更高版本，以便在单独的模块中用 Xray v26.12.22 依赖的 REALITY 服务端做互通测试。Mihomo 稳定版自身依赖的 uTLS 版本与校验和均按其原始模块清单锁定。
+
+v1.19.36 已原生支持 REALITY 混合密钥交换。生成器给 REALITY 节点写入 `support-x25519mlkem768: true`，避免客户端默认删除该密钥共享。认证失败关闭连接并停止重试。依赖的 sing-tun v0.4.30 已包含 gVisor 的 `Attach(nil)` 修复，构建继续执行断开测试。
 
 ## Kotlin 接口（C 线实现，包名 `com.yuybox.app.engine.mihomo`）
 
@@ -44,7 +46,7 @@ object MihomoNative {
 
 - JNI 符号：`Java_com_yuybox_app_engine_mihomo_MihomoNative_start` / `_stop` / `_version`。
 - `start` 是同步调用，可能阻塞（规则/订阅 provider 初始化），必须在后台线程调用。
-- `version()` 返回构建时注入的 `v1.19.0`（`constant.Version`）。
+- `version()` 返回构建时注入的 `v1.19.36`（`constant.Version`）。
 - 重复 `start()` 会先停止旧实例再加载新配置；`stop()` 关闭 controller API、
   HTTP/SOCKS/mixed/redir/tproxy/ShadowSocks/Vmess/TUIC 监听、`listeners:` 入站、
   `tunnels:`、DNS 监听和 TUN，并重置 mihomo 的 TUN 配置缓存，可用相同配置/fd 再次
@@ -104,8 +106,8 @@ TARGETS=arm64-v8a bash scripts/build-mihomo.sh
 
 脚本行为：
 
-- 必须有 `MIHOMO_TAG="${MIHOMO_TAG:-v1.19.0}"`；`v1.19.0` 的 commit 钉死为
-  `613becd8eac3bfe1f3584c186b78f77760263311`，补丁只对该提交生效。
+- 必须有 `MIHOMO_TAG="${MIHOMO_TAG:-v1.19.36}"`；`v1.19.36` 的 commit 钉死为
+  `d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0`，补丁只对该提交生效。
 - 复制 `mihomo-jni/` 到 `WORK/wrapper`，加
   `replace github.com/metacubex/mihomo=<校验过的源码目录>`（仓库里的 `go.mod` 不改），
   执行 `go mod tidy`。
@@ -115,7 +117,7 @@ TARGETS=arm64-v8a bash scripts/build-mihomo.sh
   `JAVA_HOME`，再探测 `/usr/lib/jvm/*`；还需要 JDK 的 `jar` 来打包 AAR。
 - `CGO_ENABLED=1 GOOS=android CGO_CFLAGS="-O2 -fPIC -I$JDK/include -I$JDK/include/linux"`，
   `CC=<ndk>/bin/<abi>-clang`，`-buildmode=c-shared -trimpath -buildvcs=false -tags 'with_gvisor,cmfa'`，
-  `-ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.0 -checklinkname=0 -s -w -buildid='`。
+  `-ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.36 -checklinkname=0 -s -w -buildid='`。
 - 默认 `GOGC=40`、`GOMEMLIMIT=1100MiB`、`-p 1`，逐 ABI 串行；`TARGETS` 可覆盖 ABI 列表
   （逗号或空格分隔）。任一步失败非零退出。
 - AAR 内容：`AndroidManifest.xml`（`package="com.yuybox.engine.mihomo"`，minSdk 24）、
