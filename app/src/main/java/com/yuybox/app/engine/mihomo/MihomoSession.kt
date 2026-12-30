@@ -22,7 +22,8 @@ internal data class MihomoControllerEndpoint(val address: String, val port: Int,
  * Mihomo 会话参数构造（纯 JVM，便于单测）：
  * - Clash API 只允许 `127.0.0.1:<随机端口>` + 32 字节随机 secret（绝不 0.0.0.0、绝不空/固定）；
  * - TUN 由 EngineHost（YuyVpnService）创建，参数与 sing-box 生成器保持一致：
- *   IPv4 172.19.0.1/30、IPv6 fdfe:dcba:9876::1/126（仅 IPv6 开启时），DNS 指向 TUN 内下一跳地址，
+ *   IPv4 172.19.0.1/30、IPv6 fdfe:dcba:9876::1/126 与 JNI 的绑定地址一致。禁用 IPv6 仍捕获并拒绝，
+ *   DNS 指向 TUN 内下一跳地址，禁用 IPv6 或仅代理时不下发 IPv6 DNS，
  *   分应用与 allowBypass 透传给 VpnService.Builder。
  */
 internal object MihomoSession {

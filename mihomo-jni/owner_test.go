@@ -67,8 +67,67 @@ func TestAppRouteAndroidTunAddress(t *testing.T) {
 		}
 	}
 	var disabled LC.Tun
-	if err := configureAndroidTun(&disabled, false, 0); err != nil || len(disabled.Inet4Address) != 0 {
+	if err := configureAndroidTun(&disabled, false, 0); err != nil || len(disabled.Inet4Address) != 0 || len(disabled.Inet6Address) != 0 {
 		t.Fatal("changed proxy-only TUN")
+	}
+}
+
+func TestAppRouteAndroidTunIPv6(t *testing.T) {
+	want := netip.MustParsePrefix("fdfe:dcba:9876::1/126")
+	reserved := netip.MustParsePrefix("fc00::/18")
+	for _, stack := range []string{"mixed", "system", "gvisor"} {
+		for _, tc := range []struct {
+			mode          string
+			ipv6, dnsIPv6 bool
+		}{
+			{"fake-ip", true, true},
+			{"fake-ip", true, false},
+			{"redir-host", true, true},
+			{"redir-host", false, false},
+		} {
+			name := fmt.Sprintf("%s/%s/ipv6=%t/dns6=%t", stack, tc.mode, tc.ipv6, tc.dnsIPv6)
+			t.Run(name, func(t *testing.T) {
+				raw := fmt.Sprintf("ipv6: %t\ndns: {enable: true, nameserver: [127.0.0.1], ipv6: %t, enhanced-mode: %s, fake-ip-range: 198.18.0.0/15, fake-ip-range6: 'fc00::/18'}\n"+
+					"tun: {enable: true, stack: %s, auto-route: false, auto-detect-interface: false, file-descriptor: 0}\n", tc.ipv6, tc.dnsIPv6, tc.mode, stack)
+				patched, requested, err := prepareConfig([]byte(raw), 77)
+				if err != nil || !requested {
+					t.Fatalf("TUN not requested: %v", err)
+				}
+				parsed, err := config.UnmarshalRawConfig(patched)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(parsed.Tun.Inet6Address) != 1 || parsed.Tun.Inet6Address[0] != want {
+					t.Fatalf("pinned Mihomo IPv6 default changed: %v", parsed.Tun.Inet6Address)
+				}
+				cfg, err := config.ParseRawConfig(parsed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tun := &cfg.General.Tun
+				// parseTun may clear the list based on the machine running the test.
+				// Also exercise a conflicting address independently of its interfaces.
+				for _, input := range [][]netip.Prefix{tun.Inet6Address, nil, {netip.MustParsePrefix("fc00::1/126")}} {
+					tun.Inet6Address = input
+					if err := configureAndroidTun(tun, requested, 77); err != nil {
+						t.Fatal(err)
+					}
+					if len(tun.Inet6Address) != 1 || tun.Inet6Address[0] != want || reserved.Overlaps(tun.Inet6Address[0]) {
+						t.Fatalf("unexpected TUN IPv6 address: %v", tun.Inet6Address)
+					}
+					if cfg.General.IPv6 != tc.ipv6 || cfg.DNS.IPv6 != tc.dnsIPv6 || !androidTunActive(*tun, 77) {
+						t.Fatal("TUN binding changed IPv6 policy, DNS or fd")
+					}
+				}
+				if androidTunActive(*tun, 78) {
+					t.Fatal("accepted wrong listener fd")
+				}
+				tun.Inet6Address = []netip.Prefix{reserved}
+				if androidTunActive(*tun, 77) {
+					t.Fatal("accepted a listener on the reserved IPv6 range")
+				}
+			})
+		}
 	}
 }
 

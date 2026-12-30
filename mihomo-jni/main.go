@@ -281,10 +281,10 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	hub.ApplyConfig(cfg)
 
 	if tunRequested {
-		if got := listener.GetTunConf(); !got.Enable || got.FileDescriptor != tunFD {
+		if !androidTunActive(listener.GetTunConf(), tunFD) {
 			cause := listener.AndroidTunError()
 			if cause == nil {
-				cause = errors.New("active listener does not own the requested Android TUN")
+				cause = errors.New("active listener does not match the Android TUN descriptor and addresses")
 			}
 			return withTeardownError(
 				fmt.Errorf("mihomo TUN listener failed to start: %w", cause),
@@ -311,17 +311,30 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	return nil
 }
 
-// v1.19.0 parseTun derives Inet4Address from the DNS fake-IP pool, even
-// with an existing descriptor. The mixed/system TCP forwarder binds this
-// address. It must match the interface created by MihomoSession.buildTunRequest.
+// These prefixes must match MihomoSession.buildTunRequest. v1.19.0 derives
+// IPv4 from the fake-IP pool and can clear IPv6 during interface detection.
+// Android still captures IPv6 when outbound IPv6 is disabled so the reject
+// rule can handle it. Binding the interface must not enable AAAA or egress.
+var (
+	androidTunIPv4 = netip.MustParsePrefix("172.19.0.1/30")
+	androidTunIPv6 = netip.MustParsePrefix("fdfe:dcba:9876::1/126")
+)
+
 func configureAndroidTun(tun *LC.Tun, requested bool, fd int) error {
 	if requested != tun.Enable || requested != (fd > 0) || tun.FileDescriptor != fd {
 		return errors.New("mihomo: Android TUN configuration and descriptor disagree")
 	}
 	if requested {
-		tun.Inet4Address = []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")}
+		tun.Inet4Address = []netip.Prefix{androidTunIPv4}
+		tun.Inet6Address = []netip.Prefix{androidTunIPv6}
 	}
 	return nil
+}
+
+func androidTunActive(tun LC.Tun, fd int) bool {
+	return tun.Enable && fd > 0 && tun.FileDescriptor == fd &&
+		len(tun.Inet4Address) == 1 && tun.Inet4Address[0] == androidTunIPv4 &&
+		len(tun.Inet6Address) == 1 && tun.Inet6Address[0] == androidTunIPv6
 }
 
 // teardownLocked must be called with lifecycleMu held. It returns a non-nil
