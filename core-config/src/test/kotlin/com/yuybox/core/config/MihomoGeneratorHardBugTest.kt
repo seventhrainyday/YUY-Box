@@ -172,7 +172,7 @@ class MihomoGeneratorHardBugTest {
     }
 
     @Test
-    fun realitySecurityAliasIsNeverDowngradedAndResidualKeysDoNotEnableIt() {
+    fun realitySecurityAliasAndExplicitSwitchGenerateReality() {
         for (switch in listOf(mapOf(FieldKeys.SECURITY to " ReAlItY "), mapOf(FieldKeys.REALITY to "true"))) {
             val profile = node().copy(fields = node().fields + switch + mapOf(
                 FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY,
@@ -183,8 +183,41 @@ class MihomoGeneratorHardBugTest {
             assertTrue(yaml.contains("client-fingerprint: \"chrome\""))
             assertTrue(yaml.contains(EngineFixtures.FAKE_REALITY_PUBLIC_KEY))
         }
-        val residual = node().copy(fields = node().fields + mapOf(FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY))
-        assertFalse(success(request(profiles = listOf(residual))).content.contains("reality-opts:"))
+    }
+
+    @Test
+    fun realityParametersWithoutExplicitEnablementFailInsteadOfGeneratingOrdinaryTls() {
+        for (type in listOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)) {
+            for (switch in listOf(
+                emptyMap(),
+                mapOf(FieldKeys.REALITY to "false"),
+                mapOf(FieldKeys.SECURITY to "tls"),
+            )) {
+                for ((field, value) in listOf(
+                    FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY,
+                    FieldKeys.SHORT_ID to "0123abcd",
+                )) {
+                    val profile = node().copy(type = type, fields = node().fields +
+                        (FieldKeys.PASSWORD to "test-password") + switch + (field to value))
+                    val errors = failure(request(profiles = listOf(profile))).errors
+                    assertTrue("$type $switch $field: $errors", errors.any {
+                        it.code == "INVALID_FIELD" && it.path == "profiles[0].fields.$field" &&
+                            it.message.contains("不能降级") && it.hint.contains("security=reality")
+                    })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun ordinaryTlsWithEmptyRealityParametersRemainsValid() {
+        val profile = node().copy(fields = node().fields + mapOf(
+            FieldKeys.REALITY to "false", FieldKeys.SECURITY to "tls",
+            FieldKeys.PUBLIC_KEY to " ", FieldKeys.SHORT_ID to "",
+        ))
+        val yaml = success(request(profiles = listOf(profile))).content
+        assertTrue(yaml.contains("tls: true"))
+        assertFalse(yaml.contains("reality-opts:"))
     }
 
     @Test

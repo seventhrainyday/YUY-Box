@@ -281,7 +281,21 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             if (p.field(FieldKeys.ECH_CONFIG).isNotBlank()) {
                 fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.ECH_CONFIG, "Mihomo v1.19.0 不支持 ECH")
             }
-            if (realityEnabled(p)) {
+            val reality = realityEnabled(p)
+            if (!reality) {
+                // Never discard imported Reality parameters by emitting ordinary TLS.
+                // Require an explicit choice so an old switch value cannot change the protocol.
+                for (field in listOf(FieldKeys.PUBLIC_KEY, FieldKeys.SHORT_ID)) {
+                    if (p.field(field).isNotBlank()) {
+                        fieldProblem(
+                            p, "INVALID_FIELD", field,
+                            "存在 Reality 参数但未启用 Reality，不能降级为普通 TLS",
+                            "启用 REALITY 或设置 security=reality；若要使用普通 TLS，请清空 publicKey 和 shortId",
+                        )
+                    }
+                }
+            }
+            if (reality) {
                 if (type !in setOf(Protocols.VMESS, Protocols.VLESS, Protocols.TROJAN)) {
                     fieldProblem(p, "UNSUPPORTED_FEATURE", FieldKeys.REALITY, "Mihomo Reality 仅支持 VMess/VLESS/Trojan")
                 }
