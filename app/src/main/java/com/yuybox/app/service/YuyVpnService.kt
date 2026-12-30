@@ -279,13 +279,7 @@ class YuyVpnService : VpnService(), EngineHost {
             currentGeneration = { sessionGeneration.current() },
             currentAcceptSeq = { sessionAcceptSeq.get() },
             attemptStarted = { token, generation, acceptSeq ->
-                synchronized(controlStateLock) {
-                    guardTakeoverAttempts.begin(token, generation, acceptSeq)
-                    guardTakeoverTunAtStart.keys.removeAll {
-                        guardTakeoverAttempts.ownedAttempt(it, generation, acceptSeq) == null
-                    }
-                    guardTakeoverTunAtStart[token] = tunPfd
-                }
+                registerGuardTakeover(token, generation, acceptSeq)
             },
             attemptFinished = { token -> guardTakeoverAttempts.finish(token) },
             confirmGuardOwnership = { token -> GuardVpnService.isOwnedBlockingConfirmed(applicationContext, token) },
@@ -306,6 +300,16 @@ class YuyVpnService : VpnService(), EngineHost {
     private val guardTakeoverAttempts = GuardTakeoverAttempts()
     /** pfd 身份变化才证明建立了替代 TUN；仅接受 START/保留旧 fd 不算。 */
     private val guardTakeoverTunAtStart = mutableMapOf<String, ParcelFileDescriptor?>()
+
+    private fun registerGuardTakeover(token: String, generation: Long, acceptSeq: Long) {
+        synchronized(controlStateLock) {
+            guardTakeoverAttempts.begin(token, generation, acceptSeq)
+            guardTakeoverTunAtStart.keys.removeAll {
+                guardTakeoverAttempts.ownedAttempt(it, generation, acceptSeq) == null
+            }
+            guardTakeoverTunAtStart[token] = tunPfd
+        }
+    }
 
     /** 跳板直接启动 ACTION_START 自动恢复：等待服务给出终态后跳板才拉起 UI。 */
     private val trafficSplitTracker = TrafficSplitTracker()
@@ -478,6 +482,15 @@ class YuyVpnService : VpnService(), EngineHost {
     override fun onCreate() {
         super.onCreate()
         PersistentLog.append("INFO", "[vpn] onCreate pid=${android.os.Process.myPid()}")
+        ProcessRestart.guardTakeovers.attach(
+            this,
+            begin = { token ->
+                synchronized(controlStateLock) {
+                    registerGuardTakeover(token, sessionGeneration.current(), sessionAcceptSeq.get())
+                }
+            },
+            finish = { token -> guardTakeoverAttempts.finish(token) },
+        )
         VpnSocketProtector.attach(this)
         YuyNotifications.createChannels(this)
         // 1.0.16 第四轮追加审计：控制命令单消费者（FIFO）。start/reload/stop/revoke 都从这里串行执行，
@@ -5854,6 +5867,7 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     override fun onDestroy() {
+        ProcessRestart.guardTakeovers.detach(this)
         VpnSocketProtector.detach(this)
         // 1.0.16 第十一轮追加审计：在 onDestroy 入口就捕获 finalizer 所属会话的 (generation, acceptSeq)。
         // 之后任何新会话被接受（acceptSeq 前进）或新停止/新代次推进 generation，都会使该 finalizer 过期。
@@ -6163,7 +6177,6 @@ class YuyVpnService : VpnService(), EngineHost {
             val retryHandler = android.os.Handler(android.os.Looper.getMainLooper())
             val retryDriver = StartDispatchRetryDriver(schedule = { delayMs, retry ->
                 retryHandler.postDelayed({ retry() }, delayMs)
-                Unit
             })
             for (start in dispatchableStarts) {
                 retryDriver.submit(

@@ -561,19 +561,28 @@ internal enum class StartDispatchOutcome { DISPATCHED, FAILED, STALE }
 
 /** 派发失败保持请求闭包并有界重试；每次由生产派发函数原子复核会话归属。 */
 internal class StartDispatchRetryDriver(
-    private val schedule: (Long, () -> Unit) -> Unit,
+    private val schedule: (Long, () -> Unit) -> Boolean,
     private val maxAttempts: Int = 5,
 ) {
-    fun submit(dispatch: () -> StartDispatchOutcome, onExhausted: () -> Unit = {}) {
-        fun attempt(number: Int) {
-            when (dispatch()) {
+    init { require(maxAttempts > 0) }
+
+    fun submit(dispatch: () -> StartDispatchOutcome, onExhausted: () -> Unit = {}): StartDispatchOutcome {
+        fun attempt(number: Int): StartDispatchOutcome {
+            val result = runCatching { dispatch() }.getOrDefault(StartDispatchOutcome.FAILED)
+            when (result) {
                 StartDispatchOutcome.DISPATCHED, StartDispatchOutcome.STALE -> Unit
                 StartDispatchOutcome.FAILED -> {
                     if (number >= maxAttempts) onExhausted()
-                    else schedule(250L shl (number - 1).coerceIn(0, 4)) { attempt(number + 1) }
+                    else {
+                        val scheduled = runCatching {
+                            schedule(250L shl (number - 1).coerceIn(0, 4)) { attempt(number + 1); Unit }
+                        }.getOrDefault(false)
+                        if (!scheduled) onExhausted()
+                    }
                 }
             }
+            return result
         }
-        attempt(1)
+        return attempt(1)
     }
 }

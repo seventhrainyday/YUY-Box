@@ -1769,3 +1769,29 @@ internal class GuardTakeoverAttempts {
     fun ownedAttempt(token: String?, generation: Long, acceptSeq: Long): Attempt? =
         attempts[token]?.takeIf { it.generation == generation && it.acceptSeq == acceptSeq }
 }
+
+/** UI、ConnectionManager 和服务发起的进程切核共享同一登记入口。 */
+internal class GuardTakeoverRegistrar {
+    private data class Binding(val owner: Any, val begin: (String) -> Unit, val finish: (String) -> Unit)
+    private var binding: Binding? = null
+
+    class Lease(private val finishAttempt: () -> Unit) {
+        private val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun finish() { if (finished.compareAndSet(false, true)) finishAttempt() }
+    }
+
+    @Synchronized
+    fun attach(owner: Any, begin: (String) -> Unit, finish: (String) -> Unit) {
+        binding = Binding(owner, begin, finish)
+    }
+
+    @Synchronized
+    fun detach(owner: Any) { if (binding?.owner === owner) binding = null }
+
+    @Synchronized
+    fun begin(token: String): Lease? {
+        val current = binding ?: return null
+        current.begin(token)
+        return Lease { current.finish(token) }
+    }
+}

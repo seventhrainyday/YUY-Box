@@ -9,6 +9,9 @@ import androidx.core.content.ContextCompat
 import com.yuybox.app.MainActivity
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.service.GuardVpnService
+import com.yuybox.app.service.GuardTakeoverRegistrar
+import com.yuybox.app.service.StartDispatchOutcome
+import com.yuybox.app.service.StartDispatchRetryDriver
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
@@ -22,6 +25,8 @@ import java.nio.channels.FileLock
  * 4) 新引擎建立 VPN 后替换守卫，守卫 onRevoke/stop 退出。
  */
 object ProcessRestart {
+    internal val guardTakeovers = GuardTakeoverRegistrar()
+    private var restartGuardLease: GuardTakeoverRegistrar.Lease? = null
     const val EXTRA_AUTO_CONNECT = "com.yuybox.app.extra.AUTO_CONNECT_AFTER_RESTART"
     const val EXTRA_RESTORE_AFTER_SWITCH = "com.yuybox.app.extra.RESTORE_AFTER_SWITCH"
     const val EXTRA_TARGET_ENGINE = "com.yuybox.app.extra.TARGET_ENGINE"
@@ -43,7 +48,7 @@ object ProcessRestart {
     private const val RESTORE_WAIT_INTERVAL_MS = 100L
     private const val RESTORE_WAIT_ATTEMPTS = 80
     private const val GUARD_WAIT_INTERVAL_MS = 100L
-    private const val GUARD_WAIT_ATTEMPTS = 24
+    private const val GUARD_WAIT_ATTEMPTS = 64
     const val TRAMPOLINE_READY_MARKER = "restart-trampoline-ready"
     private const val TRAMPOLINE_WAIT_INTERVAL_MS = RestoreHandoffPolicy.TRAMPOLINE_READY_WAIT_INTERVAL_MS
     // :restart 进程可能是冷启动；等待跳板写出 ready marker 的时间放宽到 4 秒，
@@ -412,29 +417,31 @@ object ProcessRestart {
             launchTrampolineAndKill(app, guardActive = false, onFailure = onFailure, roundGeneration = roundGeneration)
             return
         }
-        // 守卫已经接管（含上一次失败留下的阻断）：不要再重启服务/删除 marker，直接走文件锁握手。
-        if (GuardVpnService.isBlocking(app)) {
-            PersistentLog.append("INFO", "[ENGINE] guard VPN already blocking; proceeding with process restart")
-            markAutoConnect(app, true, targetEngine, roundGeneration)
-            launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
-            return
-        }
-        val started = runCatching {
-            ContextCompat.startForegroundService(
-                app,
-                Intent(app, GuardVpnService::class.java).setAction(GuardVpnService.ACTION_START),
-            )
-        }
-        if (started.getOrNull() == null) {
-            abortRestart(
-                app,
-                "无法启动防泄漏守卫 VPN：${started.exceptionOrNull()?.message}",
-                guardActive = false,
-                onFailure = onFailure,
-                roundGeneration = roundGeneration,
-            )
-            return
-        }
+        // 所有切核入口（含 UI）先登记 token，再派发；已有阻断也必须确认本轮所有权。
+        restartGuardLease = guardTakeovers.begin(roundGeneration)
+        val handler = Handler(Looper.getMainLooper())
+        StartDispatchRetryDriver(schedule = { delayMs, retry ->
+            handler.postDelayed({ retry() }, delayMs)
+        }).submit(
+            dispatch = {
+                if (!restartInFlight.get() || hasUserStopMarker(app) ||
+                    !RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), roundGeneration)
+                ) StartDispatchOutcome.STALE
+                else {
+                    val started = ContextCompat.startForegroundService(
+                        app,
+                        Intent(app, GuardVpnService::class.java).setAction(GuardVpnService.ACTION_START)
+                            .putExtra(GuardVpnService.EXTRA_OWNER_TOKEN, roundGeneration),
+                    )
+                    if (started != null) StartDispatchOutcome.DISPATCHED else StartDispatchOutcome.FAILED
+                }
+            },
+            onExhausted = {
+                abortRestart(app, "防泄漏守卫 VPN 启动请求未送达，自动重试已用尽",
+                    guardActive = GuardVpnService.isBlocking(app), onFailure = onFailure, roundGeneration = roundGeneration)
+            },
+        )
+        if (!restartInFlight.get()) return
         waitGuardReady(
             app,
             attempt = 0,
@@ -452,7 +459,10 @@ object ProcessRestart {
         roundGeneration: String,
     ) {
         val handler = Handler(Looper.getMainLooper())
-        handler.postDelayed({
+        val scheduled = handler.postDelayed({
+            if (!restartInFlight.get() ||
+                !RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), roundGeneration)
+            ) return@postDelayed
             if (hasUserStopMarker(app)) {
                 abortRestart(
                     app,
@@ -465,7 +475,7 @@ object ProcessRestart {
             }
             // 必须做存活校验（marker + :guard 进程文件锁），不能只看 marker 文件：守卫进程死亡后
             // 残留 marker 会把「没有 VPN」误判为「守卫已阻断」，随后杀旧进程就会造成直连。
-            if (GuardVpnService.isBlocking(app)) {
+            if (GuardVpnService.isOwnedBlockingConfirmed(app, roundGeneration)) {
                 PersistentLog.append("INFO", "[ENGINE] guard VPN ready; proceeding with process restart")
                 markAutoConnect(app, true, targetEngine, roundGeneration)
                 launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
@@ -473,7 +483,7 @@ object ProcessRestart {
                 waitGuardReady(app, attempt + 1, targetEngine, onFailure, roundGeneration)
             } else {
                 // 超时最后一刻再确认一次：守卫可能恰好在超时瞬间接管，此时必须继续重启而不是取消。
-                if (GuardVpnService.isBlocking(app)) {
+                if (GuardVpnService.isOwnedBlockingConfirmed(app, roundGeneration)) {
                     PersistentLog.append("INFO", "[ENGINE] guard VPN became ready at timeout; proceeding with process restart")
                     markAutoConnect(app, true, targetEngine, roundGeneration)
                     launchTrampolineAndKill(app, guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
@@ -488,6 +498,8 @@ object ProcessRestart {
                 }
             }
         }, GUARD_WAIT_INTERVAL_MS)
+        if (!scheduled) abortRestart(app, "守卫确认等待无法排队，已取消切内核",
+            guardActive = GuardVpnService.isBlocking(app), onFailure = onFailure, roundGeneration = roundGeneration)
     }
 
     private fun abortRestart(
@@ -498,6 +510,11 @@ object ProcessRestart {
         roundGeneration: String? = null,
     ) {
         restartInFlight.set(false)
+        restartGuardLease?.finish()
+        restartGuardLease = null
+        if (roundGeneration != null && !GuardVpnService.markOwnerRevoked(app, roundGeneration)) {
+            PersistentLog.append("ERROR", "[ENGINE] abort could not persist guard ownership revocation; manual cleanup required")
+        }
         // 即使调用方认为守卫未就绪，也要再按存活校验确认一次：绝不停止已经接管 TUN 的守卫。
         val guardBlocking = guardActive || GuardVpnService.isBlocking(app)
         PersistentLog.append("ERROR", "[ENGINE] engine switch aborted: $reason")
@@ -556,7 +573,7 @@ object ProcessRestart {
         } else if (EngineSwitchGuardPolicy.shouldStopGuardOnAbort(guardBlocking)) {
             // 让 :guard 进程自己串行判断：只有尚未建立 TUN 才停止，已接管则忽略停止请求；
             // 避免「本进程检查时未就绪、stopService 到达时刚好接管」的竞态把 VPN 关掉。
-            GuardVpnService.cancelStartIfNotBlocking(app)
+            GuardVpnService.cancelStartIfNotBlocking(app, ownerToken = roundGeneration)
         } else {
             PersistentLog.append("WARN", "[ENGINE] guard VPN still owns tunnel; keeping it active on abort (fail-closed)")
         }
@@ -716,6 +733,29 @@ object ProcessRestart {
         context: Context,
         targetEngine: String?,
         generation: String? = null,
+    ): Boolean {
+        val app = context.applicationContext ?: context
+        val handler = Handler(Looper.getMainLooper())
+        return StartDispatchRetryDriver(schedule = { delayMs, retry ->
+            handler.postDelayed({ retry() }, delayMs)
+        }).submit(
+            dispatch = {
+                if (hasUserStopMarker(app) ||
+                    !RestoreHandoffPolicy.trampolineGenerationMatches(readTrampolineGeneration(app), generation)
+                ) StartDispatchOutcome.STALE
+                else if (dispatchRestoreServiceFromTrampoline(app, targetEngine, generation)) StartDispatchOutcome.DISPATCHED
+                else StartDispatchOutcome.FAILED
+            },
+            onExhausted = {
+                PersistentLog.append("ERROR", "[ENGINE] restore ACTION_START retries exhausted; request remains pending for watchdog/manual retry")
+            },
+        ) == StartDispatchOutcome.DISPATCHED
+    }
+
+    private fun dispatchRestoreServiceFromTrampoline(
+        context: Context,
+        targetEngine: String?,
+        generation: String?,
     ): Boolean {
         val app = context.applicationContext ?: context
         if (hasUserStopMarker(app)) {
