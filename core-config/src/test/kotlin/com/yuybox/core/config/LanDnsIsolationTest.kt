@@ -72,9 +72,34 @@ class LanDnsIsolationTest {
                 assertEquals("true", lan["finalQuery"]?.jsonPrimitive?.content)
                 assertEquals("true", lan["skipFallback"]?.jsonPrimitive?.content)
                 assertEquals("true", dns["disableFallbackIfMatch"]?.jsonPrimitive?.content)
-                assertEquals("true", dns["disableFallback"]?.jsonPrimitive?.content)
+                assertEquals("false", dns["disableFallback"]?.jsonPrimitive?.content)
                 val directLan = root.getValue("outbounds").jsonArray.map { it.jsonObject }.first { it["tag"]?.jsonPrimitive?.content == "direct-lan" }
                 assertEquals("ForceIP", directLan.getValue("settings").jsonObject["targetStrategy"]?.jsonPrimitive?.content)
+            }
+        }
+    }
+
+    @Test
+    fun xrayUnmatchedQueriesHaveExactlyOneRealResolverAndKeepTheCacheSetting() {
+        for (mode in RouteMode.entries) for (target in listOf(DnsTarget.REMOTE, DnsTarget.DIRECT)) {
+            for (fakeIp in listOf(false, true)) for (cache in listOf(false, true)) {
+                val base = request(mode, fakeIp, emptyList())
+                val request = base.copy(settings = base.settings.copy(
+                    dns = base.settings.dns.copy(finalTarget = target, cache = cache),
+                ))
+                val root = Json.parseToJsonElement(success(request, KernelEngine.XRAY).content).jsonObject
+                val dns = root.getValue("dns").jsonObject
+                assertEquals("false", dns.getValue("disableFallback").jsonPrimitive.content)
+                assertEquals("true", dns.getValue("disableFallbackIfMatch").jsonPrimitive.content)
+                assertEquals(!cache, dns["disableCache"]?.jsonPrimitive?.content == "true")
+                val candidates = dns.getValue("servers").jsonArray.map { it.jsonObject }
+                    .filterNot { it["skipFallback"]?.jsonPrimitive?.content == "true" }
+                val expected = buildList {
+                    if (fakeIp) add("dns-fakeip")
+                    add(if (mode == RouteMode.DIRECT || target == DnsTarget.DIRECT) "dns-direct" else "dns-remote")
+                }
+                assertEquals(expected, candidates.map { it.getValue("tag").jsonPrimitive.content })
+                assertEquals("true", candidates.last().getValue("finalQuery").jsonPrimitive.content)
             }
         }
     }

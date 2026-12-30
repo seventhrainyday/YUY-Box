@@ -1,0 +1,8 @@
+diff --git a/app/dns/cache_controller.go b/app/dns/cache_controller.go
+--- a/app/dns/cache_controller.go
++++ b/app/dns/cache_controller.go
+@@ -255 +255,3 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
+-	if c.disableCache {
++	// Current subscribers still need the response. Don't retain negative
++	// answers for the parser's default TTL or disturb the other IP family.
++	if c.disableCache || len(rep.IP) == 0 || rep.RCode != dnsmessage.RCodeSuccess {

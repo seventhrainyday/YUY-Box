@@ -1542,9 +1542,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     directDomainRules += "geosite:cn"
                 }
             }
-            // FakeIP 全覆盖模型：fakedns 无 domains 排第一位，覆盖所有未被用户 DNS 规则 / bypassCn 显式
-            // domains 命中的 A/AAAA 查询；dns-remote/dns-direct 通过 domains 精确匹配优先（用户规则与国内域名豁免）。
-            // 注意：Xray DNS 按 server 的 domains 规则匹配，无 domains 的 fakedns 是 FakeIP 开启时的兜底服务器。
+            // 无匹配时，应用 A/AAAA 先用 FakeDNS。内核自身的解析会跳过 FakeDNS，继续到 final。
             if (fakeIpActive) {
                 dnsServers += buildJsonObject { put("address", "fakedns"); put("tag", "dns-fakeip") }
             }
@@ -1599,8 +1597,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
         val dnsObj = buildJsonObject {
             putJsonArray("servers") { dnsServers.forEach { add(it) } }
             put("queryStrategy", queryStrategy)
-            // 匹配上游失败就是失败，不尝试其它服务器；remote 失败不能落到 direct 明文。
-            put("disableFallback", true)
+            // v26.9.30 sortClients 在 disableFallback=true 且未匹配时强取 servers[0]，
+            // 即使 dns-lan 标了 skipFallback。只在未匹配时走候选列表，由 finalQuery 截止。
+            put("disableFallback", false)
             put("disableFallbackIfMatch", true)
             if (!settings.dns.cache) put("disableCache", true)
         }

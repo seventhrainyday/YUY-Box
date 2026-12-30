@@ -61,7 +61,7 @@ jobs:
         include:
           - {name: libbox, script: libbox, version: '1.14.11', source: 'scripts/libbox/**'}
           - {name: libmihomo, script: mihomo, version: '1.19.0', source: 'mihomo-jni/**'}
-          - {name: libxray, script: xray, version: '26.9.30', source: 'xray-jni/**'}
+          - {name: libxray, script: xray, version: '26.9.30', source: 'xray-jni/**', fixtures: 'core-config/src/test/resources/golden/xray/*.json'}
     name: Native build and owner tests (${{ matrix.name }})
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -69,7 +69,7 @@ jobs:
         id: kernel
         with:
           path: app/libs/${{ matrix.name }}.aar
-          key: ${{ matrix.name }}-${{ matrix.version }}-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles(format('scripts/build-{0}.sh', matrix.script), matrix.source) }}
+          key: ${{ matrix.name }}-${{ matrix.version }}-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles(format('scripts/build-{0}.sh', matrix.script), matrix.source, matrix.fixtures || matrix.source) }}
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         if: steps.kernel.outputs.cache-hit != 'true'
         with:
@@ -153,7 +153,7 @@ jobs:
         with:
           fail-on-cache-miss: true
           path: app/libs/libxray.aar
-          key: libxray-26.9.30-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
+          key: libxray-26.9.30-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**', 'core-config/src/test/resources/golden/xray/*.json') }}
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
@@ -275,7 +275,7 @@ jobs:
         with:
           fail-on-cache-miss: true
           path: app/libs/libxray.aar
-          key: libxray-26.9.30-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
+          key: libxray-26.9.30-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**', 'core-config/src/test/resources/golden/xray/*.json') }}
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh

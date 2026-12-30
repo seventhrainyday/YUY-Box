@@ -36,7 +36,7 @@
             }
         ],
         "queryStrategy": "UseIPv4v6",
-        "disableFallback": true,
+        "disableFallback": false,
         "disableFallbackIfMatch": true
     },
     "inbounds": [

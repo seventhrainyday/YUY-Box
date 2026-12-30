@@ -170,6 +170,7 @@ SRC_DIR="$PATCHED_DIR"
   cd "$SRC_DIR"
   sha256sum --check --strict <<'EOF'
 d7e095dc32594f860d01ddbb564a4560150de0a95982fc64f1f293c668c01122  app/dispatcher/default.go
+d2d939d4f4d93678aeb197ab376d84a0449e1f3d6ff9384fd450eb3cf0313635  app/dns/cache_controller.go
 f40f2b767d652117804dc1426eadf0af85af3a16ec8772e458cf9312e4fa740c  common/session/session.go
 f75a647c784144a7e6d62aa7bdca2c72fa742e0a10795f6a076debbf7d4ac67c  proxy/tun/handler.go
 7a4150410943102d9b5884f86653f36d40e08a9a02cde0c26890a5fabdf9a8cb  proxy/tun/stack_gvisor.go
@@ -177,6 +178,7 @@ b4194d5348c550cd8a2d8a5cdb1839633e75f618534e2205476daeac9398ac56  proxy/tun/udp_
 EOF
   git init -q
   git apply --unidiff-zero "$ROOT/xray-jni/android-owner.patch"
+  git apply --unidiff-zero "$ROOT/xray-jni/dns-cache.patch"
   cp "$ROOT/xray-jni/testdata/owner_udp_test.go" proxy/tun/
 )
 
@@ -196,13 +198,14 @@ require github.com/xtls/xray-core v0.0.0-20261227000000-000000000000
 replace github.com/xtls/xray-core => $SRC_DIR
 EOF
 cp "$SRC_DIR/go.sum" "$MODULE_DIR/go.sum"
+cp "$ROOT"/core-config/src/test/resources/golden/xray/{chain-two-hop,fakeip-dns}.json "$MODULE_DIR/testdata/"
 
 # 宿主回归走实际 TUN handler → 路由器 → SOCKS/直连/blackhole，回环端点独立确认指定出口。
 if [ -n "$JDK_HOME_FOR_INCLUDE" ]; then
   (
     cd "$MODULE_DIR"
     CGO_ENABLED=1 CGO_CFLAGS="$CGO_CFLAGS_VALUE" go test -mod=mod -count=1 -ldflags=-checklinkname=0 \
-      -v -run '^TestAndroidOwner' . github.com/xtls/xray-core/proxy/tun
+      -v -run '^TestAndroid(Owner|DNS)' . github.com/xtls/xray-core/proxy/tun
   )
 elif [ "${CI:-}" = true ]; then
   fail "JDK headers required for Xray owner tests in CI"
