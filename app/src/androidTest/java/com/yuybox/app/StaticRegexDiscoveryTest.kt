@@ -27,12 +27,16 @@ class StaticRegexDiscoveryTest {
         val apkPaths = listOf(context.applicationInfo.sourceDir) + context.applicationInfo.splitSourceDirs.orEmpty()
         val names = sortedSetOf<String>()
         apkPaths.forEach { path ->
-            DexFile(path).use { dex ->
+            val dex = DexFile(path)
+            try {
                 val entries = dex.entries()
                 while (entries.hasMoreElements()) {
                     val name = entries.nextElement()
                     if (name.startsWith("com.yuybox.")) names += name
                 }
+            } finally {
+                // DexFile exposes close(), but does not implement java.io.Closeable.
+                dex.close()
             }
         }
         assertTrue("No production classes found in target APK", names.isNotEmpty())
