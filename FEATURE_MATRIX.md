@@ -66,6 +66,8 @@
 | SS SIP003 插件 | ✅ | ✅ | ❌ |
 | Hysteria2 salamander obfs | ✅ | ✅ | ❌ |
 
+TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/AnyTLS、Mihomo 的 Trojan/Hysteria/Hysteria2/TUIC 及 Xray 的 Hysteria2 不支持关闭 TLS；显式关闭会在生成期报错。sing-box/Xray 的 Trojan 可按配置关闭。
+
 ### 3. 路由规则
 
 | 规则 | sing-box | Mihomo | Xray |
@@ -77,8 +79,8 @@
 | INBOUND（入站） | ✅ | 🟡 IN-TYPE/IN-NAME 近似 | ✅ inboundTag |
 | GEOSITE | ✅ 本地 .srs | ✅ 随包离线 geosite.dat（geodata-mode:true），不读 .srs | ✅ 随包离线 geosite.dat，不读 .srs |
 | GEOIP | ✅ 本地 .srs | ✅ 随包离线 geoip.dat（geodata-mode:true），不读 .srs | ✅ 随包离线 geoip.dat，不读 .srs |
-| PACKAGE（Android 包名） | ✅ | 🟡 PROCESS-NAME 近似 | ❌ |
-| UID | ✅ | ✅（Android） | ❌ |
+| PACKAGE（Android 包名） | ✅ | ❌ 当前 Android 宿主未接 owner 查询，生成期报错 | ❌ |
+| UID | ✅ | ❌ 当前 Android 宿主未接 owner 查询，生成期报错 | ❌ |
 | invert 取反 | ✅ | ✅ NOT | ❌ |
 | 本地 `.srs` 规则集 | ✅ | ❌（.mrs/.yaml/.list） | ❌（geosite.dat/geoip.dat） |
 

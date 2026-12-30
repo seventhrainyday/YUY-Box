@@ -10,7 +10,7 @@
 
 - [ ] 记录 `run-meta.md`：设备/Android/APK versionName+versionCode/SHA-256/ABI/commit/tag
 - [ ] `scripts/acceptance/apk-inventory.sh <apk>` 输出保存
-- [ ] 单元测试全量通过并记录总数（`./gradlew :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest`）
+- [ ] 单元测试全量通过并记录总数（`./gradlew :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest`）
 - [ ] 三内核配置解析校验记录（`scripts/validate-kernel-configs.sh --report …`；开发容器已跑通但报告待归档；仅补充证据，不替代真机）
 - [ ] 准备真实测试节点：每个内核至少一个可连通节点；两个落地 IP 不同的节点（链式用）；真实 XHTTP/VLESS Encryption/Reality 服务端；真实 Clash 订阅；可控局域网主机
 
