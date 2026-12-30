@@ -40,7 +40,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -71,6 +70,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.sp
 import com.yuybox.app.ui.components.GlassCapsule
+import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.formatBytes
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -231,6 +231,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         selection = if (id in selection) selection - id else selection + id
     }
 
+    val density = LocalGlass.current.nodeDensity
     val online = ui.profiles.count { it.usable && nodeMeasuredLatency(ui, it.id) != null }
     val preferredIds = if (sortMode == ProfileSort.LATENCY) {
         filtered.filter { it.usable && nodeMeasuredLatency(ui, it.id) != null }.take(3).map { it.id }.toSet()
@@ -364,7 +365,11 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
             ui.testProgress?.let { progress ->
                 InfoBanner(progress.label + " " + progress.done + "/" + progress.total, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp), tone = BannerTone.INFO)
             }
-            LazyColumn(state = listState, modifier = Modifier.weight(1f), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 76.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            LazyColumn(
+                state = listState, modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 76.dp),
+                verticalArrangement = Arrangement.spacedBy(density.listGap),
+            ) {
                 item(key = "subscriptions") {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (ui.subscriptions.isEmpty()) {
@@ -384,7 +389,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     }
                 }
                 item(key = "preferred") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(density.preferredGap)) {
                         if (preferred.isNotEmpty()) {
                             NodeSectionHeading(tr("优选节点", "Preferred nodes"), tr("按延迟排序 ↕", "By latency ↕"), onAction = { filtersOpen = !filtersOpen })
                             preferred.forEach { profile ->
@@ -670,13 +675,14 @@ private fun ProfileCard(
     val liveDelay = liveDelayInfo?.delayMs?.takeIf { it > 0 }
     val delay = measuredNodeLatency(liveDelay, record?.urlMs, record?.tcpMs)
     val initial = remember(profile.name) { explicitNodeFlag(profile.name) }
+    val density = LocalGlass.current.nodeDensity
     Box {
     YuyCard(
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         selected = isActive || inSelection || dragHighlighted,
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = density.horizontalPadding, vertical = density.verticalPadding),
         tone = GlassCardTone.PROFILE,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -684,13 +690,14 @@ private fun ProfileCard(
                 Checkbox(checked = inSelection, onCheckedChange = null, modifier = Modifier.size(36.dp))
                 Spacer(Modifier.width(2.dp))
             }
-            NodeOrb(initial, if (selectionMode) 32 else 42)
-            Spacer(Modifier.width(7.dp))
+            NodeOrb(initial, density.flagSize(selectionMode))
+            Spacer(Modifier.width(density.contentGap))
             Column(Modifier.weight(1f)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
                         nodeDisplayName(profile.name, initial).ifBlank { profile.server.ifBlank { tr("未命名节点", "Unnamed") } },
-                        style = MaterialTheme.typography.titleMedium,
+                        style = if (density == NodeCardDensity.COMPACT) MaterialTheme.typography.titleSmall
+                            else MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -811,10 +818,16 @@ private fun ProfileCard(
         }
     }
         if (isActive && !selectionMode) {
+            val scheme = MaterialTheme.colorScheme
             Box(
-                Modifier.align(Alignment.TopEnd).size(23.dp).background(Brush.linearGradient(listOf(Color(0xFF65EDFF), Color(0xFF009BFF))), CircleShape).border(1.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+                Modifier.align(Alignment.TopEnd).size(23.dp)
+                    .background(Brush.linearGradient(nodeAccentFill(scheme)), CircleShape)
+                    .border(1.dp, Color.White.copy(alpha = .9f), CircleShape),
                 contentAlignment = Alignment.Center,
-            ) { Icon(YuyIcons.Check, contentDescription = tr("已选择", "Selected"), tint = Color.White, modifier = Modifier.size(16.dp)) }
+            ) {
+                Icon(YuyIcons.Check, contentDescription = tr("已选择", "Selected"),
+                    tint = scheme.onPrimary, modifier = Modifier.size(16.dp))
+            }
         }
     }
 

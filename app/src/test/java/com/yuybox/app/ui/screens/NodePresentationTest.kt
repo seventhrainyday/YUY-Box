@@ -1,5 +1,14 @@
 package com.yuybox.app.ui.screens
 
+import androidx.compose.ui.graphics.Color
+import com.yuybox.app.ui.theme.AppearancePalette
+import com.yuybox.app.ui.theme.DEFAULT_GLASS_OPACITY
+import com.yuybox.app.ui.theme.GlassTokens
+import com.yuybox.app.ui.theme.contrastRatio
+import com.yuybox.app.ui.theme.customAccents
+import com.yuybox.app.ui.theme.latencyColor
+import com.yuybox.app.ui.theme.presetColorScheme
+import com.yuybox.app.ui.theme.withAccents
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import com.yuybox.core.model.FieldKeys
@@ -10,6 +19,40 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NodePresentationTest {
+    @Test fun compactPreferenceTightensPreferredAndRegularRowsWithoutShrinkingTheSelectionSlot() {
+        val glass = GlassTokens(DEFAULT_GLASS_OPACITY, dark = false)
+        val normal = glass.nodeDensity
+        val compact = glass.copy(compactNodes = true).nodeDensity
+        assertEquals(NodeCardDensity.COMFORTABLE, normal)
+        assertEquals(NodeCardDensity.COMPACT, compact)
+        assertTrue(compact.listGap < normal.listGap)
+        assertTrue(compact.preferredGap < normal.preferredGap)
+        assertTrue(compact.verticalPadding < normal.verticalPadding)
+        assertTrue(compact.horizontalPadding < normal.horizontalPadding)
+        assertTrue(compact.contentGap < normal.contentGap)
+        assertTrue(compact.flagSize(false) < normal.flagSize(false))
+        assertEquals(normal.flagSize(true), compact.flagSize(true))
+    }
+
+    @Test fun selectionAndMetadataStayReadableOnPhotosWithEveryPresetAndExtremeUserColors() {
+        for (palette in AppearancePalette.entries) for (dark in listOf(false, true)) {
+            for (accent in listOf(null, Color.Black, Color.White, Color.Yellow, Color.Blue)) {
+                val scheme = presetColorScheme(palette, dark).withAccents(palette, dark, accent?.let(::customAccents))
+                val at = "$palette dark=$dark accent=$accent"
+                val fill = nodeAccentFill(scheme)
+                assertEquals(scheme.primary, fill.first())
+                for (color in fill) assertTrue(at, contrastRatio(scheme.onPrimary, color) >= 4.5f)
+                val badges = listOf(Protocols.HYSTERIA2, Protocols.VLESS, Protocols.VMESS).map { nodeProtocolInk(it, dark) } +
+                    listOf(null, 80, 320, 500).map { latencyColor(it, dark) } + scheme.primary
+                for (ink in badges) {
+                    val background = nodeBadgeSurface(ink, scheme)
+                    assertEquals(1f, background.alpha, 0f)
+                    assertTrue("$at ink=$ink", contrastRatio(ink, background) >= 4.5f)
+                }
+            }
+        }
+    }
+
     @Test fun absentOrFailedProbesNeverProduceOnlineLatency() {
         assertNull(measuredNodeLatency(null, null, null))
         assertNull(measuredNodeLatency(-1, 0, -2))
