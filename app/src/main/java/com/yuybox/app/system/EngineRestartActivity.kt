@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.core.config.LogRedactor
 
@@ -13,9 +14,8 @@ import com.yuybox.core.config.LogRedactor
  *
  * 1.0.12 起每次切核都由 ProcessRestart 以 NEW_TASK（不带 CLEAR_TOP|SINGLE_TOP）启动新实例；
  * 万一系统仍复用实例走 onNewIntent，这里也会重置全部状态、重写 ready marker 并重跑流程。
- * 流程：onResume（确认已回到前台后才写 ready marker 并开始）→ 等旧主进程退出 → 等 500ms
- * 内服务 ack（服务收到 ACTION_START 会立即拉 MainActivity）→ 超时或终态立刻拉 MainActivity
- * 兜底 → finish 自己。未 RESUMED 时绝不写 marker，避免旧进程自杀但恢复从未开始。
+ * 前台写 ready marker，等旧主进程退出后派发恢复。服务通常会先 ack 并拉起主页。
+ * 冷启动未及时 ack 时先唤起主进程补发，保留原等待预算及守卫，不把发出请求当作连接成功。
  */
 class EngineRestartActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
@@ -112,6 +112,7 @@ class EngineRestartActivity : Activity() {
         sequenceStarted = false
         oldProcessPhaseDone = false
         uiLaunchRequested = false
+        finishedNormally = false
     }
 
     private fun scheduleStartTtl() {
@@ -252,7 +253,7 @@ class EngineRestartActivity : Activity() {
     private fun startRequestSequence(trigger: String) {
         resetSequence()
         sequenceStarted = true
-        requestReceivedAt = System.currentTimeMillis()
+        requestReceivedAt = SystemClock.elapsedRealtime()
         PersistentLog.append(
             "INFO",
             "[ENGINE] restart trampoline foreground resumed ($trigger); waiting for old process exit " +
@@ -324,7 +325,7 @@ class EngineRestartActivity : Activity() {
             val shouldRestore = request?.enabled == true
             PersistentLog.append(
                 "INFO",
-                "[ENGINE] trampoline old process exited; restore=$shouldRestore target=${request?.targetEngine ?: "active"} elapsedMs=${System.currentTimeMillis() - requestReceivedAt}",
+                "[ENGINE] trampoline old process exited; restore=$shouldRestore target=${request?.targetEngine ?: "active"} elapsedMs=${SystemClock.elapsedRealtime() - requestReceivedAt}",
             )
             if (shouldRestore) {
                 if (!resumed) {
@@ -345,10 +346,7 @@ class EngineRestartActivity : Activity() {
                     RestoreHandoffPolicy.STATUS_REQUESTED,
                     requestToken,
                 )
-                if (prepare == ProcessRestart.RestoreStatusWriteOutcome.SKIPPED_TERMINAL ||
-                    prepare == ProcessRestart.RestoreStatusWriteOutcome.SKIPPED_STALE_GENERATION ||
-                    prepare == ProcessRestart.RestoreStatusWriteOutcome.FAILED
-                ) {
+                if (prepare != ProcessRestart.RestoreStatusWriteOutcome.WRITTEN) {
                     PersistentLog.append(
                         "WARN",
                         "[ENGINE] trampoline restore skipped before ACTION_START: status write=$prepare " +
@@ -361,14 +359,17 @@ class EngineRestartActivity : Activity() {
                     "INFO",
                     "[ENGINE] trampoline starting YuyVpnService ACTION_START target=${request?.targetEngine ?: "active"} (activity resumed)",
                 )
-                val started = ProcessRestart.startRestoreServiceFromTrampoline(this, request?.targetEngine, requestToken)
+                val wait = RestoreAckWait(SystemClock.elapsedRealtime())
+                val started = ProcessRestart.startRestoreServiceFromForeground(
+                    this, request?.targetEngine, requestToken, ForegroundRestoreSource.TRAMPOLINE,
+                )
                 if (!started) {
                     PersistentLog.append(
                         "WARN",
                         "[ENGINE] ACTION_START not delivered; request remains pending for MainActivity/watchdog retry (guard stays)",
                     )
                 }
-                waitRestoreThenLaunch(attempt = 0)
+                waitRestoreThenLaunch(wait)
             } else {
                 PersistentLog.append(
                     "INFO",
@@ -383,31 +384,47 @@ class EngineRestartActivity : Activity() {
         }, OLD_PROCESS_WAIT_INTERVAL_MS)
     }
 
-    private fun waitRestoreThenLaunch(attempt: Int) {
-        handler.postDelayed({
+    private fun waitRestoreThenLaunch(wait: RestoreAckWait) {
+        val scheduled = handler.postDelayed({
             if (uiLaunchRequested) return@postDelayed
-            val status = ProcessRestart.readRestoreStatus(this)
-            if (RestoreHandoffPolicy.shouldWaitForServiceAck(status, attempt, MAX_RESTORE_WAIT_ATTEMPTS)) {
-                waitRestoreThenLaunch(attempt + 1)
+            if (ProcessRestart.hasUserStopMarker(this) || !isCurrentGeneration()) {
+                finish()
                 return@postDelayed
             }
-            // Ack 超时只结束跳板等待并拉起主页，不能写不可变 failed：
-            // startForegroundService 已返回不代表服务未排队；迟到的同轮 starting/started 仍应被接受。
-            val failed = RestoreHandoffPolicy.isFailedStatus(status)
-            val acked = status != null && status != RestoreHandoffPolicy.STATUS_REQUESTED
-            val level = if (acked && !failed) "INFO" else "WARN"
-            val reason = when {
-                status == null -> "timeout-no-status"
-                status == RestoreHandoffPolicy.STATUS_REQUESTED -> "timeout-no-service-ack"
-                failed -> "service-failed"
-                else -> "service-ack"
+            val status = ProcessRestart.readRestoreStatus(this)
+            val now = SystemClock.elapsedRealtime()
+            when (val action = wait.poll(status, now, resumed)) {
+                RestoreAckWait.Action.WAIT -> waitRestoreThenLaunch(wait)
+                RestoreAckWait.Action.OPEN_FOREGROUND -> {
+                    // singleTask 主页可能直接销毁本跳板。正常交接不能被 onDestroy 写成 failed。
+                    PersistentLog.append(
+                        "WARN",
+                        "[ENGINE] trampoline awaiting service ack, requesting foreground retry " +
+                            "elapsedMs=${now - requestReceivedAt}",
+                    )
+                    finishedNormally = ProcessRestart.launchMainActivity(this)
+                    // 启动调用返回也不代表主页已就绪。跳板仍存活时继续等到 ack 或原期限。
+                    waitRestoreThenLaunch(wait)
+                }
+                else -> {
+                    val reason = when (action) {
+                        RestoreAckWait.Action.ACKNOWLEDGED -> "service-ack"
+                        RestoreAckWait.Action.FAILED -> "service-failed"
+                        else -> if (status == null) "timeout-no-status" else "timeout-no-service-ack"
+                    }
+                    PersistentLog.append(
+                        if (action == RestoreAckWait.Action.ACKNOWLEDGED) "INFO" else "WARN",
+                        "[ENGINE] trampoline restore status=${status ?: "none"} reason=$reason " +
+                            "elapsedMs=${now - requestReceivedAt}",
+                    )
+                    launchMainActivity()
+                }
             }
-            PersistentLog.append(
-                level,
-                "[ENGINE] trampoline restore status=${status ?: "none"} reason=$reason attempt=$attempt maxAttempts=$MAX_RESTORE_WAIT_ATTEMPTS elapsedMs=${System.currentTimeMillis() - requestReceivedAt}; launching MainActivity (connection restore is independent of UI)",
-            )
-            launchMainActivity()
         }, RESTORE_WAIT_INTERVAL_MS)
+        if (!scheduled) {
+            PersistentLog.append("ERROR", "[ENGINE] service ack check not queued, requesting foreground retry")
+            launchMainActivity()
+        }
     }
 
     /** YuyBoxApp 在 :restart 进程提前 return 且不初始化日志；这里补初始化，否则跳板日志全部丢失。 */
@@ -425,7 +442,7 @@ class EngineRestartActivity : Activity() {
         uiLaunchRequested = true
         // 正常完成路径：无论 UI 拉起成功与否，后续 finish 都不得被 onDestroy 误判为跳板被杀。
         finishedNormally = true
-        if (!isCurrentGeneration()) {
+        if (ProcessRestart.hasUserStopMarker(this) || !isCurrentGeneration()) {
             val failure = RestoreHandoffPolicy.trampolineGenerationFailureReason(
                 ProcessRestart.readTrampolineGeneration(this),
                 requestToken,
@@ -459,8 +476,6 @@ class EngineRestartActivity : Activity() {
         // 1.0.16 第十四轮：跳板启动段 TTL 与旧进程等待 ready marker 的预算一致（4.05s），
         // 绝不比 ready 预算短，避免冷启动稍慢的正常恢复被跳板提前判超时。
         private const val TRAMPOLINE_START_TTL_MS = RestoreHandoffPolicy.TRAMPOLINE_START_TTL_MS
-        private val MAX_RESTORE_WAIT_ATTEMPTS =
-            (RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS / RESTORE_WAIT_INTERVAL_MS).toInt() - 1
         private const val OLD_PROCESS_WAIT_INTERVAL_MS = 100L
         private const val MAX_OLD_PROCESS_WAIT_ATTEMPTS = 60
         @Volatile

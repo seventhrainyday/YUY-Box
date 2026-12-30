@@ -11,6 +11,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.system.ForegroundRestoreSource
 import com.yuybox.app.system.ProcessRestart
 import com.yuybox.app.system.RestoreHandoffPolicy
 import com.yuybox.app.system.StartupTrace
@@ -39,24 +40,30 @@ class MainActivity : ComponentActivity() {
         setContent { YuyBoxAppUi(viewModel) }
         StartupTrace.markActivity("activity_content")
         StartupTrace.logActivity(BuildConfig.DEBUG)
-        // 切内核重启进程后，如果跳板未独立恢复连接（或恢复失败），在用户已授权 VPN 且设置加载后
-        // 由 UI 触发一次自动恢复。不能以 savedInstanceState==null 为前提：进程重建/任务恢复时
-        // 系统会带 saved state，否则 auto-connect 标记永远不会被消费（1.0.8 真机两次切内核无网根因）。
-        if (ProcessRestart.consumeAutoConnect(applicationContext)) {
-            val restoreStatus = ProcessRestart.readRestoreStatus(applicationContext)
-            if (RestoreHandoffPolicy.shouldSkipUiAutoConnect(restoreStatus)) {
-                // 服务已接管（starting/started）或自动恢复明确失败：不由 UI 重复 startEngine。
-                // requested/无状态（包括跳板 ack 等待超时）仍走主页兜底；失败后保留手动重试入口。
-                PersistentLog.append(
-                    if (RestoreHandoffPolicy.isFailedStatus(restoreStatus)) "WARN" else "INFO",
-                    "[ENGINE] auto-connect after restart skipped: auto-restore status=$restoreStatus (service owns restore or failed; keeping guard VPN/notification, no duplicate startEngine)",
-                )
-            } else {
-                viewModel.autoConnectAfterEngineRestart()
-            }
-        }
         // 仅在首次创建时处理启动 Intent，避免屏幕旋转/配置变更导致深链接（如 toggle）被重复执行。
         if (savedInstanceState == null) handleIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 只消费本应用保存的恢复标记，不读导出 Activity 的外部 Intent。旧进程不能接手新一轮。
+        val app = applicationContext
+        if (ProcessRestart.isRestartInFlight() || !ProcessRestart.consumeAutoConnect(app)) return
+        val status = ProcessRestart.readRestoreStatus(app)
+        if (RestoreHandoffPolicy.shouldSkipUiAutoConnect(status)) {
+            PersistentLog.append(
+                if (RestoreHandoffPolicy.isFailedStatus(status)) "WARN" else "INFO",
+                "[ENGINE] foreground restore skipped, status=$status",
+            )
+            return
+        }
+        val request = RestoreHandoffPolicy.decodeRestoreRequest(ProcessRestart.readRestoreRequestText(app))
+        if (request == null || !ProcessRestart.startRestoreServiceFromForeground(
+                app, request.targetEngine, request.generation, ForegroundRestoreSource.MAIN,
+            )
+        ) {
+            PersistentLog.append("WARN", "[ENGINE] foreground restore not dispatched, guard retained")
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

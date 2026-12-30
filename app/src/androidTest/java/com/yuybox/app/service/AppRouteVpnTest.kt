@@ -1,13 +1,18 @@
 package com.yuybox.app.service
 
+import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
 import android.os.Bundle
 import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.system.ForegroundRestoreSource
+import com.yuybox.app.system.ProcessRestart
+import com.yuybox.app.system.RestoreHandoffPolicy
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
@@ -74,6 +79,34 @@ class AppRouteVpnTest {
         evidence.appendText(decision.replaceFirst(" package=", " case=$scenario package=") + " peer=$peer\n")
     }
 
+    // Enter at the pending handoff left by a missing trampoline delivery. Killing the
+    // instrumented process itself would also kill the runner, so test its timing on JVM.
+    private suspend fun restoreMihomoFromMain(result: ConnectionManager.BuildOutcome.Success) {
+        val token = RestoreHandoffPolicy.newRestoreToken()
+        ConnectionManager.persistActive(app, result)
+        ProcessRestart.beginRestoreRound(app, token)
+        ProcessRestart.markAutoConnect(app, true, result.engine.wire, token)
+        check(ProcessRestart.launchMainActivity(app))
+        await("Mihomo pending restore from MainActivity") {
+            ProcessRestart.readRestoreStatus(app) == RestoreHandoffPolicy.STATUS_STARTED
+        }
+        fun deliveries() = ServiceState.logs.value.map { it.message }.filter { "foreground restore source=" in it }
+        check(deliveries().single().let { "source=MAIN" in it && "accepted=true" in it })
+        check(!ProcessRestart.peekAutoConnect(app))
+        val late = Intent(app, YuyVpnService::class.java)
+            .setAction(YuyVpnService.ACTION_START)
+            .putExtra(ProcessRestart.EXTRA_RESTORE_AFTER_SWITCH, true)
+            .putExtra(ProcessRestart.EXTRA_TARGET_ENGINE, result.engine.wire)
+            .putExtra(ProcessRestart.EXTRA_RESTART_GENERATION, token)
+            .putExtra(ProcessRestart.EXTRA_RESTORE_SOURCE, ForegroundRestoreSource.TRAMPOLINE.name)
+            .putExtra(ProcessRestart.EXTRA_RESTORE_SENT_AT, SystemClock.elapsedRealtime())
+        checkNotNull(ContextCompat.startForegroundService(app, late))
+        await("late trampoline delivery") { deliveries().size >= 2 }
+        check(deliveries().last().let { "source=TRAMPOLINE" in it && "accepted=false" in it })
+        check(ProcessRestart.readRestoreStatus(app) == RestoreHandoffPolicy.STATUS_STARTED)
+        check(ServiceState.logs.value.count { "auto-restore ACTION_START received" in it.message } == 1)
+    }
+
     @Test
     fun routeTwoRealPackagesThroughVpn() = runBlocking {
         val engine = checkNotNull(KernelEngine.fromWire(args.getString("engine")))
@@ -112,7 +145,11 @@ class AppRouteVpnTest {
                 }
                 check(result.engine == engine && result.appRouteUids[selectedApp] == selectedUid)
                 val oldHash = ServiceState.appliedConfigHash.value
-                ConnectionManager.startService(app, result, reload = reload)
+                if (!reload && engine == KernelEngine.MIHOMO) {
+                    restoreMihomoFromMain(result)
+                } else {
+                    ConnectionManager.startService(app, result, reload = reload)
+                }
                 await("$engine $scenario VPN") {
                     ServiceState.status.value == ConnectionStatus.STARTED && ServiceState.engine.value == engine &&
                         ServiceState.appliedConfigHash.value != oldHash

@@ -15,7 +15,10 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import com.yuybox.app.system.ForegroundRestoreGate
+import com.yuybox.app.system.ForegroundRestoreSource
 import com.yuybox.app.system.ProcessRestart
+import com.yuybox.app.system.RestoreHandoffPolicy
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -342,6 +345,7 @@ class YuyVpnService : VpnService(), EngineHost {
      * 用主线程 Handler 而不是 ioScope（onDestroy 会 cancel ioScope），保证悬挂请求也能写终局。
      */
     private val restoreSignalHandler = Handler(Looper.getMainLooper())
+    private val foregroundRestoreGate = ForegroundRestoreGate()
     private var pendingRestoreStartedAtMs: Long = 0L
     private var pendingRestoreTtlToken: Long = 0L
 
@@ -673,20 +677,23 @@ class YuyVpnService : VpnService(), EngineHost {
                     }
                     com.yuybox.app.system.GuardRestorePolicy.StartRequestGateDecision.PROCEED -> Unit
                 }
+                val origin = intent.getStringExtra(ProcessRestart.EXTRA_RESTORE_SOURCE)
+                val foregroundSource = ForegroundRestoreSource.entries.firstOrNull { it.name == origin }
                 if (restore) {
                     // 1.0.16 第十二/十三轮：跳板/看门狗携带的 restartToken 必须与磁盘当前令牌真实匹配，
                     // 且令牌带合法随机部分、未过期（TTL）。
                     // 显式用户发起的手动重试（通知「重试连接」）不带令牌，按新用户请求放行；
-                    // 其余自动恢复（跳板/看门狗）空令牌或旧令牌一律拒绝并写 failed 终局。
+                    // 自动恢复拒绝空令牌、旧令牌或已取消请求，不能覆盖当前轮的状态。
                     if (!userInitiated) {
                         val recordedTrampolineGeneration =
                             com.yuybox.app.system.ProcessRestart.readTrampolineGeneration(applicationContext)
-                        val requestGenerationToken =
-                            com.yuybox.app.system.RestoreHandoffPolicy.decodeRestoreRequest(
-                                com.yuybox.app.system.ProcessRestart.readRestoreRequestText(applicationContext),
-                            )?.generation
+                        val request = RestoreHandoffPolicy.decodeRestoreRequest(
+                            ProcessRestart.readRestoreRequestText(applicationContext),
+                        )
+                        val requestGenerationToken = request?.generation
                         val nowMs = System.currentTimeMillis()
-                        if (!com.yuybox.app.system.RestoreHandoffPolicy.restoreRestartTokenMatches(
+                        if (request?.enabled != true || request.targetEngine != restoreTarget ||
+                            !RestoreHandoffPolicy.restoreRestartTokenMatches(
                                 recordedTrampolineGeneration,
                                 requestGenerationToken,
                                 restoreRestartGeneration,
@@ -705,7 +712,7 @@ class YuyVpnService : VpnService(), EngineHost {
                                 }
                             serviceLog(
                                 ServiceState.LEVEL_WARN,
-                                "auto-restore ACTION_START rejected: restart token mismatch/expired " +
+                                "auto-restore ACTION_START rejected: request disabled or target/token mismatch/expired " +
                                     "reason=$rejectReason " +
                                     "(incoming=${com.yuybox.app.system.RestoreHandoffPolicy.tokenFingerprintForLog(restoreRestartGeneration)}, " +
                                     "recorded=${com.yuybox.app.system.RestoreHandoffPolicy.tokenFingerprintForLog(recordedTrampolineGeneration)}, " +
@@ -713,6 +720,19 @@ class YuyVpnService : VpnService(), EngineHost {
                             )
                             // Rejection belongs to the incoming request, never the active round.
                             return START_NOT_STICKY
+                        }
+                        if (foregroundSource != null) {
+                            val sentAt = intent.getLongExtra(ProcessRestart.EXTRA_RESTORE_SENT_AT, -1L)
+                            val elapsed = if (sentAt >= 0) SystemClock.elapsedRealtime() - sentAt else -1L
+                            val claimed = foregroundRestoreGate.claim(
+                                restoreRestartGeneration.orEmpty(), ProcessRestart.readRestoreStatus(applicationContext),
+                            )
+                            serviceLog(
+                                ServiceState.LEVEL_INFO,
+                                "foreground restore source=$foregroundSource dispatchToServiceMs=$elapsed accepted=$claimed " +
+                                    "token=${RestoreHandoffPolicy.tokenFingerprintForLog(restoreRestartGeneration)}",
+                            )
+                            if (!claimed) return START_NOT_STICKY
                         }
                     }
                     beginPendingRestore(
@@ -738,9 +758,8 @@ class YuyVpnService : VpnService(), EngineHost {
                     )
                 }
                 startForegroundNow()
-                if (restore) {
-                    // 服务收到 ACTION_START 立即 ack：不等跳板轮询/超时，直接把 UI 拉回前台。
-                    // 此时跳板 Activity 正在前台任务中，符合后台启动 Activity 的限制。
+                if (restore && foregroundSource != ForegroundRestoreSource.MAIN) {
+                    // 主页自己补发时已经在前台，不再重复启动 Activity。
                     serviceLog(ServiceState.LEVEL_INFO, "auto-restore ack -> launching MainActivity immediately")
                     com.yuybox.app.system.ProcessRestart.launchMainActivity(this)
                 }
@@ -1802,20 +1821,8 @@ class YuyVpnService : VpnService(), EngineHost {
             is ActiveLoadResult.Unavailable -> handleActiveUnavailable(load.message, restore, requestGeneration)
             is ActiveLoadResult.Ready -> {
                 val target = restoreTarget
-                val pendingForThisCommand = restore && synchronized(restoreSignalLock) {
-                    val pending = pendingRestoreSnapshotLocked()
-                    pending != null && com.yuybox.app.system.RestoreSignalPolicy.matches(
-                        pending,
-                        com.yuybox.app.system.RestoreSignalPolicy.Event(
-                            generation = requestGeneration,
-                            target = target,
-                            restartToken = pending.restartToken,
-                        ),
-                    )
-                }
-                if (pendingForThisCommand &&
-                    !com.yuybox.app.system.RestoreHandoffPolicy.targetMatches(target, load.meta.engine.wire)
-                ) {
+                // 即便等待期间 pending 已过期或被替换，也不能加载与本次命令目标不符的内核。
+                if (restore && !RestoreHandoffPolicy.targetMatches(target, load.meta.engine.wire)) {
                     val msg = "自动恢复目标内核(${target ?: "?"})与 active 配置(${load.meta.engine.wire})不一致，拒绝启动（fail-closed）"
                     serviceLog(ServiceState.LEVEL_ERROR, msg)
                     signalRestoreFailed(

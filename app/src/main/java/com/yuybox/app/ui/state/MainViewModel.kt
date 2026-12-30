@@ -525,7 +525,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (first && !enabled) unlockedInSession = true
                 scheduleWorkersIfNeeded(s)
-                maybeAutoConnectAfterRestart()
             }
         }
     }
@@ -616,27 +615,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ======================= 连接 =======================
     fun isSettingsLoaded(): Boolean = _ui.value.settingsLoaded
-
-    private var autoConnectAfterRestart = false
-
-    /** 切内核重启进程后自动恢复连接（仅当重启前处于连接状态时由 MainActivity 调用）。 */
-    fun autoConnectAfterEngineRestart() {
-        autoConnectAfterRestart = true
-        maybeAutoConnectAfterRestart()
-    }
-
-    private fun maybeAutoConnectAfterRestart() {
-        if (!autoConnectAfterRestart || !_ui.value.settingsLoaded || _ui.value.settingsUnreadable) return
-        autoConnectAfterRestart = false
-        val status = ServiceState.status.value
-        if (status == ConnectionStatus.STARTED || status == ConnectionStatus.STARTING) {
-            // 跳板已直接启动服务并恢复/正在恢复连接：UI 只同步真实状态，不重复 startEngine。
-            PersistentLog.append("INFO", "[ENGINE] auto-connect after restart skipped: service already $status")
-            return
-        }
-        note("已切换内核并重启应用进程，正在恢复连接…")
-        connect()
-    }
 
     fun connect() {
         val alreadyConnected = ServiceState.status.value == ConnectionStatus.STARTED ||

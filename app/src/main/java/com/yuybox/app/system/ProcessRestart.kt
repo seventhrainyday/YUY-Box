@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.yuybox.app.MainActivity
 import com.yuybox.app.logging.PersistentLog
@@ -33,6 +34,8 @@ object ProcessRestart {
     const val EXTRA_RESTART_GENERATION = "com.yuybox.app.extra.RESTART_GENERATION"
     /** 1.0.16 追加审计：显式用户发起的 ACTION_START（UI 连接/通知重试）才清除 user-stop marker。 */
     const val EXTRA_USER_INITIATED = "com.yuybox.app.extra.USER_INITIATED"
+    internal const val EXTRA_RESTORE_SOURCE = "com.yuybox.app.extra.RESTORE_SOURCE"
+    internal const val EXTRA_RESTORE_SENT_AT = "com.yuybox.app.extra.RESTORE_SENT_AT"
     const val PREFS = "process_restart"
     const val KEY_AUTO_CONNECT = "auto_connect_after_restart"
     const val KEY_TARGET_ENGINE = "target_engine"
@@ -45,8 +48,6 @@ object ProcessRestart {
     private const val RESTORE_STATUS_LOCK_FILE = "restore-status.lock"
     /** 同进程内先串行，避免 FileChannel 锁的 OverlappingFileLockException。 */
     private val restoreStatusLock = Any()
-    private const val RESTORE_WAIT_INTERVAL_MS = 100L
-    private const val RESTORE_WAIT_ATTEMPTS = 80
     private const val GUARD_WAIT_INTERVAL_MS = 100L
     private const val GUARD_WAIT_ATTEMPTS = 64
     const val TRAMPOLINE_READY_MARKER = "restart-trampoline-ready"
@@ -771,75 +772,53 @@ object ProcessRestart {
         }
     }
 
-    /**
-     * 跳板（EngineRestartActivity，:restart 进程）确认旧进程退出后调用：
-     * 只在本进程为前台 Activity 的时间窗内启动 YuyVpnService ACTION_START，不依赖 MainActivity 创建。
-     * 恢复参数由跳板从 Intent extras / restore-request 文件解析后显式传入，绝不在此重新读
-     * SharedPreferences（:restart 进程缓存可能停留在上一次切内核的旧值）。
-     */
-    fun startRestoreServiceFromTrampoline(
+    /** 跳板首次派发和主页前台补发共用此入口。所有重试都绑定原始目标和代次。 */
+    internal fun startRestoreServiceFromForeground(
         context: Context,
         targetEngine: String?,
-        generation: String? = null,
+        generation: String?,
+        source: ForegroundRestoreSource,
     ): Boolean {
         val app = context.applicationContext ?: context
         val handler = Handler(Looper.getMainLooper())
         return StartDispatchRetryDriver(schedule = { delayMs, retry ->
             handler.postDelayed({ retry() }, delayMs)
         }).submit(
-            dispatch = {
-                if (hasUserStopMarker(app) ||
-                    !RestoreHandoffPolicy.trampolineGenerationMatches(readTrampolineGeneration(app), generation)
-                ) {
-                    dispatchRestoreServiceFromTrampoline(app, targetEngine, generation)
-                    StartDispatchOutcome.STALE
-                }
-                else if (dispatchRestoreServiceFromTrampoline(app, targetEngine, generation)) StartDispatchOutcome.DISPATCHED
-                else StartDispatchOutcome.FAILED
-            },
+            dispatch = { dispatchForegroundRestore(app, targetEngine, generation, source) },
             onExhausted = {
-                PersistentLog.append("ERROR", "[ENGINE] restore ACTION_START retries exhausted; request remains pending for watchdog/manual retry")
+                PersistentLog.append("ERROR", "[ENGINE] restore ACTION_START retries exhausted source=$source, guard retained")
             },
         ) == StartDispatchOutcome.DISPATCHED
     }
 
-    private fun dispatchRestoreServiceFromTrampoline(
-        context: Context,
+    private fun dispatchForegroundRestore(
+        app: Context,
         targetEngine: String?,
         generation: String?,
-    ): Boolean {
-        val app = context.applicationContext ?: context
-        if (hasUserStopMarker(app)) {
-            // 1.0.16 追加审计：用户停止后跳板不得再发 ACTION_START 复活连接。
-            PersistentLog.append(
-                "WARN",
-                "[ENGINE] auto-restore blocked by user-stop marker; abort restore (no resurrection)",
+        source: ForegroundRestoreSource,
+    ): StartDispatchOutcome {
+        val recorded = readTrampolineGeneration(app)
+        val request = RestoreHandoffPolicy.decodeRestoreRequest(readRestoreRequestText(app))
+        val status = readRestoreStatus(app)
+        val stopped = hasUserStopMarker(app)
+        val now = System.currentTimeMillis()
+        if (!RestoreHandoffPolicy.canDispatchForegroundRestore(
+                request, recorded, generation, targetEngine, status, stopped, now,
             )
-            writeRestoreStatus(app, RestoreHandoffPolicy.failedStatus("user-stop"), generation)
-            return false
-        }
-        // 26：跳板恢复启动前做最后一次 generation 校验，旧请求/被更新重启取代/令牌过期时必须放弃。
-        val generationFailure = RestoreHandoffPolicy.trampolineGenerationFailureReason(
-            readTrampolineGeneration(app),
-            generation,
-        )
-        if (generationFailure != null) {
-            PersistentLog.append(
-                "WARN",
-                "[ENGINE] auto-restore generation check failed: " +
-                    "incoming=${RestoreHandoffPolicy.tokenFingerprintForLog(generation)} " +
-                    "current=${RestoreHandoffPolicy.tokenFingerprintForLog(readTrampolineGeneration(app))}; abort restore",
-            )
-            // 1.0.16 第十三轮：过期/无效令牌写明确 failed 终局，不覆盖已有终局。
-            // 1.0.16 第十四轮：原子读-判-写，旧轮次/终局一律不覆盖。
-            if (RestoreHandoffPolicy.generationOwnedBy(readTrampolineGeneration(app), generation)) {
-                writeFailedTerminalIfNotTerminal(
-                    app,
-                    RestoreHandoffPolicy.failedStatus(generationFailure),
-                    generation,
-                )
+        ) {
+            val reason = when {
+                stopped -> "user-stop"
+                else -> RestoreHandoffPolicy.trampolineGenerationFailureReason(recorded, generation, now)
             }
-            return false
+            if (reason != null && RestoreHandoffPolicy.generationOwnedBy(recorded, generation)) {
+                writeFailedTerminalIfNotTerminal(app, RestoreHandoffPolicy.failedStatus(reason), generation, onlyIfNotAcked = true)
+            }
+            PersistentLog.append(
+                "WARN",
+                "[ENGINE] skipped foreground restore source=$source reason=${reason ?: "request-or-status-changed"} " +
+                    "generation=${RestoreHandoffPolicy.tokenFingerprintForLog(generation)}",
+            )
+            return StartDispatchOutcome.STALE
         }
         val intent = Intent(app, com.yuybox.app.service.YuyVpnService::class.java)
             .setAction(com.yuybox.app.service.YuyVpnService.ACTION_START)
@@ -847,6 +826,8 @@ object ProcessRestart {
             .putExtra(EXTRA_TARGET_ENGINE, targetEngine.orEmpty())
             // 1.0.16 第十一轮追加审计：把本轮跳板 requestToken 一并传给服务，destroy 重派时保留。
             .putExtra(EXTRA_RESTART_GENERATION, generation.orEmpty())
+            .putExtra(EXTRA_RESTORE_SOURCE, source.name)
+            .putExtra(EXTRA_RESTORE_SENT_AT, SystemClock.elapsedRealtime())
         val started = runCatching {
             StartDispatchRetryDriver.serviceStart {
                 androidx.core.content.ContextCompat.startForegroundService(app, intent)
@@ -855,23 +836,20 @@ object ProcessRestart {
         if (started.getOrNull() != StartDispatchOutcome.DISPATCHED) {
             PersistentLog.append(
                 "ERROR",
-                "[ENGINE] auto-restore startForegroundService failed: ${started.exceptionOrNull()?.javaClass?.simpleName}: ${started.exceptionOrNull()?.message}",
+                "[ENGINE] auto-restore startForegroundService failed source=$source " +
+                    "reason=${started.exceptionOrNull()?.javaClass?.simpleName ?: "null-result"}",
             )
-            // 派发失败不代表本轮恢复终局：保留 requested，允许主页/守卫按同 token 重试。
-            return false
-        } else {
-            PersistentLog.append(
-                "INFO",
-                "[ENGINE] auto-restore service ACTION_START requested from trampoline target=${targetEngine?.takeIf { it.isNotBlank() } ?: "active"}",
-            )
-            return true
+            return StartDispatchOutcome.FAILED
         }
+        PersistentLog.append(
+            "INFO",
+            "[ENGINE] auto-restore service ACTION_START requested source=$source " +
+                "generation=${RestoreHandoffPolicy.tokenFingerprintForLog(generation)}",
+        )
+        return StartDispatchOutcome.DISPATCHED
     }
 
-    /**
-     * 把 MainActivity 拉回前台（复用原任务）。跳板与服务共用：服务一收到 ACTION_START 就调用，
-     * 跳板在服务 ack/500ms 超时后调用；失败只记日志，不影响已由服务恢复的连接或守卫阻断。
-     */
+    /** 跳板和服务共用。拉起失败不影响服务恢复或守卫阻断。 */
     fun launchMainActivity(context: Context): Boolean {
         val app = context.applicationContext ?: context
         val intent = Intent(app, MainActivity::class.java).apply {

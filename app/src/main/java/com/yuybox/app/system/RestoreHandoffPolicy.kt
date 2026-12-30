@@ -6,8 +6,8 @@ package com.yuybox.app.system
  * - 目标内核必须与 active meta 一致，否则拒绝启动（fail-closed，不加载错误内核）；
  * - 跨进程恢复参数通过 files/restore-request 文件传递（每次从磁盘读取，不能用跨进程会缓存的
  *   SharedPreferences）；旧进程 abort 时把 enabled 写回 false，跳板必须据此取消自动恢复；
- * - 服务收到 ACTION_START 后立即把 UI 拉回前台；跳板只需短等 ack（总计 500ms，
- *   starting/started/failed 任一状态即停），超时未 ack 也由跳板拉起 UI 兜底。
+ * - 服务收到 ACTION_START 后立即拉起 UI。未及时 ack 时跳板提前拉起主页，
+ *   由前台按同一令牌补发。超时不写失败终局。
  * - 跳板每次切核必须是新 Activity 实例；同一次重启的跳板之间用 generation 令牌区分，
  *   旧实例（系统复用/残留等待）读到新令牌后不得再发 ACTION_START 或拉起 UI。
  */
@@ -63,23 +63,22 @@ object RestoreHandoffPolicy {
     fun shouldWaitMore(status: String?, attempt: Int, maxAttempts: Int): Boolean =
         !isTerminalStatus(status) && attempt < maxAttempts
 
-    /**
-     * 跳板拉起 UI 的实际等待条件：服务尚未确认收到 ACTION_START（无状态或只有 requested）时才继续等；
-     * 一旦服务写出 starting/started/failed 就立刻拉起 UI；超时也拉起 UI（兜底）。
-     */
-    fun shouldWaitForServiceAck(status: String?, attempt: Int, maxAttempts: Int): Boolean =
-        (status == null || status == STATUS_REQUESTED) && attempt < maxAttempts
-
-    /**
-     * 服务已经接管（starting/started）或自动恢复明确失败时，UI 都不能再自动 connect/startEngine：
-     * - starting/started：服务已在恢复，UI 只同步真实状态；
-     * - failed：保持守卫阻断与失败通知，不重复 startEngine；用户手动重试/停止仍可走正常流程。
-     * 只有 requested（服务尚未 ack）或没有恢复记录时，才允许 UI 兜底自动连接。
-     */
+    /** 只有尚未接管的恢复请求允许前台补发。未知状态不能作为自动连接的依据。 */
     fun shouldSkipUiAutoConnect(restoreStatus: String?): Boolean =
-        isFailedStatus(restoreStatus) ||
-            restoreStatus == STATUS_STARTING ||
-            restoreStatus == STATUS_STARTED
+        restoreStatus != null && restoreStatus != STATUS_REQUESTED
+
+    /** 每次实际派发前重新核对磁盘。主界面不能把自动恢复转换成清除 user-stop 的用户连接。 */
+    fun canDispatchForegroundRestore(
+        request: RestoreRequest?,
+        recordedGeneration: String?,
+        generation: String?,
+        target: String?,
+        status: String?,
+        userStopped: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = !userStopped && !shouldSkipUiAutoConnect(status) &&
+        request?.enabled == true && request.targetEngine == target &&
+        restoreRestartTokenMatches(recordedGeneration, request.generation, generation, nowMs)
 
     /**
      * 1.0.16 第十三轮：restore/restart token 增加随机部分与时效（TTL）。

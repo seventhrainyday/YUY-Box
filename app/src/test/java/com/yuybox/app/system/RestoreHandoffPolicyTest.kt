@@ -1,5 +1,6 @@
 package com.yuybox.app.system
 
+import com.yuybox.app.system.RestoreAckWait.Action
 import com.yuybox.core.config.ConfigRedactor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,26 +38,84 @@ class RestoreHandoffPolicyTest {
 
     @Test
     fun trampolineLaunchesUiAsSoonAsServiceAcknowledgesStart() {
-        val maxAttempts = (RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS / 50L).toInt() - 1
-        assertEquals("5s / 50ms 轮询 = 100 次回调（attempt 0..99）", 99, maxAttempts)
-        assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(null, 0, maxAttempts))
-        assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, maxAttempts - 1, maxAttempts))
-        assertFalse(
-            "服务确认收到 ACTION_START（starting）后立即拉起 UI，不再等终态",
-            RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_STARTING, 0, maxAttempts),
-        )
-        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_STARTED, 0, maxAttempts))
-        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.failedStatus("no-tun"), 0, maxAttempts))
-        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(null, maxAttempts, maxAttempts))
-        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, maxAttempts, maxAttempts))
+        val wait = RestoreAckWait(dispatchMs = 100)
+        assertEquals(Action.WAIT, wait.poll(null, 150, true))
+        assertEquals(Action.WAIT, wait.poll(RestoreHandoffPolicy.STATUS_REQUESTED, 200, true))
+        assertEquals(Action.ACKNOWLEDGED, wait.poll(RestoreHandoffPolicy.STATUS_STARTING, 300, true))
+        assertEquals(Action.ACKNOWLEDGED, wait.poll(RestoreHandoffPolicy.STATUS_STARTED, 600, true))
+        assertEquals(Action.FAILED, wait.poll(RestoreHandoffPolicy.failedStatus("no-tun"), 600, true))
+    }
+
+    @Test
+    fun coldProcessGetsOneForegroundLaunchBeforeTheOriginalAckDeadline() {
+        val wait = RestoreAckWait(dispatchMs = 400)
+        val pending = RestoreHandoffPolicy.STATUS_REQUESTED
+        assertEquals(Action.WAIT, wait.poll(pending, 899, true))
+        assertEquals(Action.OPEN_FOREGROUND, wait.poll(pending, 900, true))
+        assertEquals(Action.WAIT, wait.poll(pending, 950, true))
+        assertEquals(Action.WAIT, wait.poll(pending, 5_399, true))
+        assertEquals(Action.TIMED_OUT, wait.poll(pending, 5_400, true))
+        // 晚到的回执仍有效，不能捏造 failed，也不能将唤起主页本身算作 ack。
+        assertEquals(Action.ACKNOWLEDGED, wait.poll(RestoreHandoffPolicy.STATUS_STARTING, 5_526, true))
+    }
+
+    @Test
+    fun foregroundLaunchRequiresResumedTrampolineAndPendingService() {
+        val wait = RestoreAckWait(dispatchMs = 0)
+        assertEquals(Action.WAIT, wait.poll(null, 700, false))
+        assertEquals(Action.OPEN_FOREGROUND, wait.poll(null, 800, true))
+        assertEquals(Action.ACKNOWLEDGED, wait.poll(RestoreHandoffPolicy.STATUS_STARTING, 950, true))
+        val delivered = RestoreAckWait(dispatchMs = 0)
+        assertEquals(Action.ACKNOWLEDGED, delivered.poll(RestoreHandoffPolicy.STATUS_STARTING, 500, true))
+        assertEquals(Action.TIMED_OUT, RestoreAckWait(0).poll(null, 5_500, true))
+    }
+
+    @Test
+    fun foregroundRetryRechecksStopRequestTargetTokenExpiryAndAck() {
+        val token = RestoreHandoffPolicy.newRestoreTokenWithNonce(10_000L, "11223344")
+        val other = RestoreHandoffPolicy.newRestoreTokenWithNonce(10_000L, "aabbccdd")
+        val request = RestoreHandoffPolicy.RestoreRequest(true, "mihomo", token)
+        fun allowed(
+            disk: RestoreHandoffPolicy.RestoreRequest? = request,
+            generation: String? = token,
+            status: String? = RestoreHandoffPolicy.STATUS_REQUESTED,
+            stopped: Boolean = false,
+            now: Long = 11_000L,
+        ) = RestoreHandoffPolicy.canDispatchForegroundRestore(disk, generation, token, "mihomo", status, stopped, now)
+        assertTrue(allowed())
+        assertTrue(allowed(status = null))
+        assertFalse(allowed(disk = null))
+        assertFalse(allowed(disk = request.copy(enabled = false)))
+        assertFalse(allowed(disk = request.copy(targetEngine = "xray")))
+        assertFalse(allowed(disk = request.copy(generation = other)))
+        assertFalse(allowed(generation = other))
+        assertFalse(allowed(generation = null))
+        assertFalse(allowed(now = 70_001L))
+        assertFalse(allowed(stopped = true))
+        for (status in listOf("starting", "started", "failed:error", "corrupt")) {
+            assertFalse(allowed(status = status))
+        }
+    }
+
+    @Test
+    fun onlyFirstForegroundDeliveryOwnsThePendingStartInEachRound() {
+        val gate = ForegroundRestoreGate()
+        assertFalse(gate.claim("", "requested"))
+        assertTrue(gate.claim("round-1", "requested"))
+        assertFalse(gate.claim("round-1", "requested"))
+        assertTrue(gate.claim("round-2", "requested"))
+        assertFalse(gate.claim("round-2", "requested"))
+        assertFalse(ForegroundRestoreGate().claim("round-2", "started"))
+        assertFalse(ForegroundRestoreGate().claim("round-2", "failed:stop"))
+        assertTrue("服务重建后不能误杀待确认请求", ForegroundRestoreGate().claim("round-2", "requested"))
     }
 
     @Test
     fun trampolineAckTimeoutDoesNotMakeRestoreTerminalAndLateAckRemainsValid() {
-        val maxAttempts = (RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS / 50L).toInt() - 1
         assertEquals(5_000L, RestoreHandoffPolicy.SERVICE_ACK_TIMEOUT_MS)
-        assertTrue(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, 0, maxAttempts))
-        assertFalse(RestoreHandoffPolicy.shouldWaitForServiceAck(RestoreHandoffPolicy.STATUS_REQUESTED, maxAttempts, maxAttempts))
+        val wait = RestoreAckWait(0)
+        assertEquals(Action.WAIT, wait.poll(RestoreHandoffPolicy.STATUS_REQUESTED, 50, true))
+        assertEquals(Action.TIMED_OUT, wait.poll(RestoreHandoffPolicy.STATUS_REQUESTED, 5_000, true))
 
         // 超时后跳板只拉起主页；requested 本身仍非终局，迟到的同轮服务 ack 可继续推进。
         assertFalse(RestoreHandoffPolicy.isTerminalStatus(RestoreHandoffPolicy.STATUS_REQUESTED))
