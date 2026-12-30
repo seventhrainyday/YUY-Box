@@ -64,9 +64,9 @@ class AppearanceContrastTest {
         val minimum = GlassTokens(MIN_GLASS_OPACITY, false)
         val outOfRange = GlassTokens(-1, false)
         assertEquals(minimum.card(scheme, false), outOfRange.card(scheme, false))
-        assertEquals(0.84f, minimum.card(scheme, true).alpha, 1f / 255f)
+        assertEquals(0.14f, minimum.card(scheme, true).alpha, 1f / 255f)
         assertEquals(0.82f, minimum.chrome(scheme).alpha, 1f / 255f)
-        assertEquals(1f, GlassTokens(Int.MAX_VALUE, false).card(scheme, false).alpha, 0f)
+        assertEquals(0.79f, GlassTokens(Int.MAX_VALUE, false).card(scheme, false).alpha, 1f / 255f)
     }
 
     private fun aa(where: String, foreground: Color, background: Color, minimum: Float = 4.5f) {

@@ -84,9 +84,7 @@ internal fun FrostedGlass(
     val scheme = MaterialTheme.colorScheme
     val scene = LocalWallpaper.current
     var position by remember { mutableStateOf(Offset.Zero) }
-    val tint = scheme.surfaceContainerHigh
-    val opacity = ((glass.alpha-.45f)/.55f).coerceIn(0f,1f)
-    val fill = tint.copy(alpha=if(glass.dark) .27f+opacity*.55f else .14f+opacity*.65f)
+    val fill = glass.card(scheme, selected)
     val border = if(selected) listOf(Color(0xFF27E6FA),Color(0xFF9CEEFF),Color(0xFF45C9F7))
         else listOf(Color.White.copy(alpha=.85f),Color.White.copy(alpha=.16f),Color(0xFFB4D3FF).copy(alpha=.65f))
     Box(modifier.onGloballyPositioned { position=it.positionInRoot() }

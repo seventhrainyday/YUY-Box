@@ -50,11 +50,10 @@ internal val LocalGlass = staticCompositionLocalOf { GlassTokens(DEFAULT_GLASS_O
 internal data class GlassTokens(val opacity: Int, val dark: Boolean) {
     val alpha = opacity.coerceIn(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY) / 100f
 
+    /** Physical fill used by FrostedGlass and the contrast checks. Selection is a border cue. */
     fun card(scheme: ColorScheme, selected: Boolean, tint: Color? = null): Color {
-        val base = if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh
-        // Keep both light and dark foreground roles stable when tinting the card.
-        val fill = if (selected || tint == null) base else tint.copy(alpha = 0.025f).compositeOver(base)
-        return fill.copy(alpha = if (selected) max(alpha, 0.84f) else alpha)
+        val fraction = ((alpha - .45f) / .55f).coerceIn(0f, 1f)
+        return scheme.surfaceContainerHigh.copy(alpha = if (dark) .27f + fraction * .55f else .14f + fraction * .65f)
     }
 
     fun chrome(scheme: ColorScheme, minimum: Float = 0.82f) = scheme.surface.copy(alpha = max(alpha, minimum))
@@ -91,7 +90,7 @@ private data class PaletteColors(
 
 private val presetColors = mapOf(
     AppearancePalette.LIQUID_GLASS to PaletteColors(
-        Color(0xFF0749AE), Color(0xFF9DDCF4), Color(0xFF99BDF5), Color(0xFFC3D8F5),
+        Color(0xFF002868), Color(0xFF9DDCF4), Color(0xFF99BDF5), Color(0xFFC3D8F5),
         Color(0xFF66E5FF), Color(0xFF253A78), Color(0xFF02081D), Color(0xFF142342),
     ),
     AppearancePalette.PURE_WHITE to PaletteColors(
@@ -128,12 +127,13 @@ internal fun presetColorScheme(palette: AppearancePalette, dark: Boolean): Color
     val background = if (dark) p.darkBackground else p.lightBackground
     val card = if (dark) p.darkCard else p.lightCard
     val content = if (dark) Color(0xFFF0F5FF) else Color(0xFF071C40)
-    val secondary = if (dark) Color(0xFFB7C8E7) else Color(0xFF263F68)
+    val secondary = if (dark) Color(0xFFB7C8E7) else Color(0xFF142C4A)
     val tone2 = if (dark) Color(0xFFAAB3C8) else Color(0xFF3C495D)
     val tone2Background = if (dark) Color(0xFF333D51) else Color(0xFFDFE8F5)
     val softOutline = if (dark) Color(0xFF5B5462) else Color(0xFFB9ACB9)
     return base.copy(
         primary = accent,
+        error = if (dark) base.error else Color(0xFF650C14),
         onPrimary = if (dark) Color(0xFF17101B) else Color.White,
         primaryContainer = selected,
         onPrimaryContainer = content,
@@ -142,7 +142,7 @@ internal fun presetColorScheme(palette: AppearancePalette, dark: Boolean): Color
         onSecondary = if (dark) Color(0xFF17101B) else Color.White,
         secondaryContainer = tone2Background,
         onSecondaryContainer = content,
-        tertiary = if (dark) Color(0xFFC795FF) else Color(0xFF642CAF),
+        tertiary = if (dark) Color(0xFFC795FF) else Color(0xFF40146F),
         tertiaryContainer = if (dark) Color(0xFF4D381E) else Color(0xFFFFE4BB),
         onTertiary = if (dark) Color(0xFF201306) else Color.White,
         onTertiaryContainer = content,
@@ -155,7 +155,7 @@ internal fun presetColorScheme(palette: AppearancePalette, dark: Boolean): Color
         surfaceTint = accent,
         surfaceBright = if (dark) card else Color.White,
         surfaceDim = if (dark) background else card,
-        outline = if (dark) Color(0xFFB7ACBD) else Color(0xFF49404D),
+        outline = if (dark) Color(0xFFB7ACBD) else Color(0xFF142C4A),
         outlineVariant = softOutline,
         surfaceContainerLowest = if (dark) Color(0xFF0A0B11) else Color.White,
         surfaceContainerLow = card.copy(alpha = 0.45f).compositeOver(background),

@@ -186,6 +186,15 @@ jobs:
             appearance-screenshots/
           if-no-files-found: error
 
+      - name: Upload actual screen layout previews
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-screen-previews-${{ github.sha }}-api${{ matrix.api }}
+          path: ui-screen-previews/
+          if-no-files-found: error
+
+
   build:
     # 所有触发（含 fix/* push）都跑单测 + lint；APK 打包/断言/上传与 tag 发布由下方各步的 if 限定，
     # 避免修复分支要等合 main 才暴露测试/lint 问题。build 依赖 redaction 先通过。

@@ -482,7 +482,7 @@ private fun LockScreen(ui: UiState, viewModel: MainViewModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScaffold(
+internal fun MainScaffold(
     ui: UiState,
     viewModel: MainViewModel,
     appearance: AppearanceState,
@@ -644,6 +644,11 @@ private fun MainScaffold(
                                             Icon(YuyIcons.Menu,null)
                                             Spacer(Modifier.width(8.dp))
                                             Text(tr("全部功能与管理","All tools & management"))
+                                        }
+                                    }
+                                    if(ui.settings.appLockEnabled) {
+                                        GlassCapsule(Modifier.fillMaxWidth()) {
+                                            TextButton(onClick=viewModel::lockNow) { Icon(YuyIcons.Lock,null); Text(tr("立即锁定","Lock now")) }
                                         }
                                     }
                                     drawerEntries.chunked(3).forEach { row ->
