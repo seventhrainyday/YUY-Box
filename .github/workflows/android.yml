@@ -105,7 +105,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [26, 34]
+        include:
+          - {api: 26, target: google_apis}
+          # AOSP retains VpnService and the full graphics stack without Play services.
+          - {api: 34, target: default}
     name: instrumented (API${{ matrix.api }})
     steps:
       - name: Checkout
@@ -127,7 +130,7 @@ jobs:
           SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort | tail -1)"
           test -n "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;$NDK_VERSION" "emulator" "system-images;android-${{ matrix.api }};google_apis;x86_64"
+          "$SDKMANAGER" "platform-tools" "platforms;android-24" "platforms;android-37.0" "platforms;android-37.1" "build-tools;37.0.0" "ndk;$NDK_VERSION" "emulator" "system-images;android-${{ matrix.api }};${{ matrix.target }};x86_64"
           echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
@@ -178,14 +181,22 @@ jobs:
           api-level: ${{ matrix.api }}
           arch: x86_64
           profile: pixel_6
-          target: google_apis
+          target: ${{ matrix.target }}
           disable-animations: true
+          pre-emulator-launch-script: bash scripts/prepare-preview-display.sh ${{ matrix.api }} configure
           emulator-options: -no-window -gpu swiftshader_indirect -feature -Vulkan -no-snapshot -noaudio -no-boot-anim
           script: |
             bash scripts/assert-emulator-api.sh ${{ matrix.api }} instrumented-device.txt
-            bash scripts/prepare-preview-display.sh ${{ matrix.api }}
+            bash scripts/prepare-preview-display.sh ${{ matrix.api }} verify
             bash scripts/run-instrumented-evidence.sh ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }}
             bash scripts/app-route/run.sh
+
+      - name: Report host memory pressure on emulator failure
+        if: failure() && steps.emulator.outcome == 'failure'
+        run: |
+          free -m
+          if [[ -r /sys/fs/cgroup/memory.events ]]; then cat /sys/fs/cgroup/memory.events; fi
+          sudo dmesg | grep -Ei 'out of memory: killed process|oom-kill:|qemu-system.*segfault' | tail -10 || true
 
       - name: Export dependency metadata from emulator configuration
         if: always() && inputs.record_dependency_hashes
