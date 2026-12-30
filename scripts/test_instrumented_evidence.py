@@ -28,17 +28,26 @@ set -euo pipefail
 test -f installed-app-with-screenshots
 touch collected
 ''')
+            (root / "scripts/collect-ui-screen-previews.sh").write_text('''#!/usr/bin/env bash
+set -euo pipefail
+test -f installed-app-with-screenshots
+test -f collected
+touch previews-collected
+''')
             result = subprocess.run(["bash", str(runner), "--write-verification-metadata", "sha256"], cwd=root)
             self.assertEqual(0, result.returncode)
             self.assertTrue((root / "collected").exists())
+            self.assertTrue((root / "previews-collected").exists())
             args = (root / "gradle-args.txt").read_text().splitlines()
             self.assertIn("--write-verification-metadata", args)
             self.assertIn("sha256", args)
             self.assertIn(":app:connectedDebugAndroidTest", args)
             (root / "collected").unlink()
+            (root / "previews-collected").unlink()
             result = subprocess.run(["bash", str(runner)], cwd=root, env={**os.environ, "TEST_GRADLE_FAIL": "true"})
             self.assertEqual(7, result.returncode)
             self.assertFalse((root / "collected").exists())
+            self.assertFalse((root / "previews-collected").exists())
 
 
 if __name__ == "__main__":
