@@ -1,6 +1,11 @@
 package com.yuybox.app.ui.theme
 
-import android.os.Build
+import android.graphics.Bitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,14 +16,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.IntOffset
@@ -83,8 +86,27 @@ internal fun DrawScope.paintWallpaper(scene: WallpaperScene) {
     }
 }
 
-/** API31+ blurs a registered sample of the wallpaper, never the text/controls on top.
- * API24–30 keep the same translucent fill, specular gradient and border without blur. */
+/** Render and blur once per scene off the UI thread. Scrolling only changes sample coordinates. */
+internal suspend fun frostedSample(scene: WallpaperScene, density: Float): ImageBitmap? = withContext(Dispatchers.Default) {
+    val sample = wallpaperSampleSize(scene.size)
+    if (sample == IntSize.Zero) return@withContext null
+    val (width, height) = sample
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val image = bitmap.asImageBitmap()
+    CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, androidx.compose.ui.graphics.Canvas(image),
+        Size(width.toFloat(), height.toFloat())) {
+        paintWallpaper(scene.copy(size = sample))
+    }
+    val pixels = IntArray(width * height)
+    bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+    val radius = (18f * density * width / scene.size.width).roundToInt().coerceIn(1, 64)
+    blurWallpaper(pixels, sample, radius)
+    bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+    image
+}
+
+internal val LocalFrostedSample = staticCompositionLocalOf<ImageBitmap?> { null }
+
 @Composable
 internal fun FrostedGlass(
     modifier: Modifier = Modifier,
@@ -102,10 +124,11 @@ internal fun FrostedGlass(
     Box(modifier.onGloballyPositioned { position=it.positionInRoot() }
         .shadow(if(selected) 14.dp else 8.dp, shape, ambientColor=if(selected) Color.Cyan else Color(0xFF243A76), spotColor=if(selected) Color.Cyan else Color(0xFF243A76))
         .clip(shape).border(if(selected) 1.5.dp else .8.dp, Brush.linearGradient(border),shape)) {
-        if(scene != null) {
-            Canvas(Modifier.matchParentSize().then(if(Build.VERSION.SDK_INT>=31) Modifier.blur(18.dp) else Modifier)) {
-                val offset=position-scene.origin
-                translate(-offset.x,-offset.y) { paintWallpaper(scene) }
+        val sample = LocalFrostedSample.current
+        if (scene != null && sample != null) {
+            Canvas(Modifier.matchParentSize()) {
+                val offset = scene.origin - position
+                drawImage(sample, dstOffset = IntOffset(offset.x.roundToInt(), offset.y.roundToInt()), dstSize = scene.size)
             }
         }
         Box(Modifier.matchParentSize().background(fill).background(Brush.linearGradient(listOf(Color.White.copy(alpha=if(glass.dark) .045f else .19f),Color.Transparent,Color.White.copy(alpha=.04f)))))

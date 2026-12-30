@@ -183,8 +183,13 @@ internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composabl
         photo, glass.photoScrim(scheme), dimensions, origin,
         scheme.primary, scheme.tertiary,
     )
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
+    // A new theme or photo must never show a sample of the previous one, even during decoding.
+    val sample = androidx.compose.runtime.key(scene, density) {
+        produceState<ImageBitmap?>(null) { value = frostedSample(scene, density) }.value
+    }
     Box(Modifier.fillMaxSize().onGloballyPositioned { dimensions=it.size; origin=it.positionInRoot() }) {
         Canvas(Modifier.matchParentSize()) { paintWallpaper(scene) }
-        CompositionLocalProvider(LocalWallpaper provides scene) { content(photo != null) }
+        CompositionLocalProvider(LocalWallpaper provides scene, LocalFrostedSample provides sample) { content(photo != null) }
     }
 }
