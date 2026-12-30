@@ -7,6 +7,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Clash API 客户端与解析纯 JVM 测试：用自写的 ServerSocket 假 HTTP 服务（仅 127.0.0.1），
@@ -216,6 +219,46 @@ class ClashApiClientTest {
                 status = t.status
             }
             assertEquals(401, status)
+        }
+    }
+
+    @Test
+    fun cancellingBlockedTrafficStreamIsBoundedAndKeepsSharedClientUsable() {
+        FakeHttpServer().use { api ->
+            api.responder = { request ->
+                if (request.path == "/traffic") FakeHttpResponse(200, "{\"up\":11,\"down\":22}\n", keepOpen = true)
+                else FakeHttpResponse(200, "{\"version\":\"v1.19.0\"}")
+            }
+            val client = ClashApiClient(api.baseUrl, "test-secret")
+            val stream = client.trafficStream()
+            val sampled = CountDownLatch(1)
+            val executor = Executors.newFixedThreadPool(2)
+            try {
+                val reader = executor.submit { runCatching { stream.read { sampled.countDown() } } }
+                assertTrue("live stream must deliver its first sample", sampled.await(5, TimeUnit.SECONDS))
+                assertEquals("v1.19.0", client.version())
+                val close = executor.submit { stream.close() }
+                close.get(4, TimeUnit.SECONDS)
+                reader.get(4, TimeUnit.SECONDS)
+                assertEquals("closing traffic must leave the shared client usable", "v1.19.0", client.version())
+                assertEquals("/traffic", api.requests.first().path)
+                assertEquals("Bearer test-secret", api.requests.first().auth)
+            } finally {
+                client.close()
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun cancelledTrafficStreamCannotOpenLater() {
+        FakeHttpServer().use { api ->
+            ClashApiClient(api.baseUrl, "s").use { client ->
+                val stream = client.trafficStream()
+                stream.close()
+                stream.read { throw AssertionError("cancelled stream delivered a sample") }
+                assertTrue(api.requests.isEmpty())
+            }
         }
     }
 }

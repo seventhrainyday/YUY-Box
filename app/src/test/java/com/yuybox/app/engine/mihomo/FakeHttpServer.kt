@@ -10,6 +10,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 假 HTTP 服务器记录的请求（路径含 query；请求头名统一小写）。 */
 internal data class FakeHttpRequest(
@@ -25,6 +26,7 @@ internal data class FakeHttpResponse(
     val code: Int = 200,
     val body: String = "",
     val headers: Map<String, String> = emptyMap(),
+    val keepOpen: Boolean = false,
 )
 
 /**
@@ -39,6 +41,7 @@ internal class FakeHttpServer(
     private val bindAddress: String = "127.0.0.1",
 ) : Closeable {
     val requests = CopyOnWriteArrayList<FakeHttpRequest>()
+    val activeStreams = AtomicInteger(0)
 
     @Volatile
     var responder: (FakeHttpRequest) -> FakeHttpResponse = { FakeHttpResponse(404, "{}") }
@@ -137,7 +140,7 @@ internal class FakeHttpServer(
         val head = StringBuilder()
         head.append("HTTP/1.1 ").append(response.code).append(' ').append(reason(response.code)).append("\r\n")
         head.append("Content-Type: application/json\r\n")
-        head.append("Content-Length: ").append(bytes.size).append("\r\n")
+        if (!response.keepOpen) head.append("Content-Length: ").append(bytes.size).append("\r\n")
         head.append("Connection: close\r\n")
         for ((key, value) in response.headers) head.append(key).append(": ").append(value).append("\r\n")
         head.append("\r\n")
@@ -145,7 +148,15 @@ internal class FakeHttpServer(
         out.write(head.toString().toByteArray(Charsets.UTF_8))
         out.write(bytes)
         out.flush()
-        socket.close()
+        if (response.keepOpen) {
+            activeStreams.incrementAndGet()
+            try {
+                while (socket.getInputStream().read() >= 0) Unit
+            } finally {
+                activeStreams.decrementAndGet()
+                socket.close()
+            }
+        } else socket.close()
     }
 
     private fun reason(code: Int): String = when (code) {

@@ -68,6 +68,9 @@ class MihomoEngineTest {
         @Volatile
         var api: FakeHttpServer? = null
 
+        @Volatile
+        var keepTrafficOpen = false
+
         override fun start(
             configYaml: String,
             tunFd: Int,
@@ -87,7 +90,10 @@ class MihomoEngineTest {
             return try {
                 val port = controllerAddr.substringAfterLast(':').toInt()
                 val server = FakeHttpServer(port)
-                server.responder = { request -> clashRoute(request) }
+                server.responder = { request ->
+                    val response = clashRoute(request)
+                    if (keepTrafficOpen && request.path == "/traffic") response.copy(keepOpen = true) else response
+                }
                 api = server
                 null
             } catch (t: Throwable) {
@@ -106,6 +112,11 @@ class MihomoEngineTest {
     }
 
     private class FakeHost : EngineHost {
+        @Volatile
+        var interactive = true
+
+        override fun isInteractive(): Boolean = interactive
+
         val tunRequests = CopyOnWriteArrayList<TunRequest>()
         val closeTunCalls = AtomicInteger(0)
         private val nextFd = AtomicInteger(10)
@@ -262,6 +273,72 @@ class MihomoEngineTest {
     private val localMixedConfig = "mode: rule\nrules:\n  - MATCH,p_exit\nmixed-port: 2080\n"
 
     private val lanShareConfig = localMixedConfig + "allow-lan: true\nbind-address: \"*\"\n"
+
+    @Test
+    fun screenOffUnsubscribesTrafficAndWakeResubscribesWithoutRestartingKernel() = runBlocking {
+        val bridge = FakeBridge().apply { keepTrafficOpen = true }
+        val host = FakeHost().apply { interactive = false }
+        val engine = MihomoEngine(
+            bridge = bridge, connectionsPollMs = 60_000, proxiesPollMs = 60_000, trafficPowerCheckMs = 20,
+        )
+        val workingDir = Files.createTempDirectory("mihomo-traffic-power").toFile().absolutePath
+        suspend fun await(condition: () -> Boolean) = withTimeout(5_000) {
+            while (!condition()) delay(10)
+        }
+        try {
+            engine.start(sampleSession(workingDir), host)
+            val api = bridge.api!!
+            await { api.requests.any { it.path == "/connections" } && api.requests.any { it.path.startsWith("/logs") } }
+            delay(80)
+            assertFalse("starting asleep must not subscribe to native one-second traffic", api.requests.any { it.path == "/traffic" })
+            host.interactive = true
+            await { api.activeStreams.get() == 1 }
+            host.interactive = false
+            await { api.activeStreams.get() == 0 }
+            val trafficRequests = api.requests.count { it.path == "/traffic" }
+            delay(100)
+            assertEquals(trafficRequests, api.requests.count { it.path == "/traffic" })
+            engine.selectOutbound("g_sel", "p_exit")
+            assertTrue("shared API survives traffic cancellation", api.requests.any { it.method == "PUT" })
+            assertEquals(1, bridge.startCalls.size)
+            assertEquals(0, bridge.stopCalls.get())
+            assertEquals(1, host.tunRequests.size)
+            assertEquals(0, host.closeTunCalls.get())
+
+            // A reload starts a fresh telemetry driver, including when the device remains asleep.
+            engine.reload(sampleSession(workingDir, config = "mode: rule\nrules:\n  - MATCH,p_exit\n# reload\n"))
+            val reloadedApi = bridge.api!!
+            await { reloadedApi.requests.any { it.path == "/connections" } }
+            delay(80)
+            assertFalse(reloadedApi.requests.any { it.path == "/traffic" })
+            host.interactive = true
+            await { reloadedApi.activeStreams.get() == 1 }
+            withTimeout(5_000) { engine.stop() }
+            await { reloadedApi.activeStreams.get() == 0 }
+            val stoppedCount = reloadedApi.requests.size
+            host.interactive = false
+            delay(80)
+            host.interactive = true
+            delay(80)
+            assertEquals("stop must cancel the power monitor and prevent stream resurrection", stoppedCount, reloadedApi.requests.size)
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
+    fun snapshotRatesUseMonotonicDeltasAndResetWithoutSpikes() {
+        val rate = MihomoSnapshotTrafficRate()
+        assertEquals(0L to 0L, rate.sample(100, 200, 1_000_000_000))
+        assertEquals(10L to 20L, rate.sample(200, 400, 11_000_000_000))
+        assertEquals(0L to 0L, rate.sample(1, 2, 21_000_000_000))
+        assertEquals(1L to 2L, rate.sample(11, 22, 31_000_000_000))
+        assertEquals(0L to 0L, rate.sample(21, 42, 31_000_000_000))
+        assertEquals(0L to 0L, rate.sample(31, 62, 30_000_000_000))
+        assertEquals(0L to 0L, rate.sample(-1, 62, 40_000_000_000))
+        assertEquals(0L to 0L, rate.sample(100, 200, 50_000_000_000))
+        assertEquals(0L to 0L, MihomoSnapshotTrafficRate().sample(1_000_000, 2_000_000, 60_000_000_000))
+    }
 
     @Test
     fun startWiresTunRandomControllerAndTelemetry() = runBlocking {

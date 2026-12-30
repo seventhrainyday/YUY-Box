@@ -19,6 +19,7 @@ import java.net.URLEncoder
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Clash API 返回非 2xx 时抛出；[body] 截断后仅用于日志/诊断，不含 secret。 */
 internal class ClashApiException(val status: Int, val body: String) :
@@ -87,6 +88,13 @@ internal class ClashApiClient(
             conn.outputStream.use { it.write(bytes) }
         }
         openConnections.add(conn)
+        // close() can race between the initial check and registration. Never leave a late
+        // subscription outside close()'s connection snapshot.
+        if (closed) {
+            openConnections.remove(conn)
+            runCatching { conn.disconnect() }
+            error("ClashApiClient 已关闭")
+        }
         return conn
     }
 
@@ -106,24 +114,58 @@ internal class ClashApiClient(
 
     /** 阻塞读取换行分隔的 JSON 流（/logs、/traffic），直到 EOF 或 [close]。 */
     fun stream(path: String, onLine: (String) -> Unit) {
-        val conn = open("GET", path, readTimeoutOverride = 0)
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val text = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                throw ClashApiException(code, text)
-            }
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    if (line.isNotBlank()) onLine(line)
+        Stream(path).use { it.read(onLine) }
+    }
+
+    /** A separately cancellable subscription; closing it never closes logs or the shared API client. */
+    inner class Stream internal constructor(
+        private val path: String,
+        private val timeoutMs: Int = 0,
+    ) : AutoCloseable {
+        private val cancelled = AtomicBoolean(false)
+        private val started = AtomicBoolean(false)
+        private val connectionLock = Any()
+        private var connection: HttpURLConnection? = null
+
+        fun read(onLine: (String) -> Unit) {
+            check(started.compareAndSet(false, true)) { "Clash API stream already consumed" }
+            if (cancelled.get()) return
+            val conn = open("GET", path, readTimeoutOverride = timeoutMs)
+            try {
+                synchronized(connectionLock) {
+                    if (!cancelled.get()) connection = conn
                 }
+                if (cancelled.get()) return
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    val text = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    throw ClashApiException(code, text)
+                }
+                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                    while (!cancelled.get() && !closed) {
+                        val line = reader.readLine() ?: break
+                        if (!cancelled.get() && !closed && line.isNotBlank()) onLine(line)
+                    }
+                }
+            } finally {
+                synchronized(connectionLock) { connection = null }
+                openConnections.remove(conn)
+                runCatching { conn.disconnect() }
             }
-        } finally {
-            openConnections.remove(conn)
-            runCatching { conn.disconnect() }
+        }
+
+        override fun close() {
+            cancelled.set(true)
+            val conn = synchronized(connectionLock) { connection }
+            if (conn != null) runCatching { conn.disconnect() }
         }
     }
+
+    /**
+     * v1.19.0 hub/route/server.go: traffic() fixes its ticker at one second; no interval query exists.
+     * The finite read timeout bounds close() even when disconnect waits for a blocked reader.
+     */
+    fun trafficStream(): Stream = Stream("/traffic", timeoutMs = TRAFFIC_READ_TIMEOUT_MS)
 
     fun version(): String? = ClashApiParser.parseVersion(request("GET", "/version"))
 
@@ -164,7 +206,7 @@ internal class ClashApiClient(
     }
 
     fun traffic(onLine: (String) -> Unit) {
-        stream("/traffic", onLine)
+        trafficStream().use { it.read(onLine) }
     }
 
     override fun close() {
@@ -175,6 +217,7 @@ internal class ClashApiClient(
     }
 
     companion object {
+        internal const val TRAFFIC_READ_TIMEOUT_MS = 2_500
         internal fun encodePathSegment(value: String): String =
             URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
 

@@ -23,11 +23,13 @@ import com.yuybox.app.service.HealthProbeErrorCode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -63,6 +65,8 @@ class MihomoEngine internal constructor(
     private val proxiesPollMs: Long = 2000L,
     /** reload 后本地入站监听后验（/proc 优先，读不到时回退 loopback connect）。测试可注入。 */
     private val listenVerifier: LocalListenVerifier = LocalListenVerifier(),
+    private val trafficPowerCheckMs: Long = 5_000L,
+    private val monotonicNanos: () -> Long = System::nanoTime,
 ) : Engine {
     override val id: KernelEngine = KernelEngine.MIHOMO
 
@@ -109,6 +113,9 @@ class MihomoEngine internal constructor(
 
     @Volatile
     private var lastDownloadBps: Long = 0L
+
+    @Volatile
+    private var trafficStreamActive = false
 
     @Volatile
     private var lastUploadTotal: Long = 0L
@@ -506,6 +513,7 @@ class MihomoEngine internal constructor(
         outboundCumulative.clear()
         lastUploadBps = 0L
         lastDownloadBps = 0L
+        trafficStreamActive = false
         lastUploadTotal = 0L
         lastDownloadTotal = 0L
         lastMemory = 0L
@@ -530,27 +538,50 @@ class MihomoEngine internal constructor(
         }
     }
 
-    private suspend fun trafficLoop(api: ClashApiClient) {
+    private suspend fun trafficLoop(api: ClashApiClient) = coroutineScope {
         while (currentCoroutineContext().isActive && !stopping) {
-            try {
-                api.traffic { line ->
-                    val sample = ClashApiParser.parseTrafficLine(line) ?: return@traffic
-                    lastUploadBps = sample.up
-                    lastDownloadBps = sample.down
-                    // 有流量：立即把 connections/proxies 轮询从退避恢复到基础间隔，并唤醒正在等待的轮询协程。
-                    if (sample.up > 0L || sample.down > 0L) {
-                        connectionsPollPolicy.onActivity()
-                        proxiesPollPolicy.onActivity()
-                        connectionsPollWakeup.trySend(Unit)
-                        proxiesPollWakeup.trySend(Unit)
-                    }
-                    emitTraffic()
-                }
-            } catch (t: Throwable) {
-                if (stopping || !currentCoroutineContext().isActive) return
-                warnTelemetry(t)
+            if (host?.isInteractive() != true) {
+                // Native v1.19.0 always pushes /traffic every second. Unsubscribe while asleep;
+                // the existing ten-second /connections snapshots provide totals and average rates.
+                delay(trafficPowerCheckMs)
+                continue
             }
-            if (stopping) return
+            val stream = api.trafficStream()
+            val reader = launch {
+                try {
+                    stream.read { line ->
+                        val sample = ClashApiParser.parseTrafficLine(line) ?: return@read
+                        trafficStreamActive = true
+                        lastUploadBps = sample.up
+                        lastDownloadBps = sample.down
+                        if (sample.up > 0L || sample.down > 0L) {
+                            connectionsPollPolicy.onActivity()
+                            proxiesPollPolicy.onActivity()
+                            connectionsPollWakeup.trySend(Unit)
+                            proxiesPollWakeup.trySend(Unit)
+                        }
+                        emitTraffic()
+                    }
+                } catch (t: Throwable) {
+                    if (!stopping && currentCoroutineContext().isActive && host?.isInteractive() == true) warnTelemetry(t)
+                }
+            }
+            try {
+                while (reader.isActive && !stopping && host?.isInteractive() == true) {
+                    withTimeoutOrNull(trafficPowerCheckMs) { reader.join() }
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    stream.close()
+                    reader.cancelAndJoin()
+                }
+                trafficStreamActive = false
+                // Do not retain a one-second pre-sleep speed. The next snapshot supplies an average;
+                // on wake that average remains until the first fresh native traffic sample arrives.
+                lastUploadBps = 0L
+                lastDownloadBps = 0L
+            }
+            if (stopping) return@coroutineScope
             delay(RECONNECT_DELAY_MS)
         }
     }
@@ -589,6 +620,7 @@ class MihomoEngine internal constructor(
     }
 
     private suspend fun connectionsLoop(api: ClashApiClient) {
+        val averageRate = MihomoSnapshotTrafficRate()
         while (currentCoroutineContext().isActive && !stopping) {
             var nextDelayMs = connectionsPollPolicy.currentIntervalMs
             // 1.0.15 #1-B：取数前捕获代次快照。本批 /connections 累计值只属于该代次；
@@ -609,6 +641,11 @@ class MihomoEngine internal constructor(
                 lastDownloadTotal = snapshot.downloadTotal
                 lastMemory = snapshot.memory
                 lastConnectionCount = snapshot.connections.size
+                val average = averageRate.sample(snapshot.uploadTotal, snapshot.downloadTotal, monotonicNanos())
+                if (!trafficStreamActive || host?.isInteractive() != true) {
+                    lastUploadBps = average.first
+                    lastDownloadBps = average.second
+                }
                 emit(EngineEvent.Connections(reset = true, upsert = snapshot.connections))
                 val changedTags = LinkedHashSet<String>()
                 val activeIds = HashSet<String>()
@@ -859,5 +896,23 @@ class MihomoEngine internal constructor(
         private const val API_READY_TIMEOUT_MS = 8000L
         private const val RECONNECT_DELAY_MS = 1000L
         private const val TELEMETRY_WARN_INTERVAL_MS = 30_000L
+    }
+}
+
+/** Per-session /connections average, using a monotonic clock rather than wall-clock timestamps. */
+internal class MihomoSnapshotTrafficRate {
+    private var previous: Triple<Long, Long, Long>? = null
+
+    fun sample(upload: Long, download: Long, nowNanos: Long): Pair<Long, Long> {
+        val old = previous
+        previous = Triple(upload, download, nowNanos)
+        if (old == null || nowNanos <= old.third || upload < old.first || download < old.second ||
+            upload < 0L || download < 0L || old.first < 0L || old.second < 0L
+        ) return 0L to 0L
+        val elapsed = nowNanos - old.third
+        if (elapsed <= 0L) return 0L to 0L
+        fun rate(delta: Long): Long = (delta.toDouble() * 1_000_000_000.0 / elapsed)
+            .coerceAtMost(Long.MAX_VALUE.toDouble()).toLong()
+        return rate(upload - old.first) to rate(download - old.second)
     }
 }
