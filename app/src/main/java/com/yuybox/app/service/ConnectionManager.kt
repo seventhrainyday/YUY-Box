@@ -27,9 +27,7 @@ import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.ServiceMode
-import com.yuybox.core.model.RuleSetKind
 import com.yuybox.core.model.RuleSets
-import com.yuybox.core.model.RuleType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -139,24 +137,8 @@ object ConnectionManager {
 
     private fun activeDir(app: YuyBoxApp): File = File(app.filesDir, YuyVpnService.ACTIVE_DIR).apply { mkdirs() }
 
-    fun neededRuleSetTags(settings: AppSettings, rules: List<RouteRule>): Set<String> {
-        val tags = LinkedHashSet<String>()
-        if (settings.bypassCn) {
-            tags += "geosite-cn"
-            tags += "geoip-cn"
-        }
-        for (rule in rules) {
-            if (!rule.enabled) continue
-            val kind = when (rule.type) {
-                RuleType.GEOSITE -> RuleSetKind.GEOSITE
-                RuleType.GEOIP -> RuleSetKind.GEOIP
-                else -> null
-            } ?: continue
-            val name = rule.value.trim()
-            RuleSets.definition(kind, name)?.let { tags += it.tag }
-        }
-        return tags
-    }
+    fun neededRuleSetTags(settings: AppSettings, rules: List<RouteRule>): Set<String> =
+        RuleSets.requiredTags(settings, rules)
 
     /**
      * 按 [EngineSelection] 选择内核并生成配置、校验。ensureRuleSets=true 时先尝试补齐缺失规则集。

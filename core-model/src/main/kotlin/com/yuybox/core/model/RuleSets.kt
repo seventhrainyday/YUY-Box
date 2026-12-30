@@ -30,8 +30,38 @@ object RuleSets {
         if (!isValidName(name)) return null
         val prefix = kind.wire
         val fileName = "$prefix-$name.srs"
-        val url = (if (kind == RuleSetKind.GEOSITE) GEOSITE_BASE else GEOIP_BASE) + fileName
+        val url = when {
+            // The SagerNet tree has no geosite-gfw.srs. An explicit tag must never turn into
+            // the broader geolocation-!cn rule. Cache and validation stay the same.
+            kind == RuleSetKind.GEOSITE && name == "gfw" ->
+                "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/gfw.srs"
+            kind == RuleSetKind.GEOSITE -> GEOSITE_BASE + fileName
+            else -> GEOIP_BASE + fileName
+        }
         return RuleSetDefinition(tag = "$prefix-$name", kind = kind, name = name, fileName = fileName, url = url)
+    }
+
+    /** Keep prefetch aligned with the individual route and DNS values used by the generator. */
+    fun requiredTags(settings: AppSettings, rules: List<RouteRule>): Set<String> = buildSet {
+        if (settings.bypassCn) {
+            add("geosite-cn")
+            add("geoip-cn")
+        }
+        fun collect(type: RuleType, raw: String) {
+            val kind = when (type) {
+                RuleType.GEOSITE -> RuleSetKind.GEOSITE
+                RuleType.GEOIP -> RuleSetKind.GEOIP
+                else -> return
+            }
+            for (name in RuleValues.split(type, raw)) {
+                // Invalid names are rejected by preflight and must never become download URLs.
+                definition(kind, name)?.let { add(it.tag) }
+            }
+        }
+        for (rule in rules) if (rule.enabled) collect(rule.type, rule.value)
+        for (rule in settings.dns.rules) {
+            if (rule.enabled && rule.type == DnsRuleType.GEOSITE) collect(RuleType.GEOSITE, rule.value)
+        }
     }
 
     /** 界面上常用规则集的快捷选项。 */
