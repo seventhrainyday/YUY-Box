@@ -248,6 +248,8 @@ data class UiState(
     val restorePreview: RestorePreviewState? = null,
     val backupBusy: Boolean = false,
     val ruleSetsBusy: Boolean = false,
+    val hasRuleUndo: Boolean = false,
+    val ruleBatchSaving: Boolean = false,
     /** GeoIP/GeoSite 数据状态（设置页显示数据日期；不触发网络）。 */
     val geodataStatus: GeoDataStatus = GeoDataStatus(GeoDataState.MISSING, detail = "尚未读取"),
     val geodataBusy: Boolean = false,
@@ -407,6 +409,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             repository.rules.collect { list -> _ui.update { it.copy(rules = list) } }
+        }
+        viewModelScope.launch {
+            repository.ruleUndoAvailable.collect { available -> _ui.update { it.copy(hasRuleUndo = available) } }
         }
         viewModelScope.launch {
             repository.subscriptions.collect { list -> _ui.update { it.copy(subscriptions = list) } }
@@ -1366,6 +1371,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             geoDataAvailable = state.geodataStatus.state == GeoDataState.READY,
         )
         return RulePreflightResult(engine, messages)
+    }
+
+    internal suspend fun routingAssets(): RoutingAssets = withContext(Dispatchers.IO) {
+        val geo = try {
+            com.yuybox.app.system.availableGeoTags(app.filesDir)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptySet()
+        }
+        RoutingAssets(geo, app.ruleSetUpdater.cachedTags())
+    }
+
+    internal suspend fun undoRoutingPreview(): RoutingBatch = withContext(Dispatchers.IO) {
+        val ui = _ui.value
+        check(!ui.locked)
+        val rules = checkNotNull(repository.ruleUndoSnapshot())
+        RoutingBatch.undo(ui, rules)
+    }
+
+    internal fun confirmRoutingBatch(batch: RoutingBatch, onResult: (String?) -> Unit) {
+        if (_ui.value.ruleBatchSaving) return
+        _ui.update { it.copy(ruleBatchSaving = true) }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { batch.apply(app) { _ui.value } }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val detail = if (e is IllegalStateException) e.message else null
+                onResult(LogRedactor.redact(detail ?: "规则或资源读取失败，请检查本地存储和 Geo 数据"))
+                return@launch
+            } finally {
+                _ui.update { it.copy(ruleBatchSaving = false) }
+            }
+            clearRuleSkips(RuleSkipState.Reason.RULE_CHANGED)
+            note(if (batch.restore) "已恢复应用模板前的规则" else "分流规则已保存，可在规则页撤销")
+            reloadIfConnected()
+            onResult(null)
+        }
     }
 
     fun saveRule(rule: RouteRule) {

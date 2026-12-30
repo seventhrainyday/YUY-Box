@@ -80,6 +80,7 @@ import com.yuybox.app.ui.state.InstalledApp
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.RulePreflightResult
 import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.config.CapabilityStatus
 import com.yuybox.core.config.ConfigRequest
@@ -140,7 +141,7 @@ private fun ruleCompatBadge(type: RuleType): String =
     "S${compatMark(type, KernelEngine.SING_BOX)} M${compatMark(type, KernelEngine.MIHOMO)} X${compatMark(type, KernelEngine.XRAY)}"
 
 @Composable
-private fun outboundLabel(ref: String, ui: UiState): String = when {
+internal fun outboundLabel(ref: String, ui: UiState): String = when {
     ref == OutboundRefs.PROXY -> tr("PROXY · 当前节点", "PROXY · Active")
     ref == OutboundRefs.DIRECT -> tr("DIRECT · 直连", "DIRECT")
     ref == OutboundRefs.BLOCK -> tr("BLOCK · 拒绝", "BLOCK")
@@ -176,9 +177,9 @@ private fun RuleDestination(ref: String, ui: UiState) {
         direct -> Triple(YuyIcons.Direct, Color(0xFF20C7A2).copy(alpha = .25f), scheme.onSurface)
         ref == OutboundRefs.BLOCK -> Triple(YuyIcons.Close, scheme.errorContainer, scheme.onErrorContainer)
         ref == OutboundRefs.DNS -> Triple(YuyIcons.Dns, scheme.secondaryContainer, scheme.onSecondaryContainer)
-        else -> Triple(YuyIcons.Globe, Color(0xFF145CC6), Color.White)
+        else -> Triple(YuyIcons.Globe, scheme.primary, scheme.onPrimary)
     }
-    Row(Modifier.background(background, RoundedCornerShape(7.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+    Row(Modifier.background(background, RoundedCornerShape(LocalGlass.current.radius(7.dp))).padding(horizontal = 6.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Icon(icon, if (failed) tr("出站不可用", "Unavailable outbound") else null, Modifier.size(13.dp), tint = ink)
         Text(outboundLabel(ref, ui), color = ink, style = MaterialTheme.typography.labelSmall,
@@ -188,6 +189,7 @@ private fun RuleDestination(ref: String, ui: UiState) {
 
 @Composable
 fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+    var templateDialog by remember { mutableStateOf<Boolean?>(null) }
     var addRuleOpen by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<RouteRule?>(null) }
     var pendingDeleteRule by remember { mutableStateOf<RouteRule?>(null) }
@@ -267,13 +269,13 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                 val counts = remember(sortedRules) { filters.associate { (key, _) -> key to filterRoutingRules(sortedRules, key).size } }
                 val scheme = MaterialTheme.colorScheme
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    GlassCapsule(Modifier.weight(1f), shape = RoundedCornerShape(16.dp)) {
+                    GlassCapsule(Modifier.weight(1f), shape = RoundedCornerShape(LocalGlass.current.radius(16.dp))) {
                         Row(Modifier.padding(3.dp)) {
                             filters.take(3).forEach { (key, label) ->
                                 val selected = ruleFilter == key
                                 Surface(
                                     modifier = Modifier.weight(1f).selectable(selected) { ruleFilter = key },
-                                    shape = RoundedCornerShape(13.dp),
+                                    shape = RoundedCornerShape(LocalGlass.current.radius(13.dp)),
                                     color = if (selected) scheme.surfaceContainerHighest.copy(alpha = .90f) else Color.Transparent,
                                 ) {
                                     Text(
@@ -302,6 +304,21 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
                                 )
                             }
                         }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { templateDialog = false }, enabled = !ui.ruleBatchSaving) {
+                        Icon(YuyIcons.Article, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr("分流分类与模板", "Categories & templates"))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (ui.hasRuleUndo) {
+                        TextButton(onClick = { templateDialog = true }, enabled = !ui.ruleBatchSaving) {
+                            Text(tr("撤销模板", "Undo"))
+                        }
+                    } else if (ui.ruleBatchSaving) {
+                        Text(tr("正在保存…", "Saving…"), style = MaterialTheme.typography.labelSmall)
                     }
                 }
                 filters.drop(3).firstOrNull { it.first == ruleFilter }?.let { (_, label) ->
@@ -574,6 +591,9 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
         }
     }
 
+    templateDialog?.let { undo ->
+        RoutingTemplateDialog(ui, viewModel, undo, onDismiss = { templateDialog = null })
+    }
     if (showHelp) {
         AlertDialog(onDismissRequest = { showHelp = false }, title = { Text(tr("规则兼容性说明", "Rule compatibility")) }, text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -664,9 +684,9 @@ internal fun filterRoutingRules(rules: List<RouteRule>, filter: String): List<Ro
 
 @Composable
 private fun routingSwitchColors() = SwitchDefaults.colors(
-    checkedThumbColor = Color.White,
-    checkedTrackColor = Color(0xFF16D4DF),
-    checkedBorderColor = Color(0xFF73F4FF),
+    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+    checkedTrackColor = MaterialTheme.colorScheme.primary,
+    checkedBorderColor = LocalGlass.current.outline(MaterialTheme.colorScheme, selected = true),
     uncheckedThumbColor = Color.White,
     uncheckedTrackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .18f),
     uncheckedBorderColor = Color.Transparent,
@@ -682,7 +702,7 @@ private fun RoutingSettingRow(
     trailing: @Composable () -> Unit,
 ) {
     Row(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(36.dp).background(Brush.linearGradient(listOf(tint.copy(alpha = .40f), tint)), RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) { Icon(icon, null, tint = Color.White, modifier = Modifier.size(22.dp)) }
+        Box(Modifier.size(36.dp).background(Brush.linearGradient(listOf(tint.copy(alpha = .40f), tint)), RoundedCornerShape(LocalGlass.current.radius(13.dp))), contentAlignment = Alignment.Center) { Icon(icon, null, tint = Color.White, modifier = Modifier.size(22.dp)) }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium)
@@ -721,7 +741,7 @@ private fun RuleCard(
                 if (app != null) {
                     AppIcon(app.packageName, firstApp?.primary ?: app.packageName, size = 40.dp)
                 } else {
-                    Box(Modifier.size(40.dp).background(Brush.linearGradient(listOf(scheme.primary.copy(alpha = .65f), scheme.primary)), RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) { Icon(if (appRule) YuyIcons.List else YuyIcons.Tune, null, tint = scheme.onPrimary, modifier = Modifier.size(28.dp)) }
+                    Box(Modifier.size(40.dp).background(Brush.linearGradient(listOf(scheme.primary.copy(alpha = .65f), scheme.primary)), RoundedCornerShape(LocalGlass.current.radius(13.dp))), contentAlignment = Alignment.Center) { Icon(if (appRule) YuyIcons.List else YuyIcons.Tune, null, tint = scheme.onPrimary, modifier = Modifier.size(28.dp)) }
                 }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
