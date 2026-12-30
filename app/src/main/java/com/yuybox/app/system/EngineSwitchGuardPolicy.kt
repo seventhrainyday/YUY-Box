@@ -12,6 +12,10 @@ object EngineSwitchGuardPolicy {
     enum class GuardTimeoutAction { NOTHING, NOTIFY_KEEP_BLOCKING }
     enum class GuardWatchdogAction { NOTHING, RETRY_KEEP_BLOCKING, GIVE_UP_NOTIFY_KEEP_BLOCKING }
 
+    /** 代理模式不会建立替代 TUN；守卫探测/释放失败时禁止继续重启。 */
+    fun prepareProxyRestart(guardPresent: () -> Boolean, stopGuard: () -> Boolean): Boolean =
+        runCatching { !guardPresent() || stopGuard() }.getOrDefault(false)
+
     fun evaluateGuardWait(ready: Boolean): GuardWaitOutcome =
         if (ready) GuardWaitOutcome.PROCEED else GuardWaitOutcome.ABORT_KEEP_OLD
 

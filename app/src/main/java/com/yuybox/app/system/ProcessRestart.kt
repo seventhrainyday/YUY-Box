@@ -411,14 +411,18 @@ object ProcessRestart {
             "[ENGINE] process restart requested for engine switch (wasConnected=$wasConnected, vpnMode=$vpnMode); old process will exit",
         )
         PersistentLog.flush()
-        if (!vpnMode && GuardVpnService.isBlocking(app)) {
-            // 1.0.16 追加审计：代理模式切核没有系统 TUN 会替换守卫，必须先释放，
-            // 否则新代理内核无法联网且守卫黑洞永久残留。
-            PersistentLog.append(
-                "WARN",
-                "[ENGINE] proxy-only engine switch: releasing leftover guard VPN before process restart",
+        if (!vpnMode && !EngineSwitchGuardPolicy.prepareProxyRestart(
+                guardPresent = { GuardVpnService.isBlocking(app) || GuardVpnService.isGuardProcessAlive(app) },
+                stopGuard = {
+                    // 代理模式没有新 TUN 替换守卫；存活但尚未建立的守卫也必须停止并确认。
+                    PersistentLog.append("WARN", "[ENGINE] proxy-only engine switch: releasing leftover guard VPN before process restart")
+                    GuardVpnService.stopForProxyModeSwitch(app)
+                },
             )
-            runCatching { GuardVpnService.stopForProxyModeSwitch(app) }
+        ) {
+            abortRestart(app, "代理模式切内核前未确认守卫 VPN 已停止，已取消重启；请重试或手动停止代理",
+                guardActive = true, onFailure = onFailure, roundGeneration = roundGeneration)
+            return
         }
         if (!wasConnected || !vpnMode) {
             markAutoConnect(app, wasConnected, targetEngine, roundGeneration)

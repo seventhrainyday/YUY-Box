@@ -8,6 +8,20 @@ import org.junit.Test
 
 class EngineSwitchGuardPolicyTest {
     @Test
+    fun proxyRestartRequiresConfirmedGuardReleaseAndFailsClosedOnProbeOrStopErrors() {
+        var stops = 0
+        assertTrue(EngineSwitchGuardPolicy.prepareProxyRestart({ false }, { stops++; false }))
+        assertEquals(0, stops)
+        assertFalse(EngineSwitchGuardPolicy.prepareProxyRestart({ true }, { stops++; false }))
+        assertEquals(1, stops)
+        assertTrue(EngineSwitchGuardPolicy.prepareProxyRestart({ true }, { stops++; true }))
+        assertEquals(2, stops)
+        assertFalse(EngineSwitchGuardPolicy.prepareProxyRestart({ error("probe unavailable") }, { stops++; true }))
+        assertEquals(2, stops)
+        assertFalse(EngineSwitchGuardPolicy.prepareProxyRestart({ true }, { error("guard stop failed") }))
+    }
+
+    @Test
     fun guardTimeoutAbortsAndKeepsOldConnection() {
         assertEquals(EngineSwitchGuardPolicy.GuardWaitOutcome.ABORT_KEEP_OLD, EngineSwitchGuardPolicy.evaluateGuardWait(ready = false))
         assertEquals(EngineSwitchGuardPolicy.GuardWaitOutcome.PROCEED, EngineSwitchGuardPolicy.evaluateGuardWait(ready = true))
