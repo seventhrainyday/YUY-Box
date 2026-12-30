@@ -106,9 +106,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {api: 26, target: google_apis}
-          # AOSP retains VpnService and the full graphics stack without Play services.
-          - {api: 34, target: default}
+          - {api: 26, target: google_apis, gpu: 'swiftshader_indirect -feature -Vulkan'}
+          # API 34 lost the emulator process during both screen capture and the
+          # foreground VPN restore on SwiftShader. Keep the full AOSP graphics
+          # stack but use the independent Mesa software backend on this image.
+          - {api: 34, target: default, gpu: lavapipe}
     name: instrumented (API${{ matrix.api }})
     steps:
       - name: Checkout
@@ -164,7 +166,7 @@ jobs:
       - name: Prepare local.properties
         run: echo "sdk.dir=${ANDROID_HOME}" > local.properties
 
-      # Let the compiler and its heap exit before the emulator and SwiftShader start.
+      # Let the compiler and its heap exit before starting the emulator.
       - name: Prebuild debug and test APKs before booting the AVD
         run: ./gradlew --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:assembleDebug :app:assembleDebugAndroidTest
 
@@ -184,7 +186,7 @@ jobs:
           target: ${{ matrix.target }}
           disable-animations: true
           pre-emulator-launch-script: bash scripts/prepare-preview-display.sh ${{ matrix.api }} configure
-          emulator-options: -no-window -gpu swiftshader_indirect -feature -Vulkan -no-snapshot -noaudio -no-boot-anim
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim
           script: |
             bash scripts/assert-emulator-api.sh ${{ matrix.api }} instrumented-device.txt
             bash scripts/prepare-preview-display.sh ${{ matrix.api }} verify

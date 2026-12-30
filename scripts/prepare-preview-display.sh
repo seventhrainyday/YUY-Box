@@ -20,6 +20,8 @@ case ${2:?Expected configure or verify} in
         [[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
         [[ "$(adb shell wm size | tr -d '\r')" == 'Physical size: 720x1600' ]]
         [[ "$(adb shell wm density | tr -d '\r')" == 'Physical density: 280' ]]
+        # Print only the active GLES renderer line, never the full list of surfaces.
+        adb shell dumpsys SurfaceFlinger | tr -d '\r' | awk '/^[[:space:]]*GLES:/ && !seen++ {print}'
         echo 'Verified native 720x1600 display at 280 dpi'
         ;;
     *) exit 1 ;;

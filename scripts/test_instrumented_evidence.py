@@ -21,6 +21,7 @@ case "$*" in
   'shell getprop ro.kernel.qemu') echo "$EMULATOR" ;;
   'shell wm size') echo 'Physical size: 720x1600' ;;
   'shell wm density') echo "Physical density: $DPI" ;;
+  'shell dumpsys SurfaceFlinger') printf '%s\n' 'Display layers' 'GLES: Mesa software' 'Window details' ;;
   *) exit 3 ;;
 esac
 """)
@@ -29,7 +30,8 @@ esac
             def run(api, phase, emulator="1", dpi="280", ci="true"):
                 env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GITHUB_ACTIONS=ci,
                            ANDROID_AVD_HOME=str(root), EMULATOR=emulator, DPI=dpi)
-                return subprocess.run(["bash", str(script), api, phase], env=env, capture_output=True).returncode
+                run.result = subprocess.run(["bash", str(script), api, phase], env=env, capture_output=True)
+                return run.result.returncode
 
             self.assertEqual(0, run("26", "configure"))
             self.assertNotEqual(0, run("34", "configure", ci="false"))
@@ -42,6 +44,8 @@ esac
             self.assertNotEqual(0, run("34", "verify", emulator="0"))
             self.assertNotEqual(0, run("34", "verify", dpi="420"))
             self.assertEqual(0, run("34", "verify"))
+            self.assertIn(b"GLES: Mesa software", run.result.stdout)
+            self.assertNotIn(b"Window details", run.result.stdout)
 
     def test_capture_runs_before_retained_app_is_removed_and_only_after_tests_pass(self):
         runner = Path(__file__).with_name("run-instrumented-evidence.sh").resolve()
