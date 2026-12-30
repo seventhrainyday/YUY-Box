@@ -77,6 +77,7 @@ import com.yuybox.core.model.DetourSource
 import com.yuybox.core.model.DnsRule
 import com.yuybox.core.model.DnsRuleType
 import com.yuybox.core.model.DnsSettings
+import com.yuybox.core.model.GeoDataMode
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KERNEL_VERSION
@@ -143,7 +144,7 @@ data class ImportReport(
 data class TestProgress(val label: String, val done: Int, val total: Int)
 
 /** 单条规则保存前预检结果（引擎 + EngineValidator 的 error/warning 混合列表）。 */
-data class RulePreflightResult(val engine: KernelEngine, val messages: List<ConfigMessage>)
+data class RulePreflightResult(val engine: KernelEngine, val messages: List<ConfigMessage>, val includeGfw: Boolean = false)
 
 data class ConfigPreviewState(
     val loading: Boolean = false,
@@ -275,7 +276,7 @@ internal suspend fun MutableStateFlow<UiState>.runGeoUpdate(
 ): GeoDataUpdateResult? {
     while (true) {
         val current = value
-        if (current.geodataBusy) return null
+        if (current.geodataBusy || current.ruleSetsBusy) return null
         if (compareAndSet(current, current.copy(geodataBusy = true, geodataUpdateError = null, geodataFailure = null))) break
     }
     var status: GeoDataStatus? = null
@@ -1406,6 +1407,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ),
         )
         val host = AppRouteHost.read(app, listOf(rule), settings, excludeSelf = engine != KernelEngine.SING_BOX)
+        val assets = rulePreflightAssets(engine, rule,
+            hasSrs = { app.ruleSetUpdater.readCached(it) != null },
+            datTags = { availableGeoTags(app.filesDir) },
+        )
         val messages = EngineCapabilities.rulePreflight(
             platform = host.platform,
             packageUidMap = host.packageUids,
@@ -1414,10 +1419,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             profiles = state.profiles,
             groups = state.groups,
             settings = settings,
-            availableRuleSets = app.ruleSetUpdater.cachedTags(),
-            geoDataAvailable = state.geodataStatus.state == GeoDataState.READY,
-        )
-        return RulePreflightResult(engine, messages)
+            availableRuleSets = assets.cachedSrs,
+            geoDataAvailable = assets.missingDat.isEmpty(),
+        ).map { message ->
+            if (message.code != "ERROR_GEODATA_MISSING") message else message.copy(
+                message = "以下 Geo 规则集缺失或未通过校验：" + assets.missingDat.take(8).joinToString(),
+                hint = "请更新 Geo 数据，再重新保存规则",
+            )
+        }
+        return RulePreflightResult(engine, messages, assets.includeGfw)
     }
 
     internal suspend fun routingAssets(): RoutingAssets = withContext(Dispatchers.IO) {
@@ -2002,9 +2012,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ======================= 规则集 =======================
+    private fun beginRuleSetUpdate(): Boolean {
+        while (true) {
+            val current = _ui.value
+            if (current.ruleSetsBusy || current.geodataBusy || current.ruleBatchSaving) return false
+            if (_ui.compareAndSet(current, current.copy(ruleSetsBusy = true))) return true
+        }
+    }
+
+    /** The editor owns cancellation. Never save the draft or reload a live tunnel on download. */
+    internal suspend fun downloadDraftSrs(rule: RouteRule): DraftSrsResult {
+        if (!beginRuleSetUpdate()) return DraftSrsResult.BUSY
+        try {
+            val initial = _ui.value
+            val mode = initial.settings.geoDataMode
+            val session = ServiceState.geoProxyRoute()
+            fun current(): Boolean {
+                val now = _ui.value
+                return !now.locked && now.settingsLoaded && !now.settingsUnreadable && now.settings == initial.settings &&
+                    (mode == GeoDataMode.DIRECT || session === ServiceState.geoProxyRoute())
+            }
+            return withContext(Dispatchers.IO) {
+                if (!current() || settingsRepository.current().geoDataMode != mode) return@withContext DraftSrsResult.STALE
+                fetchDraftSrs(rule, mode, ::current,
+                    verified = { app.ruleSetUpdater.readCached(it) != null },
+                    ensure = app.ruleSetUpdater::ensureAvailable,
+                )
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return DraftSrsResult.FAILED
+        } finally {
+            _ui.update { it.copy(ruleSetsBusy = false) }
+        }
+    }
+
     fun refreshRuleSets() {
         viewModelScope.launch {
-            _ui.update { it.copy(ruleSetsBusy = true) }
+            if (!beginRuleSetUpdate()) return@launch
             try {
                 val settings = settingsRepository.current()
                 val rules = repository.snapshotRules()

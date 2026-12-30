@@ -81,6 +81,7 @@ import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.components.rememberReorderState
 import com.yuybox.app.ui.components.reorderHandle
 import com.yuybox.app.ui.state.AppRuleLogic
+import com.yuybox.app.ui.state.DraftSrsResult
 import com.yuybox.app.ui.state.InstalledApp
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.RouteFix
@@ -680,7 +681,8 @@ fun RoutingScreen(
             appsLoadFailed = appsLoadFailed,
             onRetryApps = { appsLoadAttempt += 1 },
             onPreflight = { rule -> viewModel.preflightRule(rule) },
-            onDownloadGeoData = { viewModel.updateGeoData() },
+            onDownloadGeoData = { includeGfw -> viewModel.updateGeoData(includeGfw = includeGfw) },
+            onDownloadSrs = viewModel::downloadDraftSrs,
             geodataBusy = ui.geodataBusy,
             onDismiss = {
                 addRuleOpen = false
@@ -880,7 +882,8 @@ private fun RuleEditorDialog(
     appsLoadFailed: Boolean,
     onRetryApps: () -> Unit,
     onPreflight: (RouteRule) -> RulePreflightResult,
-    onDownloadGeoData: () -> Unit,
+    onDownloadGeoData: (Boolean) -> Unit,
+    onDownloadSrs: suspend (RouteRule) -> DraftSrsResult,
     geodataBusy: Boolean,
     onDismiss: () -> Unit,
     onSave: (RouteRule) -> Unit,
@@ -1150,11 +1153,24 @@ private fun RuleEditorDialog(
     preflight?.let { result ->
         val preflightErrors = EngineCapabilities.errorsOf(result.messages)
         val geodataMissing = result.messages.any { it.code == "ERROR_GEODATA_MISSING" || it.code == "GEODATA_MISSING" }
+        val srsMissing = result.engine == KernelEngine.SING_BOX && preflightErrors.any { it.code == "ERROR_RULESET_MISSING" }
+        var downloading by remember(result) { mutableStateOf(false) }
+        var srsResult by remember(result) { mutableStateOf<DraftSrsResult?>(null) }
+        if (downloading) {
+            LaunchedEffect(result, ui.locked) {
+                val rule = pendingSave
+                srsResult = if (ui.locked || rule == null) DraftSrsResult.STALE else onDownloadSrs(rule)
+                downloading = false
+            }
+        }
+        val ready = srsResult == DraftSrsResult.READY
         AlertDialog(
             onDismissRequest = { preflight = null },
             title = {
                 Text(
-                    if (preflightErrors.isNotEmpty()) {
+                    if (ready) {
+                        tr("规则集已就绪", "Rule sets ready")
+                    } else if (preflightErrors.isNotEmpty()) {
                         tr("预检未通过，不能保存", "Preflight failed — cannot save")
                     } else {
                         tr("兼容性提示", "Compatibility warning")
@@ -1170,6 +1186,7 @@ private fun RuleEditorDialog(
                     )
                     Spacer(Modifier.height(6.dp))
                     result.messages.forEach { message ->
+                        if (ready && message.code == "ERROR_RULESET_MISSING") return@forEach
                         val isError = EngineCapabilities.isError(message)
                         Text(
                             text = (if (isError) "❌ " else "⚠ ") + message.message +
@@ -1179,16 +1196,44 @@ private fun RuleEditorDialog(
                         )
                         Spacer(Modifier.height(4.dp))
                     }
+                    if (srsMissing && !ready) {
+                        OutlinedButton(
+                            onClick = {
+                                srsResult = null
+                                downloading = true
+                            },
+                            enabled = !downloading && !ui.ruleSetsBusy && !geodataBusy && !ui.ruleBatchSaving &&
+                                ui.settingsLoaded && !ui.locked && !ui.settingsUnreadable,
+                            modifier = Modifier.fillMaxWidth().testTag("rule-draft-download-srs"),
+                        ) {
+                            val mode = geoModeName(ui.settings.geoDataMode)
+                            Text(if (downloading) tr("正在下载并校验…", "Downloading and verifying…") else
+                                tr("下载本条规则所需 SRS · $mode", "Download SRS for this rule · $mode"))
+                        }
+                    }
+                    srsResult?.let { status ->
+                        Text(when (status) {
+                            DraftSrsResult.READY -> tr("校验通过，尚未保存。请返回再点保存。", "Verified. Return to the editor and tap Save to apply.")
+                            DraftSrsResult.BUSY -> tr("正在更新其他规则数据，请稍后重试。", "Another update is running. Retry later.")
+                            DraftSrsResult.STALE -> tr("设置或连接状态已变化，请重新预检。", "Settings or connection changed. Check the rule again.")
+                            DraftSrsResult.FAILED -> tr("下载或校验失败，请检查规则集名称和更新通道后重试。", "Download or verification failed. Check the name and update route, then retry.")
+                        }, color = if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+                    }
                     if (geodataMissing) {
                         Spacer(Modifier.height(4.dp))
                         OutlinedButton(
-                            onClick = { onDownloadGeoData() },
-                            enabled = !geodataBusy,
+                            onClick = {
+                                preflight = null
+                                onDownloadGeoData(result.includeGfw)
+                            },
+                            enabled = !geodataBusy && !ui.ruleSetsBusy && ui.settingsLoaded && !ui.locked && !ui.settingsUnreadable,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
                                 if (geodataBusy) {
                                     tr("正在下载 GeoIP/GeoSite 数据…", "Downloading GeoIP/GeoSite data…")
+                                } else if (result.includeGfw) {
+                                    tr("更新 GeoIP/GeoSite + GFW", "Update GeoIP/GeoSite + GFW")
                                 } else {
                                     tr("一键下载 GeoIP/GeoSite 数据", "One-tap download GeoIP/GeoSite data")
                                 },

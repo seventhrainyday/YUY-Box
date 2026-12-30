@@ -48,22 +48,28 @@ object RuleSets {
     /** Include restored and manually entered route and DNS references in GeoSite updates. */
     fun requiresGfw(settings: AppSettings, rules: List<RouteRule>): Boolean = requiredTags(settings, rules).any(::isGfwTag)
 
+    private fun MutableSet<String>.collect(type: RuleType, raw: String) {
+        val kind = when (type) {
+            RuleType.GEOSITE -> RuleSetKind.GEOSITE
+            RuleType.GEOIP -> RuleSetKind.GEOIP
+            else -> return
+        }
+        for (name in RuleValues.split(type, raw)) {
+            // Invalid names are rejected by preflight and must never become download URLs.
+            definition(kind, name)?.let { add(it.tag) }
+        }
+    }
+
+    /** A single editor draft must not inherit unrelated DNS, bypass or saved route tags. */
+    fun requiredTags(rule: RouteRule): Set<String> = buildSet {
+        if (rule.enabled) collect(rule.type, rule.value)
+    }
+
     /** Keep prefetch aligned with the individual route and DNS values used by the generator. */
     fun requiredTags(settings: AppSettings, rules: List<RouteRule>): Set<String> = buildSet {
         if (settings.bypassCn) {
             add("geosite-cn")
             add("geoip-cn")
-        }
-        fun collect(type: RuleType, raw: String) {
-            val kind = when (type) {
-                RuleType.GEOSITE -> RuleSetKind.GEOSITE
-                RuleType.GEOIP -> RuleSetKind.GEOIP
-                else -> return
-            }
-            for (name in RuleValues.split(type, raw)) {
-                // Invalid names are rejected by preflight and must never become download URLs.
-                definition(kind, name)?.let { add(it.tag) }
-            }
         }
         for (rule in rules) if (rule.enabled) collect(rule.type, rule.value)
         for (rule in settings.dns.rules) {
