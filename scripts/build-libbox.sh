@@ -99,7 +99,8 @@ git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/routes.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/fakeip.patch"
 cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" route/
 cp "$ROOT/scripts/libbox/fakeip_cache_test.go" dns/transport/fakeip/
-CGO_ENABLED=0 go test -count=1 -v -run '^TestYuy(AppRoute|FakeIP)' ./route ./dns/transport/fakeip
+cp "$ROOT/scripts/libbox/route_probe_test.go" daemon/
+CGO_ENABLED=0 go test -count=1 -v -run '^TestYuy(AppRoute|FakeIP|RouteProbe)' ./route ./dns/transport/fakeip ./daemon
 
 # --- gomobile bind（三 ABI） ---
 mkdir -p "$(dirname "$OUT_AAR")"
