@@ -33,6 +33,8 @@ sealed interface SubscriptionUpdateResult {
 interface SubscriptionUpdateStore {
     suspend fun snapshotSubscriptions(): List<Subscription>
     suspend fun updateSubscription(subscription: Subscription)
+    /** Must replay a prior committed Room outbox before accepting a fresh response, including 304. */
+    suspend fun replayPendingLocalSync(subscriptionId: String) {}
 
     /** 生产实现必须把版本检查、节点替换、元数据写入放在同一个事务。默认用于串行内存测试。 */
     suspend fun commitRefresh(
@@ -253,6 +255,30 @@ class SubscriptionManager(
     }
 
     private suspend fun updateLocked(subscriptionId: String): SubscriptionUpdateResult {
+        try {
+            repository.replayPendingLocalSync(subscriptionId)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            val message = "已写入节点的本地同步仍未完成，已保留待恢复记录；请恢复存储后重试"
+            logger("WARN", "[SUB] pending committed synchronization failed: ${failure.javaClass.simpleName}")
+            try {
+                val pendingSubscription = repository.snapshotSubscriptions().firstOrNull { it.id == subscriptionId }
+                if (pendingSubscription != null) {
+                    val warningCommitted = repository.commitRefresh(pendingSubscription, null, System.currentTimeMillis()) {
+                        pendingSubscription.copy(lastError = message)
+                    }
+                    if (warningCommitted && SubscriptionUpdateNotificationPolicy.shouldNotify(settingsProvider())) {
+                        warningNotifier(subscriptionId, pendingSubscription.name, message, pendingSubscription.lastPath ?: UpdatePath.DIRECT)
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (warningFailure: Exception) {
+                logger("WARN", "[SUB] pending synchronization warning delivery failed: ${warningFailure.javaClass.simpleName}")
+            }
+            return SubscriptionUpdateResult.Failed(message)
+        }
         val sub = repository.snapshotSubscriptions().firstOrNull { it.id == subscriptionId }
             ?: return SubscriptionUpdateResult.Failed("订阅不存在")
         if (!sub.enabled) return SubscriptionUpdateResult.Failed("订阅已禁用")

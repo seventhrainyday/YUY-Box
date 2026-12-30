@@ -20,3 +20,19 @@ internal object SubscriptionPostCommit {
         }
     }
 }
+
+/** Durable idempotent effects leave the outbox available after failure or cancellation. */
+internal object SubscriptionLocalSyncReplay {
+    suspend fun run(
+        pending: com.yuybox.core.model.SubscriptionLocalSync,
+        migrateSelection: suspend (String, String?) -> Unit,
+        migrateTraffic: (com.yuybox.core.model.SubscriptionLocalSync) -> Unit,
+        publishReports: (com.yuybox.core.model.SubscriptionLocalSync) -> Unit,
+        acknowledge: suspend () -> Unit,
+    ) {
+        pending.selectedBefore?.let { migrateSelection(it, pending.selectedAfter) }
+        migrateTraffic(pending)
+        publishReports(pending)
+        acknowledge()
+    }
+}

@@ -198,6 +198,18 @@ object ConnectionManager {
         /** 用户选择「跳过不支持的规则（本次）」时排除的规则 id（不落库）；null=沿用进程内会话跳过集。 */
         skippedRuleIds: Set<String>? = null,
     ): BuildOutcome = withContext(Dispatchers.IO) {
+        try {
+            app.repository.snapshotSubscriptions().filter { it.pendingLocalSync != null }.forEach {
+                app.repository.replayPendingLocalSync(it.id)
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            return@withContext BuildOutcome.Failure(listOf(ConfigMessage(
+                "SUBSCRIPTION_LOCAL_SYNC_PENDING", "subscriptions",
+                "订阅节点已写入，但本地选中项或流量同步尚未恢复；请恢复存储后重试连接",
+            )))
+        }
         val effectiveSkippedRuleIds = skippedRuleIds ?: sessionSkippedRuleIds
         val settings = try {
             app.settingsRepository.currentState().requireConnectionSettings()

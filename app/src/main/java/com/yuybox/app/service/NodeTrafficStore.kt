@@ -8,6 +8,17 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import java.io.File
+import java.io.FileOutputStream
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
+
+@Serializable
+private data class NodeTrafficSnapshot(
+    val formatVersion: Int,
+    val records: Map<String, NodeTrafficRecord>,
+    val completedSubscriptionSyncs: Map<String, String> = emptyMap(),
+)
 
 @Serializable
 data class NodeTrafficRecord(
@@ -58,6 +69,8 @@ internal fun migrateNodeTrafficRecords(
  * [remapProfileIds] 把旧 profileId 的累计迁移到新 id；删节点/删订阅时由 prune() 清理。
  */
 class NodeTrafficStore(private val file: File, private val now: () -> Long = System::currentTimeMillis) {
+    private var completedSubscriptionSyncs: Map<String, String> = emptyMap()
+    private var loadFailure: Exception? = null
     private val _records = MutableStateFlow<Map<String, NodeTrafficRecord>>(emptyMap())
     val records: StateFlow<Map<String, NodeTrafficRecord>> = _records.asStateFlow()
 
@@ -122,32 +135,62 @@ class NodeTrafficStore(private val file: File, private val now: () -> Long = Sys
         if (idMap.isEmpty() && removedIds.isEmpty()) return
         val updated = migrateNodeTrafficRecords(_records.value, idMap, removedIds)
         if (updated == _records.value) return
+        persistStrict(updated)
         _records.value = updated
-        persist(updated)
+    }
+
+    /** The receipt and totals share one atomic write, so a Room outbox replay cannot double-migrate. */
+    @Synchronized
+    fun replaySubscriptionRemap(
+        subscriptionId: String,
+        operationId: String,
+        idMap: Map<String, String>,
+        removedIds: Set<String>,
+    ) {
+        loadFailure?.let { throw IllegalStateException("Cannot migrate unreadable node traffic", it) }
+        if (completedSubscriptionSyncs[subscriptionId] == operationId) return
+        val updated = migrateNodeTrafficRecords(_records.value, idMap, removedIds)
+        val receipts = completedSubscriptionSyncs + (subscriptionId to operationId)
+        persistStrict(updated, receipts)
+        completedSubscriptionSyncs = receipts
+        _records.value = updated
     }
 
     private fun load(): Map<String, NodeTrafficRecord> = runCatching {
         if (!file.isFile) return@runCatching emptyMap()
-        val map = AppJson.decodeFromString(
-            MapSerializer(String.serializer(), NodeTrafficRecord.serializer()),
-            file.readText(),
+        val text = file.readText()
+        val version = AppJson.parseToJsonElement(text).jsonObject["formatVersion"] as? JsonPrimitive
+        val map = if (version?.intOrNull != null) {
+            val snapshot = AppJson.decodeFromString(NodeTrafficSnapshot.serializer(), text)
+            check(snapshot.formatVersion == 1) { "Unsupported node traffic format" }
+            completedSubscriptionSyncs = snapshot.completedSubscriptionSyncs
+            snapshot.records
+        } else AppJson.decodeFromString(
+            MapSerializer(String.serializer(), NodeTrafficRecord.serializer()), text,
         )
         map.mapValues { (id, rec) -> rec.copy(profileId = id) }
-    }.getOrDefault(emptyMap())
+    }.onFailure { loadFailure = it as? Exception ?: IllegalStateException(it) }.getOrDefault(emptyMap())
 
     private fun persist(map: Map<String, NodeTrafficRecord>) {
-        runCatching {
-            val text = AppJson.encodeToString(
-                MapSerializer(String.serializer(), NodeTrafficRecord.serializer()),
-                map,
-            )
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(text)
-            if (file.exists()) file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
+        runCatching { persistStrict(map) }
+    }
+
+    private fun persistStrict(
+        map: Map<String, NodeTrafficRecord>,
+        receipts: Map<String, String> = completedSubscriptionSyncs,
+    ) {
+        loadFailure?.let { throw IllegalStateException("Node traffic data is unreadable; preserving it", it) }
+        val text = AppJson.encodeToString(NodeTrafficSnapshot.serializer(), NodeTrafficSnapshot(formatVersion = 1, records = map, completedSubscriptionSyncs = receipts))
+        val tmp = File.createTempFile(file.name + ".", ".tmp", file.absoluteFile.parentFile)
+        try {
+            FileOutputStream(tmp).use { output ->
+                output.write(text.toByteArray(Charsets.UTF_8))
+                output.fd.sync()
             }
+            java.nio.file.Files.move(tmp.toPath(), file.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
         }
     }
 }

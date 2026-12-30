@@ -12,6 +12,7 @@ import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.SubscriptionLocalSync
 import com.yuybox.core.model.SubscriptionReferenceCleanup
 import com.yuybox.core.model.SubscriptionRefreshPolicy
 import com.yuybox.core.model.SubscriptionRefreshReports
@@ -617,8 +618,12 @@ class YuyRepository(
         val committed = db.withTransaction {
             val current = snapshotSubscriptions().firstOrNull { it.id == expected.id }
             if (!token.matches(current)) return@withTransaction false
+            check(profiles == null || current?.pendingLocalSync == null) { "Previous subscription synchronization must finish first" }
             replacement = profiles?.let { replaceInTransaction(expected.id, it, now) }
-            val updated = metadata(replacement?.report.orEmpty())
+            val metadataUpdate = metadata(replacement?.report.orEmpty())
+            val pending = replacement?.localSync?.copy(warningAfterReplay = metadataUpdate.lastError)
+                ?: current?.pendingLocalSync
+            val updated = metadataUpdate.copy(pendingLocalSync = pending)
             check(updated.id == expected.id)
             subscriptionDao.upsert(subscriptionEntity(updated))
             committedMetadata = updated
@@ -626,7 +631,7 @@ class YuyRepository(
         }
         if (committed) {
             com.yuybox.app.sub.SubscriptionPostCommit.run(checkNotNull(committedMetadata)) {
-                replacement?.afterCommit?.invoke()
+                if (replacement != null) replayPendingLocalSyncLocked(expected.id)
             }
         }
         committed
@@ -635,14 +640,51 @@ class YuyRepository(
     private data class Replacement(
         val profiles: List<ProxyProfile>,
         val report: List<String>,
-        val afterCommit: suspend () -> Unit,
+        val localSync: SubscriptionLocalSync,
     )
+
+    override suspend fun replayPendingLocalSync(subscriptionId: String) = subscriptionCommitLock.withLock {
+        replayPendingLocalSyncLocked(subscriptionId)
+    }
+
+    private suspend fun replayPendingLocalSyncLocked(subscriptionId: String) {
+        val subscription = snapshotSubscriptions().firstOrNull { it.id == subscriptionId } ?: return
+        val pending = subscription.pendingLocalSync ?: return
+        com.yuybox.app.sub.SubscriptionLocalSyncReplay.run(
+            pending = pending,
+            migrateSelection = { before, after ->
+                settingsRepository.update { latest ->
+                    if (latest.selectedProfileId == before) latest.copy(selectedProfileId = after) else latest
+                }
+            },
+            migrateTraffic = { sync ->
+                if (sync.idMap.isNotEmpty() || sync.removedIds.isNotEmpty()) {
+                    checkNotNull(trafficStore()) { "Node traffic storage unavailable for committed synchronization" }
+                        .replaySubscriptionRemap(subscriptionId, sync.operationId, sync.idMap, sync.removedIds)
+                }
+            },
+            publishReports = { sync ->
+                SubscriptionRefreshWarningPipeline.publish(subscriptionId, sync.reports, subscriptionReports, referenceReports)
+                if (sync.idMap.isNotEmpty()) lastReplaceIdMapRef.set(lastReplaceIdMapRef.get() + sync.idMap)
+            },
+            acknowledge = {
+                db.withTransaction {
+                    val latest = snapshotSubscriptions().firstOrNull { it.id == subscriptionId }
+                    if (latest?.pendingLocalSync?.operationId == pending.operationId) {
+                        subscriptionDao.upsert(subscriptionEntity(latest.copy(
+                            pendingLocalSync = null, lastError = pending.warningAfterReplay,
+                        )))
+                    }
+                }
+            },
+        )
+    }
 
     /** 改 URL 必须清掉旧 ETag/Last-Modified：旧条件缓存对新地址无效，可能拿到 304 掩盖节点未更新。 */
     private suspend fun upsertSubscriptionClearingCache(subscription: Subscription) {
         val existing = subscriptionDao.getAll().firstOrNull { it.id == subscription.id }?.let(::decodeSubscription)
         val toSave = if (existing != null) {
-            SubscriptionRefreshPolicy.clearedConditionalCacheOnUrlChange(existing.url, subscription)
+            SubscriptionRefreshPolicy.clearedConditionalCacheOnUrlChange(existing.url, subscription.copy(pendingLocalSync = existing.pendingLocalSync))
         } else {
             subscription
         }
@@ -663,11 +705,16 @@ class YuyRepository(
         profiles: List<ProxyProfile>,
         now: Long,
     ): List<ProxyProfile> = subscriptionCommitLock.withLock {
+        replayPendingLocalSyncLocked(subscriptionId)
         val replacement = db.withTransaction {
-            check(snapshotSubscriptions().any { it.id == subscriptionId }) { "订阅已删除" }
-            replaceInTransaction(subscriptionId, profiles, now)
+            val current = checkNotNull(snapshotSubscriptions().firstOrNull { it.id == subscriptionId }) { "订阅已删除" }
+            val replaced = replaceInTransaction(subscriptionId, profiles, now)
+            subscriptionDao.upsert(subscriptionEntity(current.copy(
+                pendingLocalSync = replaced.localSync.copy(warningAfterReplay = current.lastError),
+            )))
+            replaced
         }
-        replacement.afterCommit()
+        replayPendingLocalSyncLocked(subscriptionId)
         replacement.profiles
     }
 
@@ -764,27 +811,15 @@ class YuyRepository(
                 cleanupReports = cleanup.reports,
             )
         }
-        return Replacement(finalProfiles, report) {
-            // DataStore 不是 Room 的一部分。提交后仅迁移同一节点或清空被删项，不覆盖并发改选。
-            if (cleanupSelected != null && cleanupSelected in oldIds && idMap[cleanupSelected] != cleanupSelected) {
-                settingsRepository.update { latest ->
-                    if (latest.selectedProfileId != cleanupSelected) latest
-                    else latest.copy(selectedProfileId = idMap[cleanupSelected])
-                }
-            }
-            SubscriptionRefreshWarningPipeline.publish(
-                subscriptionId = subscriptionId,
-                report = report,
-                store = subscriptionReports,
-                globalReports = referenceReports,
-            )
-            // 同一节点换 id 不误报删除；累计流量随之迁移。
-            if (idMap.isNotEmpty()) lastReplaceIdMapRef.set(lastReplaceIdMapRef.get() + idMap)
-            val removedIds = oldIds - finalProfiles.mapTo(HashSet()) { it.id }
-            if (idMap.isNotEmpty() || removedIds.isNotEmpty()) {
-                trafficStore()?.remapProfileIds(idMap, removedIds)
-            }
-        }
+        val selectedToMigrate = cleanupSelected?.takeIf { it in oldIds && idMap[it] != it }
+        return Replacement(finalProfiles, report, SubscriptionLocalSync(
+            operationId = UUID.randomUUID().toString(),
+            selectedBefore = selectedToMigrate,
+            selectedAfter = selectedToMigrate?.let { idMap[it] },
+            idMap = idMap,
+            removedIds = oldIds - finalProfiles.mapTo(HashSet()) { it.id },
+            reports = report,
+        ))
     }
 
     /**

@@ -52,6 +52,8 @@ class SubscriptionManagerRouteTest {
         var replaceCalls = 0
         var beforeCommit: () -> Unit = {}
         var afterProfileCommit: suspend () -> Unit = {}
+        var replayLocalSync: suspend () -> Unit = {}
+        override suspend fun replayPendingLocalSync(subscriptionId: String) = replayLocalSync()
 
         override suspend fun commitRefresh(
             expected: Subscription,
@@ -145,6 +147,31 @@ class SubscriptionManagerRouteTest {
             assertTrue(h.notified.isEmpty())
             assertEquals(1, h.warned.size)
             assertTrue(h.warned.none { it.contains(SubscriptionUpdatePolicy.OLD_PROFILES_KEPT_ZH) })
+        }
+    }
+
+    @Test fun pendingCommittedSyncMustReplayBefore304CanClearWarning() = runBlocking {
+        FakeHttpServer().use { server ->
+            var requests = 0
+            server.responder = { requests++; FakeHttpResponse(304, "") }
+            val pending = com.yuybox.core.model.SubscriptionLocalSync("pending-operation")
+            val h = harness(AppSettings(), subscription = baseSubscription.copy(
+                url = server.baseUrl + "/sub", pendingLocalSync = pending, lastError = "local synchronization incomplete",
+            ))
+            h.store.replayLocalSync = { throw java.io.IOException("storage unavailable") }
+            assertTrue(h.manager.update("s1") is SubscriptionUpdateResult.Failed)
+            assertEquals(0, requests)
+            assertEquals(pending, h.store.subscriptions.single().pendingLocalSync)
+            assertTrue(h.store.subscriptions.single().lastError!!.contains("本地同步仍未完成"))
+            assertEquals(1, h.warned.size)
+            assertTrue(h.recovered.isEmpty())
+            h.store.replayLocalSync = {
+                h.store.subscriptions[0] = h.store.subscriptions[0].copy(pendingLocalSync = null, lastError = null)
+            }
+            assertTrue(h.manager.update("s1") is SubscriptionUpdateResult.NotModified)
+            assertEquals(1, requests)
+            assertEquals(null, h.store.subscriptions.single().pendingLocalSync)
+            assertEquals(listOf("s1"), h.recovered)
         }
     }
 

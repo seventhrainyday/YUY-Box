@@ -149,6 +149,18 @@ data class SubscriptionInfo(
     val hasExpire: Boolean get() = expireEpochSeconds > 0L
 }
 
+/** Durable Room outbox for settings/traffic work following a subscription transaction. */
+@Serializable
+data class SubscriptionLocalSync(
+    val operationId: String,
+    val selectedBefore: String? = null,
+    val selectedAfter: String? = null,
+    val idMap: Map<String, String> = emptyMap(),
+    val removedIds: Set<String> = emptySet(),
+    val reports: List<String> = emptyList(),
+    val warningAfterReplay: String? = null,
+)
+
 @Serializable
 data class Subscription(
     val id: String,
@@ -165,6 +177,8 @@ data class Subscription(
     val lastUpdatedAt: Long = 0L,
     val lastAttemptAt: Long = 0L,
     val lastError: String? = null,
+    /** Written with profiles; cleared only after durable local replay. */
+    val pendingLocalSync: SubscriptionLocalSync? = null,
     /** 最近一次更新实际使用的路径（direct/proxy），用于 UI 与日志核对。 */
     val lastPath: UpdatePath? = null,
     val info: SubscriptionInfo? = null,

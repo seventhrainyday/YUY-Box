@@ -15,6 +15,66 @@ import java.io.File
 import java.nio.file.Files
 
 class NodeTrafficStoreTest {
+    @Test fun legacyTrafficProfileNamedFormatVersionIsNotMistakenForEnvelope() {
+        val root = Files.createTempDirectory("traffic-legacy-marker").toFile()
+        try {
+            val file = File(root, "traffic.json")
+            file.writeText("""{"formatVersion":{"profileId":"formatVersion","uploadTotal":17}}""")
+            val store = NodeTrafficStore(file)
+            assertEquals(17L, store.records.value.getValue("formatVersion").uploadTotal)
+            store.replaySubscriptionRemap("sub", "op", mapOf("formatVersion" to "new"), emptySet())
+            assertEquals(17L, NodeTrafficStore(file).records.value.getValue("new").uploadTotal)
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun committedRemapReceiptSurvivesRestartAndPreventsChainRemappingTwice() {
+        val root = Files.createTempDirectory("traffic-outbox").toFile()
+        try {
+            val file = File(root, "traffic.json")
+            val first = NodeTrafficStore(file)
+            first.addDeltas(mapOf("a" to (10L to 20L), "b" to (3L to 4L)))
+            val mapping = mapOf("a" to "b", "b" to "c")
+            first.replaySubscriptionRemap("sub", "op1", mapping, emptySet())
+            val committed = first.records.value
+            assertEquals(10L, committed.getValue("b").uploadTotal)
+            assertEquals(3L, committed.getValue("c").uploadTotal)
+            val restarted = NodeTrafficStore(file)
+            restarted.replaySubscriptionRemap("sub", "op1", mapping, emptySet())
+            assertEquals(committed, restarted.records.value)
+            restarted.replaySubscriptionRemap("other-sub", "op1", mapOf("b" to "d"), emptySet())
+            assertEquals(10L, restarted.records.value.getValue("d").uploadTotal)
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun failedOutboxWriteDoesNotPublishMemoryOrReceiptAndCanBeRetried() {
+        val root = Files.createTempDirectory("traffic-outbox-failure").toFile()
+        try {
+            val file = File(root, "traffic.json")
+            val saved = File(root, "previous.json")
+            val store = NodeTrafficStore(file)
+            store.addDeltas(mapOf("old" to (10L to 20L)))
+            assertTrue(file.renameTo(saved))
+            assertTrue(file.mkdir())
+            val failed = runCatching { store.replaySubscriptionRemap("sub", "op", mapOf("old" to "new"), emptySet()) }
+            assertTrue(failed.isFailure)
+            assertEquals(setOf("old"), store.records.value.keys)
+            assertTrue(file.delete())
+            assertTrue(saved.renameTo(file))
+            store.replaySubscriptionRemap("sub", "op", mapOf("old" to "new"), emptySet())
+            assertEquals(10L, NodeTrafficStore(file).records.value.getValue("new").uploadTotal)
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun unreadableTrafficIsPreservedAndRejectsOutboxAcknowledgement() {
+        val root = Files.createTempDirectory("traffic-outbox-corrupt").toFile()
+        try {
+            val file = File(root, "traffic.json").apply { writeText("broken payload") }
+            val store = NodeTrafficStore(file)
+            assertTrue(runCatching { store.replaySubscriptionRemap("sub", "op", emptyMap(), emptySet()) }.isFailure)
+            assertEquals("broken payload", file.readText())
+        } finally { root.deleteRecursively() }
+    }
+
     @Test
     fun persistsAcrossRestartAndResetsOrPrunesById() {
         val dir = Files.createTempDirectory("node-traffic").toFile()
