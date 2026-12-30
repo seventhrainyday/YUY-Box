@@ -13,6 +13,7 @@ import (
 
 	"github.com/metacubex/mihomo/config"
 	M "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/transport/socks5"
@@ -180,11 +181,14 @@ func TestAppRouteCMFA(t *testing.T) {
 	}
 }
 
-type routePacket struct{ src net.Addr }
+type routePacket struct {
+	src  net.Addr
+	done chan struct{}
+}
 
 func (p routePacket) LocalAddr() net.Addr                         { return p.src }
 func (p routePacket) Data() []byte                                { return []byte("udp") }
-func (p routePacket) Drop()                                       {}
+func (p routePacket) Drop()                                       { close(p.done) }
 func (p routePacket) WriteBack(b []byte, _ net.Addr) (int, error) { return len(b), nil }
 
 // Reuse the very same UDP source port after switching owner and after a
@@ -196,33 +200,52 @@ func TestAppRouteUDP(t *testing.T) {
 	}
 	defer sink.Close()
 	src, dst := netip.MustParseAddrPort("172.19.0.1:41235"), sink.LocalAddr().(*net.UDPAddr).AddrPort()
-	cfg, err := config.Parse([]byte("mode: rule\nfind-process-mode: always\nproxies:\n" +
-		"  - {name: p_selected, type: socks5, server: 127.0.0.1, port: 10080, udp: false}\n" +
-		"rules:\n  - UID,10123,p_selected\n  - MATCH,DIRECT\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tunnel.UpdateProxies(cfg.Proxies, cfg.Providers)
-	tunnel.UpdateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
-	tunnel.SetFindProcessMode(cfg.General.FindProcessMode)
-	tunnel.OnRunning()
+	const appRules = "UID,10123,p_selected\n  - MATCH,DIRECT"
 	t.Cleanup(func() { currentRoute.Store(nil); tunnel.OnSuspend() })
+	var lastEpoch uint64
 	for _, tc := range []struct {
-		uid       int
-		epoch     uint64
-		rule, tag string
+		uid              int
+		epoch            uint64
+		rules, rule, tag string
 	}{
-		{10124, 11, "Match", "DIRECT"},
-		{10123, 11, "UID[0]:OUTBOUND_UNAVAILABLE", "REJECT"},
-		{-1, 11, "OWNER_UNAVAILABLE", "REJECT"},
-		{10124, 12, "Match", "DIRECT"},
+		{10124, 11, appRules, "Match", "DIRECT"},
+		{10123, 11, appRules, "UID[0]:OUTBOUND_UNAVAILABLE", "REJECT"},
+		{-1, 11, appRules, "OWNER_UNAVAILABLE", "REJECT"},
+		{10124, 12, appRules, "Match", "DIRECT"},
+		// Neither a TCP-only final proxy nor a prior matched rule can fall
+		// through to DIRECT (implicit, or via a later application rule).
+		{10124, 13, "UID,10123,REJECT\n  - MATCH,p_http", "Match:OUTBOUND_UNAVAILABLE", "REJECT"},
+		{10124, 14, "IP-CIDR,127.0.0.0/8,p_http,no-resolve\n  - UID,10124,DIRECT", "IPCIDR:OUTBOUND_UNAVAILABLE", "REJECT"},
+		{10124, 15, "UID,10123,DIRECT", "NO_MATCH:OUTBOUND_UNAVAILABLE", "REJECT"},
+		{10124, 16, "UID,10123,DIRECT\n  - MATCH,PASS\n  - MATCH,DIRECT", "Match:OUTBOUND_UNAVAILABLE", "REJECT"},
+		// Removing the app rule must not revive an older NAT entry.
+		{0, 17, "MATCH,DIRECT", "", "DIRECT"},
+		{10124, 18, "UID,10124,REJECT\n  - MATCH,DIRECT", "UID[0]", "REJECT"},
+		{0, 19, "IP-CIDR,127.0.0.0/8,REJECT,no-resolve\n  - MATCH,DIRECT", "", "REJECT"},
 	} {
+		if lastEpoch != 0 && lastEpoch != tc.epoch {
+			currentRoute.Store(nil)
+			tunnel.OnSuspend()
+			executor.Shutdown()
+		}
+		lastEpoch = tc.epoch
+		cfg, err := config.Parse([]byte("mode: rule\nfind-process-mode: always\nproxies:\n" +
+			"  - {name: p_selected, type: socks5, server: 127.0.0.1, port: 10080, udp: false}\n" +
+			"  - {name: p_http, type: http, server: 127.0.0.1, port: 10080}\n" +
+			"rules:\n  - " + tc.rules + "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tunnel.UpdateProxies(cfg.Proxies, cfg.Providers)
+		tunnel.UpdateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+		tunnel.SetFindProcessMode(cfg.General.FindProcessMode)
+		tunnel.OnRunning()
 		s, err := makeRouteSession(cfg, true, tc.epoch)
 		if err != nil {
 			t.Fatal(err)
 		}
 		s.lookup = func(epoch uint64, proto int, local, remote netip.AddrPort) int {
-			if epoch != tc.epoch || proto != 17 || local != src || remote != dst {
+			if tc.uid == 0 || epoch != tc.epoch || proto != 17 || local != src || remote != dst {
 				t.Error("bad UDP tuple")
 				return -1
 			}
@@ -233,17 +256,25 @@ func TestAppRouteUDP(t *testing.T) {
 			observed <- fmt.Sprintf("[app-route] mihomo uid=%d rule=%s outbound=%s", uid, rule, tag)
 		}
 		currentRoute.Store(s)
-		tunnel.Tunnel.HandleUDPPacket(routePacket{net.UDPAddrFromAddrPort(src)}, &M.Metadata{
+		done := make(chan struct{})
+		tunnel.Tunnel.HandleUDPPacket(routePacket{net.UDPAddrFromAddrPort(src), done}, &M.Metadata{
 			Type: M.TUN, NetWork: M.UDP, SrcIP: src.Addr(), SrcPort: src.Port(), DstIP: dst.Addr(), DstPort: dst.Port(), RawDstAddr: net.UDPAddrFromAddrPort(dst),
 		})
 		select {
-		case log := <-observed:
-			if log != fmt.Sprintf("[app-route] mihomo uid=%d rule=%s outbound=%s", tc.uid, tc.rule, tc.tag) {
-				t.Fatalf("unexpected log %s", log)
-			}
-			t.Logf("UDP session=%d %s", tc.epoch, log)
+		case <-done:
 		case <-time.After(3 * time.Second):
-			t.Fatal("no route decision for new UDP owner or session")
+			t.Fatal("UDP dispatch did not finish")
+		}
+		if tc.rule != "" {
+			select {
+			case log := <-observed:
+				if log != fmt.Sprintf("[app-route] mihomo uid=%d rule=%s outbound=%s", tc.uid, tc.rule, tc.tag) {
+					t.Errorf("epoch=%d unexpected log %s", tc.epoch, log)
+				}
+				t.Logf("UDP session=%d %s", tc.epoch, log)
+			default:
+				t.Fatal("no route decision for new UDP owner or session")
+			}
 		}
 		deadline := 3 * time.Second
 		if tc.tag == "REJECT" {
@@ -257,7 +288,7 @@ func TestAppRouteUDP(t *testing.T) {
 				t.Fatalf("expected UDP delivery: %v", err)
 			}
 		} else if !os.IsTimeout(err) {
-			t.Fatalf("UDP packet reached old DIRECT mapping: %v", err)
+			t.Errorf("epoch=%d unexpected UDP delivery to direct sink: data=%q err=%v", tc.epoch, data[:n], err)
 		}
 	}
 }

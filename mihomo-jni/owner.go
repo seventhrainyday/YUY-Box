@@ -110,7 +110,7 @@ func reportAndroidRoute(m *M.Metadata, rule M.Rule, outbound string) {
 	if s == nil || !s.required || m.OwnerSession != s.epoch {
 		return
 	}
-	name := "Match"
+	name := "NO_MATCH"
 	if rule != nil {
 		name = rule.RuleType().String()
 		if rule.ShouldFindProcess() {
