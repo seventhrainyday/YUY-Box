@@ -2073,14 +2073,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun testBatchTcp(ids: List<String>) {
-        val profiles = _ui.value.profiles.filter { it.id in ids && it.usable }
-        if (profiles.isEmpty()) {
-            fail("没有可测速的节点")
-            return
+    // Recheck at dispatch. The selection may predate a profile edit or a subscription being disabled.
+    private suspend fun batchTargets(ids: List<String>): List<ProxyProfile>? = try {
+        withContext(Dispatchers.IO) {
+            batchTestProfiles(repository.snapshotProfiles(), repository.snapshotSubscriptions(), ids.toHashSet())
         }
-        testJob?.cancel()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        fail("无法读取最新节点或订阅状态，已中止批量测速")
+        null
+    }
+
+    fun testBatchTcp(ids: List<String>) {
+        if (testJob?.isActive == true) return
         testJob = viewModelScope.launch {
+            val profiles = batchTargets(ids) ?: return@launch
+            if (profiles.isEmpty()) {
+                fail("没有可测速的节点，请检查节点和订阅是否已启用")
+                return@launch
+            }
+            val skipped = ids.distinct().size - profiles.size
+            val skippedNote = if (skipped > 0) "，已跳过 $skipped 个不可用节点" else ""
             val timeout = _ui.value.settings.testTimeoutMs.coerceIn(500, 30_000)
             val concurrency = _ui.value.settings.testConcurrency.coerceIn(1, 64)
             val semaphore = Semaphore(concurrency)
@@ -2110,9 +2124,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val pf = synchronized(this@MainViewModel) { protectFailed }
             if (pf > 0) {
                 PersistentLog.append("WARN", "[tcp] batch protect failed count=$pf/${profiles.size}")
-                fail("TCP 测速完成：$ok/${profiles.size} 成功，$pf 个因 VPN 保护失败中止（不进入 TUN）")
+                fail("TCP 测速完成：$ok/${profiles.size} 成功，$pf 个因 VPN 保护失败中止（不进入 TUN）$skippedNote")
             } else {
-                note("TCP 测速完成：$ok/${profiles.size} 成功")
+                note("TCP 测速完成：$ok/${profiles.size} 成功$skippedNote")
             }
         }
     }
@@ -2161,13 +2175,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 fail("URL 测速失败：请先连接后测速")
                 return@launch
             }
-            val profiles = repository.snapshotProfiles().associateBy { it.id }
+            val profiles = batchTargets(ids) ?: return@launch
             val settings = settingsRepository.current()
-            val tags = ids.mapNotNull { id ->
-                val profile = profiles[id] ?: return@mapNotNull null
-                if (profileEngineMismatch(profile, settings) != null) return@mapNotNull null
-                ServiceState.profileTags.value[id]
-            }
+            val tags = batchUrlTags(profiles, settings, ServiceState.engine.value, ServiceState.profileTags.value)
             if (tags.isEmpty()) {
                 fail("URL 测速失败：没有可测速的节点（或所选节点与当前运行内核不一致）")
                 return@launch
@@ -2176,18 +2186,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 fail("URL 测速失败：Xray 已连接时只能测当前链路，请切换到目标节点后单独测速")
                 return@launch
             }
+            val skipped = ids.distinct().size - tags.size
+            val skippedNote = if (skipped > 0) "，已跳过 $skipped 个不可用或与当前内核不匹配的节点" else ""
             var errors = 0
             for (tag in tags) {
                 if (EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs) != null) errors++
             }
             if (errors > 0) {
-                fail("URL 测速失败：${errors} 个节点测速触发失败")
+                fail("URL 测速失败：${errors} 个节点测速触发失败$skippedNote")
             } else {
                 note(
                     if (ServiceState.engine.value == KernelEngine.XRAY) {
-                        "已触发应用层 URL 测速（当前链路端到端），结果稍后显示"
+                        "已触发应用层 URL 测速（当前链路端到端），结果稍后显示$skippedNote"
                     } else {
-                        "已触发 ${tags.size} 个节点 URL 测速（不影响现有连接）"
+                        "已触发 ${tags.size} 个节点 URL 测速（不影响现有连接）$skippedNote"
                     },
                 )
             }

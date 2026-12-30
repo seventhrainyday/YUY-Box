@@ -104,8 +104,7 @@ import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.ui.state.ImportReport
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
-import com.yuybox.app.ui.state.enabledProfiles
-import com.yuybox.app.ui.state.routingSnapshot
+import com.yuybox.app.ui.state.batchTestProfiles
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.GroupType
@@ -183,23 +182,14 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         if (selectionMode && ids.isEmpty()) selectionMode = false
     }
 
-    val filtered by produceState(
-        initialValue = ui.profiles,
-        ui.profiles, query, filterGroup, sortMode, ui.latencies, ui.outboundDelays, ui.profileTags,
+    val filter = NodeFilter(ui.profiles, query.trim(), filterGroup)
+    val result by produceState(
+        initialValue = NodeRows(filter, ui.profiles),
+        filter, sortMode, ui.latencies, ui.outboundDelays, ui.profileTags,
     ) {
-        if (query.isNotEmpty()) delay(220)
-        value = withContext(Dispatchers.Default) {
-            val q = query.trim()
-            val base = ui.profiles.asSequence()
-                .filter { profile ->
-                    when {
-                        filterGroup == null -> true
-                        filterGroup == UNGROUPED -> profile.groupId == null
-                        else -> profile.groupId == filterGroup
-                    }
-                }
-                .filter { matchesNodeSearch(it, q) }
-                .toList()
+        if (filter.query.isNotEmpty()) delay(220)
+        val sorted = withContext(Dispatchers.Default) {
+            val base = filter.matching()
             when (sortMode) {
                 ProfileSort.MANUAL -> base
                 ProfileSort.NAME -> base.sortedWith(compareBy({ it.name.lowercase() }, { it.id }))
@@ -214,7 +204,9 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 )
             }
         }
+        value = NodeRows(filter, sorted)
     }
+    val filtered = result.rows
 
     // 拖拽排序：只允许手动顺序模式；把手动顺序里的可见拖拽合并回全量顺序，
     // 过滤/搜索时未显示的节点保持在原槽位，不会改写跨组/跨订阅顺序。
@@ -237,8 +229,10 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     val density = LocalGlass.current.nodeDensity
     // A saved measurement must not put a disabled subscription back into the preferred list.
     val eligible = remember(ui.profiles, ui.subscriptions) {
-        ui.routingSnapshot().enabledProfiles().filter { it.usable }.mapTo(hashSetOf()) { it.id }
+        batchTestProfiles(ui.profiles, ui.subscriptions).mapTo(hashSetOf()) { it.id }
     }
+    val batchIds = remember(result, filter, eligible) { result.batchIds(filter, eligible) }
+    val selectedBatchIds = remember(result, filter, eligible, selection) { result.batchIds(filter, eligible, selection) }
     val online = eligible.filterTo(hashSetOf()) { nodeMeasuredLatency(ui, it) != null }
     val preferredIds = if (sortMode == ProfileSort.LATENCY) {
         filtered.asSequence().map { it.id }.filter { it in online }.take(3).toSet()
@@ -332,7 +326,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     selected = selection.isNotEmpty(),
                 ) {
                     Text(
-                        tr("已选 ${selection.size} / ${filtered.size}", "${selection.size} / ${filtered.size} selected"),
+                        tr("已选 ${selection.size} · 当前可测速 ${selectedBatchIds.size}", "${selection.size} selected · ${selectedBatchIds.size} testable here"),
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Spacer(Modifier.height(6.dp))
@@ -340,13 +334,15 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedButton(onClick = { selection = if (selection.size == filtered.size) emptySet() else filtered.map { it.id }.toSet() }) {
-                            Text(if (selection.size == filtered.size && filtered.isNotEmpty()) tr("取消全选", "Clear") else tr("全选", "Select all"))
+                        val allVisibleSelected = filtered.isNotEmpty() && filtered.all { it.id in selection }
+                        OutlinedButton(onClick = { selection = if (allVisibleSelected) emptySet() else filtered.map { it.id }.toSet() },
+                            enabled = result.filter == filter && filtered.isNotEmpty()) {
+                            Text(if (allVisibleSelected) tr("取消全选", "Clear") else tr("全选", "Select all"))
                         }
-                        OutlinedButton(onClick = { viewModel.testBatchTcp(selection.toList()) }, enabled = selection.isNotEmpty()) {
+                        OutlinedButton(onClick = { viewModel.testBatchTcp(selectedBatchIds) }, enabled = selectedBatchIds.isNotEmpty() && ui.testProgress == null) {
                             Text(tr("TCP 测速", "TCP test"))
                         }
-                        OutlinedButton(onClick = { viewModel.testUrlAll(selection.toList()) }, enabled = selection.isNotEmpty() && ui.serviceStatus == com.yuybox.app.service.ConnectionStatus.STARTED) {
+                        OutlinedButton(onClick = { viewModel.testUrlAll(selectedBatchIds) }, enabled = selectedBatchIds.isNotEmpty() && ui.serviceStatus == com.yuybox.app.service.ConnectionStatus.STARTED) {
                             Text(tr("URL 测速", "URL test"))
                         }
                         OutlinedButton(onClick = { batchRenameOpen = true }, enabled = selection.isNotEmpty()) {
@@ -513,8 +509,8 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         }
         // Measure the floating action outside the scroll viewport so it cannot cover a row.
         GlassCapsule(Modifier.padding(vertical = 7.dp).testTag("node-latency-action")) {
-            Row(Modifier.clickable(enabled = filtered.any { it.id in eligible } && ui.testProgress == null) {
-                viewModel.testBatchTcp(filtered.map { it.id }.filter { it in eligible })
+            Row(Modifier.clickable(enabled = batchIds.isNotEmpty() && ui.testProgress == null) {
+                viewModel.testBatchTcp(batchIds)
             }.padding(horizontal = 18.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(YuyIcons.Speed, contentDescription = null, modifier = Modifier.size(20.dp))
                 Text(if (query.isBlank() && filterGroup == null) tr("测速 · 全部延迟", "Test · All latencies") else tr("测速 · 筛选结果", "Test · Filtered"), style = MaterialTheme.typography.labelLarge)
@@ -649,8 +645,6 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         ImportReportDialog(report = report, onDismiss = { viewModel.clearImportReport() })
     }
 }
-
-private const val UNGROUPED = "__ungrouped__"
 
 @Composable
 private fun ImportAction(title: String, subtitle: String, onClick: () -> Unit) {

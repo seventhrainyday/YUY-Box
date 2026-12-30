@@ -43,6 +43,27 @@ internal fun matchesNodeSearch(profile: ProxyProfile, query: String): Boolean {
         region.getDisplayCountry(Locale.ENGLISH).contains(term, true)
 }
 
+internal const val UNGROUPED = "__ungrouped__"
+
+/** Keep the asynchronously filtered list paired with the query and source rows that produced it. */
+internal data class NodeFilter(val profiles: List<ProxyProfile>, val query: String, val group: String?) {
+    fun matching(): List<ProxyProfile> = profiles.filter { profile ->
+        val inGroup = when (group) {
+            null -> true
+            UNGROUPED -> profile.groupId == null
+            else -> profile.groupId == group
+        }
+        inGroup && matchesNodeSearch(profile, query)
+    }
+}
+
+internal data class NodeRows(val filter: NodeFilter, val rows: List<ProxyProfile>) {
+    fun batchIds(current: NodeFilter, eligible: Set<String>, selected: Set<String>? = null): List<String> {
+        if (filter != current) return emptyList()
+        return rows.mapNotNull { row -> row.id.takeIf { it in eligible && (selected == null || it in selected) } }
+    }
+}
+
 /** No expiry information is not an expired subscription. */
 internal fun subscriptionRemainingDays(expireEpochSeconds: Long?, nowMillis: Long): Long? =
     subscriptionExpiryMillis(expireEpochSeconds)?.let { expiryMillis ->
