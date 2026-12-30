@@ -7,12 +7,12 @@
 # 任何命中即失败（退出码 1），用于 CI（含 fix/* 推送）与本地 pre-push 自查。
 set -euo pipefail
 ROOT="${YUYBOX_REDACTION_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SCANNER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scan-evidence-credentials.py"
 cd "$ROOT"
 EXCLUDES=(
   --exclude-dir=.git --exclude-dir=build --exclude-dir=.gradle --exclude-dir=.idea
 )
 SELF='scripts/check-evidence-redaction.sh'
-SCANNER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scan-evidence-credentials.py"
 fail=0
 for pat in 'Permanently added' 'sshpass[[:space:]]+-p' 'ssh[[:space:]]+[^ ]*@[0-9]{1,3}(\.[0-9]{1,3}){3}' 'BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY'; do
   hits=$(grep -rnaEo "${EXCLUDES[@]}" "$pat" . 2>/dev/null | grep -v "^\./$SELF:" || true)

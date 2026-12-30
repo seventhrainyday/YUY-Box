@@ -6,6 +6,9 @@ trap 'rm -rf "$TEST_ROOT"' EXIT
 mkdir -p "$TEST_ROOT/docs" "$TEST_ROOT/evidence" "$TEST_ROOT/app/src/main"
 YUYBOX_REDACTION_ROOT="$TEST_ROOT" bash "$CHECK" >/dev/null
 
+# Resolve the helper before changing to the evidence root, including relative invocation.
+(cd "$(dirname "$CHECK")" && YUYBOX_REDACTION_ROOT="$TEST_ROOT" bash ./check-evidence-redaction.sh >/dev/null)
+
 # NUL bytes and an image extension must not hide a log from the credential scan.
 TEST_SECRET=synthetic-redaction-fixture
 printf 'header\000Bearer %s\n' "$TEST_SECRET" > "$TEST_ROOT/evidence/disguised.png"
@@ -27,4 +30,4 @@ if YUYBOX_REDACTION_ROOT="$TEST_ROOT" bash "$CHECK" >/dev/null 2>&1; then
 fi
 rm "$TEST_ROOT/app/src/main/comment.dat"
 YUYBOX_REDACTION_ROOT="$TEST_ROOT" bash "$CHECK" >/dev/null
-echo 'evidence-redaction regressions: 4 passed'
+echo 'evidence-redaction regressions: 5 passed'
