@@ -53,7 +53,8 @@ class DashboardPresentationTest {
 
     @Test fun chartLeavesRoomForPowerAndStopsGrowingOnTablets() {
         assertEquals(40, dashboardChartHeight(530))
-        assertEquals(68, dashboardChartHeight(670))
+        assertEquals(40, dashboardChartHeight(670))
+        assertEquals(71, dashboardChartHeight(726))
         assertEquals(94, dashboardChartHeight(1100))
     }
 

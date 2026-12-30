@@ -88,6 +88,12 @@ class ScreenPreviewTest {
         }
         fun capture(name: String, screen: AppScreen) {
             checkNavigation(screen)
+            if (screen == AppScreen.DASHBOARD) {
+                val power = compose.onNodeWithTag("dashboard-power").assertIsDisplayed().fetchSemanticsNode()
+                val nav = requireNotNull(capsuleBounds)
+                // boundsInRoot alone is clipped by the list, masking a truncated bottom ring.
+                assertTrue("Power ring clipped on $name", power.positionInRoot.y + power.size.height <= nav.top)
+            }
             val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
             File(folder, "$name.png").outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
         }

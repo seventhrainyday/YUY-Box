@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
@@ -451,7 +452,7 @@ private fun PowerOrb(ui: UiState, viewModel: MainViewModel, motion: Boolean) {
             animationSpec = infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "halo",
         )
     } else null
-    Box(Modifier.fillMaxWidth().height(142.dp), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxWidth().height(142.dp).testTag("dashboard-power"), contentAlignment = Alignment.Center) {
         // Cache the shaders and animate only the outer glow. The button and its hit box stay still.
         Spacer(Modifier.matchParentSize().drawWithCache {
             val orbit = Brush.horizontalGradient(ring)

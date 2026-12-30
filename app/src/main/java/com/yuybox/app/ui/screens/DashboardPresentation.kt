@@ -15,8 +15,9 @@ import androidx.compose.material3.ColorScheme
 internal fun dashboardUptime(connected: Boolean, startedAt: Long, now: Long): String =
     if (connected && startedAt > 0 && now >= startedAt) formatDuration(now - startedAt) else "—"
 
-/** Leave room for the power control above the floating navigation on shorter phones. */
-internal fun dashboardChartHeight(availableDp: Int) = (availableDp - 602).coerceIn(40, 94)
+/** Reserve the header, expanded status/traffic labels, selectors, spacing and full power halo.
+ * Keep a readable chart and allow scrolling on very small displays and with large fonts. */
+internal fun dashboardChartHeight(availableDp: Int) = (availableDp - 655).coerceIn(40, 94)
 
 internal fun dashboardShowsNode(direct: Boolean, chain: Boolean, connected: Boolean,
     pending: Boolean, selectedName: String?, connectedName: String): Boolean =

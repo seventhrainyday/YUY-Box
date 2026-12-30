@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.yuybox.app.service.ConnectionStatus
@@ -64,5 +65,6 @@ internal fun dashboardMotionEnabled(status: ConnectionStatus): Boolean {
             if (observing) context.unregisterReceiver(receiver)
         }
     }
-    return enabled
+    // A notification shade or another focused window can leave this activity resumed.
+    return enabled && LocalWindowInfo.current.isWindowFocused
 }
