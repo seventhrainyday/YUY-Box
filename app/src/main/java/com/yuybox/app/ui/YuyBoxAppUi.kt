@@ -7,12 +7,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -58,7 +53,6 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -186,7 +180,7 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
             notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    YuyBoxTheme(ui.settings, appearance.palette, appearance.opacity) {
+    YuyBoxTheme(ui.settings, appearance.palette, appearance.opacity, dynamicBase = appearance.activePalette) {
         MatchSystemBarIcons()
         when {
             ui.settingsUnreadable -> SettingsRecoveryScreen(ui, viewModel)
@@ -519,7 +513,7 @@ internal fun MainScaffold(
             drawerContent = {
                 ModalDrawerSheet(
                     modifier = Modifier.width(300.dp),
-                    drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
+                    drawerShape = RoundedCornerShape(topEnd = glass.radius(28.dp), bottomEnd = glass.radius(28.dp)),
                     drawerContainerColor = glass.chrome(scheme, minimum = 0.96f),
                 ) {
                     Column(Modifier.padding(horizontal = 12.dp)) {
@@ -660,7 +654,7 @@ internal fun MainScaffold(
                                     drawerEntries.chunked(3).forEach { row ->
                                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                                             row.forEach { entry ->
-                                                GlassCapsule(Modifier.weight(1f),shape=RoundedCornerShape(14.dp)) {
+                                                GlassCapsule(Modifier.weight(1f),shape=RoundedCornerShape(glass.radius(14.dp))) {
                                                     TextButton(onClick={viewModel.selectScreen(entry.screen)}) {
                                                         Text(tr(entry.zh,entry.en),fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
                                                     }
@@ -704,20 +698,15 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
         },
         label = "statusColor",
     )
-    val pulse = if (starting) rememberInfiniteTransition(label = "connectPulse").animateFloat(
-        initialValue = 0.92f,
-        targetValue = 1.06f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "pulse",
-    ).value else 1f
     GlassCapsule(
         Modifier.fillMaxWidth().padding(bottom = 5.dp),
-        // Fixed corners keep the side controls clear if large fonts make the bar unusually tall.
-        shape = RoundedCornerShape(28.dp),
+        // Scaled corners keep the side controls clear if large fonts make the bar unusually tall.
+        shape = MaterialTheme.shapes.extraLarge,
     ) {
         Box {
             if (starting) {
-                LinearProgressIndicator(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(horizontal = 36.dp).height(2.dp))
+                Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(horizontal = 36.dp)
+                    .height(2.dp).background(statusColor, CircleShape))
             }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
@@ -726,7 +715,6 @@ private fun ConnectionBar(ui: UiState, viewModel: MainViewModel) {
                 Box(
                     modifier = Modifier
                         .size(24.dp)
-                        .scale(pulse)
                         .background(statusColor.copy(alpha = 0.16f), CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -817,7 +805,10 @@ private fun ConnectedButton(connected: Boolean, starting: Boolean, enabled: Bool
 @Composable
 private fun FloatingNavigation(ui: UiState, viewModel: MainViewModel) {
     val scheme=MaterialTheme.colorScheme
-    val dark = LocalGlass.current.dark
+    val glass = LocalGlass.current
+    val dark = glass.dark
+    val accent = glass.accent(scheme)
+    val secondary = glass.accent2(scheme)
     val entries=listOf(
         Triple(AppScreen.DASHBOARD,tr("首页","Home"),YuyIcons.Home),
         Triple(AppScreen.PROFILES,tr("节点","Nodes"),YuyIcons.Globe),
@@ -831,14 +822,14 @@ private fun FloatingNavigation(ui: UiState, viewModel: MainViewModel) {
             Row(Modifier.fillMaxWidth().selectableGroup().padding(5.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)) {
                 entries.forEach { (screen,label,icon) ->
                     val selected=ui.selectedScreen==screen
-                    val shape=RoundedCornerShape(28.dp)
-                    val fill = if (dark) listOf(scheme.primary.copy(alpha = .19f), scheme.tertiary.copy(alpha = .12f))
+                    val shape = MaterialTheme.shapes.extraLarge
+                    val fill = if (dark) listOf(accent.copy(alpha = .19f), secondary.copy(alpha = .12f))
                         else listOf(Color.White.copy(alpha = .69f), scheme.primaryContainer.copy(alpha = .52f))
                     val highlight = if (selected) Modifier.background(Brush.linearGradient(fill), shape)
-                        .border(.8.dp, Color.White.copy(alpha = .48f), shape) else Modifier
+                        .border(.8.dp, glass.outline(scheme, selected).copy(alpha = .68f), shape) else Modifier
                     val glow = if (selected && dark) Modifier.drawBehind {
                         val radius = size.width * .88f
-                        drawCircle(Brush.radialGradient(listOf(scheme.tertiary.copy(alpha = .54f), Color.Transparent),
+                        drawCircle(Brush.radialGradient(listOf(secondary.copy(alpha = .54f), Color.Transparent),
                             center, radius), radius)
                     } else Modifier
                     val ink = if (selected) scheme.primary else scheme.onSurfaceVariant

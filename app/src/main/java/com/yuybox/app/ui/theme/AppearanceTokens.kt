@@ -5,6 +5,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.unit.Dp
 import com.yuybox.core.model.ThemeMode
 import kotlin.math.max
 import kotlin.math.min
@@ -47,7 +48,28 @@ internal const val BACKDROP_SCRIM_OPACITY = 0.84f
 
 internal val LocalGlass = staticCompositionLocalOf { GlassTokens(DEFAULT_GLASS_OPACITY, dark = false) }
 
-internal data class GlassTokens(val opacity: Int, val dark: Boolean) {
+internal data class GlassTokens(
+    val opacity: Int,
+    val dark: Boolean,
+    val palette: AppearancePalette = AppearancePalette.LIQUID_GLASS,
+    val corners: CornerSize = CornerSize.LARGE,
+    val compactNodes: Boolean = false,
+    val accents: AccentPair? = null,
+) {
+    fun radius(base: Dp) = corners.radius(base)
+
+    fun accent(scheme: ColorScheme): Color = accents?.primary ?: when (palette) {
+        AppearancePalette.LIQUID_GLASS -> if (dark) Color(0xFF43E8FF) else Color(0xFF05AFCF)
+        AppearancePalette.MINT -> if (dark) scheme.primary else Color(0xFF008661)
+        AppearancePalette.SAKURA -> if (dark) scheme.primary else Color(0xFFC23D78)
+        else -> scheme.primary
+    }
+
+    fun accent2(scheme: ColorScheme): Color = accents?.secondary ?: when (palette) {
+        AppearancePalette.LIQUID_GLASS -> if (dark) Color(0xFFB877FF) else Color(0xFF795BF1)
+        else -> scheme.tertiary
+    }
+
     val alpha = opacity.coerceIn(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY) / 100f
 
     /** Physical fill used by FrostedGlass and the contrast checks. Selection is a border cue. */
@@ -62,7 +84,7 @@ internal data class GlassTokens(val opacity: Int, val dark: Boolean) {
 
     // One border only, independent of slider and selected state thickness.
     fun outline(scheme: ColorScheme, selected: Boolean) = if (selected) {
-        Color(0xFF25E1F5)
+        contrastTint(accent(scheme), dark, listOf(scheme.surfaceContainerHigh), minimum = 3f)
     } else {
         Color.White.copy(alpha = if (dark) 0.48f else 0.70f)
     }

@@ -46,6 +46,9 @@ internal class AppearanceState(context: Context) {
 
     var palette by mutableStateOf(AppearancePalette.fromStoredPreference(prefs.getString("palette", null)))
         private set
+    private var dynamicBase by mutableStateOf(AppearancePalette.fromWire(prefs.getString("dynamic_base", null))
+        ?: AppearancePalette.LIQUID_GLASS)
+    val activePalette: AppearancePalette get() = palette ?: dynamicBase
     private var committedOpacity by mutableIntStateOf(prefs.getInt("opacity", DEFAULT_GLASS_OPACITY)
         .coerceIn(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY))
     private var previewOpacity by mutableStateOf<Int?>(null)
@@ -63,8 +66,9 @@ internal class AppearanceState(context: Context) {
     }
 
     fun followSystemPalette() {
+        dynamicBase = activePalette
         palette = null
-        prefs.edit().putString("palette", "dynamic").apply()
+        prefs.edit().putString("palette", "dynamic").putString("dynamic_base", dynamicBase.wire).apply()
     }
 
     fun previewOpacity(value: Int) {
@@ -178,8 +182,8 @@ internal fun AppearanceBackdrop(appearance: AppearanceState, content: @Composabl
     var dimensions by remember { mutableStateOf(IntSize.Zero) }
     var origin by remember { mutableStateOf(Offset.Zero) }
     val scene = WallpaperScene(
-        appearanceBackdropColors(appearance.palette, scheme, glass.dark), glass.dark,
-        appearance.palette == AppearancePalette.PURE_WHITE,
+        appearanceBackdropColors(appearance.activePalette, scheme, glass.dark), glass.dark,
+        appearance.activePalette == AppearancePalette.PURE_WHITE,
         photo, glass.photoScrim(scheme), dimensions, origin,
         scheme.primary, scheme.tertiary,
     )

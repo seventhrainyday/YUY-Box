@@ -12,7 +12,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -110,7 +109,7 @@ internal val LocalFrostedSample = staticCompositionLocalOf<ImageBitmap?> { null 
 @Composable
 internal fun FrostedGlass(
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(28.dp),
+    shape: Shape = MaterialTheme.shapes.extraLarge,
     selected: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
@@ -119,10 +118,12 @@ internal fun FrostedGlass(
     val scene = LocalWallpaper.current
     var position by remember { mutableStateOf(Offset.Zero) }
     val fill = glass.card(scheme, selected)
-    val border = if(selected) listOf(Color(0xFF27E6FA),Color(0xFF9CEEFF),Color(0xFF45C9F7))
+    val rim = glass.outline(scheme, selected)
+    val glow = if (selected) glass.accent(scheme) else Color(0xFF243A76)
+    val border = if (selected) listOf(rim, Color.White.copy(alpha = .28f).compositeOver(rim), rim)
         else listOf(Color.White.copy(alpha=.85f),Color.White.copy(alpha=.16f),Color(0xFFB4D3FF).copy(alpha=.65f))
     Box(modifier.onGloballyPositioned { position=it.positionInRoot() }
-        .shadow(if(selected) 14.dp else 8.dp, shape, ambientColor=if(selected) Color.Cyan else Color(0xFF243A76), spotColor=if(selected) Color.Cyan else Color(0xFF243A76))
+        .shadow(if(selected) 14.dp else 8.dp, shape, ambientColor = glow, spotColor = glow)
         .clip(shape).border(if(selected) 1.5.dp else .8.dp, Brush.linearGradient(border),shape)) {
         val sample = LocalFrostedSample.current
         if (scene != null && sample != null) {

@@ -78,7 +78,6 @@ import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
-import com.yuybox.app.ui.theme.AppearancePalette
 import com.yuybox.app.ui.theme.AppearanceState
 import com.yuybox.app.ui.theme.MAX_GLASS_OPACITY
 import com.yuybox.app.ui.theme.MIN_GLASS_OPACITY
@@ -115,6 +114,7 @@ private fun AppearanceSettingsCard(
 ) {
     val scheme = MaterialTheme.colorScheme
     var moreOpen by remember { mutableStateOf(false) }
+    var confirmSystemAccent by remember { mutableStateOf(false) }
     val dynamic = appearance.palette == null && ui.settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -130,10 +130,11 @@ private fun AppearanceSettingsCard(
                         text = { Text(tr("动态取色：", "Dynamic color: ") + if (dynamic) tr("已开启", "On") else tr("已关闭", "Off")) },
                         enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
                         onClick = {
-                            val checked = !dynamic
-                            if (checked) appearance.followSystemPalette()
-                            viewModel.updateSettings { it.copy(dynamicColor = checked) }
                             moreOpen = false
+                            if (dynamic) {
+                                appearance.selectPalette(appearance.activePalette)
+                                viewModel.updateSettings { it.copy(dynamicColor = false) }
+                            } else confirmSystemAccent = true
                         },
                     )
                     if (hasPhoto) DropdownMenuItem(text = { Text(tr("恢复默认背景", "Reset background")) }, enabled = !appearance.changingPhoto, onClick = { onClearPhoto(); moreOpen = false })
@@ -141,7 +142,20 @@ private fun AppearanceSettingsCard(
                 }
             }
         }
-        ThemePalettePicker(if (dynamic) null else appearance.palette ?: AppearancePalette.LIQUID_GLASS) { preset ->
+        if (confirmSystemAccent) AlertDialog(
+            onDismissRequest = { confirmSystemAccent = false },
+            title = { Text(tr("开启动态取色？", "Use dynamic accents?")) },
+            text = { Text(tr("系统壁纸将提供按钮和选中态的强调色。保留当前主题的背景与卡片，关闭后恢复原强调色。",
+                "Use wallpaper accents for buttons and selections. Your theme's background and cards stay in place. Turn this off to restore your accents.")) },
+            confirmButton = { TextButton(onClick = {
+                confirmSystemAccent = false
+                appearance.followSystemPalette()
+                viewModel.updateSettings { it.copy(dynamicColor = true) }
+            }) { Text(tr("开启", "Enable")) } },
+            dismissButton = { TextButton(onClick = { confirmSystemAccent = false }) { Text(tr("取消", "Cancel")) } },
+        )
+        if (dynamic) Text(tr("动态取色已开启，仅使用系统强调色。", "Dynamic accents are on. Your theme surfaces are unchanged."), style = MaterialTheme.typography.bodySmall)
+        ThemePalettePicker(appearance.activePalette) { preset ->
             appearance.selectPalette(preset)
             viewModel.updateSettings { s -> s.copy(dynamicColor = false, themeMode = preset.themeModeOnSelect(s.themeMode)) }
         }

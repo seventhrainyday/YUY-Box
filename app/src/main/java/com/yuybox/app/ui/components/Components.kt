@@ -82,24 +82,33 @@ fun YuyCard(
 ) {
     val action = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
     FrostedGlass(modifier.then(action), MaterialTheme.shapes.extraLarge, selected) {
-        if (tone == GlassCardTone.HERO && LocalGlass.current.dark) {
+        if (tone == GlassCardTone.HERO) {
+            val glass = LocalGlass.current
             val scheme = MaterialTheme.colorScheme
+            val primary = glass.accent(scheme)
+            val secondary = glass.accent2(scheme)
             Canvas(Modifier.matchParentSize()) {
                 val w = size.width
                 val h = size.height
                 fun glow(center: Offset, radius: Float, color: Color) {
                     drawCircle(Brush.radialGradient(listOf(color, color.copy(alpha = 0f)), center, radius), radius, center)
                 }
-                glow(Offset(0f, h * .34f), w * .15f, scheme.primary.copy(alpha = .24f))
-                glow(Offset(w * .75f, 0f), w * .19f, scheme.tertiary.copy(alpha = .34f))
+                if (glass.dark) {
+                    glow(Offset(0f, h * .34f), w * .15f, primary.copy(alpha = .24f))
+                    glow(Offset(w * .75f, 0f), w * .19f, secondary.copy(alpha = .34f))
+                } else {
+                    drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha = .47f), Color.Transparent)))
+                    glow(Offset(w * .72f, 0f), w * .38f, Color.White.copy(alpha = .6f))
+                }
                 val crest = Path().apply {
                     moveTo(w * .28f, h * .43f)
                     cubicTo(w * .66f, h * .51f, w * .61f, h * .12f, w, h * .29f)
                     cubicTo(w * .65f, h * .22f, w * .73f, h * .46f, w * .28f, h * .43f)
                     close()
                 }
-                drawPath(crest, Brush.horizontalGradient(listOf(Color.Transparent,
-                    scheme.primary.copy(alpha = .13f), scheme.tertiary.copy(alpha = .05f)), startX = w * .3f))
+                val glint = if (glass.dark) listOf(Color.Transparent, primary.copy(alpha = .13f), secondary.copy(alpha = .05f))
+                    else listOf(Color.Transparent, Color.White.copy(alpha = .62f), primary.copy(alpha = .09f))
+                drawPath(crest, Brush.horizontalGradient(glint, startX = w * .3f))
             }
         }
         Column(Modifier.fillMaxWidth().padding(contentPadding), content=content)
@@ -233,7 +242,7 @@ fun LatencyBadge(ms: Int?, modifier: Modifier = Modifier, text: String? = null) 
     val color = latencyColor(ms)
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(LocalGlass.current.radius(10.dp)),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = color,
         border = BorderStroke(1.dp, color.copy(alpha = 0.4f)),
@@ -325,7 +334,7 @@ fun EmptyState(title: String, subtitle: String? = null, modifier: Modifier = Mod
 
 @Composable
 fun PillText(text: String, modifier: Modifier = Modifier, container: Color = MaterialTheme.colorScheme.secondaryContainer, content: Color = MaterialTheme.colorScheme.onSecondaryContainer) {
-    Surface(modifier = modifier, shape = RoundedCornerShape(8.dp), color = container) {
+    Surface(modifier = modifier, shape = MaterialTheme.shapes.extraSmall, color = container) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,

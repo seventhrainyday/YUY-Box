@@ -113,12 +113,12 @@ internal val DarkColors = darkColorScheme(
     surfaceContainerHighest = Color(0xFF26312C),
 )
 
-private val YuyShapes = Shapes(
-    extraSmall = RoundedCornerShape(8.dp),
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
-    extraLarge = RoundedCornerShape(28.dp),
+private fun yuyShapes(corners: CornerSize) = Shapes(
+    extraSmall = RoundedCornerShape(corners.radius(8.dp)),
+    small = RoundedCornerShape(corners.radius(12.dp)),
+    medium = RoundedCornerShape(corners.radius(16.dp)),
+    large = RoundedCornerShape(corners.radius(22.dp)),
+    extraLarge = RoundedCornerShape(corners.radius(28.dp)),
 )
 
 private val baseTypography = Typography()
@@ -136,6 +136,10 @@ internal fun YuyBoxTheme(
     settings: AppSettings,
     palette: AppearancePalette? = null,
     opacity: Int = DEFAULT_GLASS_OPACITY,
+    corners: CornerSize = CornerSize.LARGE,
+    compactNodes: Boolean = false,
+    accent: Color? = null,
+    dynamicBase: AppearancePalette = AppearancePalette.LIQUID_GLASS,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -146,19 +150,23 @@ internal fun YuyBoxTheme(
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
-    val colors = remember(dark, palette, settings.dynamicColor, context) {
-        if (palette != null) {
-            presetColorScheme(palette, dark)
-        } else if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        } else {
-            presetColorScheme(AppearancePalette.LIQUID_GLASS, dark)
-        }
+    val active = palette ?: dynamicBase
+    val accents = remember(dark, palette, settings.dynamicColor, context, accent) {
+        if (palette == null && settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val system = if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            AccentPair(system.primary, system.tertiary)
+        } else accent?.let(::customAccents)
+    }
+    val colors = remember(dark, active, accents) {
+        presetColorScheme(active, dark).withAccents(active, dark, accents)
     }
     val language = remember(settings.language) { resolveLanguage(settings.language) }
-    val glass = remember(dark, opacity) { GlassTokens(opacity, dark) }
+    val shapes = remember(corners) { yuyShapes(corners) }
+    val glass = remember(dark, opacity, active, corners, compactNodes, accents) {
+        GlassTokens(opacity, dark, active, corners, compactNodes, accents)
+    }
     CompositionLocalProvider(LocalSchedule provides schedule, LocalAppLanguage provides language, LocalGlass provides glass, LocalContentColor provides colors.onBackground) {
-        MaterialTheme(colorScheme = colors, shapes = YuyShapes, typography = YuyTypography, content = content)
+        MaterialTheme(colorScheme = colors, shapes = shapes, typography = YuyTypography, content = content)
     }
 }
 

@@ -43,6 +43,7 @@ import com.yuybox.app.ui.components.PillText
 import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.icons.YuyIcons
 import com.yuybox.app.ui.theme.AppearancePalette
+import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.themePreviewColors
 import com.yuybox.app.ui.theme.presetColorScheme
 import com.yuybox.app.ui.theme.tr
@@ -77,15 +78,13 @@ private fun ThemePhonePreview(preset: AppearancePalette, selected: Boolean, modi
     val scheme = presetColorScheme(preset, dark)
     val maxWidth = (LocalConfiguration.current.screenHeightDp / 11).coerceIn(60, 90).dp
     val colors = themePreviewColors(preset)
-    val accent = when (preset) {
-        AppearancePalette.MINT -> Color(0xFF60D3B2)
-        AppearancePalette.SAKURA -> Color(0xFFEC80A4)
-        else -> Color(0xFF29C6E3)
-    }
+    val glass = LocalGlass.current
+    val accent = glass.copy(palette = preset, dark = dark, accents = null).accent(scheme)
+    val selectedRim = glass.outline(MaterialTheme.colorScheme, true)
     val label = tr(preset.zh, preset.en)
     Column(modifier.semantics { this.selected = selected; contentDescription = label }.clickable(role = Role.RadioButton, onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.widthIn(max = maxWidth).fillMaxWidth().border(if (selected) 2.dp else 0.dp, if (selected) Color(0xFF55E7FB) else Color.Transparent, RoundedCornerShape(14.dp)).padding(4.dp)) {
-            Box(Modifier.fillMaxWidth().aspectRatio(.52f).shadow(6.dp, RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp)).background(Brush.linearGradient(colors))) {
+        Box(Modifier.widthIn(max = maxWidth).fillMaxWidth().border(if (selected) 2.dp else 0.dp, if (selected) selectedRim else Color.Transparent, RoundedCornerShape(glass.radius(14.dp))).padding(4.dp)) {
+            Box(Modifier.fillMaxWidth().aspectRatio(.52f).shadow(6.dp, MaterialTheme.shapes.small).clip(MaterialTheme.shapes.small).background(Brush.linearGradient(colors))) {
                 Canvas(Modifier.fillMaxSize()) {
                     val cy = size.height * .35f
                     val r = size.width * .24f
@@ -108,7 +107,7 @@ private fun ThemePhonePreview(preset: AppearancePalette, selected: Boolean, modi
                     Text(tr("未连接", "Offline"), fontSize = 6.sp, lineHeight = 8.sp, maxLines = 1, color = scheme.onSurface)
                     Text(tr("点击连接", "Tap to connect"), fontSize = 4.sp, lineHeight = 6.sp, maxLines = 1, color = scheme.onSurfaceVariant)
                     Spacer(Modifier.weight(.09f))
-                    Column(Modifier.fillMaxWidth().background(scheme.surface.copy(alpha = .55f), RoundedCornerShape(6.dp)).padding(4.dp)) {
+                    Column(Modifier.fillMaxWidth().background(scheme.surface.copy(alpha = .55f), RoundedCornerShape(glass.radius(6.dp))).padding(4.dp)) {
                         Text(tr("◎ 节点", "◎ Profile"), fontSize = 5.sp, lineHeight = 7.sp, maxLines = 1, color = scheme.onSurfaceVariant)
                         Text(tr("选择节点  ›", "Choose profile  ›"), fontSize = 5.sp, lineHeight = 7.sp, maxLines = 1, color = scheme.onSurface)
                     }
@@ -120,7 +119,7 @@ private fun ThemePhonePreview(preset: AppearancePalette, selected: Boolean, modi
                     Box(Modifier.fillMaxWidth(.34f).height(1.dp).background(scheme.onSurface.copy(alpha = .45f), CircleShape))
                 }
             }
-            if (selected) Box(Modifier.align(Alignment.TopEnd).size(21.dp).background(Color(0xFF1CCDE8), CircleShape).border(1.dp, Color.White, CircleShape), contentAlignment = Alignment.Center) { Icon(YuyIcons.Check, null, Modifier.size(16.dp), tint = Color.White) }
+            if (selected) Box(Modifier.align(Alignment.TopEnd).size(21.dp).background(MaterialTheme.colorScheme.primary, CircleShape).border(1.dp, Color.White, CircleShape), contentAlignment = Alignment.Center) { Icon(YuyIcons.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onPrimary) }
         }
         Spacer(Modifier.height(2.dp))
         Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
