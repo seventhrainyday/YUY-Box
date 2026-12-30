@@ -31,23 +31,42 @@ class NodeBatchTest {
     private val remote = manual.copy(id = "remote", name = "Remote", server = "remote.example", groupId = "work",
         source = ProfileSource.SUBSCRIPTION, subscriptionId = sub.id)
     private val nodes = listOf(manual, remote)
+    private val work = NodeGroup("work")
     private val both = setOf(manual.id, remote.id)
 
     @Test fun searchAndGroupRestrictTheFloatingAndMultiSelectTargets() {
-        val filter = NodeFilter(nodes, "remote", "work")
-        val rows = NodeRows(filter, filter.matching())
+        val matches = NodeMatches(nodes, "remote")
+        val rows = matches.rows(work)
+        val filter = rows.filter
         assertEquals(listOf(remote), rows.batchProfiles(filter, both))
         assertEquals(listOf(remote), rows.batchProfiles(filter, both, both))
         assertTrue(rows.batchProfiles(filter, both, setOf("manual")).isEmpty())
         assertTrue(rows.batchProfiles(filter, setOf("manual"), both).isEmpty())
-        assertTrue(filter.copy(group = UNGROUPED).matching().isEmpty())
-        assertEquals(listOf(manual), filter.copy(query = "", group = UNGROUPED).matching())
+        assertEquals(1, matches.count(null))
+        assertEquals(1, matches.count(work))
+        assertEquals(0, matches.count(UNGROUPED))
+        assertTrue(matches.rows(UNGROUPED).rows.isEmpty())
+        assertEquals(listOf(manual), NodeMatches(nodes, "").rows(UNGROUPED).rows)
+    }
+
+    @Test fun groupCountsIncludeDisabledNodesAndMatchSortedRowsEvenForEmptyGroups() {
+        val legacyId = NodeGroup("__ungrouped__")
+        val disabled = remote.copy(id = "disabled", enabled = false)
+        val extra = remote.copy(id = "legacy", groupId = legacyId.id)
+        val matches = NodeMatches(nodes + disabled + extra, "") { it.reversed() }
+        assertEquals(4, matches.count(null))
+        assertEquals(1, matches.count(UNGROUPED))
+        assertEquals(listOf(extra), matches.rows(legacyId).rows)
+        assertEquals(listOf(disabled, remote), matches.rows(work).rows)
+        assertEquals(2, matches.count(work))
+        assertEquals(0, matches.count(NodeGroup("empty")))
+        assertEquals(0, NodeMatches(emptyList(), "").count(null))
     }
 
     @Test fun pendingDebouncedSearchAndRepositoryChangesCannotProbeOldRows() {
         val filter = NodeFilter(nodes, "", null)
         val rows = NodeRows(filter, nodes)
-        for (next in listOf(filter.copy(query = "new"), filter.copy(group = "work"),
+        for (next in listOf(filter.copy(query = "new"), filter.copy(group = work),
             filter.copy(profiles = listOf(manual, remote.copy(name = "changed"))))) {
             assertTrue(rows.batchProfiles(next, both).isEmpty())
             assertTrue(rows.batchProfiles(next, both, both).isEmpty())
@@ -86,8 +105,8 @@ class NodeBatchTest {
     }
 
     @Test fun sameIdCannotSubstituteAChangedOrHiddenNodeAfterTheTap() {
-        val filter = NodeFilter(nodes, "remote", "work")
-        val selected = NodeRows(filter, filter.matching()).batchProfiles(filter, both, both)
+        val rows = NodeMatches(nodes, "remote").rows(work)
+        val selected = rows.batchProfiles(rows.filter, both, both)
         for (replacement in listOf(remote.copy(groupId = null), remote.copy(server = "other.example"),
             remote.copy(port = 8080), remote.copy(name = "replacement"), remote.copy(engineOverride = KernelEngine.XRAY))) {
             assertTrue(batchTestProfiles(listOf(manual, replacement), listOf(sub), selected).isEmpty())

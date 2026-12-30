@@ -30,6 +30,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +55,7 @@ import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.SubscriptionWarningUi
 import com.yuybox.core.model.UpdatePath
 import com.yuybox.app.sub.SubscriptionUpdatePolicy
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -219,13 +221,24 @@ private fun SubscriptionCard(
             } else if (info.used > 0) {
                 Text(tr("已用 ${formatBytes(info.used)}", "Used ${formatBytes(info.used)}"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (info.hasExpire) {
-                val expireMillis = info.expireEpochSeconds * 1000L
-                val expired = expireMillis < System.currentTimeMillis()
+            subscriptionExpiryMillis(info.expireEpochSeconds)?.let { expireMillis ->
+                val now by produceState(System.currentTimeMillis(), expireMillis) {
+                    while (value < expireMillis) {
+                        delay(60_000)
+                        value = System.currentTimeMillis()
+                    }
+                }
+                val days = subscriptionRemainingDays(info.expireEpochSeconds, now)
+                val remaining = when (val count = days) {
+                    null -> ""
+                    0L -> tr("（已过期）", " (expired)")
+                    1L -> tr(" · 剩余 1 天", " · 1 day left")
+                    else -> tr(" · 剩余 $count 天", " · $count days left")
+                }
                 Text(
-                    tr("到期时间：${formatDateTime(expireMillis)}", "Expires: ${formatDateTime(expireMillis)}") + if (expired) tr("（已过期）", " (expired)") else "",
+                    tr("到期时间：${formatDateTime(expireMillis)}", "Expires: ${formatDateTime(expireMillis)}") + remaining,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (expired) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (days == 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

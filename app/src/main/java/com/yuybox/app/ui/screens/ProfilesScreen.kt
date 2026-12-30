@@ -33,7 +33,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -46,7 +45,6 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -65,7 +63,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.sp
@@ -129,8 +126,6 @@ internal fun sensitiveProfileClip(link: String): android.content.ClipData =
         }
     }
 
-private enum class ProfileSort { MANUAL, NAME, LATENCY, PROTOCOL }
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
@@ -140,7 +135,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     val clipboardEmptyMsg = tr("剪贴板为空", "Clipboard is empty")
     val scanPromptMsg = tr("请对准二维码", "Align the QR code")
     var query by remember { mutableStateOf("") }
-    var filterGroup by remember { mutableStateOf<String?>(null) }
+    var filterGroup by remember { mutableStateOf<NodeGroup?>(null) }
     var sortMode by remember { mutableStateOf(ProfileSort.MANUAL) }
     var selectionMode by remember { mutableStateOf(false) }
     var selection by remember { mutableStateOf(setOf<String>()) }
@@ -153,7 +148,6 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     var deleteConfirm by remember { mutableStateOf<Set<String>?>(null) }
     var manageMenu by remember { mutableStateOf(false) }
     var addSubOpen by remember { mutableStateOf(false) }
-    var filtersOpen by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
@@ -183,36 +177,44 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         if (selectionMode && ids.isEmpty()) selectionMode = false
     }
 
+    LaunchedEffect(ui.groups, filterGroup) {
+        val id = filterGroup?.id
+        if (id != null && ui.groups.none { it.id == id }) filterGroup = null
+    }
     val filter = NodeFilter(ui.profiles, query.trim(), filterGroup)
-    val result by produceState(
-        initialValue = NodeRows(filter, ui.profiles),
-        filter, sortMode, ui.latencies, ui.outboundDelays, ui.profileTags,
+    val byLatency = sortMode == ProfileSort.LATENCY
+    val manualRows = remember(ui.profiles) { NodeMatches(ui.profiles, "") }
+    val matches by produceState(
+        initialValue = manualRows,
+        ui.profiles, filter.query, sortMode,
+        ui.latencies.takeIf { byLatency }, ui.outboundDelays.takeIf { byLatency }, ui.profileTags.takeIf { byLatency },
     ) {
+        if (filter.query.isEmpty() && sortMode == ProfileSort.MANUAL) {
+            value = manualRows
+            return@produceState
+        }
         if (filter.query.isNotEmpty()) delay(220)
-        val sorted = withContext(Dispatchers.Default) {
-            val base = filter.matching()
-            when (sortMode) {
-                ProfileSort.MANUAL -> base
-                ProfileSort.NAME -> base.sortedWith(compareBy({ it.name.lowercase() }, { it.id }))
-                ProfileSort.PROTOCOL -> base.sortedWith(compareBy({ it.type }, { it.name.lowercase() }))
-                ProfileSort.LATENCY -> base.sortedWith(
-                    compareBy(
-                        {
-                            nodeMeasuredLatency(ui, it.id) ?: Int.MAX_VALUE
-                        },
-                        { it.name.lowercase() },
-                    ),
-                )
+        value = withContext(Dispatchers.Default) {
+            NodeMatches(ui.profiles, filter.query) { base ->
+                when (sortMode) {
+                    ProfileSort.MANUAL -> base
+                    ProfileSort.NAME -> base.sortedWith(compareBy({ it.name.lowercase() }, { it.id }))
+                    ProfileSort.PROTOCOL -> base.sortedWith(compareBy({ it.type }, { it.name.lowercase() }))
+                    ProfileSort.LATENCY -> base.sortedWith(
+                        compareBy({ nodeMeasuredLatency(ui, it.id) ?: Int.MAX_VALUE }, { it.name.lowercase() }),
+                    )
+                }
             }
         }
-        value = NodeRows(filter, sorted)
     }
+    val result = remember(matches, filterGroup) { matches.rows(filterGroup) }
+    LaunchedEffect(result.filter.group, result.filter.query, sortMode) { listState.scrollToItem(0) }
     val filtered = result.rows
 
     // 拖拽排序：只允许手动顺序模式；把手动顺序里的可见拖拽合并回全量顺序，
     // 过滤/搜索时未显示的节点保持在原槽位，不会改写跨组/跨订阅顺序。
     val reorderState = rememberReorderState { from, to ->
-        if (sortMode == ProfileSort.MANUAL) {
+        if (sortMode == ProfileSort.MANUAL && result.filter == filter) {
             val allIds = ui.profiles.map { it.id }
             val visibleIds = filtered.map { it.id }
             val next = reorderVisibleNodes(allIds, visibleIds, from, to)
@@ -252,7 +254,6 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                     DropdownMenu(expanded = manageMenu, onDismissRequest = { manageMenu = false }) {
                         DropdownMenuItem(text = { Text(tr("导入 / 添加节点", "Import / Add nodes")) }, onClick = { manageMenu = false; importSheet = true })
                         DropdownMenuItem(text = { Text(tr("订阅管理", "Manage subscriptions")) }, onClick = { manageMenu = false; viewModel.selectScreen(AppScreen.SUBSCRIPTIONS) })
-                        DropdownMenuItem(text = { Text(tr("筛选和排序", "Filter and sort")) }, onClick = { manageMenu = false; filtersOpen = !filtersOpen })
                         DropdownMenuItem(
                             text = { Text(tr("多选", "Multi-select")) },
                             onClick = {
@@ -295,7 +296,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(YuyIcons.Search, contentDescription = null, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Box(Modifier.weight(1f)) {
-                                    if (query.isEmpty()) Text(tr("搜索节点、国家或协议", "Search nodes, country or protocol"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    if (query.isEmpty()) Text(tr("搜索节点、国家或协议", "Search nodes, country or protocol"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     inner()
                                 }
                                 if (query.isNotEmpty()) Icon(YuyIcons.Close, contentDescription = tr("清空搜索", "Clear search"), modifier = Modifier.size(20.dp).clickable { query = "" })
@@ -303,22 +304,22 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                         },
                     )
                 }
-                NodeRoundButton(YuyIcons.Tune, tr("筛选和排序", "Filter and sort")) { filtersOpen = !filtersOpen }
-            }
-            if (filtersOpen) {
-                LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item { FilterChip(selected = filterGroup == null, onClick = { filterGroup = null }, label = { Text(tr("全部", "All")) }) }
-                    item { FilterChip(selected = filterGroup == UNGROUPED, onClick = { filterGroup = UNGROUPED }, label = { Text(tr("未分组", "Ungrouped")) }) }
-                    items(ui.groups, key = { it.id }) { group ->
-                        FilterChip(selected = filterGroup == group.id, onClick = { filterGroup = group.id }, label = { Text(group.name) })
+                GlassCapsule {
+                    Row(
+                        Modifier.testTag("node-add-subscription").clickable { addSubOpen = true }
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(YuyIcons.Add, tr("添加订阅", "Add subscription"), Modifier.size(18.dp))
+                        Text(tr("订阅", "Subscribe"), style = MaterialTheme.typography.labelLarge)
                     }
                 }
-                DropdownField(
-                    label = tr("排序", "Sort"), value = sortMode.name,
-                    options = listOf(ProfileSort.MANUAL.name to tr("手动顺序（长按手柄拖拽）", "Manual (hold handle to reorder)"), ProfileSort.LATENCY.name to tr("延迟从低到高", "Latency"), ProfileSort.NAME.name to tr("名称", "Name"), ProfileSort.PROTOCOL.name to tr("协议", "Protocol")),
-                    onSelect = { sortMode = ProfileSort.valueOf(it) }, modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                )
             }
+            NodeGroupBar(
+                groups = ui.groups, matches = matches, selected = filterGroup, onSelect = { filterGroup = it },
+                sort = sortMode, onSort = { sortMode = it },
+            )
             if (selectionMode) {
                 val selected = remember(result, filter, eligible, selection) { result.batchProfiles(filter, eligible, selection) }
                 val session = viewModel.batchUrlSession.collectAsStateWithLifecycle().value
@@ -380,30 +381,10 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(density.listGap),
             ) {
-                item(key = "subscriptions") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (ui.subscriptions.isEmpty()) {
-                            YuyCard(onClick = { addSubOpen = true }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    NodeOrb(null, 46)
-                                    Column(Modifier.weight(1f)) {
-                                        Text(tr("我的订阅", "My subscriptions"), style = MaterialTheme.typography.titleMedium)
-                                        Text(tr("添加订阅以同步节点", "Add a subscription to sync nodes"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    Icon(YuyIcons.Add, contentDescription = null)
-                                }
-                            }
-                        } else ui.subscriptions.forEach { subscription ->
-                            NodeSubscriptionCard(subscription, ui.busy || ui.refreshingSubscriptions || !subscription.enabled, onManage = { viewModel.selectScreen(AppScreen.SUBSCRIPTIONS) }, onUpdate = { viewModel.updateSubscription(subscription.id) })
-                        }
-                    }
-                }
-                item(key = "preferred") {
-                    Column(verticalArrangement = Arrangement.spacedBy(density.preferredGap)) {
-                        if (preferred.isNotEmpty()) {
-                            NodeSectionHeading(tr("优选节点", "Preferred nodes"),
-                                tr("手动拖拽 ↕", "Manual order ↕"), onAction = { sortMode = ProfileSort.MANUAL },
-                                count = preferred.size)
+                if (preferred.isNotEmpty()) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(density.preferredGap)) {
+                            NodeSectionHeading(tr("优选节点", "Preferred nodes"), preferred.size)
                             preferred.forEach { profile ->
                                 ProfileCard(
                                     profile = profile,
@@ -442,34 +423,25 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                                     onResetTraffic = { viewModel.resetProfileTraffic(profile.id) },
                                 )
                             }
+                            if (otherProfiles.isNotEmpty()) {
+                                NodeSectionHeading(tr("其他节点", "Other nodes"), otherProfiles.size)
+                            }
                         }
-                        if (preferred.isEmpty()) {
-                            val manual = sortMode == ProfileSort.MANUAL
-                            NodeSectionHeading(
-                                tr("全部节点", "All nodes"),
-                                if (manual) tr("按延迟排序 ↕", "By latency ↕") else tr("手动拖拽 ↕", "Manual order ↕"),
-                                onAction = { sortMode = if (manual) ProfileSort.LATENCY else ProfileSort.MANUAL },
-                                count = filtered.size,
-                            )
-                        } else if (otherProfiles.isNotEmpty()) {
-                            NodeSectionHeading(tr("其他节点", "Other nodes"), tr("筛选和排序", "Filter and sort"),
-                                onAction = { filtersOpen = !filtersOpen }, count = otherProfiles.size)
-                        }
-                        if (filtered.isEmpty()) EmptyState(
-                            title = if (ui.profiles.isEmpty()) tr("还没有节点", "No profiles yet") else tr("没有匹配的节点", "No matching profiles"),
-                            subtitle = if (ui.profiles.isEmpty()) tr("点右上角更多菜单导入节点或添加订阅", "Open the top-right menu to import nodes or add subscriptions") else tr("试试清空搜索或切换分组筛选", "Clear search or switch group filters"), icon = YuyIcons.Search,
-                        )
                     }
                 }
+                if (filtered.isEmpty()) item {
+                    EmptyState(
+                        title = if (ui.profiles.isEmpty()) tr("还没有节点", "No profiles yet") else tr("没有匹配的节点", "No matching profiles"),
+                        subtitle = if (ui.profiles.isEmpty()) tr("点右上角更多菜单导入节点或添加订阅", "Open the top-right menu to import nodes or add subscriptions") else tr("试试清空搜索或切换分组筛选", "Clear search or switch group filters"), icon = YuyIcons.Search,
+                    )
+                }
                 itemsIndexed(otherProfiles, key = { _, profile -> profile.id }) { index, profile ->
-                    val manualSort = sortMode == ProfileSort.MANUAL
-                    val lazyIndex = index + NODE_LIST_HEADER_COUNT
-                    val dragEnabled = manualSort && !selectionMode
-                    val isDragging = reorderState.isDraggingIndex(lazyIndex)
-                    val isTarget = reorderState.isTargetIndex(lazyIndex)
+                    val dragEnabled = sortMode == ProfileSort.MANUAL && result.filter == filter && !selectionMode
+                    val isDragging = reorderState.isDraggingIndex(index)
+                    val isTarget = reorderState.isTargetIndex(index)
                     Row(Modifier.fillMaxWidth().graphicsLayer { translationY = if (isDragging) reorderState.offsetY else 0f }.zIndex(if (isDragging) 1f else 0f), verticalAlignment = Alignment.CenterVertically) {
                         if (dragEnabled) {
-                            Box(Modifier.size(32.dp).reorderHandle(reorderState, lazyIndex, listState, enabled = dragEnabled), contentAlignment = Alignment.Center) {
+                            Box(Modifier.size(32.dp).reorderHandle(reorderState, index, listState, enabled = dragEnabled), contentAlignment = Alignment.Center) {
                                 Icon(YuyIcons.SwapVert, contentDescription = tr("长按拖动排序", "Long-press to reorder"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }

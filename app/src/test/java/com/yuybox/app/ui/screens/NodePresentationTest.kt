@@ -131,14 +131,13 @@ class NodePresentationTest {
         }
     }
 
-    @Test fun droppingOnEitherHeaderMovesToFirstVisibleSlotAndLeavesOtherGroupsInPlace() {
+    @Test fun draggingUsesActualRowIndicesAndLeavesOtherGroupsInPlace() {
         val all = listOf("hidden", "a", "other", "b", "c")
         val visible = listOf("a", "b", "c")
-        for (target in 0..2) {
-            assertEquals(listOf("hidden", "c", "other", "a", "b"), reorderVisibleNodes(all, visible, 4, target))
-        }
+        assertEquals(listOf("hidden", "c", "other", "a", "b"), reorderVisibleNodes(all, visible, 2, 0))
+        assertEquals(listOf("hidden", "b", "other", "c", "a"), reorderVisibleNodes(all, visible, 0, 2))
         assertEquals(all, reorderVisibleNodes(all, visible, 0, 3))
-        assertEquals(all, reorderVisibleNodes(all, visible.reversed(), 4, 0))
-        assertEquals(all, reorderVisibleNodes(all, visible, 4, -1))
+        assertEquals(all, reorderVisibleNodes(all, visible.reversed(), 2, 0))
+        assertEquals(all, reorderVisibleNodes(all, visible, 2, -1))
     }
 }

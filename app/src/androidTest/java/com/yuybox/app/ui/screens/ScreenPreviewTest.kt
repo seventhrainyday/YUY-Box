@@ -55,6 +55,7 @@ import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.Subscription
 import com.yuybox.core.model.SubscriptionInfo
@@ -224,14 +225,15 @@ class ScreenPreviewTest {
             val now = System.currentTimeMillis()
             val nodes = listOf(
                 ProxyProfile("east", Protocols.VLESS, "🇭🇰 香港 HK-01", "east.example", 443,
-                    fields = mapOf(FieldKeys.REALITY to "true"), source = ProfileSource.SUBSCRIPTION, subscriptionId = "demo"),
-                ProxyProfile("west", Protocols.HYSTERIA2, "🇯🇵 日本 JP-02", "west.example", 443),
+                    fields = mapOf(FieldKeys.REALITY to "true"), source = ProfileSource.SUBSCRIPTION, subscriptionId = "demo", groupId = "east-asia"),
+                ProxyProfile("west", Protocols.HYSTERIA2, "🇯🇵 日本 JP-02", "west.example", 443, groupId = "east-asia"),
                 ProxyProfile("south", Protocols.TROJAN, "🇸🇬 新加坡 SG-01", "south.example", 443),
                 ProxyProfile("other", Protocols.VMESS, "未测速节点", "other.example", 443),
             )
             compose.runOnIdle {
                 snapshot.value = snapshot.value.copy(
                     selectedScreen = AppScreen.PROFILES, settings = snapshot.value.settings.copy(selectedProfileId = "east"),
+                    groups = listOf(ProxyGroup("east-asia", "东亚"), ProxyGroup("empty", "空分组")),
                     profiles = nodes, subscriptions = listOf(Subscription("demo", "布局测试订阅", "https://demo.example/",
                         info = SubscriptionInfo(download = 3L shl 30, total = 8L shl 30, expireEpochSeconds = now / 1000 + 259200))),
                     latencies = nodes.zip(listOf(38, 56, 62)).associate { (node, delay) ->
@@ -239,7 +241,27 @@ class ScreenPreviewTest {
                     },
                 )
             }
-            compose.onNodeWithText("按延迟排序 ↕").performClick()
+            compose.onNodeWithText("布局测试订阅").assertDoesNotExist()
+            compose.onNodeWithTag("node-add-subscription").assertIsDisplayed().performClick()
+            compose.onNodeWithText("添加订阅").assertIsDisplayed()
+            compose.onNodeWithText("取消").performClick()
+            val groups = compose.onNodeWithTag("node-groups").assertIsDisplayed()
+            val sort = compose.onNodeWithTag("node-sort").assertIsDisplayed()
+            val barBounds = groups.fetchSemanticsNode().boundsInRoot
+            assertTrue("The sort menu should remain beside the groups", sort.fetchSemanticsNode().boundsInRoot.center.y in barBounds.top..barBounds.bottom)
+            compose.onNodeWithText("全部").assertIsSelected().assertTextEquals("全部", "4")
+            compose.onNodeWithText("未分组").assertTextEquals("未分组", "2")
+            groups.performScrollToKey("east-asia")
+            compose.onNodeWithText("东亚").assertTextEquals("东亚", "2").performClick().assertIsSelected()
+            compose.onNodeWithText("香港 HK-01", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithText("新加坡 SG-01", useUnmergedTree = true).assertDoesNotExist()
+            groups.performScrollToKey("empty")
+            compose.onNodeWithText("空分组").assertTextEquals("空分组", "0").performClick()
+            compose.onNodeWithText("没有匹配的节点").assertIsDisplayed()
+            compose.runOnIdle { snapshot.value = snapshot.value.copy(groups = snapshot.value.groups.take(1)) }
+            compose.onNodeWithText("全部").assertIsSelected()
+            sort.performClick()
+            compose.onNodeWithText("延迟从低到高").performClick()
             compose.onNodeWithText("优选节点").assertIsDisplayed()
             compose.onNodeWithText("共 3 个").assertIsDisplayed()
             compose.onNodeWithText("其他节点").assertIsDisplayed()

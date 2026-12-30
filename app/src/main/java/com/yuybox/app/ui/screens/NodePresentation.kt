@@ -43,18 +43,25 @@ internal fun matchesNodeSearch(profile: ProxyProfile, query: String): Boolean {
         region.getDisplayCountry(Locale.ENGLISH).contains(term, true)
 }
 
-internal const val UNGROUPED = "__ungrouped__"
+/** A null selection means all nodes. A selected null group ID means only ungrouped nodes. */
+internal data class NodeGroup(val id: String?)
+internal val UNGROUPED = NodeGroup(null)
 
 /** Keep the asynchronously filtered list paired with the query and source rows that produced it. */
-internal data class NodeFilter(val profiles: List<ProxyProfile>, val query: String, val group: String?) {
-    fun matching(): List<ProxyProfile> = profiles.filter { profile ->
-        val inGroup = when (group) {
-            null -> true
-            UNGROUPED -> profile.groupId == null
-            else -> profile.groupId == group
-        }
-        inGroup && matchesNodeSearch(profile, query)
-    }
+internal data class NodeFilter(val profiles: List<ProxyProfile>, val query: String, val group: NodeGroup?)
+
+/** Search and sort once. A group tap can switch rows immediately, including during a pending search. */
+internal class NodeMatches(
+    private val profiles: List<ProxyProfile>,
+    private val query: String,
+    sort: (List<ProxyProfile>) -> List<ProxyProfile> = { it },
+) {
+    private val matches = sort(if (query.isBlank()) profiles else profiles.filter { matchesNodeSearch(it, query) })
+    private val byGroup = matches.groupBy { it.groupId }
+
+    private fun members(group: NodeGroup?) = if (group == null) matches else byGroup[group.id].orEmpty()
+    fun count(group: NodeGroup?): Int = members(group).size
+    fun rows(group: NodeGroup?) = NodeRows(NodeFilter(profiles, query, group), members(group))
 }
 
 internal data class NodeRows(val filter: NodeFilter, val rows: List<ProxyProfile>) {
@@ -86,13 +93,11 @@ internal fun nodeDisplayName(name: String, flag: String): String =
 internal fun subscriptionExpiryMillis(epochSeconds: Long?): Long? =
     epochSeconds?.takeIf { it in 1L..(Long.MAX_VALUE / 1000L) }?.times(1000L)
 
-// The subscription card and section heading occupy the first two LazyColumn slots.
-internal const val NODE_LIST_HEADER_COUNT = 2
-
 internal fun reorderVisibleNodes(all: List<String>, visible: List<String>, from: Int, to: Int): List<String> {
-    if (from < NODE_LIST_HEADER_COUNT || to < 0) return all
+    // The group bar sits outside the list. Manual order has no section headers.
+    if (from !in visible.indices || to !in visible.indices) return all
     // A mode change or a repository update can leave stale, sorted rows during filtering.
     val ids = visible.toHashSet()
     if (all.filter { it in ids } != visible) return all
-    return ProfileOrder.moveVisible(all, visible, from - NODE_LIST_HEADER_COUNT, (to - NODE_LIST_HEADER_COUNT).coerceAtLeast(0))
+    return ProfileOrder.moveVisible(all, visible, from, to)
 }

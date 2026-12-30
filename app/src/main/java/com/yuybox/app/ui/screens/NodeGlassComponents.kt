@@ -6,8 +6,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,45 +13,53 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yuybox.app.ui.components.GlassCapsule
-import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.icons.YuyIcons
 import com.yuybox.app.ui.state.UiState
 import com.yuybox.app.ui.theme.GlassTokens
 import com.yuybox.app.ui.theme.LocalGlass
 import com.yuybox.app.ui.theme.contrastRatio
-import com.yuybox.app.ui.theme.formatBytes
-import com.yuybox.app.ui.theme.formatDateTime
 import com.yuybox.app.ui.theme.latencyColor
 import com.yuybox.app.ui.theme.tr
-import com.yuybox.core.model.Subscription
+import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.Protocols
-import kotlinx.coroutines.delay
 
 internal enum class NodeCardDensity(
     val listGap: Dp,
@@ -131,7 +137,7 @@ internal fun NodeProtocolPill(profile: ProxyProfile) {
 }
 
 @Composable
-internal fun NodeOrb(text: String?, size: Int) {
+internal fun NodeOrb(text: String, size: Int) {
     val glass = LocalGlass.current
     val dark = glass.dark
     val scheme = MaterialTheme.colorScheme
@@ -141,40 +147,116 @@ internal fun NodeOrb(text: String?, size: Int) {
             .background(Brush.linearGradient(listOf(scheme.surface.copy(alpha = 0.25f), scheme.primary.copy(alpha = 0.14f))), CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        if (text != null) {
-            Text(text, fontSize = (size * 0.54f).sp, color = scheme.primary)
-        } else {
-            val tiles = Brush.horizontalGradient(listOf(glass.accent2(scheme), glass.accent(scheme)))
-            Canvas(Modifier.size((size * 0.62f).dp)) {
-                val width = this.size.width
-                val height = this.size.height
-                repeat(3) { layer ->
-                    val y = height * (0.42f - layer * 0.19f)
-                    val tile = Path().apply {
-                        moveTo(0f, y + height * 0.27f)
-                        lineTo(width / 2f, y)
-                        lineTo(width, y + height * 0.27f)
-                        lineTo(width / 2f, y + height * 0.54f)
-                        close()
-                    }
-                    drawPath(tile, tiles)
-                    drawPath(tile, Color.White.copy(alpha = 0.78f), style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
-                }
+        Text(text, fontSize = (size * 0.54f).sp, color = scheme.primary)
+    }
+}
+
+internal enum class ProfileSort { MANUAL, LATENCY, NAME, PROTOCOL }
+
+@Composable
+internal fun NodeGroupBar(
+    groups: List<ProxyGroup>,
+    matches: NodeMatches,
+    selected: NodeGroup?,
+    onSelect: (NodeGroup?) -> Unit,
+    sort: ProfileSort,
+    onSort: (ProfileSort) -> Unit,
+) {
+    val state = rememberLazyListState()
+    val index = when (selected) {
+        null -> 0
+        UNGROUPED -> 1
+        else -> groups.indexOfFirst { it.id == selected.id } + 2
+    }
+    LaunchedEffect(index, selected) {
+        val layout = state.layoutInfo
+        val item = layout.visibleItemsInfo.firstOrNull { it.index == index }
+        if (item == null || item.offset < layout.viewportStartOffset || item.offset + item.size > layout.viewportEndOffset) {
+            state.scrollToItem(index)
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        LazyRow(
+            modifier = Modifier.weight(1f).testTag("node-groups").selectableGroup(), state = state,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            item {
+                NodeGroupPill(tr("全部", "All"), matches.count(null), selected == null) { onSelect(null) }
+            }
+            item {
+                NodeGroupPill(tr("未分组", "Ungrouped"), matches.count(UNGROUPED), selected == UNGROUPED) { onSelect(UNGROUPED) }
+            }
+            items(groups, key = { it.id }) { group ->
+                val key = NodeGroup(group.id)
+                NodeGroupPill(group.name, matches.count(key), selected == key) { onSelect(key) }
+            }
+        }
+        NodeSortMenu(sort, onSort)
+    }
+}
+
+@Composable
+private fun NodeGroupPill(label: String, count: Int, selected: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val background = if (selected) Modifier.background(Brush.horizontalGradient(nodeAccentFill(scheme)))
+        else Modifier.background(nodeBadgeSurface(scheme.primary, scheme))
+    val ink = if (selected) scheme.onPrimary else scheme.primary
+    Row(
+        Modifier.clip(CircleShape).then(background).selectable(selected, role = Role.Tab, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text(label, Modifier.widthIn(max = 128.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            color = ink, style = MaterialTheme.typography.labelLarge, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+        Text(count.toString(), color = ink, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun NodeSortMenu(sort: ProfileSort, onSort: (ProfileSort) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val options = mapOf(
+        ProfileSort.MANUAL to tr("手动顺序（长按手柄拖拽）", "Manual (hold handle to reorder)"),
+        ProfileSort.LATENCY to tr("延迟从低到高", "Latency"),
+        ProfileSort.NAME to tr("名称", "Name"),
+        ProfileSort.PROTOCOL to tr("协议", "Protocol"),
+    )
+    Box {
+        GlassCapsule {
+            Row(
+                Modifier.testTag("node-sort").clickable { expanded = true }.padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Icon(YuyIcons.SwapVert, tr("排序", "Sort"), Modifier.size(18.dp))
+                Text(when (sort) {
+                    ProfileSort.MANUAL -> tr("排序", "Sort")
+                    ProfileSort.LATENCY -> tr("延迟", "Latency")
+                    else -> options.getValue(sort)
+                }, style = MaterialTheme.typography.labelLarge)
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (mode, label) ->
+                DropdownMenuItem(
+                    text = { Text(label) },
+                    trailingIcon = { if (mode == sort) Icon(YuyIcons.Check, null) },
+                    onClick = { expanded = false; onSort(mode) },
+                )
             }
         }
     }
 }
 
 @Composable
-internal fun NodeSectionHeading(title: String, action: String, onAction: () -> Unit, count: Int? = null) {
+internal fun NodeSectionHeading(title: String, count: Int) {
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        if (count != null) {
-            Spacer(Modifier.width(8.dp))
-            NodePill(tr("共 $count 个", "$count total"))
-        }
-        Spacer(Modifier.weight(1f))
-        Text(action, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surface.copy(alpha = 0.34f)).clickable(onClick = onAction).padding(horizontal = 10.dp, vertical = 5.dp))
+        Spacer(Modifier.width(8.dp))
+        NodePill(tr("共 $count 个", "$count total"))
     }
 }
 
@@ -208,57 +290,5 @@ internal fun NodeSignalBars(delay: Int?) {
     val shape = RoundedCornerShape(LocalGlass.current.radius(2.dp))
     Row(Modifier.height(15.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         repeat(3) { index -> Box(Modifier.width(3.dp).height((6 + index * 4).dp).background(tint.copy(alpha = if (index < strength) 0.95f else 0.22f), shape)) }
-    }
-}
-
-@Composable
-internal fun NodeSubscriptionCard(subscription: Subscription, busy: Boolean, onManage: () -> Unit, onUpdate: () -> Unit) {
-    val now by produceState(System.currentTimeMillis()) { while (true) { delay(60_000); value = System.currentTimeMillis() } }
-    val info = subscription.info
-    val days = subscriptionRemainingDays(info?.expireEpochSeconds, now)
-    val scheme = MaterialTheme.colorScheme
-    val glass = LocalGlass.current
-    YuyCard(Modifier.fillMaxWidth(), onClick = onManage, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            NodeOrb(null, 46)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(subscription.name.ifBlank { tr("我的订阅", "My subscriptions") }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val countdown = when (days) {
-                            null -> tr("有效期未知", "Expiry unknown")
-                            0L -> tr("已到期", "Expired")
-                            else -> tr("剩余 $days 天", "$days days left")
-                        }
-                        Text(countdown, style = MaterialTheme.typography.labelSmall, color = if (days == 0L) scheme.error else scheme.onSurfaceVariant)
-                    }
-                    GlassCapsule {
-                        Row(Modifier.alpha(if (busy) 0.55f else 1f).clickable(enabled = !busy, onClick = onUpdate).padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Icon(YuyIcons.Refresh, null, Modifier.size(15.dp))
-                            Text(tr("更新", "Update"), style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                }
-                if (info?.hasQuota == true) {
-                    val usedFraction = (info.used.toDouble() / info.total).toFloat().coerceIn(0f, 1f)
-                    Box(Modifier.fillMaxWidth().height(6.dp).background(scheme.primary.copy(alpha = 0.15f), CircleShape)) {
-                        if (usedFraction > 0) {
-                            val fill = Brush.horizontalGradient(listOf(glass.accent2(scheme), glass.accent(scheme)))
-                            Box(Modifier.fillMaxWidth(usedFraction).height(6.dp).background(fill, CircleShape))
-                        }
-                    }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val usage = if (info?.hasQuota == true) tr("已用 ", "Used ") + formatBytes(info.used) + " / " + formatBytes(info.total)
-                        else tr("流量额度 —", "Quota —")
-                    Text(usage, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
-                    subscriptionExpiryMillis(info?.expireEpochSeconds)?.let { expiry ->
-                        Text(formatDateTime(expiry).substringBefore(' '), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
-                    }
-                }
-                if (!subscription.enabled) Text(tr("已禁用", "Disabled"), color = scheme.error, style = MaterialTheme.typography.labelSmall)
-                subscription.lastError?.takeIf { it.isNotBlank() }?.let { Text(it, color = scheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall) }
-            }
-        }
     }
 }
