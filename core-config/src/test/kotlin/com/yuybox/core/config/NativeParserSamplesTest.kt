@@ -1,0 +1,61 @@
+package com.yuybox.core.config
+
+import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.RouteMode
+import java.nio.file.Files
+import java.nio.file.Path
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** CI hands these production-generated configurations to the exact pinned native parsers. */
+class NativeParserSamplesTest {
+    private fun sample(name: String, request: ConfigRequest, engine: KernelEngine) {
+        val result = EngineConfigs.generate(request, engine)
+        assertTrue("$name / $engine: $result", result is EngineConfigResult.Success)
+        if (System.getenv("YUYBOX_DUMP_KERNEL_CONFIGS") != "1") return
+        result as EngineConfigResult.Success
+        val directory = when (engine) {
+            KernelEngine.SING_BOX -> "singbox"
+            KernelEngine.MIHOMO -> "mihomo"
+            KernelEngine.XRAY -> "xray"
+        }
+        val extension = if (engine == KernelEngine.MIHOMO) "yaml" else "json"
+        val path = Path.of("build/native-parser-configs", directory, "$name.$extension")
+        Files.createDirectories(path.parent)
+        Files.writeString(path, result.content)
+    }
+
+    @Test fun lanDnsAndMixedInboundAcrossModes() {
+        val node = EngineFixtures.profile("node", Protocols.VLESS, server = "203.0.113.10",
+            fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID))
+        for (engine in KernelEngine.values()) for (mode in RouteMode.values()) {
+            for (fakeIp in listOf(false, true)) for (privateDns in listOf(false, true)) {
+                val base = EngineFixtures.request(listOf(node), settings = EngineFixtures.baseSettings(mode))
+                val request = base.copy(
+                    settings = base.settings.copy(dns = base.settings.dns.copy(fakeIp = fakeIp)),
+                    platform = base.platform.copy(lanDnsServers = if (privateDns) listOf("192.168.1.53") else emptyList()),
+                )
+                sample("${mode.name.lowercase()}-fake$fakeIp-lan$privateDns", request, engine)
+            }
+        }
+    }
+
+    @Test fun explicitRealityAndCustomWireGuardRanges() {
+        val reality = EngineFixtures.profile("reality", Protocols.VLESS, server = "203.0.113.10", fields = mapOf(
+            FieldKeys.UUID to EngineFixtures.FAKE_UUID, FieldKeys.TLS to "true",
+            FieldKeys.REALITY to "true", FieldKeys.PUBLIC_KEY to EngineFixtures.FAKE_REALITY_PUBLIC_KEY,
+            FieldKeys.SNI to "edge.example.com", FieldKeys.SHORT_ID to "01234567",
+        ))
+        val wg = EngineFixtures.profile("wg", Protocols.WIREGUARD, server = "203.0.113.20", fields = mapOf(
+            "privateKey" to "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "peerPublicKey" to "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "localAddress" to "10.0.0.2/32", "allowedIPs" to "10.1.0.0/16",
+        ))
+        for (engine in KernelEngine.values()) {
+            sample("explicit-reality", EngineFixtures.request(listOf(reality)), engine)
+            sample("wireguard-custom-ranges", EngineFixtures.request(listOf(wg)), engine)
+        }
+    }
+}

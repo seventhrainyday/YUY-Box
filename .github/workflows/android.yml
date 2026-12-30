@@ -288,6 +288,8 @@ jobs:
         id: unit
         env:
           YUYBOX_UPDATE_GOLDEN: ${{ inputs.refresh_config_goldens && '1' || '0' }}
+          YUYBOX_DUMP_KERNEL_CONFIGS: '1'
+          YUYBOX_STRICT_ENGINE_TESTS: '1'
         run: ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 
       - name: Export config goldens for review
@@ -317,6 +319,25 @@ jobs:
 
       - name: Lint (Debug and Release)
         run: ./gradlew --no-daemon ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :app:lintDebug :app:lintRelease
+
+      - name: Parse generated LAN DNS, Reality and WireGuard configs with pinned native kernels
+        run: |
+          set -euo pipefail
+          parser_dir="$RUNNER_TEMP/config-parsers"
+          bash scripts/fetch-config-parsers.sh "$parser_dir"
+          SINGBOX_BIN="$parser_dir/sing-box" MIHOMO_BIN="$parser_dir/mihomo" XRAY_BIN="$parser_dir/xray" \
+            bash scripts/validate-kernel-configs.sh --dir core-config/build/native-parser-configs \
+              --require-all --require-pinned-versions --report native-config-parser-results.txt
+
+      - name: Upload native parser evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-parser-evidence-${{ github.sha }}
+          path: |
+            native-config-parser-results.txt
+            core-config/build/native-parser-configs/
+          if-no-files-found: error
 
       - name: Build APKs (signed release when signing secrets exist; tags require signing)
         id: build
