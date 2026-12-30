@@ -75,6 +75,13 @@ func (r *Router) logAppRoute(ctx context.Context, metadata *adapter.InboundConte
 			target = " via=" + action.Outbound
 		}
 	}
-	r.logger.InfoContext(ctx, "[app-route] engine=sing-box uid=", metadata.ProcessInfo.UserId,
+	// Do not attribute a shared Android UID to the first package in the list.
+	pkg := "<unknown>"
+	if packages := metadata.ProcessInfo.AndroidPackageNames; len(packages) == 1 && packages[0] != "" {
+		pkg = packages[0]
+	} else if len(packages) > 1 {
+		pkg = "<shared>"
+	}
+	r.logger.InfoContext(ctx, "[app-route] engine=sing-box package=", pkg, " uid=", metadata.ProcessInfo.UserId,
 		" rule=", name, " outbound=", outbound, target, " network=", metadata.Network)
 }

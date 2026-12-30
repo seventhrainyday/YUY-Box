@@ -10,6 +10,7 @@ import "C"
 import (
 	"errors"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -26,6 +27,9 @@ import (
 type routeSession struct {
 	epoch    uint64
 	required bool
+	// Key by the exact compiled rule passed back by tunnel.match. Matching
+	// on payload or outbound alone would conflate duplicates and inversions.
+	appRules map[M.Rule]string
 	lookup   func(uint64, int, netip.AddrPort, netip.AddrPort) int
 	report   func(uint64, int, string, string)
 }
@@ -43,7 +47,7 @@ func init() {
 
 func makeRouteSession(cfg *config.Config, hasTun bool, epoch uint64) (*routeSession, error) {
 	s := &routeSession{epoch: epoch, lookup: lookupUid, report: reportRoute}
-	for _, rule := range cfg.Rules {
+	for index, rule := range cfg.Rules {
 		if !rule.ShouldFindProcess() {
 			continue
 		}
@@ -55,6 +59,14 @@ func makeRouteSession(cfg *config.Config, hasTun bool, epoch uint64) (*routeSess
 		if rule.RuleType() != M.Uid && (rule.RuleType() != M.NOT || !strings.Contains(rule.Payload(), "Uid,") || strings.Contains(rule.Payload(), "Process")) {
 			return nil, errors.New("Android app rule requires an exact UID mapping")
 		}
+		if s.appRules == nil {
+			s.appRules = make(map[M.Rule]string)
+		}
+		kind := "UID"
+		if rule.RuleType() == M.NOT {
+			kind = "NOT-UID"
+		}
+		s.appRules[rule] = kind + "[" + strconv.Itoa(index) + "]"
 		s.required = true
 	}
 	return s, nil
@@ -101,12 +113,14 @@ func reportAndroidRoute(m *M.Metadata, rule M.Rule, outbound string) {
 	name := "Match"
 	if rule != nil {
 		name = rule.RuleType().String()
-		if rule.RuleType() == M.Uid {
-			name = "UID"
+		if rule.ShouldFindProcess() {
+			if label, ok := s.appRules[rule]; ok {
+				name = label
+			}
 		}
 	}
 	if outbound == "" {
-		name, outbound = "OUTBOUND_UNAVAILABLE", "REJECT"
+		name, outbound = name+":OUTBOUND_UNAVAILABLE", "REJECT"
 	}
 	s.report(s.epoch, int(m.Uid), name, outbound)
 }

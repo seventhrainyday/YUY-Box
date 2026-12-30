@@ -137,6 +137,11 @@ class MihomoEngineTest {
         var lookupError: Exception? = null
         var tuple: List<Any>? = null
 
+        override fun ownerForUid(uid: Int): SocketOwner? {
+            lookupError?.let { throw it }
+            return owner
+        }
+
         override fun findConnectionOwner(
             ipProtocol: Int,
             sourceAddress: String,
@@ -171,16 +176,26 @@ class MihomoEngineTest {
         assertEquals(-1, owner())
         host.owner = SocketOwner(userId = 0)
         assertEquals(-1, owner())
-        host.owner = SocketOwner(userId = 10123)
+        host.owner = SocketOwner(userId = 10123, packages = listOf("com.example.target"))
         assertEquals(10123, owner())
         assertEquals(listOf(17, "2001:db8::1", 41234, "2001:db8::2", 443), host.tuple)
         host.lookupError = SecurityException("no permission")
         assertEquals(-1, owner())
         assertTrue(logs.isEmpty())
-        routes.record(10123, "UID", "p_exit")
+        host.lookupError = null
+        routes.record(10123, "UID[2]", "p_exit")
+        routes.record(10123, "UID[3]", "p_exit")
+        host.owner = SocketOwner(10123, packages = listOf("com.one", "com.two"))
+        routes.record(10123, "NOT-UID[4]", "DIRECT")
+        host.lookupError = SecurityException("unavailable")
+        routes.record(10123, "UID[2]", "p_exit")
         routes.record(-1, "OWNER_UNAVAILABLE", "REJECT")
-        assertEquals(EngineLogLevel.INFO to "[app-route] mihomo uid=10123 rule=UID outbound=p_exit", logs.first())
-        assertEquals(EngineLogLevel.ERROR to "[app-route] mihomo uid=-1 rule=OWNER_UNAVAILABLE outbound=REJECT", logs.last())
+        assertEquals(5, logs.size)
+        assertEquals(EngineLogLevel.INFO to "[app-route] engine=mihomo package=com.example.target uid=10123 rule=UID[2] outbound=p_exit", logs.first())
+        assertTrue(logs[1].second.endsWith("rule=UID[3] outbound=p_exit"))
+        assertTrue(logs[2].second.endsWith("package=<shared> uid=10123 rule=NOT-UID[4] outbound=DIRECT"))
+        assertTrue(logs[3].second.endsWith("package=<unknown> uid=10123 rule=UID[2] outbound=p_exit"))
+        assertEquals(EngineLogLevel.ERROR to "[app-route] engine=mihomo package=<unknown> uid=-1 rule=OWNER_UNAVAILABLE outbound=REJECT", logs.last())
     }
 
     companion object {

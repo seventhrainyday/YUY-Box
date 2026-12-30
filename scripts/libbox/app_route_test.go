@@ -151,7 +151,7 @@ func TestYuyAppRoute(t *testing.T) {
 				if f.platform.request == nil || *f.platform.request != want {
 					t.Fatalf("owner lookup: %+v", f.platform.request)
 				}
-				if !strings.Contains(f.logs.String(), "[app-route] engine=sing-box uid=10123 rule="+tc.kind+"[0] outbound="+tc.target+" network="+network) {
+				if !strings.Contains(f.logs.String(), "[app-route] engine=sing-box package=com.example.app uid=10123 rule="+tc.kind+"[0] outbound="+tc.target+" network="+network) {
 					t.Fatal(f.logs.String())
 				}
 				t.Log(strings.TrimSpace(f.logs.String()))
@@ -159,12 +159,20 @@ func TestYuyAppRoute(t *testing.T) {
 				f.platform.owner = &adapter.ConnectionOwner{UserId: 10124, AndroidPackageNames: []string{"com.example.other"}}
 				f.logs.Reset()
 				f.exits.sent = nil
-				if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "p_default" || !strings.Contains(f.logs.String(), "uid=10124 rule=Match outbound=p_default") || strings.Contains(f.logs.String(), "rule="+tc.kind) {
+				if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "p_default" || !strings.Contains(f.logs.String(), "package=com.example.other uid=10124 rule=Match outbound=p_default") || strings.Contains(f.logs.String(), "rule="+tc.kind) {
 					t.Fatalf("unrelated app: %v %v %s", err, f.exits.sent, f.logs.String())
 				}
 				t.Log(strings.TrimSpace(f.logs.String()))
 			})
 		}
+	}
+}
+
+func TestYuyAppRouteSharedUID(t *testing.T) {
+	f := newAppTest(t, `{"user_id":[10123],"outbound":"p_selected"}`, N.NetworkTCP)
+	f.platform.owner.AndroidPackageNames = []string{"com.example.one", "com.example.two"}
+	if err := f.route(t); err != nil || !strings.Contains(f.logs.String(), "package=<shared> uid=10123 rule=UID[0] outbound=p_selected") {
+		t.Fatalf("shared UID: %v %s", err, f.logs.String())
 	}
 }
 

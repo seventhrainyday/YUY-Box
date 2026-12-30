@@ -94,6 +94,8 @@ class XrayEngineTest {
         var lookupFails = false
         var tuple: List<Any> = emptyList()
 
+        override fun ownerForUid(uid: Int): SocketOwner? = owner
+
         override fun openTun(request: TunRequest): Int {
             check(!active) { "同一时刻只允许一个 TUN" }
             active = true
@@ -165,7 +167,7 @@ class XrayEngineTest {
             assertEquals(-1, uid())
             host.owner = SocketOwner(userId = 0)
             assertEquals(-1, uid())
-            host.owner = SocketOwner(userId = 10123)
+            host.owner = SocketOwner(userId = 10123, packages = listOf("com.example.target"))
             host.lookupFails = true
             assertEquals(-1, uid())
             host.lookupFails = false
@@ -181,8 +183,8 @@ class XrayEngineTest {
                     .filter { event -> event.entries.any { it.message.startsWith("[app-route]") } }
                     .take(2).toList().flatMap { it.entries }
             }
-            assertEquals("[app-route] Xray uid=10123 rule=PACKAGE-0 outbound=p_selected", logs.first().message)
-            assertEquals("[app-route] Xray uid=-1 rule=owner-unavailable outbound=reject", logs.last().message)
+            assertEquals("[app-route] engine=xray package=com.example.target uid=10123 rule=PACKAGE-0 outbound=p_selected", logs.first().message)
+            assertEquals("[app-route] engine=xray package=<unknown> uid=-1 rule=owner-unavailable outbound=reject", logs.last().message)
             assertEquals(EngineLogLevel.ERROR, logs.last().level)
         } finally {
             engine.stop()

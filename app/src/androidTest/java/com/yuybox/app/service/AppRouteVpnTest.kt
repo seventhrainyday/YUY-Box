@@ -56,20 +56,22 @@ class AppRouteVpnTest {
             "$engine $scenario $pkg expected $expected, received " + reply?.substringBefore(' ') +
                 " error=" + response.getString("error") + " logs=" + ServiceState.logs.value.takeLast(10).map { it.message }
         }
-        val marker = "uid=$uid rule="
+        val marker = "[app-route] engine=${engine.wire} package=$pkg uid=$uid rule="
         fun log() = ServiceState.logs.value.firstOrNull { line ->
-            line.id > before && "[app-route]" in line.message && marker in line.message && " outbound=" in line.message
+            line.id > before && marker in line.message && " outbound=" in line.message
         }?.message
         await("$engine $scenario $pkg peer=$expected, waiting for route decision") { log() != null }
         val line = checkNotNull(log()).substringAfter("[app-route] ")
-        val rule = line.substringAfter(marker).substringBefore(' ')
+        val rule = line.substringAfter(" rule=").substringBefore(' ')
         val outbound = line.substringAfter(" outbound=").substringBefore(' ')
         val isAppRule = rule.startsWith("PACKAGE") || rule.startsWith("UID")
         check(isAppRule == (pkg == selectedApp)) { line }
         val normalized = if (outbound == "REJECT") "block" else outbound.lowercase()
         check(normalized == expected) { line }
         val peer = reply?.substringBefore(' ') ?: "blocked"
-        evidence.appendText("engine=" + engine.wire + " case=$scenario package=$pkg uid=$uid rule=$rule outbound=$outbound peer=$peer\n")
+        // Copy the decision fields from the observed log, never from the test inputs.
+        val decision = line.substringBefore(" outbound=") + " outbound=$outbound"
+        evidence.appendText(decision.replaceFirst(" package=", " case=$scenario package=") + " peer=$peer\n")
     }
 
     @Test

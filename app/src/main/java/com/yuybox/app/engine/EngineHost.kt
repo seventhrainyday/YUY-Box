@@ -98,6 +98,17 @@ data class SocketOwner(
     val packages: List<String> = emptyList(),
 )
 
+/** 日志只标注系统能唯一确认的包。不得缓存 UID、猜测共享 UID 的首包或影响选路。 */
+internal fun EngineHost.routePackage(uid: Int): String {
+    if (uid <= 0) return "<unknown>"
+    val owner = runCatching { ownerForUid(uid) }.getOrNull()
+    if (owner == null || owner.userId != uid) return "<unknown>"
+    if (owner.packages.size > 1) return "<shared>"
+    return owner.packages.singleOrNull()?.takeIf { name ->
+        name.isNotEmpty() && name.all { it.isLetterOrDigit() || it == '.' || it == '_' }
+    } ?: "<unknown>"
+}
+
 enum class HostInterfaceType { WIFI, CELLULAR, ETHERNET, OTHER }
 
 /** 底层（非 VPN）网络接口，已排除 VPN 自身 TUN。 */
@@ -157,6 +168,9 @@ interface EngineHost {
         destinationAddress: String,
         destinationPort: Int,
     ): SocketOwner?
+
+    /** 仅对内核已查得的 UID 在决策时重新核验包名，不能代替原始 socket 查询。 */
+    fun ownerForUid(uid: Int): SocketOwner? = null
 
     /** 当前可用的底层网络接口（必须排除 VPN 自身接口）。 */
     fun interfaces(): List<HostInterface>

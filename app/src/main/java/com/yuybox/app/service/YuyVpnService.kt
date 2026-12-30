@@ -6754,6 +6754,10 @@ class YuyVpnService : VpnService(), EngineHost {
                 ipProtocol, sourceAddress, sourcePort, destinationAddress, destinationPort,
             )
         } ?: return null
+        return ownerForUid(uid)
+    }
+
+    override fun ownerForUid(uid: Int): SocketOwner? {
         if (uid <= 0) return null
         val packages = runCatching { packageManager.getPackagesForUid(uid)?.toList().orEmpty() }.getOrDefault(emptyList())
         return AppRouteHost.owner(uid, packages, currentMeta.appRouteUids)

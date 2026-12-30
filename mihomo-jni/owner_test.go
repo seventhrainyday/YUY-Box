@@ -57,16 +57,17 @@ func TestAppRouteCMFA(t *testing.T) {
 		uid                int
 		target, rule, want string
 	}{
-		{10123, "p_selected", "UID", "p_selected"},
+		{10123, "p_selected", "UID[1]", "p_selected"},
+		{10125, "p_selected", "UID[0]", "p_selected"},
 		{10124, "p_selected", "Match", "p_default"},
-		{10123, "DIRECT", "UID", "DIRECT"},
-		{10123, "REJECT", "UID", "REJECT"},
+		{10123, "DIRECT", "UID[1]", "DIRECT"},
+		{10123, "REJECT", "UID[1]", "REJECT"},
 		{-1, "p_selected", "OWNER_UNAVAILABLE", "REJECT"},
 	} {
 		raw := fmt.Sprintf("mode: rule\nfind-process-mode: always\nproxies:\n"+
 			"  - {name: p_selected, type: socks5, server: 127.0.0.1, port: %d}\n"+
 			"  - {name: p_default, type: socks5, server: 127.0.0.1, port: %d}\n"+
-			"rules:\n  - UID,10123,%s\n  - MATCH,p_default\n", selected.Port(), fallback.Port(), tc.target)
+			"rules:\n  - UID,10125,p_selected\n  - UID,10123,%s\n  - MATCH,p_default\n", selected.Port(), fallback.Port(), tc.target)
 		cfg, err := config.Parse([]byte(raw))
 		if err != nil {
 			t.Fatal(err)
@@ -164,7 +165,7 @@ func TestAppRouteUDP(t *testing.T) {
 		rule, tag string
 	}{
 		{10124, 11, "Match", "DIRECT"},
-		{10123, 11, "OUTBOUND_UNAVAILABLE", "REJECT"},
+		{10123, 11, "UID[0]:OUTBOUND_UNAVAILABLE", "REJECT"},
 		{-1, 11, "OWNER_UNAVAILABLE", "REJECT"},
 		{10124, 12, "Match", "DIRECT"},
 	} {

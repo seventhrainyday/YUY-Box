@@ -3,6 +3,7 @@ package com.yuybox.app.engine.mihomo
 import androidx.annotation.Keep
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLogLevel
+import com.yuybox.app.engine.routePackage
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -111,9 +112,13 @@ internal class MihomoAppRoutes(
         -1
     }
 
-    @Synchronized
     fun record(uid: Int, rule: String, outbound: String) {
-        val message = "[app-route] mihomo uid=$uid rule=$rule outbound=$outbound"
+        val message = "[app-route] engine=mihomo package=${host.routePackage(uid)} uid=$uid rule=$rule outbound=$outbound"
+        recordOnce(message, rule)
+    }
+
+    @Synchronized
+    private fun recordOnce(message: String, rule: String) {
         // Per-datagram lookup failures must not flood the engine's event queue.
         val now = System.nanoTime()
         recent[message]?.let { if (now - it < 1_000_000_000L) return }

@@ -82,6 +82,8 @@ internal class EngineScopedHost(
         return delegate.protectSocket(fd)
     }
 
+    override fun ownerForUid(uid: Int): SocketOwner? = if (isCurrent()) delegate.ownerForUid(uid) else null
+
     override fun findConnectionOwner(
         ipProtocol: Int,
         sourceAddress: String,

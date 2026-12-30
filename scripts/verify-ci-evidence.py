@@ -155,7 +155,7 @@ def verify_app_routes(path, commit):
                 require(uids.setdefault(app, uid) == uid, 'VPN probe changed UID')
                 expected = target if app == 'selected' else 'p_default'
                 if app == 'selected':
-                    pattern = {'sing-box': r'PACKAGE\[[0-9]+\]', 'mihomo': 'UID', 'xray': 'PACKAGE-0'}[engine]
+                    pattern = {'sing-box': r'PACKAGE\[[0-9]+\]', 'mihomo': r'UID\[[0-9]+\]', 'xray': 'PACKAGE-0'}[engine]
                     require(re.fullmatch(pattern, rule), 'No matching application rule')
                 else:
                     require(rule in ('Match', 'Other', 'other'), 'Control app matched an application rule')

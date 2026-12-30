@@ -3,6 +3,7 @@ package com.yuybox.app.engine.xray
 import androidx.annotation.Keep
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLogLevel
+import com.yuybox.app.engine.routePackage
 
 /** 来源只取当前 VpnService 的实际 socket owner，禁止从请求头或节点凭据推断。 */
 class XrayOwnerCallback internal constructor(
@@ -16,7 +17,7 @@ class XrayOwnerCallback internal constructor(
     internal fun report(uid: Int, rule: String, outbound: String) {
         val level = if (outbound == "reject") EngineLogLevel.ERROR else EngineLogLevel.INFO
         val matched = rule.removePrefix("yuy-app-").ifEmpty { "other" }
-        log(level, "[app-route] Xray uid=$uid rule=$matched outbound=$outbound")
+        log(level, "[app-route] engine=xray package=${host.routePackage(uid)} uid=$uid rule=$matched outbound=$outbound")
     }
 }
 
