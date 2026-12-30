@@ -31,7 +31,7 @@ func TestAndroidRealityPeer(t *testing.T) {
 	const sni = "example.com"
 	cfg := &server.Config{
 		Type: "tcp", Dest: target.Listener.Addr().String(), DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
-		ServerNames: map[string]bool{sni: true}, PrivateKey: key.Bytes(),
+		ServerNames: map[string]bool{sni: true}, PrivateKey: key,
 		ShortIds: map[[8]byte]bool{{0, 0x23, 0xab}: true}, SessionTicketsDisabled: true,
 	}
 	server.DetectPostHandshakeRecordsLens(cfg)
