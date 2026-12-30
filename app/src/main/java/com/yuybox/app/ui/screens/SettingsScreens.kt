@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -57,6 +58,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,7 +75,6 @@ import com.yuybox.app.ui.components.CodeText
 import com.yuybox.app.ui.components.DropdownField
 import com.yuybox.app.ui.components.InfoBanner
 import com.yuybox.app.ui.components.LabeledField
-import com.yuybox.app.ui.components.SectionTitle
 import com.yuybox.app.ui.components.SwitchRow
 import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.state.AppScreen
@@ -108,6 +110,7 @@ private fun AppearanceSettingsCard(
     hasPhoto: Boolean,
     onChoosePhoto: () -> Unit,
     onClearPhoto: () -> Unit,
+    onBack: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     var moreOpen by remember { mutableStateOf(false) }
@@ -116,7 +119,7 @@ private fun AppearanceSettingsCard(
     val dynamic = appearance.palette == null && ui.settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            GlassCapsule { IconButton(onClick = { viewModel.selectScreen(AppScreen.DASHBOARD) }) { Text("‹", fontSize = 32.sp) } }
+            SettingsBackButton(onBack)
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                 Text(tr("外观与主题", "Appearance & themes"), style = MaterialTheme.typography.titleMedium)
                 Text(tr("个性化你的代理体验", "Make your proxy feel yours"), style = MaterialTheme.typography.bodySmall,
@@ -204,7 +207,6 @@ private fun AppearanceSettingsCard(
             if (appearance.photoError) InfoBanner(tr("图片无法读取，已保留当前背景。", "Could not read that image. The current background was kept."), tone = BannerTone.ERROR)
         }
         AppearanceControls(appearance, hasPhoto, dynamic)
-        Text(tr("更多设置", "More settings"), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleSmall)
     }
 }
 
@@ -227,7 +229,7 @@ private fun AppearanceOptionRow(
     }
 }
 
-private fun kernelDisplayName(engine: KernelEngine): String = when (engine) {
+internal fun kernelDisplayName(engine: KernelEngine): String = when (engine) {
     KernelEngine.SING_BOX -> "sing-box"
     KernelEngine.MIHOMO -> "Mihomo"
     KernelEngine.XRAY -> "Xray"
@@ -241,9 +243,55 @@ internal fun SettingsScreen(
     hasPhoto: Boolean,
     onChoosePhoto: () -> Unit,
     onClearPhoto: () -> Unit,
-    modifier: Modifier = Modifier,
-    managementLinks: @Composable () -> Unit = {},
+    modifier: Modifier,
+    page: SettingsEntry?,
+    menuState: LazyListState,
+    onOpenPage: (SettingsEntry?) -> Unit,
+    onOpenMenu: () -> Unit,
 ) {
+    if (page == null) {
+        SettingsMenu(ui, appearance.activePalette, menuState, modifier, onOpen = { entry ->
+            if (entry == SettingsEntry.UPDATE) viewModel.checkForUpdates()
+            onOpenPage(entry)
+        }, onOpenMenu = onOpenMenu, onLock = viewModel::lockNow)
+        return
+    }
+    val back = { onOpenPage(null) }
+    if (page == SettingsEntry.APPEARANCE) {
+        LazyColumn(modifier, contentPadding = PaddingValues(16.dp)) {
+            item(key = "appearance") {
+                AppearanceSettingsCard(ui, viewModel, appearance, hasPhoto, onChoosePhoto, onClearPhoto, back)
+            }
+        }
+        return
+    }
+    val group = SettingsGroup.entries.first { page in it.links }
+    Column(modifier) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            SettingsBackButton(back)
+            Text(tr(group.zh, group.en), style = MaterialTheme.typography.titleLarge)
+        }
+        if (page == SettingsEntry.UPDATE) {
+            AboutScreen(ui, viewModel, Modifier.weight(1f), updatesOnly = true)
+        } else {
+            SettingsEditor(ui, viewModel, page, Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun SettingsBackButton(onBack: () -> Unit) {
+    GlassCapsule {
+        IconButton(onClick = onBack, modifier = Modifier.testTag("settings-back")) {
+            val label = tr("返回我的", "Back to Mine")
+            Text("‹", fontSize = 32.sp, modifier = Modifier.clearAndSetSemantics { contentDescription = label })
+        }
+    }
+}
+
+@Composable
+private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: SettingsEntry, modifier: Modifier) {
     var mtuText by remember(ui.settings.tunMtu) { mutableStateOf(ui.settings.tunMtu.toString()) }
     var portText by remember(ui.settings.localSocksPort) { mutableStateOf(ui.settings.localSocksPort.toString()) }
     var lanUser by remember(ui.settings.lanUsername) { mutableStateOf(ui.settings.lanUsername) }
@@ -257,7 +305,6 @@ internal fun SettingsScreen(
     var healthError by remember { mutableStateOf<String?>(null) }
     var healthCooldownError by remember { mutableStateOf<String?>(null) }
     var tunError by remember { mutableStateOf<String?>(null) }
-    var netError by remember { mutableStateOf<String?>(null) }
     var speedError by remember { mutableStateOf<String?>(null) }
     var subError by remember { mutableStateOf<String?>(null) }
     var pinDialogEnable by remember { mutableStateOf<Boolean?>(null) }
@@ -270,21 +317,12 @@ internal fun SettingsScreen(
     val healthIntervalErrorMsg = tr("健康检查间隔必须在 15 到 600 秒之间", "Health check interval must be 15..600 seconds")
     val healthCooldownErrorMsg = tr("自动切换冷却必须在 10 到 600 秒之间", "Failover cooldown must be 10..600 seconds")
 
-    // The IPv6 shortcut opens the single TUN editor below the five introductory sections.
-    val settingsList = androidx.compose.foundation.lazy.rememberLazyListState(
-        initialFirstVisibleItemIndex = if (ui.openTunSettings) 5 else 0,
-    )
     LazyColumn(
-        state = settingsList,
-        modifier = modifier,
+        modifier = modifier.testTag("editor-" + page.name),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item(key = "appearance") {
-            AppearanceSettingsCard(ui, viewModel, appearance, hasPhoto, onChoosePhoto, onClearPhoto)
-        }
-        item(key = "management-links") { managementLinks() }
-        item(key = "language") {
+        if (page == SettingsEntry.LANGUAGE) item(key = "language") {
             SettingsCard(tr("语言", "Language")) {
                 DropdownField(
                     label = tr("界面语言", "Interface language"),
@@ -298,7 +336,7 @@ internal fun SettingsScreen(
                 )
             }
         }
-        item(key = "service") {
+        if (page == SettingsEntry.SERVICE) item(key = "service") {
             SettingsCard(tr("服务模式与网络", "Service & network")) {
                 DropdownField(
                     label = tr("运行模式", "Service mode"),
@@ -312,7 +350,7 @@ internal fun SettingsScreen(
                 Spacer(Modifier.height(6.dp))
                 Text(
                     when (ui.settings.serviceMode) {
-                        ServiceMode.VPN -> tr("通过 Android VpnService 建立 TUN 虚拟网卡，应用流量进入 sing-box；需要授予 VPN 权限。", "Uses Android VpnService to create a TUN interface; requires VPN permission.")
+                        ServiceMode.VPN -> tr("通过 Android VpnService 建立 TUN 虚拟网卡，应用流量进入所选内核。需要授予 VPN 权限。", "Uses Android VpnService to create a TUN interface; requires VPN permission.")
                         ServiceMode.PROXY_ONLY -> tr("不建立 VPN，只在本机提供 SOCKS/HTTP 混合入站（默认 127.0.0.1:${ui.settings.localSocksPort}）；应用需手动设置代理。", "No VPN tunnel; serves a local SOCKS/HTTP inbound only.")
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -344,7 +382,7 @@ internal fun SettingsScreen(
                 )
             }
         }
-        item(key = "engine") {
+        if (page == SettingsEntry.SERVICE) item(key = "engine") {
             SettingsCard(tr("内核", "Kernel")) {
                 val unavailableLabel = tr("（不可用）", " (unavailable)")
                 DropdownField(
@@ -385,7 +423,7 @@ internal fun SettingsScreen(
                 )
             }
         }
-        item(key = "tun") {
+        if (page == SettingsEntry.TUN) item(key = "tun") {
             SettingsCard(tr("TUN 与入站", "TUN & inbounds")) {
                 DropdownField(
                     label = tr("TUN 栈", "TUN stack"),
@@ -471,14 +509,14 @@ internal fun SettingsScreen(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    tr("局域网共享开启且未填写用户名/密码时，生成配置会给出警告；请只在可信网络使用。仅代理模式下必须启用本地入站。", "Sharing without credentials triggers a warning; only use on trusted networks. Proxy-only mode requires the local inbound."),
+                    tr("请只在可信网络共享，并填写用户名和密码。仅代理模式下必须启用本地入站。", "Use LAN sharing only on trusted networks and set a username and password. Proxy-only mode requires the local inbound."),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
-        item(key = "speed") {
-            SettingsCard(tr("测速与订阅", "Speed test & subscriptions")) {
+        if (page == SettingsEntry.SPEED) item(key = "speed") {
+            SettingsCard(tr("测速与健康检查", "Speed & health checks")) {
                 LabeledField(testUrl, { testUrl = it }, tr("URL 测速地址", "Test URL"), hint = "https://www.gstatic.com/generate_204", keyboardType = KeyboardType.Uri)
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -504,46 +542,6 @@ internal fun SettingsScreen(
                     }
                 }) { Text(tr("应用测速设置", "Apply speed test settings")) }
                 speedError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                Spacer(Modifier.height(10.dp))
-                LabeledField(intervalText, { intervalText = it.filter { ch -> ch.isDigit() }.take(3) }, tr("订阅更新间隔（小时）", "Subscription interval (hours)"), keyboardType = KeyboardType.Number)
-                Spacer(Modifier.height(6.dp))
-                OutlinedButton(onClick = {
-                    val hours = intervalText.toIntOrNull()
-                    if (hours == null || hours !in 1..168) {
-                        subError = intervalErrorMsg
-                    } else {
-                        subError = null
-                        viewModel.updateSettings { s -> s.copy(subscriptionIntervalHours = hours) }
-                    }
-                }) { Text(tr("应用订阅间隔", "Apply interval")) }
-                subError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                Spacer(Modifier.height(6.dp))
-                SwitchRow(
-                    title = tr("订阅更新经当前选中代理 (proxy)", "Update subscriptions via selected proxy"),
-                    subtitle = tr(
-                        "默认直连；开启后经当前代理的本地 SOCKS/HTTP 入站下载，需要已连接且本地入站开启。单个订阅可在编辑里覆盖。",
-                        "Direct by default; when on, downloads go through the active proxy's local SOCKS/HTTP inbound (requires a connection and local inbound). Each subscription can override this.",
-                    ),
-                    checked = ui.settings.subscriptionUpdateViaProxy,
-                    onCheckedChange = { checked ->
-                        viewModel.updateSettings { s -> s.copy(subscriptionUpdateViaProxy = checked) }
-                    },
-                )
-                Spacer(Modifier.height(6.dp))
-                // 1.0.16 第三轮：订阅通知开关（此前只有数据字段没有 UI 入口）。同一开关同时控制
-                // 「订阅更新失败通知」与「后台/手动更新删除当前节点并自动切换」的 fallback 通知。
-                SwitchRow(
-                    title = tr("订阅更新通知（含当前节点被删自动切换）", "Subscription update notifications (incl. auto-switch)"),
-                    subtitle = tr(
-                        "控制订阅更新失败通知，以及订阅更新删除当前选中节点并自动切换到其它节点时的通知；" +
-                            "关闭后仍会写入日志（不静默），可在日志页查看。",
-                        "Controls subscription update failure notifications and notifications when an update deletes the selected profile and switches to a fallback node. When off, the change is still logged (never silent) and visible in Logs.",
-                    ),
-                    checked = ui.settings.notificationEnabled,
-                    onCheckedChange = { checked ->
-                        viewModel.updateSettings { s -> s.copy(notificationEnabled = checked) }
-                    },
-                )
                 Spacer(Modifier.height(6.dp))
                 Text(
                     tr("TCP 测速直接用当前网络连接节点；URL 测速通过运行中的内核出站完成，需要先连接，且不会打断已有连接。", "TCP tests connect to the node directly; URL tests run through the active core and require a connection."),
@@ -608,7 +606,50 @@ internal fun SettingsScreen(
                 }
             }
         }
-        item(key = "security") {
+        if (page == SettingsEntry.SUBSCRIPTION_UPDATES) item(key = "subscription-updates") {
+            SettingsCard(tr("订阅更新与通知", "Subscription updates & notifications")) {
+                LabeledField(intervalText, { intervalText = it.filter { ch -> ch.isDigit() }.take(3) }, tr("订阅更新间隔（小时）", "Subscription interval (hours)"), keyboardType = KeyboardType.Number)
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(onClick = {
+                    val hours = intervalText.toIntOrNull()
+                    if (hours == null || hours !in 1..168) {
+                        subError = intervalErrorMsg
+                    } else {
+                        subError = null
+                        viewModel.updateSettings { s -> s.copy(subscriptionIntervalHours = hours) }
+                    }
+                }) { Text(tr("应用订阅间隔", "Apply interval")) }
+                subError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Spacer(Modifier.height(6.dp))
+                SwitchRow(
+                    title = tr("订阅更新经当前选中代理 (proxy)", "Update subscriptions via selected proxy"),
+                    subtitle = tr(
+                        "默认直连；开启后经当前代理的本地 SOCKS/HTTP 入站下载，需要已连接且本地入站开启。单个订阅可在编辑里覆盖。",
+                        "Direct by default; when on, downloads go through the active proxy's local SOCKS/HTTP inbound (requires a connection and local inbound). Each subscription can override this.",
+                    ),
+                    checked = ui.settings.subscriptionUpdateViaProxy,
+                    onCheckedChange = { checked ->
+                        viewModel.updateSettings { s -> s.copy(subscriptionUpdateViaProxy = checked) }
+                    },
+                )
+                Spacer(Modifier.height(6.dp))
+                // 1.0.16 第三轮：订阅通知开关（此前只有数据字段没有 UI 入口）。同一开关同时控制
+                // 「订阅更新失败通知」与「后台/手动更新删除当前节点并自动切换」的 fallback 通知。
+                SwitchRow(
+                    title = tr("订阅更新通知（含当前节点被删自动切换）", "Subscription update notifications (incl. auto-switch)"),
+                    subtitle = tr(
+                        "控制订阅更新失败通知，以及订阅更新删除当前选中节点并自动切换到其它节点时的通知；" +
+                            "关闭后仍会写入日志（不静默），可在日志页查看。",
+                        "Controls subscription update failure notifications and notifications when an update deletes the selected profile and switches to a fallback node. When off, the change is still logged (never silent) and visible in Logs.",
+                    ),
+                    checked = ui.settings.notificationEnabled,
+                    onCheckedChange = { checked ->
+                        viewModel.updateSettings { s -> s.copy(notificationEnabled = checked) }
+                    },
+                )
+            }
+        }
+        if (page == SettingsEntry.PRIVACY) item(key = "security") {
             SettingsCard(tr("安全与隐私", "Security & privacy")) {
                 SwitchRow(
                     title = tr("应用锁（PIN）", "App lock (PIN)"),
@@ -633,7 +674,7 @@ internal fun SettingsScreen(
                 }
             }
         }
-        item(key = "logs") {
+        if (page == SettingsEntry.LOG_LEVEL) item(key = "logs") {
             SettingsCard(tr("日志", "Logs")) {
                 DropdownField(
                     label = tr("日志级别", "Log level"),
@@ -649,8 +690,8 @@ internal fun SettingsScreen(
                 )
             }
         }
-        item(key = "kernels") {
-            SettingsCard(tr("内核", "Kernels")) {
+        if (page == SettingsEntry.SERVICE) item(key = "kernels") {
+            SettingsCard(tr("内核版本", "Kernel versions")) {
                 InfoRow(tr("默认内核", "Default core"), kernelDisplayName(ui.settings.defaultEngine))
                 InfoRow("sing-box", BuildConfig.LIBBOX_VERSION)
                 InfoRow("Mihomo", BuildConfig.MIHOMO_VERSION)
@@ -666,19 +707,20 @@ internal fun SettingsScreen(
                 )
             }
         }
-        item(key = "geodata") {
-            SettingsCard(tr("GeoIP/GeoSite 数据", "GeoIP / GeoSite data")) {
+        if (page == SettingsEntry.GEO) item(key = "geodata") {
+            SettingsCard(tr("Geo 数据与规则集", "Geo data & rule sets")) {
                 val geodata = ui.geodataStatus
+                val busy = ui.geodataBusy || ui.ruleSetsBusy
                 GeoDataHistory(geodata)
                 InfoRow(
                     tr("数据来源", "Source"),
                     geodata.source ?: tr("未知", "Unknown"),
                 )
                 Spacer(Modifier.height(6.dp))
-                GeoDataModePicker(ui.settings.geoDataMode, ui.geodataBusy) { mode ->
+                GeoDataModePicker(ui.settings.geoDataMode, busy) { mode ->
                     viewModel.updateSettings { it.withGeoDataMode(mode) }
                 }
-                GeoDataMirrorEditor(ui.settings.geoDataMirror, ui.geodataBusy) { origin ->
+                GeoDataMirrorEditor(ui.settings.geoDataMirror, busy) { origin ->
                     viewModel.updateSettings { it.copy(geoDataMirror = origin) }
                 }
                 if (ui.geodataUpdateError != null) {
@@ -696,8 +738,8 @@ internal fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = { viewModel.updateGeoData() },
-                    enabled = !ui.geodataBusy,
-                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-update-geo"),
                 ) {
                     if (ui.geodataBusy) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -709,20 +751,27 @@ internal fun SettingsScreen(
                         else tr("立即更新 GeoIP/GeoSite", "Update GeoIP/GeoSite now"),
                     )
                 }
+                OutlinedButton(
+                    onClick = viewModel::refreshRuleSets,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-update-srs"),
+                ) {
+                    if (ui.ruleSetsBusy) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(if (ui.ruleSetsBusy) tr("正在更新规则集…", "Updating rule sets…")
+                        else tr("更新 sing-box 规则集", "Update sing-box rule sets"))
+                }
                 Spacer(Modifier.height(4.dp))
                 Text(
                     tr(
-                        "每 12 小时检查，校验通过后才替换。sing-box 的 .srs 共用下载通道，只从官方源下载。",
-                        "Checked every 12 hours and verified before installation. Sing-box .srs files use this route with official sources only.",
+                        "GeoIP/GeoSite 每 12 小时检查，校验通过后才替换。sing-box 规则集使用相同通道，从官方源补齐缺失项并刷新缓存。",
+                        "GeoIP and GeoSite are checked every 12 hours and verified before installation. Sing-box uses this route to fetch missing rule sets and refresh cached ones from official sources.",
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            }
-        }
-        item(key = "update-entry") {
-            OutlinedButton(onClick = { viewModel.selectScreen(AppScreen.ABOUT) }, modifier = Modifier.fillMaxWidth()) {
-                Text(tr("关于、内核版本与检查更新", "About, core version & updates"))
             }
         }
     }
@@ -801,7 +850,7 @@ private fun InfoRow(label: String, value: String, valueColor: androidx.compose.u
 }
 
 @Composable
-fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier, updatesOnly: Boolean = false) {
     val context = LocalContext.current
     val about = ui.about
     val update = ui.updateState
@@ -825,7 +874,7 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item(key = "header") {
+        if (!updatesOnly) item(key = "header") {
             YuyCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     androidx.compose.foundation.Image(
@@ -837,7 +886,7 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                     Column {
                         Text("YUY-Box", style = MaterialTheme.typography.headlineSmall)
                         Text(
-                            tr("基于 sing-box 的 Android 代理客户端 · GPL-3.0", "sing-box based Android proxy client · GPL-3.0"),
+                            tr("三内核 Android 代理客户端 · GPL-3.0", "Multi-core Android proxy client · GPL-3.0"),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -990,7 +1039,7 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                 }
             }
         }
-        item(key = "tools") {
+        if (!updatesOnly) item(key = "tools") {
             YuyCard(Modifier.fillMaxWidth()) {
                 Text(tr("工具", "Tools"), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.height(6.dp))
@@ -1003,7 +1052,7 @@ fun AboutScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modi
                 ) { Text(tr("查看当前生成的配置（按所选内核，脱敏）", "View generated config for the selected kernel (redacted)")) }
             }
         }
-        item(key = "license") {
+        if (!updatesOnly) item(key = "license") {
             YuyCard(Modifier.fillMaxWidth()) {
                 Text(tr("开源许可与版权", "License & copyright"), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.height(6.dp))

@@ -2,6 +2,8 @@ package com.yuybox.app.ui.screens
 
 import android.app.Application
 import android.graphics.Bitmap
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -10,6 +12,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertTextEquals
@@ -58,7 +61,7 @@ import org.junit.Rule
 import org.junit.Test
 import java.io.File
 
-/** The five baseline screens use empty, disconnected state. Additional *-fixture captures use
+/** The baseline screens use empty, disconnected state. Additional *-fixture captures use
  * in-memory test inputs only. No profile, rule, measurement or subscription is saved to the app. */
 @OptIn(ExperimentalTestApi::class)
 class ScreenPreviewTest {
@@ -69,6 +72,7 @@ class ScreenPreviewTest {
         val owner = object : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() }
         lateinit var model: MainViewModel
         lateinit var appearance: AppearanceState
+        lateinit var back: OnBackPressedDispatcher
         InstrumentationRegistry.getInstrumentation().runOnMainSync {
             model = ViewModelProvider(owner, ViewModelProvider.AndroidViewModelFactory.getInstance(app))[MainViewModel::class.java]
             appearance = AppearanceState(app)
@@ -105,6 +109,7 @@ class ScreenPreviewTest {
         }
         try {
             compose.setContent {
+                back = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
                 YuyBoxTheme(snapshot.value.settings,appearance.palette,appearance.opacity) {
                     MainScaffold(snapshot.value,model,appearance,{}, {})
                 }
@@ -115,12 +120,48 @@ class ScreenPreviewTest {
                 Triple("home-light",AppScreen.DASHBOARD,ThemeMode.LIGHT),
                 Triple("nodes-light",AppScreen.PROFILES,ThemeMode.LIGHT),
                 Triple("routing-light",AppScreen.ROUTING,ThemeMode.LIGHT),
-                Triple("theme-picker-light",AppScreen.SETTINGS,ThemeMode.LIGHT),
+                Triple("mine-light",AppScreen.SETTINGS,ThemeMode.LIGHT),
             )
             for((name,screen,mode) in cases) {
                 compose.runOnIdle { snapshot.value=snapshot.value.copy(selectedScreen=screen,settings=snapshot.value.settings.copy(themeMode=mode)) }
                 capture(name, screen)
             }
+
+            compose.onNodeWithTag("quick-UPDATE").assertIsDisplayed().assertTextEquals("检查更新")
+            compose.onNodeWithTag("quick-LOGS").assertIsDisplayed().assertTextEquals("日志").performClick()
+            compose.runOnIdle {
+                assertEquals(AppScreen.LOGS, model.ui.value.selectedScreen)
+                snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.LOGS)
+            }
+            checkNavigation(AppScreen.SETTINGS)
+            compose.runOnIdle {
+                back.onBackPressed()
+                assertEquals(AppScreen.SETTINGS, model.ui.value.selectedScreen)
+                snapshot.value = snapshot.value.copy(selectedScreen = AppScreen.SETTINGS)
+            }
+            compose.onNodeWithTag("settings-TUN").assertIsDisplayed().performClick()
+            compose.onNodeWithTag("editor-TUN").assertIsDisplayed()
+            checkNavigation(AppScreen.SETTINGS)
+            compose.onNodeWithTag("settings-back").performClick()
+            compose.runOnIdle { snapshot.value = snapshot.value.copy(settings = snapshot.value.settings.copy(themeMode = ThemeMode.DARK)) }
+            compose.onNodeWithTag("settings-menu").performScrollToNode(hasTestTag("settings-ABOUT"))
+            compose.onNodeWithTag("settings-ABOUT").assertIsDisplayed()
+            compose.onNodeWithTag("settings-BACKUP").assertIsDisplayed()
+            compose.onNodeWithTag("settings-PREVIEW").assertIsDisplayed()
+            capture("mine-data-dark", AppScreen.SETTINGS)
+            compose.onNodeWithTag("settings-menu").performScrollToNode(hasTestTag("settings-GEO"))
+            compose.onNodeWithTag("settings-GEO").performClick()
+            compose.onNodeWithTag("editor-GEO").assertIsDisplayed()
+            compose.onNodeWithTag("settings-update-srs").assertIsEnabled()
+            compose.runOnIdle { snapshot.value = snapshot.value.copy(ruleSetsBusy = true) }
+            compose.onNodeWithTag("settings-update-srs").assertIsNotEnabled()
+            compose.onNodeWithTag("settings-update-geo").assertIsNotEnabled()
+            compose.runOnIdle {
+                snapshot.value = snapshot.value.copy(ruleSetsBusy = false, settings = snapshot.value.settings.copy(themeMode = ThemeMode.LIGHT))
+            }
+            compose.onNodeWithTag("nav-SETTINGS").performClick()
+            compose.onNodeWithTag("quick-APPEARANCE").assertIsDisplayed().assertTextEquals("外观").performClick()
+            capture("theme-picker-light", AppScreen.SETTINGS)
 
             // Visit a secondary screen in preview mode without capturing any real log content.
             compose.runOnIdle { appearance.previewPalette(AppearancePalette.TRANSPARENT) }

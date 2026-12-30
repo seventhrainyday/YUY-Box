@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -80,6 +81,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -113,6 +115,7 @@ import com.yuybox.app.ui.screens.DnsScreen
 import com.yuybox.app.ui.screens.LogsScreen
 import com.yuybox.app.ui.screens.ProfilesScreen
 import com.yuybox.app.ui.screens.RoutingScreen
+import com.yuybox.app.ui.screens.SettingsEntry
 import com.yuybox.app.ui.screens.SettingsScreen
 import com.yuybox.app.ui.screens.SubscriptionsScreen
 import com.yuybox.app.ui.state.AppScreen
@@ -516,6 +519,22 @@ internal fun MainScaffold(
     }
     val scheme = MaterialTheme.colorScheme
     val glass = LocalGlass.current
+    val settingsList = rememberLazyListState()
+    var settingsPage by rememberSaveable { mutableStateOf<SettingsEntry?>(null) }
+    val editor = if (ui.openTunSettings) SettingsEntry.TUN else settingsPage?.takeIf { it.screen == null }
+    fun openSettings(page: SettingsEntry?) {
+        settingsPage = page
+        val target = page?.screen ?: AppScreen.SETTINGS
+        if (ui.selectedScreen != target || ui.openTunSettings) viewModel.selectScreen(target)
+    }
+    // A linked screen opened from the directory returns to the same scroll position. A tab
+    // or drawer navigation starts a fresh visit, including a direct IPv6 shortcut to TUN.
+    LaunchedEffect(ui.selectedScreen) {
+        if (ui.selectedScreen != (settingsPage?.screen ?: AppScreen.SETTINGS)) settingsPage = null
+    }
+    val inSettingsChild = (ui.selectedScreen == AppScreen.SETTINGS && editor != null) ||
+        ui.selectedScreen == settingsPage?.screen
+    BackHandler(enabled = inSettingsChild && appearance.preview == null && !drawerState.isOpen) { openSettings(null) }
     BackHandler(enabled = appearance.preview != null && !drawerState.isOpen, onBack = appearance::cancelPreview)
     AppearanceBackdrop(appearance) { hasPhoto ->
         ModalNavigationDrawer(
@@ -551,6 +570,7 @@ internal fun MainScaffold(
                                 label = { Text(tr(entry.zh, entry.en), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 selected = ui.selectedScreen == entry.screen,
                                 onClick = {
+                                    settingsPage = null
                                     viewModel.selectScreen(entry.screen)
                                     scope.launch { drawerState.close() }
                                 },
@@ -649,7 +669,11 @@ internal fun MainScaffold(
                         Column(Modifier.widthIn(max = 560.dp).fillMaxWidth()
                             .padding(horizontal = 16.dp).padding(bottom = 8.dp)) {
                             if (ui.selectedScreen != AppScreen.DASHBOARD) ConnectionBar(ui, viewModel)
-                            FloatingNavigation(ui.selectedScreen) { viewModel.selectScreen(it) }
+                            FloatingNavigation(ui.selectedScreen) {
+                                settingsPage = null
+                                if (it == AppScreen.SETTINGS) settingsList.requestScrollToItem(0)
+                                viewModel.selectScreen(it)
+                            }
                         }
                     }
                 },
@@ -668,35 +692,11 @@ internal fun MainScaffold(
                         AppScreen.LOGS -> LogsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.BACKUP -> BackupScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.SETTINGS -> SettingsScreen(
-                            ui,viewModel,appearance,hasPhoto,onChoosePhoto,onClearPhoto,Modifier.fillMaxSize(),
-                            managementLinks = {
-                                Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                                    GlassCapsule(Modifier.fillMaxWidth()) {
-                                        TextButton(onClick={scope.launch {drawerState.open()}}) {
-                                            Icon(YuyIcons.Menu,null)
-                                            Spacer(Modifier.width(8.dp))
-                                            Text(tr("全部功能与管理","All tools & management"))
-                                        }
-                                    }
-                                    if(ui.settings.appLockEnabled) {
-                                        GlassCapsule(Modifier.fillMaxWidth()) {
-                                            TextButton(onClick=viewModel::lockNow) { Icon(YuyIcons.Lock,null); Text(tr("立即锁定","Lock now")) }
-                                        }
-                                    }
-                                    drawerEntries.chunked(3).forEach { row ->
-                                        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                                            row.forEach { entry ->
-                                                GlassCapsule(Modifier.weight(1f),shape=RoundedCornerShape(glass.radius(14.dp))) {
-                                                    TextButton(onClick={viewModel.selectScreen(entry.screen)}) {
-                                                        Text(tr(entry.zh,entry.en),fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                                                    }
-                                                }
-                                            }
-                                            repeat(3-row.size) {Spacer(Modifier.weight(1f))}
-                                        }
-                                    }
-                                }
-                            },
+                            ui, viewModel, appearance, hasPhoto, onChoosePhoto, onClearPhoto, Modifier.fillMaxSize(),
+                            page = editor,
+                            menuState = settingsList,
+                            onOpenPage = { openSettings(it) },
+                            onOpenMenu = { scope.launch { drawerState.open() } },
                         )
                         AppScreen.CONFIG_PREVIEW -> ConfigPreviewScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.ABOUT -> AboutScreen(ui, viewModel, Modifier.fillMaxSize())
