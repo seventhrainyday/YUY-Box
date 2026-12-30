@@ -6,6 +6,7 @@ import com.yuybox.app.system.GeoDataHttpResponse
 import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.app.system.GeoDataTransfer
 import com.yuybox.app.system.GeoDataTransport
+import com.yuybox.app.system.RoutingSrs
 import com.yuybox.core.model.GeoDataMode
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -69,7 +70,7 @@ class RuleSetTransferTest {
         assertEquals(2, updater.refreshCached(GeoDataMode.AUTO).failed)
         assertEquals(listOf("system", "system"), calls)
         assertEquals(tags, updater.cachedTags())
-        assertEquals(2, updater.directory.listFiles()?.size)
+        assertEquals(2, updater.directory.listFiles()?.count { it.extension == "srs" })
         assertEquals(listOf("invalid"), updater.ensureAvailable(setOf("invalid"), GeoDataMode.AUTO))
     }
 
@@ -108,6 +109,105 @@ class RuleSetTransferTest {
         assertEquals(1, updater.refreshCached(GeoDataMode.AUTO).updated)
         assertEquals(tags, updater.cachedTags())
         assertArrayEquals(siteFixture, site.readBytes())
+    }
+
+    private val alternateSite = srsContainer(1, 0, 3, 1, 4, 115, 105, 116, 101, -1, 0)
+
+    @Test fun sameFamilySwapsAreRejectedAcrossRestartsEvenWithCopiedReceipts() = runBlocking {
+        val updater = updater()
+        val siteTags = setOf("geosite-gfw", "geosite-google")
+        assertTrue(updater.ensureAvailable(setOf("geosite-gfw"), GeoDataMode.AUTO).isEmpty())
+        content = alternateSite
+        assertTrue(updater.ensureAvailable(siteTags, GeoDataMode.AUTO).isEmpty())
+        val gfw = updater.directory.resolve("geosite-gfw.srs")
+        val marker = updater.directory.resolve("geosite-gfw.srs.sha256")
+        val modified = gfw.lastModified()
+        val verified = checkNotNull(updater.readCached("geosite-gfw"))
+        assertEquals(siteFixture.size, alternateSite.size)
+        gfw.writeBytes(alternateSite)
+        assertTrue(gfw.setLastModified(modified))
+        assertTrue(updater.readCached("geosite-gfw") == null)
+        assertEquals(mapOf("test" to true, "site" to false), RoutingSrs.match(verified.bytes, listOf("test", "site")))
+        assertEquals(setOf("geosite-google"), updater.cachedTags())
+        assertEquals(setOf("geosite-google"), updater().cachedTags())
+        marker.writeBytes(updater.directory.resolve("geosite-google.srs.sha256").readBytes())
+        assertEquals(setOf("geosite-google"), updater().cachedTags())
+        calls.clear()
+        content = siteFixture
+        assertTrue(updater().ensureAvailable(siteTags, GeoDataMode.DIRECT).isEmpty())
+        assertEquals(listOf("direct"), calls)
+        assertEquals(siteTags, updater().cachedTags())
+        assertArrayEquals(siteFixture, gfw.readBytes())
+    }
+
+    @Test fun validLegacyBytesNeedOneSuccessfulSourceCheckBeforeOfflineReuse() = runBlocking {
+        val updater = updater()
+        updater.directory.mkdirs()
+        val site = updater.directory.resolve("geosite-gfw.srs").apply { writeBytes(siteFixture) }
+        val marker = updater.directory.resolve("geosite-gfw.srs.sha256")
+        val request = setOf("geosite-gfw")
+        systemAvailable = false
+        assertTrue(updater.cachedTags().isEmpty())
+        assertEquals(request.toList(), updater.ensureAvailable(request, GeoDataMode.AUTO))
+        assertEquals(listOf("system"), calls)
+        assertFalse(marker.exists())
+        assertArrayEquals(siteFixture, site.readBytes())
+        assertTrue(updater.ensureAvailable(request, GeoDataMode.DIRECT).isEmpty())
+        assertTrue(updater().ensureAvailable(request, GeoDataMode.PROXY).isEmpty())
+        assertEquals(listOf("system", "direct"), calls)
+        assertEquals(request, updater().cachedTags())
+        val outside = files.newFile().apply { writeBytes(marker.readBytes()) }
+        Files.delete(marker.toPath())
+        Files.createSymbolicLink(marker.toPath(), outside.toPath())
+        assertTrue(updater.cachedTags().isEmpty())
+        assertTrue(updater.ensureAvailable(request, GeoDataMode.DIRECT).isEmpty())
+        assertFalse(Files.isSymbolicLink(marker.toPath()))
+        marker.writeBytes(marker.readBytes() + 0.toByte())
+        assertTrue(updater.cachedTags().isEmpty())
+    }
+
+    @Test fun interruptedReplacementKeepsEitherVerifiedVersionAndNormalRefreshRetiresTheOldOne() = runBlocking {
+        val updater = updater()
+        val request = setOf("geosite-gfw")
+        assertTrue(updater.ensureAvailable(request, GeoDataMode.AUTO).isEmpty())
+        val site = updater.directory.resolve("geosite-gfw.srs")
+        val marker = updater.directory.resolve("geosite-gfw.srs.sha256")
+        val before = marker.readBytes()
+        content = alternateSite
+        assertTrue(updater.refreshCached(GeoDataMode.AUTO).changed)
+        val after = marker.readBytes()
+        assertEquals(32, after.size)
+        site.writeBytes(siteFixture)
+        assertTrue(updater().cachedTags().isEmpty())
+        // Simulate interruption immediately before and after the atomic data rename.
+        marker.writeBytes(before + after)
+        assertEquals(request, updater().cachedTags())
+        site.writeBytes(alternateSite)
+        assertEquals(request, updater().cachedTags())
+        assertFalse(updater().refreshCached(GeoDataMode.AUTO).changed)
+        assertArrayEquals(after, marker.readBytes())
+        site.writeBytes(siteFixture)
+        assertTrue(updater().cachedTags().isEmpty())
+    }
+
+    @Test fun savedSessionsOnlyAcceptVerifiedLocalFilesWithTheCorrectTagAndPath() = runBlocking {
+        val updater = updater()
+        val cache = RuleSetCache(files.root)
+        val site = updater.directory.resolve("geosite-gfw.srs")
+        val config = """{"route":{"rule_set":[{"tag":"geosite-gfw","type":"local","format":"binary","path":"${site.absolutePath}"}]}}"""
+        cache.checkConfig("{}")
+        val parseFailure = runCatching { cache.checkConfig("""{"private":"not-for-errors","route":} """) }.exceptionOrNull()
+        assertTrue(parseFailure is IllegalStateException)
+        assertFalse(parseFailure?.message.orEmpty().contains("not-for-errors"))
+        assertTrue(runCatching { cache.checkConfig(config) }.isFailure)
+        assertTrue(updater.ensureAvailable(tags, GeoDataMode.AUTO).isEmpty())
+        cache.checkConfig(config)
+        for (bad in listOf(config.replace("local", "remote"), config.replace("binary", "source"),
+            config.replace("geosite-gfw.srs", "geoip-cn.srs"), config.replace(".srs", ".srs.tmp"))) {
+            assertTrue(runCatching { cache.checkConfig(bad) }.isFailure)
+        }
+        site.writeBytes(alternateSite)
+        assertTrue(runCatching { cache.checkConfig(config) }.isFailure)
     }
 
     @Test fun onlyRegularCanonicalRuleFilesCanBeReusedOrRefreshed() = runBlocking {

@@ -4,7 +4,6 @@ import com.yuybox.core.config.FakeIpRangeGuard
 import com.yuybox.core.config.RoutingDiagnostics
 import com.yuybox.core.model.RuleValues
 import java.io.DataInputStream
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.zip.InflaterInputStream
@@ -39,13 +38,13 @@ internal object RoutingSrs {
     }
 
     /** Caller supplies normalized hosts, grouped by kind. Never interpret an incomplete read as a miss. */
-    fun match(file: File, targets: List<String>): Map<String, Boolean?> {
+    fun match(bytes: ByteArray, targets: List<String>): Map<String, Boolean?> {
         val hosts = targets.distinct()
         if (hosts.isEmpty()) return emptyMap()
         val found = try {
-            require(file.isFile && file.length() in 12L..MAX_COMPRESSED.toLong())
+            require(bytes.size in 12..MAX_COMPRESSED)
             require(hosts.size <= 512 && hosts.all { it.length in 1..253 })
-            file.inputStream().buffered().use { read(it, FakeIpRangeGuard.isIpLiteral(hosts.first()), hosts) }
+            read(bytes.inputStream(), FakeIpRangeGuard.isIpLiteral(hosts.first()), hosts)
         } catch (_: IOException) {
             null
         } catch (_: IllegalArgumentException) {

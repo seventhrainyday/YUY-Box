@@ -20,6 +20,7 @@ import com.yuybox.app.engine.HostNetwork
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
 import com.yuybox.app.engine.withIpv6Capture
+import com.yuybox.app.sub.RuleSetCache
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
@@ -69,6 +70,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -219,6 +221,7 @@ class SingBoxEngine internal constructor(
     // ===================== Engine =====================
 
     override suspend fun start(session: EngineSession, host: EngineHost) {
+        RuleSetCache(File(session.workingDir)).checkConfig(session.config)
         stopping = false
         clearTrafficBaselines()
         this.host = host
@@ -310,6 +313,13 @@ class SingBoxEngine internal constructor(
         val server = commandServer ?: throw IllegalStateException("sing-box 内核尚未启动")
         EngineTrace.step("singbox", "reload begin")
         val previous = this.session
+        try {
+            RuleSetCache(File(session.workingDir)).checkConfig(session.config)
+        } catch (e: Exception) {
+            throw com.yuybox.app.engine.EngineReloadException(
+                e.message ?: "规则集校验失败，未重载", e, oldConfigRestored = previous != null,
+            )
+        }
         if (previous != null) {
             // 27：VPN <-> 仅代理 模式切换必须全重启（关闭旧服务重建内核服务），不能只热换配置。
             if (previous.settings.serviceMode != session.settings.serviceMode) {
@@ -343,6 +353,7 @@ class SingBoxEngine internal constructor(
                         clientConnected = false
                         this.session = previous
                         this.currentSettings = previous.settings
+                        RuleSetCache(File(previous.workingDir)).checkConfig(previous.config)
                         server.startOrReloadService(previous.config)
                         // 1.0.16 第三轮：恢复旧内核成功后同样做本地 mixed 入站监听后验；
                         // 失败按「旧配置恢复失败」处理并明确报错，不能只凭 startOrReloadService 未抛错就报已恢复。

@@ -99,6 +99,31 @@ class SingBoxEngineReloadRecoveryTest {
     )
 
     @Test
+    fun unverifiedSavedRuleSetCannotReachNativeStartOrDisruptAnExistingService() = runBlocking {
+        val bridge = FakeBridge()
+        val host = FakeHost()
+        val engine = SingBoxEngine(bridge = bridge, localMixedVerify = { _, _ -> })
+        val config = """{"route":{"rule_set":[{"tag":"geosite-cn","type":"local","format":"binary","path":"/files/rulesets/geosite-cn.srs"}]}}"""
+        val invalid = session(config, ServiceMode.PROXY_ONLY)
+        val old = session(oldConfig, ServiceMode.VPN)
+        try {
+            val failure = runCatching { engine.start(invalid, host) }.exceptionOrNull()
+            assertTrue(failure?.message.orEmpty().contains("geosite-cn"))
+            assertTrue(bridge.server.ops.isEmpty())
+            engine.start(old, host)
+            bridge.server.ops.clear()
+            for (mode in listOf(ServiceMode.VPN, ServiceMode.PROXY_ONLY)) {
+                val error = runCatching { engine.reload(session(config, mode)) }.exceptionOrNull()
+                assertTrue((error as? com.yuybox.app.engine.EngineReloadException)?.oldConfigRestored == true)
+                assertEquals(old, engine.attachedSessionForTest())
+                assertTrue(bridge.server.ops.isEmpty())
+            }
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
     fun fullRestartFailureRestartsOldKernelAndRollsBackState() = runBlocking {
         val bridge = FakeBridge()
         val host = FakeHost()

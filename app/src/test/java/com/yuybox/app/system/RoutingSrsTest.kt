@@ -6,13 +6,9 @@ import java.util.zip.DeflaterOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
 
 class RoutingSrsTest {
-    @get:Rule val folder = TemporaryFolder()
-
     private fun bytes(version: Int = 5, count: Int = 1, write: DataOutputStream.() -> Unit): ByteArray {
         val data = ByteArrayOutputStream()
         data.write("SRS".toByteArray())
@@ -25,8 +21,7 @@ class RoutingSrsTest {
     }
 
     private fun match(data: ByteArray, vararg hosts: String): List<Boolean?> {
-        val file = folder.newFile().also { it.writeBytes(data) }
-        return RoutingSrs.match(file, hosts.toList()).values.toList()
+        return RoutingSrs.match(data, hosts.toList()).values.toList()
     }
 
     // A one-key succinct trie is a chain of 01 pairs followed by a childless leaf.

@@ -70,7 +70,17 @@ internal suspend fun MainViewModel.testRoutes(
     val appliedHash = ServiceState.appliedConfigHash.value
     val activeEngine = ServiceState.engine.value
     val fingerprint = if (selfCheck) ConfigDataFingerprint.of(files) else null
-    val cached = if (needed.isEmpty()) emptySet() else app.ruleSetUpdater.cachedTags()
+    val cached = mutableSetOf<String>()
+    val srs = mutableMapOf<String, Map<String, Boolean?>>()
+    val oldSrs = mutableSetOf<String>()
+    for (tag in needed) {
+        currentCoroutineContext().ensureActive()
+        val snapshot = app.ruleSetUpdater.readCached(tag) ?: continue
+        cached += tag
+        if (System.currentTimeMillis() - snapshot.lastModifiedMs > 7L * 86_400_000) oldSrs += tag
+        val values = if (tag.startsWith("geoip-")) ips else domains
+        if (values.isNotEmpty()) srs[tag] = RoutingSrs.match(snapshot.bytes, values)
+    }
     val dat = mutableMapOf<String, Map<String, Boolean?>>()
     val datTags = needed.mapTo(mutableSetOf()) { it.lowercase() }
     val assets = synchronized(GeoDataTransaction.lock) {
@@ -87,15 +97,6 @@ internal suspend fun MainViewModel.testRoutes(
         }
     }
     val missingDat = missingDatTags(datTags, assets.geoTags, dat.keys, domains.isNotEmpty(), ips.isNotEmpty())
-    val srs = mutableMapOf<String, Map<String, Boolean?>>()
-    val oldSrs = mutableSetOf<String>()
-    for (tag in needed.intersect(cached)) {
-        currentCoroutineContext().ensureActive()
-        val file = File(app.ruleSetUpdater.directory, "$tag.srs")
-        if (System.currentTimeMillis() - file.lastModified() > 7L * 86_400_000) oldSrs += tag
-        val values = if (tag.startsWith("geoip-")) ips else domains
-        if (values.isNotEmpty()) srs[tag] = RoutingSrs.match(file, values)
-    }
     val matcher = RoutingGeoMatcher { engine, tag, host ->
         (if (engine == KernelEngine.SING_BOX) srs else dat)[tag]?.get(host)
     }
