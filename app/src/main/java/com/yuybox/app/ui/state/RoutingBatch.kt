@@ -141,7 +141,7 @@ internal class RoutingBatch private constructor(
         policyError()?.let { error(it) }
         if (!restore) {
             // A template must work with both .dat readers and sing-box. Never omit a failed tag.
-            val failed = app.ruleSetUpdater.ensureAvailable(requiredSrs)
+            val failed = app.ruleSetUpdater.ensureAvailable(requiredSrs, settings.geoDataMode)
             val cached = app.ruleSetUpdater.cachedTags()
             val unavailable = (requiredSrs - cached) + failed
             check(unavailable.isEmpty()) { "sing-box 规则集不可用：" + unavailable.joinToString() }

@@ -37,15 +37,6 @@ data class GeoDataUpdateResult(
     val check: GeoDataCheck? = null,
 )
 
-/** Only an HTTP/transport failure may trigger a different download path. */
-internal class GeoDataNetworkFailure(
-    message: String,
-    cause: Throwable? = null,
-    val httpCode: Int? = (cause as? GeoDataNetworkFailure)?.httpCode,
-) : IOException(message, cause)
-
-private class GeoDataProxyFailure(val issue: GeoDataIssue, message: String) : IllegalStateException(message)
-
 internal class GeoDataHttpResponse(
     val code: Int,
     val bytes: ByteArray,
@@ -120,17 +111,14 @@ internal class GeoDataUpdater(
         mirror: String = "",
     ): GeoDataUpdateResult =
         synchronized(GeoDataTransaction.lock) {
-            var path = when (mode) {
-                GeoDataMode.AUTO -> GeoDataPath.SYSTEM
-                GeoDataMode.DIRECT -> GeoDataPath.DIRECT
-                GeoDataMode.PROXY -> GeoDataPath.PROXY
-            }
-            var systemError: GeoDataNetworkFailure? = null
+            val transfer = GeoDataTransfer(mode, { transport ?: OkHttpGeoDataTransport() }, directTransportFactory,
+                proxyRoute, proxyTransportFactory)
             val outcome = try {
                 GeoDataTransaction.recover(filesDir, log)
-                log("INFO", "[geodata] update route=${path.name.lowercase()}")
+                log("INFO", "[geodata] update route=${transfer.path.name.lowercase()}")
                 val origin = geoMirrorOrigin(mirror) ?: throw IOException("镜像地址无效，请填写 HTTPS 域名或清空")
-                fun attempt(client: GeoDataTransport): GeoDataUpdateResult {
+                transfer.run { client ->
+                    val path = transfer.path
                     val downloads = GeoDataDownloads(client, origin)
                     val result = doUpdate(downloads, includeGfw)
                     // The install has already committed. A status write cannot undo it or suppress reload.
@@ -141,31 +129,16 @@ internal class GeoDataUpdater(
                         log("WARN", "[geodata] cannot record successful check (${e.javaClass.simpleName})")
                     }
                     log("INFO", "[geodata] verified route=${path.name.lowercase()} api=${downloads.usedApi} mirror=${downloads.usedMirror}")
-                    return result.copy(
+                    result.copy(
                         dataDate = result.dataDate?.takeUnless { it == GeoDataProvisioner.UNKNOWN_DATE },
                         path = path, usedApi = downloads.usedApi, usedMirror = downloads.usedMirror, check = check,
                     )
                 }
-                when (mode) {
-                    GeoDataMode.DIRECT -> attempt(directTransportFactory())
-                    GeoDataMode.PROXY -> attempt(proxyTransport(proxyRoute()))
-                    GeoDataMode.AUTO -> try {
-                        // A fresh pool cannot reuse an old socket after the user changes VPNs.
-                        attempt(transport ?: OkHttpGeoDataTransport())
-                    } catch (e: GeoDataNetworkFailure) {
-                        // Consult the live session after the failure. Restart the entire batch so
-                        // no checksum from the failed channel is paired with a different source.
-                        val route = proxyRoute()
-                        if (route === GeoDataProxyRoute.Disconnected) throw e
-                        systemError = e
-                        path = GeoDataPath.SYSTEM_THEN_PROXY
-                        log("WARN", "[geodata] route=system failed (${e.message}), retry route=proxy")
-                        attempt(proxyTransport(route))
-                    }
-                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val path = transfer.path
+                val systemError = transfer.systemError
                 val label = when (path) {
                     GeoDataPath.SYSTEM -> "系统网络"
                     GeoDataPath.DIRECT -> "强制直连"
@@ -185,20 +158,6 @@ internal class GeoDataUpdater(
             _lastUpdate.value = outcome
             outcome
         }
-
-    private fun proxyTransport(route: GeoDataProxyRoute): GeoDataTransport {
-        val client = when (route) {
-            GeoDataProxyRoute.Disconnected -> throw GeoDataProxyFailure(GeoDataIssue.DISCONNECTED, "当前未连接代理，请先连接 YUY-Box 并开启本地入站")
-            is GeoDataProxyRoute.Unavailable -> throw GeoDataProxyFailure(route.issue, route.reason)
-            is GeoDataProxyRoute.Ready -> proxyTransportFactory(route.endpoint)
-        }
-        return object : GeoDataTransport {
-            override fun get(url: String, maxBytes: Long): GeoDataHttpResponse {
-                if (proxyRoute() !== route) throw GeoDataProxyFailure(GeoDataIssue.SESSION_CHANGED, "代理会话已更换，请重新更新")
-                return client.get(url, maxBytes)
-            }
-        }
-    }
 
     private fun doUpdate(downloads: GeoDataDownloads, includeGfw: Boolean): GeoDataUpdateResult {
         requireHttps(sources.geositeUrl, "geosite")

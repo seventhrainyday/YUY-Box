@@ -243,7 +243,7 @@ object ConnectionManager {
         val ruleSkipWarnings = listOfNotNull(RuleDegradePolicy.skippedNotice(effectiveSkippedRuleIds, allRules))
         val needed = neededRuleSetTags(settings, rules)
         if (ensureRuleSets && needed.isNotEmpty()) {
-            val failed = app.ruleSetUpdater.ensureAvailable(needed)
+            val failed = app.ruleSetUpdater.ensureAvailable(needed, settings.geoDataMode)
             if (failed.isNotEmpty()) {
                 Log.w(TAG, LogRedactor.redact("rule sets unavailable (old cache kept): $failed"))
             }

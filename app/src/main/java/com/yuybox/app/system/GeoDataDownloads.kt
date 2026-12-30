@@ -34,7 +34,7 @@ internal class GeoDataDownloads(private val transport: GeoDataTransport, private
 
     fun checksum(url: String, sidecar: String, label: String): String {
         val asset = try {
-            val response = fetch(sidecar, 64 * 1024, "$label checksum")
+            val response = transport.fetch(sidecar, 64 * 1024, "$label checksum")
             val text = response.bytes.toString(Charsets.UTF_8).trim()
             val hash = checksumLine.matchEntire(text)?.groupValues?.get(1)?.lowercase(Locale.US)
                 ?: throw IOException("$label checksum 文件格式无效")
@@ -56,11 +56,11 @@ internal class GeoDataDownloads(private val transport: GeoDataTransport, private
     fun download(url: String, maxBytes: Long, label: String): GeoDataHttpResponse {
         val asset = checkNotNull(assets[url]) { "$label 缺少官方 SHA256" }
         val response = try {
-            fetch(asset.alternateUrl ?: url, maxBytes, label)
+            transport.fetch(asset.alternateUrl ?: url, maxBytes, label)
         } catch (primary: GeoDataNetworkFailure) {
             if (mirror.isEmpty() || releaseFor(url) == null) throw primary
             val mirrored = try {
-                fetch("$mirror/$url", maxBytes, "$label 镜像")
+                transport.fetch("$mirror/$url", maxBytes, "$label 镜像")
             } catch (e: GeoDataNetworkFailure) {
                 throw GeoDataNetworkFailure("${primary.message}；${e.message}", e)
             }
@@ -72,18 +72,6 @@ internal class GeoDataDownloads(private val transport: GeoDataTransport, private
         return GeoDataHttpResponse(response.code, response.bytes, response.lastModifiedMs ?: asset.dateMs)
     }
 
-    private fun fetch(url: String, limit: Long, label: String): GeoDataHttpResponse {
-        val response = try {
-            transport.get(url, limit)
-        } catch (e: IOException) {
-            // A redirect target or signed URL may be present in the raw exception.
-            throw GeoDataNetworkFailure("$label 下载失败（${e.javaClass.simpleName}）", e)
-        }
-        if (response.code != 200) throw GeoDataNetworkFailure("$label HTTP ${response.code}", httpCode = response.code)
-        if (response.bytes.size > limit) throw IOException("$label 下载内容过大")
-        return response
-    }
-
     @Serializable private data class Release(val assets: List<ReleaseAsset>)
     @Serializable private data class ReleaseAsset(
         val name: String,
@@ -93,7 +81,7 @@ internal class GeoDataDownloads(private val transport: GeoDataTransport, private
     )
 
     private fun releaseAsset(api: String, name: String, label: String): Asset {
-        val response = fetch(api, 1024 * 1024, "$label GitHub API")
+        val response = transport.fetch(api, 1024 * 1024, "$label GitHub API")
         val release = try {
             AppJson.decodeFromString(Release.serializer(), response.bytes.toString(Charsets.UTF_8))
         } catch (_: SerializationException) {

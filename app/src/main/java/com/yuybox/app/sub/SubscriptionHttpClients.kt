@@ -22,6 +22,9 @@ object SubscriptionHttpClients {
     private const val READ_TIMEOUT_SECONDS = 30L
     private const val CALL_TIMEOUT_SECONDS = 60L
 
+    /** Follow Android's default network and configured system proxy, including an external VPN. */
+    internal fun system(): OkHttpClient = baseBuilder().build()
+
     fun direct(): OkHttpClient = baseBuilder().proxy(Proxy.NO_PROXY).build()
 
     /** Both DNS and sockets are bound outside the VPN; losing that network is a visible failure. */

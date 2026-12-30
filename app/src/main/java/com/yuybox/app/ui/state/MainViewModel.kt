@@ -2023,18 +2023,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _ui.update { it.copy(ruleSetsBusy = true) }
             try {
-                val summary = withContext(Dispatchers.IO) { app.ruleSetUpdater.refreshCached() }
                 val settings = settingsRepository.current()
+                val summary = app.ruleSetUpdater.refreshCached(settings.geoDataMode)
                 val rules = repository.snapshotRules()
                 val needed = ConnectionManager.neededRuleSetTags(settings, rules)
                 val missing = withContext(Dispatchers.IO) { needed - app.ruleSetUpdater.cachedTags() }
-                val failedMissing = withContext(Dispatchers.IO) { app.ruleSetUpdater.ensureAvailable(missing) }
+                val failedMissing = withContext(Dispatchers.IO) { app.ruleSetUpdater.ensureAvailable(missing, settings.geoDataMode) }
                 val totalFailed = summary.failed + failedMissing.distinct().size
                 val installedMissing = withContext(Dispatchers.IO) { missing.intersect(app.ruleSetUpdater.cachedTags()).size }
                 val changed = summary.changed || installedMissing > 0
                 note(
-                    "规则集更新完成：成功 ${summary.updated + installedMissing}，" +
-                        "失败 $totalFailed（失败的规则集继续使用旧缓存；尚无缓存的会跳过对应规则）",
+                    "规则集更新完成：已更新 ${summary.updated + installedMissing}，" +
+                        "失败 $totalFailed（失败时保留旧缓存，缺失项请检查 Geo 更新通道后重试）",
                 )
                 if (changed) reloadIfConnected()
             } catch (t: Throwable) {

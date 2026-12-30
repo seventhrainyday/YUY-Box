@@ -712,8 +712,8 @@ internal fun SettingsScreen(
                 Spacer(Modifier.height(4.dp))
                 Text(
                     tr(
-                        "Mihomo 和 Xray 使用此数据，sing-box 使用单独的 .srs。每 12 小时联网检查，校验通过后才替换。",
-                        "For Mihomo and Xray. Sing-box uses separate .srs files. Checked every 12 hours and verified before installation.",
+                        "每 12 小时检查，校验通过后才替换。sing-box 的 .srs 共用下载通道，只从官方源下载。",
+                        "Checked every 12 hours and verified before installation. Sing-box .srs files use this route with official sources only.",
                     ),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

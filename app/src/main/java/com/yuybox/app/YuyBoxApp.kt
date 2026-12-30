@@ -16,10 +16,12 @@ import com.yuybox.app.service.ServiceState
 import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.YuyNotifications
 import com.yuybox.app.sub.RuleSetUpdater
+import com.yuybox.app.sub.SubscriptionHttpClients
 import com.yuybox.app.sub.SubscriptionManager
 import com.yuybox.app.sub.SubscriptionScheduler
 import com.yuybox.app.sub.SubscriptionNotifier
 import com.yuybox.app.sub.SubscriptionUpdateFailureNotifier
+import com.yuybox.app.system.GeoDataTransfer
 import com.yuybox.app.system.GeoDataUpdater
 import com.yuybox.app.system.OkHttpGeoDataTransport
 import com.yuybox.app.system.StartupTrace
@@ -108,7 +110,7 @@ class YuyBoxApp : Application() {
         subscriptionManager = SubscriptionManager(
             repository = repository,
             settingsProvider = { settingsRepository.current() },
-            http = com.yuybox.app.sub.SubscriptionHttpClients.direct(this),
+            http = SubscriptionHttpClients.direct(this),
             proxyConnected = { ServiceState.status.value == ConnectionStatus.STARTED },
             failureNotifier = SubscriptionUpdateFailureNotifier { id, name, reason, path, _ ->
                 SubscriptionNotifier.notifyFailure(this, id, name, reason, path)
@@ -135,13 +137,21 @@ class YuyBoxApp : Application() {
                 )
             },
         )
-        ruleSetUpdater = RuleSetUpdater(filesDir, http = com.yuybox.app.sub.SubscriptionHttpClients.direct(this))
+        ruleSetUpdater = RuleSetUpdater(filesDir, transferFor = { mode ->
+            GeoDataTransfer(
+                mode = mode,
+                system = { OkHttpGeoDataTransport(SubscriptionHttpClients.system()) },
+                direct = { OkHttpGeoDataTransport(SubscriptionHttpClients.direct(this)) },
+                proxyRoute = ServiceState::geoProxyRoute,
+                proxyTransportFactory = { OkHttpGeoDataTransport(SubscriptionHttpClients.viaProxy(it)) },
+            )
+        }, log = { level, message -> PersistentLog.append(level, message) })
         geoDataUpdater = GeoDataUpdater(
             filesDir = filesDir,
             // Automatic downloads use OkHttp's platform DNS, sockets and proxy selector.
             // Create a non-VPN network binding only for the explicit direct mode.
             directTransportFactory = {
-                OkHttpGeoDataTransport.forLargeFiles(com.yuybox.app.sub.SubscriptionHttpClients.direct(this))
+                OkHttpGeoDataTransport.forLargeFiles(SubscriptionHttpClients.direct(this))
             },
             proxyRoute = ServiceState::geoProxyRoute,
             log = { level, message -> PersistentLog.append(level, message) },
