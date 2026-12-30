@@ -1,6 +1,9 @@
 package com.yuybox.app.engine.mihomo
 
 import androidx.annotation.Keep
+import com.yuybox.app.engine.EngineHost
+import com.yuybox.app.engine.EngineLogLevel
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Mihomo 内核 JNI 入口（自建 c-shared 库 `libmihomo.so`，不是 gomobile 绑定）。
@@ -26,7 +29,20 @@ object MihomoNative {
         homeDir: String,
         controllerAddr: String,
         secret: String,
+        epoch: Long,
     ): String?
+
+    // Called on arbitrary Go worker threads. Keep both JVM names and descriptors stable.
+    @Keep
+    @JvmStatic
+    fun ownerUid(epoch: Long, protocol: Int, src: String, sport: Int, dst: String, dport: Int): Int =
+        RealMihomoNativeBridge.routes(epoch)?.ownerUid(protocol, src, sport, dst, dport) ?: -1
+
+    @Keep
+    @JvmStatic
+    fun routeResult(epoch: Long, uid: Int, rule: String, outbound: String) {
+        RealMihomoNativeBridge.routes(epoch)?.record(uid, rule, outbound)
+    }
 
     @Keep
     external fun stop(): String?
@@ -37,7 +53,7 @@ object MihomoNative {
 
 /** 可替换的 JNI 桥（便于 JVM 单测注入替身；生产实现直接转发 [MihomoNative]）。 */
 internal interface MihomoNativeBridge {
-    fun start(configYaml: String, tunFd: Int, homeDir: String, controllerAddr: String, secret: String): String?
+    fun start(configYaml: String, tunFd: Int, homeDir: String, controllerAddr: String, secret: String, routes: MihomoAppRoutes): String?
 
     fun stop(): String?
 
@@ -49,15 +65,65 @@ internal interface MihomoNativeBridge {
  * 初始化失败由 [MihomoFactory] 隔离成 initError，不拖垮其它内核。
  */
 internal object RealMihomoNativeBridge : MihomoNativeBridge {
+    @Volatile private var current: MihomoAppRoutes? = null
+
+    fun routes(epoch: Long): MihomoAppRoutes? = current?.takeIf { it.epoch == epoch }
+
     override fun start(
         configYaml: String,
         tunFd: Int,
         homeDir: String,
         controllerAddr: String,
         secret: String,
-    ): String? = MihomoNative.start(configYaml, tunFd, homeDir, controllerAddr, secret)
+        routes: MihomoAppRoutes,
+    ): String? {
+        current = routes
+        var started = false
+        try {
+            val error = MihomoNative.start(configYaml, tunFd, homeDir, controllerAddr, secret, routes.epoch)
+            started = error == null
+            return error
+        } finally {
+            if (!started) current = null
+        }
+    }
 
-    override fun stop(): String? = MihomoNative.stop()
+    override fun stop(): String? {
+        current = null
+        return MihomoNative.stop()
+    }
 
     override fun version(): String = MihomoNative.version()
+}
+
+/** A fresh epoch for every native start, including rollback to the same config and TUN. */
+internal class MihomoAppRoutes(
+    private val host: EngineHost,
+    private val log: (EngineLogLevel, String) -> Unit,
+) {
+    val epoch = nextEpoch.incrementAndGet()
+    private val recent = LinkedHashMap<String, Long>()
+
+    fun ownerUid(protocol: Int, src: String, sport: Int, dst: String, dport: Int): Int = try {
+        host.findConnectionOwner(protocol, src, sport, dst, dport)?.userId?.takeIf { it > 0 } ?: -1
+    } catch (_: Exception) {
+        // The resolver rejects this flow and reports OWNER_UNAVAILABLE. Never log the tuple.
+        -1
+    }
+
+    @Synchronized
+    fun record(uid: Int, rule: String, outbound: String) {
+        val message = "[app-route] mihomo uid=$uid rule=$rule outbound=$outbound"
+        // Per-datagram lookup failures must not flood the engine's event queue.
+        val now = System.nanoTime()
+        recent[message]?.let { if (now - it < 1_000_000_000L) return }
+        if (recent.size >= 128) recent.remove(recent.keys.first())
+        recent[message] = now
+        val level = if (rule.endsWith("_UNAVAILABLE")) EngineLogLevel.ERROR else EngineLogLevel.INFO
+        log(level, message)
+    }
+
+    private companion object {
+        val nextEpoch = AtomicLong()
+    }
 }

@@ -1,0 +1,89 @@
+diff --git a/constant/metadata.go b/constant/metadata.go
+index 5436298..eb3ecd8 100644
+--- a/constant/metadata.go
++++ b/constant/metadata.go
+@@ -156,2 +156,3 @@ type Metadata struct {
+-	RawSrcAddr net.Addr `json:"-"`
+-	RawDstAddr net.Addr `json:"-"`
++	OwnerSession uint64   `json:"-"`
++	RawSrcAddr   net.Addr `json:"-"`
++	RawDstAddr   net.Addr `json:"-"`
+diff --git a/rules/common/uid.go b/rules/common/uid.go
+index c80632b..7f19b3e 100644
+--- a/rules/common/uid.go
++++ b/rules/common/uid.go
+@@ -48,0 +49 @@ func (u *Uid) Match(metadata *C.Metadata) (bool, string) {
++		return false, ""
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index b1b4add..0d800b5 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -72,0 +73,17 @@ type tunnel struct{}
++// CMFA host hooks are installed once, before any listeners start.
++var AppRouteResult func(*C.Metadata, C.Rule, string)
++var AppRouteCurrent func(uint64) bool
++
++// Resolve the socket before FakeIP, sniffing or NAT can replace its tuple.
++func prepareOwner(m *C.Metadata) bool {
++	if !features.CMFA || m.Type != C.TUN {
++		return true
++	}
++	name, err := P.FindPackageName(m)
++	if err != nil {
++		return false
++	}
++	m.Process = name
++	return true
++}
++
+@@ -368,0 +386,5 @@ func handleUDPConn(packet C.PacketAdapter) {
++	if !prepareOwner(metadata) {
++		packet.Drop()
++		return
++	}
++
+@@ -385,0 +408,4 @@ func handleUDPConn(packet C.PacketAdapter) {
++	if metadata.Uid != 0 && metadata.OwnerSession != 0 {
++		// A new app can reuse a UDP source port before the old NAT entry expires.
++		key = fmt.Sprintf("%s/%d/%d/%s", key, metadata.OwnerSession, metadata.Uid, metadata.RawDstAddr)
++	}
+@@ -454,0 +481,4 @@ func handleTCPConn(connCtx C.ConnContext) {
++	if !prepareOwner(metadata) {
++		return
++	}
++
+@@ -570,0 +601,3 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
++	if metadata.OwnerSession != 0 && metadata.Uid != 0 && AppRouteResult != nil {
++		AppRouteResult(metadata, rule, remoteConn.Chains().Last())
++	}
+@@ -598 +631 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
+-		attemptProcessLookup = metadata.Type != C.INNER
++		attemptProcessLookup = metadata.Type != C.INNER && !features.CMFA
+@@ -599,0 +633,3 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
++	if features.CMFA && metadata.Type == C.TUN && (AppRouteCurrent == nil || !AppRouteCurrent(metadata.OwnerSession)) {
++		return nil, nil, errors.New("stale TUN owner session")
++	}
+@@ -648,0 +685,8 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
++		appRule := features.CMFA && rule.ShouldFindProcess()
++		if appRule && metadata.Type != C.TUN {
++			// An inverted UID rule must never capture INNER or shared proxy traffic.
++			continue
++		}
++		if appRule && metadata.Uid == 0 {
++			return nil, nil, errors.New("TUN socket owner unavailable")
++		}
+@@ -650,0 +695,4 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
++			if appRule && !ok {
++				AppRouteResult(metadata, rule, "")
++				return nil, nil, errors.New("app rule outbound unavailable")
++			}
+@@ -663,0 +712,4 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
++				if appRule {
++					AppRouteResult(metadata, rule, "")
++					return nil, nil, errors.New("app rule cannot use PASS")
++				}
+@@ -668,0 +721,4 @@ func match(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
++				if appRule {
++					AppRouteResult(metadata, rule, "")
++					return nil, nil, errors.New("app rule outbound does not support UDP")
++				}

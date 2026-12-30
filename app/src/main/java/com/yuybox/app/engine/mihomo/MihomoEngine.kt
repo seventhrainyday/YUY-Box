@@ -412,7 +412,10 @@ class MihomoEngine internal constructor(
         controllerAddress = controller.address
         val homeDir = File(newSession.workingDir, "mihomo").apply { mkdirs() }.absolutePath
         EngineTrace.step("mihomo", "native start before", "fd=$fd controller=${controller.address}")
-        val error = bridge.start(newSession.config, fd, homeDir, controller.address, controller.secret)
+        val error = bridge.start(
+            newSession.config, fd, homeDir, controller.address, controller.secret,
+            MihomoAppRoutes(engineHost, ::emitPinned),
+        )
         EngineTrace.step("mihomo", "native start after", "error=${error ?: "null"}")
         if (!error.isNullOrBlank()) {
             val stopError = runCatching { bridge.stop() }.getOrElse { t ->

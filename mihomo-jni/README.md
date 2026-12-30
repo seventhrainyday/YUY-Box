@@ -10,6 +10,8 @@ YUY-Box 自建 Mihomo JNI 薄封装（源码，无预编译二进制）。由 `s
 | --- | --- |
 | `go.mod` | module `yuybox/mihomo-jni`，`go 1.20`，`require github.com/metacubex/mihomo v1.19.0`，复制了上游的 `replace github.com/sagernet/sing => github.com/metacubex/sing v0.0.0-20241121030428-33b6ebc52000` |
 | `main.go` | `package main` + cgo 导出 `GoMihomoStart/GoMihomoStop/GoMihomoVersion`；配置清洗、TUN fd 注入、生命周期管理 |
+| `owner.go` / `android-owner.patch` | 注册 CMFA 宿主查询，TUN 归属与会话校验、UDP 复用隔离、内核出站日志 |
+| `owner_test.go` | 注入测试 UID，冷构建用独立回环 SOCKS 和直连监听器核对 TCP 响应、UDP 投递和拒绝 |
 | `jni.c` | JNI C shim，定义 `Java_com_yuybox_app_engine_mihomo_MihomoNative_{start,stop,version}`；字符串用 `GetStringUTFChars`/`NewStringUTF` 并释放/检查异常 |
 | `../scripts/build-mihomo.sh` | 构建三 ABI 并输出 AAR |
 
@@ -32,6 +34,7 @@ object MihomoNative {
         homeDir: String,
         controllerAddr: String,
         secret: String,
+        epoch: Long,
     ): String?
 
     external fun stop(): String?
@@ -49,7 +52,7 @@ object MihomoNative {
 - 1.0.12：`stop()` 在关闭后对 controller 和所有已启动的代理端口做 `waitTCPClosed`
   校验并写日志；2 秒内仍能接受 TCP 连接（端口仍被占用/关闭失败）时返回非空错误，
   不静默吞掉失败。下次 `start()` 内的监听校验/应用侧启动前预检会再次拦截仍被占用的端口。
-- 1.0.12：`start()` 在 `hub.Parse` 之后校验配置里的 `port` / `socks-port` /
+- 1.0.12：`start()` 在 `executor.ParseWithBytes` 之后校验配置里的 `port` / `socks-port` /
   `mixed-port` 确实在监听；mihomo 的 `ReCreateHTTP/Socks/Mixed` 绑定失败只写内核日志
   不返回错误，wrapper 通过 `waitTCPListening` 把端口占用（例如 2080 被旧进程占用）
   转成 `start()` 的非空错误。
@@ -80,7 +83,13 @@ object MihomoNative {
    - `dns.UpdateSystemDNS` 未被 wrapper 调用：不要依赖 `nameserver: system`，
      建议生成器显式写 DNS 服务器。
    - `tun.include-package` / `exclude-package` 在 `android && cmfa` 下不会由 mihomo
-     的 `BuildAndroidRules` 处理；分应用路由必须在 `VpnService.Builder` 设置。
+     的 `BuildAndroidRules` 处理；VPN 接管范围由 `VpnService.Builder` 设置。
+   - 路由中的 PACKAGE 经校验后编译成 UID。调用方使用 `RealMihomoNativeBridge` 绑定
+     `EngineHost` 和新一代 epoch。CMFA 回调在嗅探和 FakeIP 改写前取得连接 UID，未取得即拒绝。
+     成功创建连接后根据 `Chains().Last()` 上报出口，拒绝和查询失败各自标记。
+     Linux 上可在构建后的 `WORK/wrapper` 内设置 JDK 的 JNI 头文件路径为 `CGO_CFLAGS`，执行
+     `go test -v -tags with_gvisor,cmfa -ldflags=-checklinkname=0 -run TestAppRoute .`。
+     此测试注入 UID，真机须另验 Android 系统授予的 VPN 查询权限。
 5. **回环流量**：Mihomo 自身进程发往本机的流量需要在 VpnService 侧排除本应用包名
    （wrapper 不依赖 Android API，也不处理该问题）。
 
@@ -96,7 +105,7 @@ TARGETS=arm64-v8a bash scripts/build-mihomo.sh
 脚本行为：
 
 - 必须有 `MIHOMO_TAG="${MIHOMO_TAG:-v1.19.0}"`；`v1.19.0` 的 commit 钉死为
-  `613becd8eac3bfe1f3584c186b78f77760263311`（也可用 `MIHOMO_COMMIT` 覆盖期望值）。
+  `613becd8eac3bfe1f3584c186b78f77760263311`，补丁只对该提交生效。
 - 复制 `mihomo-jni/` 到 `WORK/wrapper`，加
   `replace github.com/metacubex/mihomo=<校验过的源码目录>`（仓库里的 `go.mod` 不改），
   执行 `go mod tidy`。
@@ -116,9 +125,8 @@ TARGETS=arm64-v8a bash scripts/build-mihomo.sh
 
 ## 已知风险 / 未验证项
 
-1. **未在本会话实跑**：子会话不能执行 bash/go，脚本与 Go/C 源码为静态核对；
-   主线需在容器实跑并确认 JNI 符号导出、`go mod tidy`、三 ABI 链接与真机加载。
-2. **开始阻塞**：`hub.Parse`/`ApplyConfig` 初始化 rule/proxy provider 时可能同步网络 I/O，
+1. **构建验收**：需对当前提交确认 JNI 符号导出、`go mod tidy`、三 ABI 链接与真机加载。
+2. **开始阻塞**：`executor.ParseWithBytes`/`ApplyConfig` 初始化 rule/proxy provider 时可能同步网络 I/O，
    Kotlin 必须在后台线程调用 `start()`。
 3. **TUN 启动失败检测**：mihomo `ReCreateTun` 只记录日志并把配置 `Enable` 置 false，
    wrapper 通过 `listener.GetTunConf().Enable` 判定并返回错误；若 tun 失败发生在其他内部路径，

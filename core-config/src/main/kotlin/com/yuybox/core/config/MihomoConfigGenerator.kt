@@ -955,11 +955,14 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 val bodies = ArrayList<Pair<String, String>>()
                 for (value in values) {
                     if (rule.type == RuleType.PACKAGE) {
-                        // PACKAGE 优先翻译为 UID：Mihomo 的 PROCESS-NAME 对子进程名 `包名:xxx`
-                        // 会漏命中；有包名→uid 映射时使用 UID 规则。
+                        // Android CMFA 从 TUN 元组查询真实 UID；PROCESS-NAME 无法区分未知或共享 UID。
                         val uid = request.packageUidMap[value.trim()]
-                        if (uid != null) {
+                        if (uid != null && uid > 0) {
                             bodies += "UID,$uid" to ""
+                            continue
+                        }
+                        if (request.platform.isAndroid) {
+                            err("PACKAGE_UID_UNRESOLVED", "$path.value", "Mihomo 未获得该应用的有效 UID，无法应用按应用规则")
                             continue
                         }
                         if (!packageFallbackWarned) {
@@ -1350,11 +1353,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 ),
             )
         }
-        // 有 PACKAGE/UID 规则时必须常开进程查找（find-process-mode: always），
-        // 否则 Mihomo 只在需要时查找/关闭查找，按应用规则会漏命中。
+        // Android JNI 启动时复核原生 UID 规则、TUN 与常开进程查找三者一致。
         if (appRulesEnabled) {
             root["find-process-mode"] = "always"
-            warn("PACKAGE_UID_PLATFORM_LIMITS", "rules", "Android 按应用规则按 UID 匹配：共享 UID 的应用会一并匹配，多用户/工作资料需使用对应用户 UID；进程命中与实际出口仍需真机核对")
         }
         // geodata-mode:true -> GEOIP 规则使用随包 geoip.dat，而不是运行时下载/缺失的 MMDB。
         root["geodata-mode"] = true

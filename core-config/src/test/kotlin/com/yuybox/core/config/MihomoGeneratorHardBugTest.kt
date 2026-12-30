@@ -242,12 +242,35 @@ class MihomoGeneratorHardBugTest {
     @Test
     fun androidMihomoAppRulesRequireRealOwnerLookupCapability() {
         val req = request(rules = listOf(EngineFixtures.rule("app", RuleType.PACKAGE, "com.example.app", OutboundRefs.PROXY)))
-        val unsupported = req.copy(platform = ConfigPlatform(lanDnsServers = listOf("192.168.1.1")))
+        val unsupported = req.copy(platform = ConfigPlatform(
+            lanDnsServers = listOf("192.168.1.1"), androidProcessLookupAvailable = false,
+        ))
         assertTrue(failure(unsupported).errors.any { it.code.contains("ANDROID_PROCESS_LOOKUP_UNAVAILABLE") })
         val desktop = success(req.copy(platform = unsupported.platform.copy(isAndroid = false), packageUidMap = mapOf("com.example.app" to 10123)))
         assertTrue(desktop.content.contains("UID,10123,"))
         val inactive = success(unsupported.copy(settings = unsupported.settings.copy(routeMode = RouteMode.GLOBAL)))
-        assertTrue(inactive.warnings.any { it.code == "RULE_DEGRADED_INACTIVE" && it.message.contains("socket owner") })
+        assertTrue(inactive.warnings.any { it.code == "RULE_DEGRADED_INACTIVE" })
+    }
+
+    @Test
+    fun androidPackageRoutesRequireExactUidAndPreserveRequestedTarget() {
+        fun route(target: String) = request(
+            profiles = listOf(node("default"), node("selected")),
+            rules = listOf(EngineFixtures.rule("app", RuleType.PACKAGE, "com.example.app", target)),
+        ).copy(packageUidMap = mapOf("com.example.app" to 10123))
+        for ((target, tag) in mapOf(
+            OutboundRefs.profile("selected") to "p_selected",
+            OutboundRefs.DIRECT to "DIRECT",
+            OutboundRefs.BLOCK to "REJECT",
+        )) {
+            val yaml = success(route(target)).content
+            assertTrue(yaml.contains("UID,10123,$tag"))
+            assertFalse(yaml.contains("PROCESS-NAME"))
+        }
+        assertTrue(failure(route(OutboundRefs.profile("missing"))).errors.any { it.path.endsWith(".outbound") })
+        for (mapping in listOf(emptyMap(), mapOf("com.example.app" to 0))) {
+            assertTrue(failure(route(OutboundRefs.PROXY).copy(packageUidMap = mapping)).errors.any { it.path == "rules[0].value" })
+        }
     }
 
     @Test

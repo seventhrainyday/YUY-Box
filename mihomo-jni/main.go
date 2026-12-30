@@ -5,7 +5,7 @@
 //   object MihomoNative {
 //       init { System.loadLibrary("mihomo") }
 //       external fun start(configYaml: String, tunFd: Int, homeDir: String,
-//                          controllerAddr: String, secret: String): String?
+//                          controllerAddr: String, secret: String, epoch: Long): String?
 //       external fun stop(): String?
 //       external fun version(): String
 //   }
@@ -114,7 +114,7 @@ var strippedYAMLKeys = map[string]struct{}{
 }
 
 //export GoMihomoStart
-func GoMihomoStart(configYaml *C.char, tunFd C.int, homeDir *C.char, controllerAddr *C.char, secret *C.char) *C.char {
+func GoMihomoStart(configYaml *C.char, tunFd C.int, homeDir *C.char, controllerAddr *C.char, secret *C.char, epoch C.longlong) *C.char {
 	if configYaml == nil || homeDir == nil || controllerAddr == nil || secret == nil {
 		return cError("nil string argument")
 	}
@@ -139,6 +139,7 @@ func GoMihomoStart(configYaml *C.char, tunFd C.int, homeDir *C.char, controllerA
 			fromModifiedUTF8(C.GoString(homeDir)),
 			fromModifiedUTF8(C.GoString(controllerAddr)),
 			fromModifiedUTF8(C.GoString(secret)),
+			uint64(epoch),
 		)
 	}()
 	if err != nil {
@@ -172,7 +173,7 @@ func GoMihomoVersion() *C.char {
 	return C.CString(mihomoC.Version)
 }
 
-func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret string) error {
+func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret string, epoch uint64) error {
 	if strings.TrimSpace(configYAML) == "" {
 		return errors.New("configYaml is empty")
 	}
@@ -256,10 +257,23 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 	// mihomo can still be torn down by the recover handler.
 	activeControllerAddr = controllerAddr
 	running = true
-	if err := hub.Parse(patched, options...); err != nil {
-		// teardownLocked may already close the dup via sing-tun's TUN listener; do not double-close.
+	// Split hub.Parse into its parse / option / apply phases so a malformed
+	// owner policy fails before any TUN listener can start reading packets.
+	cfg, err := executor.ParseWithBytes(patched)
+	if err != nil {
+		closeDupOnFailure()
 		return withTeardownError(fmt.Errorf("mihomo config error: %w", err), teardownLocked())
 	}
+	for _, option := range options {
+		option(cfg)
+	}
+	session, err := makeRouteSession(cfg, tunRequested && tunFD > 0, epoch)
+	if err != nil {
+		closeDupOnFailure()
+		return withTeardownError(err, teardownLocked())
+	}
+	currentRoute.Store(session)
+	hub.ApplyConfig(cfg)
 
 	if tunRequested {
 		if got := listener.GetTunConf(); !got.Enable {
@@ -294,6 +308,8 @@ func goStart(configYAML string, tunFD int, homeDir, controllerAddr, secret strin
 // so Kotlin can surface it; a later start() re-validates the configured ports
 // and refuses to start silently if one is still occupied.
 func teardownLocked() error {
+	currentRoute.Store(nil)
+	tunnel.OnSuspend()
 	var problems []error
 	controller := activeControllerAddr
 	activeControllerAddr = ""

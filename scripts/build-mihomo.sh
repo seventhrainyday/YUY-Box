@@ -183,6 +183,10 @@ else
   log "warning: no pinned commit for $MIHOMO_TAG; using $ACTUAL_COMMIT"
 fi
 log "mihomo source: $MIHOMO_TAG -> $ACTUAL_COMMIT"
+# CMFA natively ignores resolver errors and can reuse a UDP mapping across
+# owners. Apply only to this verified temporary checkout; drift is fatal.
+[ "$ACTUAL_COMMIT" = "$MIHOMO_V1_19_0_COMMIT" ] || die "Android owner patch requires pinned v1.19.0"
+git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/android-owner.patch"
 
 # --- 复制 wrapper 到 WORK，并把 mihomo 模块指向校验过的源码 ---
 BUILD_DIR="$WORK/wrapper"
@@ -196,6 +200,16 @@ rm -f "$BUILD_DIR/go.sum"
   log "go mod tidy"
   go mod tidy
 ) || die "go mod tidy failed"
+
+# Exercise the same patched cmfa dispatch before building any ABI. Only the
+# Android owner is substituted; the tests verify real TCP/UDP loopback I/O.
+(
+  cd "$BUILD_DIR"
+  log "testing CMFA TUN app routing on the host"
+  CGO_ENABLED=1 CGO_CFLAGS="-I$JAVA_INCLUDE_HOME/include -I$JAVA_INCLUDE_HOME/include/linux" \
+    go test -count=1 -p "$GO_BUILD_P" -v -tags 'with_gvisor,cmfa' \
+      -ldflags '-checklinkname=0' -run '^TestAppRoute' .
+) || die "Mihomo app routing tests failed"
 
 # --- AAR staging ---
 STAGE="$WORK/aar-stage"
@@ -269,6 +283,7 @@ for abi in $TARGETS; do
   if [ -x "$nm" ]; then
     symbols="$("$nm" -D --defined-only "$SO_ROOT/$abi/libmihomo.so" 2>/dev/null || true)"
     for sym in \
+      JNI_OnLoad \
       Java_com_yuybox_app_engine_mihomo_MihomoNative_start \
       Java_com_yuybox_app_engine_mihomo_MihomoNative_stop \
       Java_com_yuybox_app_engine_mihomo_MihomoNative_version; do

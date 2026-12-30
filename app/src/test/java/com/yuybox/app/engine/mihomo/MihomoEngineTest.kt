@@ -77,6 +77,7 @@ class MihomoEngineTest {
             homeDir: String,
             controllerAddr: String,
             secret: String,
+            routes: MihomoAppRoutes,
         ): String? {
             startCalls += StartCall(configYaml, tunFd, homeDir, controllerAddr, secret)
             failNextStartMessage?.let { message ->
@@ -132,13 +133,21 @@ class MihomoEngineTest {
 
         override fun protectSocket(fd: Int): Boolean = true
 
+        var owner: SocketOwner? = null
+        var lookupError: Exception? = null
+        var tuple: List<Any>? = null
+
         override fun findConnectionOwner(
             ipProtocol: Int,
             sourceAddress: String,
             sourcePort: Int,
             destinationAddress: String,
             destinationPort: Int,
-        ): SocketOwner? = null
+        ): SocketOwner? {
+            tuple = listOf(ipProtocol, sourceAddress, sourcePort, destinationAddress, destinationPort)
+            lookupError?.let { throw it }
+            return owner
+        }
 
         override fun interfaces(): List<HostInterface> = emptyList()
 
@@ -149,6 +158,29 @@ class MihomoEngineTest {
         override fun registerTunInterface(name: String) = Unit
 
         override fun underlyingNetwork(): HostNetwork? = null
+    }
+
+    @Test
+    fun appRoutingForwardsTheOriginalSocketTupleAndOnlyReportsActualDecisions() {
+        val host = FakeHost()
+        val logs = mutableListOf<Pair<EngineLogLevel, String>>()
+        val routes = MihomoAppRoutes(host) { level, text -> logs += level to text }
+        val next = MihomoAppRoutes(host) { _, _ -> }
+        assertNotEquals(routes.epoch, next.epoch)
+        fun owner() = routes.ownerUid(17, "2001:db8::1", 41234, "2001:db8::2", 443)
+        assertEquals(-1, owner())
+        host.owner = SocketOwner(userId = 0)
+        assertEquals(-1, owner())
+        host.owner = SocketOwner(userId = 10123)
+        assertEquals(10123, owner())
+        assertEquals(listOf(17, "2001:db8::1", 41234, "2001:db8::2", 443), host.tuple)
+        host.lookupError = SecurityException("no permission")
+        assertEquals(-1, owner())
+        assertTrue(logs.isEmpty())
+        routes.record(10123, "UID", "p_exit")
+        routes.record(-1, "OWNER_UNAVAILABLE", "REJECT")
+        assertEquals(EngineLogLevel.INFO to "[app-route] mihomo uid=10123 rule=UID outbound=p_exit", logs.first())
+        assertEquals(EngineLogLevel.ERROR to "[app-route] mihomo uid=-1 rule=OWNER_UNAVAILABLE outbound=REJECT", logs.last())
     }
 
     companion object {

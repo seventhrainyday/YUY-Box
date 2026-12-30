@@ -6,7 +6,7 @@
  * _cgo_export.h, and this file defines the three JNI entry points expected by
  * Kotlin:
  *
- *   com.yuybox.app.engine.mihomo.MihomoNative.start(String, int, String, String, String): String?
+ *   com.yuybox.app.engine.mihomo.MihomoNative.start(String, int, String, String, String, long): String?
  *   com.yuybox.app.engine.mihomo.MihomoNative.stop(): String?
  *   com.yuybox.app.engine.mihomo.MihomoNative.version(): String
  *
@@ -23,6 +23,72 @@
 #include <string.h>
 
 #include "_cgo_export.h"
+
+/* Only the @Keep class is held globally. The Kotlin bridge releases its host
+ * on stop and fences late callbacks with a per-start epoch. JNIEnv is always
+ * local to a call, including on Go worker threads attached by this shim. */
+static JavaVM *owner_vm;
+static jclass owner_class;
+static jmethodID owner_lookup;
+static jmethodID owner_report;
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    JNIEnv *env = NULL;
+    (void)reserved;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+    jclass cls = (*env)->FindClass(env, "com/yuybox/app/engine/mihomo/MihomoNative");
+    if (!cls) return JNI_ERR;
+    owner_lookup = (*env)->GetStaticMethodID(env, cls, "ownerUid", "(JILjava/lang/String;ILjava/lang/String;I)I");
+    if (!owner_lookup) return JNI_ERR;
+    owner_report = (*env)->GetStaticMethodID(env, cls, "routeResult", "(JILjava/lang/String;Ljava/lang/String;)V");
+    if (!owner_report) return JNI_ERR;
+    owner_class = (*env)->NewGlobalRef(env, cls);
+    if (!owner_class) return JNI_ERR;
+    owner_vm = vm;
+    return JNI_VERSION_1_6;
+}
+
+static JNIEnv *owner_env(int *attached) {
+    JNIEnv *env = NULL;
+    if (!owner_vm) return NULL;
+    jint status = (*owner_vm)->GetEnv(owner_vm, (void **)&env, JNI_VERSION_1_6);
+    if (status == JNI_EDETACHED) {
+        if ((*owner_vm)->AttachCurrentThread(owner_vm, (void *)&env, NULL) != JNI_OK) return NULL;
+        *attached = 1;
+        return env;
+    }
+    return status == JNI_OK ? env : NULL;
+}
+
+static int finish_owner_call(JNIEnv *env, int attached, jstring first, jstring second) {
+    int failed = (*env)->ExceptionCheck(env);
+    if (failed) (*env)->ExceptionClear(env);
+    if (first) (*env)->DeleteLocalRef(env, first);
+    if (second) (*env)->DeleteLocalRef(env, second);
+    if (attached) (*owner_vm)->DetachCurrentThread(owner_vm);
+    return failed;
+}
+
+int lookupUid(long long epoch, int protocol, char *src, int sport, char *dst, int dport) {
+    int attached = 0;
+    JNIEnv *env = owner_env(&attached);
+    if (!env) return -1;
+    jstring s = (*env)->NewStringUTF(env, src);
+    jstring d = s ? (*env)->NewStringUTF(env, dst) : NULL;
+    jint uid = d ? (*env)->CallStaticIntMethod(env, owner_class, owner_lookup,
+                    (jlong)epoch, (jint)protocol, s, (jint)sport, d, (jint)dport) : -1;
+    return finish_owner_call(env, attached, s, d) ? -1 : uid;
+}
+
+void reportRoute(long long epoch, int uid, char *rule, char *outbound) {
+    int attached = 0;
+    JNIEnv *env = owner_env(&attached);
+    if (!env) return;
+    jstring name = (*env)->NewStringUTF(env, rule);
+    jstring tag = name ? (*env)->NewStringUTF(env, outbound) : NULL;
+    if (tag) (*env)->CallStaticVoidMethod(env, owner_class, owner_report, (jlong)epoch, (jint)uid, name, tag);
+    finish_owner_call(env, attached, name, tag);
+}
 
 static char *copy_jstring(JNIEnv *env, jstring value, int *pending_exception) {
     const char *chars;
@@ -50,7 +116,7 @@ static char *copy_jstring(JNIEnv *env, jstring value, int *pending_exception) {
 JNIEXPORT jstring JNICALL
 Java_com_yuybox_app_engine_mihomo_MihomoNative_start(
     JNIEnv *env, jclass clazz, jstring configYaml, jint tunFd,
-    jstring homeDir, jstring controllerAddr, jstring secret) {
+    jstring homeDir, jstring controllerAddr, jstring secret, jlong epoch) {
     char *config = NULL;
     char *home = NULL;
     char *addr = NULL;
@@ -77,7 +143,7 @@ Java_com_yuybox_app_engine_mihomo_MihomoNative_start(
         goto cleanup;
     }
 
-    err = GoMihomoStart(config, (int)tunFd, home, addr, sec);
+    err = GoMihomoStart(config, (int)tunFd, home, addr, sec, (long long)epoch);
     if (err != NULL) {
         result = (*env)->NewStringUTF(env, err);
         free(err);
