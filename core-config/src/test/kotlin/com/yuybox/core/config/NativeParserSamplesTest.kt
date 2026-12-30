@@ -42,8 +42,10 @@ class NativeParserSamplesTest {
     }
 
     @Test fun lanDnsAndMixedInboundAcrossModes() {
+        // Xray 26.12.22 treats TEST-NET-3 as non-private. Use a TLS-enabled fixture
+        // on all engines, without weakening the transport policy or skipping any mode.
         val node = EngineFixtures.profile("node", Protocols.VLESS, server = "203.0.113.10",
-            fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID))
+            fields = mapOf(FieldKeys.UUID to EngineFixtures.FAKE_UUID, FieldKeys.TLS to "true", FieldKeys.SNI to "node.example.com"))
         for (engine in KernelEngine.values()) for (mode in RouteMode.values()) {
             for (fakeIp in listOf(false, true)) for (privateDns in listOf(false, true)) {
                 val base = EngineFixtures.request(listOf(node), settings = EngineFixtures.baseSettings(mode))
