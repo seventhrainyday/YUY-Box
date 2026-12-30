@@ -552,8 +552,8 @@ fun RoutingScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Mo
             Column(Modifier.verticalScroll(rememberScrollState())) {
             InfoBanner(
                 tr(
-                    "这里的 PACKAGE / UID 规则决定「已经进入隧道的流量」走哪个出站。sing-box 使用 Android 连接归属查询；当前 Mihomo Android 宿主尚未接通该能力，规则模式下会拒绝 PACKAGE / UID 规则，请改用 sing-box 或 VPN 分应用名单。Xray 的 direct 应用规则会翻译为绕过 VPN 的名单，代理/分组/节点出站规则会被拦截。共享 UID 的应用及多用户环境可能近似匹配，请在真机核对。",
-                    "PACKAGE / UID rules choose an outbound for traffic inside the tunnel. sing-box uses Android connection-owner lookup. This Mihomo Android host does not provide that lookup and rejects these rules in Rule mode; use sing-box or the VPN app list. Xray translates direct app rules into a VPN bypass list and rejects proxy/group/node app rules. Verify shared-UID and multi-user matching on-device.",
+                    "在规则模式下，三个内核都按顺序为进入 VPN 的应用流量选择节点、直连或阻断。无法确认连接归属时会阻断该连接。",
+                    "In Rule mode all engines route VPN traffic in order to a node, direct connection or block action. Connections with an unknown owner are blocked.",
                 ),
                 tone = BannerTone.INFO,
             )
@@ -890,8 +890,8 @@ private fun RuleEditorDialog(
                     Spacer(Modifier.height(4.dp))
                     InfoBanner(
                         tr(
-                            "当前 Mihomo Android 宿主不支持连接归属查询，会拒绝生效的 PACKAGE / UID 规则；仅开启 find-process-mode 无法补齐此能力。请使用 sing-box，或改用 VPN 分应用名单。共享 UID 或多用户环境需核对实际命中。Xray 仅可将 direct 应用规则翻译为 VPN 绕过名单。",
-                            "This Mihomo Android host cannot look up connection owners and rejects active PACKAGE / UID rules; find-process-mode alone does not provide that capability. Use sing-box or the VPN app list. Verify matching for shared UIDs and multiple users. Xray only translates direct app rules into a VPN bypass list.",
+                            "包名必须对应当前用户已安装的唯一应用。若多个应用共享 UID，请确认是否要用 UID 规则同时匹配它们。",
+                            "The package must have a unique UID for the current user. A UID rule matches every app sharing that UID.",
                         ),
                         tone = BannerTone.INFO,
                     )
@@ -900,8 +900,8 @@ private fun RuleEditorDialog(
                     Spacer(Modifier.height(4.dp))
                     InfoBanner(
                         tr(
-                            "UID 规则依赖内核对连接所属进程的查找：sing-box 文档称 Android 需用包名（package_name）规则；若真机上 UID 规则不命中，请改用 PACKAGE 规则。共享 UID 的多个应用会按同一 UID 近似匹配。",
-                            "UID rules rely on connection-owner lookup; sing-box documentation says Android should use package_name rules. If a UID rule does not match on-device, switch to a PACKAGE rule. Apps sharing a UID match approximately by that UID.",
+                            "UID 规则会同时匹配共享该 UID 的所有应用。应用重装后请核对 UID。",
+                            "A UID rule matches all apps sharing that UID. Check the UID again after reinstalling an app.",
                         ),
                         tone = BannerTone.WARN,
                     )

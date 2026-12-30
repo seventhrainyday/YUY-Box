@@ -42,7 +42,7 @@ class UnifiedRuleOrderTest {
         bypassLan: Boolean = true,
         bypassCn: Boolean = true,
         rules: List<com.yuybox.core.model.RouteRule> = emptyList(),
-        packageUidMap: Map<String, Int> = emptyMap(),
+        packageUidMap: Map<String, Int> = mapOf("com.example.app" to 10123),
         dnsRules: List<DnsRule> = emptyList(),
     ): ConfigRequest {
         val base = EngineFixtures.bypassCnScenario(bypassCn = bypassCn)
@@ -219,16 +219,16 @@ class UnifiedRuleOrderTest {
     }
 
     @Test
-    fun mihomoPackageFallbackToProcessNameEmitsApproxWarning() {
-        val ok = success(
-            request(
-                rules = listOf(EngineFixtures.rule("r-pkg", RuleType.PACKAGE, "com.example.app", OutboundRefs.PROXY, sortOrder = 1)),
-                packageUidMap = emptyMap(),
-            ),
-            KernelEngine.MIHOMO,
+    fun androidPackageRequiresUniqueUidWithoutProcessNameFallback() {
+        val missing = request(
+            rules = listOf(EngineFixtures.rule("app", RuleType.PACKAGE, "com.example.app", OutboundRefs.PROXY)),
+            packageUidMap = emptyMap(),
         )
-        assertTrue("无法翻译 UID 时应退回 PROCESS-NAME:\n${ok.content}", ok.content.contains("PROCESS-NAME,com.example.app"))
-        assertTrue("必须发出 PACKAGE_UID_APPROX warning", ok.warnings.any { it.code == "PACKAGE_UID_APPROX" })
+        for (engine in KernelEngine.entries) {
+            val result = EngineConfigs.generate(missing, engine)
+            assertTrue("$engine: $result", result is EngineConfigResult.Failure)
+            assertTrue((result as EngineConfigResult.Failure).errors.any { it.code.endsWith("PACKAGE_UID_UNRESOLVED") })
+        }
     }
 
     @Test

@@ -79,8 +79,8 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 | INBOUND（入站） | ✅ | 🟡 IN-TYPE/IN-NAME 近似 | ✅ inboundTag |
 | GEOSITE | ✅ 本地 .srs | ✅ 随包离线 geosite.dat（geodata-mode:true），不读 .srs | ✅ 随包离线 geosite.dat，不读 .srs |
 | GEOIP | ✅ 本地 .srs | ✅ 随包离线 geoip.dat（geodata-mode:true），不读 .srs | ✅ 随包离线 geoip.dat，不读 .srs |
-| PACKAGE（Android 包名） | ✅ | ❌ 当前 Android 宿主未接 owner 查询，生成期报错 | ❌ |
-| UID | ✅ | ❌ 当前 Android 宿主未接 owner 查询，生成期报错 | ❌ |
+| PACKAGE（Android 包名） | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
+| UID | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
 | invert 取反 | ✅ | ✅ NOT | ❌ |
 | 本地 `.srs` 规则集 | ✅ | ❌（.mrs/.yaml/.list） | ❌（geosite.dat/geoip.dat） |
 
@@ -90,8 +90,8 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 |---|---|---|---|
 | FakeIP | ✅ dns fakeip | ✅ enhanced-mode: fake-ip | ✅ fakeDns + sniffing destOverride fakedns+others（**需 sniffing；1.0.8 生成器强制 `metadataOnly=false`，缺失 fakeIP 走 blackhole；真机未验证**） |
 | 按应用 VPN 白名单/黑名单 | ✅ VpnService 层，与内核无关 | ✅ VpnService 层，与内核无关 | ✅ VpnService 层，与内核无关 |
-| 路由规则 PACKAGE | ✅ | 🟡 PROCESS-NAME 近似 | ❌（分应用只能走 VpnService 层） |
-| 路由规则 UID | ✅ | ✅ | ❌ |
+| 路由规则 PACKAGE | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
+| 路由规则 UID | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
 | 链式（节点 detour） | ✅ detour | ✅ dialer-proxy | ✅ streamSettings.sockopt.dialerProxy（v26.9.30 已移除 proxySettings） |
 | 链式跳引用代理组 | ✅ detour 可指向 selector/urltest | ❌ 生成器当前只接受节点跳（组跳报 `CHAIN_HOP_UNSUPPORTED`），与矩阵一致 | ❌（dialerProxy 只能指向单个出站 tag） |
 | selector 组 | ✅ | ✅ | 🟡 无 selector；固定为当前选中成员，运行时不可切换，规则不能引用动态 selector |
@@ -132,7 +132,7 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 
 - **Mihomo DIRECT DNS**：`bypassLan` 私有网段不包含 `198.18.0.0/15`（FakeIP 段不得被 DIRECT 抢走）；直连模式不启用 FakeIP、改用直连 DNS；`default-nameserver` 必须是纯 IP 的 UDP/TCP 直连 DNS，否则生成期 `DNS_BOOTSTRAP_INVALID`；代理服务器域名解析固定走直连 DNS（`DNS_PROXY_RESOLVE_DIRECT` 提示）。配置固定 `geo-auto-update: false`，`.dat` 随包离线、运行时不下载，仍以真机断网验证为准。
 - **Xray FakeIP**：直连模式禁用并告警 `FAKEIP_DISABLED_DIRECT`；FakeIP 强制 sniffing、`destOverride` 含 `fakedns`、`metadataOnly=false`（未开 sniff 会自动启用并告警 `FAKEIP_FORCES_SNIFF`）；fakeIP 段路由到 blackhole，记录缺失不发给节点/直连。**Xray FakeIP 的 sniffing 前提、metadataOnly 行为与真机数据面均未在真机验证**；`ipPool/poolSize` 只是配置与官方解析层面证据。
-- **procfs 进程归属**：`ProcFsSocketOwner` 最多 4 次/秒全扫、5 秒查询缓存、日志 5 秒限频；现代 Android 可能限制 `/proc/net` 与其他进程 fd 读取，**该回退是否真正可用未在真机证实**。sing-box PACKAGE/UID 的真机命中仍以旧 v1.0.1 日志为历史证据，1.0.8 未重新验证。
+- API 29 及以上由当前 VPN 查询连接归属。API 26–28 读取可用的 /proc/net 表，拒绝歧义和无法确认的归属。
 - **FakeIP 跨内核限制**：sing-box/Mihomo 有各自的持久化 FakeIP 缓存，Xray `fakeDns` 无持久化字段；跨内核切换后旧 FakeIP 映射可能缺失，缺失日志 5 秒限频，内核按丢弃/失败处理而不静默改走错误出站。真机未验证。
 - **守卫 VPN**：1.0.8 不再 30 秒自动停止；8 秒仅通知并持续阻断，直到用户重试/手动停止或新引擎替换。即使如此，VpnService 接管/替换时序由 Android 决定，**不能声称零直连窗口**；守卫失败、服务启动失败保留 TUN 等分支需真机验证。
 - **reload/TUN**：Mihomo 的 TUN 参数指纹变化会明确拒绝 reload，旧配置继续运行，需断开重连；未真机验证「拒绝后旧连接仍可用、无二次 reload 黑洞」。
@@ -218,7 +218,7 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 | E1 | 全局/规则/直连三种模式 | 完成（代码+单测；三内核真机未实测） | **三内核生成器均实现** GLOBAL/RULE/DIRECT 语义与生成期校验；全局不吞规则（有提示）；GLOBAL 仍保留 FakeIP 段 REJECT/block、局域网域名常驻 DIRECT、DNS 劫持等安全/局域网规则，不生成用户规则与 bypassLan/bypassCn（见 E0）；sing-box 旧真机证据仅有 v1.0.1，Mihomo/Xray 数据面未实测 |
 | E2 | 域名/后缀/关键词/正则/IP CIDR/端口/协议/入站 | 部分（按内核） | sing-box 全部支持；Mihomo 无 PROTOCOL 规则、INBOUND 用 IN-TYPE/IN-NAME 近似；Xray PROTOCOL 仅 http/tls/quic/bittorrent、INBOUND=inboundTag、无 invert；不支持项由矩阵 error 明确拒绝；单测覆盖；真机未实测 |
 | E3 | geosite/geoip 规则集 | 完成（代码+golden+官方解析；真机未实测） | **sing-box：本地 `.srs`**，缺失时生成期报错；**Mihomo：生成 `GEOSITE/GEOIP`，使用随 APK 打包的离线 geosite.dat/geoip.dat（geodata-mode:true），不读 `.srs`**；**Xray：生成 `geosite:`/`geoip:`，使用随包离线 geodata，不读 `.srs`**；三核「绕过大陆」均映射为 geosite-cn/geoip-cn 直连，DNS 直线策略一致；见 README 三核语义表；真机未实测 |
-| E4 | 按应用（包名/UID）规则 | 部分（按内核） | sing-box PACKAGE/UID 均支持（旧真机日志确认 `found package name`）；**当前 Android Mihomo 宿主缺少 owner 查询，PACKAGE/UID 规则生成期明确报错**；Xray 按能力提示处理；三核 VpnService 分应用另行验证，当前版本真机数据面未实测 |
+| E4 | 按应用（包名/UID）规则 | 已接入，真机待验 | 三核通过 VPN 连接归属查询选择节点、直连或拒绝。系统分应用名单单独决定进入 VPN 的范围。 |
 | E5 | 规则排序/启停/任意出站或分组 | 完成 | RoutingScreen |
 | E6 | 规则集下载/缓存/失败保留旧缓存 | 完成 | RuleSetUpdater 原子替换 |
 | E7 | 无条件 hijack-dns + FakeIP 豁免顺序（v1.0.2 移到用户规则之前） | 完成 | `auditHijackDns*` / `auditFakeIp*` 测试 |
@@ -248,7 +248,7 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 | # | 功能 | 状态 | 说明 |
 |---|---|---|---|
 | F1 | VPN 分应用（白名单/黑名单） | 完成（VpnService 层，三内核通用；真机未实测） | `VpnService.Builder addAllowed/DisallowedApplication`，与内核无关；三内核均可复用；真机新数据面未实测 |
-| F2 | 路由规则按应用指定出站 | 部分（按内核） | sing-box PACKAGE/UID；当前 Android Mihomo 缺少 owner 查询，明确报错；Xray 按能力提示处理；VPN 分应用名单三核通用，当前版本真机待验 |
+| F2 | 路由规则按应用指定出站 | 已接入，真机待验 | 三核通过 VPN 连接归属查询选择节点、直连或拒绝。系统分应用名单单独决定进入 VPN 的范围。 |
 | F3 | 界面明确区分 | 完成 | 路由页分两处说明 |
 
 ## G. DNS
@@ -399,7 +399,7 @@ TLS 关闭能力随协议与内核而异：sing-box 的 Hysteria/Hysteria2/TUIC/
 | R11 | 三内核 × 三模式 × IP/TCP/UDP/DNS 真机数据面 | 未实测 | `ACCEPTANCE.md` 3.1 共 36 项（SB/MH/XR × GL/RU/DI × IP/TCP/UDP/DNS）；当前无可用 APK 安装/真机自动化受限/容器无真实代理节点；已有单测/golden/配置解析不替代 |
 | R12 | 三内核两跳链式、Xray XHTTP/VLESS Encryption/REALITY、Mihomo Clash 导入+规则集 | 未实测（真机） | `ACCEPTANCE.md` 3.2–3.4；生成器 + golden 已完成并在容器通过 `EngineGoldenTest`；真机服务端/节点缺失 |
 | R13 | 运行中切内核（会话重建/流量继续增长/日志不重复） | 未实测（真机） | `ACCEPTANCE.md` 3.5（6 项）；B 线引擎切换/回滚单测（`EngineSessionSwitchTest`/`SessionRollbackTest`）通过；真机未测 |
-| R14 | 三内核分应用/FakeIP/绕过局域网；不支持组合报错不启动 | 未实测（真机） | `ACCEPTANCE.md` 3.6–3.7；矩阵 38 项单测与 E 线校验已合并；真机未测；Xray 不支持 PACKAGE/UID 路由规则，需验证明确报错 |
+| R14 | 三内核分应用/FakeIP/绕过局域网；不支持组合报错不启动 | 未实测（真机） | `ACCEPTANCE.md` 3.6–3.7；矩阵 38 项单测与 E 线校验已合并；真机未测；Xray 在原生 TUN 入口绑定 UID，验收按应用命中及归属失败阻断 |
 | R15 | 覆盖安装旧数据保留、三内核版本展示与日志头 | 未实测（真机） | `ACCEPTANCE.md` 3.8–3.9（UP-1/UP-2、VER-UI/LOG/CI）；旧 v1.0.1 覆盖安装与版本断言为历史证据，不适用三内核/1.0.8 新包；**1.0.8 覆盖安装未真机验证** |
 
 ## S. 三内核与链式代理增强（2026-12，代码+单测；真机均未实测）

@@ -8,7 +8,6 @@ import com.yuybox.app.system.ProcessRestart
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.ActiveSessionStore
 import com.yuybox.app.service.ActiveLoadResult
-import com.yuybox.app.service.VpnTunPolicy
 import com.yuybox.app.service.YuyVpnService
 import com.yuybox.app.engine.TunFingerprint
 import com.yuybox.app.util.ConfigHash
@@ -80,9 +79,8 @@ object BackgroundUpdateReload {
                 val effectiveSettings = outcome.effectiveIpv6Mode?.let { mode ->
                     outcome.settings.copy(ipv6Mode = Ipv6Mode.valueOf(mode))
                 } ?: outcome.settings
-                val hashSettings = VpnTunPolicy.mergeXrayDirect(effectiveSettings, outcome.engine, outcome.xrayDisallowedPackages)
                 val expectedHash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson,
-                    TunFingerprint.of(outcome.engine, hashSettings), com.yuybox.app.util.ConfigDataFingerprint.of(app.filesDir))
+                    TunFingerprint.of(outcome.engine, effectiveSettings), com.yuybox.app.util.ConfigDataFingerprint.of(app.filesDir))
                 val rawHash = Hashes.sha256Hex(outcome.configJson)
                 val activeStore = ActiveSessionStore(File(app.filesDir, YuyVpnService.ACTIVE_DIR), app.cipher)
                 val previousRawHash = (activeStore.load() as? ActiveLoadResult.Ready)?.meta?.configHash

@@ -3,6 +3,7 @@ package com.yuybox.app.ui.state
 import com.yuybox.core.config.ConfigMessage
 import com.yuybox.core.config.EngineCapabilities
 import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
 
 /** 等待用户三选一的「不支持规则降级」提示。 */
 data class RuleDegradePrompt(
@@ -46,7 +47,7 @@ object RuleSkipState {
 
     /** build 实际使用的规则：只按 id 排除并保持原顺序（与 EngineValidator 的 rules[N] 下标一致）。 */
     fun effectiveRules(rules: List<RouteRule>, skippedRuleIds: Set<String>): List<RouteRule> =
-        if (skippedRuleIds.isEmpty()) rules else rules.filterNot { it.id in skippedRuleIds }
+        if (skippedRuleIds.isEmpty()) rules else rules.filterNot { it.id in skippedRuleIds && it.type != RuleType.PACKAGE && it.type != RuleType.UID }
 }
 
 /**
@@ -116,6 +117,7 @@ object RuleDegradePolicy {
             val index = match.groupValues[1].toIntOrNull() ?: return null
             val rule = effective.getOrNull(index) ?: continue
             if (!rule.enabled) continue
+            if (rule.type == RuleType.PACKAGE || rule.type == RuleType.UID) return null
             val existing = merged[rule.id]
             merged[rule.id] = when {
                 existing == null -> Item(rule.id, label(rule), error.message)

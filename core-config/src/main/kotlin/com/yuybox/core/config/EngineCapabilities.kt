@@ -255,6 +255,8 @@ object EngineCapabilities {
         settings: AppSettings,
         availableRuleSets: Set<String> = emptySet(),
         geoDataAvailable: Boolean = true,
+        platform: ConfigPlatform = ConfigPlatform(),
+        packageUidMap: Map<String, Int> = emptyMap(),
     ): List<ConfigMessage> = EngineValidator(
         ConfigRequest(
             profiles = profiles,
@@ -264,6 +266,8 @@ object EngineCapabilities {
             settings = settings.copy(routeMode = RouteMode.RULE),
             availableRuleSets = availableRuleSets,
             geoDataAvailable = geoDataAvailable,
+            platform = platform,
+            packageUidMap = packageUidMap,
         ),
         engine,
     ).runRulePreflight()

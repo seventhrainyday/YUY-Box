@@ -3,7 +3,6 @@ package com.yuybox.app.service
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.normalizePerAppPackages
 import com.yuybox.core.model.AppSettings
-import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.ServiceMode
 
@@ -18,20 +17,6 @@ enum class SelfVpnPolicy {
 }
 
 object VpnTunPolicy {
-    /** 会话和 UI 指纹都只合并生效中的黑名单，不恢复关闭分应用前留存的选择。 */
-    fun mergeXrayDirect(settings: AppSettings, engine: KernelEngine, translated: List<String>): AppSettings {
-        if (engine != KernelEngine.XRAY) return settings
-        val extra = normalizePerAppPackages(translated)
-        if (extra.isEmpty()) return settings
-        if (settings.perAppVpnEnabled && settings.perAppVpnMode == PerAppVpnMode.ALLOWLIST) return settings
-        val active = if (settings.perAppVpnEnabled) settings.perAppVpnPackages else emptyList()
-        return settings.copy(
-            perAppVpnEnabled = true,
-            perAppVpnMode = PerAppVpnMode.DENYLIST,
-            perAppVpnPackages = normalizePerAppPackages(active + extra),
-        )
-    }
-
     fun checkedPackages(policy: PerAppPolicy, self: String): List<String> {
         val packages = normalizePerAppPackages(policy.packages).filterNot { it == self }
         check(policy.mode != PerAppVpnMode.ALLOWLIST || packages.isNotEmpty()) {

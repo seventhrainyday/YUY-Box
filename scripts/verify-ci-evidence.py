@@ -52,7 +52,7 @@ def verify_tree(root, commit):
     for api in (26, 34):
         folder = f'instrumented-evidence-{commit}-api{api}'
         allowed_files.update(f'{folder}/{name}' for name in
-                             ('instrumented-results.json', 'instrumented-device.txt'))
+                             ('instrumented-results.json', 'instrumented-device.txt', 'app-route.txt'))
         allowed_files.update(f'{folder}/appearance-screenshots/{name}' for name in
                              (*SCREENSHOTS, 'manifest.txt', 'commit.txt'))
         allowed_roots.append(f'{folder}/app/build/outputs/androidTest-results/connected/')
@@ -139,6 +139,34 @@ def verify_tests(directory, kind, commit, required_roots):
     return totals
 
 
+def verify_app_routes(path, commit):
+    lines = iter(path.read_text().splitlines())
+    require(next(lines, '') == f'commit={commit}', 'VPN evidence SHA mismatch')
+    uids = {}
+    for engine in ('sing-box', 'mihomo', 'xray'):
+        require(next(lines, '') == f'engine={engine} missing-outbound=rejected', 'Missing outbound not verified')
+        for case, target in (('node', 'p_selected'), ('direct', 'direct'), ('block', 'block')):
+            for app in ('selected', 'control'):
+                row = next(lines, '')
+                prefix = f'engine={engine} case={case} package=com.yuybox.probe.{app} '
+                match = re.fullmatch(re.escape(prefix) + r'uid=([1-9][0-9]*) rule=([^ ]+) outbound=([^ ]+) peer=([^ ]+)', row)
+                require(match, f'Missing or malformed {engine} {case} {app} VPN result')
+                uid, rule, outbound, peer = match.groups()
+                require(uids.setdefault(app, uid) == uid, 'VPN probe changed UID')
+                expected = target if app == 'selected' else 'p_default'
+                if app == 'selected':
+                    pattern = {'sing-box': r'PACKAGE\[[0-9]+\]', 'mihomo': 'UID', 'xray': 'PACKAGE-0'}[engine]
+                    require(re.fullmatch(pattern, rule), 'No matching application rule')
+                else:
+                    require(rule in ('Match', 'Other', 'other'), 'Control app matched an application rule')
+                actual = 'block' if outbound == 'REJECT' else outbound.lower()
+                require(actual == expected and peer == ('blocked' if expected == 'block' else expected),
+                        f'{engine} {case} {app} wrong route or peer')
+    require(len(set(uids.values())) == 2, 'Probes must have different UIDs')
+    require(next(lines, None) is None, 'Unexpected VPN result')
+    return 18
+
+
 def verify(root, commit):
     require(bool(re.fullmatch(r'[0-9a-f]{40}', commit)), 'Full commit SHA required')
     verify_tree(root, commit)
@@ -159,7 +187,8 @@ def verify(root, commit):
         require((images / 'commit.txt').read_text().strip() == commit, 'Screenshot SHA mismatch')
         for name in names:
             verify_png(images / name)
-        result[f'api{api}'] = dict(totals=totals, component_pngs=len(names))
+        result[f'api{api}'] = dict(totals=totals, component_pngs=len(names),
+                                   vpn_flows=verify_app_routes(directory / 'app-route.txt', commit))
     parser_directory = root / f'native-parser-evidence-{commit}'
     lines = (parser_directory / 'native-config-parser-results.txt').read_text().splitlines()
     records = set()

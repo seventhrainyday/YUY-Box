@@ -16,13 +16,11 @@ import com.yuybox.app.ui.state.RuleDegradePolicy
 import com.yuybox.app.ui.state.RuleSkipState
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.ConfigMessage
-import com.yuybox.core.config.ConfigPlatform
 import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineConfigResult
 import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.config.LogRedactor
-import com.yuybox.core.config.XrayAppRuleTranslation
 import com.yuybox.core.config.resolvedIpv6
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
@@ -80,8 +78,6 @@ object ConnectionManager {
             val chainHopProfiles: Map<String, List<String>> = emptyMap(),
             val configuredIpv6Mode: String? = null,
             val effectiveIpv6Mode: String? = null,
-            /** Xray：出站为 direct 的 PACKAGE/UID 规则被自动翻译成的 VpnService disallowed 包名。 */
-            val xrayDisallowedPackages: List<String> = emptyList(),
             val appRouteUids: Map<String, Int> = emptyMap(),
         ) : BuildOutcome
 
@@ -270,7 +266,7 @@ object ConnectionManager {
                 Log.w(TAG, LogRedactor.redact("rule sets unavailable (old cache kept): $failed"))
             }
         }
-        val request = ConfigRequest(
+        val baseRequest = ConfigRequest(
             profiles = profiles,
             groups = groups,
             rules = rules,
@@ -279,36 +275,16 @@ object ConnectionManager {
             ruleSetDir = app.ruleSetUpdater.directoryPath(),
             availableRuleSets = app.ruleSetUpdater.cachedTags(),
             workingDir = app.filesDir.absolutePath,
-            platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available,
-                lanDnsServers = lanDnsServers(app)),
-            packageUidMap = AppRouteHost.read(app, rules, effectiveSettings, excludeSelf = false).packageUids,
             geoDataAvailable = runCatching {
                 com.yuybox.app.system.GeoDataProvisioner.status(app.filesDir).state == com.yuybox.app.system.GeoDataState.READY
             }.getOrDefault(false),
         )
-        val engine = EngineSelection.resolve(request)
-        // Xray 无法按应用指定出站：出站为 direct 的 PACKAGE/UID 规则翻译为 VpnService disallowed 名单。
-        // 只在规则模式翻译：GLOBAL/DIRECT 下用户规则不生效，不能把应用悄悄移出 VPN。
-        val xrayTranslation = if (engine == KernelEngine.XRAY && settings.routeMode == com.yuybox.core.model.RouteMode.RULE) {
-            XrayAppRuleTranslation.translate(rules) { uid ->
-                runCatching {
-                    @Suppress("DEPRECATION")
-                    app.packageManager.getPackagesForUid(uid.toInt())?.toList().orEmpty()
-                }.getOrDefault(emptyList())
-            }
-        } else {
-            null
-        }
-        val xrayTranslationWarnings = if (xrayTranslation != null && xrayTranslation.unresolvedUids.isNotEmpty()) {
-            listOf(
-                ConfigMessage(
-                    "XRAY_UID_UNRESOLVED",
-                    "rules",
-                    "Xray PACKAGE/UID 出站为 direct 的规则里，UID ${xrayTranslation.unresolvedUids.joinToString()} 无法解析到包名，未加入 VpnService disallowed 名单",
-                    "改用 PACKAGE 规则，或确认这些 UID 对应的应用已安装后再连接",
-                ),
-            )
-        } else emptyList()
+        val engine = EngineSelection.resolve(baseRequest)
+        val host = AppRouteHost.read(app, rules, effectiveSettings, excludeSelf = engine != KernelEngine.SING_BOX)
+        val request = baseRequest.copy(
+            platform = host.platform.copy(ipv6Available = ipv6Available, lanDnsServers = lanDnsServers(app)),
+            packageUidMap = host.packageUids,
+        )
         // 本进程已加载另一个内核原生库时不能在此加载新内核（会触发多 Go runtime 崩溃）；
         // 构建阶段只做生成校验，真正的内核初始化留给新进程的 service（切内核走进程重启）。
         val restartRequired = EngineRegistry.requiresProcessRestart(engine)
@@ -361,7 +337,7 @@ object ConnectionManager {
                 }
                 BuildOutcome.Success(
                     configJson = result.content,
-                    warnings = result.warnings + autoIpv6Warnings + subscriptionWarnings + xrayTranslationWarnings + ruleSkipWarnings,
+                    warnings = result.warnings + autoIpv6Warnings + subscriptionWarnings + ruleSkipWarnings,
                     profileTags = result.profileTags,
                     groupTags = result.groupTags,
                     finalTag = result.finalTag,
@@ -375,7 +351,6 @@ object ConnectionManager {
                     chainHopProfiles = result.chainHopProfiles,
                     configuredIpv6Mode = settings.ipv6Mode.name,
                     effectiveIpv6Mode = effectiveSettings.ipv6Mode.name,
-                    xrayDisallowedPackages = xrayTranslation?.disallowedPackages.orEmpty(),
                     appRouteUids = if (settings.routeMode == com.yuybox.core.model.RouteMode.RULE) request.packageUidMap else emptyMap(),
                 )
             }
@@ -402,7 +377,6 @@ object ConnectionManager {
             version = outcome.version,
             configuredIpv6Mode = outcome.configuredIpv6Mode,
             effectiveIpv6Mode = outcome.effectiveIpv6Mode,
-            xrayDisallowedPackages = outcome.xrayDisallowedPackages,
             appRouteUids = outcome.appRouteUids,
         )
         PersistentLog.append(

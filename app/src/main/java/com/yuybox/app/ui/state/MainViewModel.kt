@@ -58,7 +58,7 @@ import com.yuybox.core.backup.WebDavConfig
 import com.yuybox.core.backup.WebDavException
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.ConfigMessage
-import com.yuybox.core.config.ConfigPlatform
+import com.yuybox.app.service.AppRouteHost
 import com.yuybox.core.config.ConfigRedactor
 import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineCapabilities
@@ -887,11 +887,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val effectiveSettingsForHash = outcome.effectiveIpv6Mode?.let { mode ->
                             runCatching { outcome.settings.copy(ipv6Mode = com.yuybox.core.model.Ipv6Mode.valueOf(mode)) }.getOrNull()
                         } ?: outcome.settings
-                        // Xray 翻译出的 VpnService disallowed 包名同样影响 TUN 参数，必须纳入指纹（否则规则变化被幂等跳过）。
-                        val hashSettings = com.yuybox.app.service.VpnTunPolicy.mergeXrayDirect(
-                            effectiveSettingsForHash, outcome.engine, outcome.xrayDisallowedPackages,
-                        )
-                        val tunFingerprint = com.yuybox.app.engine.TunFingerprint.of(outcome.engine, hashSettings)
+                        val tunFingerprint = com.yuybox.app.engine.TunFingerprint.of(outcome.engine, effectiveSettingsForHash)
                         val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson, tunFingerprint,
                             com.yuybox.app.util.ConfigDataFingerprint.of(app.filesDir))
                         if (hash == lastReloadHash) {
@@ -1385,7 +1381,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settings = settings,
             ),
         )
+        val host = AppRouteHost.read(app, listOf(rule), settings, excludeSelf = engine != KernelEngine.SING_BOX)
         val messages = EngineCapabilities.rulePreflight(
+            platform = host.platform,
+            packageUidMap = host.packageUids,
             engine = engine,
             rule = rule,
             profiles = state.profiles,
@@ -2250,7 +2249,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val state = withContext(Dispatchers.Default) {
                 val settings = settingsRepository.current()
                 val ipv6Available = ConnectionManager.hasGlobalIpv6(app)
-                val request = ConfigRequest(
+                val baseRequest = ConfigRequest(
                     profiles = repository.snapshotProfiles(),
                     groups = repository.snapshotGroups(),
                     rules = repository.snapshotRules(),
@@ -2259,14 +2258,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ruleSetDir = app.ruleSetUpdater.directoryPath(),
                     availableRuleSets = app.ruleSetUpdater.cachedTags(),
                     workingDir = app.filesDir.absolutePath,
-                    // 与连接路径使用同一 IPv6 检测，AUTO 模式预览/实连配置一致。
-                    platform = ConfigPlatform(isAndroid = true, tunAvailable = true, ipv6Available = ipv6Available,
-                        lanDnsServers = ConnectionManager.lanDnsServers(app)),
-                    packageUidMap = packageUidMapForPreview(repository.snapshotRules()),
                     geoDataAvailable = GeoDataProvisioner.status(app.filesDir).state == GeoDataState.READY,
                 )
                 // 预览与连接使用同一套选择/生成/校验逻辑：按 EngineSelection 选内核，按对应工厂校验。
-                val engine = EngineSelection.resolve(request)
+                val engine = EngineSelection.resolve(baseRequest)
+                val host = AppRouteHost.read(app, baseRequest.rules, settings, excludeSelf = engine != KernelEngine.SING_BOX)
+                val request = baseRequest.copy(
+                    platform = host.platform.copy(ipv6Available = ipv6Available, lanDnsServers = ConnectionManager.lanDnsServers(app)),
+                    packageUidMap = host.packageUids,
+                )
                 // 配置预览只在已初始化时做内核级校验；绝不为预览加载内核原生库（否则会把当前进程
                 // 绑定到旧内核，随后连接另一内核时被迫重启进程，也增加多 runtime/崩溃面）。
                 val initError = EngineRegistry.initError(engine)
@@ -2638,27 +2638,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 兼容旧调用：失败时按空列表处理。 */
     suspend fun installedApps(): List<InstalledApp> = installedAppsOrNull().orEmpty()
-
-    /** 预览用包名 → uid 映射（仅查询 PACKAGE 规则引用的包名；查询失败则缺省，由生成器 warning 兜底）。 */
-    private fun packageUidMapForPreview(rules: List<RouteRule>): Map<String, Int> {
-        val packages = rules.asSequence()
-            .filter { it.enabled && it.type == RuleType.PACKAGE }
-            .flatMap { it.value.split(',', '\n', '\r').asSequence() }
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .toList()
-        if (packages.isEmpty()) return emptyMap()
-        val pm = app.packageManager
-        val map = LinkedHashMap<String, Int>()
-        for (pkg in packages) {
-            runCatching {
-                @Suppress("DEPRECATION")
-                pm.getPackageInfo(pkg, 0).applicationInfo?.uid?.let { map[pkg] = it }
-            }
-        }
-        return map
-    }
 
     // ======================= 深链接 / 启动意图 =======================
     /**

@@ -225,16 +225,20 @@ class RuleDegradePolicyTest {
     }
 
     @Test
+    fun appRulesAreNeverSkipOrDisableCandidates() {
+        for (type in listOf(RuleType.PACKAGE, RuleType.UID)) {
+            val protectedRules = listOf(rules.first().copy(type = type))
+            val errors = listOf(ConfigMessage("ERROR_UNSUPPORTED_RULE", "rules[0].type", "blocked"))
+            assertNull(RuleDegradePolicy.candidates(errors, protectedRules))
+            assertEquals(protectedRules, RuleSkipState.effectiveRules(protectedRules, setOf("r1")))
+        }
+    }
+
+    @Test
     fun mainDegradeScenariosProduceCandidatesFromRealGeneratorErrors() {
         val scenarios = listOf(
             KernelEngine.MIHOMO to listOf(
                 RouteRule(id = "mihomo-proto", type = RuleType.PROTOCOL, value = "tls", outbound = OutboundRefs.BLOCK),
-            ),
-            KernelEngine.XRAY to listOf(
-                RouteRule(id = "xray-pkg", type = RuleType.PACKAGE, value = "com.example.app", outbound = OutboundRefs.PROXY),
-            ),
-            KernelEngine.XRAY to listOf(
-                RouteRule(id = "xray-uid", type = RuleType.UID, value = "10123", outbound = OutboundRefs.PROXY),
             ),
             KernelEngine.XRAY to listOf(
                 RouteRule(id = "xray-invert", type = RuleType.DOMAIN, value = "example.com", outbound = OutboundRefs.DIRECT, invert = true),

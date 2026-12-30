@@ -12,7 +12,6 @@ import com.yuybox.core.model.IpStrategy
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
-import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
@@ -732,8 +731,7 @@ internal class EngineValidator(
      * - RULE 模式：error 阻断生成（fail-closed）；
      * - 非 RULE 模式（GLOBAL / DIRECT）：规则本次不生效，但预检仍执行，所有 error 降级为
      *   warning（RULE_DEGRADED_INACTIVE），不阻断当前连接；
-     * - Xray 的 PACKAGE/UID 出站为 direct：自动翻译为 VpnService disallowed 名单（warning）；
-     *   出站为代理/分组/节点时无法翻译，仍报 error 并说明 Xray 无法按应用指定出站。
+     * - 按应用规则要求 TUN 和可用的连接归属查询，直连保留在原路由顺序中。
      */
     private fun validateRule(rule: RouteRule, path: String) {
         val blocked = isRuleMode
@@ -757,48 +755,11 @@ internal class EngineValidator(
             ruleError("INVALID_RULE", "$path.value", "Mihomo 的规则使用逗号分隔字段，不能安全表示含逗号的 DOMAIN-REGEX", "改写为不含逗号的等价正则，或使用 sing-box/Xray")
         }
         val ruleCap = EngineCapabilities.ruleType(engine, rule.type)
-        if (engine == KernelEngine.MIHOMO && request.platform.isAndroid &&
-            !request.platform.androidProcessLookupAvailable && rule.type in setOf(RuleType.PACKAGE, RuleType.UID)
-        ) {
-            ruleError(
-                "ANDROID_PROCESS_LOOKUP_UNAVAILABLE", "$path.type",
-                "当前 Mihomo Android 宿主未接通 socket owner/UID 查询，无法可靠匹配按应用规则",
-                "切换 sing-box，或删除该规则并使用 VPN 分应用名单；find-process-mode 不代表查询能力已接通",
-            )
-        }
+        AppRouteValidation.error(request, rule, path)?.let { ruleError(it.code, it.path, it.message, it.hint) }
         val outboundRef = rule.outbound.trim()
-        val xrayAppDirect = engine == KernelEngine.XRAY &&
-            (rule.type == RuleType.PACKAGE || rule.type == RuleType.UID) &&
-            outboundRef == OutboundRefs.DIRECT
         when {
-            xrayAppDirect -> {
-                if (!isRuleMode) {
-                    addWarning(
-                        "RULE_DEGRADED_INACTIVE", "$path.type",
-                        "当前不是规则模式（该规则本次不生效）；切到规则模式后 Xray 会把出站为 direct 的 ${rule.type} 规则翻译为 VpnService disallowed 名单",
-                        "切换到「规则」模式后生效",
-                    )
-                } else if (settings.perAppVpnEnabled && settings.perAppVpnMode == PerAppVpnMode.ALLOWLIST) {
-                    ruleError(
-                        "UNSUPPORTED_RULE", "$path.type",
-                        "Xray 无法按应用指定出站：出站为 direct 的 ${rule.type} 规则只能翻译为 VpnService disallow 名单，当前 VPN 分应用是白名单（allowed/disallowed 不能混用）",
-                        "改用 VPN 分应用黑名单/关闭分应用，或改用 sing-box / Mihomo",
-                    )
-                } else {
-                    addWarning(
-                        "XRAY_APP_RULE_TO_VPN",
-                        "$path.type",
-                        "${rule.type} 规则出站为 direct：Xray 无法按应用路由，已自动翻译为 VpnService disallowed 名单（这些应用绕过 VPN 直连）；发生在 Xray 路由之前，不保留规则顺序",
-                        "需要进入隧道后按应用选代理请改用 sing-box / Mihomo；UID 规则需能解析到包名",
-                    )
-                }
-            }
             ruleCap.status == CapabilityStatus.UNSUPPORTED -> {
-                val message = if (engine == KernelEngine.XRAY && (rule.type == RuleType.PACKAGE || rule.type == RuleType.UID)) {
-                    "Xray 无法按应用指定出站：${rule.type} 规则只能把出站设为 direct（翻译为 VpnService disallowed 名单），不能指向代理/分组/节点（当前 ${rule.outbound}）；请改用 sing-box / Mihomo"
-                } else {
-                    "规则类型 ${rule.type} 在 ${engine.wire} 下不支持：${ruleCap.detail}"
-                }
+                val message = "规则类型 ${rule.type} 在 ${engine.wire} 下不支持：${ruleCap.detail}"
                 ruleError("UNSUPPORTED_RULE", "$path.type", message, "改用其他规则类型，或为该规则切换内核")
             }
             ruleCap.status == CapabilityStatus.PARTIAL -> addWarning(
@@ -819,7 +780,7 @@ internal class EngineValidator(
                 CapabilityStatus.SUPPORTED -> Unit
             }
         }
-        if (ruleCap.status != CapabilityStatus.UNSUPPORTED || xrayAppDirect) {
+        if (ruleCap.status != CapabilityStatus.UNSUPPORTED) {
             validateRuleValues(rule, values, path) { code, at, message, hint -> ruleError(code, at, message, hint) }
         }
         validateRuleOutbound(rule.outbound, "$path.outbound") { code, at, message, hint -> ruleError(code, at, message, hint) }

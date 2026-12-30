@@ -51,10 +51,55 @@ jobs:
         run: bash scripts/assert-kernel-versions.sh
 
 
+  kernels:
+    needs: redaction
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: libbox, script: libbox, version: '1.14.11', source: 'scripts/libbox/**'}
+          - {name: libmihomo, script: mihomo, version: '1.19.0', source: 'mihomo-jni/**'}
+          - {name: libxray, script: xray, version: '26.9.30', source: 'xray-jni/**'}
+    name: Native build and owner tests (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: kernel
+        with:
+          path: app/libs/${{ matrix.name }}.aar
+          key: ${{ matrix.name }}-${{ matrix.version }}-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles(format('scripts/build-{0}.sh', matrix.script), matrix.source) }}
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        if: steps.kernel.outputs.cache-hit != 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        if: steps.kernel.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Build pinned kernel and run native app routing regression tests
+        if: steps.kernel.outputs.cache-hit != 'true'
+        env:
+          GO_BUILD_P: '3'
+          GOGC: '100'
+          GOMEMLIMIT: '4GiB'
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-24" "build-tools;37.0.0" "ndk;$NDK_VERSION"
+          export JAVA17_HOME="$JAVA_HOME" ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          bash scripts/build-${{ matrix.script }}.sh
+          test -s app/libs/${{ matrix.name }}.aar
+
   instrumented:
     # 1.0.17：Android ICU 正则兼容性 / Application 启动冒烟（instrumented test 跑在真实 Android 运行时，
     # 只跑 JVM 单测无法发现 ICU 拒绝的 Pattern）。所有触发均执行，包括 fix/**。
-    needs: redaction
+    needs: kernels
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -73,12 +118,6 @@ jobs:
           java-version: '21'
           cache: gradle
 
-      - name: Install OpenJDK 17 for gomobile kernel builds
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq openjdk-17-jdk-headless
-          echo "JAVA17_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
-
       - name: Install Android platforms, build-tools and NDK
         run: |
           set -euo pipefail
@@ -92,50 +131,29 @@ jobs:
           echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
-      - name: Set up Go 1.26
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-
-      - name: Install gomobile / gobind
-        run: |
-          go install github.com/sagernet/gomobile/cmd/gomobile@"$GOMOBILE_VERSION"
-          go install github.com/sagernet/gomobile/cmd/gobind@"$GOMOBILE_VERSION"
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
       - name: Cache libbox.aar (sing-box 1.14.11)
-        id: libbox-cache-i
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: libbox-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
+          fail-on-cache-miss: true
           path: app/libs/libbox.aar
           key: libbox-1.14.11-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh', 'scripts/libbox/**') }}
 
-      - name: Build sing-box v1.14.11 libbox AAR
-        if: steps.libbox-cache-i.outputs.cache-hit != 'true'
-        run: bash scripts/build-libbox.sh
-
       - name: Cache libmihomo.aar (Mihomo 1.19.0)
-        id: libmihomo-cache-i
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: libmihomo-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
+          fail-on-cache-miss: true
           path: app/libs/libmihomo.aar
           key: libmihomo-1.19.0-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
 
-      - name: Build Mihomo v1.19.0 libmihomo AAR
-        if: steps.libmihomo-cache-i.outputs.cache-hit != 'true'
-        run: bash scripts/build-mihomo.sh
-
       - name: Cache libxray.aar (Xray 26.9.30)
-        id: libxray-cache-i
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: libxray-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
+          fail-on-cache-miss: true
           path: app/libs/libxray.aar
           key: libxray-26.9.30-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
-
-      - name: Build Xray v26.9.30 libxray AAR
-        if: steps.libxray-cache-i.outputs.cache-hit != 'true'
-        run: bash scripts/build-xray.sh
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
@@ -161,6 +179,7 @@ jobs:
           script: |
             bash scripts/assert-emulator-api.sh ${{ matrix.api }} instrumented-device.txt
             bash scripts/run-instrumented-evidence.sh ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }}
+            bash scripts/app-route/run.sh
 
       - name: Export dependency metadata from emulator configuration
         if: always() && inputs.record_dependency_hashes
@@ -182,6 +201,7 @@ jobs:
           path: |
             instrumented-results.json
             instrumented-device.txt
+            app-route.txt
             app/build/outputs/androidTest-results/connected/
             appearance-screenshots/
           if-no-files-found: error
@@ -198,7 +218,7 @@ jobs:
   build:
     # 所有触发（含 fix/* push）都跑单测 + lint；APK 打包/断言/上传与 tag 发布由下方各步的 if 限定，
     # 避免修复分支要等合 main 才暴露测试/lint 问题。build 依赖 redaction 先通过。
-    needs: redaction
+    needs: kernels
     runs-on: ubuntu-latest
     timeout-minutes: 180
     outputs:
@@ -213,12 +233,6 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
-
-      - name: Install OpenJDK 17 for gomobile kernel builds
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq openjdk-17-jdk-headless
-          echo "JAVA17_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
 
       - name: Install Android platforms, build-tools and NDK
         run: |
@@ -239,50 +253,29 @@ jobs:
           echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
-      - name: Set up Go 1.26
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-
-      - name: Install gomobile / gobind
-        run: |
-          go install github.com/sagernet/gomobile/cmd/gomobile@"$GOMOBILE_VERSION"
-          go install github.com/sagernet/gomobile/cmd/gobind@"$GOMOBILE_VERSION"
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
       - name: Cache libbox.aar (sing-box 1.14.11)
         id: libbox-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
+          fail-on-cache-miss: true
           path: app/libs/libbox.aar
           key: libbox-1.14.11-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-libbox.sh', 'scripts/libbox/**') }}
 
-      - name: Build sing-box v1.14.11 libbox AAR (single entry scripts/build-libbox.sh)
-        if: steps.libbox-cache.outputs.cache-hit != 'true'
-        run: bash scripts/build-libbox.sh
-
       - name: Cache libmihomo.aar (Mihomo 1.19.0)
         id: libmihomo-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
+          fail-on-cache-miss: true
           path: app/libs/libmihomo.aar
           key: libmihomo-1.19.0-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-mihomo.sh', 'mihomo-jni/**') }}
 
-      - name: Build Mihomo v1.19.0 libmihomo AAR (single entry scripts/build-mihomo.sh)
-        if: steps.libmihomo-cache.outputs.cache-hit != 'true'
-        run: bash scripts/build-mihomo.sh
-
       - name: Cache libxray.aar (Xray 26.9.30)
         id: libxray-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
+          fail-on-cache-miss: true
           path: app/libs/libxray.aar
           key: libxray-26.9.30-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**') }}
-
-      - name: Build Xray v26.9.30 libxray AAR (single entry scripts/build-xray.sh)
-        if: steps.libxray-cache.outputs.cache-hit != 'true'
-        run: bash scripts/build-xray.sh
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh

@@ -69,6 +69,9 @@ data class ActiveMeta(
          * - engine 与 format 不匹配：说明只写了其中一个新字段（缺关键字段）或文件被改写。
          */
         fun validate(meta: ActiveMeta): String? {
+            if (meta.engine == KernelEngine.XRAY && meta.xrayDisallowedPackages.isNotEmpty()) {
+                return "旧版 Xray 按应用直连配置缺少隧道内规则，请重新连接以生成新配置"
+            }
             if (meta.finalTag.isBlank()) return "缺少 finalTag，无法确认当前会话"
             val expected = expectedFormat(meta.engine)
             if (meta.format != expected) {

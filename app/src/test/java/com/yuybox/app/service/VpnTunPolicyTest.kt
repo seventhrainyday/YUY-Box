@@ -46,26 +46,11 @@ class VpnTunPolicyTest {
     }
 
     @Test
-    fun xrayDirectNeverRevivesDisabledSelectionsInEitherMode() {
-        for (mode in PerAppVpnMode.values()) {
-            val stored = AppSettings(
-                perAppVpnEnabled = false, perAppVpnMode = mode, perAppVpnPackages = listOf("com.old"),
-            )
-            val extra = listOf(" com.new ", "", "com.new")
-            val result = VpnTunPolicy.mergeXrayDirect(stored, KernelEngine.XRAY, extra)
-            assertTrue(result.perAppVpnEnabled)
-            assertEquals(PerAppVpnMode.DENYLIST, result.perAppVpnMode)
-            assertEquals(listOf("com.new"), result.perAppVpnPackages)
-            assertEquals(stored, VpnTunPolicy.mergeXrayDirect(stored, KernelEngine.XRAY, listOf(" ")))
-            assertEquals(stored, VpnTunPolicy.mergeXrayDirect(stored, KernelEngine.MIHOMO, extra))
-            val active = stored.copy(perAppVpnEnabled = true)
-            val merged = VpnTunPolicy.mergeXrayDirect(active, KernelEngine.XRAY, extra)
-            if (mode == PerAppVpnMode.DENYLIST) {
-                assertEquals(listOf("com.new", "com.old"), merged.perAppVpnPackages)
-            } else {
-                assertEquals(active, merged)
-            }
-        }
+    fun xrayLegacyBypassMetadataCannotStartWithMissingRulesAfterUpgrade() {
+        val old = ActiveMeta(finalTag = "p_node", engine = KernelEngine.XRAY,
+            format = ActiveMeta.expectedFormat(KernelEngine.XRAY), xrayDisallowedPackages = listOf("com.old"))
+        assertTrue(ActiveMeta.validate(old).orEmpty().contains("旧版 Xray"))
+        assertEquals(null, ActiveMeta.validate(old.copy(xrayDisallowedPackages = emptyList())))
     }
 
     @Test

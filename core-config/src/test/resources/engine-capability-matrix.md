@@ -70,8 +70,8 @@
 | INBOUND（入站） | ✅ | 🟡 IN-TYPE/IN-NAME 近似 | ✅ inboundTag |
 | GEOSITE | ✅ 本地 .srs | ✅ 随包离线 geosite.dat（geodata-mode） | ✅ 随包离线 geosite.dat |
 | GEOIP | ✅ 本地 .srs | ✅ 随包离线 geoip.dat（geodata-mode） | ✅ 随包离线 geoip.dat |
-| PACKAGE（Android 包名） | ✅ | 🟡 PROCESS-NAME 近似 | ❌ |
-| UID | ✅ | ✅（Android） | ❌ |
+| PACKAGE（Android 包名） | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
+| UID | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
 | invert 取反 | ✅ | ✅ NOT | ❌ |
 | 本地 `.srs` 规则集 | ✅ | ❌（.mrs/.yaml/.list） | ❌（geosite.dat/geoip.dat） |
 
@@ -81,8 +81,8 @@
 |---|---|---|---|
 | FakeIP | ✅ dns fakeip | ✅ enhanced-mode: fake-ip | ✅ fakeDns + sniffing destOverride fakedns+others |
 | 按应用 VPN 白名单/黑名单 | ✅ VpnService 层 | ✅ VpnService 层 | ✅ VpnService 层 |
-| 路由规则 PACKAGE | ✅ | 🟡 PROCESS-NAME 近似 | ❌ |
-| 路由规则 UID | ✅ | ✅ | ❌ |
+| 路由规则 PACKAGE | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
+| 路由规则 UID | ✅ Android TUN | ✅ CMFA + UID | ✅ TUN 守卫 + user |
 | 链式（节点 detour） | ✅ detour | ✅ dialer-proxy | ✅ sockopt.dialerProxy（v26.9.30 移除 proxySettings） |
 | 链式跳引用代理组 | ✅ | ❌（生成器只接受节点跳） | ❌（dialerProxy 只能单出站 tag） |
 | selector 组 | ✅ | ✅ | 🟡 无 selector；final 取当前选中节点，规则不能引用动态 selector |

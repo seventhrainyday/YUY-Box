@@ -1,0 +1,128 @@
+package com.yuybox.app.service
+
+import android.net.Uri
+import android.net.VpnService
+import android.os.Bundle
+import android.os.SystemClock
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.yuybox.app.YuyBoxApp
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.PerAppVpnMode
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+import java.util.UUID
+
+/** Run once per process by scripts/app-route/run.sh after installing two independent probe APKs. */
+@RunWith(AndroidJUnit4::class)
+class AppRouteVpnTest {
+    private val app = ApplicationProvider.getApplicationContext<YuyBoxApp>()
+    private val args = InstrumentationRegistry.getArguments()
+    private val selectedApp = "com.yuybox.probe.selected"
+    private val controlApp = "com.yuybox.probe.control"
+    private val evidence by lazy { File(app.filesDir, "app-route.txt") }
+
+    private suspend fun await(stage: String, done: () -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + 20_000
+        while (!done()) {
+            check(ServiceState.status.value != ConnectionStatus.FAILED && SystemClock.elapsedRealtime() < deadline) {
+                "$stage failed, state=" + ServiceState.status.value + " error=" + ServiceState.error.value +
+                    " logs=" + ServiceState.logs.value.takeLast(12).map { it.message }
+            }
+            delay(100)
+        }
+    }
+
+    private suspend fun probe(engine: KernelEngine, pkg: String, uid: Int, scenario: String, expected: String) {
+        val before = ServiceState.logs.value.lastOrNull()?.id ?: 0
+        val challenge = "route-" + UUID.randomUUID()
+        val response = checkNotNull(app.contentResolver.call(
+            Uri.parse("content://$pkg"), "probe", args.getString("direct"), Bundle().apply { putString("challenge", challenge) },
+        ))
+        check(response.getInt("uid") == uid)
+        val reply = response.getString("reply")
+        val expectedReply = if (expected == "block") null else "$expected $challenge"
+        check(reply == expectedReply) {
+            "$engine $scenario $pkg expected $expected, received " + reply?.substringBefore(' ') +
+                " error=" + response.getString("error") + " logs=" + ServiceState.logs.value.takeLast(10).map { it.message }
+        }
+        val marker = "uid=$uid rule="
+        fun log() = ServiceState.logs.value.firstOrNull { line ->
+            line.id > before && "[app-route]" in line.message && marker in line.message && " outbound=" in line.message
+        }?.message
+        await("$engine $scenario $pkg peer=$expected, waiting for route decision") { log() != null }
+        val line = checkNotNull(log()).substringAfter("[app-route] ")
+        val rule = line.substringAfter(marker).substringBefore(' ')
+        val outbound = line.substringAfter(" outbound=").substringBefore(' ')
+        val isAppRule = rule.startsWith("PACKAGE") || rule.startsWith("UID")
+        check(isAppRule == (pkg == selectedApp)) { line }
+        val normalized = if (outbound == "REJECT") "block" else outbound.lowercase()
+        check(normalized == expected) { line }
+        val peer = reply?.substringBefore(' ') ?: "blocked"
+        evidence.appendText("engine=" + engine.wire + " case=$scenario package=$pkg uid=$uid rule=$rule outbound=$outbound peer=$peer\n")
+    }
+
+    @Test
+    fun routeTwoRealPackagesThroughVpn() = runBlocking {
+        val engine = checkNotNull(KernelEngine.fromWire(args.getString("engine")))
+        val selectedUid = app.packageManager.getPackageUid(selectedApp, 0)
+        val controlUid = app.packageManager.getPackageUid(controlApp, 0)
+        check(selectedUid > 0 && controlUid > 0 && selectedUid != controlUid)
+        check(VpnService.prepare(app) == null) { "Disposable emulator VPN consent not prepared" }
+        evidence.writeText("")
+        fun node(id: String) = ProxyProfile(id = id, name = id, type = Protocols.SOCKS,
+            server = "10.0.2.2", port = checkNotNull(args.getString(id)).toInt())
+        app.repository.insertProfiles(listOf(node("default"), node("selected")))
+        app.settingsRepository.update {
+            AppSettings(
+                selectedProfileId = "default", defaultEngine = engine, bypassLan = false, sniffEnabled = false,
+                nodeHealthCheckEnabled = false, autoReconnect = false, perAppVpnEnabled = true,
+                perAppVpnMode = PerAppVpnMode.ALLOWLIST, perAppVpnPackages = listOf(selectedApp, controlApp),
+            )
+        }
+        val rule = RouteRule(id = "app", type = RuleType.PACKAGE, value = selectedApp)
+        app.repository.saveRule(rule.copy(outbound = OutboundRefs.profile("missing")))
+        val invalid = ConnectionManager.build(app, ensureRuleSets = false)
+        check(invalid is ConnectionManager.BuildOutcome.Failure && invalid.errors.any {
+            it.path == "rules[0].outbound" && it.code.endsWith("MISSING_OUTBOUND")
+        }) { "$engine did not reject missing outbound" }
+        evidence.appendText("engine=" + engine.wire + " missing-outbound=rejected\n")
+        var reload = false
+        try {
+            for ((scenario, ref) in listOf(
+                "node" to OutboundRefs.profile("selected"), "direct" to OutboundRefs.DIRECT, "block" to OutboundRefs.BLOCK,
+            )) {
+                app.repository.saveRule(rule.copy(outbound = ref))
+                val result = ConnectionManager.build(app, ensureRuleSets = false)
+                check(result is ConnectionManager.BuildOutcome.Success) {
+                    (result as ConnectionManager.BuildOutcome.Failure).errors.toString()
+                }
+                check(result.engine == engine && result.appRouteUids[selectedApp] == selectedUid)
+                val oldHash = ServiceState.appliedConfigHash.value
+                ConnectionManager.startService(app, result, reload = reload)
+                await("$engine $scenario VPN") {
+                    ServiceState.status.value == ConnectionStatus.STARTED && ServiceState.engine.value == engine &&
+                        ServiceState.appliedConfigHash.value != oldHash
+                }
+                reload = true
+                // Allow the kernel's control channel to finish replaying its initial log buffer.
+                delay(1200)
+                probe(engine, selectedApp, selectedUid, scenario, if (scenario == "node") "p_selected" else scenario)
+                probe(engine, controlApp, controlUid, scenario, "p_default")
+            }
+        } finally {
+            ConnectionManager.stopService(app)
+            await("$engine stop") { ServiceState.status.value == ConnectionStatus.STOPPED }
+        }
+    }
+}

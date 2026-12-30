@@ -71,64 +71,54 @@ class RuleValidationPreflightTest {
         settings = settings,
         availableRuleSets = availableRuleSets,
         geoDataAvailable = geoDataAvailable,
+        platform = ConfigPlatform(androidProcessLookupAvailable = true),
+        packageUidMap = mapOf("com.example.app" to 10123),
     )
 
     private fun hasError(issues: List<ConfigMessage>, code: String, path: String): Boolean =
         issues.any { it.code == "ERROR_$code" && it.path == path }
 
-    // ------------------------------------------------------------------ Xray 应用规则翻译 / 三选一降级
     @Test
-    fun xrayPackageRuleDirectIsTranslatedToVpnDisallowWithWarning() {
-        val pkgRule = rule("r", RuleType.PACKAGE, "com.example.app", OutboundRefs.DIRECT)
-        val req = request(listOf(profile("a")), rules = listOf(pkgRule), selected = "a")
-        val xr = EngineCapabilities.validate(req, KernelEngine.XRAY)
-        assertTrue("direct 出站的 PACKAGE 不应报错：$xr", EngineCapabilities.errorsOf(xr).isEmpty())
-        assertTrue(xr.any { it.code == "XRAY_APP_RULE_TO_VPN" && it.path == "rules[0].type" && it.message.contains("不保留规则顺序") })
-        // 翻译结果：包名进入 VpnService disallowed 名单
-        val translated = XrayAppRuleTranslation.translate(listOf(pkgRule))
-        assertEquals(listOf("com.example.app"), translated.disallowedPackages)
-        assertTrue(translated.unresolvedUids.isEmpty())
-        // 生成器不再把该规则写进 Xray 配置（不报 UNSUPPORTED_RULE）
-        val generated = EngineConfigs.generate(req, KernelEngine.XRAY)
-        assertTrue("Xray DIRECT 应用规则生成不应失败：$generated", generated is EngineConfigResult.Success)
-        assertFalse((generated as EngineConfigResult.Success).content.contains("com.example.app"))
+    fun allEnginesAcceptTheSameAppAndUidRulesForEveryCommonOutbound() {
+        for (engine in KernelEngine.entries) for ((type, value) in listOf(
+            RuleType.PACKAGE to "com.example.app", RuleType.UID to "10123",
+        )) for (outbound in listOf(OutboundRefs.profile("b"), OutboundRefs.DIRECT, OutboundRefs.BLOCK, OutboundRefs.PROXY)) {
+            val req = request(listOf(profile("a"), profile("b")), rules = listOf(rule("r", type, value, outbound)))
+            val generated = EngineConfigs.generate(req, engine)
+            assertTrue("$engine $type $outbound: $generated", generated is EngineConfigResult.Success)
+            val output = (generated as EngineConfigResult.Success).content
+            when (engine) {
+                KernelEngine.SING_BOX -> assertTrue(output.contains(if (type == RuleType.PACKAGE) value else "10123"))
+                KernelEngine.MIHOMO -> assertTrue(output.contains("UID,10123,"))
+                KernelEngine.XRAY -> assertTrue(output.contains("yuy-uid-10123"))
+            }
+        }
     }
 
     @Test
-    fun xrayPackageRuleProxyOutboundIsBlockedWithExplanation() {
-        val proxyRule = rule("r", RuleType.PACKAGE, "com.example.app", OutboundRefs.PROXY)
-        val req = request(listOf(profile("a")), rules = listOf(proxyRule), selected = "a")
-        val xr = EngineCapabilities.validate(req, KernelEngine.XRAY)
-        assertTrue(hasError(xr, "UNSUPPORTED_RULE", "rules[0].type"))
-        val msg = EngineCapabilities.errorsOf(xr).first { it.path == "rules[0].type" }.message
-        assertTrue("应说明 Xray 无法按应用指定出站：$msg", msg.contains("无法按应用指定出站"))
+    fun directInAnAllowedAppStillUsesTheTun() {
+        val base = request(listOf(profile("a")), rules = listOf(rule("r", RuleType.PACKAGE, "com.example.app", OutboundRefs.DIRECT)),
+            settings = AppSettings(perAppVpnEnabled = true, perAppVpnMode = com.yuybox.core.model.PerAppVpnMode.ALLOWLIST,
+                perAppVpnPackages = listOf("com.example.app")))
+        for (engine in KernelEngine.entries) {
+            assertTrue(EngineConfigs.generate(base, engine) is EngineConfigResult.Success)
+            val excluded = base.copy(platform = base.platform.copy(excludedAppUids = setOf(10123)))
+            assertTrue(hasError(EngineCapabilities.validate(excluded, engine), "APP_RULE_OUTSIDE_VPN", "rules[0].value"))
+        }
     }
 
     @Test
-    fun xrayUidRuleDirectUsesUidResolverAndWarnsWhenUnresolved() {
-        val uidRule = rule("r", RuleType.UID, "10123", OutboundRefs.DIRECT)
-        val req = request(listOf(profile("a")), rules = listOf(uidRule), selected = "a")
-        assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(req, KernelEngine.XRAY)).isEmpty())
-        val resolved = XrayAppRuleTranslation.translate(listOf(uidRule)) { listOf("com.example.a", "com.example.b") }
-        assertEquals(listOf("com.example.a", "com.example.b"), resolved.disallowedPackages)
-        val unresolved = XrayAppRuleTranslation.translate(listOf(uidRule))
-        assertEquals(listOf(10123L), unresolved.unresolvedUids)
-    }
-
-    @Test
-    fun xrayDirectAppRuleConflictsWithAllowlistPerApp() {
-        val settings = AppSettings().copy(
-            perAppVpnEnabled = true,
-            perAppVpnMode = com.yuybox.core.model.PerAppVpnMode.ALLOWLIST,
-            perAppVpnPackages = listOf("com.example.allow"),
-        )
-        val req = request(
-            listOf(profile("a")),
-            rules = listOf(rule("r", RuleType.PACKAGE, "com.example.app", OutboundRefs.DIRECT)),
-            selected = "a",
-            settings = settings,
-        )
-        assertTrue(hasError(EngineCapabilities.validate(req, KernelEngine.XRAY), "UNSUPPORTED_RULE", "rules[0].type"))
+    fun appRulesRejectAnAbsentTunAndInvalidUidInsteadOfUsingTheDefault() {
+        val base = request(listOf(profile("a")), rules = listOf(rule("r", RuleType.UID, "10123")))
+        for (engine in KernelEngine.entries) {
+            val noTun = base.copy(settings = base.settings.copy(serviceMode = com.yuybox.core.model.ServiceMode.PROXY_ONLY, localMixedEnabled = true))
+            assertTrue(hasError(EngineCapabilities.validate(noTun, engine), "APP_RULE_NEEDS_TUN", "rules[0].type"))
+            assertTrue(EngineConfigs.generate(noTun, engine) is EngineConfigResult.Failure)
+            for (uid in listOf("0", "-1", "2147483648", "10123,bad")) {
+                val invalid = base.copy(rules = listOf(rule("r", RuleType.UID, uid)))
+                assertTrue(EngineConfigs.generate(invalid, engine) is EngineConfigResult.Failure)
+            }
+        }
     }
 
     // ------------------------------------------------------------------ 校验器补全
@@ -274,23 +264,16 @@ class RuleValidationPreflightTest {
     }
 
     @Test
-    fun xrayPackageAndUidProxyRulesUseUnifiedErrorPrefixFromValidatorAndGenerator() {
-        for (routeRule in listOf(
-            rule("r", RuleType.PACKAGE, "com.example.app", OutboundRefs.PROXY),
-            rule("r", RuleType.UID, "10123", OutboundRefs.PROXY),
+    fun missingAppOutboundAlwaysFailsBeforeStarting() {
+        for (engine in KernelEngine.entries) for (routeRule in listOf(
+            rule("r", RuleType.PACKAGE, "com.example.app", OutboundRefs.profile("gone")),
+            rule("r", RuleType.UID, "10123", OutboundRefs.profile("gone")),
         )) {
-            val req = request(listOf(profile("a")), rules = listOf(routeRule), selected = "a")
-            val issues = EngineCapabilities.validate(req, KernelEngine.XRAY)
-            assertTrue(hasError(issues, "UNSUPPORTED_RULE", "rules[0].type"))
-            val generated = EngineConfigs.generate(req, KernelEngine.XRAY)
-            assertTrue("Xray ${routeRule.type} 代理出站必须失败：$generated", generated is EngineConfigResult.Failure)
-            val errors = (generated as EngineConfigResult.Failure).errors
-            assertTrue("Xray ${routeRule.type} 错误必须全是 ERROR_ 前缀：$errors", errors.all { it.code.startsWith("ERROR_") })
-            assertTrue(
-                "Xray ${routeRule.type} 必须统一为 ERROR_UNSUPPORTED_RULE：${errors.map { it.code }}",
-                errors.all { it.code == EngineCapabilities.CODE_UNSUPPORTED_RULE },
-            )
-            assertTrue(errors.all { it.path.startsWith("rules[0]") })
+            val req = request(listOf(profile("a")), rules = listOf(routeRule))
+            assertTrue(hasError(EngineCapabilities.validate(req, engine), "MISSING_OUTBOUND", "rules[0].outbound"))
+            val generated = EngineConfigs.generate(req, engine)
+            assertTrue("$engine: $generated", generated is EngineConfigResult.Failure)
+            assertTrue((generated as EngineConfigResult.Failure).errors.any { it.path == "rules[0].outbound" })
         }
     }
 

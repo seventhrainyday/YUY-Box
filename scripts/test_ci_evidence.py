@@ -47,6 +47,16 @@ class CiEvidenceTest(unittest.TestCase):
             (folder / f'{kind}-results.json').write_text(json.dumps(report))
             if suffix:
                 (folder / 'instrumented-device.txt').write_text(f'api={suffix[4:]}\nabi=x86_64\n')
+                cases = [f'commit={SHA}']
+                for engine, rule in (('sing-box', 'PACKAGE[2]'), ('mihomo', 'UID'), ('xray', 'PACKAGE-0')):
+                    cases.append(f'engine={engine} missing-outbound=rejected')
+                    for scenario, out in (('node', 'p_selected'), ('direct', 'direct'), ('block', 'block')):
+                        prefix = f'engine={engine} case={scenario} package=com.yuybox.probe.'
+                        peer = 'blocked' if out == 'block' else out
+                        tag = 'REJECT' if engine == 'mihomo' and out == 'block' else out
+                        cases.append(f'{prefix}selected uid=10123 rule={rule} outbound={tag} peer={peer}')
+                        cases.append(f'{prefix}control uid=10124 rule=Match outbound=p_default peer=p_default')
+                (folder / 'app-route.txt').write_text(chr(10).join(cases))
                 images = folder / 'appearance-screenshots'
                 images.mkdir()
                 names = sorted(module.SCREENSHOTS)
@@ -81,6 +91,18 @@ class CiEvidenceTest(unittest.TestCase):
         self.assertEqual(1, result['api26']['totals']['passed'])
         self.assertEqual(12, result['api34']['component_pngs'])
         self.assertEqual(47, result['parser_pass'])
+
+    def test_vpn_evidence_requires_real_distinct_probes_and_matching_peers(self):
+        path = self.api34 / 'app-route.txt'
+        original = path.read_text()
+        for bad in (original.replace('10124', '10123'), original.replace('peer=direct', 'peer=p_default'),
+                    original.replace('rule=Match', 'rule=UID'), original.replace(SHA, 'b' * 40),
+                    original.replace('outbound=REJECT', 'outbound=direct'), original + chr(10) + 'extra',
+                    original.split('engine=xray')[0]):
+            path.write_text(bad)
+            self.rejected()
+        path.unlink()
+        self.rejected()
 
     def test_missing_api_artifact_is_rejected(self):
         shutil.rmtree(self.api34)

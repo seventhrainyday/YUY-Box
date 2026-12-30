@@ -2673,8 +2673,7 @@ class YuyVpnService : VpnService(), EngineHost {
 
     /**
      * 把 active meta 中固化的有效 IPv6 模式（AUTO 解析结果）同步给引擎/TUN 构建，避免配置与 TUN 不一致；
-     * Xray 下把「出站为 direct 的 PACKAGE/UID 规则」翻译出的包名并入 VpnService disallowed 名单
-     * （ALLOWLIST 模式 allowed/disallowed 不能混用，此时校验层已报错拦截，不在此静默混用）。
+     * 按应用直连由内核按路由顺序执行，不改写 VpnService 名单。
      */
     private fun resolveSessionSettings(settings: AppSettings, meta: ActiveMeta): AppSettings {
         var resolved = settings
@@ -2683,7 +2682,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 resolved = resolved.copy(ipv6Mode = effective)
             }
         }
-        return VpnTunPolicy.mergeXrayDirect(resolved, meta.engine, meta.xrayDisallowedPackages)
+        return resolved
     }
 
     private fun logSessionSettings(settings: AppSettings, meta: ActiveMeta) {

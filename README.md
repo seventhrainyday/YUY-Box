@@ -51,8 +51,8 @@
 | 节点管理 | 手动添加/编辑/删除/克隆；节点级内核覆盖；分组（文件夹 / 选择组 / 自动测速组 / 链式组）与标签；搜索（后台线程 + 防抖）；排序；多选批量测速/重命名/删除；去重；二维码生成与扫码导入；剪贴板/文件导入 |
 | 订阅 | URL 订阅；自动识别 **base64 / Clash YAML / sing-box JSON / 纯链接 / SIP008**；手动与定时更新（WorkManager）；更新失败保留旧节点；解析 `subscription-userinfo`（已用/总量/到期）；订阅节点与手动节点完全隔离 |
 | 测速 | TCP 测速（单节点/批量/可调并发）；URL 测速（通过运行中内核，不打断已有连接）；结果排序；延迟历史小图 |
-| 路由 | 全局 / 规则 / 直连三种模式；域名、域名后缀、关键词、正则、IP CIDR、端口/端口范围、协议（嗅探）、入站、geosite/geoip、应用包名、UID 规则；可排序、启停、指定任意出站或分组；**三内核按功能矩阵校验**（如 Xray 不支持 PACKAGE/UID/invert，Mihomo 无 PROTOCOL，均生成期报错） |
-| 按应用代理 | ① **VPN 分应用**（`VpnService` 的允许/排除列表，决定哪些 App 进隧道，三内核通用）② **路由规则按应用**（PACKAGE/UID 指定出站；sing-box 支持两者；当前 Android Mihomo 宿主缺少 owner 查询，明确报错；Xray 按能力提示处理）——界面分两处明确区分 |
+| 路由 | 全局 / 规则 / 直连三种模式；域名、域名后缀、关键词、正则、IP CIDR、端口/端口范围、协议（嗅探）、入站、geosite/geoip、应用包名、UID 规则；可排序、启停、指定任意出站或分组；**三内核按功能矩阵校验**（如 Xray 不支持 invert，Mihomo 无 PROTOCOL，均生成期报错） |
+| 按应用代理 | ① **VPN 分应用**（`VpnService` 的允许/排除列表，决定哪些 App 进隧道，三内核通用）② **路由规则按应用**（PACKAGE/UID 指定出站；三核均通过 Android VPN 连接归属查询选择节点、直连或阻断）——界面分两处明确区分 |
 | DNS | 远程/直连双 DNS；DoH / DoT / DoQ / UDP / TCP；FakeIP（三内核：fakeip / fake-ip / fakeDns）；DNS 规则；缓存；IP 策略；域名解析走指定出站；按内核矩阵校验限制 |
 | TUN 与入站 | `VpnService` TUN（system / gvisor / mixed 栈可选）；MTU 可调；IPv6 开 / 关 / 仅代理；sniff；本地 SOCKS/HTTP 混合入站；局域网共享与鉴权；绕过局域网；sing-box 经 libbox、Mihomo 经 fd + JNI、Xray 经原生 `tun` inbound（`xray.tun.fd`，无 tun2socks） |
 | 状态与统计 | 连接状态、当前节点/内核、实时上下行速率、会话流量、按出站/分组流量统计、连接列表（sing-box/Mihomo 经 Clash API；Xray 原生无连接列表，UI 明示仅流量统计）、出口 IP 与地区检测、延迟历史 |
@@ -283,7 +283,7 @@ W 轮（收尾轮）已完成：守卫接管 GuardTakeoverGate 原子化、hard 
 9. **诊断**：日志页可暂停、清空、导出（自动脱敏）；连接页可看每条连接的进程归属、命中规则与出站；关于页可看内核版本与配置预览（脱敏）。
 10. **切换内核**：设置页选择全局默认内核（sing-box / Mihomo / Xray），或在节点编辑页为单节点指定内核覆盖；选中链式组时使用末跳节点的覆盖值（否则用全局默认）。运行中切换内核会重建会话/隧道，失败按快照回滚。
 11. **链式代理**：抽屉进入「链式构建」，新建 CHAIN 组，按顺序添加节点跳（首跳→…→末跳，末跳为出口），可长按拖拽重排、设为当前、整链/逐跳测速；规则出站可选 `group:<链组>`。
-12. **内核差异**：Xray 支持 XHTTP / VLESS Encryption / REALITY 后量子参数但无 TUIC/AnyTLS/Naive/SSH/Hysteria1、无 PACKAGE/UID 路由规则、无原生 selector/连接列表；Mihomo 支持 Clash YAML 导入与 dialer-proxy 链式但无 AnyTLS/Naive/XHTTP/ECH。不支持的组合会在连接前明确报错。
+12. **内核差异**：Xray 支持 XHTTP / VLESS Encryption / REALITY 后量子参数但无 TUIC/AnyTLS/Naive/SSH/Hysteria1、无原生 selector/连接列表；Mihomo 支持 Clash YAML 导入与 dialer-proxy 链式但无 AnyTLS/Naive/XHTTP/ECH。不支持的组合会在连接前明确报错。
 
 ## 构建
 
@@ -462,7 +462,7 @@ Repository（StateFlow，后台线程）
 - **reload 与断线重连**：`CommandClient.disconnected()` **只重连 CommandClient**，不调用 `startOrReloadService`；主动 `disconnect()` 前设置标志位忽略其回调，避免「disconnected → 重连 → reload → disconnected」自激循环。服务 reload 只来自 `ACTION_RELOAD` 与 `serviceReload()`。reload 失败会恢复旧配置。
 - **三内核引擎抽象**：UI 不感知内核；`Engine` 统一 `start/reload/stop/selectOutbound/urlTest/closeConnection(s)/clearLogs` 与 `EngineEvent` 流；`EngineHost` 提供 TUN/网络/进程查找；`EngineRegistry` 隔离单内核初始化失败。运行中切内核重建会话，同内核 reload 优先热重载保留 TUN；切内核/reload 失败通过 `SessionRollbackSnapshot` 回滚内存与磁盘 active meta/config，损坏/缺失 active meta 明确报错拒绝静默回退。
 - **链式代理**：`GroupType.CHAIN` + `ProxyGroup.members` 有序跳（节点或组 id）；生成时展开为显式出站链（合成 tag `c_<group>_<index>`，末跳为 final/规则目标；sing-box `detour`、Mihomo `dialer-proxy`、Xray `streamSettings.sockopt.dialerProxy`）；缺失/重复/成环/自引用/禁用/节点 detour 冲突/非法组跳在生成期报错，不回退直连。
-- **内核差异与校验**：`EngineCapabilities` 按钉版上游源码给出支持/部分/不支持矩阵，生成器先校验；例如 Xray 不支持 PACKAGE/UID/invert/TUIC/AnyTLS，Mihomo 不支持 PROTOCOL 规则/XHTTP/ECH/AnyTLS，sing-box 不支持 XHTTP/VLESS Encryption/REALITY 后量子参数；任何不支持组合明确报错。
+- **内核差异与校验**：`EngineCapabilities` 按钉版上游源码给出支持/部分/不支持矩阵，生成器先校验；例如 Xray 不支持 invert/TUIC/AnyTLS，Mihomo 不支持 PROTOCOL 规则/XHTTP/ECH/AnyTLS，sing-box 不支持 XHTTP/VLESS Encryption/REALITY 后量子参数；任何不支持组合明确报错。
 - 规则集：sing-box 只引用 `files/rulesets/*.srs` 本地缓存；缺失时生成期报错；下载先写 `.tmp` 再原子替换，失败保留旧缓存。Mihomo 使用 `GEOSITE/GEOIP` 内置数据规则（不读 `.srs`），Xray 使用 geodata；`.srs` 规则集在 Mihomo/Xray 由矩阵明确报错。
 - 日志：服务生命周期事件（start/reload 来源、tun 注册、disconnected 消息等）与内核日志都进入 `ServiceState` 的 2000 行环形缓冲；导出时自动脱敏并移除 ANSI 颜色码。
 - 脱敏：配置预览把 `password/uuid/private_key/pre_shared_key/auth/auth_str/token/secret/plugin_opts` 与敏感请求头替换为 `***`；文本脱敏覆盖 UUID、各类分享/订阅链接、`key=value` 凭据、Bearer 令牌、长 base64 串。
@@ -637,11 +637,11 @@ Repository（StateFlow，后台线程）
 - **Naive 出站 / AnyTLS**：仅 sing-box 支持；Mihomo v1.19.0 与 Xray v26.9.30 无对应出站（矩阵/生成期明确报错）。
 - **规则集**：sing-box 依赖 SagerNet 规则集仓库在线下载 `.srs`，无网络时仅使用本地缓存；**Mihomo 使用 geosite.dat/geoip.dat（1.0.15 起不再随 APK 打包，首启下载/12h 更新，见上；不读取 `.srs`，`.srs` 规则集由矩阵报错）**；Xray 使用同一套 geodata（`geosite:`/`geoip:`），同样不读取 `.srs`。
 - **出口 IP 实测**：本机无法在没有节点凭据的情况下验证「出口 IP = 节点 IP」；应用内提供「出口 IP 与地区」检测按钮（`https://ipwho.is/`）。
-- **按应用规则命中**：依赖 Android 进程查找（`getConnectionOwnerUid`，API 29+）；旧版 sing-box 真机日志已确认 `found package name` 命中，但未逐条验证 PACKAGE/UID 路由结果。**当前 Android Mihomo 宿主未接 owner 查询，PACKAGE/UID 规则生成期明确报错，不能按 UID 支持或 PROCESS-NAME 近似验收**；Xray 按能力提示处理，三核仍可使用 VpnService 分应用名单。历史 procfs 回退受现代 Android 权限限制，不能代替当前版本真机证据。
+- **按应用规则命中** 在 VPN 规则模式中，三核对进入 TUN 的 TCP/UDP 流量按用户规则选择出站。API 29+ 使用活动 VPN 的系统查询，API 26–28 需要可读的 /proc/net。共享 UID 必须明确选 UID 规则，未知归属阻断。详情与真机步骤见 [1.0.18 验收表](docs/1.0.18-validation.md)。
 - **通知栏 PendingIntent 在 Android 12+**：S+ 上 `PendingIntent` 可变性已按 `IMMUTABLE` 处理，部分系统可能不显示快捷断开。
 - **WebDAV** 仅实现了基本 GET/PUT/PROPFIND/MKCOL；未实现断点续传与冲突合并。
 - **应用锁** 为 PIN（PBKDF2）而非生物识别。
-- **按内核能力差异**：Xray 无原生 selector（生成时固定为当前选中成员）、URLTest 用 balancer+observatory 近似、无连接列表/连接级出站信息（stats 只有流量计数）、不支持 PACKAGE/UID/invert/TUIC/AnyTLS/Naive/SSH/Hysteria1；Mihomo 无 PROTOCOL 规则、无 XHTTP/ECH/AnyTLS/Naive、`.srs` 规则集；sing-box 无 XHTTP/VLESS Encryption/REALITY 后量子。完整差异见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md) 三内核能力矩阵与 `core-config/src/test/resources/engine-capability-matrix.md`。
+- **按内核能力差异**：Xray 无原生 selector（生成时固定为当前选中成员）、URLTest 用 balancer+observatory 近似、无连接列表/连接级出站信息（stats 只有流量计数）、不支持 invert/TUIC/AnyTLS/Naive/SSH/Hysteria1；Mihomo 无 PROTOCOL 规则、无 XHTTP/ECH/AnyTLS/Naive、`.srs` 规则集；sing-box 无 XHTTP/VLESS Encryption/REALITY 后量子。完整差异见 [FEATURE_MATRIX.md](FEATURE_MATRIX.md) 三内核能力矩阵与 `core-config/src/test/resources/engine-capability-matrix.md`。
 - **三内核真实数据面未验证**：Mihomo/Xray 引擎与配置生成、链式展开、会话切换/回滚目前只有容器内单测/配置解析/golden 证据；**真机上的 TUN/出口 IP/TCP/UDP/DNS、Xray 原生 TUN 的 UDP、Mihomo Clash API 遥测、切换内核流量连续性均未实测**。
 - **Xray/Mihomo 构建状态**：三 ABI 的 `libmihomo.aar`/`libxray.aar` 已历史构建成功（体积/SHA-256 见上）；仓库不存 AAR；**1.0.9 签名 Release 三 ABI APK 已在干净 clone 构建/验签并复制手机；真机待验收。**
 - 原生库 `libbox.aar` / `libmihomo.aar` / `libxray.aar` 需在构建前由脚本从钉版源码生成（CI 分别缓存并重新编译），仓库不存二进制，不接受来源不明的预编译包。

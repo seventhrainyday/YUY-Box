@@ -672,26 +672,21 @@ class EngineCapabilitiesTest {
     }
 
     @Test
-    fun perAppRuleSupportDiffersBetweenEnginesAndVpnLayerIsUniversal() {
-        for (engine in KernelEngine.values()) {
+    fun appRulesRequireOwnerLookupAcrossAllThreeEngines() {
+        for (engine in KernelEngine.entries) {
             assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.perApp(engine))
+            for ((type, value) in listOf(RuleType.PACKAGE to "com.example.app", RuleType.UID to "10123")) {
+                val appRule = rule("r", type, value)
+                val missing = request(listOf(ss("a")), rules = listOf(appRule), selected = "a")
+                assertTrue(hasError(EngineCapabilities.validate(missing, engine), "ANDROID_PROCESS_LOOKUP_UNAVAILABLE", "rules[0].type"))
+                val ready = missing.copy(platform = ConfigPlatform(androidProcessLookupAvailable = true), packageUidMap = mapOf("com.example.app" to 10123))
+                assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(ready, engine)).isEmpty())
+                assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.ruleType(engine, type))
+                val editor = EngineCapabilities.rulePreflight(engine, appRule, ready.profiles, ready.groups, ready.settings,
+                    platform = ready.platform, packageUidMap = ready.packageUidMap)
+                assertTrue(EngineCapabilities.errorsOf(editor).isEmpty())
+            }
         }
-        val pkgRule = rule("r", RuleType.PACKAGE, "com.example.app")
-        val pkgReq = request(listOf(ss("a")), rules = listOf(pkgRule), selected = "a")
-        assertTrue(hasError(EngineCapabilities.validate(pkgReq, KernelEngine.XRAY), "UNSUPPORTED_RULE", "rules[0].type"))
-        val mh = EngineCapabilities.validate(pkgReq, KernelEngine.MIHOMO)
-        assertTrue(hasError(mh, "ANDROID_PROCESS_LOOKUP_UNAVAILABLE", "rules[0].type"))
-        val capableMh = EngineCapabilities.validate(pkgReq.copy(platform = pkgReq.platform.copy(androidProcessLookupAvailable = true)), KernelEngine.MIHOMO)
-        assertTrue(EngineCapabilities.errorsOf(capableMh).isEmpty())
-        assertTrue(hasWarning(capableMh, EngineCapabilities.CODE_PARTIAL_FEATURE, "rules[0].type"))
-        assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(pkgReq, KernelEngine.SING_BOX)).isEmpty())
-
-        val uidRule = rule("r", RuleType.UID, "10123")
-        val uidReq = request(listOf(ss("a")), rules = listOf(uidRule), selected = "a")
-        assertTrue(hasError(EngineCapabilities.validate(uidReq, KernelEngine.XRAY), "UNSUPPORTED_RULE", "rules[0].type"))
-        assertTrue(hasError(EngineCapabilities.validate(uidReq, KernelEngine.MIHOMO), "ANDROID_PROCESS_LOOKUP_UNAVAILABLE", "rules[0].type"))
-        assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(uidReq.copy(platform = uidReq.platform.copy(androidProcessLookupAvailable = true)), KernelEngine.MIHOMO)).isEmpty())
-        assertTrue(EngineCapabilities.errorsOf(EngineCapabilities.validate(uidReq, KernelEngine.SING_BOX)).isEmpty())
     }
 
     // ------------------------------------------------------------------ DNS
@@ -806,10 +801,10 @@ class EngineCapabilitiesTest {
     // ------------------------------------------------------------------ 其它
     @Test
     fun perAppAndDnsCapabilitiesExposePartialStatuses() {
-        assertStatus(CapabilityStatus.PARTIAL, EngineCapabilities.perAppRule(KernelEngine.MIHOMO, RuleType.PACKAGE))
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.perAppRule(KernelEngine.MIHOMO, RuleType.PACKAGE))
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.perAppRule(KernelEngine.MIHOMO, RuleType.UID))
-        assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.perAppRule(KernelEngine.XRAY, RuleType.PACKAGE))
-        assertStatus(CapabilityStatus.UNSUPPORTED, EngineCapabilities.perAppRule(KernelEngine.XRAY, RuleType.UID))
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.perAppRule(KernelEngine.XRAY, RuleType.PACKAGE))
+        assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.perAppRule(KernelEngine.XRAY, RuleType.UID))
 
         val fakeSettings = DnsSettings(strategy = IpStrategy.PREFER_IPV4)
         assertStatus(CapabilityStatus.SUPPORTED, EngineCapabilities.dns(KernelEngine.SING_BOX, fakeSettings))

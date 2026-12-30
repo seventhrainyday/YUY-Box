@@ -299,13 +299,13 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.FEATURE, "feature.per_app_rule_package", "按应用路由规则 PACKAGE",
-            ok("route rule package_name", SB), part("PROCESS-NAME 近似", MH),
-            no("无 Android 包名路由匹配", XR),
+            ok("route rule package_name", SB), ok("Android TUN 包名解析为唯一 UID", MH),
+            ok("Android TUN 守卫绑定包名对应 UID", XR),
         ),
         row(
             CapabilityCategory.FEATURE, "feature.per_app_rule_uid", "按应用路由规则 UID",
             ok("route rule user_id", SB), ok("UID 规则", MH),
-            no("无 Android UID 路由匹配", XR),
+            ok("Android TUN 守卫传递 UID 到有序路由", XR),
         ),
         row(
             CapabilityCategory.FEATURE, "feature.chain", "链式代理（节点 detour）",
@@ -580,13 +580,13 @@ internal object EngineMatrix {
         }
         RuleType.PACKAGE -> when (engine) {
             KernelEngine.SING_BOX -> ok("route rule package_name（Android）", "sing-box route rule")
-            KernelEngine.MIHOMO -> part("映射为 PROCESS-NAME（Android 包名），依赖进程查找", "rules/parser.go PROCESS-NAME")
-            KernelEngine.XRAY -> no("Xray 路由无 Android 包名匹配；分应用只能走 VpnService 层", "infra/conf/router.go")
+            KernelEngine.MIHOMO -> ok("Android TUN 按包名对应的唯一 UID 匹配", "component/process, rules/common/uid.go")
+            KernelEngine.XRAY -> ok("Android TUN 守卫将包名对应的 UID 绑定至内部 user", "proxy/tun, xray-jni")
         }
         RuleType.UID -> when (engine) {
             KernelEngine.SING_BOX -> ok("route rule user_id（Android）", "sing-box route rule")
             KernelEngine.MIHOMO -> ok("UID 规则（Android）", "rules/parser.go")
-            KernelEngine.XRAY -> no("Xray 路由无 Android UID 匹配；分应用只能走 VpnService 层", "infra/conf/router.go")
+            KernelEngine.XRAY -> ok("Android TUN 守卫查询 UID 并绑定内部 user", "proxy/tun, xray-jni")
         }
     }
 
