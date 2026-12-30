@@ -18,7 +18,7 @@ object FakeIpRangeGuard {
     private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
     private val IPV6_CHARS_REGEX = Regex("""^[0-9a-fA-F:.]+$""")
 
-    private data class Net(val start: BigInteger, val end: BigInteger, val bits: Int)
+    internal data class Net(val start: BigInteger, val end: BigInteger, val bits: Int)
 
     private val FAKE_V4 = parseCidr("198.18.0.0/15")!!
     private val FAKE_V6_SING_BOX = parseCidr("fc00::/18")!!
@@ -98,7 +98,7 @@ object FakeIpRangeGuard {
     private fun overlaps(a: Net, b: Net): Boolean =
         a.bits == b.bits && a.start <= b.end && b.start <= a.end
 
-    private fun parseCidr(cidr: String): Net? {
+    internal fun parseCidr(cidr: String): Net? {
         val text = cidr.trim()
         if (text.isEmpty()) return null
         val slash = text.indexOf('/')

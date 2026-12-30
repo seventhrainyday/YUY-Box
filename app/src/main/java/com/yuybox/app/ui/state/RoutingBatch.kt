@@ -12,6 +12,7 @@ import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.config.RoutingPlan
 import com.yuybox.core.config.TemplatePolicy
+import com.yuybox.core.config.firstShadowedAddition
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
@@ -21,9 +22,7 @@ import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
-import com.yuybox.core.model.RuleValues
 import java.net.URI
-import java.util.BitSet
 
 internal data class RoutingAssets(val geoTags: Set<String>, val cachedSrs: Set<String>)
 
@@ -68,11 +67,13 @@ internal class RoutingBatch private constructor(
 
     fun policyError(): String? {
         if (expected.rules.any { it.unreadable }) return "有规则无法解密，请先恢复数据"
-        if (restore) return null
+        val change = plan ?: return null
         if (active == null && activeGroup?.type != GroupType.CHAIN) return "请先在节点页选择可用节点或链路"
-        if (shadowedByPortRules()) return "已有端口规则会覆盖全部端口，部分新增规则无法命中。请调整插入位置，或先修改冲突的规则"
-        val policy = plan?.template?.policy
-        if (policy == TemplatePolicy.MULTI_MODE && plan?.added?.lastOrNull()?.type != RuleType.PORT) {
+        change.firstShadowedAddition(settings, engine)?.let { rule ->
+            return "第 ${rule.sortOrder + 1} 条「${rule.name}」已被前面的规则完全覆盖，无法命中。请调整插入位置或修改冲突规则"
+        }
+        val policy = change.template?.policy
+        if (policy == TemplatePolicy.MULTI_MODE && change.added.lastOrNull()?.type != RuleType.PORT) {
             return "请选择自动测速组或手动节点"
         }
         if (policy == TemplatePolicy.NO_PROBES || policy == TemplatePolicy.MANUAL_ONLY) {
@@ -101,30 +102,6 @@ internal class RoutingBatch private constructor(
             }
         }
         return null
-    }
-
-    /** A retained catch-all can shadow just the final HOME, GFW or MULTI rule after AFTER_APPS. */
-    private fun shadowedByPortRules(): Boolean {
-        val covered = BitSet()
-        for (rule in after) {
-            if (rule.id in addedIds) {
-                if (covered.nextClearBit(1) > 65535) return true
-                continue
-            }
-            if (!rule.enabled || rule.type != RuleType.PORT) continue
-            val tokens = RuleValues.split(RuleType.PORT, rule.value)
-            if (tokens.isEmpty() || tokens.any { RuleValues.portError(it) != null }) continue
-            val ports = if (rule.invert) BitSet() else covered
-            for (token in tokens) {
-                val range = token.split('-', ':')
-                ports.set(range.first().trim().toInt(), range.last().trim().toInt() + 1)
-            }
-            if (rule.invert) {
-                ports.flip(1, 65536)
-                covered.or(ports)
-            }
-        }
-        return false
     }
 
     private fun usesAutomaticGroup(): Boolean {

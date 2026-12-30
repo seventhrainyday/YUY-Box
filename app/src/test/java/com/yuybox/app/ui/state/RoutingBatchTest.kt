@@ -137,7 +137,20 @@ class RoutingBatchTest {
         assertNotNull(preview(updated, RoutingTemplate.STANDARD).policyError())
         assertNull(preview(updated, RoutingTemplate.STANDARD, placement = TemplatePlacement.AFTER_APPS).policyError())
         val overlap = RouteRule("other", RuleType.GEOSITE, "cn, google")
-        assertEquals(setOf("geosite-cn", "geosite-google"), preview(ui.copy(rules = listOf(overlap)), RoutingTemplate.STANDARD).overlaps)
+        val source = ui.copy(rules = listOf(overlap))
+        val blocked = preview(source, RoutingTemplate.STANDARD)
+        assertEquals(setOf("geosite-cn", "geosite-google"), blocked.overlaps)
+        val hidden = blocked.after.first { it.value == "google" }
+        assertTrue(blocked.policyError().orEmpty().contains("第 ${hidden.sortOrder + 1} 条「${hidden.name}」"))
+        assertNull(preview(source, RoutingTemplate.STANDARD, placement = TemplatePlacement.AFTER_APPS).policyError())
+        assertNull(RoutingBatch.undo(source, blocked.after).policyError())
+    }
+
+    @Test fun partialCategoryOverlapWarnsButDoesNotBlockPreview() {
+        val partial = RouteRule("ai", RuleType.GEOSITE, "category-ai-cn")
+        val batch = preview(ui.copy(rules = listOf(partial)), RoutingTemplate.STANDARD)
+        assertEquals(setOf("geosite-category-ai-cn"), batch.overlaps)
+        assertNull(batch.policyError())
     }
 
     @Test fun undoShowsExactPreviousRulesIncludingEmptyAndNeverOverwritesUnreadableRows() {
