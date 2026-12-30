@@ -3,6 +3,7 @@ package com.yuybox.app.system
 import com.yuybox.app.sub.LocalProxyEndpoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -20,6 +21,27 @@ class GeoDataUpdaterTest {
     )
 
     private val dateMs = Instant.parse("2026-12-28T00:00:00Z").toEpochMilli()
+
+    @Test fun templateIndexUsesInstalledTagsAndRejectsADamagedMihomoCopy() {
+        val filesDir = tempDir("installed-geo-tags")
+        try {
+            assertThrows(IllegalStateException::class.java) { availableGeoTags(filesDir) }
+            val transport = FakeTransport()
+            val sites = validDat("CN") + validDat("GitHub") + validDat("geolocation-!cn")
+            val ips = validDat("CN") + validDat("JP")
+            transport.putChecksum(sources.geositeChecksumUrl, sites, "dlc.dat")
+            transport.putChecksum(sources.geoipChecksumUrl, ips, "geoip.dat")
+            transport.put(sources.geositeUrl, sites, lastModifiedMs = dateMs)
+            transport.put(sources.geoipUrl, ips, lastModifiedMs = dateMs)
+            assertTrue(updater(filesDir, transport).updateBlocking().success)
+            assertEquals(setOf("geosite-cn", "geosite-github", "geosite-geolocation-!cn", "geoip-cn", "geoip-jp"),
+                availableGeoTags(filesDir))
+            File(filesDir, "mihomo/geosite.dat").writeBytes(validDat("CN"))
+            assertThrows(IllegalStateException::class.java) { availableGeoTags(filesDir) }
+        } finally {
+            filesDir.deleteRecursively()
+        }
+    }
 
     @Test
     fun updateDownloadsValidatesAndInstallsAllFourTargetsWithDate() {

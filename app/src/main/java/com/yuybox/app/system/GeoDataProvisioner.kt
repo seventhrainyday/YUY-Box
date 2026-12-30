@@ -737,3 +737,17 @@ object GeoDataProvisioner {
         }
     }
 }
+
+/** The version, both primary data sets and the two Mihomo copies must describe one snapshot.
+ * Call on IO. No network or file replacement is attempted to manufacture missing categories. */
+internal fun availableGeoTags(filesDir: File): Set<String> = synchronized(GeoDataTransaction.lock) {
+    val status = GeoDataProvisioner.status(filesDir, verifySha = true)
+    check(status.state == GeoDataState.READY) { status.detail ?: "请先在设置中更新 GeoIP/GeoSite 数据" }
+    buildSet {
+        for ((kind, name) in listOf("geosite" to GeoDataProvisioner.GEOSITE_FILE, "geoip" to GeoDataProvisioner.GEOIP_FILE)) {
+            val codes = GeoDataFormat.codes(File(filesDir, name))
+            check(codes != null && "cn" in codes) { "$name 规则集索引不可用，请重新更新数据" }
+            for (code in codes) add("$kind-$code")
+        }
+    }
+}
