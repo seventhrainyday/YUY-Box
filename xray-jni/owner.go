@@ -3,7 +3,7 @@ package main
 /*
 #include <stdlib.h>
 int xrayLookupUid(long long generation, int protocol, char *src, int src_port, char *dst, int dst_port);
-void xrayReportRoute(long long generation, int uid, char *rule, char *outbound);
+void xrayReportRoute(long long generation, int uid, char *rule, char *outbound, int domain);
 */
 import "C"
 
@@ -130,12 +130,16 @@ func jniOwnerGuard(generation int64) *session.AndroidOwnerGuard {
 			defer C.free(unsafe.Pointer(destination))
 			return int(C.xrayLookupUid(C.longlong(generation), protocol, source, C.int(src.Port), destination, C.int(dst.Port)))
 		},
-		Report: func(uid int, rule, outbound string) {
+		Report: func(uid int, rule, outbound string, domain bool) {
 			name := C.CString(jniSafeText(rule))
 			tag := C.CString(jniSafeText(outbound))
 			defer C.free(unsafe.Pointer(name))
 			defer C.free(unsafe.Pointer(tag))
-			C.xrayReportRoute(C.longlong(generation), C.int(uid), name, tag)
+			var isDomain C.int
+			if domain {
+				isDomain = 1
+			}
+			C.xrayReportRoute(C.longlong(generation), C.int(uid), name, tag, isDomain)
 		},
 	}
 }

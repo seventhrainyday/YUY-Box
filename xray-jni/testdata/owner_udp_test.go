@@ -58,7 +58,7 @@ func TestAndroidOwnerUDPReuse(t *testing.T) {
 			}
 			return uid
 		},
-		Report: func(_ int, rule, outbound string) {
+		Report: func(_ int, rule, outbound string, domain bool) {
 			if rule != "owner-unavailable" || outbound != "reject" {
 				t.Fatalf("unexpected %s -> %s", rule, outbound)
 			}

@@ -108,7 +108,7 @@ func TestAndroidOwnerRoutes(t *testing.T) {
 					}
 					return tc.uid
 				},
-				Report: func(uid int, rule, outbound string) {
+				Report: func(uid int, rule, outbound string, domain bool) {
 					if uid != tc.uid || rule != tc.rule || outbound != tc.outbound {
 						t.Errorf("unexpected route uid=%d rule=%s outbound=%s", uid, rule, outbound)
 					}

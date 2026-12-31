@@ -14,10 +14,11 @@ class XrayOwnerCallback internal constructor(
         runCatching { host.findConnectionOwner(protocol, source, sourcePort, destination, destinationPort)?.userId }
             .getOrNull()?.takeIf { it > 0 } ?: -1
 
-    internal fun report(uid: Int, rule: String, outbound: String) {
+    internal fun report(uid: Int, rule: String, outbound: String, domain: Boolean) {
         val level = if (outbound == "reject") EngineLogLevel.ERROR else EngineLogLevel.INFO
         val matched = rule.removePrefix("yuy-app-").ifEmpty { "other" }
-        log(level, "[app-route] engine=xray package=${host.routePackage(uid)} uid=$uid rule=$matched outbound=$outbound")
+        val target = if (domain) " destination=domain" else ""
+        log(level, "[app-route] engine=xray package=${host.routePackage(uid)} uid=$uid rule=$matched outbound=$outbound$target")
     }
 }
 
@@ -81,8 +82,8 @@ object XrayNative {
     }
 
     @JvmStatic
-    fun reportRoute(token: Long, uid: Int, rule: String, outbound: String) {
-        active?.takeIf { it.generation == token }?.owner?.report(uid, rule, outbound)
+    fun reportRoute(token: Long, uid: Int, rule: String, outbound: String, domain: Boolean) {
+        active?.takeIf { it.generation == token }?.owner?.report(uid, rule, outbound, domain)
     }
 
     private external fun nativeStart(configJson: String, tunFd: Int, homeDir: String, generation: Long): String?

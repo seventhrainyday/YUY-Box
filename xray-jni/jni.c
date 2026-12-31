@@ -51,7 +51,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *jvm, void *reserved) {
     if (!cls) return JNI_ERR;
     lookup_uid = (*env)->GetStaticMethodID(env, cls, "lookupUid", "(JILjava/lang/String;ILjava/lang/String;I)I");
     if (!lookup_uid) return JNI_ERR;
-    report_route = (*env)->GetStaticMethodID(env, cls, "reportRoute", "(JILjava/lang/String;Ljava/lang/String;)V");
+    report_route = (*env)->GetStaticMethodID(env, cls, "reportRoute", "(JILjava/lang/String;Ljava/lang/String;Z)V");
     if (!report_route) return JNI_ERR;
     bridge = (*env)->NewGlobalRef(env, cls);
     if (!bridge) return JNI_ERR;
@@ -103,13 +103,13 @@ int xrayLookupUid(long long generation, int protocol, char *src, int src_port, c
     return end_callback(env, attached) ? -1 : uid;
 }
 
-void xrayReportRoute(long long generation, int uid, char *rule, char *outbound) {
+void xrayReportRoute(long long generation, int uid, char *rule, char *outbound, int domain) {
     int attached = 0;
     JNIEnv *env = begin_callback(&attached);
     if (!env) return;
     jstring name = (*env)->NewStringUTF(env, rule);
     jstring tag = name ? (*env)->NewStringUTF(env, outbound) : NULL;
-    if (tag) (*env)->CallStaticVoidMethod(env, bridge, report_route, (jlong)generation, uid, name, tag);
+    if (tag) (*env)->CallStaticVoidMethod(env, bridge, report_route, (jlong)generation, uid, name, tag, (jboolean)domain);
     end_callback(env, attached);
 }
 

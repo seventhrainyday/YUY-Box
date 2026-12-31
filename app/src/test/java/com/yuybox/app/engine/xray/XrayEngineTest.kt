@@ -173,17 +173,17 @@ class XrayEngineTest {
             host.lookupFails = false
             assertEquals(10123, uid())
             assertEquals(listOf(17, "2001:db8::2", 42222, "2001:db8::3", 443), host.tuple)
-            callback.report(10123, "yuy-app-PACKAGE-0", "p_selected")
+            callback.report(10123, "yuy-app-PACKAGE-0", "p_selected", domain = true)
             engine.reload(session())
             val next = bridge.startCalls.last().owner
             assertTrue(callback !== next)
-            next.report(-1, "owner-unavailable", "reject")
+            next.report(-1, "owner-unavailable", "reject", domain = false)
             val logs = withTimeout(2_000) {
                 engine.events.filterIsInstance<EngineEvent.Logs>()
                     .filter { event -> event.entries.any { it.message.startsWith("[app-route]") } }
                     .take(2).toList().flatMap { it.entries }
             }
-            assertEquals("[app-route] engine=xray package=com.example.target uid=10123 rule=PACKAGE-0 outbound=p_selected", logs.first().message)
+            assertEquals("[app-route] engine=xray package=com.example.target uid=10123 rule=PACKAGE-0 outbound=p_selected destination=domain", logs.first().message)
             assertEquals("[app-route] engine=xray package=<unknown> uid=-1 rule=owner-unavailable outbound=reject", logs.last().message)
             assertEquals(EngineLogLevel.ERROR, logs.last().level)
         } finally {
