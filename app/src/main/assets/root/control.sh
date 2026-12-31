@@ -21,6 +21,7 @@ starttime() {
     statline="${statline##*) }"
     set -- $statline
     [ "$#" -ge 20 ] || return 1
+    [ "$1" != Z ] || return 1
     shift 19
     printf '%s' "$1"
 }
@@ -57,6 +58,11 @@ scope() {
         ipt -t "$table" -A "$chain" -j "$target"
     fi
 }
+removegates() {
+    # Per-command staging chains are built off-hook. Never flush an attached scope after a crash.
+    gates=$(ipt -t filter -S | awk '$1 == "-N" && $2 ~ /^YB_R_NEXT_[0-9]+$/ { print $2 }')
+    for oldgate in $gates; do unlink filter YB_R_GUARD "$oldgate"; removechain filter "$oldgate"; done
+}
 gate() {
     for FAMILY in iptables ip6tables; do
         # This independent chain is never rebuilt while attached. Insert before any old policy.
@@ -64,19 +70,19 @@ gate() {
         if ! ipt -t filter -C YB_R_HOLD -j DROP 2>/dev/null; then ipt -t filter -A YB_R_HOLD -j DROP; fi
         newchain filter YB_R_GUARD
         link filter OUTPUT YB_R_GUARD
-        for proto in tcp udp; do
-            ipt -t filter -C YB_R_GUARD -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m mark ! --mark 0x01000000/0x01000000 -j DROP 2>/dev/null || {
-                if [ "$FAMILY" = iptables ]; then
+        if [ "$FAMILY" = iptables ]; then
+            for proto in tcp udp; do
+                ipt -t filter -C YB_R_GUARD -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m mark ! --mark 0x01000000/0x01000000 -j DROP 2>/dev/null ||
                     ipt -t filter -I YB_R_GUARD 1 -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m mark ! --mark 0x01000000/0x01000000 -j DROP
-                fi
-            }
-        done
+            done
+        fi
         # Hold the previous scope while rebuilding; then protect the new scope as a union.
         if exists filter YB_R_SCOPE; then link filter YB_R_SCOPE YB_R_HOLD; fi
-        newchain filter YB_R_NEXT
-        ipt -t filter -F YB_R_NEXT
-        scope filter YB_R_NEXT YB_R_HOLD
-        link filter YB_R_GUARD YB_R_NEXT
+        nextchain=YB_R_NEXT_$$
+        exists filter "$nextchain" && fail ROOT_RULE_CONFLICT
+        ipt -t filter -N "$nextchain"
+        scope filter "$nextchain" YB_R_HOLD
+        link filter YB_R_GUARD "$nextchain"
     done
 }
 block() { for FAMILY in iptables ip6tables; do newchain filter YB_R_HOLD; ipt -t filter -C YB_R_HOLD -j DROP 2>/dev/null || ipt -t filter -A YB_R_HOLD -j DROP; if exists filter YB_R_SCOPE; then link filter YB_R_SCOPE YB_R_HOLD; fi; done; }
@@ -134,8 +140,7 @@ install() {
         scope filter YB_R_SCOPE YB_R_PASS
         link filter YB_R_SCOPE YB_R_HOLD
         link filter YB_R_GUARD YB_R_SCOPE
-        unlink filter YB_R_GUARD YB_R_NEXT
-        removechain filter YB_R_NEXT
+        removegates
     done
     FAMILY=iptables
     for c in YB_R_OUT YB_R_CLASS YB_R_PRE; do newchain mangle "$c"; done
@@ -209,7 +214,8 @@ stopall() {
         if ip -4 route show table 20200 | grep -q '^local default dev lo'; then ip -4 route del local 0.0.0.0/0 dev lo table 20200; fi
         for FAMILY in iptables ip6tables; do
             unlink filter OUTPUT YB_R_GUARD
-            for c in YB_R_GUARD YB_R_SCOPE YB_R_NEXT YB_R_PASS YB_R_HOLD; do removechain filter "$c"; done
+            removegates
+            for c in YB_R_GUARD YB_R_SCOPE YB_R_PASS YB_R_HOLD; do removechain filter "$c"; done
         done
         rm -f "$WORK/owned" "$WORK/fault"
     fi
@@ -244,10 +250,18 @@ case "$ACTION" in
         echo ROOT_LAUNCH_REQUESTED ;;
     supervise)
         trap 'block; killone core; echo ROOT_PROCESS_DIED > "$WORK/fault"; exit' TERM INT HUP
+        export YUY_ROOT_EVENTS="$WORK/events"
         "$CORE" run -D "$WORK" -c "$WORK/config.json" </dev/null >/dev/null 2>&1 &
         corepid=$!
         echo "$corepid $(starttime "$corepid")" > "$WORK/core.pid"
-        while [ "$(starttime "$OWNER_PID" 2>/dev/null)" = "$OWNER_START" ] && alive core; do sleep 2; done
+        while [ "$(starttime "$OWNER_PID" 2>/dev/null)" = "$OWNER_START" ] && alive core; do
+            heartbeat=$(cat "$WORK/heartbeat" 2>/dev/null) || break
+            case "$heartbeat" in ''|*[!0-9]*) break;; esac
+            read -r uptime rest < /proc/uptime
+            uptime="${uptime%%.*}"
+            [ "$uptime" -ge "$heartbeat" ] && [ "$((uptime - heartbeat))" -le 12 ] || break
+            sleep 2
+        done
         block
         killone core
         echo ROOT_PROCESS_DIED > "$WORK/fault" ;;

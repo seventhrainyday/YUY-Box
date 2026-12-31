@@ -12,7 +12,7 @@ object RootConfigCompiler {
         if (request.profiles.any { it.enabled && (it.engineOverride?.let { e -> e != KernelEngine.SING_BOX } == true || it.type.lowercase() in setOf("wireguard", "tailscale", "openvpn", "openconnect")) }) {
             throw RootFailure(RootError.ROOT_COMBINATION_UNSUPPORTED)
         }
-        val transformed = request.rules.map { rule ->
+        val transformed = (if (request.settings.routeMode == RouteMode.RULE) request.rules else emptyList()).map { rule ->
             if (!rule.enabled) rule else when (rule.type) {
                 RuleType.PACKAGE, RuleType.UID -> {
                     val ids = RuleValues.split(rule.type, rule.value).map { token ->

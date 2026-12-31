@@ -72,6 +72,10 @@ class RootTproxyService : Service() {
     override fun onDestroy() {
         // Firewall stays persistent if Android kills this service; never remove protection in onDestroy.
         scope.cancel()
+        if (RootRuntime.status.value.phase == RootPhase.RUNNING) {
+            java.io.File(RootRuntime.directory(this), "heartbeat").delete()
+            RootRuntime.status.value = RootStatus(RootPhase.FAILED_BLOCKED, RootError.ROOT_PROCESS_DIED)
+        }
         super.onDestroy()
     }
     override fun onBind(intent: Intent?): IBinder? = null

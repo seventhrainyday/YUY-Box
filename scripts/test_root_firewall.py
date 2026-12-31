@@ -1,0 +1,145 @@
+"""Execute the production shell against a stateful command adapter, with real failure exits.
+No network namespace or host firewall is modified. This is control-flow evidence only.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+ADAPTER = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+p=Path(os.environ['YUY_ROOT_TEST_STATE']); s=json.loads(p.read_text())
+a=sys.argv[1:]; tool=Path(sys.argv[0]).name
+s['calls'].append([tool]+a)
+def done(code=0, output=''):
+ p.write_text(json.dumps(s)); print(output, end=''); sys.exit(code)
+if os.environ.get('YUY_ROOT_FAIL') and os.environ['YUY_ROOT_FAIL'] in ' '.join([tool]+a): done(91)
+if tool=='id': done(output='0\n')
+if tool=='ip':
+ if a[:4]==['-4','rule','show'] or a[:3]==['-4','rule','show']: done(output='\n'.join(s['rules'])+'\n' if s['rules'] else '')
+ if a[:3]==['-4','route','show']: done(output='local default dev lo scope host\n' if s['route'] else '')
+ if a[:3]==['-4','route','replace']: s['route']=True; done()
+ if a[:3]==['-4','route','del']: s['route']=False; done()
+ if a[:3]==['-4','rule','add']:
+  n=a[a.index('pref')+1]
+  line=n+': from all fwmark 0x1000000/0x1000000 '+('unreachable' if 'unreachable' in a else 'lookup 20200')
+  if line in s['rules']: done(2)
+  s['rules'].append(line); done()
+ if a[:3]==['-4','rule','del']:
+  n=a[a.index('pref')+1]; s['rules']=[r for r in s['rules'] if not r.startswith(n+':')]; done()
+ done(2)
+if tool not in ('iptables','ip6tables'): done(2)
+if a[:2]==['-w','5']: a=a[2:]
+table=a[1]; a=a[2:]; op=a[0]; chains=s['chains'].setdefault(tool+':'+table, {'OUTPUT':[], 'PREROUTING':[]})
+if op=='-S':
+ names=[a[1]] if len(a)>1 else list(chains)
+ done(output=''.join(('-N '+n+'\n' if n not in ('OUTPUT','PREROUTING') else '')+''.join('-A '+n+' '+' '.join(r)+'\n' for r in chains[n]) for n in names if n in chains))
+if op=='-nL': done(0 if a[1] in chains else 1)
+name=a[1]
+if op=='-N':
+ if name in chains: done(1)
+ chains[name]=[]; done()
+if name not in chains: done(1)
+if op=='-F': chains[name]=[]; done()
+if op=='-X':
+ if chains[name] or any('-j' in r and r[r.index('-j')+1]==name for rs in chains.values() for r in rs): done(1)
+ del chains[name]; done()
+rule=a[2:]
+if op=='-I': rule=rule[1:]
+if op=='-C': done(0 if rule in chains[name] else 1)
+if op=='-D':
+ if rule not in chains[name]: done(1)
+ chains[name].remove(rule); done()
+if op in ('-A','-I'):
+ if op=='-A': chains[name].append(rule)
+ else: chains[name].insert(0,rule)
+ done()
+done(2)
+'''
+
+
+class RootFirewallTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='yuy-root-shell-')
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.bin = self.base / 'bin'; self.bin.mkdir()
+        self.work = self.base / 'work'; self.work.mkdir()
+        self.state = self.base / 'state.json'
+        self.state.write_text(json.dumps({'chains': {}, 'rules': [], 'route': False, 'calls': []}))
+        for tool in ('iptables', 'ip6tables', 'ip', 'id'):
+            path = self.bin / tool; path.write_text(ADAPTER); path.chmod(0o700)
+        (self.work / 'plan.sh').write_text("APP_UID=10999\nSCOPE=allow\nSCOPE_UIDS='10123'\nCHANNEL_UIDS='10123'\nPORTS='12380 12381'\nCORE=/bin/false\nOWNER_PID=1\nOWNER_START=1\n")
+
+    def run_control(self, action, failure=None):
+        env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'], YUY_ROOT_TEST_STATE=str(self.state))
+        if failure: env['YUY_ROOT_FAIL'] = failure
+        return subprocess.run(['sh', str(ROOT / 'app/src/main/assets/root/control.sh'), str(self.work), action], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+
+    def snapshot(self):
+        return json.loads(self.state.read_text())
+
+    def assert_protected(self, state):
+        for family in ('iptables','ip6tables'):
+            c=state['chains'][family+':filter']
+            self.assertIn(['-j','YB_R_GUARD'], c['OUTPUT'])
+            self.assertIn(['-j','DROP'], c['YB_R_HOLD'])
+            # A complete old/staged scope remains attached, even after an injected install failure.
+            targets=[r[-1] for r in c['YB_R_GUARD'] if r[:1]==['-j']]
+            self.assertTrue(any(t=='YB_R_SCOPE' or t.startswith('YB_R_NEXT_') for t in targets), targets)
+
+    def test_install_repeat_stop_repeat_with_owned_objects_only(self):
+        for _ in range(2):
+            result=self.run_control('install'); self.assertEqual(0,result.returncode,result.stderr)
+            self.assert_protected(self.snapshot())
+        state=self.snapshot()
+        for family in ('iptables','ip6tables'):
+            c=state['chains'][family+':filter']
+            self.assertFalse(any(k.startswith('YB_R_NEXT_') for k in c))
+            self.assertIn(['-j','YB_R_HOLD'], c['YB_R_SCOPE'])
+        for _ in range(2):
+            result=self.run_control('stop'); self.assertEqual(0,result.returncode,result.stderr)
+        state=self.snapshot()
+        self.assertFalse(state['route']); self.assertEqual([],state['rules'])
+        self.assertFalse((self.work/'owned').exists())
+        for chains in state['chains'].values(): self.assertTrue(all(not k.startswith('YB_R_') for k in chains))
+        for tool,*args in state['calls']:
+            if tool in ('iptables','ip6tables') and '-F' in args:
+                self.assertTrue(args[args.index('-F')+1].startswith('YB_R_'))
+
+    def test_mid_install_failure_and_retry_keep_attached_drop_scope(self):
+        for _ in range(2):
+            result=self.run_control('install', 'iptables -w 5 -t mangle -N YB_R_PRE')
+            self.assertNotEqual(0,result.returncode)
+            self.assertTrue((self.work/'owned').exists())
+            self.assert_protected(self.snapshot())
+        result=self.run_control('install'); self.assertEqual(0,result.returncode,result.stderr)
+        self.assert_protected(self.snapshot())
+
+    def test_failed_cleanup_does_not_remove_final_guard_or_journal(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        result=self.run_control('stop', 'ip -4 rule del')
+        self.assertNotEqual(0,result.returncode)
+        self.assertTrue((self.work/'owned').exists())
+        self.assert_protected(self.snapshot())
+
+    def test_foreign_priority_refused_before_claim_or_mutation(self):
+        state=self.snapshot(); state['rules']=['9000: from all lookup 100']; self.state.write_text(json.dumps(state))
+        result=self.run_control('install')
+        self.assertNotEqual(0,result.returncode); self.assertIn('ROOT_RULE_CONFLICT',result.stdout)
+        self.assertFalse((self.work/'owned').exists())
+        self.assertEqual(state['rules'],self.snapshot()['rules'])
+
+    def test_probe_never_attaches_temporary_chains(self):
+        result=self.run_control('probe'); self.assertEqual(0,result.returncode,result.stderr)
+        self.assertIn('ROOT_PROBE_OK',result.stdout)
+        self.assertFalse((self.work/'owned').exists())
+        for chains in self.snapshot()['chains'].values():
+            self.assertEqual([],chains['OUTPUT']); self.assertEqual([],chains['PREROUTING'])
+            self.assertNotIn('YB_R_PROBE',chains)
+
+if __name__ == '__main__': unittest.main()

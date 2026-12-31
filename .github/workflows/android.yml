@@ -106,7 +106,7 @@ jobs:
         id: root-core
         with:
           path: app/src/main/jniLibs
-          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh') }}
+          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh', 'scripts/root-singbox/**') }}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.root-core.outputs.cache-hit != 'true'
         with:
@@ -196,7 +196,7 @@ jobs:
         with:
           fail-on-cache-miss: true
           path: app/src/main/jniLibs
-          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh') }}
+          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh', 'scripts/root-singbox/**') }}
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86 / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
@@ -341,7 +341,7 @@ jobs:
         with:
           fail-on-cache-miss: true
           path: app/src/main/jniLibs
-          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh') }}
+          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh', 'scripts/root-singbox/**') }}
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86 / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
@@ -418,6 +418,21 @@ jobs:
             bash scripts/validate-kernel-configs.sh --dir core-config/build/native-parser-configs \
               --require-all --require-pinned-versions --report native-config-parser-results.txt
 
+      - name: Parse root TPROXY configuration with the pinned native parser
+        run: |
+          test -s core-config/build/root-tproxy-configs/uid-rules.json
+          "$RUNNER_TEMP/config-parsers/sing-box" check -c core-config/build/root-tproxy-configs/uid-rules.json
+          echo ROOT_CONFIG_PARSER_CONFIRMED > root-config-parser-results.txt
+
+      - name: Upload root configuration evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: root-tproxy-evidence-${{ github.sha }}
+          path: |
+            root-config-parser-results.txt
+            core-config/build/root-tproxy-configs/
+          if-no-files-found: error
+
       - name: Upload native parser evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -431,7 +446,7 @@ jobs:
       - name: Build APKs (signed release when signing secrets exist; tags require signing)
         id: build
         # fix/* push 只跑到上面的单测+lint，不打包、不签名、不上传（也不触发 release job）。
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/2.0.0-root-tproxy' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         env:
           YUYBOX_KEYSTORE_BASE64: ${{ secrets.YUYBOX_KEYSTORE_BASE64 }}
           YUYBOX_KEYSTORE_PASSWORD: ${{ secrets.YUYBOX_KEYSTORE_PASSWORD }}
@@ -472,7 +487,7 @@ jobs:
             --run-number "$GITHUB_RUN_NUMBER" --attempt "$GITHUB_RUN_ATTEMPT" --build-config "${CONFIGS[@]}"
 
       - name: Assert generated BuildConfig kernel versions
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/2.0.0-root-tproxy' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           mapfile -t CONFIGS < <(find app/build/generated/source/buildConfig -name BuildConfig.java | sort)
@@ -486,7 +501,7 @@ jobs:
           done
 
       - name: Verify ABI-split APKs (signatures, per-ABI kernel .so, sizes)
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/2.0.0-root-tproxy' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           bash scripts/verify-apk-abis.sh app/build/outputs/apk
@@ -495,6 +510,7 @@ jobs:
             --run-number "$GITHUB_RUN_NUMBER" --attempt "$GITHUB_RUN_ATTEMPT" \
             --aapt "$ANDROID_HOME/build-tools/37.0.0/aapt2" --apk "${APKS[@]}" \
             --output app/build/outputs/apk-versions.json
+          python3 scripts/verify-root-apks.py --revision "$GITHUB_SHA" --output app/build/outputs/root-executables.json "${APKS[@]}"
           test -s app/build/outputs/apk-sizes.txt
           cat app/build/outputs/apk-sizes.txt
 
@@ -554,7 +570,7 @@ jobs:
           overwrite: true
 
       - name: Upload APK artifacts
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/2.0.0-root-tproxy' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: yuybox-apks-${{ github.sha }}-${{ steps.build.outputs.build_type }}

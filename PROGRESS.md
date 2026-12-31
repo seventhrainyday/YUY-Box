@@ -2,7 +2,7 @@
 
 ## 2.0.0 root TPROXY 阶段一
 
-设计先行：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。默认关闭，独立于既有 VpnService。sing-box IPv4 TCP/UDP 为实现目标；Mihomo/Xray、IPv6 代理、FakeIP、root TUN/REDIRECT/eBPF 本阶段不支持并明确报错。设计已独立提交；现已加入固定错误码、权限/组合门禁抽象和 2.0.0 测试版标识。已加入 su 权限适配、幂等规则脚本、持久阻断与独立 CLI 的 CI 构建；已加入当前用户 UID 唯一反查、allowlist/denylist、PACKAGE/UID→可信 TPROXY 入站编译和取反规则测试；已加入独立前台控制面、串行状态机、存活/监听核对、持久残留保护和 VPN/守卫双向门禁；CI 验证进行中，未经真机验证；旧版测试数字不作为本阶段证据。
+设计：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。实现：独立 root 前台面板、su 权限适配、sing-box CLI、IPv4 TCP/UDP TPROXY、UID 名单/路由编译、持久阻断与残留清理、VPN/守卫双向门禁。默认关闭，既有 VpnService 继续默认运行。Mihomo/Xray、IPv6 代理、FakeIP、mixed/LAN 分享、endpoint、root TUN/REDIRECT/eBPF 明确拒绝；root 遥测/自动健康切换/现有 VPN 拨测暂不提供。组合及错误码见设计矩阵。[验证步骤与 ROOT_* 日志关键字](docs/2.0.0-root-tproxy-validation.md)；真机全部待验，CI 结果只以最终 HEAD 原始产物为准，旧测试数字不沿用。
 
 
 > 每次发版请同步更新本文件、`FEATURE_MATRIX.md` 与 `README.md`。

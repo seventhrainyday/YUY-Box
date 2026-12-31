@@ -72,6 +72,7 @@ internal class RootSessionController(private val effects: Effects, private val p
         try {
             effects.probe()
             current(token)
+            if (effects.residual()) effects.block()
             publish(RootStatus(if (effects.residual()) RootPhase.FAILED_BLOCKED else RootPhase.STOPPED, generation = token))
         } catch (failure: Exception) {
             if (sequence.get() == token) publish(RootStatus(

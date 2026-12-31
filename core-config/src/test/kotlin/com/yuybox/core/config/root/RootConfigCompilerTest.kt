@@ -16,6 +16,10 @@ class RootConfigCompilerTest {
             groups = emptyList(), rules = rules, selectedProfileId = "p", settings = settings)
         val plan = RootUidPlan.resolve(settings, rules, 10999, { 10123 }, { listOf("example.app") })
         val result = RootConfigCompiler.generate(request, plan) as ConfigResult.Success
+        if (System.getenv("YUYBOX_DUMP_KERNEL_CONFIGS") == "1") {
+            val dir = java.io.File("build/root-tproxy-configs").apply { mkdirs() }
+            java.io.File(dir, "uid-rules.json").writeText(result.json)
+        }
         val json = AppJson.parseToJsonElement(result.json).jsonObject
         val inbounds = json.getValue("inbounds").jsonArray
         assertEquals(3, inbounds.size)

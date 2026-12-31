@@ -1,0 +1,74 @@
+package com.yuybox.app.root
+
+import com.yuybox.core.config.root.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.*
+import org.junit.Test
+
+class RootSessionControllerTest {
+    private class Effects : RootSessionController.Effects {
+        val calls = mutableListOf<String>()
+        var owned = false
+        var failure: String? = null
+        var pause: CompletableDeferred<Unit>? = null
+        private fun effect(name: String) { calls += name; if (failure == name) throw RootFailure(RootError.ROOT_RULE_INSTALL_FAILED) }
+        override fun residual() = owned
+        override suspend fun probe() = effect("probe")
+        override suspend fun prepare(): String { effect("prepare"); return "RULE" }
+        override suspend fun claim() { effect("claim"); owned = true }
+        override suspend fun install() { effect("install"); pause?.await() }
+        override suspend fun launch() = effect("launch")
+        override suspend fun confirm() = effect("confirm")
+        override suspend fun release() = effect("release")
+        override suspend fun block() = effect("block")
+        override suspend fun stop() { effect("stop"); owned = false }
+    }
+    @Test fun noSuccessUntilListenAndRulesConfirmed() = runTest {
+        val effects = Effects(); val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add)
+        c.start(c.accept())
+        assertEquals(listOf("probe", "prepare", "claim", "install", "launch", "confirm", "release"), effects.calls)
+        assertEquals(RootPhase.RUNNING, states.last().phase)
+        c.stop(c.accept()); c.stop(c.accept())
+        assertEquals(RootPhase.STOPPED, states.last().phase)
+    }
+    @Test fun everyFailureAfterClaimKeepsBlockAndNeverStopsAutomatically() = runTest {
+        for (stage in listOf("install", "launch", "confirm", "release")) {
+            val effects = Effects().apply { failure = stage }; val states = mutableListOf<RootStatus>()
+            val c = RootSessionController(effects, states::add)
+            c.start(c.accept())
+            assertEquals(RootPhase.FAILED_BLOCKED, states.last().phase)
+            assertEquals("block", effects.calls.last()); assertFalse("stop" in effects.calls)
+            assertTrue(effects.owned); assertTrue(states.none { it.phase == RootPhase.RUNNING })
+        }
+    }
+    @Test fun rejectionBeforeOwnershipNeverPretendsNetworkIsBlocked() = runTest {
+        val effects = Effects().apply { failure = "probe" }; val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add); c.start(c.accept())
+        assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
+        assertFalse(states.last().blocksVpn); assertEquals(listOf("probe"), effects.calls)
+    }
+    @Test fun acceptedStopInvalidatesInFlightStartBeforeRelease() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val effects = Effects().apply { pause = gate }; val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add)
+        val first = c.accept()
+        val start = launch { c.start(first) }
+        testScheduler.runCurrent()
+        val stopToken = c.accept()
+        val stop = launch { c.stop(stopToken) }
+        gate.complete(Unit); start.join(); stop.join()
+        assertFalse("launch" in effects.calls); assertFalse("release" in effects.calls)
+        assertTrue("block" in effects.calls); assertEquals(RootPhase.STOPPED, states.last().phase)
+        c.fault(first, RootError.ROOT_PROCESS_DIED)
+        assertEquals(RootPhase.STOPPED, states.last().phase)
+    }
+    @Test fun failedCleanupDoesNotPublishStopped() = runTest {
+        val effects = Effects().apply { owned = true; failure = "stop" }; val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add); c.stop(c.accept())
+        assertEquals(RootError.ROOT_CLEANUP_FAILED, states.last().error)
+        assertEquals(RootPhase.FAILED_BLOCKED, states.last().phase)
+    }
+}

@@ -21,6 +21,8 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     private val directory = RootRuntime.directory(app)
     private var plan: RootUidPlan? = null
     private var config: String? = null
+    private var networkIdentity: String? = null
+    private var eventOffset = 0
     override fun residual() = RootRuntime.hasResidual(app)
 
     private fun write(name: String, value: String) {
@@ -70,6 +72,7 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
             ?: throw RootFailure(RootError.ROOT_CONFIG_INVALID)
         val core = File(app.applicationInfo.nativeLibraryDir, "libyuyroot.so")
         if (!core.isFile || !core.canExecute()) throw RootFailure(RootError.ROOT_CORE_UNAVAILABLE)
+        networkIdentity = networkKey()
         config = result.json
         plan = next
         return settings.routeMode.name
@@ -79,7 +82,10 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         write("claimed", "root-tproxy-v1\n")
         if (File(directory, "owned").exists()) command("block", "ROOT_BLOCKED", RootError.ROOT_RULE_INSTALL_FAILED)
         write("config.json", checkNotNull(config))
+        write("events", "")
+        eventOffset = 0
         writePlan(checkNotNull(plan))
+        heartbeat()
     }
     private fun writePlan(plan: RootUidPlan) {
         val ownerStart = File("/proc/self/stat").readText().substringAfterLast(") ").split(' ')[19]
@@ -118,7 +124,15 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         plan = null; config = null
         File(directory, "config.json").delete()
     }
+    private fun networkKey(): String {
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        val network = cm.activeNetwork ?: return "none"
+        val properties = cm.getLinkProperties(network)
+        return network.toString() + ":" + properties?.interfaceName
+    }
+    private fun heartbeat() { write("heartbeat", (android.os.SystemClock.elapsedRealtime() / 1000).toString()) }
     suspend fun health(): RootError? {
+        if (networkKey() != networkIdentity) return RootError.ROOT_NETWORK_CHANGED
         if (vpnPresent()) return RootError.ROOT_NETWORK_CHANGED
         if (File(directory, "fault").exists()) return RootError.ROOT_PROCESS_DIED
         if (!commandOrNull("verify", "ROOT_LISTENERS_CONFIRMED")) return RootError.ROOT_NETWORK_CHANGED
@@ -126,6 +140,14 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         if (plan?.packageUids?.any { (pkg, uid) ->
             runCatching { pm.getPackageUid(pkg, 0) }.getOrNull() != uid || pm.getPackagesForUid(uid)?.singleOrNull() != pkg
         } == true) return RootError.ROOT_PACKAGE_CHANGED
+        val events = File(directory, "events").takeIf { it.isFile && it.length() <= 66048 }?.readText().orEmpty()
+        if (eventOffset > events.length) eventOffset = 0
+        val pattern = Regex("ROOT_ROUTE inbound=root-(default|uid-[0-9]+) network=(tcp|udp) rule=-?[0-9]+ outbound=[A-Za-z0-9_-]{1,96}")
+        events.substring(eventOffset).lineSequence().filter { pattern.matches(it) }.forEach {
+            com.yuybox.app.logging.PersistentLog.append("INFO", "[ROOT] " + it)
+        }
+        eventOffset = events.lastIndexOf('\n').let { if (it < 0) 0 else it + 1 }
+        heartbeat()
         return null
     }
     private fun invocation(action: String): String = "/system/bin/sh " + RootQuote.word(File(directory, "control.sh").absolutePath) +
