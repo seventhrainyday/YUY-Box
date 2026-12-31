@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
@@ -30,6 +31,8 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.lifecycle.ViewModelProvider
@@ -37,6 +40,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import com.yuybox.app.BuildConfig
 import com.yuybox.app.data.LatencyRecord
 import com.yuybox.app.system.GeoDataFailure
 import com.yuybox.app.system.GeoDataIssue
@@ -105,6 +109,11 @@ class ScreenPreviewTest {
         fun capture(name: String, screen: AppScreen) {
             checkNavigation(screen)
             if (screen == AppScreen.DASHBOARD) {
+                val layouts = mutableListOf<TextLayoutResult>()
+                compose.onNodeWithTag("dashboard-version").assertIsDisplayed()
+                    .assertTextEquals("v${BuildConfig.VERSION_NAME}")
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { action -> assertTrue(action(layouts)) }
+                assertTrue("Build identifier was clipped on $name", layouts.isNotEmpty() && layouts.none { it.hasVisualOverflow })
                 val power = compose.onNodeWithTag("dashboard-power").assertIsDisplayed().fetchSemanticsNode()
                 val nav = requireNotNull(capsuleBounds)
                 // boundsInRoot alone is clipped by the list, masking a truncated bottom ring.

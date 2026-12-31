@@ -72,6 +72,30 @@ class UpdateCheckerTest {
     }
 
     @Test
+    fun maintenanceBuildIdentifiersNeverOfferEqualOrOlderStableVersions() {
+        for (current in listOf("1.0.18+34fe10b.b489.1", "1.0.18+34fe10b.b490.2-debug", "1.0.18+34fe10b.local-debug")) {
+            assertFalse(UpdateChecker.isStrictlyNewer("v1.0.17", current))
+            assertFalse(UpdateChecker.isStrictlyNewer("v1.0.18", current))
+            assertFalse(UpdateChecker.isStrictlyNewer("v1.0.18+abcdef0.b999.9", current))
+            assertTrue(UpdateChecker.isStrictlyNewer("v1.0.19", current))
+            assertFalse(UpdateChecker.isStrictlyNewer("v1.0.19-rc.1", current))
+        }
+    }
+
+    @Test
+    fun releaseResultsPreserveCompleteCurrentBuildIdentifier() {
+        for (current in listOf("1.0.18+34fe10b.b489.1", "1.0.18+34fe10b.b490.2-debug", "1.0.18+34fe10b.local-debug")) {
+            val same = UpdateChecker.parseReleases("[${release("v1.0.18")}]", current)
+            assertEquals(current, same.currentVersion)
+            assertFalse(same.newer)
+            val newer = UpdateChecker.parseReleases("[${release("v1.0.19")}]", current)
+            assertEquals(current, newer.currentVersion)
+            assertEquals("1.0.19", newer.latestVersion)
+            assertTrue(newer.newer)
+        }
+    }
+
+    @Test
     fun parsesLatestStableReleaseAndAssets() {
         val body = """
             [

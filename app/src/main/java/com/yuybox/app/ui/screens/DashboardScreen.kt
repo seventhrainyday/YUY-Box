@@ -329,6 +329,7 @@ private fun connectionTitle(status: ConnectionStatus): String = when(status) {
 }
 
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 private fun DashboardHeader(viewModel: MainViewModel) {
     val scheme=MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
@@ -338,10 +339,16 @@ private fun DashboardHeader(viewModel: MainViewModel) {
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text("YUY-Box", fontSize=22.sp,fontWeight=FontWeight.Bold, style=TextStyle(brush=Brush.linearGradient(listOf(scheme.onSurface,scheme.primary,scheme.tertiary))))
-            Row(verticalAlignment=Alignment.CenterVertically) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(tr("轻量·高速·稳定", "Light · Fast · Stable"),fontSize=11.sp,color=scheme.onSurfaceVariant)
-                Spacer(Modifier.width(5.dp))
-                PillText("v"+com.yuybox.app.BuildConfig.VERSION_NAME)
+                Surface(shape = MaterialTheme.shapes.extraSmall, color = scheme.secondaryContainer) {
+                    Text(
+                        "v" + com.yuybox.app.BuildConfig.VERSION_NAME,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp).testTag("dashboard-version"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSecondaryContainer,
+                    )
+                }
             }
         }
         GlassCapsule { IconButton(onClick={viewModel.selectScreen(AppScreen.SETTINGS)}) { Icon(YuyIcons.Settings,tr("设置","Settings")) } }

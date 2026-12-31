@@ -1,6 +1,6 @@
 package com.yuybox.core.model
 
-/** 从 tag 的 versionName（去掉前缀 v）派生 versionCode：major*10000 + minor*100 + patch。 */
+/** Legacy code for historical versions; new APKs use the shared CI build sequence in app/build.gradle.kts. */
 object Versioning {
     fun versionCodeFor(versionName: String): Int {
         val cleaned = versionName.trim().removePrefix("v").substringBefore('-').substringBefore('+')

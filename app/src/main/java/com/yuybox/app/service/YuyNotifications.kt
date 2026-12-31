@@ -11,6 +11,7 @@ import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import com.yuybox.app.BuildConfig
 import com.yuybox.app.MainActivity
 import com.yuybox.app.R
 import com.yuybox.core.config.LogRedactor
@@ -87,6 +88,7 @@ object YuyNotifications {
         kind: PublicAlert,
         isChinese: Boolean = Locale.getDefault().language.startsWith("zh"),
     ): NotificationCompat.Builder = builder
+        .setSubText("v${BuildConfig.VERSION_NAME}")
         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
         .setPublicVersion(
             NotificationCompat.Builder(context, channel)
@@ -531,6 +533,7 @@ object YuyNotifications {
             .setSmallIcon(R.drawable.ic_stat_yuy)
             .setContentTitle(content.displayTitle)
             .setContentText(content.contentText)
+            .setSubText("v${BuildConfig.VERSION_NAME}")
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(collapsedViews)
             .setCustomBigContentView(expandedViews)

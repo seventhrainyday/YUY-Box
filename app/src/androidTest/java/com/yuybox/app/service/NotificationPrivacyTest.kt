@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.yuybox.app.BuildConfig
 import com.yuybox.app.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -29,14 +30,27 @@ class NotificationPrivacyTest {
                 val notification = YuyNotifications.protectAlert(builder, context, channel, kind, isChinese).build()
                 assertEquals(Notification.VISIBILITY_PRIVATE, notification.visibility)
                 assertEquals("Private fixture node", notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+                assertEquals("v${BuildConfig.VERSION_NAME}", notification.extras.getCharSequence(Notification.EXTRA_SUB_TEXT).toString())
                 val public = requireNotNull(notification.publicVersion)
                 assertEquals(Notification.VISIBILITY_PUBLIC, public.visibility)
                 assertEquals("YUY-Box", public.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
                 assertEquals(if (isChinese) kind.zh else kind.en, public.extras.getCharSequence(Notification.EXTRA_TEXT).toString())
                 assertNull(public.extras.getCharSequence(Notification.EXTRA_BIG_TEXT))
+                assertNull(public.extras.getCharSequence(Notification.EXTRA_SUB_TEXT))
                 assertTrue(public.actions.isNullOrEmpty())
                 assertNull(public.contentIntent)
             }
         }
+    }
+
+    @Test
+    fun statusNotificationShowsCompleteVersionWithoutChangingPublicContent() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val notification = YuyNotifications.buildStatusNotification(context)
+        assertEquals("v${BuildConfig.VERSION_NAME}", notification.extras.getCharSequence(Notification.EXTRA_SUB_TEXT).toString())
+        val public = requireNotNull(notification.publicVersion)
+        assertEquals(YuyNotifications.PUBLIC_TITLE, public.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertNull(public.extras.getCharSequence(Notification.EXTRA_SUB_TEXT))
+        assertTrue(public.actions.isNullOrEmpty())
     }
 }

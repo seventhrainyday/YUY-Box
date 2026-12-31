@@ -9,16 +9,31 @@ plugins {
 }
 
 val releaseKeystore = System.getenv("YUYBOX_KEYSTORE")?.let { File(it) }?.takeIf { it.isFile }
-// CI 不从 tag 注入版本，以便独立对照源码版本与发布标签。
+// The source base version stays independent of the tag; CI checks both after packaging.
 val injectedVersionName = System.getenv("YUYBOX_VERSION_NAME")?.trim()?.removePrefix("v")?.takeIf { it.isNotBlank() }
-// versionCode 由版本号派生：major*10000 + minor*100 + patch（1.0.2 -> 10002），保证 tag 发版单调递增。
-fun deriveVersionCode(name: String): Int {
-    val parts = name.removePrefix("v").substringBefore('-').substringBefore('+').split('.')
-        .mapNotNull { it.trim().toIntOrNull() }
-    if (parts.isEmpty()) return 1
-    return parts.getOrElse(0) { 0 } * 10_000 + parts.getOrElse(1) { 0 } * 100 + parts.getOrElse(2) { 0 }
+val baseVersionName = injectedVersionName ?: "1.0.18"
+require(Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)").matches(baseVersionName)) {
+    "YUYBOX_VERSION_NAME must be a clean MAJOR.MINOR.PATCH base version"
 }
-val effectiveVersionName = injectedVersionName ?: "1.0.18"
+val buildNumberText = System.getenv("YUYBOX_BUILD_NUMBER") ?: System.getenv("GITHUB_RUN_NUMBER")
+val buildNumber = buildNumberText?.let {
+    requireNotNull(it.toLongOrNull()?.takeIf { number -> number > 0 }) { "Invalid build number" }
+}
+val buildAttemptText = System.getenv("YUYBOX_BUILD_ATTEMPT") ?: System.getenv("GITHUB_RUN_ATTEMPT") ?: "1"
+val buildAttempt = requireNotNull(buildAttemptText.toIntOrNull()?.takeIf { it in 1..99 }) {
+    "Build attempt must be in 1..99"
+}
+require(System.getenv("GITHUB_ACTIONS") != "true" || buildNumber != null) { "CI requires a build number" }
+// Workflow-wide sequence, shared by test and stable APKs: a later tag must not reset the code.
+// Local debug builds use code 1; distributing a signed APK requires the shared sequence.
+val effectiveVersionCode = buildNumber?.let {
+    require(it <= (2_100_000_000L - 100_000L - buildAttempt) / 100L) { "Android versionCode exhausted" }
+    (100_000L + it * 100L + buildAttempt).toInt()
+} ?: 1
+val buildChannel = System.getenv("YUYBOX_BUILD_CHANNEL") ?: if (
+    System.getenv("GITHUB_REF")?.startsWith("refs/tags/v") == true
+) "stable" else "test"
+require(buildChannel in setOf("test", "stable")) { "Build channel must be test or stable" }
 // Make successive maintenance APKs distinguishable, including local modified builds.
 val sourceRevision = providers.exec {
     workingDir(rootDir)
@@ -32,6 +47,10 @@ val sourceDirty = sourceRevision == "unknown" || providers.exec {
     commandLine("git", "status", "--porcelain", "--untracked-files=no")
     isIgnoreExitValue = true
 }.standardOutput.asText.get().isNotBlank()
+val buildMarker = buildNumber?.let { "b$it.$buildAttempt" } ?: "local"
+val effectiveVersionName = if (buildChannel == "stable") baseVersionName else {
+    "$baseVersionName+${sourceRevision.take(7)}.$buildMarker${if (sourceDirty) ".dirty" else ""}"
+}
 val generateBuildIdentity by tasks.registering(WriteProperties::class) {
     destinationFile.set(layout.buildDirectory.file("generated/buildIdentity/assets/yuybox-build.properties"))
     property("revision", sourceRevision)
@@ -39,6 +58,16 @@ val generateBuildIdentity by tasks.registering(WriteProperties::class) {
     property("version", effectiveVersionName)
 }
 tasks.named("preBuild") { dependsOn(generateBuildIdentity) }
+val requireBuildNumber by tasks.registering {
+    doLast {
+        check(buildNumber != null) { "Signed release packaging requires YUYBOX_BUILD_NUMBER (shared CI sequence)" }
+    }
+}
+tasks.configureEach {
+    if (name in setOf("packageRelease", "assembleRelease", "packageReleaseBundle", "signReleaseBundle", "bundleRelease")) {
+        dependsOn(requireBuildNumber)
+    }
+}
 val releaseSigningReady = releaseKeystore != null && listOf(
     "YUYBOX_KEYSTORE_PASSWORD", "YUYBOX_KEY_ALIAS", "YUYBOX_KEY_PASSWORD",
 ).all { !System.getenv(it).isNullOrBlank() }
@@ -77,7 +106,7 @@ android {
         applicationId = "com.yuybox.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = deriveVersionCode(effectiveVersionName)
+        versionCode = effectiveVersionCode
         versionName = effectiveVersionName
         vectorDrawables.useSupportLibrary = true
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

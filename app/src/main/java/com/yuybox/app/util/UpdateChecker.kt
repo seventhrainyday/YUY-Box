@@ -336,8 +336,9 @@ object UpdateChecker {
         parseVersion(raw)?.takeIf { it.prerelease.isEmpty() }
 
     /**
-     * 当前应用版本可带构建变体后缀 `-debug`（BuildConfig debug 的 versionNameSuffix），
-     * 它不代表预发布；其余 `-rc.1` 等仍按 semver 预发布规则比较。
+     * 测试包的 `+<SHA>.b<run>.<attempt>` 构建标识只用于显示和归因，不参与更新优先级；
+     * 同核心版本的正式包不误报更新，只有更高核心版本才提示。
+     * `-debug` 也只是构建变体后缀（可接在 metadata 后），其余 `-rc.1` 仍按预发布比较。
      */
     private fun parseAppVersion(raw: String): Version? {
         val trimmed = raw.trim()

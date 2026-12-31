@@ -4,7 +4,7 @@ import com.yuybox.core.model.Versioning
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/** 第 3 项：versionCode 由 tag 版本号派生（major*10000 + minor*100 + patch）。 */
+/** Historical APK codes remain readable; current CI package versions are checked against actual manifests. */
 class VersioningTest {
     @Test
     fun derivesVersionCodeFromVersionName() {
