@@ -113,6 +113,7 @@ import com.yuybox.app.ui.screens.ConnectionsScreen
 import com.yuybox.app.ui.screens.DashboardScreen
 import com.yuybox.app.ui.screens.DnsScreen
 import com.yuybox.app.ui.screens.LogsScreen
+import com.yuybox.app.ui.screens.NodePageState
 import com.yuybox.app.ui.screens.ProfilesScreen
 import com.yuybox.app.ui.screens.RoutingScreen
 import com.yuybox.app.ui.screens.SettingsBackButton
@@ -120,6 +121,7 @@ import com.yuybox.app.ui.screens.SettingsEntry
 import com.yuybox.app.ui.screens.SettingsScreen
 import com.yuybox.app.ui.screens.SubscriptionsScreen
 import com.yuybox.app.ui.screens.linksTo
+import com.yuybox.app.ui.screens.rememberNodePageState
 import com.yuybox.app.ui.state.AppScreen
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
@@ -201,14 +203,19 @@ fun YuyBoxAppUi(viewModel: MainViewModel) {
             ui.settingsUnreadable -> SettingsRecoveryScreen(ui, viewModel)
             !ui.settingsLoaded -> LoadingSplash()
             ui.locked -> LockScreen(ui, viewModel)
-            else -> SettingsRecoveryBanner(ui, onAcknowledgeMixed = {
-                viewModel.updateSettings { it.copy(localMixedMigrationNotice = false) }
-            }) {
-                MainScaffold(
-                    ui, viewModel, appearance,
-                    onChoosePhoto = { wallpaperPicker.launch("image/*") },
-                    onClearPhoto = { appearanceScope.launch { appearance.resetPhoto() } },
-                )
+            else -> {
+                // A subscription alert can move the scaffold into or out of the banner container.
+                val nodePage = rememberNodePageState(ui.profiles)
+                SettingsRecoveryBanner(ui, onAcknowledgeMixed = {
+                    viewModel.updateSettings { it.copy(localMixedMigrationNotice = false) }
+                }) {
+                    MainScaffold(
+                        ui, viewModel, appearance,
+                        onChoosePhoto = { wallpaperPicker.launch("image/*") },
+                        onClearPhoto = { appearanceScope.launch { appearance.resetPhoto() } },
+                        nodePage = nodePage,
+                    )
+                }
             }
         }
         if (ui.settingsUnreadable) return@YuyBoxTheme
@@ -503,6 +510,7 @@ internal fun MainScaffold(
     appearance: AppearanceState,
     onChoosePhoto: () -> Unit,
     onClearPhoto: () -> Unit,
+    nodePage: NodePageState,
 ) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -537,9 +545,13 @@ internal fun MainScaffold(
     }
     val inSettingsChild = linkedScreen || (ui.selectedScreen == AppScreen.SETTINGS && editor != null)
     val returnFromSettings = { openSettings(editor.takeIf { linkedScreen }) }
-    BackHandler(enabled = (inSettingsChild || appearance.preview != null) && !drawerState.isOpen) {
-        // From Logs or About, return to the editor with its preview intact, just like the toolbar.
-        if (appearance.preview != null && !linkedScreen) appearance.cancelPreview() else returnFromSettings()
+    val nodeDetail = !linkedScreen && ui.selectedScreen != AppScreen.PROFILES && ui.selectedScreen.navigationTab == AppScreen.PROFILES
+    BackHandler(enabled = (nodeDetail || inSettingsChild || appearance.preview != null) && !drawerState.isOpen) {
+        when {
+            nodeDetail -> viewModel.selectScreen(AppScreen.PROFILES)
+            appearance.preview != null && !linkedScreen -> appearance.cancelPreview()
+            else -> returnFromSettings()
+        }
     }
     AppearanceBackdrop(appearance) { hasPhoto ->
         ModalNavigationDrawer(
@@ -689,7 +701,7 @@ internal fun MainScaffold(
                 Box(Modifier.fillMaxSize().padding(padding)) {
                     when (ui.selectedScreen) {
                         AppScreen.DASHBOARD -> DashboardScreen(ui, viewModel, Modifier.fillMaxSize())
-                        AppScreen.PROFILES -> ProfilesScreen(ui, viewModel, Modifier.fillMaxSize())
+                        AppScreen.PROFILES -> ProfilesScreen(ui, viewModel, nodePage, Modifier.fillMaxSize())
                         AppScreen.CHAIN -> ChainBuilderScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.ROUTING -> RoutingScreen(
                             ui, viewModel, Modifier.fillMaxSize(),

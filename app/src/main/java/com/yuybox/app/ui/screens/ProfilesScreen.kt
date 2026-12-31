@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -128,17 +127,17 @@ internal fun sensitiveProfileClip(link: String): android.content.ClipData =
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifier) {
+internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePageState, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val linkUnavailableMsg = tr("该节点无法生成分享链接", "This profile cannot be exported as a link")
     val linkCopiedMsg = tr("链接已复制到剪贴板（含凭据，请勿公开分享）", "Link copied (contains credentials)")
     val clipboardEmptyMsg = tr("剪贴板为空", "Clipboard is empty")
     val scanPromptMsg = tr("请对准二维码", "Align the QR code")
-    var query by remember { mutableStateOf("") }
-    var filterGroup by remember { mutableStateOf<NodeGroup?>(null) }
-    var sortMode by remember { mutableStateOf(ProfileSort.MANUAL) }
-    var selectionMode by remember { mutableStateOf(false) }
-    var selection by remember { mutableStateOf(setOf<String>()) }
+    val query = page.query
+    val filterGroup = page.group
+    val sortMode = page.sort
+    val selectionMode = page.selection != null
+    val selection = page.selection.orEmpty()
     var importSheet by remember { mutableStateOf(false) }
     var editorOpen by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<ProxyProfile?>(null) }
@@ -148,7 +147,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     var deleteConfirm by remember { mutableStateOf<Set<String>?>(null) }
     var manageMenu by remember { mutableStateOf(false) }
     var addSubOpen by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
+    val listState = page.list
 
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.takeIf { it.isNotBlank() }?.let { viewModel.importText(it) }
@@ -171,30 +170,22 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
         uri?.let { viewModel.importFromUri(it) }
     }
 
-    LaunchedEffect(ui.profiles) {
-        val ids = ui.profiles.map { it.id }.toSet()
-        if (selection.any { it !in ids }) selection = selection.intersect(ids)
-        if (selectionMode && ids.isEmpty()) selectionMode = false
-    }
-
-    LaunchedEffect(ui.groups, filterGroup) {
+    val filterGroups = remember(ui.groups, ui.profiles) { nodeFilterGroups(ui.groups, ui.profiles) }
+    LaunchedEffect(filterGroups, filterGroup) {
         val id = filterGroup?.id
-        if (id != null && ui.groups.none { it.id == id }) filterGroup = null
+        if (id != null && filterGroups.none { it.id == id }) page.filterBy(null)
     }
     val filter = NodeFilter(ui.profiles, query.trim(), filterGroup)
     val byLatency = sortMode == ProfileSort.LATENCY
-    val manualRows = remember(ui.profiles) { NodeMatches(ui.profiles, "") }
-    val matches by produceState(
+    val manual = filter.query.isEmpty() && sortMode == ProfileSort.MANUAL
+    val manualRows = remember(ui.profiles, manual) { if (manual) NodeMatches(ui.profiles, "") else null }
+    val matches = produceState(
         initialValue = manualRows,
         ui.profiles, filter.query, sortMode,
         ui.latencies.takeIf { byLatency }, ui.outboundDelays.takeIf { byLatency }, ui.profileTags.takeIf { byLatency },
     ) {
-        if (filter.query.isEmpty() && sortMode == ProfileSort.MANUAL) {
-            value = manualRows
-            return@produceState
-        }
-        if (filter.query.isNotEmpty()) delay(220)
-        value = withContext(Dispatchers.Default) {
+        if (filter.query.isNotEmpty() && value != null) delay(220)
+        value = manualRows ?: withContext(Dispatchers.Default) {
             NodeMatches(ui.profiles, filter.query) { base ->
                 when (sortMode) {
                     ProfileSort.MANUAL -> base
@@ -206,9 +197,14 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 }
             }
         }
+        page.onRowsReady(filter.query, sortMode)
+    }.value
+    // Never attach the saved scroll anchor to an unfiltered, differently ordered list on return.
+    if (matches == null) {
+        androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+        return
     }
     val result = remember(matches, filterGroup) { matches.rows(filterGroup) }
-    LaunchedEffect(result.filter.group, result.filter.query, sortMode) { listState.scrollToItem(0) }
     val filtered = result.rows
 
     // 拖拽排序：只允许手动顺序模式；把手动顺序里的可见拖拽合并回全量顺序，
@@ -223,10 +219,6 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
     }
     LaunchedEffect(filtered.map { it.id }) {
         reorderState.cancel()
-    }
-
-    fun toggleSelection(id: String) {
-        selection = if (id in selection) selection - id else selection + id
     }
 
     val density = LocalGlass.current.nodeDensity
@@ -258,7 +250,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                             text = { Text(tr("多选", "Multi-select")) },
                             onClick = {
                                 manageMenu = false
-                                selectionMode = true
+                                if (!selectionMode) page.selection = emptySet()
                             },
                         )
                         DropdownMenuItem(
@@ -288,8 +280,8 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 GlassCapsule(Modifier.weight(1f)) {
                     androidx.compose.foundation.text.BasicTextField(
-                        value = query, onValueChange = { query = it },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp), singleLine = true,
+                        value = query, onValueChange = { page.query = it },
+                        modifier = Modifier.fillMaxWidth().testTag("node-search").padding(horizontal = 14.dp, vertical = 9.dp), singleLine = true,
                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
                         cursorBrush = Brush.verticalGradient(listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary)),
                         decorationBox = { inner ->
@@ -299,7 +291,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                                     if (query.isEmpty()) Text(tr("搜索节点、国家或协议", "Search nodes, country or protocol"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     inner()
                                 }
-                                if (query.isNotEmpty()) Icon(YuyIcons.Close, contentDescription = tr("清空搜索", "Clear search"), modifier = Modifier.size(20.dp).clickable { query = "" })
+                                if (query.isNotEmpty()) Icon(YuyIcons.Close, contentDescription = tr("清空搜索", "Clear search"), modifier = Modifier.size(20.dp).clickable { page.query = "" })
                             }
                         },
                     )
@@ -317,8 +309,8 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 }
             }
             NodeGroupBar(
-                groups = ui.groups, matches = matches, selected = filterGroup, onSelect = { filterGroup = it },
-                sort = sortMode, onSort = { sortMode = it },
+                groups = filterGroups, matches = matches, selected = filterGroup, onSelect = page::filterBy,
+                sort = sortMode, onSort = { page.sort = it },
             )
             if (selectionMode) {
                 val selected = remember(result, filter, eligible, selection) { result.batchProfiles(filter, eligible, selection) }
@@ -344,7 +336,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val allVisibleSelected = filtered.isNotEmpty() && filtered.all { it.id in selection }
-                        OutlinedButton(onClick = { selection = if (allVisibleSelected) emptySet() else filtered.map { it.id }.toSet() },
+                        OutlinedButton(onClick = { page.selection = if (allVisibleSelected) emptySet() else filtered.map { it.id }.toSet() },
                             enabled = result.filter == filter && filtered.isNotEmpty()) {
                             Text(if (allVisibleSelected) tr("取消全选", "Clear") else tr("全选", "Select all"))
                         }
@@ -360,10 +352,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                         OutlinedButton(onClick = { deleteConfirm = selection }, enabled = selection.isNotEmpty()) {
                             Text(tr("删除", "Delete"))
                         }
-                        OutlinedButton(onClick = {
-                            selectionMode = false
-                            selection = emptySet()
-                        }) {
+                        OutlinedButton(onClick = { page.selection = null }) {
                             Text(tr("完成", "Done"))
                         }
                     }
@@ -394,12 +383,9 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                                     selectionMode = selectionMode,
                                     dragHighlighted = false,
                                     onClick = {
-                                        if (selectionMode) toggleSelection(profile.id) else viewModel.selectProfile(profile.id)
+                                        if (selectionMode) page.toggle(profile.id) else viewModel.selectProfile(profile.id)
                                     },
-                                    onLongClick = {
-                                        selectionMode = true
-                                        toggleSelection(profile.id)
-                                    },
+                                    onLongClick = { page.toggle(profile.id) },
                                     onEdit = {
                                         editingProfile = profile
                                         editorOpen = true
@@ -454,12 +440,9 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                                     selectionMode = selectionMode,
                                     dragHighlighted = isTarget || isDragging,
                                     onClick = {
-                                        if (selectionMode) toggleSelection(profile.id) else viewModel.selectProfile(profile.id)
+                                        if (selectionMode) page.toggle(profile.id) else viewModel.selectProfile(profile.id)
                                     },
-                                    onLongClick = {
-                                        selectionMode = true
-                                        toggleSelection(profile.id)
-                                    },
+                                    onLongClick = { page.toggle(profile.id) },
                                     onEdit = {
                                         editingProfile = profile
                                         editorOpen = true
@@ -581,8 +564,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
             onApply = { find, replace, prefix, suffix ->
                 viewModel.renameProfiles(selection, find, replace, prefix, suffix)
                 batchRenameOpen = false
-                selectionMode = false
-                selection = emptySet()
+                page.selection = null
             },
         )
     }
@@ -603,8 +585,7 @@ fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = M
                 TextButton(onClick = {
                     deleteConfirm = null
                     viewModel.deleteProfiles(ids)
-                    selection = selection - ids
-                    selectionMode = false
+                    page.selection = null
                 }) { Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton(onClick = { deleteConfirm = null }) { Text(tr("取消", "Cancel")) } },

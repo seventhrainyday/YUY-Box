@@ -117,7 +117,7 @@ class ScreenPreviewTest {
             compose.setContent {
                 back = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
                 YuyBoxTheme(snapshot.value.settings,appearance.palette,appearance.opacity) {
-                    MainScaffold(snapshot.value,model,appearance,{}, {})
+                    MainScaffold(snapshot.value, model, appearance, {}, {}, rememberNodePageState(snapshot.value.profiles))
                 }
             }
             compose.runOnIdle { appearance.selectPalette(AppearancePalette.LIQUID_GLASS) }

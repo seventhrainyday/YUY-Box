@@ -9,9 +9,11 @@ import com.yuybox.app.ui.state.TcpSession
 import com.yuybox.app.ui.state.TcpTestRuns
 import com.yuybox.app.ui.state.batchTestProfiles
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.core.model.Subscription
@@ -63,6 +65,26 @@ class NodeBatchTest {
         assertEquals(2, matches.count(work))
         assertEquals(0, matches.count(NodeGroup("empty")))
         assertEquals(0, NodeMatches(emptyList(), "").count(null))
+    }
+
+    @Test fun filterBarUsesAssignedUrlTestMembersAndSkipsRoutingOnlyChains() {
+        val chain = ProxyGroup("chain", "Chain", GroupType.CHAIN, members = listOf(manual.id, remote.id))
+        val auto = ProxyGroup("work", "Auto", GroupType.URL_TEST)
+        val emptyAuto = auto.copy(id = "empty", members = listOf(manual.id))
+        val folder = ProxyGroup("folder", "Folder")
+        val selector = ProxyGroup("selector", "Selector", GroupType.SELECTOR)
+        val groups = listOf(chain, folder, auto, emptyAuto, selector)
+        assertEquals(listOf(folder, auto, selector), nodeFilterGroups(groups, nodes))
+        assertEquals(listOf(folder, selector), nodeFilterGroups(groups, listOf(manual)))
+
+        val matches = NodeMatches(nodes, "")
+        assertEquals(1, matches.count(work))
+        assertEquals(listOf(remote), matches.rows(work).rows)
+        assertEquals(listOf(manual), matches.rows(UNGROUPED).rows)
+        val search = NodeMatches(nodes, "manual")
+        assertEquals(0, search.count(work))
+        val rows = search.rows(work)
+        assertTrue(rows.batchProfiles(rows.filter, both).isEmpty())
     }
 
     @Test fun pendingDebouncedSearchAndRepositoryChangesCannotProbeOldRows() {

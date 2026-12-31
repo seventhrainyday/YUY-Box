@@ -2,7 +2,9 @@ package com.yuybox.app.ui.screens
 
 import com.yuybox.app.data.ProfileOrder
 import com.yuybox.core.model.FieldKeys
+import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import java.util.Locale
 
@@ -46,6 +48,19 @@ internal fun matchesNodeSearch(profile: ProxyProfile, query: String): Boolean {
 /** A null selection means all nodes. A selected null group ID means only ungrouped nodes. */
 internal data class NodeGroup(val id: String?)
 internal val UNGROUPED = NodeGroup(null)
+
+/** Chain hops are routing references. URL test groups own nodes through groupId like selectors.
+ * Determine membership before search, so a query with zero hits keeps its active filter. */
+internal fun nodeFilterGroups(groups: List<ProxyGroup>, profiles: List<ProxyProfile>): List<ProxyGroup> {
+    val assigned = profiles.mapNotNullTo(hashSetOf()) { it.groupId }
+    return groups.filter { group ->
+        when (group.type) {
+            GroupType.CHAIN -> false
+            GroupType.URL_TEST -> group.id in assigned
+            GroupType.FOLDER, GroupType.SELECTOR -> true
+        }
+    }
+}
 
 /** Keep the asynchronously filtered list paired with the query and source rows that produced it. */
 internal data class NodeFilter(val profiles: List<ProxyProfile>, val query: String, val group: NodeGroup?)
