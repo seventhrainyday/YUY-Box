@@ -337,15 +337,71 @@ class MihomoGeneratorHardBugTest {
     }
 
     @Test
-    fun duplicateSanitizedTagIsRejected() {
+    fun duplicateSanitizedTagIsRejectedWhenBothProfilesAreRequired() {
         val a = node("ab")
         val b = node("a-b")
-        val result = EngineConfigs.generate(
-            EngineFixtures.request(profiles = listOf(a, b), selected = a.id, settings = EngineFixtures.baseSettings()),
-            KernelEngine.MIHOMO,
-        )
-        assertTrue("tag 碰撞必须失败：$result", result is EngineConfigResult.Failure)
-        assertTrue((result as EngineConfigResult.Failure).errors.any { it.code == "DUPLICATE_TAG" })
+        val rule = EngineFixtures.rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.profile(b.id))
+        val chain = ProxyGroup("chain", "Chain", GroupType.CHAIN, members = listOf(a.id, b.id))
+        val req = request(profiles = listOf(a, b))
+        for (required in listOf(
+            req.copy(rules = listOf(rule)),
+            req.copy(selectedProfileId = chain.id, groups = listOf(chain)),
+            req.copy(profiles = listOf(a, b.copy(id = a.id))),
+        )) {
+            assertTrue(failure(required).errors.any { it.code.endsWith("DUPLICATE_TAG") })
+        }
+    }
+
+    @Test
+    fun dormantTagCollisionRemovesDependentGlobalChoicesWithoutRedirectingDialers() {
+        val live = node("front").copy(server = "live.example.com")
+        val shadow = node("fr-ont").copy(server = "shadow.example.com")
+        val mid = node("middle").copy(detourProfileId = shadow.id)
+        val exit = node("exit").copy(detourProfileId = mid.id)
+        val profiles = listOf(shadow, live, mid, exit)
+        for (ordered in listOf(profiles, profiles.reversed())) {
+            val req = EngineFixtures.request(ordered, selected = live.id, settings = EngineFixtures.baseSettings(RouteMode.GLOBAL))
+            val result = success(req)
+            assertEquals(mapOf(live.id to "p_front"), result.profileTags)
+            assertTrue(live.server in result.content)
+            assertFalse(shadow.server in result.content || "p_middle" in result.content || "p_exit" in result.content)
+            assertFalse("dialer-proxy:" in result.content)
+            assertEquals(1, result.content.lineSequence().count { it.trim() == "- name: \"p_front\"" })
+            for ((index, profile) in ordered.withIndex()) if (profile != live) {
+                assertTrue(result.warnings.any { it.code == "PROFILE_SKIPPED" && it.path == "profiles[$index]" })
+            }
+
+            val group = ProxyGroup("pool", "Pool", GroupType.URL_TEST)
+            val grouped = ordered.map { if (it == exit) it.copy(groupId = group.id) else it }
+            val viaPool = success(req.copy(profiles = grouped, selectedProfileId = group.id, groups = listOf(group)))
+            assertEquals(setOf(exit.id, mid.id, shadow.id), viaPool.profileTags.keys)
+            assertTrue(shadow.server in viaPool.content && live.server !in viaPool.content)
+            assertTrue("dialer-proxy: \"p_front\"" in viaPool.content && "dialer-proxy: \"p_middle\"" in viaPool.content)
+        }
+    }
+
+    @Test
+    fun brokenLanResolverSkipsOnlyOptionalMembersAndRechecksAfterTagPruning() {
+        val pool = ProxyGroup("pool", "Pool", GroupType.SELECTOR)
+        val live = node("front").copy(groupId = pool.id, server = "198.51.100.5")
+        val lan = node("other").copy(groupId = pool.id, server = "other.lan")
+        val req = EngineFixtures.request(listOf(lan, live), listOf(pool), selected = pool.id)
+        val noDns = req.copy(platform = req.platform.copy(lanDnsServers = emptyList()))
+        val result = success(noDns)
+        assertEquals(setOf(live.id), result.profileTags.keys)
+        assertTrue(result.warnings.any { it.code == "PROFILE_SKIPPED" && it.path == "profiles[0]" })
+        assertFalse(lan.server in result.content)
+        assertTrue(failure(noDns.copy(selectedProfileId = lan.id)).errors.any { it.code == "DNS_LAN_UNAVAILABLE" })
+        assertTrue(failure(noDns.copy(profiles = listOf(lan))).errors.any { it.code == "EMPTY_GROUP" })
+
+        val remote = req.settings.copy(dns = req.settings.dns.copy(resolveProxyDomainsVia = DnsTarget.REMOTE))
+        val domain = node("domain").copy(groupId = pool.id, server = "proxy.example.com")
+        val afterCollision = success(req.copy(
+            profiles = listOf(lan.copy(id = "fr-ont", groupId = null), domain, live), settings = remote,
+        ))
+        assertEquals(setOf(live.id), afterCollision.profileTags.keys)
+        assertTrue(afterCollision.warnings.none { it.code == "DNS_LAN_BOOTSTRAP_FORCED_PRIVATE" })
+        assertFalse(domain.server in afterCollision.content || lan.server in afterCollision.content)
     }
 
     @Test

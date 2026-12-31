@@ -71,6 +71,8 @@ private class Generator(private val request: ConfigRequest) {
     private val usedRuleSets = LinkedHashMap<String, RuleSetFile>()
 
     private val profileIndexById = HashMap<String, Int>()
+    private val profilesById = profiles.associateBy { it.id }
+    private val duplicateProfileIds = HashSet<String>()
     private val groupIndexById = HashMap<String, Int>()
     private val chainRefs = ChainReferences(groups, groupIndexById, profileIndexById)
     private val firstGroupIdByName = HashMap<String, Int>()
@@ -185,10 +187,11 @@ private class Generator(private val request: ConfigRequest) {
         }
         // 分组参数、空组检查和链展开都只对当前会话的可达依赖报错。
         referencedGroupIds += chainRefs.collectHops(referencedGroupIds) { hardReferencedIds += it }
+        hardReferencedIds.includeDetours(profilesById)
         validateGroups(referencedGroupIds)
         validateAllProfiles(hardReferencedIds)
-        resolveDetours(hardReferencedIds)
-        buildGeneratedProfiles(hardReferencedIds)
+        val candidates = resolveDetours(hardReferencedIds)
+        buildGeneratedProfiles(candidates, hardReferencedIds, referencedGroupIds)
         resolveFinalTag()
         buildGroups(referencedGroupIds)
         if (selectedGroupId != null) {
@@ -288,15 +291,10 @@ private class Generator(private val request: ConfigRequest) {
 
     private fun indexEntities() {
         for ((index, profile) in profiles.withIndex()) {
-            if (profile.id.isBlank()) {
-                addError("MISSING_FIELD", profilePath(index) + ".id", "节点缺少 id", "重新创建或导入该节点")
-            } else if (profileIndexById.containsKey(profile.id)) {
-                addError(
-                    "DUPLICATE_TAG",
-                    profilePath(index) + ".id",
-                    "节点 id 重复，无法生成唯一出站标签（节点「${safeName(profile)}」）",
-                    "删除或重新导入重复的节点",
-                )
+            if (profile.id.isBlank()) continue
+            if (profileIndexById.containsKey(profile.id)) {
+                // 保留索引用于识别显式引用，校验时剔除所有同 id 的节点，禁止按列表顺序挑选。
+                duplicateProfileIds += profile.id
             } else {
                 profileIndexById[profile.id] = index
             }
@@ -479,6 +477,19 @@ private class Generator(private val request: ConfigRequest) {
             out += ConfigMessage(code, "$path.$field", message, hint)
         }
         val type = profile.type.lowercase()
+        if (profile.id.isBlank()) {
+            err("MISSING_FIELD", "id", "节点缺少 id", "重新创建或导入该节点")
+            return out
+        }
+        if (profile.id in duplicateProfileIds) {
+            err("DUPLICATE_TAG", "id", "节点 id 重复，无法确定出站", "删除或重新导入重复的节点")
+            return out
+        }
+        val engineOverride = profile.engineOverride
+        if (engineOverride != null && engineOverride != KernelEngine.SING_BOX) {
+            err("ENGINE_MISMATCH", "engineOverride", "节点使用 ${engineOverride.wire} 内核，不能写入 sing-box 配置", "改用 sing-box 或跟随全局默认内核")
+            return out
+        }
         // 解析/导入阶段标记为不支持的特性（XHTTP、kcp、未知传输等）必须在这里拦截，
         // 不能把 unsupportedReason 当装饰字段直接生成配置。
         val unsupported = profile.unsupportedReason
@@ -496,6 +507,13 @@ private class Generator(private val request: ConfigRequest) {
         }
         if (profile.server.isBlank()) err("MISSING_FIELD", "server", "缺少服务器地址", "填写域名或 IP")
         else if (!isValidHostName(profile.server)) err("INVALID_FIELD", "server", "服务器地址格式非法", "填写域名或 IP")
+        else if (!isDirectMode && settings.dns.resolveProxyDomainsVia == DnsTarget.REMOTE && !isIpLiteral(profile.server)) {
+            err(
+                "DNS_BOOTSTRAP_INVALID", "server",
+                "resolveProxyDomainsVia=REMOTE 时节点服务器必须是 IP 字面量：域名节点需先解析才能连代理，经代理的远程 DNS 会形成解析环",
+                "把节点服务器改为 IP，或把 resolveProxyDomainsVia 改回直连",
+            )
+        }
         if (DnsServerRules.isLanDomain(profile.server) &&
             DnsServerRules.lanServers(request.platform, ipv6Enabled).isEmpty()) {
             err("DNS_LAN_UNAVAILABLE", "server", "节点使用局域网域名，但底层网络没有可用的私网 DNS；已拒绝向公网 DNS 查询", "连接提供私网 DNS 的局域网，或把节点服务器改为 IP")
@@ -1016,16 +1034,17 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     // ------------------------------------------------------------------ 链式代理
-    private fun resolveDetours(hardReferencedIds: Set<String>) {
-        val candidates = profiles.filter { it.enabled && it.id !in failedProfiles }.associateBy { it.id }
-        for ((id, code) in invalidDetours(candidates, candidates.keys)) {
-            val profile = candidates.getValue(id)
+    private fun resolveDetours(hardReferencedIds: Set<String>): Set<String> {
+        val candidates = profiles.mapNotNullTo(LinkedHashSet()) { if (it.enabled && it.id !in failedProfiles) it.id else null }
+        val invalid = invalidDetours(profilesById, candidates)
+        for ((id, code) in invalid) {
+            val profile = profilesById.getValue(id)
             val target = profile.detourId()
             val reason = when {
                 target == null -> "链式代理配置无效"
                 target == id -> "链式代理指向了自身"
                 target !in candidates -> "链式代理指向的节点不存在、已禁用或自身配置无效"
-                else -> "链式代理目标「${safeName(candidates[target]?.name ?: target)}」不可用（成环或传递失效）"
+                else -> "链式代理目标「${safeName(profilesById.getValue(target))}」不可用（成环或传递失效）"
             }
             val failure = ConfigMessage(
                 code,
@@ -1045,18 +1064,28 @@ private class Generator(private val request: ConfigRequest) {
                 )
             }
         }
+        candidates.removeAll(invalid.keys)
+        return candidates
     }
 
-    private fun buildGeneratedProfiles(hardReferencedIds: Set<String>) {
+    private fun buildGeneratedProfiles(
+        candidates: Set<String>,
+        hardReferencedIds: Set<String>,
+        referencedGroupIds: Set<String>,
+    ) {
         if (isDirectMode) return
         val failuresBeforeTags = failedProfiles.size
-        val seenTags = HashMap<String, String>()
+        // 按节点选中时其所属选择/测速组也是默认出站。先给活动路径保留标签，再按原顺序输出。
+        val activePools = groups.filter { group ->
+            (group.type == GroupType.SELECTOR || group.type == GroupType.URL_TEST) &&
+                group.id !in invalidGroupIds && (group.id in referencedGroupIds || group.id == selected?.groupId)
+        }.mapTo(HashSet()) { it.id }
+        val conflicts = conflictingProfileIds(profilesById, candidates, hardReferencedIds, activePools, ::profileTag)
         for ((index, profile) in profiles.withIndex()) {
-            if (!profile.enabled || failedProfiles.containsKey(profile.id)) continue
+            if (profile.id !in candidates) continue
             val tag = profileTag(profile.id)
             val hard = profile.id in hardReferencedIds
-            val existing = seenTags.put(tag, profile.id)
-            if (existing != null) {
+            if (profile.id in conflicts) {
                 if (hard) {
                     addError(
                         "DUPLICATE_TAG",
@@ -2056,16 +2085,6 @@ private class Generator(private val request: ConfigRequest) {
                     "resolveProxyDomainsVia=REMOTE 时远程 DNS 服务器必须是 IP 字面量（域名会经 default_domain_resolver 指向自身形成解析环）",
                     "把远程 DNS 改为 IP（如 1.1.1.1），或把 resolveProxyDomainsVia 改回直连",
                 )
-            }
-            for ((index, profile) in profiles.withIndex()) {
-                if (!profile.enabled) continue
-                if (profile.server.isNotBlank() && !isIpLiteral(profile.server)) {
-                    addError(
-                        "DNS_BOOTSTRAP_INVALID", "profiles[$index].server",
-                        "resolveProxyDomainsVia=REMOTE 时节点服务器必须是 IP 字面量：域名节点需先解析才能连代理，经代理的远程 DNS 会形成解析环",
-                        "把节点服务器改为 IP，或把 resolveProxyDomainsVia 改回直连",
-                    )
-                }
             }
         } else if (dns.direct.host.isNotBlank() && !isIpLiteral(dns.direct.host)) {
             addError(

@@ -13,6 +13,59 @@ internal fun MutableSet<String>.includeDetours(profilesById: Map<String, ProxyPr
     }
 }
 
+/**
+ * 在字段和前跳检查后分配标签。先保留显式引用及其前跳，再处理活动组，最后才是休眠节点。
+ * 只返回标签冲突本身，调用方按引用强度报告，并用 [invalidDetours] 剔除失去前跳的节点。
+ */
+internal fun conflictingProfileIds(
+    profilesById: Map<String, ProxyProfile>,
+    candidates: Set<String>,
+    hardProfileIds: Set<String>,
+    referencedGroupIds: Set<String>,
+    tagFor: (String) -> String,
+): Set<String> {
+    val claimed = HashSet<String>()
+    val conflicts = LinkedHashSet<String>()
+    val reserved = HashSet<String>()
+    for (id in candidates) {
+        if (id !in hardProfileIds) continue
+        if (claimed.add(tagFor(id))) reserved += id else conflicts += id
+    }
+
+    // 整条路径可用时才占用标签。否则失效候选的前跳可能挡住下一个健康成员。
+    val path = LinkedHashMap<String, String>()
+    val blocked = HashSet<String>()
+    fun reserve(id: String) {
+        if (id in reserved || id in blocked || id in conflicts) return
+        path.clear()
+        var cursor: String? = id
+        while (cursor != null && cursor !in reserved) {
+            if (cursor !in candidates || cursor in blocked || cursor in conflicts) {
+                blocked += path.values
+                return
+            }
+            val tag = tagFor(cursor)
+            if (tag in claimed) {
+                conflicts += cursor
+                blocked += path.values
+                return
+            }
+            // 同一路径上的两个节点不能共用标签。拒绝依赖者，前跳仍可供别的路径使用。
+            val dependent = path.putIfAbsent(tag, cursor)
+            if (dependent != null) {
+                conflicts += dependent
+                return
+            }
+            cursor = profilesById.getValue(cursor).detourId()
+        }
+        claimed += path.keys
+        reserved += path.values
+    }
+    for (id in candidates) if (profilesById.getValue(id).groupId in referencedGroupIds) reserve(id)
+    for (id in candidates) reserve(id)
+    return conflicts
+}
+
 /** 在内核特有的字段校验之后检查完整路径。每条路径只走一次，避免长链递归和反复全表扫描。 */
 internal fun invalidDetours(profilesById: Map<String, ProxyProfile>, candidates: Set<String>): Map<String, String> {
     val checked = HashSet<String>()

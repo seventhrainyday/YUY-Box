@@ -39,8 +39,8 @@ import kotlinx.serialization.json.putJsonObject
 /**
  * Xray-core v26.12.22 JSON 配置生成器。
  *
- * 生成前运行 [EngineCapabilities.validate]；矩阵 error 或本生成器的字段级错误一律返回 Failure，
- * 不静默丢弃节点/规则，不降级为直连。链式使用 `streamSettings.sockopt.dialerProxy`（v26.12.22
+ * 生成前运行 [EngineCapabilities.validate]。单个候选不可用时明确告警并剔除，硬引用失效或
+ * 生效组无可用成员时返回 Failure，禁止降级为直连。链式使用 `streamSettings.sockopt.dialerProxy`（v26.12.22
  * 已移除 outbound `proxySettings`），TUN 使用原生 `tun` inbound（Android 由 JNI 通过
  * `xray.tun.fd` 提供 VpnService fd）。
  */
@@ -253,18 +253,6 @@ object XrayConfigGenerator : EngineConfigGenerator {
         }
         hardProfileIds.includeDetours(profileById)
 
-        for (hard in hardProfileIds) {
-            val p = profileById[hard] ?: continue
-            if (effectiveEngine(p) != KernelEngine.XRAY) {
-                err(
-                    "ENGINE_MISMATCH",
-                    "profiles[${profileIndex[hard]}].engineOverride",
-                    "节点「${p.name}」使用 ${effectiveEngine(p).wire} 内核，不能写入 Xray 配置",
-                    "将该节点/链/规则的 engineOverride 改为 Xray 或跟随全局默认内核",
-                )
-            }
-        }
-
         // ------------------------------------------------------------ 逐节点字段/支持校验
         val invalidIds = LinkedHashSet<String>()
         fun addFieldProblem(profile: ProxyProfile, code: String, field: String, message: String, hint: String = "") {
@@ -277,18 +265,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
         for ((index, profile) in profiles.withIndex()) {
-            if (!profile.enabled || profile.id in skippedIds) continue
-            if (effectiveEngine(profile) != KernelEngine.XRAY) {
-                if (profile.id !in hardProfileIds && profile.groupId in referencedGroupIds) {
-                    warn("PROFILE_SKIPPED", "profiles[$index]", "节点「${profile.name}」使用 ${effectiveEngine(profile).wire} 内核，已从 Xray 分组中跳过")
-                }
-                continue
-            }
+            if (!usable(profile, index)) continue
             val type = profile.type.lowercase()
-            if (type !in SUPPORTED_TYPES) continue // 矩阵已报不支持；硬引用会是 error
-            if (profile.unsupportedReason != null && type !in setOf(Protocols.VLESS, Protocols.VMESS, Protocols.TROJAN, Protocols.SHADOWSOCKS, Protocols.SOCKS, Protocols.HTTP, Protocols.WIREGUARD, Protocols.HYSTERIA2)) {
-                continue
-            }
             if (profile.server.isBlank()) addFieldProblem(profile, "MISSING_FIELD", "server", "节点缺少服务器地址")
             if (DnsServerRules.isLanDomain(profile.server) && lanServers.isEmpty()) {
                 addFieldProblem(profile, "DNS_LAN_UNAVAILABLE", "server", "节点使用局域网域名，但底层网络没有可用的私网 DNS；已拒绝向公网 DNS 查询", "连接提供私网 DNS 的局域网，或把节点服务器改为 IP")
@@ -575,10 +553,13 @@ object XrayConfigGenerator : EngineConfigGenerator {
             wireGuardDetourError(profile)?.let { rejectDetour(profile, "UNSUPPORTED_FEATURE", it) }
         }
         // Xray 特有的出站拒绝传递到每个依赖者，不能留下悬空的 dialerProxy。
-        for ((id, code) in invalidDetours(profileById, validProfileIds)) {
-            val reason = if (code == "DETOUR_CYCLE") "链式代理形成环" else "链式代理目标不可用于 Xray（包含传递失效）"
-            rejectDetour(profileById.getValue(id), code, reason)
+        fun pruneInvalidDetours() {
+            for ((id, code) in invalidDetours(profileById, validProfileIds)) {
+                val reason = if (code == "DETOUR_CYCLE") "链式代理形成环" else "链式代理目标不可用于 Xray（包含传递失效）"
+                rejectDetour(profileById.getValue(id), code, reason)
+            }
         }
+        pruneInvalidDetours()
 
         // 组（SELECTOR / URL_TEST）→ 当前选中成员 / balancer
         fun groupMembers(group: ProxyGroup): List<ProxyProfile> =
@@ -593,7 +574,18 @@ object XrayConfigGenerator : EngineConfigGenerator {
         // Xray v26.12.22 的 HandlerSelector.Select 使用纯字符串前缀，不识别正则锚点。
         // 把 $ 写进实际 tag；ID 清洗禁止 $，所以任何其他出站都不会以这个 tag 为前缀。
         fun pTag(id: String): String = "p_" + safe(id) + if (profileById[id]?.groupId?.let { it in probedGroupIds } == true) "$" else ""
-        fun profileTagOrNull(id: String): String? = if (id in validProfileIds) pTag(id) else null
+        // 在生成选择器、测速列表和 DNS 规则前按最终 tag 排除冲突。保留硬引用，不让失效的前跳被同名节点替换。
+        val activePools = probedGroupIds.toMutableSet()
+        selectedGroup?.let { activePools += it.id }
+        val conflicts = conflictingProfileIds(profileById, validProfileIds, hardProfileIds, activePools, ::pTag)
+        for (id in conflicts) {
+            validProfileIds.remove(id)
+            val path = "profiles[${profileIndex.getValue(id)}]"
+            val reason = "节点「${profileById.getValue(id).name}」与另一节点规范化后 tag 相同"
+            if (id in hardProfileIds) err("DUPLICATE_TAG", path, reason, "重新导入或修改节点 id")
+            else warn("PROFILE_SKIPPED", path, "$reason，已跳过", "重新导入或修改节点 id")
+        }
+        if (conflicts.isNotEmpty()) pruneInvalidDetours()
         // 1.0.16 追加审计：仅被「当前内核不支持规则引用的 SELECTOR 组」的规则引用（且未被选为最终出站）的组，
         // 其组级错误（空组/参数）只是规则级 UNSUPPORTED_GROUP 的连带结果，不能再当阻断错误（会挡住降级弹窗）。
         fun ruleOnlyUnsupportedSelectorGroup(group: ProxyGroup): Boolean =
@@ -605,7 +597,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         for (group in groups.sortedBy { it.id != selectedGroup?.id }) {
             if (group.type == GroupType.FOLDER || group.type == GroupType.CHAIN) continue
             val members = groupMembers(group)
-            val tags = members.mapNotNull { profileTagOrNull(it.id) }.distinct()
+            val tags = members.map { pTag(it.id) }
             val referenced = group.id in referencedGroupIds
             val ruleOnlyUnsupported = ruleOnlyUnsupportedSelectorGroup(group)
             if (tags.isEmpty()) {
@@ -668,7 +660,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     selectedMemberId = selectedProfile?.takeIf { it.groupId == group.id }?.id,
                 )
                 val chosen = members.firstOrNull { it.id == defaultMemberId } ?: members.first()
-                groupTags[group.id] = chosen.let { profileTagOrNull(it.id) } ?: tags.first()
+                groupTags[group.id] = pTag(chosen.id)
                 if (referenced) {
                     warnings += ConfigMessage(
                         "ENGINE_PARTIAL_FEATURE",
@@ -679,17 +671,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
 
-        // 只检查实际写入的出站及其前跳，避免休眠节点的同名 tag 阻断连接。
+        // 最终保留的组成员及其前跳才会进入出站和节点域名解析规则。
         referencedOutboundIds.includeDetours(profileById)
-        val seenTag = HashMap<String, String>()
-        for ((index, profile) in profiles.withIndex()) {
-            if (profile.id !in validProfileIds || profile.id !in referencedOutboundIds) continue
-            val tag = pTag(profile.id)
-            val prev = seenTag.put(tag, profile.id)
-            if (prev != null) {
-                err("DUPLICATE_TAG", "profiles[$index]", "节点「${profile.name}」与另一节点规范化后 tag 相同", "重新导入或修改节点 id")
-            }
-        }
 
         // v26.12.22 的 DNS 模块只区分双栈和单栈。地址族偏好在实际拨号时执行，
         // 首选地址族无记录时仍可查询另一族；Force 阻止失败后改用系统解析器。
@@ -1180,6 +1163,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
         if (isRule) {
             val enabledRules = rules.withIndex().filter { it.value.enabled }
                 .sortedWith(compareBy({ it.value.sortOrder }, { it.index }))
+            // 字段和 tag 过滤可能改变 SELECTOR 的固定出口，按实际生成的成员重新判断应用规则。
+            warnings.removeAll { it.code == "APP_ROUTE_WIREGUARD_IP" }
+            val appWireGuard = AppRouteWireGuard(request, engine, profileTags::containsKey)
             val hasTunInbound = settings.serviceMode == ServiceMode.VPN
             val hasMixedInbound = settings.localMixedEnabled
             fun domainMatch(value: String, prefix: String): String {
@@ -1190,6 +1176,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
             for ((index, rule) in enabledRules) {
                 val path = "rules[$index]"
+                appWireGuard.warning(rule, path)?.let { warnings += it }
                 val values = RuleValues.split(rule.type, rule.value)
                 if (values.isEmpty()) {
                     err("ERROR_INVALID_RULE", "$path.value", "规则值为空", "填写域名、IP、端口等匹配值")

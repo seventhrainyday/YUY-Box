@@ -97,4 +97,86 @@ class XrayDetourReachabilityTest {
         val result = EngineConfigs.generate(active, KernelEngine.XRAY)
         assertTrue(result is EngineConfigResult.Failure && result.errors.any { it.code == "DUPLICATE_TAG" })
     }
+
+    @Test
+    fun selectedMemberOwnsItsTagRegardlessOfInputOrder() {
+        val chosen = good.copy(detourProfileId = null, server = "chosen.example.com")
+        val other = chosen.copy(id = "go-od", server = "other.example.com")
+        for (type in listOf(GroupType.SELECTOR, GroupType.URL_TEST)) {
+            val pool = ProxyGroup("pool", "pool", type, defaultMemberId = other.id)
+            for (profiles in listOf(listOf(chosen, other), listOf(other, chosen))) {
+                val req = EngineFixtures.request(profiles, listOf(pool), selected = chosen.id)
+                val result = EngineConfigs.generate(req, KernelEngine.XRAY)
+                assertTrue("$type: $result", result is EngineConfigResult.Success)
+                result as EngineConfigResult.Success
+                assertEquals(setOf(chosen.id), result.profileTags.keys)
+                assertTrue(result.warnings.any { it.code == "PROFILE_SKIPPED" && it.path == "profiles[${profiles.indexOf(other)}]" })
+                assertFalse(other.server in result.content)
+                val tag = result.profileTags.getValue(chosen.id)
+                if (type == GroupType.SELECTOR) {
+                    assertEquals(tag, result.finalTag)
+                } else {
+                    val json = Json.parseToJsonElement(result.content).jsonObject
+                    val balancer = json.getValue("routing").jsonObject.getValue("balancers").jsonArray.single().jsonObject
+                    assertEquals(result.finalTag, balancer.getValue("tag").jsonPrimitive.content)
+                    assertEquals(tag, balancer.getValue("fallbackTag").jsonPrimitive.content)
+                    assertEquals(tag, balancer.getValue("selector").jsonArray.single().jsonPrimitive.content)
+                    assertEquals(tag, json.getValue("observatory").jsonObject.getValue("subjectSelector").jsonArray.single().jsonPrimitive.content)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun memberWithConflictingDetourIsRemovedInsteadOfSharingAnotherNodesDialer() {
+        val duplicate = relay.copy(id = "re-lay", server = "other.example.com")
+        val mid = relay.copy(id = "mid", server = "mid.example.com", detourProfileId = duplicate.id)
+        val candidate = broken.copy(detourProfileId = mid.id)
+        val profiles = listOf(duplicate, mid, candidate, good, relay)
+        val pinned = rule.copy(outbound = OutboundRefs.profile(relay.id))
+        for (type in listOf(GroupType.SELECTOR, GroupType.URL_TEST)) {
+            val pool = ProxyGroup("pool", "pool", type, defaultMemberId = candidate.id)
+            val req = EngineFixtures.request(profiles, listOf(pool), listOf(pinned), pool.id)
+            val result = EngineConfigs.generate(req, KernelEngine.XRAY)
+            assertTrue("$type: $result", result is EngineConfigResult.Success)
+            result as EngineConfigResult.Success
+            assertEquals(setOf(good.id, relay.id), result.profileTags.keys)
+            for (index in 0..2) {
+                assertTrue(result.warnings.any { it.code == "PROFILE_SKIPPED" && it.path == "profiles[$index]" })
+                assertFalse(profiles[index].server in result.content)
+            }
+            val selected = EngineConfigs.generate(req.copy(selectedProfileId = candidate.id), KernelEngine.XRAY)
+            assertTrue(selected is EngineConfigResult.Failure && selected.errors.any { it.code == "DUPLICATE_TAG" })
+            val empty = EngineConfigs.generate(req.copy(profiles = profiles - good), KernelEngine.XRAY)
+            assertTrue(empty is EngineConfigResult.Failure && empty.errors.any { it.code == "EMPTY_GROUP" })
+        }
+    }
+
+    @Test
+    fun explicitMemberCannotBeReplacedByThePoolWhenItsIdOrTypeIsInvalid() {
+        val pool = ProxyGroup("pool", "pool", GroupType.URL_TEST)
+        val reserved = good.copy(id = "builtin", type = Protocols.DIRECT, detourProfileId = null)
+        val req = EngineFixtures.request(listOf(reserved, good, relay), listOf(pool), selected = pool.id)
+        val result = EngineConfigs.generate(req, KernelEngine.XRAY)
+        assertTrue(result is EngineConfigResult.Success && result.warnings.any { it.code == "PROFILE_SKIPPED" && it.path == "profiles[0]" })
+        assertTrue(EngineConfigs.generate(req.copy(selectedProfileId = reserved.id), KernelEngine.XRAY) is EngineConfigResult.Failure)
+        val repeated = req.copy(profiles = listOf(good, relay, relay.copy(server = "other.example.com")), selectedProfileId = good.id)
+        val failure = EngineConfigs.generate(repeated, KernelEngine.XRAY)
+        assertTrue(failure is EngineConfigResult.Failure && failure.errors.any { it.code.endsWith("DUPLICATE_TAG") })
+    }
+
+    @Test
+    fun wireGuardDisclosureFollowsTheSelectorAfterFieldValidation() {
+        val preferred = good.copy(detourProfileId = null)
+        val tunnel = wg.copy(groupId = "pool", detourProfileId = null)
+        for ((invalid, valid) in listOf(preferred to tunnel, tunnel to preferred)) {
+            val pool = ProxyGroup("pool", "pool", GroupType.SELECTOR, defaultMemberId = invalid.id)
+            val req = EngineFixtures.request(listOf(invalid.copy(port = 0), valid), listOf(pool), listOf(rule), pool.id)
+            val result = EngineConfigs.generate(req, KernelEngine.XRAY)
+            assertTrue("$result", result is EngineConfigResult.Success)
+            result as EngineConfigResult.Success
+            assertEquals(result.profileTags.getValue(valid.id), result.finalTag)
+            assertEquals(if (valid == tunnel) 1 else 0, result.warnings.count { it.code == "APP_ROUTE_WIREGUARD_IP" })
+        }
+    }
 }

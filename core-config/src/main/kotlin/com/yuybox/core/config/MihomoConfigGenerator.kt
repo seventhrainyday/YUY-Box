@@ -28,7 +28,7 @@ import java.util.Base64
 /**
  * Mihomo v1.19.36 YAML 配置生成器（Clash Meta 配置格式）。
  *
- * 生成前运行 [EngineCapabilities.validate]；矩阵 error 或本生成器字段级错误一律 Failure，
+ * 生成前运行 [EngineCapabilities.validate]。可选节点失效时告警并剔除，必需节点或整组不可用时拒绝生成，
  * 不静默丢弃节点/规则。遥测通过运行时注入的 127.0.0.1 随机端口 + 随机 secret 的 Clash API，
  * 生成配置不包含 external-controller / secret。
  */
@@ -202,30 +202,27 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         hardProfileIds.includeDetours(profileById)
 
         // 字段级兜底（矩阵未覆盖的组合在这里显式报错/跳过）
-        val invalidIds = LinkedHashSet<String>()
-        fun fieldProblem(p: ProxyProfile, code: String, field: String, message: String, hint: String = "") {
-            val idx = profileIndex[p.id] ?: return
-            val path = "profiles[$idx].fields.$field"
-            invalidIds += p.id
-            if (p.id in hardProfileIds) err(code, path, message, hint)
-            else {
-                warn("PROFILE_SKIPPED", "profiles[$idx]", "节点「${p.name}」已跳过：$message", hint)
-            }
+        val validIds = profileById.values.asSequence().filter { p ->
+            !isDirect && p.enabled && p.id !in skippedIds && effectiveEngine(p) == KernelEngine.MIHOMO &&
+                p.type.lowercase() in SUPPORTED
+        }.mapTo(LinkedHashSet()) { it.id }
+        fun profileProblem(p: ProxyProfile, code: String, suffix: String, message: String, hint: String = "") {
+            validIds.remove(p.id)
+            val path = "profiles[${profileIndex.getValue(p.id)}]"
+            if (p.id in hardProfileIds) err(code, path + suffix, message, hint)
+            else warn("PROFILE_SKIPPED", path, "节点「${p.name}」已跳过：$message", hint)
         }
+        fun fieldProblem(p: ProxyProfile, code: String, field: String, message: String, hint: String = "") =
+            profileProblem(p, code, ".fields.$field", message, hint)
         for ((index, p) in profiles.withIndex()) {
-            if (!p.enabled || p.id in skippedIds) continue
-            if (effectiveEngine(p) != KernelEngine.MIHOMO) {
-                val message = "节点「${p.name}」使用 ${effectiveEngine(p).wire} 内核，不能写入 Mihomo 配置"
-                if (p.id in hardProfileIds) {
-                    err("ENGINE_MISMATCH", "profiles[$index].engineOverride", message, "把 engineOverride 改为 Mihomo 或跟随全局默认内核")
-                } else if (p.groupId in referencedGroupIds) {
-                    warn("PROFILE_SKIPPED", "profiles[$index]", "$message，已跳过")
-                }
-                continue
-            }
+            if (!p.enabled || p.id in skippedIds || effectiveEngine(p) != engine) continue
             val type = p.type.lowercase()
             if (type !in SUPPORTED) continue
+            if (pTag(p.id) in RESERVED_PROXY_NAMES) profileProblem(p, "DUPLICATE_TAG", "", "节点标签与内置名称冲突", "重新创建或修改节点 id")
             if (p.server.isBlank()) fieldProblem(p, "MISSING_FIELD", "server", "节点缺少服务器地址")
+            if (lanServers.isEmpty() && DnsServerRules.isLanDomain(p.server)) {
+                profileProblem(p, "DNS_LAN_UNAVAILABLE", ".server", "节点使用局域网域名，但底层网络没有可用的私网 DNS，已拒绝向公网 DNS 查询", "连接提供私网 DNS 的局域网，或把节点服务器改为 IP")
+            }
             if (p.port !in 1..65535) fieldProblem(p, "INVALID_FIELD", "port", "端口必须在 1..65535")
             fun need(key: String, label: String) {
                 if (p.field(key).isBlank()) fieldProblem(p, "MISSING_FIELD", key, "缺少$label")
@@ -393,17 +390,33 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             resolveChain(g)?.let { chainHops[g.id] = it; chainHopTags[g.id] = ChainTags.hopTags(g.id, it.size) }
         }
 
-        val validIds = profiles.asSequence().filter { p ->
-            !isDirect && p.enabled && p.id !in skippedIds && p.id !in invalidIds &&
-                effectiveEngine(p) == KernelEngine.MIHOMO && p.type.lowercase() in SUPPORTED
-        }.mapTo(LinkedHashSet()) { it.id }
-        for ((id, code) in invalidDetours(profileById, validIds)) {
-            validIds.remove(id)
-            val path = "profiles[${profileIndex.getValue(id)}]"
-            val reason = if (code == "DETOUR_CYCLE") "链式代理形成环" else "链式代理目标不可用于 Mihomo（包含传递失效）"
-            if (id in hardProfileIds) err(code, "$path.detourProfileId", reason, "修正或移除链式代理设置")
-            else warn("PROFILE_SKIPPED", path, "节点「${profileById.getValue(id).name}」已跳过：$reason")
+        fun pruneInvalidDetours() {
+            for ((id, code) in invalidDetours(profileById, validIds)) {
+                val reason = if (code == "DETOUR_CYCLE") "链式代理形成环" else "链式代理目标不可用于 Mihomo（包含传递失效）"
+                profileProblem(profileById.getValue(id), code, ".detourProfileId", reason, "修正或移除链式代理设置")
+            }
         }
+        fun hasLanProxy() = validIds.any { DnsServerRules.isLanDomain(profileById.getValue(it).server) }
+        fun pruneInvalidPaths() {
+            pruneInvalidDetours()
+            // 仅保留下来的局域网节点才强制全局私网引导。其余情况下 REMOTE 不能经代理解析节点自身。
+            if (settings.dns.resolveProxyDomainsVia != DnsTarget.REMOTE || hasLanProxy()) return
+            val domains = validIds.filterNot { isIp(profileById.getValue(it).server) }
+            for (id in domains) {
+                profileProblem(profileById.getValue(id), "DNS_BOOTSTRAP_INVALID", ".server", "经代理解析节点域名时节点服务器必须为 IP，避免连接代理前先依赖代理 DNS")
+            }
+            if (domains.isNotEmpty()) pruneInvalidDetours()
+        }
+        pruneInvalidPaths()
+        val activePools = groups.filter {
+            it.id in referencedGroupIds && (it.type == GroupType.SELECTOR || it.type == GroupType.URL_TEST)
+        }.mapTo(HashSet()) { it.id }
+        val conflicts = conflictingProfileIds(profileById, validIds, hardProfileIds, activePools, ::pTag)
+        for (id in conflicts) {
+            profileProblem(profileById.getValue(id), "DUPLICATE_TAG", "", "节点 id 规范化后的出站标签与其他节点冲突", "重新创建或修改节点 id")
+        }
+        // 冲突剔除的前跳不能被同标签的另一节点代替，也不能继续影响 DNS 引导方式。
+        if (conflicts.isNotEmpty()) pruneInvalidPaths()
 
         // 构建 proxies
         val proxies = ArrayList<Map<String, Any?>>()
@@ -493,8 +506,6 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         }
 
         fun addProxy(p: ProxyProfile, tag: String, dialerProxy: String?): Map<String, Any?>? {
-            // Keep collecting validation errors without serializing a failed profile, including chain hops.
-            if (p.id in invalidIds) return null
             val type = p.type.lowercase()
             val server = p.server.trim().removePrefix("[").removeSuffix("]")
             val port = p.port
@@ -672,18 +683,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             return m
         }
 
-        val seenProxyTags = HashMap<String, String>()
-        for ((i, p) in profiles.withIndex()) {
-            if (p.id !in validIds) continue
+        for (id in validIds) {
+            val p = profileById.getValue(id)
             val tag = pTag(p.id)
-            if (tag in RESERVED_PROXY_NAMES || seenProxyTags.put(tag, p.id) != null) {
-                err(
-                    "DUPLICATE_TAG", "profiles[${profileIndex[p.id] ?: i}]",
-                    "节点「${p.name}」规范化后的出站 tag「$tag」与其它节点/内置名冲突",
-                    "重新创建或修改节点 id",
-                )
-                continue
-            }
             val dialer = p.detourId()?.let(::pTag)
             val proxy = addProxy(p, tag, dialer) ?: continue
             proxies += proxy
@@ -692,7 +694,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
 
         // 组
         fun groupMembers(g: ProxyGroup): List<ProxyProfile> =
-            profiles.filter { it.groupId == g.id && it.id in validIds }
+            profileById.values.filter { it.groupId == g.id && it.id in validIds }
                 .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
 
         for (g in groups) {
@@ -1219,27 +1221,12 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             )
         }
         // 解析代理服务器域名：resolveProxyDomainsVia=REMOTE 时使用远程 DNS 列表；不再只给警告。
-        val lanProxyProfiles = profiles.withIndex().filter { (_, profile) ->
-            profile.enabled && profile.id in proxyTags && DnsServerRules.isLanDomain(profile.server)
-        }
-        val proxyServerNameservers: List<String> = if (lanProxyProfiles.isNotEmpty()) {
-            if (lanServers.isEmpty()) {
-                for ((index, _) in lanProxyProfiles) {
-                    err("DNS_LAN_UNAVAILABLE", "profiles[$index].server", "节点使用局域网域名，但底层网络没有可用的私网 DNS；已拒绝向公网 DNS 查询", "连接提供私网 DNS 的局域网，或把节点服务器改为 IP")
-                }
-            } else {
-                // 保持旧配置的私网引导策略，避免仅按后缀匹配时向默认解析器泄露局域网节点名。
-                warn("DNS_LAN_BOOTSTRAP_FORCED_PRIVATE", "settings.dns.resolveProxyDomainsVia", "存在局域网域名节点：Mihomo 全部节点的引导解析强制使用底层私网 DNS，避免局域网名称发送到公网")
-            }
+        val proxyServerNameservers: List<String> = if (hasLanProxy()) {
+            warn("DNS_LAN_BOOTSTRAP_FORCED_PRIVATE", "settings.dns.resolveProxyDomainsVia", "存在局域网域名节点：Mihomo 全部节点的引导解析强制使用底层私网 DNS，避免局域网名称发送到公网")
             lanDnsList
         } else if (!isDirect && dns.resolveProxyDomainsVia == DnsTarget.REMOTE) {
             if (!isIp(DnsServerRules.normalizeHost(dns.remote.host))) {
                 err("DNS_BOOTSTRAP_INVALID", "settings.dns.remote.host", "经代理解析节点域名时远程 DNS 必须为 IP，避免 DNS 自身解析形成环")
-            }
-            for ((index, profile) in profiles.withIndex()) {
-                if (profile.enabled && profile.id in proxyTags && !isIp(profile.server)) {
-                    err("DNS_BOOTSTRAP_INVALID", "profiles[$index].server", "经代理解析节点域名时节点服务器必须为 IP，避免连接代理前先依赖代理 DNS")
-                }
             }
             if (remoteList.isEmpty()) {
                 err(

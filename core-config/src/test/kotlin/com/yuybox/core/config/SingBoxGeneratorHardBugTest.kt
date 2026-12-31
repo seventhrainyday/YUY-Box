@@ -3,6 +3,7 @@ package com.yuybox.core.config
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
@@ -418,13 +419,18 @@ class SingBoxGeneratorHardBugTest {
         assertFalse("p_exit" in inactive.json || "p_middle" in inactive.json)
 
         val active = request.copy(selectedProfileId = exit.id)
-        val failure = ConfigGenerator.generate(active) as ConfigResult.Failure
-        assertTrue(failure.errors.any { it.code == "MISSING_DETOUR" && it.path == "profiles[0].detourProfileId" })
-        val fixed = ConfigGenerator.generate(active.copy(profiles = active.profiles - good)) as ConfigResult.Success
-        val outbounds = Json.parseToJsonElement(fixed.json).jsonObject.getValue("outbounds").jsonArray
-            .map { it.jsonObject }.associateBy { it.getValue("tag").jsonPrimitive.content }
-        assertEquals("p_middle", outbounds.getValue("p_exit").getValue("detour").jsonPrimitive.content)
-        assertEquals("p_front", outbounds.getValue("p_middle").getValue("detour").jsonPrimitive.content)
+        val rule = EngineFixtures.rule("r", RuleType.DOMAIN, "example.com", OutboundRefs.profile(good.id))
+        for (ordered in listOf(active.profiles, active.profiles.reversed())) {
+            val selected = active.copy(profiles = ordered)
+            val fixed = success(selected)
+            assertEquals(setOf(exit.id, middle.id, shadowed.id), fixed.profileTags.keys)
+            val outbounds = outbounds(fixed)
+            assertEquals("p_middle", outbounds.getValue("p_exit").getValue("detour").jsonPrimitive.content)
+            assertEquals("p_front", outbounds.getValue("p_middle").getValue("detour").jsonPrimitive.content)
+
+            val errors = failure(selected.copy(rules = listOf(rule))).errors
+            assertTrue(errors.any { it.code == "DUPLICATE_TAG" })
+        }
     }
 
     @Test

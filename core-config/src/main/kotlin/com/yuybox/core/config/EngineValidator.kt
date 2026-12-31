@@ -45,6 +45,7 @@ internal class EngineValidator(
 
     private val messages = LinkedHashMap<String, ConfigMessage>()
     private val profileIndexById = HashMap<String, Int>()
+    private val duplicateProfileIds = HashSet<String>()
     private val groupIndexById = HashMap<String, Int>()
     private val chainRefs = ChainReferences(groups, groupIndexById, profileIndexById)
     private val profileIssueCache = HashMap<String, List<ConfigMessage>>()
@@ -148,7 +149,7 @@ internal class EngineValidator(
     private fun indexEntities() {
         for ((index, profile) in profiles.withIndex()) {
             val id = profile.id
-            if (id.isNotBlank() && !profileIndexById.containsKey(id)) profileIndexById[id] = index
+            if (id.isNotBlank() && profileIndexById.putIfAbsent(id, index) != null) duplicateProfileIds += id
         }
         for ((index, group) in groups.withIndex()) {
             val id = group.id
@@ -258,7 +259,25 @@ internal class EngineValidator(
             }
         }
 
-        val type = profile.type.trim().lowercase()
+        if (profile.id.isBlank()) {
+            error("MISSING_FIELD", "id", "节点缺少 id", "重新创建或导入该节点")
+            return out
+        }
+        if (profile.id in duplicateProfileIds) {
+            error("DUPLICATE_TAG", "id", "节点 id 重复，无法确定出站", "删除或重新导入重复的节点")
+            return out
+        }
+        val requiredEngine = profile.engineOverride
+        if (requiredEngine != null && requiredEngine != engine) {
+            error("ENGINE_MISMATCH", "engineOverride", "节点指定使用 ${requiredEngine.wire} 内核，无法用于 ${engine.wire}", "修改节点内核或跟随全局设置")
+            return out
+        }
+        // 矩阵也描述 direct、block、dns 等内置出站，它们不能充当组内代理节点。
+        val type = profile.type.lowercase()
+        if (!Protocols.isConnectable(type)) {
+            error("UNSUPPORTED_PROTOCOL", "type", "该类型不能用作代理节点", "请选择支持的节点协议")
+            return out
+        }
         if (type == Protocols.TSUBASA) {
             error("UNSUPPORTED_PROTOCOL", "type", "tsubasa endpoint 为预留扩展，${engine.wire} 未实现", "该节点会保留但无法用于连接")
             return out
