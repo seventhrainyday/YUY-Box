@@ -81,7 +81,7 @@ object ServiceEventMapper {
                 message = entry.message + if (verdict.suppressed > 0) " (suppressed=${verdict.suppressed})" else "",
             )
         }
-        val accepted = gate.filter(filtered)
+        val accepted = gate.filter(filtered, ServiceState.logLevelThreshold)
         if (accepted.isEmpty()) return
         // 按原始顺序成批追加；pinned 与普通行分段，pinned 段 force=true 以绕过日志级别阈值。
         var buffer = ArrayList<LogLine>()

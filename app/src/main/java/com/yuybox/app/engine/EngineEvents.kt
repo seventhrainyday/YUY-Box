@@ -200,13 +200,16 @@ class EngineLogSeqGate(
     private val replayDedup = LogReplayDeduplicator(replayDedupMaxEntries)
 
     @Synchronized
-    fun filter(entries: List<EngineLog>): List<EngineLog> {
+    fun filter(entries: List<EngineLog>, threshold: Int = EngineLogLevel.TRACE.ordinal): List<EngineLog> {
         val out = ArrayList<EngineLog>(entries.size)
         for (entry in entries) {
             if (entry.seq > 0L) {
                 if (entry.seq <= highWater) continue
                 highWater = entry.seq
             }
+            // Advance the sequence even for suppressed events, but skip replay parsing
+            // and avoid evicting visible lines from the deduplication cache.
+            if (!entry.pinned && entry.level.ordinal > threshold) continue
             if (!replayDedup.accept(entry.message)) continue
             out += entry
         }

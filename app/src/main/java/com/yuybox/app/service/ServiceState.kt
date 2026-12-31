@@ -235,7 +235,8 @@ object ServiceState {
     @Volatile
     private var maxLogLines: Int = MAX_LOG_LINES
     @Volatile
-    private var logLevelThreshold: Int = LEVEL_INFO
+    internal var logLevelThreshold: Int = LEVEL_INFO
+        private set
     /** 生命周期日志（pinned）数量上限，防止长期运行时只增不减。 */
     private val maxPinnedLines: Int = MAX_PINNED_LINES
 
@@ -267,6 +268,7 @@ object ServiceState {
     fun appendLogs(entries: List<LogLine>, force: Boolean = false) {
         if (entries.isEmpty()) return
         synchronized(logLock) {
+            var appended = false
             for (entry in entries) {
                 // sing-box 级别：0 panic .. 6 trace；阈值越小越严格。
                 // force=true 用于服务生命周期日志（start/reload/tun/重连）：不受内核日志级别过滤，
@@ -285,12 +287,15 @@ object ServiceState {
                         )
                         .let { if (force) it.copy(pinned = true) else it }
                     logBuffer.addLast(line)
-                    enforceBoundsLocked()
-                    // 实时落盘（每条 flush）；导出时可包含上一进程日志与进程边界。
+                    appended = true
+                    // 普通行由 PersistentLog 批量写入，崩溃日志立即刷新。
                     PersistentLog.append(line.levelName, line.message, line.time)
                 }
             }
-            logs.value = logBuffer.toList()
+            if (appended) {
+                enforceBoundsLocked()
+                logs.value = logBuffer.toList()
+            }
         }
     }
 

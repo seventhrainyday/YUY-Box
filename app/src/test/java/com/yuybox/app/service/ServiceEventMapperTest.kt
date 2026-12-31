@@ -56,6 +56,23 @@ class ServiceEventMapperTest {
 
     private fun apply(event: EngineEvent): Boolean = ServiceEventMapper.applyTelemetry(event, gate, tracker)
 
+    @Test fun defaultInfoSkipsDebugWithoutLosingPinnedEventsOrVisibleReplayKeys() {
+        val defaultLevel = AppSettings().logLevel
+        assertEquals(ServiceState.LEVEL_INFO, ServiceState.thresholdFor(defaultLevel))
+        ServiceState.applyLogLevel(defaultLevel, 100)
+        val small = EngineLogSeqGate(replayDedupMaxEntries = 1)
+        val first = EngineLog(EngineLogLevel.INFO, "[21 1ms] connection ready", 1)
+        val debug = EngineLog(EngineLogLevel.DEBUG, "[22 1ms] dns exchange", 2)
+        ServiceEventMapper.applyLogs(listOf(first, debug, first.copy(seq = 3), debug.copy(seq = 4)), small)
+        assertEquals(listOf(first.message), ServiceState.logs.value.map { it.message })
+        ServiceEventMapper.applyLogs(listOf(debug.copy(seq = 5, pinned = true)), small)
+        assertTrue(ServiceState.logs.value.last().pinned)
+        ServiceEventMapper.applyLogs(listOf(debug.copy(message = "filtered", seq = 6)), small)
+        ServiceState.configureLogs(100, ServiceState.LEVEL_DEBUG)
+        ServiceEventMapper.applyLogs(listOf(debug.copy(message = "stale", seq = 6), debug.copy(message = "new", seq = 7)), small)
+        assertEquals(listOf(first.message, debug.message, "new"), ServiceState.logs.value.map { it.message })
+    }
+
     @Test fun committedTargetsSurviveRecreationAndRejectLateOrReplayedSamplesOnReload() {
         val before = ProxyProfile("node", Protocols.VLESS, "local", "before.example", 443)
         val after = before.copy(server = "after.example", latencyGeneration = 42)
