@@ -46,7 +46,7 @@ class RouteProbeSourceTest {
         }
     }
 
-    @Test fun onlyAnAuthenticatedLoopbackListenerCanReachUserRulesAndOnlyForHttps() {
+    @Test fun authenticatedProbeListenerRestrictsUserRulesToTcp443AndMihomoRequiresConnect() {
         for (engine in KernelEngine.entries) for (mode in RouteMode.entries) for (shared in listOf(null, false, true)) {
             val request = base.copy(
                 platform = base.platform.copy(routeProbe = probe),
@@ -68,7 +68,7 @@ class RouteProbeSourceTest {
             assertFalse(probe.password in ConfigRedactor.redactJson(text))
             if (engine == KernelEngine.MIHOMO) {
                 assertFalse("SRC-IP-CIDR" in text)
-                val guard = "AND,((IN-NAME,route-probe),(NOT,((AND,((NETWORK,tcp),(DST-PORT,443)))))),REJECT"
+                val guard = "AND,((IN-NAME,route-probe),(NOT,((AND,((IN-TYPE,HTTPS),(NETWORK,tcp),(DST-PORT,443)))))),REJECT"
                 val force = "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,((IN-NAME,route-probe))))," + result.finalTag
                 val rules = text.substringAfter("\nrules:\n").lineSequence().takeWhile { it.startsWith("  - ") }
                     .map { it.removePrefix("  - ").removeSurrounding("\"") }.toList()

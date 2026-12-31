@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net"
 	"strconv"
@@ -248,12 +249,12 @@ func TestWaitConfiguredProxyPortsListeningDetectsMissingListener(t *testing.T) {
 	}
 }
 
-func TestAppRoutePrivateListenerOnlyAllowsTCP443ToReachRules(t *testing.T) {
+func TestAppRoutePrivateListenerOnlyAllowsConnectTCP443ToReachRules(t *testing.T) {
 	// RouteProbeSourceTest checks that the generator emits these guards in this order.
 	// Use distinct built-in targets to tell the mixed override, user rule and fallback apart.
 	cfg, err := config.Parse([]byte(`mode: rule
 rules:
-  - "AND,((IN-NAME,route-probe),(NOT,((AND,((NETWORK,tcp),(DST-PORT,443)))))),REJECT"
+  - "AND,((IN-NAME,route-probe),(NOT,((AND,((IN-TYPE,HTTPS),(NETWORK,tcp),(DST-PORT,443)))))),REJECT"
   - "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,((IN-NAME,route-probe)))),GLOBAL"
   - "IN-TYPE,HTTP/HTTPS/SOCKS,DIRECT"
   - "MATCH,REJECT-DROP"
@@ -269,10 +270,13 @@ rules:
 		want    string
 	}{
 		{"route-probe", M.HTTP, M.TCP, 80, "REJECT"},
+		{"route-probe", M.HTTP, M.TCP, 443, "REJECT"},
+		{"route-probe", M.SOCKS5, M.TCP, 443, "REJECT"},
 		{"route-probe", M.HTTPS, M.TCP, 442, "REJECT"},
 		{"route-probe", M.HTTPS, M.TCP, 444, "REJECT"},
 		{"route-probe", M.HTTPS, M.UDP, 443, "REJECT"},
 		{"route-probe", M.HTTPS, M.TCP, 443, "DIRECT"},
+		{"mixed", M.HTTP, M.TCP, 443, "GLOBAL"},
 		{"mixed", M.HTTPS, M.TCP, 443, "GLOBAL"},
 		{"mixed", M.SOCKS5, M.UDP, 53, "GLOBAL"},
 		{"tun", M.TUN, M.TCP, 80, "REJECT-DROP"},
@@ -289,6 +293,17 @@ rules:
 			t.Errorf("%s %s %s/%d: got %q, want %q", tc.name, tc.typ, tc.network, tc.port, got, tc.want)
 		}
 	}
+}
+
+// Capture the real HTTP listener's metadata without opening any outbound connection.
+type probeCapture struct {
+	M.Tunnel
+	seen chan *M.Metadata
+}
+
+func (p probeCapture) HandleTCPConn(conn net.Conn, meta *M.Metadata) {
+	defer conn.Close()
+	p.seen <- meta
 }
 
 func TestAppRoutePrivateListenerRequiresAuthAndActualBind(t *testing.T) {
@@ -323,11 +338,39 @@ func TestAppRoutePrivateListenerRequiresAuthAndActualBind(t *testing.T) {
 	if err := ln.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := probe.Listen(tunnel.Tunnel); err != nil {
+	capture := probeCapture{seen: make(chan *M.Metadata, 2)}
+	if err := probe.Listen(capture); err != nil {
 		t.Fatal(err)
 	}
 	defer probe.Close()
 	if err := verifyProbeBinding(probe); err != nil {
 		t.Fatal(err)
+	}
+	// IN-TYPE,HTTPS identifies CONNECT in this pinned listener, even before the
+	// client's TLS handshake. Plain HTTP to port 443 must remain distinguishable.
+	auth := base64.StdEncoding.EncodeToString([]byte(users[0].Username + ":" + users[0].Password))
+	for _, tc := range []struct {
+		request string
+		want    M.Type
+	}{
+		{"GET http://unit.example:443/", M.HTTP},
+		{"CONNECT unit.example:443", M.HTTPS},
+	} {
+		client, err := net.DialTimeout("tcp4", probe.Address(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if _, err := fmt.Fprintf(client, "%s HTTP/1.1\r\nHost: unit.example:443\r\nProxy-Authorization: Basic %s\r\n\r\n", tc.request, auth); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case meta := <-capture.seen:
+			if meta.InName != "route-probe" || meta.Type != tc.want || meta.NetWork != M.TCP || meta.DstPort != 443 {
+				t.Errorf("%s classified as %s %s %s/%d", tc.request, meta.InName, meta.Type, meta.NetWork, meta.DstPort)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("listener did not classify %s", tc.request)
+		}
 	}
 }

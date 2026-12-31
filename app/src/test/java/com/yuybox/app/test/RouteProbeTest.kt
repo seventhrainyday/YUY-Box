@@ -15,6 +15,7 @@ import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
+import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -160,6 +161,13 @@ class RouteProbeTest {
                         val source = address + ":" + client.port
                         assertEquals("CONNECT " + sample.host + ":443 HTTP/1.1", connect)
                         client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray())
+                        // Verify the first record inside the authenticated tunnel, not just its port.
+                        val tls = DataInputStream(client.getInputStream())
+                        assertEquals(22, tls.readUnsignedByte()) // TLS handshake
+                        assertEquals(3, tls.readUnsignedByte()) // record version major
+                        tls.readUnsignedByte()
+                        assertTrue(tls.readUnsignedShort() >= 4)
+                        assertEquals(1, tls.readUnsignedByte()) // ClientHello
                         val line = "[TCP] $source --> " + sample.host + ":443 match Domain using REJECT"
                         ServiceState.appendLogs(listOf(LogLine(1, ServiceState.LEVEL_INFO, "info", line)), force = true)
                         address

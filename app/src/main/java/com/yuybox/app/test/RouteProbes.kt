@@ -27,6 +27,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.ConnectionSpec
 import okhttp3.Request
 
 /** Deliberately separate from node latency tests, which force a specific proxy or protect the socket. */
@@ -200,6 +201,8 @@ internal class ProbeLoopbackSockets(private val address: String, private val cur
         require(!endpoint.username.isNullOrBlank() && !endpoint.password.isNullOrBlank())
         val client = SubscriptionHttpClients.viaProxy(endpoint).newBuilder()
             .socketFactory(this)
+            // CONNECT is a tunnel, not evidence of TLS. Disallow cleartext target requests.
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
             .followRedirects(false)
             .retryOnConnectionFailure(false)
             .connectTimeout(4, TimeUnit.SECONDS)
