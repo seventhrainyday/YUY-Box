@@ -105,6 +105,18 @@ func (r *Router) routeAppDestination(metadata *adapter.InboundContext, rule adap
 	return true
 }
 
+// Shared UIDs can contain dozens of packages. Keep the complete list for
+// rule matching, but never imply the first package owns the socket.
+func packageLogLabel(packages []string) string {
+	if len(packages) > 1 {
+		return "<shared> count=" + strconv.Itoa(len(packages))
+	}
+	if len(packages) == 1 && packages[0] != "" {
+		return packages[0]
+	}
+	return "<unknown>"
+}
+
 func (r *Router) logAppRoute(ctx context.Context, metadata *adapter.InboundContext, rule adapter.Rule, outbound string) {
 	if r.appRoutes.rules == nil || metadata.InboundType != C.TypeTun || metadata.ProcessInfo == nil {
 		return

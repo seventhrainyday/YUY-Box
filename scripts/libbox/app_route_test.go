@@ -211,6 +211,20 @@ func TestYuyAppRoute(t *testing.T) {
 	}
 }
 
+func TestYuyAppRoutePackageLogLabel(t *testing.T) {
+	if packageLogLabel(nil) != "<unknown>" || packageLogLabel([]string{""}) != "<unknown>" ||
+		packageLogLabel([]string{"com.example.app"}) != "com.example.app" {
+		t.Fatal("incorrect package attribution")
+	}
+	packages := make([]string, 64)
+	for i := range packages {
+		packages[i] = "com.example.shared"
+	}
+	if packageLogLabel(packages) != "<shared> count=64" || packages[63] != "com.example.shared" {
+		t.Fatal("log summary must not enumerate packages or truncate routing inputs")
+	}
+}
+
 func TestYuyAppRouteSharedUID(t *testing.T) {
 	f := newAppTest(t, `{"user_id":[10123],"outbound":"p_selected"}`, N.NetworkTCP)
 	f.platform.owner.AndroidPackageNames = []string{"com.example.one", "com.example.two"}
