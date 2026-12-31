@@ -86,7 +86,7 @@ class TcpLatencyTransactionTest {
         repo.saveProfile(node, now = 1)
         val target = checkNotNull(repo.tcpTarget(node))
         assertTrue(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(21)) { true })
-        repo.recordUrlLatency(node.id, 32)
+        repo.recordUrlLatency(node.id, 32, now = repo.snapshotLatencies().getValue(node.id).testedAt + 1000L)
         val measured = repo.snapshotLatencies()
         var checks = 0
         assertFalse(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(90)) { ++checks < 3 })

@@ -12,10 +12,23 @@ data class LatencyRecord(
     /** 最近若干次延迟（毫秒），用于延迟历史小图。 */
     val history: List<Int> = emptyList(),
 ) {
-    /** Engines replay old samples. On a tie with a failed test, wait for a demonstrably later sample. */
+    /** A TCP success cannot prove a replayed URL sample came after a failure in the same second. */
     internal fun acceptsLiveDelay(timeSeconds: Long): Boolean {
         val last = testedAt / 1000L
-        return timeSeconds > last || (timeSeconds == last && (tcpMs != null || urlMs != null))
+        return timeSeconds > last || (timeSeconds == last && (urlMs ?: 0) > 0)
+    }
+
+    /** Engine timestamps have second precision. A failure wins a tie, whichever callback arrives first. */
+    internal fun withUrlSample(ms: Int?, now: Long, historySize: Int): LatencyRecord? {
+        val sample = ms?.takeIf { it > 0 }
+        val seconds = now / 1000L
+        if (seconds < testedAt / 1000L || (sample != null && !acceptsLiveDelay(seconds))) return null
+        return copy(
+            tcpMs = tcpMs.takeIf { sample != null },
+            urlMs = sample,
+            testedAt = maxOf(testedAt, now),
+            history = if (sample == null) history else (history + sample).takeLast(historySize),
+        )
     }
 }
 

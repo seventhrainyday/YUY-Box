@@ -962,7 +962,8 @@ class YuyRepository(
             val history = (existing?.let(::decodeLatency)?.history.orEmpty() + listOfNotNull(ms)).takeLast(HISTORY_SIZE)
             // The health check uses testedAt to age the URL result. A TCP probe cannot refresh it.
             val url = existing?.urlMs?.takeUnless { outcome == TcpProbeOutcome.ProtectFailed }
-            val testedAt = existing?.testedAt?.takeIf { url != null } ?: System.currentTimeMillis()
+            val testedAt = existing?.testedAt?.takeIf { url != null }
+                ?: maxOf(existing?.testedAt ?: 0L, System.currentTimeMillis())
             if (!current()) return@withTransaction false
             latencyDao.upsert(LatencyEntity(id, ms, url, testedAt, history.joinToString(",")))
             if (!current()) throw StaleTcpProbe() // Roll back if superseded during the write.
@@ -974,16 +975,15 @@ class YuyRepository(
 
     suspend fun recordUrlLatency(profileId: String, ms: Int?, now: Long = System.currentTimeMillis()) = db.withTransaction {
         if (profileDao.get(profileId) == null) return@withTransaction
-        val existing = latencyDao.get(profileId)?.let(::decodeLatency)
-        if (existing?.acceptsLiveDelay(now / 1000L) == false) return@withTransaction
-        val history = (existing?.history.orEmpty() + listOfNotNull(ms)).takeLast(HISTORY_SIZE)
+        val existing = latencyDao.get(profileId)?.let(::decodeLatency) ?: LatencyRecord(profileId, null, null, 0L)
+        val next = existing.withUrlSample(ms, now, HISTORY_SIZE) ?: return@withTransaction
         latencyDao.upsert(
             LatencyEntity(
                 profileId = profileId,
-                tcpMs = existing?.tcpMs,
-                urlMs = ms,
-                testedAt = now,
-                historyCsv = history.joinToString(","),
+                tcpMs = next.tcpMs,
+                urlMs = next.urlMs,
+                testedAt = next.testedAt,
+                historyCsv = next.history.joinToString(","),
             ),
         )
     }
