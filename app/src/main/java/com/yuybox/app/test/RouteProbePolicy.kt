@@ -45,6 +45,7 @@ internal enum class RouteProbeLevel { PASS, WARNING, FAILED }
 /** Only fixed labels may leave the device. A proxy challenge can contain arbitrary server text. */
 internal enum class RouteProbeIssue(val label: String, val reason: String) {
     LISTENER("探针监听未确认", "无法确认独立拨测通道属于当前应用，未发送认证信息，请断开后重新连接"),
+    LISTENER_TIMEOUT("探针监听确认超时", "独立拨测通道归属确认超时，未发送认证信息，请稍后重试"),
     AUTHENTICATION("探针认证失败", "独立拨测通道认证失败（HTTP 407），未验证目标，请断开后重新连接"),
     TIMEOUT("拨测超时", "拨测超时，无法确认目标连通性或拦截结果，请检查网络后重试"),
 }

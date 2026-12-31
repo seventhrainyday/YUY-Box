@@ -137,6 +137,8 @@ internal object RouteProbes {
                     } else null
                     Reply(reply.code, ip)
                 }
+            } catch (_: ProbePeerTimeout) {
+                Reply(issue = RouteProbeIssue.LISTENER_TIMEOUT)
             } catch (_: UnverifiedProbePeer) {
                 Reply(issue = RouteProbeIssue.LISTENER)
             } catch (_: ProbeAuthRejected) {
@@ -253,7 +255,14 @@ internal class ProbeLoopbackSockets(
             override fun connect(endpoint: SocketAddress?, timeout: Int) {
                 if (!current()) throw IOException("Session changed")
                 super.connect(endpoint, timeout)
-                val verified = try { verifyPeer(this) } catch (_: Exception) { false }
+                val verified = try {
+                    verifyPeer(this)
+                } catch (e: ProbePeerTimeout) {
+                    close()
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
                 if (!verified || !current()) {
                     close()
                     throw UnverifiedProbePeer()

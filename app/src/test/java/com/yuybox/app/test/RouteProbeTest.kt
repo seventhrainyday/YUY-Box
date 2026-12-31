@@ -213,11 +213,52 @@ class RouteProbeTest {
         assertFalse(ProbePeer.matches(null, endpoint))
     }
 
+    @Test fun lateAcceptUsesTheWholeBudgetAndPollingBacksOff() {
+        var elapsed = 0L
+        val pauses = mutableListOf<Long>()
+        assertTrue(ProbePeer.awaitAccepted({ true }, { elapsed }, { pauses += it; elapsed += it }) {
+            elapsed >= TimeUnit.MILLISECONDS.toNanos(1500)
+        })
+        assertTrue(pauses.size > 12)
+        assertTrue(pauses.first() < pauses.last())
+        assertTrue(pauses.all { it in 1..TimeUnit.MILLISECONDS.toNanos(100) })
+        assertTrue(elapsed < TimeUnit.SECONDS.toNanos(2))
+    }
+
+    @Test fun missingLateAndCancelledDescriptorsNeverPassVerification() {
+        val budget = TimeUnit.SECONDS.toNanos(2)
+        var elapsed = 0L
+        assertThrows(ProbePeerTimeout::class.java) {
+            ProbePeer.awaitAccepted({ true }, { elapsed }, { elapsed += it }) { false }
+        }
+        assertEquals(budget, elapsed)
+        for (checkDuringScan in listOf(true, false)) {
+            elapsed = 0L
+            assertThrows(ProbePeerTimeout::class.java) {
+                ProbePeer.awaitAccepted({ true }, { elapsed }, { error("late scan") }) { checkActive ->
+                    elapsed = budget
+                    if (checkDuringScan) checkActive() else true
+                }
+            }
+        }
+        var open = true
+        assertFalse(ProbePeer.awaitAccepted({ open }, pause = { error("closed") }) {
+            open = false
+            true
+        })
+        try {
+            assertFalse(ProbePeer.awaitAccepted({ true }, pause = { throw InterruptedException() }) { false })
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
     @Test fun unownedPeerAndSessionChangeDuringConnectSendNoCredentials() = withRunningEngine { engine ->
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
             listener.soTimeout = 5000
             val probe = RouteProbeListener(listener.localPort, "a".repeat(64))
-            for (mode in listOf("unknown", "denied", "reload")) {
+            for (mode in listOf("unknown", "denied", "deadline", "reload")) {
                 ServiceState.committedRouting = session(probe)
                 val received = FutureTask {
                     listener.accept().use { socket ->
@@ -231,6 +272,7 @@ class RouteProbeTest {
                     when (mode) {
                         "unknown" -> false
                         "denied" -> throw SecurityException("private-error")
+                        "deadline" -> throw ProbePeerTimeout()
                         else -> {
                             ServiceState.committedRouting = session(probe)
                             true
@@ -239,8 +281,14 @@ class RouteProbeTest {
                 }) { RouteProbeExpected(OutboundRefs.DIRECT, 1, "DIRECT") }.single()
                 assertEquals(-1, received.get(6, TimeUnit.SECONDS))
                 assertEquals(RouteProbeLevel.WARNING, result.level)
-                if (mode == "reload") assertTrue("作废" in result.reason)
-                else assertEquals(RouteProbeIssue.LISTENER, result.issue)
+                when (mode) {
+                    "reload" -> assertTrue("作废" in result.reason)
+                    "deadline" -> {
+                        assertEquals(RouteProbeIssue.LISTENER_TIMEOUT, result.issue)
+                        assertTrue("未发送认证信息" in result.reason)
+                    }
+                    else -> assertEquals(RouteProbeIssue.LISTENER, result.issue)
+                }
                 assertFalse("private-error" in result.reason)
             }
         }

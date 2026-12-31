@@ -1,5 +1,7 @@
 package com.yuybox.app.test
 
+import android.system.Os
+import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.yuybox.app.sub.LocalProxyEndpoint
 import com.yuybox.core.config.RouteProbeSource
@@ -11,16 +13,50 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RouteProbeLoopbackTest {
+    /** Exercise a native AF_INET listener like the Go kernels, alongside Java's dual-stack
+     * ServerSocket. The exact accepted descriptor must survive verification and remain owned. */
+    private fun verifyNativeAccept() {
+        val listener = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0)
+        try {
+            Os.bind(listener, InetAddress.getByName("127.0.0.1"), 0)
+            Os.listen(listener, 1)
+            val endpoint = Os.getsockname(listener) as InetSocketAddress
+            Socket(Proxy.NO_PROXY).use { client ->
+                client.bind(InetSocketAddress(RouteProbeSource.newAddress(), 0))
+                client.connect(endpoint, 3000)
+                try {
+                    ProbePeer.acceptedHere(client)
+                    throw AssertionError("A listener without accept must time out")
+                } catch (_: ProbePeerTimeout) {
+                    // A local listener and a completed client connect are not sufficient.
+                }
+                val delayed = FutureTask { ProbePeer.acceptedHere(client) }
+                Thread(delayed).start()
+                Thread.sleep(650)
+                val accepted = Os.accept(listener, InetSocketAddress(0))
+                try {
+                    assertTrue("Delayed native IPv4 peer was not confirmed", delayed.get(3, TimeUnit.SECONDS))
+                    assertTrue("Accepted local endpoint changed", Os.getsockname(accepted) == endpoint)
+                    assertTrue("Accepted remote endpoint changed", Os.getpeername(accepted) == client.localSocketAddress)
+                } finally {
+                    Os.close(accepted)
+                }
+            }
+        } finally {
+            Os.close(listener)
+        }
+    }
+
     @Test fun listenerSeesTheBoundSourceAcrossProbeRounds() {
         val sources = mutableSetOf<String>()
         try {
+            verifyNativeAccept()
             ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
                 listener.soTimeout = 3_000
                 repeat(3) {
@@ -34,7 +70,6 @@ class RouteProbeLoopbackTest {
                         val port = client.localPort
                         assertTrue(port > 0)
                         client.connect(listener.localSocketAddress, 3_000)
-                        assertFalse("Listening without accept must fail verification", ProbePeer.acceptedHere(client))
                         listener.accept().use { peer ->
                             assertTrue("Accepted peer was not confirmed", ProbePeer.acceptedHere(client))
                             assertTrue("Probe source address changed", peer.inetAddress == source)
