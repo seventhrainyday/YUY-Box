@@ -71,20 +71,29 @@ class AppRouteVpnTest {
 
     private suspend fun probe(engine: KernelEngine, pkg: String, uid: Int, scenario: String, expected: String) {
         val before = ServiceState.logs.value.lastOrNull()?.id ?: 0
+        val sni = scenario == "sni"
         val challenge = "route-" + UUID.randomUUID()
         val response = checkNotNull(app.contentResolver.call(
-            Uri.parse("content://$pkg"), "probe", args.getString("direct"), Bundle().apply { putString("challenge", challenge) },
+            Uri.parse("content://$pkg"), "probe", args.getString("direct"), Bundle().apply {
+                putString("challenge", challenge)
+                putBoolean("sni", sni)
+            },
         ))
         check(response.getInt("uid") == uid)
         val reply = response.getString("reply")
-        val expectedReply = if (expected == "block") null else "$expected $challenge"
+        val expectedReply = when {
+            expected == "block" -> null
+            sni -> "domain $challenge"
+            else -> "$expected $challenge"
+        }
         check(reply == expectedReply) {
             "$engine $scenario $pkg expected $expected, received " + reply?.substringBefore(' ') +
                 " error=" + response.getString("error") + " logs=" + ServiceState.logs.value.takeLast(10).map { it.message }
         }
         val marker = "[app-route] engine=${engine.wire} package=$pkg uid=$uid rule="
         fun log() = ServiceState.logs.value.firstOrNull { line ->
-            line.id > before && marker in line.message && " outbound=" in line.message && " status=dial_failed" !in line.message
+            line.id > before && marker in line.message && " outbound=" in line.message && " status=dial_failed" !in line.message &&
+                (!sni || " destination=domain" in line.message)
         }?.message
         await("$engine $scenario $pkg peer=$expected, waiting for route decision") { log() != null }
         val line = checkNotNull(log()).substringAfter("[app-route] ")
@@ -141,7 +150,7 @@ class AppRouteVpnTest {
         app.repository.insertProfiles(listOf(node("default"), node("selected")))
         app.settingsRepository.update {
             AppSettings(
-                selectedProfileId = "default", defaultEngine = engine, bypassLan = false, sniffEnabled = false,
+                selectedProfileId = "default", defaultEngine = engine, bypassLan = false, sniffEnabled = true,
                 nodeHealthCheckEnabled = false, autoReconnect = false, localMixedEnabled = false, perAppVpnEnabled = true,
                 perAppVpnMode = PerAppVpnMode.ALLOWLIST, perAppVpnPackages = listOf(selectedApp, controlApp),
             )
@@ -182,6 +191,7 @@ class AppRouteVpnTest {
                 verifyProbeListener(engine, scenario)
                 probe(engine, selectedApp, selectedUid, scenario, if (scenario == "node") "p_selected" else scenario)
                 probe(engine, controlApp, controlUid, scenario, "p_default")
+                if (scenario == "node") probe(engine, selectedApp, selectedUid, "sni", "p_selected")
             }
         } catch (failure: Throwable) {
             primaryFailure = failure

@@ -58,6 +58,9 @@ class CiEvidenceTest(unittest.TestCase):
                         control_rule = 'other' if engine == 'xray' else 'Match'
                         cases.append(f'{prefix}selected uid=10123 rule={rule} outbound={tag} peer={peer}')
                         cases.append(f'{prefix}control uid=10124 rule={control_rule} outbound=p_default peer=p_default')
+                        if scenario == 'node':
+                            cases.append(f'engine={engine} case=sni package=com.yuybox.probe.selected '
+                                         f'uid=10123 rule={rule} outbound=p_selected peer=domain')
                 (folder / 'app-route.txt').write_text(chr(10).join(cases))
                 images = folder / 'appearance-screenshots'
                 images.mkdir()
@@ -207,6 +210,9 @@ class CiEvidenceTest(unittest.TestCase):
         for before, after in (
                 ('PACKAGE[2] outbound=direct', 'PACKAGE[999] outbound=direct'),
                 ('UID[1] outbound=DIRECT', 'UID[999] outbound=DIRECT'),
+                ('peer=domain', 'peer=p_selected'), ('case=sni', 'case=node'),
+                ('uid=10123 rule=PACKAGE-0 outbound=p_selected peer=domain',
+                 'uid=10124 rule=PACKAGE-0 outbound=p_selected peer=domain'),
                 ('rule=Match', 'rule=other'), ('rule=other', 'rule=Match'),
                 ('outbound=DIRECT', 'outbound=direct'), ('outbound=REJECT', 'outbound=block'),
                 ('PACKAGE-0 outbound=block', 'PACKAGE-0 outbound=REJECT'),

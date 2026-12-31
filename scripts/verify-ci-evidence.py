@@ -170,9 +170,13 @@ def verify_app_routes(path, commit):
                     require(rule == control_rule, f'{engine} unexpected control app rule')
                 require(outbound == native_tags.get(expected, expected) and peer == ('blocked' if expected == 'block' else expected),
                         f'{engine} {case} {app} wrong route or peer')
+            if case == 'node':
+                require(next(lines, '') == f'engine={engine} case=sni package=com.yuybox.probe.selected '
+                        f'uid={uids["selected"]} rule={selected_rule} outbound=p_selected peer=domain',
+                        f'{engine}: missing app rule or wrong observed SOCKS domain')
     require(len(set(uids.values())) == 2, 'Probes must have different UIDs')
     require(next(lines, None) is None, 'Unexpected VPN result')
-    return 18
+    return 21
 
 
 def parser_versions():
