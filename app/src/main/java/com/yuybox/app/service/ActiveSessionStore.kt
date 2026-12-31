@@ -169,6 +169,63 @@ class ActiveSessionStore internal constructor(
         return committed
     }
 
+    internal data class Publication(val previous: ActiveLoadResult.Ready, val published: ActiveLoadResult.Ready)
+
+    /** Publish and validate under the same disk lock; even a partial write must restore the running session. */
+    internal fun publishRollbackable(previous: ActiveLoadResult.Ready, publish: () -> Unit): Publication =
+        synchronized(diskLock) {
+            val before = loadLocked()
+            check(before is ActiveLoadResult.Ready && samePublication(before, previous)) {
+                "活动配置已变化，已放弃发布健康切换"
+            }
+            try {
+                publish()
+                val ready = loadLocked()
+                check(ready is ActiveLoadResult.Ready) {
+                    (ready as ActiveLoadResult.Unavailable).message
+                }
+                check(ready.meta.generation > 0L) { "活动配置缺少已提交代次" }
+                Publication(previous, ready)
+            } catch (failure: Throwable) {
+                try {
+                    write(previous.meta, previous.config)
+                } catch (rollbackFailure: Throwable) {
+                    if (failure is kotlinx.coroutines.CancellationException) {
+                        failure.addSuppressed(rollbackFailure)
+                        throw failure
+                    }
+                    throw IllegalStateException(
+                        "发布活动配置失败且恢复旧活动配置失败", failure,
+                    ).also { it.addSuppressed(rollbackFailure) }
+                }
+                throw failure
+            }
+        }
+
+    /** Never replace a newer publication made by a user while the health reload was running. */
+    internal fun rollback(publication: Publication) = synchronized(diskLock) {
+        val current = loadLocked()
+        when {
+            current is ActiveLoadResult.Ready && samePublication(current, publication.previous) -> Unit
+            current is ActiveLoadResult.Ready && current.meta.generation == publication.published.meta.generation ->
+                write(publication.previous.meta, publication.previous.config)
+            current is ActiveLoadResult.Ready -> Unit // A later valid publication owns the disk now.
+            else -> {
+                // Our committed marker still owns a damaged candidate; an unknown generation is an error.
+                val generation = runCatching { generationFile().readText().trim().toLongOrNull() }.getOrNull()
+                check(generation != null && generation > 0 && generation == publication.published.meta.generation) {
+                    "无法确认待回滚活动配置的代次，已保留磁盘内容并拒绝报告回滚成功"
+                }
+                write(publication.previous.meta, publication.previous.config)
+            }
+        }
+    }
+
+    private fun samePublication(a: ActiveLoadResult.Ready, b: ActiveLoadResult.Ready): Boolean =
+        a.config == b.config && a.meta.copy(routeProbe = null) == b.meta.copy(routeProbe = null) &&
+            a.meta.routeProbe?.port == b.meta.routeProbe?.port &&
+            a.meta.routeProbe?.password == b.meta.routeProbe?.password
+
     /** 同进程密集发布时避免同一毫秒 generation 相同（仍单调递增）。 */
     private fun nextPublishSeq(): Long = seq.incrementAndGet()
 

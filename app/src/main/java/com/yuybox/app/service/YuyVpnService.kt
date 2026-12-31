@@ -2930,6 +2930,17 @@ class YuyVpnService : VpnService(), EngineHost {
             appliedConfigHash = ServiceState.appliedConfigHash.value,
             appliedGeneration = ServiceState.appliedGeneration.value,
         )
+        fun restoreActiveDisk(): String? {
+            if (source != SOURCE_HEALTH_FAILOVER) return SessionRollback.restoreDisk(activeStore(), rollback)
+            // The outer health transaction also compensates disk state. Inner reload failures must
+            // respect the same publication ownership instead of overwriting a queued user reload.
+            return runCatching {
+                activeStore().rollback(ActiveSessionStore.Publication(
+                    ActiveLoadResult.Ready(rollback.meta, rollback.config),
+                    ActiveLoadResult.Ready(meta, newConfig),
+                ))
+            }.exceptionOrNull()?.let { "回滚 active 元数据失败：${it.message ?: it.javaClass.simpleName}" }
+        }
         // 1.0.13/1.0.14：reload 增量预检本地入站端口。旧引擎此时仍在运行，只探测与旧监听不重叠的新监听
         // （改端口 / 关闭->开启 localMixed）；同端口地址范围重叠（含仅切换 lanShare false↔true）跳过，
         // 避免把旧引擎自身监听误报为占用。新端口被其它程序占用仍在此拒绝。
@@ -2937,7 +2948,7 @@ class YuyVpnService : VpnService(), EngineHost {
         LocalMixedPortPreflight.reloadFailureMessage(oldSettings, settings)?.let { message ->
             EngineTrace.error("service", "reload local mixed port preflight failed", "reason=$message source=$source")
             // ConnectionManager 已把新配置写盘；拒绝后回滚 active 到旧会话，避免进程重建/自动恢复再次指向失败配置。
-            val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
+            val diskError = restoreActiveDisk()
             val rejected = buildString {
                 append("新配置本地入站端口预检失败，已拒绝重载，旧配置继续运行：$message")
                 if (diskError != null) append("（$diskError）")
@@ -3039,7 +3050,7 @@ class YuyVpnService : VpnService(), EngineHost {
                                     currentConfig = oldConfig
                                     currentMeta = oldMeta
                                     currentConfigHash = rollback.configHash
-                                    val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
+                                    val diskError = restoreActiveDisk()
                                     SessionRollback.restoreState(rollback)
                                     // 1.0.16 第二轮追加审计：确认守卫 TUN 真消失后才允许把状态报回 STARTED。
                                         if (stopGuardAfterSessionEstablished(token, oldSettings, source, restore)) {
@@ -3140,7 +3151,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 )
                 val message = humanizeError(t)
                 // 1) 磁盘 active 回滚到旧 meta/config（进程重建/重试仍指向旧会话/旧内核）。
-                val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
+                val diskError = restoreActiveDisk()
                 // 2) 旧引擎已被停：重建旧引擎会话（新引擎若启动到一半先停掉并关 TUN）。
                 var restoreError: String? = null
                 val restored = oldConfig.isNotBlank() && runCatching {
@@ -3295,7 +3306,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 )
                 val message = humanizeError(t)
                 // 1) 磁盘 active 回滚到旧 meta/config。
-                val diskError = SessionRollback.restoreDisk(activeStore(), rollback)
+                val diskError = restoreActiveDisk()
                 // 2) 新配置失败时恢复旧配置，避免丢失已有连接（引擎保留旧 TUN/会话）。
                 //    若引擎已明确告知旧配置仍在运行（如 TUN 参数变化被拒绝），绝不再做第二轮 reload（避免双重黑洞）。
                 val alreadyRestored = (t as? com.yuybox.app.engine.EngineReloadException)?.oldConfigRestored == true
@@ -5596,54 +5607,52 @@ class YuyVpnService : VpnService(), EngineHost {
         candidateId: String,
         selector: ProxyGroup? = null,
     ): HealthSwitchAttempt {
-        val persistence = healthSelectionPersistence(app)
-        val saved = runCatching {
-            persistence.save(settings.selectedProfileId, candidateId, selector)
+        val active = activeStore()
+        val previous = active.load()
+        if (previous !is ActiveLoadResult.Ready || previous.meta.generation != currentMeta.generation ||
+            previous.meta.engine != currentMeta.engine || previous.config != currentConfig
+        ) {
+            return HealthSwitchAttempt(false, "活动配置与当前运行会话不一致，已放弃健康切换", aborted = true)
         }
-        if (saved.isFailure) {
-            val saveError = LogRedactor.redact(saved.exceptionOrNull()?.message ?: "保存选中节点失败")
-            return HealthSwitchAttempt(false, saveError)
-        }
-        val selection = saved.getOrThrow()
-        // A failed reload restores both stores; a newer user edit remains untouched.
         try {
-            // persistActive 里的 selectedMemberTag 按选中节点计算：用候选节点覆盖后的 settings 持久化。
-            ConnectionManager.persistActive(
-                app,
-                outcome.copy(settings = outcome.settings.copy(selectedProfileId = candidateId)),
+            return HealthReloadTransaction(healthSelectionPersistence(app), active).run(
+                previousSelected = settings.selectedProfileId,
+                candidateId = candidateId,
+                selector = selector,
+                previousActive = previous,
+                publish = {
+                    ConnectionManager.persistActive(
+                        app, outcome.copy(settings = outcome.settings.copy(selectedProfileId = candidateId)),
+                    )
+                },
+                reload = { load ->
+                    val expectedHash = ConfigHash.of(
+                        load.meta.engine, load.meta.format, load.config,
+                        com.yuybox.app.engine.TunFingerprint.of(load.meta.engine, resolveSessionSettings(settings, load.meta)),
+                        com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
+                    )
+                    reloadSessionLocked(load.config, settings, load.meta, source = SOURCE_HEALTH_FAILOVER)
+                    val started = ServiceState.status.value == ConnectionStatus.STARTED
+                    val applied = started && currentConfigHash == expectedHash
+                    val reloadOutcome = NodeHealthPolicy.classifyFailoverReload(started, applied)
+                    if (reloadOutcome == NodeHealthPolicy.FailoverReloadOutcome.APPLIED) {
+                        HealthSwitchAttempt(switched = true, reloadOutcome = reloadOutcome)
+                    } else {
+                        val detail = ServiceState.error.value?.takeIf { it.isNotBlank() } ?: "重载未生效"
+                        HealthSwitchAttempt(false, error = detail, reloadOutcome = reloadOutcome)
+                    }
+                },
+                applied = { it.switched },
             )
-            val load = activeStore().load()
-            if (load !is ActiveLoadResult.Ready) {
-                persistence.rollback(selection)
-                val message = (load as? ActiveLoadResult.Unavailable)?.message ?: "活动配置读取失败"
-                return HealthSwitchAttempt(false, message)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            if (cancelled.suppressed.isNotEmpty()) {
+                serviceLog(ServiceState.LEVEL_ERROR, "health: cancelled reload switch could not fully restore active files/selection")
             }
-            val expectedHash = ConfigHash.of(
-                load.meta.engine,
-                load.meta.format,
-                load.config,
-                com.yuybox.app.engine.TunFingerprint.of(load.meta.engine, resolveSessionSettings(settings, load.meta)),
-                com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
-            )
-            reloadSessionLocked(load.config, settings, load.meta, source = SOURCE_HEALTH_FAILOVER)
-            val started = ServiceState.status.value == ConnectionStatus.STARTED
-            val applied = started && currentConfigHash == expectedHash
-            val reloadOutcome = NodeHealthPolicy.classifyFailoverReload(started, applied)
-            if (reloadOutcome == NodeHealthPolicy.FailoverReloadOutcome.APPLIED) {
-                return HealthSwitchAttempt(switched = true, reloadOutcome = reloadOutcome)
-            }
-            // 未生效（已回滚或失败）：设置恢复为旧节点，不留下 selectedProfileId 指向未运行的新节点。
-            persistence.rollback(selection)
-            val detail = ServiceState.error.value?.takeIf { it.isNotBlank() } ?: "重载未生效"
-            return HealthSwitchAttempt(false, error = detail, reloadOutcome = reloadOutcome)
+            throw cancelled
         } catch (failure: Throwable) {
-            try {
-                persistence.rollback(selection)
-            } catch (rollbackFailure: Throwable) {
-                serviceLog(ServiceState.LEVEL_WARN, "health: restoring selection/default failed: ${rollbackFailure.javaClass.simpleName}")
-                failure.addSuppressed(rollbackFailure)
-            }
-            throw failure
+            val detail = LogRedactor.redact(failure.message ?: failure.javaClass.simpleName).take(240)
+            serviceLog(ServiceState.LEVEL_WARN, "health: reload switch failed: $detail")
+            return HealthSwitchAttempt(false, detail, reloadOutcome = NodeHealthPolicy.FailoverReloadOutcome.FAILED)
         }
     }
 
