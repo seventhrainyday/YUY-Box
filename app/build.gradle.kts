@@ -11,7 +11,7 @@ plugins {
 val releaseKeystore = System.getenv("YUYBOX_KEYSTORE")?.let { File(it) }?.takeIf { it.isFile }
 // The source base version stays independent of the tag; CI checks both after packaging.
 val injectedVersionName = System.getenv("YUYBOX_VERSION_NAME")?.trim()?.removePrefix("v")?.takeIf { it.isNotBlank() }
-val baseVersionName = injectedVersionName ?: "1.0.18"
+val baseVersionName = injectedVersionName ?: "2.0.0"
 require(Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)").matches(baseVersionName)) {
     "YUYBOX_VERSION_NAME must be a clean MAJOR.MINOR.PATCH base version"
 }

@@ -1,5 +1,10 @@
 # 进度（PROGRESS）
 
+## 2.0.0 root TPROXY 阶段一
+
+设计先行：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。默认关闭，独立于既有 VpnService。sing-box IPv4 TCP/UDP 为实现目标；Mihomo/Xray、IPv6 代理、FakeIP、root TUN/REDIRECT/eBPF 本阶段不支持并明确报错。设计已独立提交；现已加入固定错误码、权限/组合门禁抽象和 2.0.0 测试版标识。实际 root 服务与数据面继续实现中，未经真机验证；旧版测试数字不作为本阶段证据。
+
+
 > 每次发版请同步更新本文件、`FEATURE_MATRIX.md` 与 `README.md`。
 
 ## 1.0.18 开发分支

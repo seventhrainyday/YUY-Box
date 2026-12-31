@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [main, 'fix/**']
+    branches: [main, 'fix/**', 'feat/2.0.0-root-tproxy']
     tags: ['v*']
   pull_request:
     branches: [main]

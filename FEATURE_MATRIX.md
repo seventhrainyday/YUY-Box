@@ -1,5 +1,10 @@
 # 功能矩阵（FEATURE_MATRIX）
 
+## 2.0.0 root 截流阶段一
+
+设计先行：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。默认关闭，独立于既有 VpnService。sing-box IPv4 TCP/UDP 为实现目标；Mihomo/Xray、IPv6 代理、FakeIP、root TUN/REDIRECT/eBPF 本阶段不支持并明确报错。设计已独立提交；现已加入固定错误码、权限/组合门禁抽象和 2.0.0 测试版标识。实际 root 服务与数据面继续实现中，未经真机验证；旧版测试数字不作为本阶段证据。
+
+
 > 当前开发分支为 `fix/1.0.18`，见 [当前审计](docs/1.0.18-audit.md) 和 [真机复验清单](docs/1.0.18-validation.md)。
 > 下列历史验证记录以 2026-12 全仓审计修复后的 `fix/1.0.16` 与 2026-12-30 热修 `fix/1.0.17` 为准（验证完成：HEAD `2f29fb4`，1292 单测，已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674））；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。
 > 状态含义：**完成** = 代码 + 单测；**部分** = 有实现但有已知限制/缺实测；**未做/未验证** = 尚未实现或未做真机验证。
