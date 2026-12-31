@@ -41,8 +41,8 @@ object MihomoNative {
 
     @Keep
     @JvmStatic
-    fun routeResult(epoch: Long, uid: Int, rule: String, outbound: String, failure: Int) {
-        RealMihomoNativeBridge.routes(epoch)?.record(uid, rule, outbound, failure)
+    fun routeResult(epoch: Long, uid: Int, rule: String, outbound: String, failure: Int, domain: Boolean) {
+        RealMihomoNativeBridge.routes(epoch)?.record(uid, rule, outbound, failure, domain)
     }
 
     @Keep
@@ -112,13 +112,14 @@ internal class MihomoAppRoutes(
         -1
     }
 
-    fun record(uid: Int, rule: String, outbound: String, failure: Int = 0) {
+    fun record(uid: Int, rule: String, outbound: String, failure: Int = 0, domain: Boolean = false) {
         val suffix = when (failure) {
             0 -> ""
             2 -> " status=dial_failed reason=REALITY_AUTH"
             else -> " status=dial_failed reason=DIAL_ERROR"
         }
-        val message = "[app-route] engine=mihomo package=${host.routePackage(uid)} uid=$uid rule=$rule outbound=$outbound$suffix"
+        val target = if (domain) " destination=domain" else ""
+        val message = "[app-route] engine=mihomo package=${host.routePackage(uid)} uid=$uid rule=$rule outbound=$outbound$target$suffix"
         recordOnce(message, failure != 0 || rule.endsWith("_UNAVAILABLE"))
     }
 

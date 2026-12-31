@@ -173,11 +173,13 @@ class MihomoEngineTest {
         routes.record(10123, "UID[2]", "p_exit", 2)
         routes.record(10123, "UID[2]", "p_exit", 1)
         routes.record(10123, "UID[2]", "p_exit")
+        routes.record(10123, "UID[2]", "p_exit", domain = true)
         val prefix = "[app-route] engine=mihomo package=com.example.target uid=10123 rule=UID[2] outbound=p_exit"
         assertEquals(listOf(
             EngineLogLevel.ERROR to "$prefix status=dial_failed reason=REALITY_AUTH",
             EngineLogLevel.ERROR to "$prefix status=dial_failed reason=DIAL_ERROR",
             EngineLogLevel.INFO to prefix,
+            EngineLogLevel.INFO to "$prefix destination=domain",
         ), logs)
     }
 

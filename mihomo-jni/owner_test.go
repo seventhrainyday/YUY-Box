@@ -217,9 +217,9 @@ func TestAppRouteCMFA(t *testing.T) {
 			return tc.uid
 		}
 		observed := make(chan string, 2)
-		s.report = func(epoch uint64, uid int, rule, tag string, failure int) {
-			if failure != 0 {
-				t.Error("spurious dial failure")
+		s.report = func(epoch uint64, uid int, rule, tag string, failure int, domain bool) {
+			if failure != 0 || domain {
+				t.Error("spurious dial failure or domain claim")
 			}
 			observed <- fmt.Sprintf("[app-route] mihomo uid=%d rule=%s outbound=%s", uid, rule, tag)
 		}
@@ -333,9 +333,9 @@ func TestAppRouteUDP(t *testing.T) {
 			return tc.uid
 		}
 		observed := make(chan string, 1)
-		s.report = func(epoch uint64, uid int, rule, tag string, failure int) {
-			if failure != 0 {
-				t.Error("spurious dial failure")
+		s.report = func(epoch uint64, uid int, rule, tag string, failure int, domain bool) {
+			if failure != 0 || domain {
+				t.Error("spurious dial failure or domain claim")
 			}
 			observed <- fmt.Sprintf("[app-route] mihomo uid=%d rule=%s outbound=%s", uid, rule, tag)
 		}
@@ -431,7 +431,7 @@ func TestAppRouteFailedRealityDial(t *testing.T) {
 	cfg.Proxies["p_selected"] = failedRealityProxy{cfg.Proxies["p_selected"], attempts}
 	session.lookup = func(uint64, int, netip.AddrPort, netip.AddrPort) int { return 10123 }
 	reports := make(chan string, 20)
-	session.report = func(epoch uint64, uid int, rule, tag string, failure int) {
+	session.report = func(epoch uint64, uid int, rule, tag string, failure int, domain bool) {
 		reports <- fmt.Sprintf("%d %d %s %s %d", epoch, uid, rule, tag, failure)
 	}
 	t.Cleanup(func() { currentRoute.Store(nil); tunnel.OnSuspend() })

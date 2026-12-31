@@ -296,6 +296,21 @@ class MihomoGeneratorHardBugTest {
     }
 
     @Test
+    fun androidPackageProxyPrecedesCnBypassAndSniffsRealAddresses() {
+        val base = EngineFixtures.baseSettings()
+        val req = request(
+            settings = base.copy(bypassCn = true, dns = base.dns.copy(fakeIp = true)),
+            rules = listOf(EngineFixtures.rule("app", RuleType.PACKAGE, "com.example.app", OutboundRefs.profile("exit"))),
+            profiles = listOf(node("default"), node("exit")),
+        ).copy(availableRuleSets = setOf("geosite-cn", "geoip-cn"))
+        val yaml = success(req).content
+        assertTrue(yaml.contains("fake-ip-filter:") && yaml.contains("geosite:cn"))
+        assertTrue(yaml.contains("override-destination: true") && yaml.contains("TLS:"))
+        val app = yaml.indexOf("UID,10123,p_exit")
+        assertTrue(app >= 0 && app < yaml.indexOf("GEOSITE,cn,DIRECT"))
+    }
+
+    @Test
     fun snifferFollowsSniffEnabled() {
         val on = success(request()).content
         assertTrue("sniffEnabled=true 必须生成 sniffer 配置：\n$on", on.contains("sniffer:") && on.contains("override-destination: true"))

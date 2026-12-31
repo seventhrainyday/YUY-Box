@@ -40,7 +40,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     if (!cls) return JNI_ERR;
     owner_lookup = (*env)->GetStaticMethodID(env, cls, "ownerUid", "(JILjava/lang/String;ILjava/lang/String;I)I");
     if (!owner_lookup) return JNI_ERR;
-    owner_report = (*env)->GetStaticMethodID(env, cls, "routeResult", "(JILjava/lang/String;Ljava/lang/String;I)V");
+    owner_report = (*env)->GetStaticMethodID(env, cls, "routeResult", "(JILjava/lang/String;Ljava/lang/String;IZ)V");
     if (!owner_report) return JNI_ERR;
     owner_class = (*env)->NewGlobalRef(env, cls);
     if (!owner_class) return JNI_ERR;
@@ -80,13 +80,13 @@ int lookupUid(long long epoch, int protocol, char *src, int sport, char *dst, in
     return finish_owner_call(env, attached, s, d) ? -1 : uid;
 }
 
-void reportRoute(long long epoch, int uid, char *rule, char *outbound, int failure) {
+void reportRoute(long long epoch, int uid, char *rule, char *outbound, int failure, int domain) {
     int attached = 0;
     JNIEnv *env = owner_env(&attached);
     if (!env) return;
     jstring name = (*env)->NewStringUTF(env, rule);
     jstring tag = name ? (*env)->NewStringUTF(env, outbound) : NULL;
-    if (tag) (*env)->CallStaticVoidMethod(env, owner_class, owner_report, (jlong)epoch, (jint)uid, name, tag, (jint)failure);
+    if (tag) (*env)->CallStaticVoidMethod(env, owner_class, owner_report, (jlong)epoch, (jint)uid, name, tag, (jint)failure, (jboolean)domain);
     finish_owner_call(env, attached, name, tag);
 }
 
