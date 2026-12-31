@@ -155,6 +155,8 @@ object ConnectionManager {
         kernelCheck: Boolean = true,
         /** 1.0.16 健康检查故障转移：在锁外按候选节点预先构建配置，不改写用户设置。 */
         selectedProfileIdOverride: String? = null,
+        /** Health reload must use the same selector default that will be persisted on commit. */
+        healthSelector: com.yuybox.core.model.ProxyGroup? = null,
         /** 用户选择「跳过不支持的规则（本次）」时排除的规则 id（不落库）；null=沿用进程内会话跳过集。 */
         skippedRuleIds: Set<String>? = null,
     ): BuildOutcome = withContext(Dispatchers.IO) {
@@ -228,7 +230,16 @@ object ConnectionManager {
                 "在订阅页面重新启用该订阅，或把选中节点/规则改到其他出站",
             ),
         )
-        val groups = app.repository.snapshotGroups()
+        val storedGroups = app.repository.snapshotGroups()
+        if (healthSelector != null && (selectedProfileIdOverride == null ||
+                storedGroups.firstOrNull { it.id == healthSelector.id } != healthSelector)) {
+            return@withContext BuildOutcome.Failure(listOf(ConfigMessage(
+                "HEALTH_SELECTOR_CHANGED", "groups", "选择组已变化，已放弃构建健康切换配置",
+            )))
+        }
+        val groups = storedGroups.map { group ->
+            if (group.id == healthSelector?.id) group.copy(defaultMemberId = selectedProfileIdOverride) else group
+        }
         // 首项不是用户确认的出口。订阅清空选中项后，后台重载和健康候选预构建都必须等待用户确认。
         if (settings.routeMode != com.yuybox.core.model.RouteMode.DIRECT) {
             fun available(id: String?) = !id.isNullOrBlank() && (

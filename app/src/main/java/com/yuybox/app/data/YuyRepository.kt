@@ -528,6 +528,15 @@ class YuyRepository(
     }
 
     // ---------- 分组 ----------
+    /** Compare the whole group so a health switch cannot overwrite an edit or recreate a deleted group. */
+    internal suspend fun compareAndSetSelectorDefault(expected: ProxyGroup, memberId: String?): Boolean =
+        db.withTransaction {
+            val current = groupDao.getAll().firstOrNull { it.id == expected.id }?.let(::decodeGroup)
+            if (current == null || current != expected || current.type != GroupType.SELECTOR) return@withTransaction false
+            groupDao.upsert(groupEntity(current.copy(defaultMemberId = memberId)))
+            true
+        }
+
     suspend fun saveGroup(group: ProxyGroup, now: Long = System.currentTimeMillis()) {
         val existing = groupDao.getAll().firstOrNull { it.id == group.id }?.let(::decodeGroup)
         val memberIds = if (existing != null && existing.type != group.type) {

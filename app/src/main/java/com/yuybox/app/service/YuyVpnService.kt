@@ -4748,7 +4748,10 @@ class YuyVpnService : VpnService(), EngineHost {
             val reloadFallback: ConnectionManager.BuildOutcome.Success? = null,
         ) : HealthSwitchPlan
 
-        data class Reload(val outcome: ConnectionManager.BuildOutcome.Success) : HealthSwitchPlan
+        data class Reload(
+            val outcome: ConnectionManager.BuildOutcome.Success,
+            val selector: ProxyGroup? = null,
+        ) : HealthSwitchPlan
 
         data class Rejected(val error: String) : HealthSwitchPlan
     }
@@ -5096,7 +5099,7 @@ class YuyVpnService : VpnService(), EngineHost {
             attempted += 1
             lastTargetName = candidate.name
             // 1) 锁外准备：构建候选配置（可能触发规则集下载/内核校验，耗时操作不得持 sessionMutex）。
-            val plan = prepareHealthSwitch(app, settings, groups, candidate)
+            val plan = prepareHealthSwitch(app, settings, candidate)
             if (plan is HealthSwitchPlan.Rejected) {
                 lastError = plan.error
                 failedProfiles.mark(candidate.id)
@@ -5328,7 +5331,6 @@ class YuyVpnService : VpnService(), EngineHost {
     private suspend fun prepareHealthSwitch(
         app: YuyBoxApp,
         settings: AppSettings,
-        groups: List<ProxyGroup>,
         candidate: ProxyProfile,
     ): HealthSwitchPlan {
         val activeEngine = ServiceState.engine.value
@@ -5338,15 +5340,18 @@ class YuyVpnService : VpnService(), EngineHost {
                 "候选需要切换内核（${activeEngine.wire} → ${candidateEngine.wire}），默认不自动切换内核",
             )
         }
+        // Previous candidates may have committed a new default before failing verification.
+        val groups = app.repository.snapshotGroups()
         val group = candidate.groupId?.let { gid -> groups.firstOrNull { it.id == gid } }
-        val selector = group?.takeIf { it.type == GroupType.SELECTOR }
+        // Xray without an explicit default follows selectedProfileId; do not create a fixed default.
+        val selector = group?.takeIf { it.type == GroupType.SELECTOR && activeEngine != KernelEngine.XRAY }
         if (selector != null && activeEngine != KernelEngine.XRAY) {
             val groupTag = ServiceState.groupTags.value[selector.id]
             val candidateTag = ServiceState.activeUrlSession()?.tagFor(candidate)
             if (groupTag != null && candidateTag != null) {
                 val previousTag = ServiceState.groups.value[groupTag]?.selectedTag?.takeIf { it.isNotBlank() }
                     ?: settings.selectedProfileId?.let { ServiceState.profileTags.value[it] }
-                val fallback = (buildCandidateConfig(app, candidate) as? CandidateBuild.Ready)?.outcome
+                val fallback = (buildCandidateConfig(app, candidate, selector) as? CandidateBuild.Ready)?.outcome
                 return HealthSwitchPlan.Selector(
                     group = selector,
                     groupTag = groupTag,
@@ -5356,15 +5361,21 @@ class YuyVpnService : VpnService(), EngineHost {
                 )
             }
         }
-        return when (val build = buildCandidateConfig(app, candidate)) {
-            is CandidateBuild.Ready -> HealthSwitchPlan.Reload(build.outcome)
+        return when (val build = buildCandidateConfig(app, candidate, selector)) {
+            is CandidateBuild.Ready -> HealthSwitchPlan.Reload(build.outcome, selector)
             is CandidateBuild.Failed -> HealthSwitchPlan.Rejected(build.error)
         }
     }
 
     /** 1.0.16 按候选节点在锁外预构建配置（不改写用户设置：selectedProfileIdOverride）。 */
-    private suspend fun buildCandidateConfig(app: YuyBoxApp, candidate: ProxyProfile): CandidateBuild =
-        when (val outcome = ConnectionManager.build(app, selectedProfileIdOverride = candidate.id)) {
+    private suspend fun buildCandidateConfig(
+        app: YuyBoxApp,
+        candidate: ProxyProfile,
+        selector: ProxyGroup?,
+    ): CandidateBuild =
+        when (val outcome = ConnectionManager.build(
+            app, selectedProfileIdOverride = candidate.id, healthSelector = selector,
+        )) {
             is ConnectionManager.BuildOutcome.Success -> if (outcome.engine == KernelEngine.XRAY &&
                 outcome.finalTag != outcome.profileTags[candidate.id]
             ) {
@@ -5411,18 +5422,37 @@ class YuyVpnService : VpnService(), EngineHost {
         )
         val latestCandidate = latestProfiles.firstOrNull { it.id == candidate.id && it.usable }
         if (latestCandidate == null || latestCurrent?.id != expectedCurrentId ||
+            latestCandidate != candidate ||
             !NodeHealthPolicy.isEnabled(
                 true, latestSettings.selectedProfileId, latestProfiles, latestGroups, latestSettings.routeMode,
             )
         ) {
             return HealthSwitchAttempt(false, "节点或选中设置已变化，已放弃切换", aborted = true)
         }
+        val expectedSelector = when (plan) {
+            is HealthSwitchPlan.Selector -> plan.group
+            is HealthSwitchPlan.Reload -> plan.selector
+            is HealthSwitchPlan.Rejected -> null
+        }
+        if (expectedSelector != null && latestGroups.firstOrNull { it.id == expectedSelector.id } != expectedSelector) {
+            return HealthSwitchAttempt(false, "选择组已变化，已放弃切换", aborted = true)
+        }
         return when (plan) {
             is HealthSwitchPlan.Selector -> commitSelectorSwitch(app, latestSettings, plan, latestCandidate)
-            is HealthSwitchPlan.Reload -> commitReloadSwitch(app, latestSettings, plan.outcome, latestCandidate.id)
+            is HealthSwitchPlan.Reload -> commitReloadSwitch(app, latestSettings, plan.outcome, latestCandidate.id, plan.selector)
             is HealthSwitchPlan.Rejected -> HealthSwitchAttempt(false, plan.error)
         }
     }
+
+    private fun healthSelectionPersistence(app: YuyBoxApp) = HealthSelectionPersistence(
+        setDefault = app.repository::compareAndSetSelectorDefault,
+        setSelected = { expected, replacement ->
+            val (before, _) = app.settingsRepository.update { current ->
+                if (current.selectedProfileId == expected) current.copy(selectedProfileId = replacement) else current
+            }
+            before.selectedProfileId == expected
+        },
+    )
 
     /** 1.0.16 SELECTOR 组内切换：selectOutbound 同步成功后落盘 selectedProfileId 并同步标题/active meta。 */
     private suspend fun commitSelectorSwitch(
@@ -5431,13 +5461,12 @@ class YuyVpnService : VpnService(), EngineHost {
         plan: HealthSwitchPlan.Selector,
         candidate: ProxyProfile,
     ): HealthSwitchAttempt {
-        val previousSelected = settings.selectedProfileId
         val error = EngineCommands.selectOutbound(plan.groupTag, plan.candidateTag)
         if (error == null) {
             // 1.0.15 #6：引擎 selectOutbound 切组内节点后同步落盘 selectedProfileId，
             // 避免 UI/重启仍回旧值；保存失败则把内核组内选择回滚到切换前的节点。
             val saved = runCatching {
-                app.settingsRepository.update { cur -> cur.copy(selectedProfileId = candidate.id) }
+                healthSelectionPersistence(app).save(settings.selectedProfileId, candidate.id, plan.group)
             }
             if (saved.isSuccess) {
                 syncSelectorMetaAfterSwitch(app, plan, candidate)
@@ -5466,14 +5495,6 @@ class YuyVpnService : VpnService(), EngineHost {
                     "health: persist selectedProfileId failed and no previous selected tag to roll back; " +
                         "kernel now selects candidate '${candidate.name}'",
                 )
-            }
-            runCatching {
-                // 24：只回滚本次写入且仍等于候选值的 selectedProfileId（不覆盖并发切节点）。
-                app.settingsRepository.update { cur ->
-                    com.yuybox.app.data.SettingsRollback.selectedProfileId(
-                        cur, written = candidate.id, previous = previousSelected,
-                    )
-                }
             }
             val detail = NodeHealthPolicy.persistSelectionFailedDetail(
                 saveError = saveError,
@@ -5505,7 +5526,7 @@ class YuyVpnService : VpnService(), EngineHost {
         serviceLog(ServiceState.LEVEL_WARN, "health: selectOutbound failed, falling back to reload: $selectorError")
         val fallback = plan.reloadFallback
             ?: return HealthSwitchAttempt(false, "切换组内节点失败：$selectorError")
-        val reloadAttempt = commitReloadSwitch(app, settings, fallback, candidate.id)
+        val reloadAttempt = commitReloadSwitch(app, settings, fallback, candidate.id, plan.group)
         return if (reloadAttempt.error != null) {
             reloadAttempt.copy(error = listOfNotNull(selectorError, reloadAttempt.error).joinToString("；"))
         } else {
@@ -5557,56 +5578,57 @@ class YuyVpnService : VpnService(), EngineHost {
         settings: AppSettings,
         outcome: ConnectionManager.BuildOutcome.Success,
         candidateId: String,
+        selector: ProxyGroup? = null,
     ): HealthSwitchAttempt {
-        val previousSelected = settings.selectedProfileId
+        val persistence = healthSelectionPersistence(app)
         val saved = runCatching {
-            app.settingsRepository.update { cur -> cur.copy(selectedProfileId = candidateId) }
+            persistence.save(settings.selectedProfileId, candidateId, selector)
         }
         if (saved.isFailure) {
             val saveError = LogRedactor.redact(saved.exceptionOrNull()?.message ?: "保存选中节点失败")
             return HealthSwitchAttempt(false, saveError)
         }
-        // persistActive 里的 selectedMemberTag 按选中节点计算：用候选节点覆盖后的 settings 持久化。
-        ConnectionManager.persistActive(
-            app,
-            outcome.copy(settings = outcome.settings.copy(selectedProfileId = candidateId)),
-        )
-        val load = activeStore().load()
-        if (load !is ActiveLoadResult.Ready) {
-            runCatching {
-                app.settingsRepository.update { cur ->
-                    com.yuybox.app.data.SettingsRollback.selectedProfileId(
-                        cur, written = candidateId, previous = previousSelected,
-                    )
-                }
+        val selection = saved.getOrThrow()
+        // A failed reload restores both stores; a newer user edit remains untouched.
+        try {
+            // persistActive 里的 selectedMemberTag 按选中节点计算：用候选节点覆盖后的 settings 持久化。
+            ConnectionManager.persistActive(
+                app,
+                outcome.copy(settings = outcome.settings.copy(selectedProfileId = candidateId)),
+            )
+            val load = activeStore().load()
+            if (load !is ActiveLoadResult.Ready) {
+                persistence.rollback(selection)
+                val message = (load as? ActiveLoadResult.Unavailable)?.message ?: "活动配置读取失败"
+                return HealthSwitchAttempt(false, message)
             }
-            val message = (load as? ActiveLoadResult.Unavailable)?.message ?: "活动配置读取失败"
-            return HealthSwitchAttempt(false, message)
-        }
-        val expectedHash = ConfigHash.of(
-            load.meta.engine,
-            load.meta.format,
-            load.config,
-            com.yuybox.app.engine.TunFingerprint.of(load.meta.engine, resolveSessionSettings(settings, load.meta)),
-            com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
-        )
-        reloadSessionLocked(load.config, settings, load.meta, source = SOURCE_HEALTH_FAILOVER)
-        val started = ServiceState.status.value == ConnectionStatus.STARTED
-        val applied = started && currentConfigHash == expectedHash
-        val reloadOutcome = NodeHealthPolicy.classifyFailoverReload(started, applied)
-        if (reloadOutcome == NodeHealthPolicy.FailoverReloadOutcome.APPLIED) {
-            return HealthSwitchAttempt(switched = true, reloadOutcome = reloadOutcome)
-        }
-        // 未生效（已回滚或失败）：设置恢复为旧节点，不留下 selectedProfileId 指向未运行的新节点。
-        runCatching {
-            app.settingsRepository.update { cur ->
-                com.yuybox.app.data.SettingsRollback.selectedProfileId(
-                    cur, written = candidateId, previous = previousSelected,
-                )
+            val expectedHash = ConfigHash.of(
+                load.meta.engine,
+                load.meta.format,
+                load.config,
+                com.yuybox.app.engine.TunFingerprint.of(load.meta.engine, resolveSessionSettings(settings, load.meta)),
+                com.yuybox.app.util.ConfigDataFingerprint.of(filesDir),
+            )
+            reloadSessionLocked(load.config, settings, load.meta, source = SOURCE_HEALTH_FAILOVER)
+            val started = ServiceState.status.value == ConnectionStatus.STARTED
+            val applied = started && currentConfigHash == expectedHash
+            val reloadOutcome = NodeHealthPolicy.classifyFailoverReload(started, applied)
+            if (reloadOutcome == NodeHealthPolicy.FailoverReloadOutcome.APPLIED) {
+                return HealthSwitchAttempt(switched = true, reloadOutcome = reloadOutcome)
             }
+            // 未生效（已回滚或失败）：设置恢复为旧节点，不留下 selectedProfileId 指向未运行的新节点。
+            persistence.rollback(selection)
+            val detail = ServiceState.error.value?.takeIf { it.isNotBlank() } ?: "重载未生效"
+            return HealthSwitchAttempt(false, error = detail, reloadOutcome = reloadOutcome)
+        } catch (failure: Throwable) {
+            try {
+                persistence.rollback(selection)
+            } catch (rollbackFailure: Throwable) {
+                serviceLog(ServiceState.LEVEL_WARN, "health: restoring selection/default failed: ${rollbackFailure.javaClass.simpleName}")
+                failure.addSuppressed(rollbackFailure)
+            }
+            throw failure
         }
-        val detail = ServiceState.error.value?.takeIf { it.isNotBlank() } ?: "重载未生效"
-        return HealthSwitchAttempt(false, error = detail, reloadOutcome = reloadOutcome)
     }
 
     private fun refreshTrafficSplit() {
