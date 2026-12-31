@@ -2,12 +2,19 @@ package com.yuybox.app.logging
 
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.RouteMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionSettingsLogTest {
+    @Test
+    fun activeLogLevelIsRecordedSoPersistedDebugPreferencesAreVisible() {
+        assertTrue(SessionSettingsLog.describe(AppSettings()).contains("logLevel=info"))
+        assertTrue(SessionSettingsLog.describe(AppSettings(logLevel = LogLevel.DEBUG)).contains("logLevel=debug"))
+    }
+
     @Test
     fun disabledIpv6IsExplicitlyLoggedAsUserSetting() {
         val text = SessionSettingsLog.describe(AppSettings(ipv6Mode = Ipv6Mode.DISABLED, routeMode = RouteMode.RULE, bypassCn = true))

@@ -25,6 +25,6 @@ object SessionSettingsLog {
             Ipv6Mode.PROXY_ONLY ->
                 "IPv6 mode=proxy-only by setting: public IPv6 proxied, LAN IPv6 bypassed"
         }
-        return "settings: routeMode=${settings.routeMode.name.lowercase()} bypassCn=${settings.bypassCn} bypassLan=${settings.bypassLan} sniffEnabled=${settings.sniffEnabled} $ipv6"
+        return "settings: routeMode=${settings.routeMode.name.lowercase()} logLevel=${settings.logLevel.wire} bypassCn=${settings.bypassCn} bypassLan=${settings.bypassLan} sniffEnabled=${settings.sniffEnabled} $ipv6"
     }
 }
