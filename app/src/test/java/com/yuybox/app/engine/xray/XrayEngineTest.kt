@@ -14,13 +14,20 @@ import com.yuybox.app.engine.HostNetwork
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.SocketOwner
 import com.yuybox.app.engine.TunRequest
+import com.yuybox.app.service.ActiveMeta
+import com.yuybox.app.service.HealthProbeErrorCode
+import com.yuybox.app.service.SessionNetwork
+import com.yuybox.app.service.sessionProbe
+import com.yuybox.app.service.toEngineSession
 import com.yuybox.core.config.ConfigFormat
+import com.yuybox.core.config.RouteProbeListener
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.DnsServerConfig
 import com.yuybox.core.model.DnsSettings
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.PerAppVpnMode
+import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -42,8 +49,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 /**
  * 纯 JVM 测试：用 FakeBridge/FakeHost 验证 XrayEngine 的启动、TUN 请求、遥测、
@@ -153,6 +164,64 @@ class XrayEngineTest {
         assertTrue("$operation 应抛 EngineException，实际=$thrown", thrown is EngineException)
         val message = thrown?.message.orEmpty()
         assertTrue("$operation 应明确说明 Xray 不支持：$message", message.contains("Xray 不支持"))
+    }
+
+    @Test
+    fun privateHealthConnectUsesTheCommittedAccountOnStartReloadAndRollback() = runBlocking {
+        val dir = Files.createTempDirectory("xray-health").toFile()
+        val bridge = FakeBridge()
+        val engine = XrayEngine(bridge = bridge, verifyProbePeer = { it.inetAddress.isLoopbackAddress })
+        val settings = AppSettings(defaultEngine = KernelEngine.XRAY, localMixedEnabled = false)
+        fun listener() = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 15_000 }
+        fun build(server: ServerSocket, mode: RouteMode): EngineSession {
+            val current = settings.copy(routeMode = mode)
+            val probe = checkNotNull(sessionProbe(current, null) { server.localPort })
+            val meta = ActiveMeta(engine = KernelEngine.XRAY, format = ConfigFormat.XRAY_JSON,
+                finalTag = "p_a", profileTags = mapOf("a" to "p_a"), network = SessionNetwork(false, emptyList()),
+                routeProbe = probe)
+            val active = meta.toEngineSession(CONFIG_WITH_STATS, current, dir, File(dir, "active"))
+            assertTrue(active.routeProbe === probe)
+            return active
+        }
+        suspend fun checkConnect(server: ServerSocket, active: EngineSession) {
+            val probe = checkNotNull(active.routeProbe)
+            val auth = okhttp3.Credentials.basic(RouteProbeListener.HEALTH_USER, probe.healthPassword)
+            val received = FutureTask {
+                server.accept().use { client ->
+                    client.soTimeout = 3_000
+                    val input = client.getInputStream().bufferedReader()
+                    assertEquals("CONNECT health.example:443 HTTP/1.1", input.readLine())
+                    val headers = generateSequence { input.readLine()?.takeIf(String::isNotEmpty) }.toList()
+                    assertTrue(headers.single { it.startsWith("Proxy-Authorization:", true) }.endsWith(" $auth"))
+                    client.getOutputStream().write("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n".toByteArray())
+                }
+            }
+            Thread(received).start()
+            val error = runCatching { engine.urlTestForHealth("p_a", "https://health.example/", 3_000) }.exceptionOrNull()
+            received.get(5, TimeUnit.SECONDS)
+            assertEquals(HealthProbeErrorCode.LOCAL_INBOUND_UNAVAILABLE, HealthProbeErrorCode.parse(error?.message.orEmpty()))
+            assertFalse(error?.message.orEmpty().contains(probe.healthPassword))
+        }
+        try {
+            listener().use { first ->
+                listener().use { second ->
+                    val original = build(first, RouteMode.RULE)
+                    val updated = build(second, RouteMode.GLOBAL)
+                    engine.start(original, FakeHost())
+                    checkConnect(first, original)
+                    engine.reload(updated)
+                    checkConnect(second, updated)
+                    bridge.startError = "bad config"
+                    assertTrue(runCatching { engine.reload(original) }.isFailure)
+                    bridge.startError = null
+                    engine.reload(updated)
+                    checkConnect(second, updated)
+                }
+            }
+        } finally {
+            engine.stop()
+            dir.deleteRecursively()
+        }
     }
 
     @Test

@@ -2705,21 +2705,7 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     private fun buildEngineSession(config: String, settings: AppSettings, meta: ActiveMeta): EngineSession =
-        EngineSession(
-            engine = meta.engine,
-            config = config,
-            format = meta.format,
-            configPath = File(File(filesDir, ACTIVE_DIR), ActiveMeta.configFileName(meta.format)).absolutePath,
-            workingDir = filesDir.absolutePath,
-            settings = resolveSessionSettings(settings, meta),
-            profileTags = meta.profileTags,
-            tagProfiles = meta.tagProfiles,
-            finalTag = meta.finalTag,
-            chainHopTags = meta.chainHopTags,
-            chainHopProfiles = meta.chainHopProfiles,
-            groupTags = meta.groupTags,
-            routeProbe = meta.privateProbe(settings),
-        )
+        meta.toEngineSession(config, resolveSessionSettings(settings, meta), filesDir, File(filesDir, ACTIVE_DIR))
 
     /**
      * 锁内启动（新）引擎：先停旧引擎并关 TUN（Builder.establish 同时只能有一个），再创建新引擎并附加事件收集。
