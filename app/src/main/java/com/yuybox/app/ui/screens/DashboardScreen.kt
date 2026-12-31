@@ -125,13 +125,18 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
         ui.groups.firstOrNull { it.id == ui.settings.selectedProfileId && it.type == GroupType.CHAIN }
     }
     var availableDp by remember { androidx.compose.runtime.mutableIntStateOf(660) }
+    var headerDp by remember { androidx.compose.runtime.mutableIntStateOf(50) }
     val density = androidx.compose.ui.platform.LocalDensity.current
     LazyColumn(
         modifier = modifier.onSizeChanged { availableDp = with(density) { it.height.toDp().value.toInt() } },
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        item(key = "brand") { DashboardHeader(viewModel) }
+        item(key = "brand") {
+            DashboardHeader(viewModel, Modifier.onSizeChanged {
+                headerDp = with(density) { it.height.toDp().value.toInt() }
+            })
+        }
         if (ui.serviceStatus == ConnectionStatus.FAILED && !ui.serviceError.isNullOrBlank()) {
             item(key = "failed") { InfoBanner(ui.serviceError!!, tone = BannerTone.ERROR) }
         }
@@ -181,7 +186,7 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
             }
         }
         item(key = "hero") { StatusHeroCard(ui, viewModel, selected, selectedChain, profilesById) }
-        item(key = "traffic") { TrafficCards(ui.serviceStatus, ui.startedAt, viewModel, dashboardChartHeight(availableDp), motion) }
+        item(key = "traffic") { TrafficCards(ui.serviceStatus, ui.startedAt, viewModel, dashboardChartHeight(availableDp, headerDp), motion) }
         item(key = "kernel-route") { KernelAndRoutes(ui, viewModel) }
         item(key = "power") { PowerOrb(ui, viewModel, motion) }
         item(key = "quick") { QuickToggles(ui, viewModel) }
@@ -329,9 +334,9 @@ private fun connectionTitle(status: ConnectionStatus): String = when(status) {
 }
 
 @Composable
-private fun DashboardHeader(viewModel: MainViewModel) {
+private fun DashboardHeader(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val scheme=MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
             GlassCapsule(Modifier.size(50.dp)) {
                 Image(painterResource(com.yuybox.app.R.drawable.ic_launcher_foreground),null,Modifier.fillMaxSize().graphicsLayer { scaleX = 1.48f; scaleY = 1.48f })

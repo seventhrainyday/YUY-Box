@@ -17,7 +17,8 @@ internal fun dashboardUptime(connected: Boolean, startedAt: Long, now: Long): St
 
 /** Reserve the header, expanded status/traffic labels, selectors, spacing and full power halo.
  * Keep a readable chart and allow scrolling on very small displays and with large fonts. */
-internal fun dashboardChartHeight(availableDp: Int) = (availableDp - 655).coerceIn(40, 94)
+internal fun dashboardChartHeight(availableDp: Int, headerDp: Int = 50) =
+    (availableDp - 655 - (headerDp - 50).coerceAtLeast(0)).coerceIn(40, 94)
 
 internal fun dashboardShowsNode(direct: Boolean, chain: Boolean, connected: Boolean,
     pending: Boolean, selectedName: String?, connectedName: String): Boolean =

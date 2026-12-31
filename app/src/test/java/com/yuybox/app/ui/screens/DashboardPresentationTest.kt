@@ -18,6 +18,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DashboardPresentationTest {
+    @Test fun fullBuildIdentitySharesTheAvailableHeightWithTheChart() {
+        val oldBudget = 50 + dashboardChartHeight(740, 50)
+        assertEquals(oldBudget, 72 + dashboardChartHeight(740, 72))
+        assertEquals(40, dashboardChartHeight(480, 110))
+    }
+
     @Test fun motionRequiresALiveSessionAnInteractiveDeviceAndFullPower() {
         val started = ConnectionStatus.STARTED
         assertTrue(dashboardMotionAllowed(started, interactive = true, powerSave = false, animationsEnabled = true))
