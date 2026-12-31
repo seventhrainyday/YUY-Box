@@ -89,6 +89,8 @@ internal class KernelLogSampler(
     private fun category(entry: EngineLog): String? {
         if (entry.pinned || entry.level.ordinal < EngineLogLevel.INFO.ordinal) return null
         val message = entry.message
+        // Kernels also write failures at INFO/DEBUG. Never hide one inside a routine category.
+        if (FAILURE_MARKERS.any { message.contains(it, ignoreCase = true) }) return null
         // Keep actual routing outcomes and application/probe evidence, even at DEBUG.
         if (message.contains("app-route", ignoreCase = true) ||
             message.contains("package_name", ignoreCase = true) ||
@@ -99,7 +101,9 @@ internal class KernelLogSampler(
 
         if (entry.level == EngineLogLevel.INFO) {
             return when {
-                message.contains("router: found process path:") -> "owner-lookup"
+                message.contains("router: found process path:") ||
+                    message.contains("router: found package name:") ||
+                    message.contains("router: found package names:") -> "owner-lookup"
                 message.contains("inbound/") && (
                     message.contains("inbound connection from ") || message.contains("inbound connection to ") ||
                         message.contains("inbound packet connection from ") || message.contains("inbound DNS packet from ")
@@ -113,7 +117,7 @@ internal class KernelLogSampler(
         }
         return when {
             message.contains("router: found fakeip domain:") -> "fakeip-lookup"
-            message.contains("router: sniffed protocol:") -> "sniff"
+            message.contains("router: sniffed protocol:") || message.contains("router: sniffed packet protocol:") -> "sniff"
             (message.contains("router: pre-match[") || message.contains("router: match[")) &&
                 message.contains("=> sniff") -> "sniff-rule"
             message.contains("dns: exchanged ") || message.contains("dns: lookup ") ||
@@ -131,5 +135,13 @@ internal class KernelLogSampler(
                 message.startsWith("REALITY Authentication:") -> "tls-handshake-detail"
             else -> null
         }
+    }
+
+    private companion object {
+        val FAILURE_MARKERS = listOf(
+            "failed", "failure", "error", "timeout", "timed out", "deadline", "refused",
+            "reject", "unreachable", "unavailable", "no such host", "not found", "missing",
+            "canceled", "cancelled", "closed", "eof", "nxdomain", "servfail", "no address", "empty",
+        )
     }
 }

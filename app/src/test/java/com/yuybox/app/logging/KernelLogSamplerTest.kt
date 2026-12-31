@@ -65,6 +65,51 @@ class KernelLogSamplerTest {
         assertEquals(0, sampler.bucketCount())
     }
 
+    @Test fun androidPackageLookupChatterIsSampledWithoutLosingApplicationRoutingDecisions() {
+        val sampler = KernelLogSampler()
+        for (label in listOf("found package name:", "found package names:")) {
+            sampler.reset()
+            val originals = (1..100).map {
+                EngineLog(EngineLogLevel.INFO, "INFO[0000] [$it 1ms] router: $label sample.app$it")
+            }
+            assertEquals(originals.take(2), originals.flatMap { sampler.sample(it, "sing-box", 1_000L) })
+            val decision = EngineLog(EngineLogLevel.INFO, "[app-route] PACKAGE sample.app1 uid=10123 => proxy")
+            repeat(5) { assertEquals(listOf(decision), sampler.sample(decision, "sing-box", 1_000L)) }
+            assertTrue(sampler.drain(11_000L).single().message.contains("category=owner-lookup samples=2 suppressed=98"))
+        }
+    }
+
+    @Test fun failuresWithinRecognizedLowLevelTemplatesAlwaysPassAtInfoDebugAndTrace() {
+        val sampler = KernelLogSampler()
+        val failures = listOf(
+            "dns: lookup domain sample.example: i/o timeout",
+            "dns: exchanged sample.example NXDOMAIN",
+            "dns: cached empty response for sample.example",
+            "[DNS] lookup failed: SERVFAIL",
+            "app/dns: no address found for sample.example",
+            "router: found fakeip domain: missing record",
+            "router: found package name: unavailable",
+            "transport/internet: dialing to sample.example failed: EOF",
+            "transport/internet/raw: dialing TCP to sample.example: connection refused",
+            "REALITY Authentication: verification failed",
+            "dns: lookup sample.example canceled",
+        )
+        for (level in listOf(EngineLogLevel.INFO, EngineLogLevel.DEBUG, EngineLogLevel.TRACE)) {
+            val entries = failures.map { EngineLog(level, it) }
+            repeat(10) { assertEquals(entries, entries.flatMap { sampler.sample(it, "xray", 1_000L) }) }
+        }
+        assertEquals(0, sampler.bucketCount())
+    }
+
+    @Test fun packetSniffBoilerplateUsesTheSameBoundedCategory() {
+        val sampler = KernelLogSampler()
+        val entries = (1..20).map {
+            EngineLog(EngineLogLevel.DEBUG, "DEBUG[0001] [$it 1ms] router: sniffed packet protocol: quic sample.example")
+        }
+        assertEquals(entries.take(2), entries.flatMap { sampler.sample(it, "mihomo", 1_000L) })
+        assertTrue(sampler.drain(11_000L).single().message.contains("category=sniff samples=2 suppressed=18"))
+    }
+
     @Test fun infoTransportChatterIsSampledWhileActualRoutingOutcomeRemainsIntact() {
         val gate = EngineLogSeqGate()
         val input = (1..100).map {
