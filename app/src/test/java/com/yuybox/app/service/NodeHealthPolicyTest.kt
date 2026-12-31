@@ -667,6 +667,23 @@ class NodeHealthPolicyTest {
     }
 
     @Test
+    fun onlyTheEffectivePinnedXraySelectorIsMonitorOnly() {
+        val active = profile("b", groupId = "g")
+        val pinned = group("g", GroupType.SELECTOR).copy(defaultMemberId = active.id)
+        for (engine in KernelEngine.entries) {
+            assertEquals(engine == KernelEngine.XRAY, NodeHealthPolicy.monitorOnly(engine, pinned, active))
+        }
+        for (other in listOf(null, pinned.copy(defaultMemberId = null), pinned.copy(defaultMemberId = "missing"),
+            pinned.copy(id = "other"), pinned.copy(type = GroupType.FOLDER))) {
+            assertFalse(NodeHealthPolicy.monitorOnly(KernelEngine.XRAY, other, active))
+        }
+        val scope = NodeHealthPolicy.monitorScopeDescription(true, KernelEngine.XRAY, RouteMode.RULE, pinned.type, true)
+        assertTrue("仅监控" in scope && "不自动切换" in scope)
+        assertTrue("清除" in NodeHealthPolicy.fixedSelectorNotice(true, 3))
+        assertTrue("Monitoring only" in NodeHealthPolicy.fixedSelectorNotice(false, 3))
+    }
+
+    @Test
     fun xrayMonitorsTheFixedSelectorMemberAndAllowsItsPrivateProbe() {
         val chosen = profile("a", groupId = "g")
         val actual = profile("b", groupId = "g")

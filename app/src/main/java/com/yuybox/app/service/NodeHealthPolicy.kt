@@ -339,6 +339,17 @@ object NodeHealthPolicy {
         return profiles.firstOrNull { it.id == currentId } ?: selected
     }
 
+    /** An explicit Xray selector default takes precedence over any reloaded selectedProfileId. */
+    fun monitorOnly(engine: KernelEngine, group: ProxyGroup?, current: ProxyProfile): Boolean =
+        engine == KernelEngine.XRAY && group?.type == GroupType.SELECTOR && group.id == current.groupId &&
+            group.defaultMemberId == current.id
+
+    fun fixedSelectorNotice(isChinese: Boolean, failures: Int): String = if (isChinese) {
+        "Xray 选择组的固定默认节点已连续 $failures 次探活失败。当前仅监控，请手动更换或清除组默认成员后重连。"
+    } else {
+        "The fixed Xray selector default failed $failures consecutive checks. Monitoring only. Change or clear the group default and reconnect."
+    }
+
     /**
      * 候选范围：同 SELECTOR/FOLDER 分组成员，或同订阅的未分组节点。URL_TEST/CHAIN 组不接管。
      * 过滤掉当前节点、已失败节点与不可用（禁用/协议不支持/地址不完整）节点。
@@ -604,6 +615,7 @@ object NodeHealthPolicy {
         engine: KernelEngine,
         routeMode: RouteMode,
         groupType: GroupType?,
+        monitorOnly: Boolean = false,
     ): String {
         val groupLabel = when (groupType) {
             GroupType.SELECTOR -> if (isChinese) "SELECTOR 组当前选中节点" else "the SELECTOR group's current node"
@@ -614,11 +626,13 @@ object NodeHealthPolicy {
         }
         return if (isChinese) {
             "健康检查仅覆盖单节点（当前为 $groupLabel）。URL_TEST/CHAIN 组与 detour 链不接管。路由模式为 ${routeMode.name}。" +
-                if (engine == KernelEngine.XRAY) "Xray 通过独立认证通道向当前节点发送 HTTPS HEAD（443 端口），不经用户路由规则。"
+                if (engine == KernelEngine.XRAY) "Xray 通过独立认证通道向当前节点发送 HTTPS HEAD（443 端口），不经用户路由规则。" +
+                    if (monitorOnly) "选择组已固定默认成员，仅监控并通知，不自动切换。" else ""
                 else "${engine.wire} 按节点 tag 直接测速，不经用户路由规则。"
         } else {
             "Health checks cover a single node only ($groupLabel). URL_TEST/CHAIN groups and detour chains are excluded. Mode ${routeMode.name}. " +
-                if (engine == KernelEngine.XRAY) "Xray sends HTTPS HEAD requests on port 443 through the selected node using a private authenticated listener."
+                if (engine == KernelEngine.XRAY) "Xray sends HTTPS HEAD requests on port 443 through the selected node using a private authenticated listener." +
+                    if (monitorOnly) " Fixed selector default. Monitoring and alerts only." else ""
                 else "${engine.wire} tests the node tag directly."
         }
     }

@@ -4875,8 +4875,9 @@ class YuyVpnService : VpnService(), EngineHost {
         val engine = ServiceState.engine.value
         // 1.0.16 监控范围明示：范围变化时写一次 INFO 日志（设置页有同样说明）。
         val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
-        val groupType = current.groupId?.let { gid -> groups.firstOrNull { it.id == gid }?.type }
-        val scopeNote = NodeHealthPolicy.monitorScopeDescription(isChinese, engine, settings.routeMode, groupType)
+        val group = current.groupId?.let { gid -> groups.firstOrNull { it.id == gid } }
+        val monitorOnly = NodeHealthPolicy.monitorOnly(engine, group, current)
+        val scopeNote = NodeHealthPolicy.monitorScopeDescription(isChinese, engine, settings.routeMode, group?.type, monitorOnly)
         if (scopeNote != state.lastScopeNote) {
             state.lastScopeNote = scopeNote
             serviceLog(ServiceState.LEVEL_INFO, "health: $scopeNote")
@@ -4931,6 +4932,18 @@ class YuyVpnService : VpnService(), EngineHost {
                     (probe.code?.let { " (code=${it.name})" } ?: ""),
             )
             is NodeHealthDecision.Failover -> {
+                if (monitorOnly) {
+                    // Reloading another selectedProfileId would keep the explicit default.
+                    // Never mark a candidate failed or spend its cooldown on that no-op.
+                    if (failoverGuard.shouldNotifyNoCandidate()) {
+                        failoverGuard.onNoCandidateNotified()
+                        val notice = NodeHealthPolicy.fixedSelectorNotice(isChinese, decision.consecutiveFailures)
+                        serviceLog(ServiceState.LEVEL_WARN, "health: $notice")
+                        postHealthAlertWithRetry(isChinese, notice)
+                    }
+                    delay(intervalMs)
+                    return
+                }
                 failedProfiles.mark(current.id)
                 val remainingMs = failoverGuard.cooldownRemainingMs(settings.nodeHealthCheckCooldownSeconds)
                 if (remainingMs > 0L) {

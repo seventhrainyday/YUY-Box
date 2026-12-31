@@ -556,11 +556,13 @@ private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: Settings
                 SwitchRow(
                     title = tr("节点健康检查（自动故障转移）", "Node health check (auto failover)"),
                     subtitle = tr(
-                        "默认开启。单节点模式下周期 URL 探活；连续 3 次失败自动切换到同订阅/分组内延迟最低且已启用的可用节点，并通知原因与新节点。" +
+                        "默认开启。单节点连续 3 次探活失败时，尝试切换到同订阅或分组内延迟最低的可用节点。" +
+                            "Xray 选择组的固定默认成员仅监控并通知。需要自动切换时请清除组默认成员后重连。" +
                             "监控范围：仅单节点（未分组/文件夹节点、SELECTOR 组当前选中节点）；URL_TEST/CHAIN 组与 detour 链不接管；" +
                             "sing-box 和 Mihomo 按节点标签探活，Xray 经独立认证通道向当前节点发送 HTTPS 请求。探活不需要开启本地入站，也不受用户路由规则影响。" +
                             "切换后已建立的存量长连接不会自动断开，仍走旧节点直到重连；息屏时探活间隔拉长。",
-                        "On by default. Periodic URL probes in single-node mode; after 3 consecutive failures, switches to the lowest-latency enabled usable node in the same group/subscription and notifies the reason and new node. " +
+                        "After 3 consecutive failures, tries the lowest-latency available node in the same group or subscription. " +
+                            "Fixed Xray selector defaults support monitoring and alerts only. Clear the default and reconnect to allow failover. " +
                             "Scope: single node only (ungrouped/folder node, SELECTOR group's current node); URL_TEST/CHAIN groups and detour chains are not taken over; " +
                             "sing-box and Mihomo probe the node by tag. Xray sends HTTPS requests through the selected node using a private authenticated listener. Probes work with the local proxy off and bypass user routing rules. " +
                             "Existing long-lived connections are not closed and keep using the old node until they reconnect; probe interval is longer with the screen off.",
