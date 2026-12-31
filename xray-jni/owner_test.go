@@ -308,3 +308,39 @@ func TestAndroidOwnerTunIPv6Policy(t *testing.T) {
 		}
 	}
 }
+
+func TestAndroidOwnerHealthRuleScope(t *testing.T) {
+	const listener = `{"tag":"route-probe","protocol":"http","listen":"127.0.0.1","port":2081,"settings":{"accounts":[{"user":"yuy-health","pass":"test-only"}]}}`
+	const health = `{"type":"field","inboundTag":["route-probe"],"user":["yuy-health"],"outboundTag":"p_selected"}`
+	base := fmt.Sprintf(ownerConfig, 1081, 1082, "block")
+	base = strings.Replace(base, `"inbounds":[`, `"inbounds":[`+listener+",", 1)
+	check := func(text string, guard *session.AndroidOwnerGuard, valid bool) {
+		t.Helper()
+		cfg, err := serial.LoadJSONConfig(strings.NewReader(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ownerContext(cfg, 1, guard); (err == nil) != valid {
+			t.Fatalf("owner validation expected valid=%t, got %v", valid, err)
+		}
+	}
+	withHealth := strings.Replace(base, `"rules":[`, `"rules":[`+health+",", 1)
+	check(withHealth, jniOwnerGuard(1), true)
+	check(withHealth, nil, false)
+	for _, tc := range []struct{ from, to string }{
+		{`"user":"yuy-health"`, `"user":"other"`},
+		{`["route-probe"]`, `["tun-in"]`},
+		{`["route-probe"]`, `["route-probe","mixed-in"]`},
+		{`["yuy-health"]`, `["yuy-health","yuy-probe"]`},
+		{`["yuy-health"]`, `["yuy-uid-10123"]`},
+		{`"inboundTag":["route-probe"]`, `"ruleTag":"yuy-app-PACKAGE-1","inboundTag":["route-probe"]`},
+		{`"outboundTag":"p_selected"`, `"outboundTag":"missing"`},
+		{`"outboundTag":"p_selected"`, `"balancerTag":"missing"`},
+	} {
+		changed := strings.Replace(withHealth, tc.from, tc.to, 1)
+		if changed == withHealth {
+			t.Fatal("missing test field")
+		}
+		check(changed, jniOwnerGuard(1), false)
+	}
+}

@@ -35,7 +35,15 @@ import (
 func ownerContext(config *core.Config, fd int, guard *session.AndroidOwnerGuard) (context.Context, error) {
 	ctx := context.Background()
 	hasTun := false
+	hasHealthAccount := false
 	for _, in := range config.Inbound {
+		if in.Tag == "route-probe" && in.ProxySettings.GetType() == serial.GetMessageType(&http.ServerConfig{}) {
+			settings, err := in.ProxySettings.GetInstance()
+			if err != nil {
+				return nil, err
+			}
+			hasHealthAccount = settings.(*http.ServerConfig).Accounts["yuy-health"] != ""
+		}
 		if in.ProxySettings.GetType() != serial.GetMessageType(&tun.Config{}) {
 			continue
 		}
@@ -65,18 +73,26 @@ func ownerContext(config *core.Config, fd int, guard *session.AndroidOwnerGuard)
 				}
 				ctx = context.WithValue(ctx, tun.AndroidBlockIPv6Key{}, true)
 			}
-			if !strings.HasPrefix(rule.RuleTag, "yuy-app-") && len(rule.UserEmail) == 0 {
+			appRule := strings.HasPrefix(rule.RuleTag, "yuy-app-")
+			if !appRule && len(rule.UserEmail) == 0 {
 				continue
 			}
-			if !strings.HasPrefix(rule.RuleTag, "yuy-app-") || len(rule.UserEmail) == 0 ||
-				len(rule.InboundTag) != 1 || rule.InboundTag[0] != "tun-in" {
-				return nil, errors.New("xray: invalid Android TUN owner rule")
-			}
-			for _, user := range rule.UserEmail {
-				uid, err := strconv.ParseInt(strings.TrimPrefix(user, "yuy-uid-"), 10, 32)
-				if err != nil || uid <= 0 || user != "yuy-uid-"+strconv.FormatInt(uid, 10) {
-					return nil, errors.New("xray: invalid Android UID label")
+			// HTTP authentication also uses UserEmail. Only the private health
+			// account is independent of TUN ownership. Both routes need a valid exit.
+			healthRule := hasHealthAccount && rule.RuleTag == "" &&
+				len(rule.InboundTag) == 1 && rule.InboundTag[0] == "route-probe" &&
+				len(rule.UserEmail) == 1 && rule.UserEmail[0] == "yuy-health"
+			if !healthRule {
+				if !appRule || len(rule.UserEmail) == 0 || len(rule.InboundTag) != 1 || rule.InboundTag[0] != "tun-in" {
+					return nil, errors.New("xray: invalid Android TUN owner rule")
 				}
+				for _, user := range rule.UserEmail {
+					uid, err := strconv.ParseInt(strings.TrimPrefix(user, "yuy-uid-"), 10, 32)
+					if err != nil || uid <= 0 || user != "yuy-uid-"+strconv.FormatInt(uid, 10) {
+						return nil, errors.New("xray: invalid Android UID label")
+					}
+				}
+				enabled = true
 			}
 			if tag := rule.GetBalancingTag(); tag != "" {
 				exists := false
@@ -101,7 +117,6 @@ func ownerContext(config *core.Config, fd int, guard *session.AndroidOwnerGuard)
 					return nil, errors.New("xray: missing Android app rule outbound")
 				}
 			}
-			enabled = true
 		}
 	}
 	if !enabled {

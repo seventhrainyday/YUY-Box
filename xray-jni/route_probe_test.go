@@ -41,6 +41,12 @@ func TestAndroidKernelRouteProbeTLS(t *testing.T) {
 	}
 	sink.StartTLS()
 	defer sink.Close()
+	// The private health identity must reach the chosen node even when
+	// the ordinary rule probe uses a different, earlier user route.
+	health := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer health.Close()
 	reserved, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -51,10 +57,13 @@ func TestAndroidKernelRouteProbeTLS(t *testing.T) {
 	}
 	cfg := fmt.Sprintf(`{"log":{"loglevel":"none"},
       "inbounds":[{"protocol":"http","tag":"route-probe","listen":"127.0.0.1",
-        "port":%d,"settings":{"accounts":[{"user":"fixture","pass":"unused"}]}}],
-      "outbounds":[{"tag":"sink","protocol":"freedom","settings":{"redirect":"%s"}}],
-      "routing":{"rules":[{"type":"field","network":"tcp","outboundTag":"sink"}]}}`,
-		addr.Port, sink.Listener.Addr())
+        "port":%d,"settings":{"accounts":[{"user":"yuy-probe","pass":"unused"},{"user":"yuy-health","pass":"test-only"}]}}],
+      "outbounds":[{"tag":"sink","protocol":"freedom","settings":{"redirect":"%s"}},
+        {"tag":"node","protocol":"freedom","settings":{"redirect":"%s"}}],
+      "routing":{"rules":[
+        {"type":"field","inboundTag":["route-probe"],"user":["yuy-health"],"outboundTag":"node"},
+        {"type":"field","network":"tcp","outboundTag":"sink"}]}}`,
+		addr.Port, sink.Listener.Addr(), health.Listener.Addr())
 	if err := Start(cfg, 0, t.TempDir(), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +79,7 @@ func TestAndroidKernelRouteProbeTLS(t *testing.T) {
 		{"unknown", "CONNECT 127.0.0.1:443", "unrecognized transport", "", 443},
 		{"stalled-hello", "CONNECT 127.0.0.1:443", "\x16\x03", "", 443},
 		{"tls", "CONNECT 127.0.0.1:443", "", "example.com", 443},
+		{"node-health", "CONNECT 127.0.0.1:443", "", "example.com", 443},
 		{"tls-no-sni", "CONNECT 127.0.0.1:443", "", "127.0.0.1", 443},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,7 +92,13 @@ func TestAndroidKernelRouteProbeTLS(t *testing.T) {
 			if err := conn.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			auth := base64.StdEncoding.EncodeToString([]byte("fixture:unused"))
+			credentials := "yuy-probe:unused"
+			wantStatus, wantCount := http.StatusNotFound, before+1
+			if tc.name == "node-health" {
+				credentials = "yuy-health:test-only"
+				wantStatus, wantCount = http.StatusNoContent, before
+			}
+			auth := base64.StdEncoding.EncodeToString([]byte(credentials))
 			if _, err := fmt.Fprintf(conn, "%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nProxy-Authorization: Basic %s\r\n\r\n", tc.method, tc.port, auth); err != nil {
 				t.Fatal(err)
 			}
@@ -107,8 +123,8 @@ func TestAndroidKernelRouteProbeTLS(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer resp.Body.Close()
-				if resp.StatusCode != http.StatusNotFound || accepted.Load() != before+1 {
-					t.Fatal("HTTPS request did not reach the sink once")
+				if resp.StatusCode != wantStatus || accepted.Load() != wantCount {
+					t.Fatal("HTTPS request did not reach the expected outbound")
 				}
 				return
 			}
