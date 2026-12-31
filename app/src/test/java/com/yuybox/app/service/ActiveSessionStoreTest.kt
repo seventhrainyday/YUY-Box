@@ -88,17 +88,18 @@ class ActiveSessionStoreTest {
         store.writeCommitted(newMeta.copy(routeProbeSource = "127.1.2.3"), "legacy")
         assertTrue(store.load() is ActiveLoadResult.Unavailable)
         val probe = checkNotNull(sessionProbe(AppSettings(localMixedEnabled = true), null) { 20001 })
-        val config = "listener: " + probe.password + ":other:fields"
+        val config = "listener: " + probe.password + ":other:fields:" + probe.healthPassword
         store.writeCommitted(newMeta.copy(routeProbe = probe), config)
         val loaded = store.load() as ActiveLoadResult.Ready
         assertEquals(config, loaded.config)
         assertEquals(probe.port, loaded.meta.routeProbe?.port)
         assertTrue(probe.password == loaded.meta.routeProbe?.password)
+        assertTrue(probe.healthPassword == loaded.meta.routeProbe?.healthPassword)
         store.rewriteMeta { it.copy(profileName = "changed") }
         val updated = (store.load() as ActiveLoadResult.Ready).meta
         assertTrue(updated.routeProbe?.password == probe.password)
         assertTrue(probe.password !in updated.toString())
-        assertTrue(dir.listFiles()!!.none { probe.password in it.readText() })
+        assertTrue(dir.listFiles()!!.none { probe.password in it.readText() || probe.healthPassword in it.readText() })
         store.write(oldMeta, "old")
         store.write(updated, config)
         assertTrue((store.load() as ActiveLoadResult.Ready).meta.routeProbe?.password == probe.password)
@@ -120,8 +121,12 @@ class ActiveSessionStoreTest {
         assertTrue(first === sessionProbe(privateOnly, first) { error("unexpected new port") })
         val privateCold = checkNotNull(sessionProbe(privateOnly, null) { port++ })
         assertTrue(privateCold.password != first.password && privateCold.port != privateOnly.localSocksPort)
-        for (mode in listOf(RouteMode.DIRECT, RouteMode.GLOBAL)) {
-            assertEquals(null, sessionProbe(settings.copy(routeMode = mode), first))
+        for (engine in KernelEngine.entries) {
+            assertEquals(null, sessionProbe(privateOnly.copy(routeMode = RouteMode.DIRECT), first, engine))
+            val global = privateOnly.copy(routeMode = RouteMode.GLOBAL)
+            assertEquals(engine == KernelEngine.XRAY, sessionProbe(global, first, engine) === first)
+            val meta = newMeta.copy(engine = engine, routeProbe = first, network = SessionNetwork(false, emptyList()))
+            assertEquals(engine == KernelEngine.XRAY, ServiceState.RoutingSession(global, meta).routeProbe === first)
         }
     }
 

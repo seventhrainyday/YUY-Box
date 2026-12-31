@@ -180,7 +180,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
 
         val isDirect = settings.routeMode == RouteMode.DIRECT
         val isRule = settings.routeMode == RouteMode.RULE
-        val probe = request.routeProbeListener { errors += it }
+        val probe = request.routeProbeListener(KernelEngine.XRAY) { errors += it }
         // 1.0.10 起直连模式与 sing-box/Mihomo 保持一致：保留 FakeIP 映射/嗅探（切直连后旧假 IP 可还原域名，
         // 无映射假 IP 由路由 blackhole 兜底快速失败）；Xray FakeIP 依赖 sniffing 还原域名，开启 FakeIP 时强制嗅探。
         val fakeIpActive = settings.dns.fakeIp
@@ -1047,6 +1047,13 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     put(key, value)
                 }, outboundTag = "block", balancerTag = null)
             }
+            // Match BOTH fields. The normal probe user still exercises user rules, while a
+            // mixed-in client using the same name cannot opt into this private route.
+            routeRules += ruleObj({
+                putJsonArray("inboundTag") { add(JsonPrimitive(RouteProbeListener.TAG)) }
+                putJsonArray("user") { add(JsonPrimitive(RouteProbeListener.HEALTH_USER)) }
+            }, outboundTag = if (finalIsBalancer) null else finalTag,
+                balancerTag = if (finalIsBalancer) finalTag else null)
         }
         // hijack-dns 收窄范围：发往局域网路由器/私有 IP 的 53 查询不劫持，直接直连（在 port 53 劫持之前）。
         // 1.0.16 #8：私网段与 bypassLan 共用 [LanBypassRules]（RFC1918 + 链路本地）。
@@ -1613,6 +1620,10 @@ object XrayConfigGenerator : EngineConfigGenerator {
                     add(buildJsonObject {
                         put("user", probe.username)
                         put("pass", probe.password)
+                    })
+                    add(buildJsonObject {
+                        put("user", RouteProbeListener.HEALTH_USER)
+                        put("pass", probe.healthPassword)
                     })
                 }
             }

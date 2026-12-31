@@ -29,6 +29,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.ConnectionSpec
+import okhttp3.EventListener
 import okhttp3.Request
 
 private class ProbeAuthRejected : IOException()
@@ -218,7 +219,20 @@ internal class ProbeLoopbackSockets(
     @Volatile var boundSource: String? = null
         private set
 
+    // Xray acknowledges CONNECT before inspecting TLS or dialing the node. Failures
+    // before the tunnel opens belong to the local listener, never to the node.
+    @Volatile var tunnelEstablished: Boolean = false
+        private set
+
     fun call(endpoint: LocalProxyEndpoint, sample: RouteProbeSample): Call {
+        val request = Request.Builder().url("https://" + sample.host + "/")
+            .apply { if (sample != RouteProbeSample.EXIT) head() }
+            .build()
+        return call(endpoint, request, 7_000)
+    }
+
+    fun call(endpoint: LocalProxyEndpoint, request: Request, timeoutMs: Int): Call {
+        require(request.url.isHttps && request.url.port == 443)
         require(endpoint.host == "127.0.0.1" && endpoint.port in 1..65535)
         require(!endpoint.username.isNullOrBlank() && !endpoint.password.isNullOrBlank())
         val proxy = SubscriptionHttpClients.viaProxy(endpoint)
@@ -234,19 +248,20 @@ internal class ProbeLoopbackSockets(
                 }
             }
             .socketFactory(this)
+            .eventListener(object : EventListener() {
+                override fun secureConnectStart(call: Call) { tunnelEstablished = true }
+            })
             // CONNECT is a tunnel, not evidence of TLS. Disallow cleartext target requests.
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
             .followRedirects(false)
             .retryOnConnectionFailure(false)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .callTimeout(7, TimeUnit.SECONDS)
+            .connectTimeout(minOf(4_000, timeoutMs).toLong(), TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
             .build()
-        val request = Request.Builder().url("https://" + sample.host + "/")
+        return client.newCall(request.newBuilder()
             .header("User-Agent", "YUY-Box/1.0")
             .header("Connection", "close")
-            .apply { if (sample != RouteProbeSample.EXIT) head() }
-            .build()
-        return client.newCall(request)
+            .build())
     }
 
     override fun createSocket(): Socket {

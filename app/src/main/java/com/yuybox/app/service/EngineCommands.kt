@@ -35,7 +35,7 @@ object EngineCommands {
     /** 健康探活专用触发：返回本次请求 token 与触发错误（null=已触发），供调用方核对结果归属。 */
     suspend fun urlTestForHealth(targetTag: String, url: String? = null, timeoutMs: Int? = null): Pair<Long, String?> {
         val token = beginUrlTestRequest(targetTag)
-        return token to dispatchUrlTest(targetTag, url, timeoutMs)
+        return token to dispatchUrlTest(targetTag, url, timeoutMs, health = true)
     }
 
     suspend fun selectOutbound(groupTag: String, outboundTag: String): String? {
@@ -50,10 +50,11 @@ object EngineCommands {
     }
 
     /** 触发内核 URL 测速（不登记 token，由调用方决定请求身份）。 */
-    private suspend fun dispatchUrlTest(targetTag: String, url: String?, timeoutMs: Int?): String? {
+    private suspend fun dispatchUrlTest(targetTag: String, url: String?, timeoutMs: Int?, health: Boolean = false): String? {
         val current = engine ?: return "内核未运行，无法 URL 测速"
-        return runCatching { current.urlTest(targetTag, url, timeoutMs) }
-            .fold(onSuccess = { null }, onFailure = { it.message ?: "测速失败" })
+        return runCatching {
+            if (health) current.urlTestForHealth(targetTag, url, timeoutMs) else current.urlTest(targetTag, url, timeoutMs)
+        }.fold(onSuccess = { null }, onFailure = { it.message ?: "测速失败" })
     }
 
     suspend fun closeConnection(id: String): String? {

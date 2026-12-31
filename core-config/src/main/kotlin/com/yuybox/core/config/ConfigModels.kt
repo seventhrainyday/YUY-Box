@@ -2,12 +2,15 @@ package com.yuybox.core.config
 
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.effectiveIpv6
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /** Short-lived socket identity used only to correlate probe evidence. */
 object RouteProbeSource {
@@ -34,8 +37,20 @@ class RouteProbeListener(val port: Int, val password: String) {
         require(password.length == 64 && password.all { it in '0'..'9' || it in 'a'..'f' })
     }
 
+    // Xray authenticates the CONNECT user before routing. Give forced node health checks
+    // their own identity, deterministic across encrypted session restores and re-generation.
+    val healthPassword by lazy {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(password.toByteArray(), "HmacSHA256"))
+        mac.doFinal(HEALTH_USER.toByteArray()).joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+    }
+
     companion object {
         const val TAG = "route-probe"
+        const val HEALTH_USER = "yuy-health"
+
+        fun needed(mode: RouteMode, engine: KernelEngine) =
+            mode == RouteMode.RULE || (mode == RouteMode.GLOBAL && engine == KernelEngine.XRAY)
     }
 }
 
@@ -50,13 +65,16 @@ data class ConfigPlatform(
     val androidProcessLookupAvailable: Boolean = false,
     /** 被本次 VPN 分应用策略或引擎自身排除策略挡在 TUN 外的目标 UID。 */
     val excludedAppUids: Set<Int> = emptySet(),
-    /** Optional, authenticated loopback HTTP listener for rule diagnostics. */
+    /** Authenticated loopback HTTP listener for rule diagnostics and Xray node health. */
     val routeProbe: RouteProbeListener? = null,
 )
 
-internal fun ConfigRequest.routeProbeListener(report: (ConfigMessage) -> Unit): RouteProbeListener? {
+internal fun ConfigRequest.routeProbeListener(
+    engine: KernelEngine,
+    report: (ConfigMessage) -> Unit,
+): RouteProbeListener? {
     val probe = platform.routeProbe ?: return null
-    if (settings.routeMode != RouteMode.RULE) return null
+    if (!RouteProbeListener.needed(settings.routeMode, engine)) return null
     // Keep the user-facing port free even when its switch is off.
     if (probe.port == settings.localSocksPort) {
         report(ConfigMessage("INVALID_PORT_SETTING", "platform.routeProbe.port", "分流拨测与本地代理的端口冲突，请重新连接"))

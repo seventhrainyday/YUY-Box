@@ -269,10 +269,10 @@ object ConnectionManager {
         val host = AppRouteHost.read(app, rules, effectiveSettings, excludeSelf = engine != KernelEngine.SING_BOX)
         val probe = try {
             val active = ServiceState.activeRouting()?.takeIf { it.engine == engine && ServiceState.engine.value == engine }
-            sessionProbe(settings, active?.routeProbe)
+            sessionProbe(effectiveSettings, active?.routeProbe, engine)
         } catch (_: Exception) {
             return@withContext BuildOutcome.Failure(listOf(ConfigMessage(
-                "PROBE_INBOUND_UNAVAILABLE", "platform.routeProbe", "无法准备本地分流拨测通道，请检查回环网络和端口后重试",
+                "PROBE_INBOUND_UNAVAILABLE", "platform.routeProbe", "无法准备独立拨测通道，请检查回环网络和端口后重试",
             )))
         }
         val request = network.bind(baseRequest.copy(

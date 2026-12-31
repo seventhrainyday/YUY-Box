@@ -1,6 +1,7 @@
 package com.yuybox.app.engine
 
 import com.yuybox.core.config.ConfigFormat
+import com.yuybox.core.config.RouteProbeListener
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import kotlinx.coroutines.flow.Flow
@@ -35,6 +36,8 @@ data class EngineSession(
     val chainHopProfiles: Map<String, List<String>> = emptyMap(),
     /** groupId -> group tag（与 profileTags 同源，来自生成器）。 */
     val groupTags: Map<String, String> = emptyMap(),
+    /** The authenticated listener belongs to this exact configuration generation. */
+    val routeProbe: RouteProbeListener? = null,
 )
 
 /**
@@ -74,6 +77,9 @@ interface Engine {
     suspend fun selectOutbound(groupTag: String, outboundTag: String)
 
     suspend fun urlTest(targetTag: String, url: String? = null, timeoutMs: Int? = null)
+
+    /** Native tag-specific tests are already independent of user inbounds. */
+    suspend fun urlTestForHealth(targetTag: String, url: String?, timeoutMs: Int?) = urlTest(targetTag, url, timeoutMs)
 
     suspend fun closeConnection(id: String)
 

@@ -58,7 +58,7 @@ class RouteProbeSourceTest {
             val result = EngineConfigs.generate(request, engine) as EngineConfigResult.Success
             val baseline = EngineConfigs.generate(request.copy(platform = base.platform), engine) as EngineConfigResult.Success
             assertFalse(RouteProbeListener.TAG in baseline.content)
-            if (mode != RouteMode.RULE) {
+            if (mode != RouteMode.RULE && !(engine == KernelEngine.XRAY && mode == RouteMode.GLOBAL)) {
                 assertEquals(baseline.content, result.content)
                 continue
             }
@@ -104,7 +104,15 @@ class RouteProbeSourceTest {
             assertEquals("http", listener.text(if (sing) "type" else "protocol"))
             assertEquals(probe.port.toString(), listener.text(if (sing) "listen_port" else "port"))
             val auth = if (sing) listener.getValue("users") else listener.getValue("settings").jsonObject.getValue("accounts")
-            val user = auth.jsonArray.single().jsonObject
+            assertEquals(if (sing) 1 else 2, auth.jsonArray.size)
+            val user = auth.jsonArray.first().jsonObject
+            if (!sing) {
+                val health = auth.jsonArray.last().jsonObject
+                assertEquals(RouteProbeListener.HEALTH_USER, health.text("user"))
+                assertEquals(probe.healthPassword, health.text("pass"))
+                assertNotEquals(probe.password, probe.healthPassword)
+                assertFalse(probe.healthPassword in ConfigRedactor.redactJson(text))
+            }
             assertEquals(probe.username, user.text(if (sing) "username" else "user"))
             assertEquals(probe.password, user.text(if (sing) "password" else "pass"))
             val inbound = if (sing) "inbound" else "inboundTag"
@@ -117,8 +125,10 @@ class RouteProbeSourceTest {
                 assertEquals(result.finalTag, force.text(if (sing) "outbound" else "outboundTag"))
                 assertEquals(if (sing) setOf("inbound", "action", "outbound") else setOf("type", "inboundTag", "outboundTag"), force.keys)
             } else assertTrue(forced.isEmpty())
-            val userRule = routes.single { it[inbound] == Json.parseToJsonElement("""["mixed-in","route-probe"]""") }
-            assertEquals("direct", userRule.text(if (sing) "outbound" else "outboundTag"))
+            if (mode == RouteMode.RULE) {
+                val userRule = routes.single { it[inbound] == Json.parseToJsonElement("""["mixed-in","route-probe"]""") }
+                assertEquals("direct", userRule.text(if (sing) "outbound" else "outboundTag"))
+            }
             if (sing) {
                 assertEquals(Json.parseToJsonElement(
                     """{"inbound":"route-probe","network":"tcp","port":443,"action":"sniff","sniffer":"tls","timeout":"2s"}""",
@@ -133,8 +143,10 @@ class RouteProbeSourceTest {
                 assertEquals("hijack-dns", guards[3].text("action"))
             } else {
                 val restrictions = guards.filter { it[inbound] == Json.parseToJsonElement("""["route-probe"]""") }
-                assertEquals(3, restrictions.size)
-                assertTrue(restrictions.all { it.text("outboundTag") == "block" })
+                assertEquals(4, restrictions.size)
+                assertTrue(restrictions.take(3).all { it.text("outboundTag") == "block" })
+                assertEquals(Json.parseToJsonElement("""["yuy-health"]"""), restrictions.last()["user"])
+                assertEquals(result.finalTag, restrictions.last().text("outboundTag"))
                 assertEquals("udp", restrictions[0].text("network"))
                 assertEquals("1-442,444-65535", restrictions[1].text("port"))
                 assertEquals("http", restrictions[2].text("protocol"))

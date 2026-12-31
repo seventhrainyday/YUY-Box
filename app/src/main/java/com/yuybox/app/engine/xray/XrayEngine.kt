@@ -20,6 +20,7 @@ import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
 import com.yuybox.app.engine.withIpv6Capture
 import com.yuybox.app.engine.localIpv6ExclusionsWithoutFakeIp
+import com.yuybox.app.service.HealthProbeErrorCode
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
@@ -88,6 +89,7 @@ class XrayEngine internal constructor(
     private val clock: () -> Long = System::currentTimeMillis,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val appUrlTester: XrayAppUrlTester = HttpHeadLatencyTester,
+    private val verifyProbePeer: (java.net.Socket) -> Boolean = com.yuybox.app.test.ProbePeer::acceptedHere,
     /** 本地 mixed 入站监听后验探测（JVM 单测注入，默认走真实 /proc + loopback connect）。 */
     private val localMixedProbe: (
         port: Int,
@@ -416,6 +418,31 @@ class XrayEngine internal constructor(
         )
     }
 
+    /** Health checks must never use mixed-in or follow a user rule into another exit. */
+    override suspend fun urlTestForHealth(targetTag: String, url: String?, timeoutMs: Int?) {
+        val generationSnapshot = generation
+        val active = session
+        if (!running || !nativeRunning || active == null) {
+            throw EngineException(HealthProbeErrorCode.encode(HealthProbeErrorCode.ENGINE_NOT_RUNNING, "Xray 未连接"))
+        }
+        if (targetTag != active.finalTag || targetTag !in active.profileTags.values || targetTag == "direct") {
+            throw EngineException(HealthProbeErrorCode.encode(HealthProbeErrorCode.UNSUPPORTED, "Xray 探活节点与当前出站不一致"))
+        }
+        val listener = active.routeProbe ?: throw EngineException(HealthProbeErrorCode.encode(
+            HealthProbeErrorCode.LOCAL_INBOUND_UNAVAILABLE, "当前连接缺少独立探活通道，请重新连接",
+        ))
+        fun current() = running && nativeRunning && !stopping && generationSnapshot == generation && session === active
+        val timeout = (timeoutMs ?: active.settings.testTimeoutMs).coerceIn(1_000, 30_000)
+        val delayMs = withContext(ioDispatcher) {
+            XrayHealthProbe.measure(listener, url ?: active.settings.testUrl, timeout, verifyProbePeer, ::current)
+        }
+        if (!current()) throw EngineException(HealthProbeErrorCode.encode(
+            HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED, "探活期间连接发生变化",
+        ))
+        emitAppDelay(targetTag, delayMs, generationSnapshot)
+        emitLog(EngineLogLevel.INFO, "health: Xray 独立通道 HTTPS 探活成功，$delayMs ms")
+    }
+
     /**
      * Xray 无内核 URL 测速 API：经已启动的本地 mixed 入口发 HEAD，走当前链路（链式=端到端），
      * 延迟事件带 type="app" 进入同一延迟历史/曲线。未连接或非当前链路时明确失败，绝不报假延迟。
@@ -449,6 +476,11 @@ class XrayEngine internal constructor(
             throw EngineException("应用层 URL 测速失败：$reason")
         }
         if (generationSnapshot != generation || session !== active) return
+        emitAppDelay(targetTag, delayMs, generationSnapshot)
+        emitPinnedLog(EngineLogLevel.INFO, "Xray 应用层 URL 测速完成：${delayMs}ms（HEAD 经当前链路端到端）")
+    }
+
+    private fun emitAppDelay(targetTag: String, delayMs: Int, generationSnapshot: Long) {
         emit(
             EngineEvent.Delays(
                 mapOf(
@@ -462,7 +494,6 @@ class XrayEngine internal constructor(
                 generationSnapshot,
             ),
         )
-        emitPinnedLog(EngineLogLevel.INFO, "Xray 应用层 URL 测速完成：${delayMs}ms（HEAD 经当前链路端到端）")
     }
 
     private fun humanUrlTestReason(t: Throwable): String = when (t) {
