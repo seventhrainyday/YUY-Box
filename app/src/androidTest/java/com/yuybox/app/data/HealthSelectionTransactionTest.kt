@@ -58,6 +58,27 @@ class HealthSelectionTransactionTest {
             assertEquals(group, repo.snapshotGroups().single())
             assertEquals("a", settings.current().selectedProfileId)
 
+            // A Room transaction may commit before its caller observes a failure or cancellation.
+            for (failure in listOf(IllegalStateException("commit acknowledgement lost"),
+                kotlinx.coroutines.CancellationException("committed edit cancelled"))) {
+                var selectionTouched = false
+                val interrupted = HealthSelectionPersistence(
+                    setDefault = { expected, member ->
+                        repo.compareAndSetSelectorDefault(expected, member).also { saved ->
+                            if (saved && member == "b") throw failure
+                        }
+                    },
+                    setSelected = { _, _ -> selectionTouched = true; error("must not update selection") },
+                )
+                assertSame(failure, runCatching { interrupted.save("a", "b", group) }.exceptionOrNull())
+                db.close()
+                db = open()
+                repo = YuyRepository(db, cipher, settings)
+                assertEquals(group, repo.snapshotGroups().single())
+                assertEquals("a", settings.current().selectedProfileId)
+                assertFalse(selectionTouched)
+            }
+
             val next = persistence().save("a", "b", group)
             val edited = repo.snapshotGroups().single().copy(name = "User edit")
             repo.saveGroup(edited)

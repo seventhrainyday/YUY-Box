@@ -9,7 +9,10 @@ import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -26,15 +29,23 @@ class HealthSelectionPersistenceTest {
         var failSelected = false
         var cancelSelected = false
         var failDefault = false
+        var failRestoreDefault = false
+        var afterDefaultWrite: suspend () -> Unit = {}
+        val defaultAttempts = mutableListOf<String?>()
+        val selectedAttempts = mutableListOf<String?>()
         val persistence = HealthSelectionPersistence(
             setDefault = { expected, member ->
+                defaultAttempts += member
                 check(!failDefault) { "storage unavailable" }
+                check(!failRestoreDefault || member != "a") { "default restore unavailable" }
                 if (group != expected) false else {
                     group = expected.copy(defaultMemberId = member)
+                    if (member == "b") afterDefaultWrite()
                     true
                 }
             },
             setSelected = { expected, next ->
+                selectedAttempts += next
                 if (failSelected && next == "b") error("selection storage unavailable")
                 if (selected != expected) false else {
                     selected = next
@@ -89,6 +100,87 @@ class HealthSelectionPersistenceTest {
         assertTrue(runCatching { store.persistence.save("a", "b", original) }.isFailure)
         assertEquals("a", store.selected)
         assertEquals(original, store.group)
+    }
+
+    @Test fun defaultFailureAfterCommitCompensatesWithoutTouchingTheSelection() = runBlocking {
+        val failure = IllegalStateException("default acknowledgement lost")
+        val store = Store(original).apply {
+            selected = "b"
+            afterDefaultWrite = { throw failure }
+        }
+        assertSame(failure, runCatching { store.persistence.save("a", "b", original) }.exceptionOrNull())
+        assertEquals(original, store.group)
+        assertEquals("b", store.selected)
+        assertTrue(store.selectedAttempts.isEmpty())
+        assertEquals(listOf("b", "a"), store.defaultAttempts)
+    }
+
+    @Test fun cancellationAfterDefaultCommitCompensatesInTheCancelledContext() = runBlocking {
+        val job = Job()
+        val store = Store(original).apply {
+            afterDefaultWrite = {
+                job.cancel(CancellationException("default edit interrupted"))
+                yield()
+            }
+        }
+        val failure = runCatching {
+            withContext(job) { store.persistence.save("a", "b", original) }
+        }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertEquals(original, store.group)
+        assertEquals("a", store.selected)
+        assertTrue(store.selectedAttempts.isEmpty())
+        assertEquals(listOf("b", "a"), store.defaultAttempts)
+    }
+
+    @Test fun rejectedDefaultCompareAndSetDoesNotRollBackAnotherWritersValue() = runBlocking {
+        val concurrent = original.copy(defaultMemberId = "b")
+        val store = Store(concurrent)
+        assertTrue(runCatching { store.persistence.save("a", "b", original) }.isFailure)
+        assertEquals(concurrent, store.group)
+        assertEquals(listOf("b"), store.defaultAttempts)
+        assertTrue(store.selectedAttempts.isEmpty())
+    }
+
+    @Test fun compensationAfterDefaultFailurePreservesConcurrentEditsAndDeletion() = runBlocking {
+        for (replacement in listOf(original.copy(name = "Edited", defaultMemberId = "c"), null)) {
+            val store = Store(original).apply {
+                afterDefaultWrite = {
+                    group = replacement
+                    selected = "manual"
+                    error("default acknowledgement lost")
+                }
+            }
+            assertTrue(runCatching { store.persistence.save("a", "b", original) }.isFailure)
+            assertEquals(replacement, store.group)
+            assertEquals("manual", store.selected)
+            assertTrue(store.selectedAttempts.isEmpty())
+        }
+    }
+
+    @Test fun defaultCompensationFailureIsReportedWithTheOriginalCause() = runBlocking {
+        val failure = IllegalStateException("default acknowledgement lost")
+        val store = Store(original).apply {
+            failRestoreDefault = true
+            afterDefaultWrite = { throw failure }
+        }
+        val reported = runCatching { store.persistence.save("a", "b", original) }.exceptionOrNull()!!
+        assertTrue(reported.message!!.contains("恢复"))
+        assertSame(failure, reported.cause)
+        assertEquals("default restore unavailable", reported.suppressed.single().message)
+        assertEquals("b", store.group?.defaultMemberId)
+        assertTrue(store.selectedAttempts.isEmpty())
+    }
+
+    @Test fun failedDefaultCompensationPreservesCancellationAndAddsTheFailure() = runBlocking {
+        val cancellation = CancellationException("default edit interrupted")
+        val store = Store(original).apply {
+            failRestoreDefault = true
+            afterDefaultWrite = { throw cancellation }
+        }
+        assertSame(cancellation, runCatching { store.persistence.save("a", "b", original) }.exceptionOrNull())
+        assertEquals("default restore unavailable", cancellation.suppressed.single().message)
+        assertTrue(store.selectedAttempts.isEmpty())
     }
 
     @Test fun failedReloadRestoresBothStores() = runBlocking {

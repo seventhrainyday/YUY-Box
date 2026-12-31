@@ -21,18 +21,24 @@ internal class HealthSelectionPersistence(
     suspend fun save(previousSelected: String?, candidateId: String, selector: ProxyGroup?): Change {
         require(selector == null || selector.type == GroupType.SELECTOR)
         val change = Change(previousSelected, candidateId, selector)
-        if (selector != null) {
-            check(setDefault(selector, candidateId)) { "选择组已变化，已放弃保存健康切换" }
-        }
-        var restoreSelected = true
+        var restoreDefault = false
+        var restoreSelected = false
         try {
+            if (selector != null) {
+                // Room can commit before cancellation is delivered to this caller.
+                restoreDefault = true
+                val saved = setDefault(selector, candidateId)
+                restoreDefault = saved
+                check(saved) { "选择组已变化，已放弃保存健康切换" }
+            }
+            restoreSelected = true
             val saved = setSelected(previousSelected, candidateId)
             restoreSelected = saved
             check(saved) { "选中节点已变化，已放弃保存健康切换" }
         } catch (failure: Throwable) {
             // A cancelled edit can have committed. Restore only values still equal to our writes.
             try {
-                rollback(change, restoreSelected)
+                rollback(change, restoreSelected, restoreDefault)
             } catch (rollbackFailure: Throwable) {
                 if (failure is kotlinx.coroutines.CancellationException) {
                     failure.addSuppressed(rollbackFailure)
@@ -47,7 +53,11 @@ internal class HealthSelectionPersistence(
         return change
     }
 
-    suspend fun rollback(change: Change, restoreSelected: Boolean = true) = withContext(NonCancellable) {
+    suspend fun rollback(
+        change: Change,
+        restoreSelected: Boolean = true,
+        restoreDefault: Boolean = true,
+    ) = withContext(NonCancellable) {
         var failure: Throwable? = null
         try {
             if (restoreSelected) setSelected(change.candidateId, change.previousSelected)
@@ -55,7 +65,7 @@ internal class HealthSelectionPersistence(
             failure = error
         }
         try {
-            change.writtenGroup?.let { setDefault(it, change.previousGroup?.defaultMemberId) }
+            if (restoreDefault) change.writtenGroup?.let { setDefault(it, change.previousGroup?.defaultMemberId) }
         } catch (error: Throwable) {
             val first = failure
             if (first == null) failure = error else first.addSuppressed(error)
