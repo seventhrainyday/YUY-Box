@@ -11,14 +11,18 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing-box/protocol/socks"
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 )
 
 // Host tests use a deterministic Android owner and recording outbounds. The
@@ -63,13 +67,17 @@ func (s fakeIPMapping) Lookup(netip.Addr) (string, bool) { return s.domain, s.do
 
 type appTestExits struct {
 	adapter.OutboundManager
-	sent   []string
-	last   adapter.InboundContext
-	udpNAT *fakeIPNATPacketConn
-	ipOnly bool
+	members map[string]adapter.Outbound
+	sent    []string
+	last    adapter.InboundContext
+	udpNAT  *fakeIPNATPacketConn
+	ipOnly  bool
 }
 
 func (o *appTestExits) Outbound(tag string) (adapter.Outbound, bool) {
+	if member, ok := o.members[tag]; ok {
+		return member, true
+	}
 	switch tag {
 	case "direct", "p_selected", "p_default":
 		return &appTestExit{tag: tag, exits: o}, true
@@ -382,6 +390,84 @@ func TestYuyAppRouteSniffedProxyTarget(t *testing.T) {
 				t.Fatal("app-route must only record the destination kind")
 			}
 		})
+	}
+}
+
+type appTestMemberSwitch struct {
+	adapter.ConnectionTracker
+	update func()
+}
+
+func (s *appTestMemberSwitch) RoutedConnection(_ context.Context, conn net.Conn, _ adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) net.Conn {
+	s.update()
+	return conn
+}
+
+type appTestDialRecorder struct {
+	adapter.ConnectionManager
+	exits *appTestExits
+}
+
+func (d *appTestDialRecorder) NewConnection(_ context.Context, dialer N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	defer conn.Close()
+	d.exits.last = metadata
+	d.exits.sent = append(d.exits.sent, dialer.(adapter.Outbound).Tag())
+	if onClose != nil {
+		onClose(nil)
+	}
+}
+
+// Use real SOCKS outbounds and the native URLTest selection algorithm. Change
+// the winning member between resolving the route and dispatching the dial.
+func TestYuyAppRouteURLTestSOCKS(t *testing.T) {
+	f := newAppTest(t, `{"package_name":"com.example.app","outbound":"auto"}`, N.NetworkTCP)
+	f.meta.Protocol, f.meta.SniffedHost = C.ProtocolTLS, "cdn.example.org"
+	f.meta.DestinationAddresses = []netip.Addr{f.meta.Destination.Addr}
+	f.r.connection = &appTestDialRecorder{exits: &f.exits}
+	f.exits.members = make(map[string]adapter.Outbound)
+	history := urltest.NewHistoryStorage()
+	ctx := service.ContextWithPtr(t.Context(), history)
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, &f.exits)
+	for _, version := range []string{"4", "4a", "5"} {
+		tag := "socks" + version
+		member, err := socks.NewOutbound(ctx, f.r, f.r.logger, tag, option.SOCKSOutboundOptions{
+			ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 1080}, Version: version,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.exits.members[tag] = member
+	}
+	tags := []string{"socks5", "direct", "socks4a", "socks4"}
+	selector, err := group.NewURLTest(ctx, f.r, f.r.logger, "auto", option.URLTestOutboundOptions{Outbounds: tags})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auto := selector.(*group.URLTest)
+	f.exits.members["auto"] = auto
+	// Start only the selector. No scheduled probes or external connections.
+	if err := auto.Start(adapter.StartStateStart, nil); err != nil {
+		t.Fatal(err)
+	}
+	for i, tag := range tags {
+		next := tags[(i+1)%len(tags)]
+		f.r.trackers = []adapter.ConnectionTracker{&appTestMemberSwitch{update: func() {
+			history.DeleteURLTestHistory(tag)
+			history.StoreURLTestHistory(next, &adapter.URLTestHistory{Delay: 1})
+			auto.PerformUpdateCheck()
+		}}}
+		f.exits.sent = nil
+		if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != tag || auto.Selected(N.NetworkTCP).Tag() != next {
+			t.Fatalf("member change %s -> %s affected the current dial: %v %v", tag, next, err, f.exits.sent)
+		}
+		m := f.exits.last
+		if tag == "direct" || tag == "socks4" {
+			if m.Destination != f.meta.Destination || m.RouteOriginalDestination.IsValid() || len(m.DestinationAddresses) != 1 {
+				t.Fatalf("%s must retain the original address", tag)
+			}
+		} else if m.Destination != M.ParseSocksaddr("cdn.example.org:443") || m.RouteOriginalDestination != f.meta.Destination || len(m.DestinationAddresses) != 0 {
+			t.Fatalf("%s must use the sniffed domain", tag)
+		}
 	}
 }
 
