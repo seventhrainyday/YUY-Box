@@ -248,13 +248,45 @@ def verify(root, commit):
     return result
 
 
+def signed_docs(result, destination, source=Path('docs')):
+    """Write verified copies after the build has checked every APK. Keep checkout HEAD unchanged."""
+    sha = result['commit']
+    run = os.environ['GITHUB_RUN_ID']
+    signer = os.environ['SIGNER_SHA256']
+    require(os.environ['GITHUB_SHA'] == sha, 'Signed build SHA mismatch')
+    require(re.fullmatch(r'[1-9][0-9]*', run), 'Invalid workflow run ID')
+    require(re.fullmatch(r'[a-f0-9]{64}', signer), 'Missing verified APK signer')
+    lines = [
+        '## 本次签名构建的 CI 验证结果',
+        '',
+        f'- 提交 `{sha}`，Actions 运行 `{run}`。',
+        f'- 单元测试通过 {result["unit"]["passed"]} 项，原生配置解析通过 {result["parser_pass"]} 项。',
+    ]
+    for api in (26, 34):
+        record = result[f'api{api}']
+        lines.append(f'- API {api} 通过 {record["totals"]["passed"]} 项，'
+                     f'核验 {record["vpn_flows"]} 条 VPN 流量和 {record["component_pngs"]} 张组件截图。')
+    lines.extend([
+        f'- 三个 ABI 的 APK 均通过签名和三核库检查，证书 SHA-256 为 `{signer}`。',
+        f'- 同轮安装包产物为 `yuybox-apks-{sha}-release`。手机验收单独记录。', '', '',
+    ])
+    destination.mkdir()
+    for name in ('1.0.18-audit.md', '1.0.18-validation.md'):
+        title, rest = (source / name).read_text().split('\n', 1)
+        (destination / name).write_text(title + '\n\n' + '\n'.join(lines) + rest.lstrip('\n'))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
+    parser.add_argument('--signed-docs', type=Path)
     args = parser.parse_args()
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     try:
-        print(json.dumps(verify(args.directory, commit), indent=2))
+        result = verify(args.directory, commit)
+        if args.signed_docs:
+            signed_docs(result, args.signed_docs)
+        print(json.dumps(result, indent=2))
     except (ValueError, KeyError, OSError, ET.ParseError) as error:
         parser.exit(1, f'Evidence verification failed: {error}\n')
 

@@ -98,6 +98,22 @@ class CiEvidenceTest(unittest.TestCase):
         self.assertEqual(14, result['api34']['component_pngs'])
         self.assertEqual(47, result['parser_pass'])
 
+    def test_signed_copies_include_only_the_verified_run(self):
+        result = module.verify(self.root, SHA)
+        signer = 'b' * 64
+        out = self.root / 'output'
+        env = dict(GITHUB_SHA=SHA, GITHUB_RUN_ID='123', SIGNER_SHA256=signer)
+        with patch.dict('os.environ', env):
+            for key in env:
+                with patch.dict('os.environ', {key: ''}), self.assertRaises(ValueError):
+                    module.signed_docs(result, out)
+                self.assertFalse(out.exists())
+            module.signed_docs(result, out, Path(__file__).resolve().parent.parent / 'docs')
+        for name in ('1.0.18-audit.md', '1.0.18-validation.md'):
+            header = (out / name).read_text().split('\n\n', 3)[2]
+            for token in (SHA, '123', signer, 'API 26', 'API 34', '47', f'yuybox-apks-{SHA}-release'):
+                self.assertIn(token, header)
+
     def test_legacy_five_themes_cannot_satisfy_transparent_evidence(self):
         folder = self.api34 / 'appearance-screenshots'
         names = module.SCREENSHOTS - {'transparent-light.png', 'transparent-dark.png'}
