@@ -192,7 +192,7 @@ object ConnectionManager {
                 ),
             )
         }
-        val network = SessionNetwork(hasGlobalIpv6(app), lanDnsServers(app))
+        val network = SessionNetwork(hasGlobalIpv6(app), lanDnsServers(app), kernelLogLevel = settings.logLevel)
         val effectiveSettings = settings.resolvedIpv6(network.ipv6Available)
         val autoIpv6Warnings = if (settings.ipv6Mode == Ipv6Mode.AUTO) {
             listOf(

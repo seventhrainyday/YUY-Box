@@ -23,6 +23,7 @@ import com.yuybox.core.config.planRoutingRules
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.LogLevel
 import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyProfile
@@ -49,7 +50,7 @@ class RouteReconnectTest {
         val wifi = LanDnsNetworkPolicy.Candidate(true, false, true, false, true, listOf(InetAddress.getByName("192.168.42.1")))
         val cell = LanDnsNetworkPolicy.Candidate(false, false, true, true, false, listOf(InetAddress.getByName("10.0.0.53")))
         val vpn = wifi.copy(vpn = true, validated = true)
-        val before = SessionNetwork(true, LanDnsNetworkPolicy.select(listOf(wifi, cell)))
+        val before = SessionNetwork(true, LanDnsNetworkPolicy.select(listOf(wifi, cell)), kernelLogLevel = settings.logLevel)
         val after = SessionNetwork(false, LanDnsNetworkPolicy.select(listOf(wifi.copy(active = false), cell, vpn)))
         assertNotEquals(before.lanDnsServers, after.lanDnsServers)
         val dir = Files.createTempDirectory("route-reconnect").toFile()
@@ -84,7 +85,10 @@ class RouteReconnectTest {
                     ServiceState.appliedGeneration.value = generation
                     ServiceState.status.value = ConnectionStatus.STARTED
                     assertTrue(ServiceState.geoProxyRoute() is GeoDataProxyRoute.Unavailable)
-                    val check = editor.forDiagnostics(ServiceState.activeRouting()) { error("must not resample the VPN") }
+                    val changedFilter = editor.copy(settings = settings.copy(logLevel = LogLevel.DEBUG))
+                    val check = changedFilter.forDiagnostics(ServiceState.activeRouting()) { error("must not resample the VPN") }
+                    assertEquals(LogLevel.INFO, check.settings.logLevel)
+                    assertEquals(LogLevel.DEBUG, changedFilter.forDiagnostics(null) { after }.settings.logLevel)
                     assertSame(loaded.meta.routeProbe, check.platform.routeProbe)
                     assertEquals(Ipv6Mode.ENABLED, check.settings.ipv6Mode)
                     assertEquals(after.lanDnsServers, editor.forDiagnostics(null) { after }.platform.lanDnsServers)
