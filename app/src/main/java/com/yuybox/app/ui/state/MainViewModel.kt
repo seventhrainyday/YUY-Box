@@ -42,7 +42,6 @@ import com.yuybox.app.sub.SubscriptionUpdateResult
 import com.yuybox.app.sub.SubscriptionScheduler
 import com.yuybox.app.system.GeoDataFailure
 import com.yuybox.app.system.GeoDataProvisioner
-import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.system.GeoDataStatus
 import com.yuybox.app.system.GeoDataTransaction
@@ -445,7 +444,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun collectData() {
         viewModelScope.launch {
-            repository.profiles.collect { list -> _ui.update { it.copy(profiles = list) } }
+            // Publish the changed rows with matching live tags in a single update. A still-running
+            // old config may keep reporting the old endpoint until a reload has succeeded.
+            combine(repository.profiles, ServiceState.urlSession) { profiles, session ->
+                withContext(Dispatchers.Default) { profiles to session?.matchingTags(profiles).orEmpty() }
+            }.collect { (list, tags) -> _ui.update { it.copy(profiles = list, profileTags = tags) } }
         }
         viewModelScope.launch {
             repository.groups.collect { list -> _ui.update { it.copy(groups = list) } }
@@ -489,7 +492,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         // 23：只把服务确认回写的 applied hash 记为已应用；确认后清「待重连生效」提示。
         viewModelScope.launch {
-            ServiceState.appliedConfigHash.collect { applied ->
+            combine(ServiceState.appliedConfigHash, ServiceState.urlSession) { hash, _ -> hash }.collect { applied ->
                 if (!applied.isNullOrBlank()) {
                     reloadHashes.onServiceApplied(applied)
                     _ui.update { it.copy(pendingRestartNotice = null) }
@@ -527,9 +530,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ServiceState.exitIpChecks.state.collect { check ->
                 _ui.update { it.copy(exitIp = check.info, exitIpChecking = check.checking, exitIpError = check.error) }
             }
-        }
-        viewModelScope.launch {
-            ServiceState.profileTags.collect { t -> _ui.update { it.copy(profileTags = t) } }
         }
         viewModelScope.launch {
             ServiceState.tagProfiles.collect { t -> _ui.update { it.copy(tagProfiles = t) } }
@@ -593,12 +593,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun collectDelayResults() {
         viewModelScope.launch {
             ServiceState.outboundDelays.collect { map ->
-                val tagToProfile = ServiceState.tagProfiles.value
+                val session = ServiceState.activeUrlSession() ?: return@collect
                 for ((tag, info) in map) {
-                    val profileId = tagToProfile[tag] ?: continue
-                    val key = "$tag:${info.timeSeconds}:${info.delayMs}"
+                    val profileId = session.profileId(info) ?: continue
+                    val key = "${session.generation}:$tag:${info.timeSeconds}:${info.delayMs}"
                     if (processedDelays.add(key)) {
-                        repository.recordUrlLatency(profileId, info.delayMs.takeIf { it > 0 }, now = info.timeSeconds * 1000L)
+                        repository.recordUrlLatency(profileId, info.delayMs.takeIf { it > 0 }, now = info.timeSeconds * 1000L) { profile ->
+                            ServiceState.activeUrlSession() === session && session.tagFor(profile) == tag
+                        }
                     }
                 }
                 if (processedDelays.size > 4000) processedDelays.clear()
@@ -929,7 +931,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val tunFingerprint = com.yuybox.app.engine.TunFingerprint.of(outcome.engine, effectiveSettingsForHash)
                         val hash = ConfigHash.of(outcome.engine, outcome.format, outcome.configJson, tunFingerprint,
                             com.yuybox.app.util.ConfigDataFingerprint.of(app.filesDir))
-                        if (hash == lastReloadHash) {
+                        if (hash == lastReloadHash && ServiceState.activeUrlSession()?.targetKeys == outcome.network?.latencyTargets) {
                             _ui.update { it.copy(configWarnings = outcome.warnings) }
                             return@withLock
                         }
@@ -2224,24 +2226,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun testUrl(profileId: String) {
         viewModelScope.launch {
-            if (ServiceState.status.value != ConnectionStatus.STARTED) {
+            val session = ServiceState.activeUrlSession()
+            if (session == null) {
                 fail("URL 测速失败：请先连接后测速")
                 return@launch
             }
-            val profile = repository.snapshotProfiles().firstOrNull { it.id == profileId }
-            val engineError = profile?.let { profileEngineMismatch(it, settingsRepository.current()) }
+            val profile = _ui.value.profiles.firstOrNull { it.id == profileId }
+            val settings = settingsRepository.current()
+            val engineError = profile?.let { profileEngineMismatch(it, settings) }
             if (engineError != null) {
                 fail("URL 测速失败：$engineError")
                 return@launch
             }
-            val tag = ServiceState.profileTags.value[profileId]
-            if (tag == null) {
-                fail("URL 测速失败：该节点当前没有参与生成的配置")
+            val tag = profile?.let(session::tagFor)
+            if (profile == null || tag == null || repository.tcpTarget(profile) == null || ServiceState.activeUrlSession() !== session) {
+                fail("URL 测速失败：节点或订阅与当前连接不一致，请重连后重试")
                 return@launch
             }
-            val settings = settingsRepository.current()
             val error = EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs)
-            if (error != null) {
+            if (ServiceState.activeUrlSession() !== session) {
+                fail("URL 测速时连接已变化，请重新测速")
+            } else if (error != null) {
                 fail(urlTestFailure(error))
             } else if (ServiceState.engine.value == KernelEngine.XRAY) {
                 note("已触发应用层 URL 测速（HEAD 经当前链路端到端），结果稍后进入延迟历史")
@@ -2251,16 +2256,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun currentBatchUrlSession(): BatchUrlSession? {
-        if (ServiceState.status.value != ConnectionStatus.STARTED) return null
-        // The local mixed endpoint and exit are published only after a successful start or reload.
-        val mixedExit = (ServiceState.geoProxyRoute() as? GeoDataProxyRoute.Ready)?.finalTag
-        return BatchUrlSession(ServiceState.engine.value, ServiceState.appliedGeneration.value, ServiceState.profileTags.value, mixedExit)
-    }
-
     internal val batchUrlSession = combine(
-        ServiceState.status, ServiceState.engine, ServiceState.appliedGeneration, ServiceState.profileTags,
-    ) { _, _, _, _ -> currentBatchUrlSession() }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), null)
+        ServiceState.status, ServiceState.urlSession,
+    ) { _, _ -> ServiceState.activeUrlSession() }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), null)
 
     internal fun testUrlAll(requested: List<ProxyProfile>, session: BatchUrlSession) {
         viewModelScope.launch {
@@ -2273,11 +2271,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val skipped = requested.size - targets.size
             val skippedNote = if (skipped > 0) "，已跳过 $skipped 个已变更或不可用节点" else ""
-            val errors = session.dispatch(targets, ::currentBatchUrlSession) { tag ->
+            val errors = session.dispatch(targets, ServiceState::activeUrlSession, { repository.tcpTarget(it) != null }) { tag ->
                 EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs)
             }
             if (errors == null) {
-                fail("URL 测速时连接已变化，请重新测速")
+                fail("URL 测速时节点、订阅或连接已变化，请重新测速")
             } else if (errors > 0) {
                 fail("URL 测速失败：${errors} 个节点测速触发失败$skippedNote")
             } else {

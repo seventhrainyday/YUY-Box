@@ -43,7 +43,8 @@ object ServiceEventMapper {
                 ServiceState.groups.value = event.groups.mapValues { (key, group) -> group.toView(key) }
             }
             is EngineEvent.Delays -> {
-                ServiceState.outboundDelays.value = event.delays.mapValues { (key, delay) -> delay.toInfo(key) }
+                val samples = event.delays.mapValues { (key, delay) -> delay.toInfo(key, event.generation) }
+                ServiceState.publishDelays(samples, event.generation, event.history)
             }
             is EngineEvent.Connections -> {
                 var map = ServiceState.connections.value
@@ -140,11 +141,12 @@ object ServiceEventMapper {
         selectable = selectable,
     )
 
-    fun EngineDelay.toInfo(key: String): DelayInfo = DelayInfo(
+    fun EngineDelay.toInfo(key: String, generation: Long = 0L): DelayInfo = DelayInfo(
         tag = tag.ifBlank { key },
         type = type,
         delayMs = delayMs,
         timeSeconds = timeSeconds,
+        generation = generation,
     )
 }
 

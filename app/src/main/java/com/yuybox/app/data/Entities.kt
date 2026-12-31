@@ -16,6 +16,7 @@ data class ProfileEntity(
     val sortOrder: Int,
     val groupId: String?,
     val subscriptionId: String?,
+    /** Local target change stamp. The encrypted payload carries the user-visible edit time. */
     val updatedAt: Long,
 )
 

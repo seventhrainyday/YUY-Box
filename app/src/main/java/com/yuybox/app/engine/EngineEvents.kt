@@ -103,7 +103,13 @@ sealed interface EngineEvent {
 
     data class Groups(val groups: Map<String, EngineGroup>) : EngineEvent
 
-    data class Delays(val delays: Map<String, EngineDelay>) : EngineEvent
+    /** Capture before requesting data. Buffered responses must not adopt a later generation. */
+    data class Delays(
+        val delays: Map<String, EngineDelay>,
+        val generation: Long = 0L,
+        /** Native history can outlive a reload even when the poll itself is current. */
+        val history: Boolean = false,
+    ) : EngineEvent
 
     /** [reset] 先清空连接表；[upsert] 新增/更新；[closedIds] 关闭。 */
     data class Connections(

@@ -421,6 +421,7 @@ class XrayEngine internal constructor(
      * 延迟事件带 type="app" 进入同一延迟历史/曲线。未连接或非当前链路时明确失败，绝不报假延迟。
      */
     override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {
+        val generationSnapshot = generation
         val active = session
         if (!running || !nativeRunning || active == null) {
             throw EngineException("Xray 请先连接后测速（未连接时不会返回假延迟）")
@@ -447,6 +448,7 @@ class XrayEngine internal constructor(
             emitPinnedLog(EngineLogLevel.WARN, "Xray 应用层 URL 测速失败：$reason")
             throw EngineException("应用层 URL 测速失败：$reason")
         }
+        if (generationSnapshot != generation || session !== active) return
         emit(
             EngineEvent.Delays(
                 mapOf(
@@ -457,6 +459,7 @@ class XrayEngine internal constructor(
                         timeSeconds = clock() / 1000,
                     ),
                 ),
+                generationSnapshot,
             ),
         )
         emitPinnedLog(EngineLogLevel.INFO, "Xray 应用层 URL 测速完成：${delayMs}ms（HEAD 经当前链路端到端）")

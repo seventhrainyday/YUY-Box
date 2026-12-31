@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.data.latencyTargetKey
 import com.yuybox.app.logging.PersistentLog
 import com.yuybox.app.util.ConfigFingerprint
 import com.yuybox.app.system.ProcessRestart
@@ -353,7 +354,9 @@ object ConnectionManager {
                     effectiveIpv6Mode = effectiveSettings.ipv6Mode.name,
                     appRouteUids = if (settings.routeMode == com.yuybox.core.model.RouteMode.RULE) request.packageUidMap else emptyMap(),
                     routeProbe = request.platform.routeProbe,
-                    network = network,
+                    network = network.copy(latencyTargets = profiles.asSequence()
+                        .filter { it.id in result.profileTags }
+                        .associate { it.id to it.latencyTargetKey() }),
                 )
             }
         }

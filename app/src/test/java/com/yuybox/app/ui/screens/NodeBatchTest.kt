@@ -1,6 +1,7 @@
 package com.yuybox.app.ui.screens
 
 import com.yuybox.app.data.LatencyRecord
+import com.yuybox.app.data.latencyTargetKey
 import com.yuybox.app.data.sameLatencyTarget
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.ui.state.BatchUrlSession
@@ -31,6 +32,7 @@ class NodeBatchTest {
     private val remote = manual.copy(id = "remote", name = "Remote", server = "remote.example", groupId = "work",
         source = ProfileSource.SUBSCRIPTION, subscriptionId = sub.id)
     private val nodes = listOf(manual, remote)
+    private val keys = nodes.associate { it.id to it.latencyTargetKey() }
     private val work = NodeGroup("work")
     private val both = setOf(manual.id, remote.id)
 
@@ -80,7 +82,7 @@ class NodeBatchTest {
         for (current in listOf(listOf(sub.copy(enabled = false)), emptyList(), listOf(sub.copy(url = "")))) {
             val targets = batchTestProfiles(nodes, current, nodes)
             assertEquals(listOf(manual), targets)
-            assertEquals(listOf(manual), BatchUrlSession(KernelEngine.SING_BOX, 3, tags, null).targets(targets, settings))
+            assertEquals(listOf(manual), BatchUrlSession(KernelEngine.SING_BOX, 3, tags, null, keys).targets(targets, settings))
         }
         assertTrue(batchTestProfiles(listOf(remote.copy(subscriptionId = null)), listOf(sub)).isEmpty())
     }
@@ -98,7 +100,7 @@ class NodeBatchTest {
         val profiles = listOf(manual.copy(engineOverride = KernelEngine.XRAY), remote,
             remote.copy(id = "copy"), remote.copy(id = "blank"), remote.copy(id = "missing"))
         val tags = mapOf("manual" to "different", "remote" to "current", "copy" to "current", "blank" to " ")
-        val session = BatchUrlSession(KernelEngine.MIHOMO, 3, tags, null)
+        val session = BatchUrlSession(KernelEngine.MIHOMO, 3, tags, null, profiles.associate { it.id to it.latencyTargetKey() })
         assertEquals(listOf(remote), session.targets(profiles, settings))
         val xray = session.copy(engine = KernelEngine.XRAY, mixedExit = "different")
         assertEquals(listOf(profiles.first()), xray.targets(profiles, settings))
@@ -116,7 +118,7 @@ class NodeBatchTest {
 
     @Test fun xrayMayOnlyProbeTheSelectedLiveExitWithAnActiveMixedInbound() {
         val settings = AppSettings(defaultEngine = KernelEngine.XRAY, selectedProfileId = "remote")
-        val session = BatchUrlSession(KernelEngine.XRAY, 9, mapOf("manual" to "live", "remote" to "idle"), "live")
+        val session = BatchUrlSession(KernelEngine.XRAY, 9, mapOf("manual" to "live", "remote" to "idle"), "live", keys)
         // Pending UI settings can already point to another node. Honor only the committed exit.
         assertEquals(listOf(manual), session.targets(nodes, settings))
         assertTrue(session.targets(listOf(remote), settings).isEmpty())
@@ -125,7 +127,7 @@ class NodeBatchTest {
     }
 
     @Test fun connectionChangesStopQueuedTestsEvenIfTheNewSessionReusesTheSameTags() = runBlocking {
-        val session = BatchUrlSession(KernelEngine.MIHOMO, 9, mapOf("manual" to "first", "remote" to "second"), null)
+        val session = BatchUrlSession(KernelEngine.MIHOMO, 9, mapOf("manual" to "first", "remote" to "second"), null, keys)
         for (replacement in listOf(null, session.copy(generation = 10), session.copy(engine = KernelEngine.SING_BOX))) {
             var current: BatchUrlSession? = session
             val called = mutableListOf<String>()
@@ -138,6 +140,34 @@ class NodeBatchTest {
             assertEquals(listOf("first"), called)
         }
         assertEquals(1, session.dispatch(nodes, { session }) { if (it == "first") "failed" else null })
+    }
+
+    @Test fun editedAndRestoredRowsStayUnmeasurableUntilTheirOwnConfigIsRunning() = runBlocking {
+        val tags = mapOf("manual" to "first", "remote" to "second")
+        for (engine in KernelEngine.entries) {
+            val settings = AppSettings(defaultEngine = engine)
+            val old = BatchUrlSession(engine, 3, tags, "first", keys)
+            assertEquals("first", old.tagFor(manual.copy(name = "renamed")))
+            assertNull(old.copy(targetKeys = emptyMap()).tagFor(manual))
+            for (changed in listOf(manual.copy(server = "changed.example"), manual.copy(port = 444),
+                manual.copy(fields = mapOf("transport" to "ws")), manual.copy(latencyGeneration = 1L))) {
+                assertNull(old.tagFor(changed))
+                assertTrue(old.targets(listOf(changed), settings).isEmpty())
+                assertEquals(mapOf("remote" to "second"), old.matchingTags(listOf(changed, remote)))
+                assertNull(old.dispatch(listOf(changed), { old }) { error("dispatched against old engine") })
+                val applied = old.copy(generation = 4, targetKeys = keys + (changed.id to changed.latencyTargetKey()))
+                assertEquals(listOf(changed), applied.targets(listOf(changed), settings))
+                assertNull(applied.tagFor(manual))
+            }
+        }
+    }
+
+    @Test fun batchRechecksEachRowAfterEarlierRequestsComplete() = runBlocking {
+        val session = BatchUrlSession(KernelEngine.MIHOMO, 9, mapOf("manual" to "first", "remote" to "second"), null, keys)
+        val calls = mutableListOf<String>()
+        val result = session.dispatch(nodes, { session }, { profile -> profile == manual }) { calls += it; null }
+        assertNull(result)
+        assertEquals(listOf("first"), calls)
     }
 
     @Test fun tcpResultsExpireOnReloadSwitchAndVpnTransitions() = runBlocking {

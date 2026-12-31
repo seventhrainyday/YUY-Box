@@ -766,6 +766,7 @@ class XrayEngineTest {
             localMixedProbe = localMixedOkProbe,
         )
         val testUrl = "https://www.gstatic.com/generate_204"
+        val generation = engine.advanceGeneration()
         engine.start(
             session(
                 settings = AppSettings(localMixedEnabled = true, localSocksPort = 2080),
@@ -776,6 +777,7 @@ class XrayEngineTest {
         try {
             engine.urlTest("p_a", url = testUrl, timeoutMs = 1500)
             val event = withTimeout(2_000) { engine.events.filterIsInstance<EngineEvent.Delays>().first() }
+            assertEquals(generation, event.generation)
             val delay = event.delays.getValue("p_a")
             assertEquals("app", delay.type)
             assertEquals(37, delay.delayMs)

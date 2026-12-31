@@ -98,7 +98,8 @@ object BackgroundUpdateReload {
                                 in setOfNotNull(rawHash, previousRawHash))
                     },
                     isApplied = { ServiceState.status.value == ConnectionStatus.STARTED &&
-                        ServiceState.appliedConfigHash.value == expectedHash },
+                        ServiceState.appliedConfigHash.value == expectedHash &&
+                        ServiceState.activeUrlSession()?.targetKeys == outcome.network?.latencyTargets },
                     dispatch = {
                         ConnectionManager.startService(app, outcome, reload = true, userInitiated = false)
                         dispatched = true

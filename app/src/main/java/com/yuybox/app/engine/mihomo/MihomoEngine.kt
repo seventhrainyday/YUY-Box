@@ -317,6 +317,7 @@ class MihomoEngine internal constructor(
     }
 
     override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {
+        val generationSnapshot = generation
         // 1.0.16 Mihomo API 异常不吞成 delay=0：Clash API 客户端缺失/异常必须抛错（服务层按结构化
         // 错误码归因为环境问题跳过），只有 Clash API 明确返回 504/408（测速超时）才算节点测速失败。
         val api = client ?: throw EngineException(
@@ -334,18 +335,21 @@ class MihomoEngine internal constructor(
                     if (!isDelayTimeoutFailure(t)) throw apiError(t)
                     emptyMap()
                 }
+                if (generationSnapshot != generation) return@withContext
                 if (delays.isNotEmpty()) {
                     emit(
                         EngineEvent.Delays(
                             delays.mapValues { (tag, delayMs) ->
                                 EngineDelay(tag = tag, type = "", delayMs = delayMs, timeSeconds = nowSeconds)
                             },
+                            generationSnapshot,
                         ),
                     )
                 } else {
                     emit(
                         EngineEvent.Delays(
                             mapOf(targetTag to EngineDelay(tag = targetTag, type = "", delayMs = 0, timeSeconds = nowSeconds)),
+                            generationSnapshot,
                         ),
                     )
                 }
@@ -357,9 +361,11 @@ class MihomoEngine internal constructor(
                     if (!isDelayTimeoutFailure(t)) throw apiError(t)
                     0
                 }
+                if (generationSnapshot != generation) return@withContext
                 emit(
                     EngineEvent.Delays(
                         mapOf(targetTag to EngineDelay(tag = targetTag, type = "", delayMs = delayMs, timeSeconds = nowSeconds)),
+                        generationSnapshot,
                     ),
                 )
             }
@@ -740,9 +746,11 @@ class MihomoEngine internal constructor(
         while (currentCoroutineContext().isActive && !stopping) {
             var nextDelayMs = proxiesPollPolicy.currentIntervalMs
             try {
+                val generationSnapshot = generation
                 val snapshot = api.proxies()
+                if (generationSnapshot != generation || !currentCoroutineContext().isActive) continue
                 if (snapshot.groups.isNotEmpty()) emit(EngineEvent.Groups(snapshot.groups))
-                if (snapshot.delays.isNotEmpty()) emit(EngineEvent.Delays(snapshot.delays))
+                if (snapshot.delays.isNotEmpty()) emit(EngineEvent.Delays(snapshot.delays, generationSnapshot, history = true))
                 // 分组/节点/延迟有变化算状态变化，立即恢复基础间隔；完全不变才退避。
                 val changed = lastProxiesSnapshot != snapshot
                 lastProxiesSnapshot = snapshot

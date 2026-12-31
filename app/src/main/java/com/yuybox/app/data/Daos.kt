@@ -36,6 +36,9 @@ interface ProfileDao {
     @Query("SELECT MIN(sortOrder) FROM profiles")
     suspend fun minSortOrder(): Int?
 
+    @Query("SELECT MAX(updatedAt) FROM profiles")
+    suspend fun latestTargetStamp(): Long?
+
     @Query("SELECT MAX(sortOrder) FROM profiles")
     suspend fun maxSortOrder(): Int?
 
@@ -144,6 +147,9 @@ interface LatencyDao {
 
     @Upsert
     suspend fun upsert(entity: LatencyEntity)
+
+    @Upsert
+    suspend fun upsertAll(entities: List<LatencyEntity>)
 
     @Query("DELETE FROM latency WHERE profileId IN (:ids)")
     suspend fun deleteByIds(ids: List<String>)

@@ -2,8 +2,6 @@ package com.yuybox.app.ui.state
 
 import com.yuybox.app.data.eligibleForProbe
 import com.yuybox.app.service.ConnectionStatus
-import com.yuybox.core.config.EngineSelection
-import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.ServiceMode
@@ -50,30 +48,4 @@ internal class TcpTestRuns(private val session: () -> TcpSession) {
     }
 }
 
-/** UI counts and dispatch share the committed session. Xray can only test the live mixed-inbound exit. */
-internal data class BatchUrlSession(
-    val engine: KernelEngine,
-    val generation: Long,
-    val tags: Map<String, String>,
-    val mixedExit: String?,
-) {
-    fun targets(eligible: List<ProxyProfile>, settings: AppSettings): List<ProxyProfile> = eligible.filter { profile ->
-        val tag = tags[profile.id]
-        !tag.isNullOrBlank() && EngineSelection.forProfile(profile, settings) == engine &&
-            (engine != KernelEngine.XRAY || tag == mixedExit)
-    }.distinctBy { tags[it.id] }
-
-    /** Never continue a queued probe against a replacement session, even if it reuses the same tags. */
-    suspend fun dispatch(
-        targets: List<ProxyProfile>,
-        current: () -> BatchUrlSession?,
-        test: suspend (String) -> String?,
-    ): Int? {
-        var errors = 0
-        for (profile in targets) {
-            if (current() != this) return null
-            if (test(tags.getValue(profile.id)) != null) errors++
-        }
-        return errors.takeIf { current() == this }
-    }
-}
+internal typealias BatchUrlSession = com.yuybox.app.service.UrlTestSession

@@ -5,9 +5,14 @@ import com.yuybox.core.config.RouteProbeListener
 import com.yuybox.core.config.resolvedIpv6
 import kotlinx.serialization.Serializable
 
-/** Network inputs that can change solely because the new VPN became the default network. */
+/** Private inputs captured alongside a generated config, kept in the encrypted envelope. */
 @Serializable
-data class SessionNetwork(val ipv6Available: Boolean, val lanDnsServers: List<String>) {
+data class SessionNetwork(
+    val ipv6Available: Boolean,
+    val lanDnsServers: List<String>,
+    /** A tag alone cannot distinguish changed targets or a restored database. Legacy sessions lack this proof. */
+    val latencyTargets: Map<String, String> = emptyMap(),
+) {
     override fun toString() = "SessionNetwork(ipv6Available=$ipv6Available, dnsCount=${lanDnsServers.size})"
 
     /** Leave app ownership, selection, rules and data availability on the caller's current snapshot. */

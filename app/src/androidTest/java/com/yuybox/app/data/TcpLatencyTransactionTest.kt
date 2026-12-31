@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.yuybox.app.service.NodeTrafficStore
 import com.yuybox.app.test.TcpProbeOutcome
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
@@ -31,37 +32,41 @@ class TcpLatencyTransactionTest {
     private fun withRepo(test: suspend (YuyRepository) -> Unit) = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val file = File(context.cacheDir, "${UUID.randomUUID()}.preferences_pb")
+        val traffic = File(context.cacheDir, "${UUID.randomUUID()}.json")
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
         try {
             val settings = SettingsRepository(PreferenceDataStoreFactory.create(scope = scope) { file }, SettingsCodec({ it }, { it }))
-            test(YuyRepository(db, SecretCipher(context), settings))
+            test(YuyRepository(db, SecretCipher(context), settings, NodeTrafficStore(traffic)))
         } finally {
             db.close()
             scope.cancel()
             file.delete()
+            traffic.delete()
         }
     }
 
     @Test fun deletedRecreatedAndReplacedTargetsRejectOldWrites() = withRepo { repo ->
         repo.saveProfile(node, now = 1)
-        val old = checkNotNull(repo.tcpTarget(node))
+        val original = repo.snapshotProfiles().single()
+        val old = checkNotNull(repo.tcpTarget(original))
         repo.restoreAll(RepoSnapshot())
         assertFalse(repo.recordTcpLatency(old, TcpProbeOutcome.Ok(10)) { true })
         assertTrue(repo.snapshotLatencies().isEmpty())
         repo.saveProfile(node, now = 1)
         assertFalse(repo.recordTcpLatency(old, TcpProbeOutcome.Ok(20)) { true })
-        val recreated = checkNotNull(repo.tcpTarget(node))
+        assertNull(repo.tcpTarget(original))
+        val recreated = checkNotNull(repo.tcpTarget(repo.snapshotProfiles().single()))
         assertTrue(repo.recordTcpLatency(recreated, TcpProbeOutcome.Ok(30)) { true })
         val moved = node.copy(server = "two.example")
         repo.saveProfile(moved, now = 50_100)
-        repo.recordUrlLatency(node.id, 16, now = 50_000)
+        repo.recordUrlLatency(node.id, 16, now = 50_000) { true }
         val reset = repo.snapshotLatencies().getValue(node.id)
         assertNull(reset.tcpMs)
         assertNull(reset.urlMs)
         assertTrue(reset.history.isEmpty())
         assertNull(repo.tcpTarget(node))
-        val fresh = checkNotNull(repo.tcpTarget(moved.copy(updatedAt = 50_100)))
+        val fresh = checkNotNull(repo.tcpTarget(repo.snapshotProfiles().single()))
         assertTrue(repo.recordTcpLatency(fresh, TcpProbeOutcome.Ok(40)) { true })
         assertFalse(repo.recordTcpLatency(recreated, TcpProbeOutcome.ProtectFailed) { true })
         assertEquals(40, repo.snapshotLatencies().getValue(node.id).tcpMs)
@@ -71,22 +76,25 @@ class TcpLatencyTransactionTest {
         val sub = Subscription("sub", "Test", "https://subscription.example")
         val remote = node.copy(source = ProfileSource.SUBSCRIPTION, subscriptionId = sub.id)
         repo.saveProfile(remote, now = 1)
-        assertNull(repo.tcpTarget(remote))
+        val stored = repo.snapshotProfiles().single()
+        val initial = repo.snapshotLatencies()
+        assertNull(repo.tcpTarget(stored))
         repo.saveSubscription(sub)
-        val target = checkNotNull(repo.tcpTarget(remote))
+        val target = checkNotNull(repo.tcpTarget(stored))
         repo.saveSubscription(sub.copy(enabled = false))
-        assertNull(repo.tcpTarget(remote))
+        assertNull(repo.tcpTarget(stored))
+        assertFalse(repo.recordUrlLatency(node.id, 44, now = 70_000) { true })
         assertFalse(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(10)) { true })
         repo.saveSubscription(sub.copy(url = "https://new.example"))
         assertFalse(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(10)) { true })
-        assertTrue(repo.snapshotLatencies().isEmpty())
+        assertEquals(initial, repo.snapshotLatencies())
     }
 
     @Test fun staleGenerationRollsBackAndProtectionFailureClearsBothCurrentReadings() = withRepo { repo ->
         repo.saveProfile(node, now = 1)
-        val target = checkNotNull(repo.tcpTarget(node))
+        val target = checkNotNull(repo.tcpTarget(repo.snapshotProfiles().single()))
         assertTrue(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(21)) { true })
-        repo.recordUrlLatency(node.id, 32, now = repo.snapshotLatencies().getValue(node.id).testedAt + 1000L)
+        repo.recordUrlLatency(node.id, 32, now = repo.snapshotLatencies().getValue(node.id).testedAt + 1000L) { true }
         val measured = repo.snapshotLatencies()
         var checks = 0
         assertFalse(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(90)) { ++checks < 3 })
@@ -97,9 +105,73 @@ class TcpLatencyTransactionTest {
         assertNull(failed.tcpMs)
         assertNull(failed.urlMs)
         assertEquals(listOf(21, 32), failed.history)
-        repo.recordUrlLatency(node.id, 32, now = failed.testedAt - 1000L)
+        repo.recordUrlLatency(node.id, 32, now = failed.testedAt - 1000L) { true }
         assertEquals(failed, repo.snapshotLatencies().getValue(node.id))
-        repo.recordUrlLatency(node.id, 43, now = failed.testedAt + 1000L)
+        repo.recordUrlLatency(node.id, 43, now = failed.testedAt + 1000L) { true }
         assertEquals(43, repo.snapshotLatencies().getValue(node.id).urlMs)
+    }
+
+    @Test fun replayAndInFlightWritesCannotCrossDeletionImportOrRestore() = withRepo { repo ->
+        repo.saveProfile(node, now = 10_100L)
+        suspend fun checkRecreation(recreate: suspend (ProxyProfile) -> Unit) {
+            val before = repo.snapshotProfiles().single()
+            val oldKey = before.latencyTargetKey()
+            val oldTarget = checkNotNull(repo.tcpTarget(before))
+            assertTrue(repo.recordUrlLatency(node.id, 23, now = 11_000L) { it.latencyTargetKey() == oldKey })
+            recreate(before)
+            val after = repo.snapshotProfiles().single()
+            assertTrue(after.latencyGeneration > before.latencyGeneration)
+            assertNull(repo.tcpTarget(before))
+            assertFalse(repo.recordTcpLatency(oldTarget, TcpProbeOutcome.Ok(10)) { true })
+            // An old callback can complete later even when timestamps and all input fields are reused.
+            assertFalse(repo.recordUrlLatency(node.id, 24, now = 40_000L) { it.latencyTargetKey() == oldKey })
+            // A history replay arriving from the new engine in the same second is ambiguous.
+            assertFalse(repo.recordUrlLatency(node.id, 25, now = 10_999L) { it == after })
+            val empty = repo.snapshotLatencies().getValue(node.id)
+            assertNull(empty.tcpMs)
+            assertNull(empty.urlMs)
+            assertTrue(empty.history.isEmpty())
+        }
+        checkRecreation {
+            repo.deleteProfiles(setOf(node.id))
+            assertFalse(repo.recordUrlLatency(node.id, 26, now = 40_000L) { true })
+            assertTrue(repo.snapshotLatencies().isEmpty())
+            repo.saveProfile(it, now = 10_100L)
+        }
+        checkRecreation { repo.insertProfiles(listOf(it), now = 10_100L) }
+        checkRecreation { repo.restoreAll(RepoSnapshot(profiles = listOf(it)), now = 10_100L) }
+        val live = repo.snapshotProfiles().single()
+        var checks = 0
+        assertFalse(repo.recordUrlLatency(node.id, 27, now = 12_000L) { ++checks < 2 })
+        assertEquals(2, checks)
+        assertNull(repo.snapshotLatencies().getValue(node.id).urlMs)
+        assertTrue(repo.recordUrlLatency(node.id, 28, now = 13_000L) { it == live })
+        assertEquals(listOf(28), repo.snapshotLatencies().getValue(node.id).history)
+    }
+
+    @Test fun subscriptionRefreshPreservesStableTargetsAndFencesReappearingIds() = withRepo { repo ->
+        val sub = Subscription("sub", "Example", "https://subscription.example")
+        repo.saveSubscription(sub)
+        repo.replaceSubscriptionProfiles(sub.id, listOf(node), now = 1000L)
+        val first = repo.snapshotProfiles().single()
+        val key = first.latencyTargetKey()
+        assertTrue(repo.recordUrlLatency(first.id, 20, now = 2000L) { it.latencyTargetKey() == key })
+        repo.replaceSubscriptionProfiles(sub.id, listOf(node.copy(id = "remote")), now = 3000L)
+        assertEquals(key, repo.snapshotProfiles().single().latencyTargetKey())
+        assertEquals(20, repo.snapshotLatencies().getValue(first.id).urlMs)
+        repo.replaceSubscriptionProfiles(sub.id, listOf(node.copy(name = "Renamed")), now = 3500L)
+        val renamed = repo.snapshotProfiles().single()
+        assertFalse(renamed.id == first.id)
+        val remapped = repo.snapshotLatencies().getValue(renamed.id)
+        assertNull(remapped.urlMs)
+        assertEquals(listOf(20), remapped.history)
+        repo.replaceSubscriptionProfiles(sub.id, emptyList(), now = 4000L)
+        assertTrue(repo.snapshotLatencies().isEmpty())
+        repo.replaceSubscriptionProfiles(sub.id, listOf(node), now = 5000L)
+        val returned = repo.snapshotProfiles().single()
+        assertEquals(first.id, returned.id)
+        assertFalse(repo.recordUrlLatency(first.id, 21, now = 7000L) { it.latencyTargetKey() == key })
+        assertNull(repo.snapshotLatencies().getValue(first.id).urlMs)
+        assertTrue(repo.recordUrlLatency(first.id, 22, now = 7000L) { it == returned })
     }
 }

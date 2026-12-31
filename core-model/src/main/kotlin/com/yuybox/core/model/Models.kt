@@ -2,6 +2,7 @@ package com.yuybox.core.model
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
+import kotlinx.serialization.Transient
 
 /** 单个代理节点。敏感字段统一放在 [fields]，便于加密、脱敏与备份。 */
 @Serializable
@@ -50,6 +51,8 @@ data class ProxyProfile(
      * 为 true 且 [lastRemoteDetourId] 为空 = 上游已明确清除 detour。
      */
     val lastRemoteDetourKnown: Boolean = false,
+    /** 本地测速目标的代次，从 Room 行读取，不随链接、备份或配置序列化。 */
+    @Transient val latencyGeneration: Long = 0L,
 ) {
     fun field(key: String, default: String = ""): String = fields[key] ?: default
     fun fieldInt(key: String, default: Int = 0): Int = fields[key]?.trim()?.toIntOrNull() ?: default

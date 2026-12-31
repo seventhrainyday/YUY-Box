@@ -66,6 +66,7 @@ data class DelayInfo(
     val type: String,
     val delayMs: Int,
     val timeSeconds: Long,
+    val generation: Long = 0L,
 )
 
 data class OutboundTraffic(
@@ -153,10 +154,30 @@ object ServiceState {
     // hold a pending reload and cannot establish which configuration the engine is running.
     internal class RoutingSession(val network: SessionNetwork?, val proxy: GeoDataProxyRoute, val appUids: Map<String, Int>)
     @Volatile internal var committedRouting: RoutingSession? = null
+    internal val urlSession = MutableStateFlow<UrlTestSession?>(null)
 
+    internal fun activeUrlSession(): UrlTestSession? = urlSession.value?.takeIf {
+        status.value == ConnectionStatus.STARTED && it.generation > 0L && it.generation == EngineCommands.engine?.generation
+    }
+
+    @Synchronized
     internal fun commitRouting(settings: AppSettings, meta: ActiveMeta) {
-        committedRouting = RoutingSession(meta.network,
-            GeoDataUpdatePolicy.proxy(settings, meta.routeProbe, meta.finalTag), meta.appRouteUids)
+        val proxy = GeoDataUpdatePolicy.proxy(settings, meta.routeProbe, meta.finalTag)
+        committedRouting = RoutingSession(meta.network, proxy, meta.appRouteUids)
+        val next = EngineCommands.engine?.takeIf { it.id == meta.engine }?.let {
+            UrlTestSession(meta.engine, it.generation, meta.profileTags,
+                (proxy as? GeoDataProxyRoute.Ready)?.finalTag, meta.network?.latencyTargets.orEmpty())
+        }
+        val previous = urlSession.value
+        if (previous != null && previous == next?.copy(startedSeconds = previous.startedSeconds)) return
+        outboundDelays.value = emptyMap()
+        urlSession.value = next
+    }
+
+    @Synchronized
+    internal fun publishDelays(samples: Map<String, DelayInfo>, generation: Long, history: Boolean) {
+        val session = activeUrlSession()?.takeIf { it.generation == generation } ?: return
+        outboundDelays.value = samples.filterValues { session.accepts(it, history) }
     }
 
     internal fun activeRouting(): RoutingSession? = if (status.value == ConnectionStatus.STARTED) committedRouting else null
@@ -326,6 +347,7 @@ object ServiceState {
     /** 清空会话元数据（连接失败/停止后不留半状态；下一次成功启动再提交）。 */
     fun resetSessionMetadata() {
         committedRouting = null
+        urlSession.value = null
         profileTags.value = emptyMap()
         tagProfiles.value = emptyMap()
         groupTags.value = emptyMap()

@@ -87,10 +87,20 @@ class YuyRepository(
     private fun trafficStore(): NodeTrafficStore? =
         nodeTrafficStore ?: runCatching { com.yuybox.app.YuyBoxApp.instance.nodeTrafficStore }.getOrNull()
 
+    // All target writes run in Room transactions. A batch can share a stamp because keys include the ID.
+    // Keep the high-water mark across deletion and wall-clock rollback while the engine is running.
+    private var lastTargetStamp: Long? = null
+
+    private suspend fun nextTargetStamp(): Long {
+        val previous = lastTargetStamp ?: profileDao.latestTargetStamp() ?: 0L
+        return maxOf(System.currentTimeMillis(), previous + 1L).also { lastTargetStamp = it }
+    }
+
     // ---------- 解密读取 ----------
     private fun decodeProfile(entity: ProfileEntity): ProxyProfile {
         return try {
             AppJson.decodeFromString(ProxyProfile.serializer(), cipher.decrypt(entity.payload))
+                .copy(latencyGeneration = entity.updatedAt)
         } catch (t: Throwable) {
             Log.w(TAG, LogRedactor.redact("profile ${entity.id} unreadable: ${t.javaClass.simpleName}"))
             ProxyProfile(
@@ -106,6 +116,7 @@ class YuyRepository(
     private fun decodeProfileOrNull(entity: ProfileEntity): ProxyProfile? =
         try {
             AppJson.decodeFromString(ProxyProfile.serializer(), cipher.decrypt(entity.payload))
+                .copy(latencyGeneration = entity.updatedAt)
         } catch (t: Throwable) {
             Log.w(TAG, LogRedactor.redact("profile ${entity.id} unreadable: ${t.javaClass.simpleName}"))
             null
@@ -188,8 +199,29 @@ class YuyRepository(
             sortOrder = profile.sortOrder,
             groupId = profile.groupId,
             subscriptionId = profile.subscriptionId,
-            updatedAt = System.currentTimeMillis(),
+            updatedAt = profile.latencyGeneration,
         )
+    }
+
+    /** Drop orphan rows normally and install a fresh replay barrier whenever an ID reappears. */
+    private suspend fun writeTargets(
+        profiles: List<ProxyProfile>, now: Long, previous: Map<String, ProxyProfile> = emptyMap(),
+    ): List<ProxyProfile> {
+        if (profiles.isEmpty()) return emptyList()
+        val invalidated = ArrayList<LatencyEntity>()
+        val stamp = nextTargetStamp()
+        val stamped = profiles.map { profile ->
+            val old = previous[profile.id]
+            if (old != null && old.sameLatencyTarget(profile)) {
+                profile.copy(latencyGeneration = old.latencyGeneration)
+            } else {
+                invalidated += LatencyEntity(profile.id, null, null, now, null)
+                profile.copy(latencyGeneration = stamp)
+            }
+        }
+        profileDao.upsertAll(stamped.map(::profileEntity))
+        if (invalidated.isNotEmpty()) latencyDao.upsertAll(invalidated)
+        return stamped
     }
 
     private fun groupEntity(group: ProxyGroup): GroupEntity =
@@ -277,15 +309,14 @@ class YuyRepository(
         val rules = dedupe(snapshot.rules, { it.id }, "规则")
         val subscriptions = dedupe(snapshot.subscriptions, { it.id }, "订阅")
         db.withTransaction {
+            nextTargetStamp() // Seed the watermark before clearing the old database.
             profileDao.clearAll()
             groupDao.clearAll()
             ruleDao.clearAll()
             ruleDao.clearUndo()
             subscriptionDao.clearAll()
             latencyDao.clearAll()
-            if (profiles.isNotEmpty()) {
-                profileDao.upsertAll(profiles.map { profileEntity(it.copy(updatedAt = now)) })
-            }
+            writeTargets(profiles.map { it.copy(updatedAt = now) }, now)
             if (groups.isNotEmpty()) {
                 groupDao.upsertAll(groups.map { groupEntity(it) })
             }
@@ -311,20 +342,15 @@ class YuyRepository(
     suspend fun insertProfiles(profiles: List<ProxyProfile>, now: Long = System.currentTimeMillis()) {
         if (profiles.isEmpty()) return
         var order = nextTopSortOrder(profiles.size)
-        val entities = profiles.map { profile ->
-            val stamped = profile.copy(
+        val imported = profiles.map { profile ->
+            profile.copy(
                 id = profile.id.ifBlank { UUID.randomUUID().toString() },
                 sortOrder = order++,
                 createdAt = if (profile.createdAt == 0L) now else profile.createdAt,
                 updatedAt = now,
             )
-            profileEntity(stamped)
         }
-        db.withTransaction {
-            // Imported IDs may replace previously measured nodes.
-            entities.map { it.id }.chunked(900).forEach { latencyDao.deleteByIds(it) }
-            profileDao.upsertAll(entities)
-        }
+        db.withTransaction { writeTargets(imported, now) }
     }
 
     suspend fun saveProfile(profile: ProxyProfile, now: Long = System.currentTimeMillis()) {
@@ -335,18 +361,14 @@ class YuyRepository(
         )
         db.withTransaction {
             val previous = profileDao.get(stamped.id)?.let(::decodeProfileOrNull)
-            if (previous == null) latencyDao.deleteByIds(listOf(stamped.id))
-            else if (!previous.sameLatencyTarget(stamped)) {
-                // The old engine may still replay samples for this tag until reload completes.
-                latencyDao.upsert(LatencyEntity(stamped.id, null, null, now, null))
-            }
-            profileDao.upsert(profileEntity(stamped))
+            val prior = previous?.let { mapOf(it.id to it) }.orEmpty()
+            writeTargets(listOf(stamped), now, prior)
         }
     }
 
-    suspend fun setProfileEnabled(id: String, enabled: Boolean) {
-        val existing = profileDao.getAll().firstOrNull { it.id == id } ?: return
-        val decoded = decodeProfile(existing).copy(enabled = enabled, updatedAt = System.currentTimeMillis())
+    suspend fun setProfileEnabled(id: String, enabled: Boolean) = db.withTransaction {
+        val existing = profileDao.get(id)?.let(::decodeProfileOrNull) ?: return@withTransaction
+        val decoded = existing.copy(enabled = enabled, updatedAt = System.currentTimeMillis())
         profileDao.upsert(profileEntity(decoded))
     }
 
@@ -362,34 +384,40 @@ class YuyRepository(
             createdAt = System.currentTimeMillis(),
             updatedAt = System.currentTimeMillis(),
         )
-        profileDao.upsert(profileEntity(clone))
-        return clone
+        return db.withTransaction { writeTargets(listOf(clone), clone.updatedAt).single() }
     }
 
     suspend fun deleteProfiles(ids: Set<String>) {
         if (ids.isEmpty()) return
-        val idList = ids.toList()
-        val cleanup = db.withTransaction {
-            val cleanup = SubscriptionReferenceCleanup.clean(
-                removedProfileIds = ids,
-                groups = groupDao.getAll().map(::decodeGroup),
-                rules = ruleDao.getAll().mapNotNull(::decodeRule),
-                profiles = snapshotProfiles().filter { it.id !in ids },
-                selectedProfileId = settingsRepository.current().selectedProfileId,
-            )
-            profileDao.deleteByIds(idList)
-            latencyDao.deleteByIds(idList)
-            val allGroups = groupDao.getAll().map(::decodeGroup)
-            val changedGroups = cleanup.groups.filterIndexed { i, g -> g != allGroups.getOrNull(i) }
-            if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
-            val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
-            val changedRules = cleanup.rules.filterIndexed { i, r -> r != allRules.getOrNull(i) }
-            if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
-            val allProfiles = profileDao.getAll().map(::decodeProfile)
-            val changedProfiles = cleanup.profiles.filter { p -> allProfiles.firstOrNull { it.id == p.id } != p }
-            if (changedProfiles.isNotEmpty()) profileDao.upsertAll(changedProfiles.map(::profileEntity))
-            cleanup
+        val cleanup = db.withTransaction { deleteProfilesInTransaction(ids) }
+        publishDeletedProfiles(ids, cleanup)
+    }
+
+    private suspend fun deleteProfilesInTransaction(ids: Set<String>): SubscriptionReferenceCleanup.Result {
+        nextTargetStamp()
+        val remaining = snapshotProfiles().filter { it.id !in ids }.associateBy { it.id }
+        val groups = snapshotGroups()
+        val rules = snapshotRules()
+        val cleanup = SubscriptionReferenceCleanup.clean(
+            removedProfileIds = ids,
+            groups = groups,
+            rules = rules,
+            profiles = remaining.values.toList(),
+            selectedProfileId = settingsRepository.current().selectedProfileId,
+        )
+        ids.chunked(900).forEach {
+            profileDao.deleteByIds(it)
+            latencyDao.deleteByIds(it)
         }
+        val changedGroups = cleanup.groups.filterIndexed { i, g -> g != groups.getOrNull(i) }
+        if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
+        val changedRules = cleanup.rules.filterIndexed { i, r -> r != rules.getOrNull(i) }
+        if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
+        writeTargets(cleanup.profiles.filter { remaining[it.id] != it }, System.currentTimeMillis(), remaining)
+        return cleanup
+    }
+
+    private suspend fun publishDeletedProfiles(ids: Set<String>, cleanup: SubscriptionReferenceCleanup.Result) {
         clearSelectedIfDeleted(ids)
         referenceReports.set(cleanup.reports)
         pruneNodeTraffic()
@@ -401,13 +429,6 @@ class YuyRepository(
         }
     }
 
-    private suspend fun clearDetoursIfDeleted(deleted: Set<String>) {
-        val all = snapshotProfiles()
-        val affected = all.filter { it.detourProfileId in deleted }
-        if (affected.isEmpty()) return
-        profileDao.upsertAll(affected.map { profileEntity(it.copy(detourProfileId = null)) })
-    }
-
     /**
      * 持久化排序：把传入的 id 顺序写回 sortOrder（payload 与索引列一起更新，重启后保持）。
      * 传入全部节点时按传入顺序重编号；只传过滤后的部分节点时，仅重排这些 id 原本占用的槽位，
@@ -415,14 +436,14 @@ class YuyRepository(
      */
     suspend fun reorderProfiles(orderedIds: List<String>) {
         if (orderedIds.isEmpty()) return
-        val entities = profileDao.getAll()
-        if (entities.isEmpty()) return
-        val currentOrder = entities
-            .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
-            .map { it.id }
-        val effectiveOrder = ProfileOrder.mergeSubset(currentOrder, orderedIds)
-        val byId = entities.associateBy { it.id }
         db.withTransaction {
+            val entities = profileDao.getAll()
+            if (entities.isEmpty()) return@withTransaction
+            val currentOrder = entities
+                .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
+                .map { it.id }
+            val effectiveOrder = ProfileOrder.mergeSubset(currentOrder, orderedIds)
+            val byId = entities.associateBy { it.id }
             effectiveOrder.forEachIndexed { index, id ->
                 val entity = byId[id] ?: return@forEachIndexed
                 val decodedOrNull = decodeProfileOrNull(entity)
@@ -440,46 +461,25 @@ class YuyRepository(
 
     /** 按连接参数去重（忽略名称/标签/排序/id），保留每组第一个，返回删除数量。 */
     suspend fun dedupeProfiles(): Int {
-        val profiles = snapshotProfiles().sortedWith(compareBy({ it.sortOrder }, { it.createdAt }))
-        val seen = HashSet<String>()
-        val duplicates = ArrayList<String>()
-        for (profile in profiles) {
-            val key = buildString {
-                append(profile.type).append('\u0001')
-                append(profile.server.lowercase()).append('\u0001')
-                append(profile.port).append('\u0001')
-                profile.fields.toSortedMap().forEach { (k, v) -> append(k).append('=').append(v).append('\u0002') }
-                append(profile.detourProfileId ?: "").append('\u0001').append(profile.groupId ?: "")
+        val (ids, cleanup) = db.withTransaction {
+            val profiles = snapshotProfiles().sortedWith(compareBy({ it.sortOrder }, { it.createdAt }))
+            val seen = HashSet<String>()
+            val duplicates = LinkedHashSet<String>()
+            for (profile in profiles) {
+                val key = buildString {
+                    append(profile.type).append('\u0001')
+                    append(profile.server.lowercase()).append('\u0001')
+                    append(profile.port).append('\u0001')
+                    profile.fields.toSortedMap().forEach { (k, v) -> append(k).append('=').append(v).append('\u0002') }
+                    append(profile.detourProfileId ?: "").append('\u0001').append(profile.groupId ?: "")
+                }
+                if (!seen.add(key)) duplicates += profile.id
             }
-            if (!seen.add(key)) duplicates += profile.id
-        }
-        if (duplicates.isNotEmpty()) {
-            val dupSet = duplicates.toSet()
-            val cleanup = SubscriptionReferenceCleanup.clean(
-                removedProfileIds = dupSet,
-                groups = groupDao.getAll().map(::decodeGroup),
-                rules = ruleDao.getAll().mapNotNull(::decodeRule),
-                profiles = snapshotProfiles().filter { it.id !in dupSet },
-                selectedProfileId = settingsRepository.current().selectedProfileId,
-            )
-            db.withTransaction {
-                profileDao.deleteByIds(duplicates)
-                latencyDao.deleteByIds(duplicates)
-                val allGroups = groupDao.getAll().map(::decodeGroup)
-                val changedGroups = cleanup.groups.filterIndexed { i, g -> g != allGroups.getOrNull(i) }
-                if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
-                val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
-                val changedRules = cleanup.rules.filterIndexed { i, r -> r != allRules.getOrNull(i) }
-                if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
-                val allProfiles = profileDao.getAll().map(::decodeProfile)
-                val changedProfiles = cleanup.profiles.filter { p -> allProfiles.firstOrNull { it.id == p.id } != p }
-                if (changedProfiles.isNotEmpty()) profileDao.upsertAll(changedProfiles.map(::profileEntity))
-            }
-            clearSelectedIfDeleted(dupSet)
-            referenceReports.set(cleanup.reports)
-            pruneNodeTraffic()
-        }
-        return duplicates.size
+            if (duplicates.isEmpty()) return@withTransaction null
+            duplicates to deleteProfilesInTransaction(duplicates)
+        } ?: return 0
+        publishDeletedProfiles(ids, cleanup)
+        return ids.size
     }
 
     /** 批量重命名：可选查找替换 + 前后缀；返回修改的节点数。 */
@@ -490,8 +490,8 @@ class YuyRepository(
         prefix: String = "",
         suffix: String = "",
         now: Long = System.currentTimeMillis(),
-    ): Int {
-        if (ids.isEmpty()) return 0
+    ): Int = db.withTransaction {
+        if (ids.isEmpty()) return@withTransaction 0
         val targets = snapshotProfiles().filter { it.id in ids }
         var changed = 0
         val updated = targets.mapNotNull { profile ->
@@ -503,7 +503,7 @@ class YuyRepository(
             profile.copy(name = newName, updatedAt = now)
         }
         if (updated.isNotEmpty()) profileDao.upsertAll(updated.map(::profileEntity))
-        return changed
+        changed
     }
 
     // ---------- 分组 ----------
@@ -527,10 +527,10 @@ class YuyRepository(
     }
 
     suspend fun deleteGroup(groupId: String) {
-        val groupProfiles = snapshotProfiles().filter { it.groupId == groupId }
         val groupSnapshot = groupDao.getAll().map(::decodeGroup)
         val cleaned = SubscriptionReferenceCleanup.removeGroupRefs(groupSnapshot, setOf(groupId))
         db.withTransaction {
+            val groupProfiles = snapshotProfiles().filter { it.groupId == groupId }
             groupDao.deleteByIds(listOf(groupId))
             // 清链式组里引用被删分组的跳（否则生成配置时报 CHAIN_HOP_MISSING 悬空整条连接）。
             val allGroups = groupDao.getAll().map(::decodeGroup)
@@ -748,7 +748,7 @@ class YuyRepository(
      *   detour 按 [ProxyProfile.detourSource] 区分来源：订阅下发（UPSTREAM）跟随上游更新、
      *   本地手动（LOCAL）保留、用户显式清空（CLEARED）刷新不复活（1.0.16 第四轮）；
      * - 消失的旧节点在事务内清理规则/链/detour/选中引用（改指/移除并报告），不留下悬空连接；
-     * - latency 与累计流量随 idMap 迁移到新确定性 id。
+     * - 同目标的延迟历史与累计流量随 idMap 迁移到新确定性 id，新标签须重新测速。
      */
     override suspend fun replaceSubscriptionProfiles(
         subscriptionId: String,
@@ -808,6 +808,7 @@ class YuyRepository(
             groupDao.getAll().map(::decodeGroup).any { it.id == selectedBefore && it.type == GroupType.CHAIN }
         val cleanupSelected = if (selectedIsChain) null else selectedBefore
         val (finalProfiles, report) = run {
+            nextTargetStamp()
             profileDao.deleteBySubscription(subscriptionId)
             val allGroups = groupDao.getAll().map(::decodeGroup)
             // CHAIN members + 分组 defaultMemberId 一起随 idMap 迁移，不留悬空旧 id。
@@ -824,19 +825,17 @@ class YuyRepository(
                 selectedProfileId = cleanupSelected,
             )
             val cleanupById = cleanup.profiles.associateBy { it.id }
-            val finalMerged = merged.map { m -> cleanupById[m.id] ?: m }
-            val entities = finalMerged.mapIndexed { index, profile ->
-                profileEntity(
-                    profile.copy(
-                        subscriptionId = subscriptionId,
-                        source = ProfileSource.SUBSCRIPTION,
-                        sortOrder = orderMap[profile.id] ?: index,
-                        createdAt = if (profile.createdAt == 0L) now else profile.createdAt,
-                        updatedAt = now,
-                    ),
+            val prepared = merged.mapIndexed { index, mergedProfile ->
+                val profile = cleanupById[mergedProfile.id] ?: mergedProfile
+                profile.copy(
+                    subscriptionId = subscriptionId,
+                    source = ProfileSource.SUBSCRIPTION,
+                    sortOrder = orderMap[profile.id] ?: index,
+                    createdAt = if (profile.createdAt == 0L) now else profile.createdAt,
+                    updatedAt = now,
                 )
             }
-            if (entities.isNotEmpty()) profileDao.upsertAll(entities)
+            val finalMerged = writeTargets(prepared, now, oldById)
             val groupByIdBefore = allGroups.associateBy { it.id }
             val changedGroups = cleanup.groups.filter { g -> groupByIdBefore[g.id] != g }
             if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
@@ -845,22 +844,19 @@ class YuyRepository(
             if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
             val finalOthers = remappedOthers.map { p -> cleanupById[p.id] ?: p }
             val changedOthers = finalOthers.filterIndexed { i, p -> p != otherProfiles.getOrNull(i) }
-            if (changedOthers.isNotEmpty()) profileDao.upsertAll(changedOthers.map(::profileEntity))
-            // latency 随确定性 id 迁移：旧 id 记录搬到新 id（新 id 已有则保留新记录），消失节点记录删除。
-            val finalById = finalMerged.associateBy { it.id }
-            for ((oldId, newId) in idMap) {
-                val old = oldById[oldId]
-                val updated = finalById[newId]
-                if (old == null || updated == null || !old.sameLatencyTarget(updated)) {
-                    latencyDao.deleteByIds(listOf(oldId))
-                    continue
+            writeTargets(changedOthers, now, otherProfiles.associateBy { it.id })
+            // A remapped ID has a new engine tag. Preserve chart history for an unchanged target,
+            // but leave its current reading empty until the new tag has been measured.
+            for (updated in finalMerged) {
+                val oldId = oldIdByNewId[updated.id] ?: continue
+                if (oldId == updated.id || updated.id in oldIds) continue
+                val old = oldById[oldId] ?: continue
+                val history = oldLatencies[oldId]?.historyCsv ?: continue
+                if (old.sameLatencyTarget(updated)) {
+                    latencyDao.upsert(LatencyEntity(updated.id, null, null, now, history))
                 }
-                if (oldId == newId) continue
-                val record = oldLatencies[oldId] ?: continue
-                if (oldLatencies[newId] == null) latencyDao.upsert(record.copy(profileId = newId))
-                latencyDao.deleteByIds(listOf(oldId))
             }
-            if (removedOldIds.isNotEmpty()) latencyDao.deleteByIds(removedOldIds.toList())
+            (oldIds - newIds).chunked(900).forEach { latencyDao.deleteByIds(it) }
             finalMerged to SubscriptionRefreshWarningPipeline.generate(
                 oldProfiles = oldProfiles,
                 remapped = remapped,
@@ -898,6 +894,7 @@ class YuyRepository(
                 profiles = profiles.filter { it.id !in affectedIds },
                 selectedProfileId = settingsRepository.current().selectedProfileId,
             )
+            nextTargetStamp()
             profileDao.deleteBySubscription(subscriptionId)
             subscriptionDao.deleteById(subscriptionId)
             val allGroups = groupDao.getAll().map(::decodeGroup)
@@ -906,9 +903,8 @@ class YuyRepository(
             val allRules = ruleDao.getAll().mapNotNull(::decodeRule)
             val changedRules = cleanup.rules.filterIndexed { i, r -> r != allRules.getOrNull(i) }
             if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
-            val allProfiles = profileDao.getAll().map(::decodeProfile)
-            val changedProfiles = cleanup.profiles.filter { p -> allProfiles.firstOrNull { it.id == p.id } != p }
-            if (changedProfiles.isNotEmpty()) profileDao.upsertAll(changedProfiles.map(::profileEntity))
+            val remaining = snapshotProfiles().associateBy { it.id }
+            writeTargets(cleanup.profiles.filter { remaining[it.id] != it }, System.currentTimeMillis(), remaining)
             latencyDao.deleteOrphans()
             affectedIds to cleanup
         }
@@ -948,7 +944,7 @@ class YuyRepository(
         TcpTarget(profile, subscription)
     }
 
-    private class StaleTcpProbe : Exception()
+    private class StaleProbe : Exception()
 
     internal suspend fun recordTcpLatency(
         target: TcpTarget, outcome: TcpProbeOutcome, current: () -> Boolean,
@@ -966,33 +962,49 @@ class YuyRepository(
                 ?: maxOf(existing?.testedAt ?: 0L, System.currentTimeMillis())
             if (!current()) return@withTransaction false
             latencyDao.upsert(LatencyEntity(id, ms, url, testedAt, history.joinToString(",")))
-            if (!current()) throw StaleTcpProbe() // Roll back if superseded during the write.
+            if (!current()) throw StaleProbe() // Roll back if superseded during the write.
             true
         }
-    } catch (_: StaleTcpProbe) {
+    } catch (_: StaleProbe) {
         false
     }
 
-    suspend fun recordUrlLatency(profileId: String, ms: Int?, now: Long = System.currentTimeMillis()) = db.withTransaction {
-        if (profileDao.get(profileId) == null) return@withTransaction
-        val existing = latencyDao.get(profileId)?.let(::decodeLatency) ?: LatencyRecord(profileId, null, null, 0L)
-        val next = existing.withUrlSample(ms, now, HISTORY_SIZE) ?: return@withTransaction
-        latencyDao.upsert(
-            LatencyEntity(
-                profileId = profileId,
-                tcpMs = next.tcpMs,
-                urlMs = next.urlMs,
-                testedAt = next.testedAt,
-                historyCsv = next.history.joinToString(","),
-            ),
-        )
+    internal suspend fun recordUrlLatency(
+        profileId: String, ms: Int?, now: Long, current: (ProxyProfile) -> Boolean,
+    ): Boolean = try {
+        db.withTransaction {
+            val profile = profileDao.get(profileId)?.let(::decodeProfileOrNull) ?: return@withTransaction false
+            if (!current(profile)) return@withTransaction false
+            val subscription = profile.subscriptionId?.let { subscriptionDao.get(it) }?.let(::decodeSubscription)
+            if (!profile.eligibleForProbe(subscription)) return@withTransaction false
+            val existing = latencyDao.get(profileId)?.let(::decodeLatency) ?: LatencyRecord(profileId, null, null, 0L)
+            val next = existing.withUrlSample(ms, now, HISTORY_SIZE) ?: return@withTransaction false
+            latencyDao.upsert(
+                LatencyEntity(
+                    profileId = profileId,
+                    tcpMs = next.tcpMs,
+                    urlMs = next.urlMs,
+                    testedAt = next.testedAt,
+                    historyCsv = next.history.joinToString(","),
+                ),
+            )
+            if (!current(profile)) throw StaleProbe()
+            true
+        }
+    } catch (_: StaleProbe) {
+        false
     }
 
     suspend fun clearLatencies(ids: Set<String>?) {
         if (ids == null) {
             latencyDao.deleteOrphans()
         } else if (ids.isNotEmpty()) {
-            latencyDao.deleteByIds(ids.toList())
+            db.withTransaction {
+                val now = System.currentTimeMillis()
+                val reset = profileDao.getAll().filter { it.id in ids }.map { LatencyEntity(it.id, null, null, now, null) }
+                if (reset.isNotEmpty()) latencyDao.upsertAll(reset)
+                latencyDao.deleteOrphans()
+            }
         }
     }
 

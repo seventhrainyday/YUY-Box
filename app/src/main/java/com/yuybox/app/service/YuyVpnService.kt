@@ -2903,7 +2903,9 @@ class YuyVpnService : VpnService(), EngineHost {
         // 同 hash 幂等：hash 含 TUN 参数指纹，per-app/allowBypass/MTU/IPv6 变化会改变 hash，
         // 不会被这里静默跳过；随后引擎指纹校验会明确拒绝并要求断开重连。
         // currentConfigHash 只在成功启动/重载后记录、失败/清理时清空。
-        if (hash == currentConfigHash) {
+        // A restore may recreate the very same endpoint and config. Advance the actual engine
+        // generation so that an in-flight result cannot be assigned to the new row.
+        if (hash == currentConfigHash && oldMeta.network?.latencyTargets == meta.network?.latencyTargets) {
             val skipState = ReloadSkipState(
                 hashMatches = true,
                 status = ServiceState.status.value,
@@ -4547,6 +4549,8 @@ class YuyVpnService : VpnService(), EngineHost {
         // 旧引擎 stop 迟到完成/在途遥测（Traffic/Groups/Delays/Connections/TunRegistered）一律丢弃，
         // 不得覆盖新会话状态（TUN 关闭由 EngineScopedHost 另行拦截）。
         if (currentEngine !== engine) return
+        if (event is EngineEvent.Delays && (event.generation <= 0L ||
+                event.generation != currentEngineGeneration || event.generation != engine.generation)) return
         if (event is EngineEvent.OutboundTraffic) {
             // 服务层按当前代次丢弃旧事件：reload/stop/切内核前缓冲或在途的旧累计值不得串入新会话。
             // 引擎侧已在取数前捕获代次快照、emit 前复检同代（1.0.15 #1-B），这里再按当前代次复核：
@@ -4869,7 +4873,8 @@ class YuyVpnService : VpnService(), EngineHost {
             groupStates = ServiceState.groups.value,
             tagProfiles = ServiceState.tagProfiles.value,
         )
-        if (current == null) {
+        val session = ServiceState.activeUrlSession()
+        if (current == null || session == null || session.tagFor(current) == null) {
             tracker.reset()
             state.lastCurrentId = null
             delay(intervalMs)
@@ -4943,7 +4948,7 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         val probe = probeNodeHealth(settings, probeTag.orEmpty())
         if (probe.outcome != HealthProbeOutcome.SKIPPED) state.skipBreaker.onProbed()
-        if (ServiceState.status.value != ConnectionStatus.STARTED || currentEngine == null) {
+        if (ServiceState.activeUrlSession() !== session || currentEngine == null || app.repository.tcpTarget(current) == null) {
             // 探测期间连接已停止/重载：本轮结果作废，不累计失败。
             tracker.reset()
             delay(intervalMs)
@@ -5070,11 +5075,13 @@ class YuyVpnService : VpnService(), EngineHost {
         settings: AppSettings,
         candidate: ProxyProfile,
     ): HealthProbeOutcome {
-        val engine = ServiceState.engine.value
+        val session = ServiceState.activeUrlSession() ?: return HealthProbeOutcome.SKIPPED
+        val candidateTag = session.tagFor(candidate) ?: return HealthProbeOutcome.SKIPPED
+        val engine = session.engine
         val tag = if (engine == KernelEngine.XRAY) {
             currentMeta.finalTag.takeIf { it.isNotBlank() && it != "direct" }
         } else {
-            ServiceState.profileTags.value[candidate.id] ?: currentMeta.profileTags[candidate.id]
+            candidateTag
         }
         if (tag.isNullOrBlank()) return HealthProbeOutcome.SKIPPED
         if (engine == KernelEngine.XRAY && NodeHealthPolicy.xrayProbeRouteRisk(
@@ -5086,7 +5093,9 @@ class YuyVpnService : VpnService(), EngineHost {
         ) {
             return HealthProbeOutcome.SKIPPED
         }
-        return probeNodeHealth(settings, tag).outcome
+        val result = probeNodeHealth(settings, tag).outcome
+        return if (ServiceState.activeUrlSession() === session && app.repository.tcpTarget(candidate) != null) result
+        else HealthProbeOutcome.SKIPPED
     }
 
     /** 从设置里的测速 URL 取 host（供 Xray 探活路由风险判定；解析失败回退字符串切分）。 */
@@ -5338,13 +5347,15 @@ class YuyVpnService : VpnService(), EngineHost {
         candidates: List<ProxyProfile>,
     ): Map<String, Int> {
         if (candidates.isEmpty()) return emptyMap()
+        val session = ServiceState.activeUrlSession() ?: return emptyMap()
         val persisted = runCatching { app.repository.snapshotLatencies() }.getOrElse { emptyMap() }
         val live = ServiceState.outboundDelays.value
         val now = System.currentTimeMillis()
         val result = LinkedHashMap<String, Int>()
         for (profile in candidates) {
             val record = persisted[profile.id]
-            val liveDelay = ServiceState.profileTags.value[profile.id]?.let { tag -> live[tag] }
+            val liveDelay = session.tagFor(profile)?.let { tag -> live[tag] }
+                ?.takeIf { it.generation == session.generation }
                 ?.takeIf { it.delayMs <= 0 || record?.acceptsLiveDelay(it.timeSeconds) != false }?.delayMs
             val storedAgeMs = record?.testedAt?.takeIf { it > 0 }?.let { (now - it).coerceAtLeast(0L) }
             val delay = NodeHealthPolicy.candidateLatencyMs(
@@ -5367,14 +5378,16 @@ class YuyVpnService : VpnService(), EngineHost {
         candidates: List<ProxyProfile>,
         known: Map<String, Int>,
     ): Map<String, Int> {
-        if (ServiceState.engine.value == KernelEngine.XRAY) return known
+        val session = ServiceState.activeUrlSession() ?: return emptyMap()
+        if (session.engine == KernelEngine.XRAY) return known
         val missing = candidates
             .filter { known[it.id] == null }
-            .mapNotNull { profile -> ServiceState.profileTags.value[profile.id]?.let { tag -> profile to tag } }
+            .mapNotNull { profile -> session.tagFor(profile)?.let { tag -> profile to tag } }
             .take(HEALTH_MAX_CANDIDATE_TESTS)
         if (missing.isEmpty()) return known
         val baseline = missing.associate { (_, tag) -> tag to ServiceState.outboundDelays.value[tag] }
-        for ((_, tag) in missing) {
+        for ((profile, tag) in missing) {
+            if (app.repository.tcpTarget(profile) == null || ServiceState.activeUrlSession() !== session) return emptyMap()
             EngineCommands.urlTest(tag, url = settings.testUrl, timeoutMs = settings.testTimeoutMs)
         }
         withTimeoutOrNull(settings.testTimeoutMs.coerceIn(500, 30_000).toLong() + HEALTH_PROBE_GRACE_MS) {
@@ -5392,7 +5405,7 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         // A timeout can leave a pre-failure sample in the engine. Apply the same freshness
         // check again, including failures recorded while the URL probes were in flight.
-        return healthCandidateLatencies(app, candidates)
+        return if (ServiceState.activeUrlSession() === session) healthCandidateLatencies(app, candidates) else emptyMap()
     }
 
     /**
@@ -5418,7 +5431,7 @@ class YuyVpnService : VpnService(), EngineHost {
         val selector = group?.takeIf { it.type == GroupType.SELECTOR }
         if (selector != null) {
             val groupTag = ServiceState.groupTags.value[selector.id]
-            val candidateTag = ServiceState.profileTags.value[candidate.id]
+            val candidateTag = ServiceState.activeUrlSession()?.tagFor(candidate)
             if (groupTag != null && candidateTag != null) {
                 val previousTag = ServiceState.groups.value[groupTag]?.selectedTag?.takeIf { it.isNotBlank() }
                     ?: settings.selectedProfileId?.let { ServiceState.profileTags.value[it] }

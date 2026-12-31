@@ -722,6 +722,7 @@ class SingBoxEngine internal constructor(
         }
 
         override fun writeOutbounds(message: OutboundGroupItemIterator) {
+            val generationSnapshot = engineGeneration
             if (epoch != clientEpoch.get()) return
             val delays = LinkedHashMap<String, com.yuybox.app.engine.EngineDelay>()
             while (message.hasNext()) {
@@ -737,7 +738,8 @@ class SingBoxEngine internal constructor(
                     )
                 }
             }
-            emit(EngineEvent.Delays(delays))
+            if (epoch != clientEpoch.get() || generationSnapshot != engineGeneration) return
+            emit(EngineEvent.Delays(delays, generationSnapshot, history = true))
         }
 
         override fun initializeClashMode(modeList: StringIterator, currentMode: String) = Unit

@@ -9,6 +9,12 @@ import com.yuybox.app.engine.EngineLogLevel
 import com.yuybox.app.engine.EngineLogSeqGate
 import com.yuybox.app.engine.EngineTraffic
 import com.yuybox.app.engine.EngineTrafficTracker
+import com.yuybox.app.engine.xray.XrayEngine
+import com.yuybox.app.data.latencyTargetKey
+import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.Protocols
+import com.yuybox.core.model.ProxyProfile
+import java.nio.file.Files
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,6 +26,7 @@ import org.junit.Test
 class ServiceEventMapperTest {
     private lateinit var gate: EngineLogSeqGate
     private lateinit var tracker: EngineTrafficTracker
+    private val engine = XrayEngine()
 
     @Before
     fun setUp() {
@@ -32,15 +39,65 @@ class ServiceEventMapperTest {
         ServiceState.tagProfiles.value = emptyMap()
         ServiceState.groupTags.value = emptyMap()
         ServiceState.chainHopTags.value = emptyMap()
+        engine.advanceGeneration()
+        EngineCommands.engine = engine
+        ServiceState.commitRouting(AppSettings(), ActiveMeta(engine = engine.id))
+        ServiceState.status.value = ConnectionStatus.STARTED
     }
 
     @After
     fun tearDown() {
+        EngineCommands.engine = null
+        ServiceState.status.value = ConnectionStatus.STOPPED
+        ServiceState.resetSessionMetadata()
         ServiceState.clearLogs()
         ServiceState.resetSession()
     }
 
     private fun apply(event: EngineEvent): Boolean = ServiceEventMapper.applyTelemetry(event, gate, tracker)
+
+    @Test fun committedTargetsSurviveRecreationAndRejectLateOrReplayedSamplesOnReload() {
+        val before = ProxyProfile("node", Protocols.VLESS, "local", "before.example", 443)
+        val after = before.copy(server = "after.example", latencyGeneration = 42)
+        val dir = Files.createTempDirectory("latency-identity").toFile()
+        val store = testActiveStore(dir)
+        try {
+            fun commit(profile: ProxyProfile) {
+                val snapshot = SessionNetwork(false, emptyList(), mapOf("node" to profile.latencyTargetKey()))
+                val meta = ActiveMeta(engine = engine.id, format = engine.format, finalTag = "p_a",
+                    profileTags = mapOf("node" to "p_a"), network = snapshot)
+                store.writeCommitted(meta, "{}")
+                assertFalse(store.metaFile().readText().contains(profile.latencyTargetKey()))
+                val loaded = (store.load() as ActiveLoadResult.Ready).meta
+                assertEquals(snapshot, loaded.network)
+                ServiceState.commitRouting(AppSettings(), loaded)
+            }
+            commit(before)
+            val first = checkNotNull(ServiceState.activeUrlSession())
+            val late = EngineEvent.Delays(mapOf("p_a" to EngineDelay("p_a", delayMs = 50, timeSeconds = first.startedSeconds + 1)), first.generation)
+            apply(late)
+            val sample = ServiceState.outboundDelays.value.getValue("p_a")
+            assertEquals("node", first.profileId(sample))
+            assertEquals(null, first.tagFor(after))
+            engine.advanceGeneration()
+            assertEquals(null, ServiceState.activeUrlSession())
+            commit(after)
+            val current = checkNotNull(ServiceState.activeUrlSession())
+            assertEquals(null, current.profileId(sample))
+            assertEquals("p_a", current.tagFor(after))
+            apply(late)
+            apply(late.copy(generation = 0L))
+            assertTrue(ServiceState.outboundDelays.value.isEmpty())
+            fun replay(time: Long) = apply(EngineEvent.Delays(mapOf("p_a" to EngineDelay("p_a",
+                delayMs = 30, timeSeconds = time)), current.generation, history = true))
+            replay(current.startedSeconds)
+            assertTrue(ServiceState.outboundDelays.value.isEmpty())
+            replay(current.startedSeconds + 1)
+            assertEquals(30, ServiceState.outboundDelays.value.getValue("p_a").delayMs)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 
     @Test
     fun mapsTrafficGroupsDelaysConnectionsAndOutboundTraffic() {
@@ -70,7 +127,7 @@ class ServiceEventMapperTest {
         assertEquals("p_p1", ServiceState.groups.value["g1"]?.selectedTag)
         assertEquals("g_g1", ServiceState.groups.value["g1"]?.tag)
 
-        assertTrue(apply(EngineEvent.Delays(mapOf("p_p1" to EngineDelay(tag = "p_p1", type = "VLESS", delayMs = 88, timeSeconds = 123)))))
+        assertTrue(apply(EngineEvent.Delays(mapOf("p_p1" to EngineDelay(tag = "p_p1", type = "VLESS", delayMs = 88, timeSeconds = 123)), engine.generation)))
         assertEquals(88, ServiceState.outboundDelays.value["p_p1"]?.delayMs)
 
         assertTrue(
@@ -176,7 +233,7 @@ class ServiceEventMapperTest {
         )
         apply(EngineEvent.Connections(upsert = listOf(EngineConnection(id = "old-c", outbound = "p_old"))))
         apply(EngineEvent.Groups(mapOf("g1" to EngineGroup(tag = "g_g1"))))
-        apply(EngineEvent.Delays(mapOf("p_old" to EngineDelay(tag = "p_old", delayMs = 40, timeSeconds = 1))))
+        apply(EngineEvent.Delays(mapOf("p_old" to EngineDelay(tag = "p_old", delayMs = 40, timeSeconds = 1)), engine.generation))
         apply(EngineEvent.OutboundTraffic(tag = "p_old", uplinkTotal = 1, downloadTotal = 2))
         ServiceState.startedAt.value = 12345L
         val startedAtBefore = ServiceState.startedAt.value

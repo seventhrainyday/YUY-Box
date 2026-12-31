@@ -32,9 +32,6 @@ data class LatencyRecord(
     }
 }
 
-internal fun ProxyProfile.sameLatencyTarget(other: ProxyProfile) =
-    server == other.server && port == other.port && type == other.type
-
 /** Shared by the filtered list and the repository immediately before a queued test dials. */
 internal fun ProxyProfile.eligibleForProbe(subscription: Subscription?): Boolean = usable &&
     if (subscriptionId == null) source == ProfileSource.MANUAL
