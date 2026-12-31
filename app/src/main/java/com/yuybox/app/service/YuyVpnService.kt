@@ -4858,6 +4858,7 @@ class YuyVpnService : VpnService(), EngineHost {
             app.settingsRepository.settings.first { it.nodeHealthCheckEnabled }
             return
         }
+        state.bindingAlerts.beginSession(currentEngineGeneration)
         val interactive = runCatching { powerManager.isInteractive }.getOrDefault(true)
         val intervalMs = NodeHealthPolicy.probeIntervalMs(settings.nodeHealthCheckIntervalSeconds, interactive)
         val profiles = runCatching { app.repository.snapshotProfiles() }.getOrElse { emptyList() }

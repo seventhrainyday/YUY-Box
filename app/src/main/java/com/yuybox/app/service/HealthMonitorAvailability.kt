@@ -39,35 +39,78 @@ internal enum class HealthMonitorGap {
     }
 }
 
-/** A changed reason/selection alerts immediately; an unchanged gap is repeated at most every ten minutes. */
+/**
+ * Session startup and short binding changes are expected while the engine publishes its metadata.
+ * Only sustained outages/recoveries alert, and changing the reason or selection cannot bypass the
+ * shared notification budget. All times come from the service's monotonic clock.
+ */
 internal class HealthMonitorAlertGate(private val nowMs: () -> Long) {
-    private var gap: HealthMonitorGap? = null
-    private var selectedId: String? = null
-    private var notifiedAt: Long? = null
+    private var generation: Long? = null
+    private var sessionSince: Long? = null
+    private var missingSince: Long? = null
+    private var availableSince: Long? = null
+    private var outageNotified = false
+    private var lastOutageAt: Long? = null
+    private var lastNotificationAt: Long? = null
 
+    fun beginSession(sessionGeneration: Long) {
+        if (generation == sessionGeneration) return
+        reset()
+        generation = sessionGeneration
+        sessionSince = nowMs()
+    }
+
+    @Suppress("UNUSED_PARAMETER") // Reason/selection changes share one budget while bindings are missing.
     fun shouldNotify(reason: HealthMonitorGap, selection: String?): Boolean {
-        val previous = notifiedAt
-        if (reason == gap && selection == selectedId && previous != null &&
-            (nowMs() - previous).coerceAtLeast(0) < REPEAT_INTERVAL_MS) return false
-        gap = reason
-        selectedId = selection
-        notifiedAt = nowMs()
+        val now = nowMs()
+        if (missingSince == null) missingSince = now
+        availableSince = null
+        if (sessionSince?.let { elapsed(now, it) < SESSION_GRACE_MS } == true ||
+            elapsed(now, checkNotNull(missingSince)) < BINDING_DEBOUNCE_MS ||
+            !notificationAvailable(now) ||
+            (outageNotified && lastOutageAt?.let { elapsed(now, it) < REPEAT_INTERVAL_MS } == true)
+        ) return false
+        outageNotified = true
+        lastOutageAt = now
+        lastNotificationAt = now
         return true
     }
 
     fun recovered(): Boolean {
-        val wasUnavailable = gap != null
-        reset()
-        return wasUnavailable
+        missingSince = null
+        if (!outageNotified) {
+            availableSince = null
+            return false
+        }
+        val now = nowMs()
+        if (availableSince == null) availableSince = now
+        if (elapsed(now, checkNotNull(availableSince)) < BINDING_DEBOUNCE_MS || !notificationAvailable(now)) return false
+        availableSince = null
+        outageNotified = false
+        lastOutageAt = null
+        lastNotificationAt = now
+        return true
     }
 
     fun reset() {
-        gap = null
-        selectedId = null
-        notifiedAt = null
+        generation = null
+        sessionSince = null
+        missingSince = null
+        availableSince = null
+        outageNotified = false
+        lastOutageAt = null
+        // Retain the shared budget across STARTING, disconnection and setting changes.
     }
 
+    private fun notificationAvailable(now: Long): Boolean =
+        lastNotificationAt?.let { elapsed(now, it) >= MIN_NOTIFICATION_INTERVAL_MS } ?: true
+
+    private fun elapsed(now: Long, since: Long): Long = (now - since).coerceAtLeast(0L)
+
     companion object {
+        const val SESSION_GRACE_MS = 30_000L
+        const val BINDING_DEBOUNCE_MS = 10_000L
+        const val MIN_NOTIFICATION_INTERVAL_MS = 30_000L
         const val REPEAT_INTERVAL_MS = 600_000L
     }
 }
