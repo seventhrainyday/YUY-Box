@@ -20,7 +20,15 @@ import (
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/tunnel"
 	quic "github.com/metacubex/quic-go"
+	mux "github.com/metacubex/sing-mux"
+	"github.com/metacubex/sing-shadowsocks/shadowaead"
 	vmess "github.com/metacubex/sing-vmess"
+	"github.com/metacubex/sing/common/buf"
+	"github.com/metacubex/sing/common/bufio"
+	"github.com/metacubex/sing/common/logger"
+	"github.com/metacubex/sing/common/metadata"
+	"github.com/metacubex/sing/common/network"
+	"github.com/metacubex/sing/common/uot"
 	"github.com/metacubex/tls"
 )
 
@@ -96,6 +104,136 @@ func checkXUDP(t *testing.T, conn net.Conn, want string, payload []byte) {
 	}
 }
 
+// The protocol servers decode the actual loopback traffic. Check both the
+// stream destination and the datagram, since these can be encoded separately.
+type quicPeer struct {
+	tag, want string
+	initial   []byte
+	result    chan error
+}
+
+func (p quicPeer) NewError(_ context.Context, err error) { p.result <- err }
+
+func (p quicPeer) NewConnection(ctx context.Context, conn net.Conn, m metadata.Metadata) error {
+	switch m.Destination {
+	case mux.Destination:
+		if p.tag != "p_smux" {
+			return fmt.Errorf("unexpected mux stream for %s", p.tag)
+		}
+		p.tag = "inner"
+		server, err := mux.NewService(mux.ServiceOptions{
+			Handler: p, Logger: logger.NOP(),
+			NewStreamContext: func(ctx context.Context, _ net.Conn) context.Context { return ctx },
+		})
+		if err != nil {
+			return err
+		}
+		return server.NewConnection(ctx, conn, m)
+	case uot.RequestDestination(uot.Version):
+		request, err := uot.ReadRequest(conn)
+		if err != nil {
+			return err
+		}
+		if p.tag != "p_uot" || request.IsConnect {
+			return fmt.Errorf("unexpected UoT request for %s", p.tag)
+		}
+		p.tag = "inner"
+		m.Destination = request.Destination
+		return p.NewPacketConnection(ctx, uot.NewConn(conn, *request), m)
+	case uot.RequestDestination(uot.LegacyVersion):
+		if p.tag != "p_legacy" {
+			return fmt.Errorf("unexpected legacy UoT request for %s", p.tag)
+		}
+		// Version 1 carries the destination only in the datagram.
+		return p.NewPacketConnection(ctx, uot.NewConn(conn, uot.Request{}), m)
+	default:
+		return fmt.Errorf("unexpected stream to %s", m.Destination)
+	}
+}
+
+func (p quicPeer) NewPacketConnection(_ context.Context, conn network.PacketConn, m metadata.Metadata) error {
+	if p.tag == "p_smux" || p.tag == "p_uot" || (p.tag != "p_legacy" && m.Destination.String() != p.want) {
+		p.result <- fmt.Errorf("unexpected %s packet connection to %s, want %s", p.tag, m.Destination, p.want)
+		return nil
+	}
+	packet := buf.NewPacket()
+	defer packet.Release()
+	addr, err := conn.ReadPacket(packet)
+	if err != nil || addr.String() != p.want || !bytes.Equal(packet.Bytes(), p.initial) {
+		p.result <- fmt.Errorf("unexpected QUIC packet to %s, want %s: %v", addr, p.want, err)
+		return nil
+	}
+	// Simulate a remote DNS result different from the device's address.
+	source := metadata.ParseSocksaddrHostPort("192.0.2.77", addr.Port)
+	_, err = bufio.WritePacketBuffer(conn, buf.As([]byte("answer")), source)
+	p.result <- err
+	return nil
+}
+
+func (p quicPeer) check(t *testing.T, conn net.Conn, relay *net.UDPConn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Cleanup(cancel)
+	var server network.TCPConnectionHandler
+	if p.tag == "p_ss" || p.tag == "p_uot" || p.tag == "p_legacy" {
+		ss, err := shadowaead.NewService("aes-128-gcm", nil, "test", 3, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.tag == "p_ss" {
+			_ = relay.SetDeadline(time.Now().Add(3 * time.Second))
+			pc := bufio.NewPacketConn(relay)
+			packet := buf.NewPacket()
+			src, err := pc.ReadPacket(packet)
+			if err != nil {
+				packet.Release()
+				t.Fatal(err)
+			}
+			if err = ss.NewPacket(ctx, pc, packet, metadata.Metadata{Source: src}); err != nil {
+				packet.Release()
+				t.Fatal(err)
+			}
+		} else {
+			server = ss
+		}
+	} else {
+		vm := vmess.NewService[string](p)
+		defer vm.Close()
+		if err := vm.UpdateUsers([]string{"test"}, []string{"test"}, []int{0}); err != nil {
+			t.Fatal(err)
+		}
+		server = vm
+	}
+	if server != nil {
+		// XUDP and smux continue reading until the underlying stream closes.
+		go func() {
+			if err := server.NewConnection(ctx, conn, metadata.Metadata{}); err != nil {
+				p.result <- err
+			}
+		}()
+	}
+	select {
+	case err := <-p.result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("no decoded QUIC packet")
+	}
+}
+
+func checkTUNReply(t *testing.T, reply <-chan string, dst netip.AddrPort) {
+	t.Helper()
+	select {
+	case got := <-reply:
+		if got != dst.String()+" answer" {
+			t.Fatalf("wrong TUN reply %s", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no TUN reply")
+	}
+}
+
 func TestAppRouteQUICDomain(t *testing.T) {
 	initial := initialPacket(t)
 	oldHosts, oldDirect := resolver.DefaultHosts, resolver.DirectHostResolver
@@ -107,11 +245,20 @@ func TestAppRouteQUICDomain(t *testing.T) {
 		resolver.DefaultHosts, resolver.DirectHostResolver = oldHosts, oldDirect
 	}()
 	for index, tc := range []struct {
-		name, tag, group        string
+		name, tag, group, proxy string
 		disabled, other, domain bool
+		reject                  bool
 	}{
 		{name: "SOCKS", tag: "p_selected", domain: true},
 		{name: "VLESS XUDP", tag: "p_xudp", domain: true},
+		{name: "Shadowsocks UDP", tag: "p_ss", domain: true, proxy: "type: ss, cipher: aes-128-gcm, password: test"},
+		{name: "Shadowsocks UoT v1", tag: "p_legacy", domain: true, proxy: "type: ss, cipher: aes-128-gcm, password: test, udp-over-tcp: true"},
+		{name: "Shadowsocks UoT v2", tag: "p_uot", domain: true, proxy: "type: ss, cipher: aes-128-gcm, password: test, udp-over-tcp: true, udp-over-tcp-version: 2"},
+		{name: "VMess UDP", tag: "p_vmess", domain: true, proxy: "type: vmess, uuid: test, alterId: 0, cipher: auto"},
+		{name: "VMess XUDP", tag: "p_vmess_xudp", domain: true, proxy: "type: vmess, uuid: test, alterId: 0, cipher: auto, packet-encoding: xudp"},
+		{name: "VMess smux", tag: "p_smux", domain: true, proxy: "type: vmess, uuid: test, alterId: 0, cipher: auto, smux: {enabled: true, protocol: smux}"},
+		{name: "VMess packetaddr", tag: "p_packet", reject: true, proxy: "type: vmess, uuid: test, alterId: 0, cipher: auto, packet-encoding: packetaddr"},
+		{name: "VLESS packetaddr", tag: "p_packet", reject: true, proxy: "type: vless, uuid: test, packet-encoding: packetaddr"},
 		{name: "URL test to proxy", group: "g_url", tag: "p_selected", domain: true},
 		{name: "fallback to direct", group: "g_fail", tag: "DIRECT"},
 		{name: "disabled", tag: "p_selected", disabled: true},
@@ -132,16 +279,30 @@ func TestAppRouteQUICDomain(t *testing.T) {
 			if tc.group != "" {
 				outbound = tc.group
 			}
+			var extra string
+			if tc.proxy != "" {
+				serverPort := port
+				if tc.tag == "p_ss" {
+					serverPort = relay.LocalAddr().(*net.UDPAddr).Port
+				}
+				extra = fmt.Sprintf("  - {name: %s, server: 127.0.0.1, port: %d, udp: true, %s}\n", tc.tag, serverPort, tc.proxy)
+			}
 			raw := fmt.Sprintf("mode: rule\nfind-process-mode: always\nhosts: {cdn.example.com: %s}\n"+
 				"sniffer: {enable: %t, override-destination: true, sniff: {QUIC: {ports: [%d]}}}\n"+
 				"proxies:\n  - {name: p_selected, type: socks5, server: 127.0.0.1, port: %d, udp: true}\n"+
-				"  - {name: p_xudp, type: vless, server: 127.0.0.1, port: %d, uuid: test, udp: true}\n"+
+				"  - {name: p_xudp, type: vless, server: 127.0.0.1, port: %d, uuid: test, udp: true}\n%s"+
 				"proxy-groups:\n  - {name: g_url, type: url-test, proxies: [DIRECT, p_selected, COMPATIBLE]}\n"+
 				"  - {name: g_fail, type: fallback, proxies: [p_selected, DIRECT, COMPATIBLE]}\n"+
-				"rules:\n  - UID,10123,%s\n  - MATCH,p_selected\n", dst.Addr(), !tc.disabled, dst.Port(), port, port, outbound)
+				"rules:\n  - UID,10123,%s\n  - MATCH,p_selected\n", dst.Addr(), !tc.disabled, dst.Port(), port, port, extra, outbound)
 			cfg, err := config.Parse([]byte(raw))
 			if err != nil {
 				t.Fatal(err)
+			}
+			// The VMess server accepts both forms, so check which one the client chose.
+			if tc.tag == "p_vmess" || tc.tag == "p_vmess_xudp" {
+				if cfg.Proxies[tc.tag].ProxyInfo().XUDP != (tc.tag == "p_vmess_xudp") {
+					t.Fatal("unexpected VMess UDP encoding")
+				}
 			}
 			resolver.DefaultHosts = resolver.NewHosts(cfg.Hosts)
 			if tc.group != "" {
@@ -183,7 +344,7 @@ func TestAppRouteQUICDomain(t *testing.T) {
 			}
 			done := send(initial)
 			var conn net.Conn
-			if tc.tag == "p_selected" || tc.tag == "p_xudp" {
+			if tc.tag == "p_selected" || tc.tag == "p_xudp" || (tc.proxy != "" && tc.tag != "p_ss" && !tc.reject) {
 				_ = ln.SetDeadline(time.Now().Add(3 * time.Second))
 				conn, err = ln.Accept()
 				if err != nil {
@@ -206,6 +367,8 @@ func TestAppRouteQUICDomain(t *testing.T) {
 			want := fmt.Sprintf("%s 0 %t", tc.tag, tc.domain)
 			if tc.tag == "COMPATIBLE" {
 				want = tc.group + " 1 false"
+			} else if tc.reject {
+				want = tc.tag + " 1 true"
 			}
 			if len(decision) != 1 {
 				t.Fatal("missing or duplicate route decision")
@@ -218,7 +381,16 @@ func TestAppRouteQUICDomain(t *testing.T) {
 				wantAddr = fmt.Sprintf("cdn.example.com:%d", dst.Port())
 			}
 			buf := make([]byte, 2048)
-			if tc.tag == "DIRECT" || tc.tag == "COMPATIBLE" {
+			if tc.reject {
+				_ = ln.SetDeadline(time.Now().Add(100 * time.Millisecond))
+				if c, err := ln.Accept(); err == nil {
+					c.Close()
+					t.Fatal("packetaddr dialed despite unsupported domain")
+				} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+					t.Fatal(err)
+				}
+			}
+			if tc.tag == "DIRECT" || tc.tag == "COMPATIBLE" || tc.reject {
 				_ = direct.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 				n, _, err := direct.ReadFromUDP(buf)
 				if tc.tag == "DIRECT" {
@@ -226,8 +398,12 @@ func TestAppRouteQUICDomain(t *testing.T) {
 						t.Fatalf("direct UDP: %v", err)
 					}
 				} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
-					t.Fatal("COMPATIBLE leaked to direct")
+					t.Fatal("rejected route leaked to direct")
 				}
+			} else if tc.proxy != "" {
+				peer := quicPeer{tag: tc.tag, want: wantAddr, initial: initial, result: make(chan error, 2)}
+				peer.check(t, conn, relay)
+				checkTUNReply(t, reply, dst)
 			} else if tc.tag == "p_xudp" {
 				checkXUDP(t, conn, wantAddr, initial)
 			} else {
@@ -257,14 +433,7 @@ func TestAppRouteQUICDomain(t *testing.T) {
 						if _, err = relay.WriteToUDP(packet, peer); err != nil {
 							t.Fatal(err)
 						}
-						select {
-						case got := <-reply:
-							if got != dst.String()+" answer" {
-								t.Fatalf("wrong TUN reply %s", got)
-							}
-						case <-time.After(3 * time.Second):
-							t.Fatal("no TUN reply")
-						}
+						checkTUNReply(t, reply, dst)
 					}
 				}
 			}
