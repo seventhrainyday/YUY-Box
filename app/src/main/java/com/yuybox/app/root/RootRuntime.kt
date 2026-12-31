@@ -8,6 +8,7 @@ import java.io.File
 
 /** Separate from ServiceState: never present root telemetry as VPN telemetry. */
 object RootRuntime {
+    internal val commands = RootCommandGate()
     val status = MutableStateFlow(RootStatus())
     fun directory(context: Context) = File(context.filesDir, "root-tproxy")
     fun hasResidual(context: Context): Boolean = File(directory(context), "claimed").exists() || File(directory(context), "owned").exists()
@@ -15,11 +16,13 @@ object RootRuntime {
     fun restore(context: Context) {
         if (hasResidual(context) && !status.value.blocksVpn) status.value = RootStatus(RootPhase.FAILED_BLOCKED)
     }
-    fun dispatch(context: Context, action: String) {
+    fun dispatch(context: Context, action: String, userInitiated: Boolean = true) {
         restore(context)
+        if (action == RootTproxyService.START && !commands.start(userInitiated)) return
+        if (action == RootTproxyService.STOP) commands.stop()
         if (action == RootTproxyService.STOP) status.value = RootStatus(RootPhase.STOPPING)
         if (action == RootTproxyService.START && !hasResidual(context)) status.value = RootStatus(RootPhase.PROBING)
-        try { ContextCompat.startForegroundService(context, Intent(context, RootTproxyService::class.java).setAction(action)) }
+        try { ContextCompat.startForegroundService(context, Intent(context, RootTproxyService::class.java).setAction(action).putExtra(RootTproxyService.USER_INITIATED, userInitiated)) }
         catch (failure: Exception) {
             status.value = RootStatus(if (hasResidual(context)) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED)
             throw failure

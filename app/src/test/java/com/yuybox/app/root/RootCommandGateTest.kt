@@ -1,0 +1,24 @@
+package com.yuybox.app.root
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class RootCommandGateTest {
+    @Test fun automaticEditCannotStartRootWithoutExplicitOptIn() {
+        val gate = RootCommandGate()
+        assertFalse(gate.start(false))
+        assertTrue(gate.start(true))
+        assertTrue(gate.start(false))
+    }
+    @Test fun stopCancelsAnAlreadyDebouncedEditUntilTheNextManualStart() {
+        val gate = RootCommandGate()
+        gate.start(true)
+        // The UI scheduled an edit; the user pressed stop before the service receives it.
+        assertTrue(gate.automaticStartAllowed())
+        gate.stop()
+        assertFalse(gate.start(false))
+        assertFalse(gate.automaticStartAllowed())
+        assertTrue(gate.start(true))
+        assertTrue(gate.automaticStartAllowed())
+    }
+}

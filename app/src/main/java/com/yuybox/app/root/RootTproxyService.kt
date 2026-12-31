@@ -36,7 +36,7 @@ class RootTproxyService : Service() {
         effects = AndroidRootEffects(application as YuyBoxApp)
         controller = RootSessionController(effects) { state ->
             RootRuntime.status.value = state
-            PersistentLog.append(if (state.error == null) "INFO" else "ERROR", "[ROOT] " + state.phase.name + " " + (state.error?.name ?: "ROOT_STATE") + " mode=" + state.mode)
+            PersistentLog.append(if (state.error == null) "INFO" else "ERROR", "[ROOT] " + state.phase.name + " " + (state.error?.name ?: if (state.probePassed) "ROOT_PROBE_OK" else "ROOT_STATE") + " mode=" + state.mode)
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(state.message))
         }
         getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -50,6 +50,11 @@ class RootTproxyService : Service() {
         androidx.core.content.ContextCompat.registerReceiver(this, packageReceiver, packages, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == STOP) RootRuntime.commands.stop()
+        if (intent?.action == START && !intent.getBooleanExtra(USER_INITIATED, true) && !RootRuntime.commands.automaticStartAllowed()) {
+            PersistentLog.append("INFO", "[ROOT] ROOT_CANCELLED: delayed configuration edit rejected after explicit stop")
+            return START_NOT_STICKY
+        }
         health?.cancel()
         val token = controller.accept()
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED && intent?.action == START) {
@@ -98,6 +103,7 @@ class RootTproxyService : Service() {
         const val START = "com.yuybox.app.root.START"
         const val STOP = "com.yuybox.app.root.STOP"
         const val PROBE = "com.yuybox.app.root.PROBE"
+        const val USER_INITIATED = "root_user_initiated"
         private const val CHANNEL = "root_tproxy"
         private const val NOTIFICATION = 20200
     }

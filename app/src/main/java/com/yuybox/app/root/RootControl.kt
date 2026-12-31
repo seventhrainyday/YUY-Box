@@ -21,10 +21,11 @@ data class RootStatus(
     val error: RootError? = null,
     val mode: String = "",
     val generation: Long = 0,
+    val probePassed: Boolean = false,
 ) {
     val blocksVpn: Boolean get() = phase !in setOf(RootPhase.STOPPED, RootPhase.FAILED_UNOWNED)
     val message: String get() = error?.let { it.name + ": " + it.description } ?: when (phase) {
-        RootPhase.STOPPED -> "root 截流已停止"
+        RootPhase.STOPPED -> if (probePassed) "ROOT_PROBE_OK：root 权限与 TPROXY 工具探测通过，尚未截流" else "root 截流已停止"
         RootPhase.PROBING -> "正在探测 root 权限与内核能力"
         RootPhase.BLOCKING -> "受管流量已进入阻断准备"
         RootPhase.STARTING -> "正在启动 root sing-box 并核对监听"

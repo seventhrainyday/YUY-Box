@@ -885,7 +885,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (root !in setOf(com.yuybox.app.root.RootPhase.STOPPING,
                         com.yuybox.app.root.RootPhase.STOPPED, com.yuybox.app.root.RootPhase.FAILED_BLOCKED,
                         com.yuybox.app.root.RootPhase.FAILED_UNOWNED)) {
-                    runCatching { com.yuybox.app.root.RootRuntime.dispatch(app, com.yuybox.app.root.RootTproxyService.START) }
+                    runCatching { com.yuybox.app.root.RootRuntime.dispatch(app, com.yuybox.app.root.RootTproxyService.START, userInitiated = false) }
                         .onFailure { fail("ROOT_SERVICE_START_FAILED：root 配置重新应用请求失败") }
                 }
             }

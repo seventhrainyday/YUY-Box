@@ -74,6 +74,13 @@ class RootSessionControllerTest {
         c.fault(first, RootError.ROOT_PROCESS_DIED)
         assertEquals(RootPhase.STOPPED, states.last().phase)
     }
+    @Test fun successfulProbeReportsCapabilityWithoutClaimingTraffic() = runTest {
+        val effects = Effects(); val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add); c.probeOnly(c.accept())
+        assertTrue(states.last().probePassed)
+        assertFalse(states.last().blocksVpn)
+        assertEquals(listOf("probe"), effects.calls)
+    }
     @Test fun stopWithoutRootOwnershipDoesNotRequestSuOrBlockVpn() = runTest {
         val effects = Effects().apply { failure = "probe" }; val states = mutableListOf<RootStatus>()
         val c = RootSessionController(effects, states::add); c.stop(c.accept())
