@@ -129,10 +129,6 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             .mapNotNull { profiles.getOrNull(it)?.id }.toSet()
 
         fun effectiveEngine(p: ProxyProfile): KernelEngine = p.engineOverride ?: KernelEngine.MIHOMO
-        fun usable(p: ProxyProfile, index: Int): Boolean =
-            p.enabled && p.id !in skippedIds && index !in profiles.indices.filter { profiles[it].id in skippedIds } &&
-                effectiveEngine(p) == KernelEngine.MIHOMO && p.type.lowercase() in SUPPORTED
-
         val isDirect = settings.routeMode == RouteMode.DIRECT
         val isRule = settings.routeMode == RouteMode.RULE
         val probe = request.routeProbeListener { errors += it }
@@ -181,49 +177,29 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             }
         }
 
-        // 硬引用 / 内核一致性
+        // 显式节点和生效链的每一跳都必须可用。选择/测速组只要求有可用成员。
         val hardProfileIds = LinkedHashSet<String>()
-        val referencedChainIds = LinkedHashSet<String>()
+        val referencedGroupIds = LinkedHashSet<String>()
         selectedProfile?.let { hardProfileIds += it.id }
-        selectedGroup?.let { g -> profiles.filter { it.enabled && it.groupId == g.id }.forEach { hardProfileIds += it.id } }
-        selectedChain?.let { referencedChainIds += it.id }
-        fun addGroupRefs(group: ProxyGroup) {
-            when (group.type) {
-                GroupType.CHAIN -> group.members.forEach { raw ->
-                    val m = raw.trim()
-                    val pid = when {
-                        m.startsWith("profile:") -> m.removePrefix("profile:")
-                        m.startsWith("group:") -> null
-                        else -> if (profileById.containsKey(m)) m else null
-                    }
-                    if (pid != null) hardProfileIds += pid
-                    else groupById[m.removePrefix("group:")]?.let { nested ->
-                        if (nested.type == GroupType.CHAIN) referencedChainIds += nested.id
-                    }
-                }
-                GroupType.FOLDER -> Unit
-                else -> profiles.filter { it.enabled && it.groupId == group.id }.forEach { hardProfileIds += it.id }
-            }
-        }
+        selectedGroup?.let { referencedGroupIds += it.id }
+        selectedChain?.let { referencedGroupIds += it.id }
         if (isRule) {
             for (rule in rules) if (rule.enabled) {
                 val ref = rule.outbound.trim()
                 when {
                     OutboundRefs.isProfile(ref) -> hardProfileIds += OutboundRefs.profileId(ref)
-                    OutboundRefs.isGroup(ref) -> groupById[OutboundRefs.groupId(ref)]?.let { g ->
-                        if (g.type == GroupType.CHAIN) referencedChainIds += g.id
-                        addGroupRefs(g)
-                    }
+                    OutboundRefs.isGroup(ref) -> referencedGroupIds += OutboundRefs.groupId(ref)
                 }
             }
         }
-        selectedGroup?.let { addGroupRefs(it) }
-        for (id in hardProfileIds) {
-            val p = profileById[id] ?: continue
-            if (effectiveEngine(p) != KernelEngine.MIHOMO) {
-                err("ENGINE_MISMATCH", "profiles[${profileIndex[id]}].engineOverride", "节点「${p.name}」使用 ${effectiveEngine(p).wire} 内核，不能写入 Mihomo 配置", "把 engineOverride 改为 Mihomo 或跟随全局默认内核")
+        val referencedChains = referencedGroupIds.mapNotNull(groupById::get).filter { it.type == GroupType.CHAIN }
+        for (group in referencedChains) {
+            for (raw in group.members) {
+                val ref = raw.trim()
+                if (!OutboundRefs.isGroup(ref)) hardProfileIds += OutboundRefs.profileId(ref)
             }
         }
+        hardProfileIds.includeDetours(profileById)
 
         // 字段级兜底（矩阵未覆盖的组合在这里显式报错/跳过）
         val invalidIds = LinkedHashSet<String>()
@@ -237,7 +213,16 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             }
         }
         for ((index, p) in profiles.withIndex()) {
-            if (!p.enabled || p.id in skippedIds || effectiveEngine(p) != KernelEngine.MIHOMO) continue
+            if (!p.enabled || p.id in skippedIds) continue
+            if (effectiveEngine(p) != KernelEngine.MIHOMO) {
+                val message = "节点「${p.name}」使用 ${effectiveEngine(p).wire} 内核，不能写入 Mihomo 配置"
+                if (p.id in hardProfileIds) {
+                    err("ENGINE_MISMATCH", "profiles[$index].engineOverride", message, "把 engineOverride 改为 Mihomo 或跟随全局默认内核")
+                } else if (p.groupId in referencedGroupIds) {
+                    warn("PROFILE_SKIPPED", "profiles[$index]", "$message，已跳过")
+                }
+                continue
+            }
             val type = p.type.lowercase()
             if (type !in SUPPORTED) continue
             if (p.server.isBlank()) fieldProblem(p, "MISSING_FIELD", "server", "节点缺少服务器地址")
@@ -404,13 +389,21 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             if (hops.size < 2) { err("CHAIN_TOO_SHORT", path, "链式分组至少需要 2 跳", "添加至少两个节点跳"); ok = false }
             return if (ok) hops else null
         }
-        for (chainId in referencedChainIds.toList()) {
-            val g = groupById[chainId] ?: continue
-            if (g.type == GroupType.CHAIN) resolveChain(g)?.let { chainHops[g.id] = it; chainHopTags[g.id] = ChainTags.hopTags(g.id, it.size) }
+        for (g in referencedChains) {
+            resolveChain(g)?.let { chainHops[g.id] = it; chainHopTags[g.id] = ChainTags.hopTags(g.id, it.size) }
         }
 
-        val validIds = if (isDirect) emptySet() else profiles.withIndex()
-            .filter { (i, p) -> usable(p, i) && p.id !in invalidIds }.map { it.value.id }.toSet()
+        val validIds = profiles.asSequence().filter { p ->
+            !isDirect && p.enabled && p.id !in skippedIds && p.id !in invalidIds &&
+                effectiveEngine(p) == KernelEngine.MIHOMO && p.type.lowercase() in SUPPORTED
+        }.mapTo(LinkedHashSet()) { it.id }
+        for ((id, code) in invalidDetours(profileById, validIds)) {
+            validIds.remove(id)
+            val path = "profiles[${profileIndex.getValue(id)}]"
+            val reason = if (code == "DETOUR_CYCLE") "链式代理形成环" else "链式代理目标不可用于 Mihomo（包含传递失效）"
+            if (id in hardProfileIds) err(code, "$path.detourProfileId", reason, "修正或移除链式代理设置")
+            else warn("PROFILE_SKIPPED", path, "节点「${profileById.getValue(id).name}」已跳过：$reason")
+        }
 
         // 构建 proxies
         val proxies = ArrayList<Map<String, Any?>>()
@@ -679,34 +672,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             return m
         }
 
-        // detour 环检测（Mihomo dialer-proxy 成环会让内核启动失败）
-        val detourCycleIds = HashSet<String>()
-        for (p in profiles) {
-            if (!p.enabled) continue
-            val seen = LinkedHashSet<String>()
-            var cur: String? = p.id
-            while (cur != null) {
-                if (!seen.add(cur)) { detourCycleIds += seen; break }
-                val next = profileById[cur]?.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
-                if (next == null) break
-                if (next == cur) { detourCycleIds += cur; break }
-                cur = next
-            }
-        }
         val seenProxyTags = HashMap<String, String>()
         for ((i, p) in profiles.withIndex()) {
             if (p.id !in validIds) continue
-            if (p.id in detourCycleIds) {
-                val cyclePath = "profiles[${profileIndex[p.id] ?: i}].detourProfileId"
-                if (p.id in hardProfileIds) {
-                    if (errors.none { it.code == "DETOUR_CYCLE" && it.path == cyclePath }) {
-                        err("DETOUR_CYCLE", cyclePath, "节点「${p.name}」的链式代理形成环", "修正或移除该节点的链式代理设置")
-                    }
-                } else {
-                    warn("PROFILE_SKIPPED", "profiles[${profileIndex[p.id] ?: i}]", "节点「${p.name}」已跳过：链式代理形成环", "修正或移除该节点的链式代理设置")
-                }
-                continue
-            }
             val tag = pTag(p.id)
             if (tag in RESERVED_PROXY_NAMES || seenProxyTags.put(tag, p.id) != null) {
                 err(
@@ -716,17 +684,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 )
                 continue
             }
-            val detour = p.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }?.let { profileById[it] }
-            var dialer: String? = null
-            if (detour != null) {
-                if (detour.id !in validIds || effectiveEngine(detour) != KernelEngine.MIHOMO) {
-                    val idx = profileIndex[p.id] ?: i
-                    if (p.id in hardProfileIds) err("MISSING_DETOUR", "profiles[$idx].detourProfileId", "链式代理目标「${detour.name}」不可用", "修正或移除该节点的链式代理设置")
-                    else warn("PROFILE_SKIPPED", "profiles[$idx]", "节点「${p.name}」的链式代理目标不可用，已跳过")
-                    continue
-                }
-                dialer = pTag(detour.id)
-            }
+            val dialer = p.detourId()?.let(::pTag)
             val proxy = addProxy(p, tag, dialer) ?: continue
             proxies += proxy
             proxyTags[p.id] = tag
@@ -734,12 +692,9 @@ object MihomoConfigGenerator : EngineConfigGenerator {
 
         // 组
         fun groupMembers(g: ProxyGroup): List<ProxyProfile> =
-            profiles.withIndex().filter { (i, p) -> p.enabled && p.groupId == g.id && usable(p, i) && p.id !in invalidIds }
-                .map { it.value }.sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
+            profiles.filter { it.groupId == g.id && it.id in validIds }
+                .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
 
-        val referencedGroupIds = HashSet<String>()
-        if (isRule) rules.filter { it.enabled }.forEach { r -> if (OutboundRefs.isGroup(r.outbound)) referencedGroupIds += OutboundRefs.groupId(r.outbound) }
-        selectedGroup?.let { referencedGroupIds += it.id }
         for (g in groups) {
             if (isDirect) continue
             if (g.type == GroupType.FOLDER || g.type == GroupType.CHAIN) continue

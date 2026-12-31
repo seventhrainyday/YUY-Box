@@ -406,6 +406,28 @@ class SingBoxGeneratorHardBugTest {
     }
 
     @Test
+    fun tagCollisionRemovesEveryDependentAndNeverDropsTheDialer() {
+        val good = vless("front")
+        val shadowed = vless("fr-ont")
+        val middle = vless("middle").copy(detourProfileId = shadowed.id)
+        val exit = vless("exit").copy(detourProfileId = " middle ")
+        val request = EngineFixtures.request(listOf(exit, middle, good, shadowed), selected = good.id)
+        val inactive = ConfigGenerator.generate(request) as ConfigResult.Success
+        assertEquals(setOf(good.id), inactive.profileTags.keys)
+        assertEquals(2, inactive.warnings.count { it.code == "DETOUR_INVALID" })
+        assertFalse("p_exit" in inactive.json || "p_middle" in inactive.json)
+
+        val active = request.copy(selectedProfileId = exit.id)
+        val failure = ConfigGenerator.generate(active) as ConfigResult.Failure
+        assertTrue(failure.errors.any { it.code == "MISSING_DETOUR" && it.path == "profiles[0].detourProfileId" })
+        val fixed = ConfigGenerator.generate(active.copy(profiles = active.profiles - good)) as ConfigResult.Success
+        val outbounds = Json.parseToJsonElement(fixed.json).jsonObject.getValue("outbounds").jsonArray
+            .map { it.jsonObject }.associateBy { it.getValue("tag").jsonPrimitive.content }
+        assertEquals("p_middle", outbounds.getValue("p_exit").getValue("detour").jsonPrimitive.content)
+        assertEquals("p_front", outbounds.getValue("p_middle").getValue("detour").jsonPrimitive.content)
+    }
+
+    @Test
     fun unreferencedDuplicateTagIsDowngradedToWarning() {
         val a = vless("ab")
         val b = vless("a-b")

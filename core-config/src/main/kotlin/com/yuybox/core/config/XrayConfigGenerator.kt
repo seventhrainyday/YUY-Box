@@ -227,60 +227,31 @@ object XrayConfigGenerator : EngineConfigGenerator {
 
         // ------------------------------------------------------------ 硬引用与内核一致性
         val hardProfileIds = LinkedHashSet<String>()
-        val referencedChainIds = LinkedHashSet<String>()
+        val ruleReferencedGroupIds = LinkedHashSet<String>()
         selectedProfile?.let { hardProfileIds += it.id }
-        selectedGroup?.let { g ->
-            profiles.filter { it.enabled && it.groupId == g.id }.forEach { hardProfileIds += it.id }
-        }
-        selectedChain?.let { referencedChainIds += it.id }
-
-        fun addGroupMembersToHardRefs(group: ProxyGroup) {
-            when (group.type) {
-                GroupType.CHAIN -> group.members.forEach { raw ->
-                    val m = raw.trim()
-                    val id = when {
-                        m.startsWith("profile:") -> m.removePrefix("profile:")
-                        m.startsWith("group:") -> null
-                        else -> if (profileById.containsKey(m)) m else null
-                    }
-                    if (id != null) hardProfileIds += id
-                    else {
-                        val gid = m.removePrefix("group:")
-                        groupById[gid]?.let { nested ->
-                            if (nested.type == GroupType.CHAIN) referencedChainIds += nested.id
-                        }
-                    }
-                }
-                GroupType.FOLDER -> Unit
-                else -> profiles.filter { it.enabled && it.groupId == group.id }.forEach { hardProfileIds += it.id }
-            }
-        }
         if (isRule) {
             for (rule in rules) {
                 if (!rule.enabled) continue
                 val ref = rule.outbound.trim()
                 when {
                     OutboundRefs.isProfile(ref) -> hardProfileIds += OutboundRefs.profileId(ref)
-                    OutboundRefs.isGroup(ref) -> groupById[OutboundRefs.groupId(ref)]?.let {
-                        if (it.type == GroupType.CHAIN) referencedChainIds += it.id
-                        // 1.0.16 追加审计：Xray 规则不能引用 SELECTOR 组（ruleSelectorGroupRef=UNSUPPORTED），
-                        // 该规则必然在规则级报 ERROR_UNSUPPORTED_GROUP；不能再把组员当硬引用，否则组员的
-                        // 字段/内核问题会以 profiles[N] 错误出现，把整份降级候选冲成 null（弹窗不可达）。
-                        val ruleSelectorUnsupported = it.type == GroupType.SELECTOR &&
-                            EngineCapabilities.ruleSelectorGroupRef(engine).status == CapabilityStatus.UNSUPPORTED
-                        if (!ruleSelectorUnsupported) addGroupMembersToHardRefs(it)
-                    }
+                    OutboundRefs.isGroup(ref) -> ruleReferencedGroupIds += OutboundRefs.groupId(ref)
                 }
             }
         }
-        selectedGroup?.let { addGroupMembersToHardRefs(it) }
-
-        // Xray 独有的字段限制也必须沿 detour 链按硬引用处理。
-        val pendingDetourRefs = ArrayDeque(hardProfileIds)
-        while (pendingDetourRefs.isNotEmpty()) {
-            val target = profileById[pendingDetourRefs.removeFirst()]?.detourProfileId?.trim().orEmpty()
-            if (target.isNotEmpty() && hardProfileIds.add(target)) pendingDetourRefs.addLast(target)
+        val referencedGroupIds = LinkedHashSet<String>()
+        selectedGroup?.let { referencedGroupIds += it.id }
+        selectedChain?.let { referencedGroupIds += it.id }
+        referencedGroupIds += ruleReferencedGroupIds
+        val referencedChains = referencedGroupIds.mapNotNull { groupById[it] }.filter { it.type == GroupType.CHAIN }
+        // 选中或规则指定的链跳缺一不可。选择/测速组的候选成员则在过滤失效的前跳后再加入出站。
+        for (chain in referencedChains) {
+            for (raw in chain.members) {
+                val member = raw.trim()
+                if (!OutboundRefs.isGroup(member)) hardProfileIds += OutboundRefs.profileId(member)
+            }
         }
+        hardProfileIds.includeDetours(profileById)
 
         for (hard in hardProfileIds) {
             val p = profileById[hard] ?: continue
@@ -307,7 +278,12 @@ object XrayConfigGenerator : EngineConfigGenerator {
         }
         for ((index, profile) in profiles.withIndex()) {
             if (!profile.enabled || profile.id in skippedIds) continue
-            if (effectiveEngine(profile) != KernelEngine.XRAY) continue
+            if (effectiveEngine(profile) != KernelEngine.XRAY) {
+                if (profile.id !in hardProfileIds && profile.groupId in referencedGroupIds) {
+                    warn("PROFILE_SKIPPED", "profiles[$index]", "节点「${profile.name}」使用 ${effectiveEngine(profile).wire} 内核，已从 Xray 分组中跳过")
+                }
+                continue
+            }
             val type = profile.type.lowercase()
             if (type !in SUPPORTED_TYPES) continue // 矩阵已报不支持；硬引用会是 error
             if (profile.unsupportedReason != null && type !in setOf(Protocols.VLESS, Protocols.VMESS, Protocols.TROJAN, Protocols.SHADOWSOCKS, Protocols.SOCKS, Protocols.HTTP, Protocols.WIREGUARD, Protocols.HYSTERIA2)) {
@@ -569,9 +545,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
             return if (ok) hops else null
         }
-        for (chainId in referencedChainIds.toList()) {
-            val group = groupById[chainId] ?: continue
-            if (group.type != GroupType.CHAIN) continue
+        for (group in referencedChains) {
             val hops = resolveChain(group)
             if (hops != null) {
                 chainHops[group.id] = hops
@@ -601,37 +575,19 @@ object XrayConfigGenerator : EngineConfigGenerator {
             wireGuardDetourError(profile)?.let { rejectDetour(profile, "UNSUPPORTED_FEATURE", it) }
         }
         // Xray 特有的出站拒绝传递到每个依赖者，不能留下悬空的 dialerProxy。
-        var removed: Boolean
-        do {
-            removed = false
-            for (id in validProfileIds.toList()) {
-                val profile = profileById.getValue(id)
-                val target = profile.detourProfileId?.trim().orEmpty()
-                if (target.isNotEmpty() && target !in validProfileIds) {
-                    rejectDetour(profile, "MISSING_DETOUR", "链式代理目标不可用于 Xray（包含传递失效）")
-                    removed = true
-                }
-            }
-        } while (removed)
+        for ((id, code) in invalidDetours(profileById, validProfileIds)) {
+            val reason = if (code == "DETOUR_CYCLE") "链式代理形成环" else "链式代理目标不可用于 Xray（包含传递失效）"
+            rejectDetour(profileById.getValue(id), code, reason)
+        }
 
         // 组（SELECTOR / URL_TEST）→ 当前选中成员 / balancer
         fun groupMembers(group: ProxyGroup): List<ProxyProfile> =
             profiles.filter { p -> p.id in validProfileIds && p.groupId == group.id }
                 .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
 
-        val referencedGroupIds = HashSet<String>()
-        val ruleReferencedGroupIds = HashSet<String>()
+        val referencedOutboundIds = LinkedHashSet(hardProfileIds)
         var observatoryProbeUrl: String? = null
         var observatoryProbeInterval: Int? = null
-        if (isRule) {
-            rules.filter { it.enabled }.forEach { rule ->
-                if (OutboundRefs.isGroup(rule.outbound)) {
-                    referencedGroupIds += OutboundRefs.groupId(rule.outbound)
-                    ruleReferencedGroupIds += OutboundRefs.groupId(rule.outbound)
-                }
-            }
-        }
-        selectedGroup?.let { referencedGroupIds += it.id }
         val probedGroupIds = groups.filter { it.type == GroupType.URL_TEST && it.id in referencedGroupIds && !isDirect }
             .mapTo(HashSet()) { it.id }
         // Xray v26.12.22 的 HandlerSelector.Select 使用纯字符串前缀，不识别正则锚点。
@@ -673,7 +629,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 }
                 continue
             }
-            if (!referenced || isDirect) continue
+            if (!referenced || isDirect || ruleOnlyUnsupported) continue
+            members.mapTo(referencedOutboundIds) { it.id }
             if (group.type == GroupType.URL_TEST) {
                 val tag = gTag(group.id)
                 if (tag in groupTags.values) {
@@ -722,10 +679,11 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }
         }
 
-        // 配置文件（profile）tag 冲突检查
+        // 只检查实际写入的出站及其前跳，避免休眠节点的同名 tag 阻断连接。
+        referencedOutboundIds.includeDetours(profileById)
         val seenTag = HashMap<String, String>()
         for ((index, profile) in profiles.withIndex()) {
-            if (profile.id !in validProfileIds) continue
+            if (profile.id !in validProfileIds || profile.id !in referencedOutboundIds) continue
             val tag = pTag(profile.id)
             val prev = seenTag.put(tag, profile.id)
             if (prev != null) {
@@ -951,21 +909,10 @@ object XrayConfigGenerator : EngineConfigGenerator {
         }
 
         // 只写被引用节点的出站：被选中/规则/分组成员/链跳/detour 目标；直连不写代理出站。
-        val referencedOutboundIds = LinkedHashSet<String>()
-        referencedOutboundIds += hardProfileIds
-        chainHops.values.forEach { hops -> hops.forEach { referencedOutboundIds += it.id } }
-        var refChanged = true
-        while (refChanged) {
-            refChanged = false
-            for (id in referencedOutboundIds.toList()) {
-                val next = profileById[id]?.detourProfileId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-                if (referencedOutboundIds.add(next)) refChanged = true
-            }
-        }
         val profileOutbounds = HashMap<String, JsonObject>()
         for (profile in profiles) {
             if (profile.id !in validProfileIds || profile.id !in referencedOutboundIds) continue
-            val dialer = profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }?.let(::pTag)
+            val dialer = profile.detourId()?.let(::pTag)
             val outbound = buildProfileOutbound(profile, pTag(profile.id), dialer)
             if (outbound != null) {
                 profileOutbounds[profile.id] = outbound

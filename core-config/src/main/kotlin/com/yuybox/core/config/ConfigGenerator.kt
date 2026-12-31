@@ -1016,85 +1016,20 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     // ------------------------------------------------------------------ 链式代理
-    /**
-     * 链式代理的传递有效性：用不动点迭代计算「最终能生成配置」的节点集合。
-     * 任何 detour 目标不在最终集合内（不存在/被禁用/自身校验失败/成环）都会让当前节点
-     * 从一个方向被剔除，直到集合稳定；不存在「悄悄回退直连」的路径。
-     */
-    private val cycleMembers = HashSet<String>()
-
     private fun resolveDetours(hardReferencedIds: Set<String>) {
-        cycleMembers.clear()
-        val candidates = LinkedHashMap<String, ProxyProfile>()
-        for (profile in profiles) {
-            if (!profile.enabled || failedProfiles.containsKey(profile.id)) continue
-            if (profile.id in candidates) continue
-            candidates[profile.id] = profile
-        }
-        val valid = LinkedHashSet<String>(candidates.keys)
-
-        // 不动点：反复剔除 detour 目标不在 valid 中的节点，以及处于环中的节点，直到稳定。
-        var changed = true
-        while (changed) {
-            changed = false
-            val iterator = valid.iterator()
-            while (iterator.hasNext()) {
-                val id = iterator.next()
-                val target = candidates[id]?.detourProfileId?.takeIf { it.isNotBlank() } ?: continue
-                if (target !in valid || target == id) {
-                    iterator.remove()
-                    changed = true
-                }
-            }
-            // 环检测：在剩余集合内跑三色 DFS，把所有环上的节点剔除。
-            val cycleNodes = HashSet<String>()
-            val state = HashMap<String, Int>() // 0/absent 未访问，1 访问中，2 完成
-            fun walk(id: String) {
-                state[id] = 1
-                val next = candidates[id]?.detourProfileId?.takeIf { it.isNotBlank() }
-                if (next != null && next in valid && next != id) {
-                    when (state[next] ?: 0) {
-                        1 -> {
-                            var cur = id
-                            while (true) {
-                                cycleNodes += cur
-                                if (cur == next) break
-                                cur = candidates[cur]?.detourProfileId ?: break
-                            }
-                        }
-                        0 -> walk(next)
-                    }
-                }
-                state[id] = 2
-            }
-            for (id in valid) if ((state[id] ?: 0) == 0) walk(id)
-            if (cycleNodes.isNotEmpty()) {
-                valid.removeAll(cycleNodes)
-                // 记录环成员，后面错误文案可区分 DETOUR_CYCLE/MISSING_DETOUR。
-                cycleMembers.addAll(cycleNodes)
-                changed = true
-            }
-        }
-
-        fun failPath(profile: ProxyProfile, field: String): String = profilePathById(profile.id) + "." + field
-
-        for ((id, profile) in candidates) {
-            if (id in valid) continue
-            val target = profile.detourProfileId?.takeIf { it.isNotBlank() }
+        val candidates = profiles.filter { it.enabled && it.id !in failedProfiles }.associateBy { it.id }
+        for ((id, code) in invalidDetours(candidates, candidates.keys)) {
+            val profile = candidates.getValue(id)
+            val target = profile.detourId()
             val reason = when {
                 target == null -> "链式代理配置无效"
                 target == id -> "链式代理指向了自身"
                 target !in candidates -> "链式代理指向的节点不存在、已禁用或自身配置无效"
                 else -> "链式代理目标「${safeName(candidates[target]?.name ?: target)}」不可用（成环或传递失效）"
             }
-            val code = if (target == id || id in cycleMembers || (target != null && isInCycle(profile, candidates, valid))) {
-                "DETOUR_CYCLE"
-            } else {
-                "MISSING_DETOUR"
-            }
             val failure = ConfigMessage(
                 code,
-                failPath(profile, "detourProfileId"),
+                profilePathById(id) + ".detourProfileId",
                 reason,
                 "修正或移除该节点的链式代理设置",
             )
@@ -1112,20 +1047,9 @@ private class Generator(private val request: ConfigRequest) {
         }
     }
 
-    private fun isInCycle(start: ProxyProfile, candidates: Map<String, ProxyProfile>, valid: Set<String>): Boolean {
-        // 仅当沿 detour 链走一圈回到起点时才算环。
-        val seen = HashSet<String>()
-        var current = start
-        while (true) {
-            val nextId = current.detourProfileId?.takeIf { it.isNotBlank() } ?: return false
-            if (nextId == start.id) return true
-            if (!seen.add(nextId)) return false
-            current = candidates[nextId] ?: return false
-        }
-    }
-
     private fun buildGeneratedProfiles(hardReferencedIds: Set<String>) {
         if (isDirectMode) return
+        val failuresBeforeTags = failedProfiles.size
         val seenTags = HashMap<String, String>()
         for ((index, profile) in profiles.withIndex()) {
             if (!profile.enabled || failedProfiles.containsKey(profile.id)) continue
@@ -1164,26 +1088,14 @@ private class Generator(private val request: ConfigRequest) {
                 profile = profile,
                 tag = tag,
                 isEndpoint = Protocols.isEndpoint(profile.type.lowercase()),
-                detourTargetId = profile.detourProfileId?.takeIf { it.isNotBlank() },
+                detourTargetId = profile.detourId(),
             )
         }
-        generatedProfiles.keys.removeAll(failedProfiles.keys)
-        // detour 目标缺失必须报错/跳过，绝不静默生成无 detour 的出站（fail-open 直连拨号）。
-        for ((index, profile) in profiles.withIndex()) {
-            if (!profile.enabled) continue
-            val built = generatedProfiles[profile.id] ?: continue
-            val target = built.detourTargetId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            if (target != profile.id && generatedProfiles.containsKey(target)) continue
-            val path = "profiles[$index].detourProfileId"
-            val msg = ConfigMessage("MISSING_DETOUR", path, "链式代理目标「${safeName(profiles[profileIndexById[target] ?: index].name.ifBlank { target })}」不可用", "修正或移除该节点的链式代理设置")
-            failedProfiles[profile.id] = msg
-            if (profile.id in hardReferencedIds) {
-                addError(msg.code, msg.path, msg.message, msg.hint)
-            } else {
-                addWarning("DETOUR_INVALID", msg.path, "节点「${safeName(profile)}」已跳过：${msg.message}", msg.hint)
-            }
+        // 标签冲突也会移除前跳。重新检查所有依赖层级，不能把缺失的 detour 写成直拨。
+        if (failedProfiles.size != failuresBeforeTags) {
+            resolveDetours(hardReferencedIds)
+            generatedProfiles.keys.removeAll(failedProfiles.keys)
         }
-        generatedProfiles.keys.removeAll(failedProfiles.keys)
     }
 
     // ------------------------------------------------------------------ 最终出站
