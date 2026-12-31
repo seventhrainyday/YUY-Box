@@ -14,7 +14,7 @@
 ## 目录
 
 - [功能概览](#功能概览)
-- [1.0.16 变更摘要（代码+单测；验证完成，待合并 main / 待打 tag v1.0.16）](#1016-变更摘要代码单测验证完成待合并-main--待打-tag-v1016)
+- [1.0.16 变更摘要（已撤回）](#1016-变更摘要已撤回)
 - [模式语义矩阵与规则顺序语义](#模式语义矩阵与规则顺序语义)
 - [1.0.15 变更摘要（代码+单测；真机待用户验收，不是通过记录）](#1015-变更摘要代码单测真机待用户验收不是通过记录)
 - [1.0.14 变更摘要（代码+单测；真机待用户验收，不是通过记录）](#1014-变更摘要代码单测真机待用户验收不是通过记录)
@@ -40,7 +40,7 @@
 
 ## 功能概览
 
-1.0.18 开发版的底部导航为「首页、节点、规则、我的」。真机复验项目见 [验证清单](docs/1.0.18-validation.md)。
+1.0.18 的底部导航为「首页、节点、规则、我的」。本版新增按应用分流、内置模板、独立拨测和透明主题。详见 [更新日志](CHANGELOG.md) 和 [验证清单](docs/1.0.18-validation.md)。
 
 | 在「我的」里找功能 | 入口 |
 |---|---|
@@ -88,9 +88,9 @@
 
 > **1.0.17 状态（2026-12-30，热修）**：1.0.16 真机冷启动崩溃（`ExceptionInInitializerError` / `PatternSyntaxException near index 77`，`ConfigRedactor.AUTH_INLINE_REGEX` 的 `\{[^}\r\n]*}` 被 Android ICU 拒绝）已修复：改用 `[{][^{}\r\n]*[}]`，脱敏语义不变；全仓 ICU 审计见 `docs/1.0.17-regex-icu-audit.md`（仅此 1 条不兼容）；`ConfigRedactor` 所有模式改为安全编译，任一失败记录 `patternErrors()` 并降级整段打码（`DEGRADED_MASK`），绝不闪退/绝不漏明文；新增 Android instrumented test（全部生产模式在设备 ICU 编译 + Application 启动冒烟）并在 GitHub Actions API 34 x86_64 模拟器实测通过（run 52586223748，3 tests started/finished）。干净 clone 验证 HEAD `462d4eb`：单测 **1294 项**（core-link 105 / core-config 323 含 1 skip / core-backup 50 / app 816；0 failures/0 errors/1 skipped）、`:app:lintDebug` 通过、`BUILD SUCCESSFUL in 16m 24s`（140 tasks，含 androidTest APK）、官方解析 13 PASS/1 FAIL、Go ok 0.159s；签名 APK arm64 57,167,525 `ac5f449f…` / armv7 57,993,795 `96432c54…` / x86_64 61,145,566 `9af1af34…`，apksigner v2 Verified，证书 `64181674…`，versionCode 10017 / 1.0.17；证据 `evidence/2026-12-30/`；旧 1.0.16 证据 `evidence/2026-12-29/*` 保留为历史。**真机/覆盖安装 1.0.16→1.0.17 待用户验收**。
 
-> **1.0.16 状态（2026-12-29；验证完成，待合并 main / 待打 tag v1.0.16）**：分支 `fix/1.0.16`，默认 versionName `1.0.16`（versionCode 派生 `10016`）。**最终 HEAD 干净 clone 验证（commit `2f29fb4`）**：`--no-build-cache --rerun-tasks`，`--max-workers=1`；全量单测 **1292 项**（core-link 105 / core-config 321 含 1 个门控 skip / core-backup 50 / app 816；0 failures / 0 errors / 1 skipped），`:app:lintDebug` 通过，`BUILD SUCCESSFUL in 15m 23s`（105 tasks）；官方解析 13 PASS / 1 FAIL（旧 multi-protocol 缺 cronet）；evidence 脱敏 OK；Go 测试 `ok yuybox/mihomo-jni 0.158s`。本地干净 clone 签名 Release 1.0.16 / versionCode 10016（验证证据，非 Release 资产）：arm64-v8a 57,166,441 bytes（SHA256 `a9cf69243e1a8de412c6f10e086873febbd4ca93a4468597e85dc67204b08404`，已复制 `/sdcard/Download/DSH-Go/YUY-Box-1.0.16-arm64-v8a-release.apk`）、armeabi-v7a 57,992,715 bytes（`aade86a22446744f70cb30d6f9005232c703a216d5caa89b4f608a4e9443a5cb`）、x86_64 61,144,482 bytes（`b59d20d58bb7b21f6a642ce20644f1c0c5cc3e16377efe4992119337d690cf54`）；`apksigner verify` v2 Verified，证书 SHA-256 `64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0`；APK 不含 geodata、含三内核 `.so`。证据 `evidence/2026-12-29/clean-clone-test-build-1016.log`、`clean-clone-post-1016.txt`、`kernel-config-validate-1.0.16.txt`、`mihomo-go-test-1016.log`、`apk-size-manifest-1016.txt`。**状态：验证完成（HEAD 2f29fb4，1292 单测），已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674）（没有 CI Release 资产）**；**1.0.16 没有真机通过证据**（ACCEPTANCE 3.18 全部待用户真机验收）。旧证据（已作废，仅留档不引用）：`superseded-7a73a8c-*`（`7a73a8c` / 1274 单测 / `15m 32s` / 旧 APK 57,161,365 `c2eb6f02…` 等）、`superseded-0522f6f-*`（`0522f6f` / 1142 单测 / `1h 4m 14s` / 旧 APK 57,094,353 `5e8df724…` 等）、`superseded-8a59c36-*`（旧 HEAD `8a59c36` / 1068 单测 / `14m 8s` / 旧 APK 57,059,029 等）、`superseded-fdb7ae9-*`（更早的 `fdb7ae9` / 1012 单测 / `1h 1m 36s`）。
+> **1.0.16 已撤回**。该版本存在启动崩溃，已删除 Release 和安装包，仅保留源码标签。
 
-## 1.0.16 变更摘要（代码+单测；验证完成，待合并 main / 待打 tag v1.0.16）
+## 1.0.16 变更摘要（已撤回）
 
 > 分线 A–H 与 J/K 两轮追加审计明细（含“未做/部分”）、集成修复、真机 10 条 + K 轮 8 条关注点见 `docs/1.0.16-audit-notes.md`；M/N/O/P/Q 五轮追加审计摘要见同文件 §10–§14，R 轮（第八轮）见 §R，S 轮（第九轮）见 §S，T 轮（第十轮）见 §T，U 轮（第十一轮）见 §U，V 轮（第十二轮）见 §V，W 轮（收尾轮）见 §W，Y 轮（修正轮）见 §Y。状态：**验证完成（HEAD 2f29fb4，1292 单测），已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674）**；真机待用户验收，本摘要不代表真机通过。
 
@@ -321,7 +321,7 @@ W 轮（收尾轮）已完成：守卫接管 GuardTakeoverGate 原子化、hard 
 GOOS=linux go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
 GOOS=linux go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
 scripts/build-libbox.sh
-# 产物：app/libs/libbox.aar（默认构建 android/arm64,android/arm,android/amd64）
+# 产物：app/libs/libbox.aar（默认构建 android/arm64,android/arm,android/386,android/amd64）
 ```
 
 脚本等价于官方 `build_libbox` 流程：克隆 `SagerNet/sing-box v1.14.12`，用 `gomobile bind` 生成带 `with_gvisor,with_quic,with_wireguard,with_utls,with_naive_outbound,with_clash_api,...` 标签的 AAR。arm64 Linux 宿主机上 NDK 只提供 x86_64 宿主工具链，本项目构建时使用了「宿主原生 clang-19 + NDK sysroot」的 `prebuilt/linux-aarch64` 包装目录与打过最小补丁的 gomobile；x86_64 宿主机（如 GitHub Runner）无需补丁，直接使用官方流程即可（CI 已验证）。
@@ -401,7 +401,7 @@ XRAY_BIN=/tmp/xray-v26.12.22/xray \
 工作流：[`.github/workflows/android.yml`](.github/workflows/android.yml)
 
 - 触发：push 到 `main` / `fix/*` / PR / 手动 `workflow_dispatch`；推送 `v*` 标签时自动创建 GitHub Release 并附上 APK。
-- 1.0.15 起 CI 结构：`redaction` job（脱敏扫描，全分支运行）→ `build`（`needs: redaction`）；`fix/*` push 跑单元测试 + lint，发布/签名步骤仅在 main / tag / PR / dispatch 触发。
+- 所有分支均检查脱敏、三核原生构建、单元测试、双 lint、配置解析和 API 26/34。出包构建另在 API 26 的 32 位 x86 模拟器安装对应分包，分别加载三核并校验版本。标签发布前再次核对同一次构建的原始结果和四个分包摘要。
 - 每次流程：安装 Android SDK/NDK 28 + Go 1.27.5 + gomobile → `scripts/assert-kernel-versions.sh` 断言三内核脚本/版本一致 → **分别缓存并构建**三内核 AAR：`libbox.aar`（sing-box 1.14.12，`scripts/build-libbox.sh`）、`libmihomo.aar`（Mihomo v1.19.36，`scripts/build-mihomo.sh`，cache key 含脚本与 `mihomo-jni/**` hash）、`libxray.aar`（Xray v26.12.22，`scripts/build-xray.sh`，cache key 含脚本与 `xray-jni/**` hash）；任一构建失败 job 直接失败，不 continue-on-error → `scripts/assert-kernel-aars.sh` 断言三个 AAR 都含 arm64-v8a/armeabi-v7a/x86/x86_64 的 `.so` → 跑全部单元测试 → lint → 构建 APK（按 ABI 分包）→ 断言 tag 版本与 BuildConfig 三内核版本 → `scripts/verify-apk-abis.sh` 验签、断言每 ABI APK 只含对应 ABI 的三内核 so 并输出 `apk-sizes.txt` → 上传 Artifacts。
 - 已配置仓库 Secrets（`YUYBOX_KEYSTORE_BASE64`、`YUYBOX_KEYSTORE_PASSWORD`、`YUYBOX_KEY_ALIAS`、`YUYBOX_KEY_PASSWORD`）时产出**签名 Release APK**；未配置时只产出 debug APK。
 - 注意：libbox 编译约 8–10 分钟；三个内核均固定使用 NDK `28.0.13004108`（`libcronet.a` 需要 NDK 28）。Mihomo/Xray 自建 JNI AAR 编译时间以 CI 为准。

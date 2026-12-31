@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.yuybox.smoke">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application android:testOnly="true" />
+    <instrumentation android:name=".KernelSmoke" android:targetPackage="com.yuybox.smoke" />
+</manifest>

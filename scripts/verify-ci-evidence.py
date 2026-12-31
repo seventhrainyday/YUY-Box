@@ -45,7 +45,7 @@ def verify_tree(root, commit):
     require(root.is_dir(), 'Missing evidence root')
     unit = f'unit-evidence-{commit}'
     native = f'native-parser-evidence-{commit}'
-    allowed_files = {'run.json', f'{unit}/unit-results.json',
+    allowed_files = {'run.json', f'{unit}/unit-results.json', f'x86-evidence-{commit}/x86-smoke.txt',
                      f'{native}/native-config-parser-results.txt'}
     allowed_files.update(f'{native}/{name}' for _, name in PARSER_FILES)
     allowed_roots = [f'{unit}/{name}/' for name in UNIT_ROOTS]
@@ -198,11 +198,28 @@ def verify_parser_identity(lines, commit):
                 f'{engine} parser version differs from app')
 
 
-def verify(root, commit):
+def verify_x86(path, commit, apk_type):
+    lines = path.read_text().splitlines()
+    require(len(lines) == 5 and lines[0] == f'commit={commit}', 'Incomplete or stale x86 smoke evidence')
+    apk = re.fullmatch(r'[a-f0-9]{64}  app-x86-(debug|release)\.apk', lines[1])
+    require(apk and (not apk_type or apk[1] == apk_type), 'Unexpected x86 APK')
+    pins = parser_versions()
+    expected = [('sing-box', pins['singbox']), ('mihomo', pins['mihomo']),
+                ('xray', pins['xray'].removeprefix('v'))]
+    require(lines[2:] == [f'api=26 abi=x86 bits=32 engine={engine} version={pin}' for engine, pin in expected],
+            'Wrong x86 runtime, kernel or version')
+    return lines[1]
+
+
+def verify(root, commit, apk_type=None):
     require(bool(re.fullmatch(r'[0-9a-f]{40}', commit)), 'Full commit SHA required')
     verify_tree(root, commit)
     result = {'commit': commit, 'unit': verify_tests(root / f'unit-evidence-{commit}',
               'unit', commit, UNIT_ROOTS)}
+    # Branch pushes without packaging still produce the four original artifacts.
+    x86 = root / f'x86-evidence-{commit}'
+    if apk_type or x86.exists():
+        result['x86_apk'] = verify_x86(x86 / 'x86-smoke.txt', commit, apk_type)
     for api in (26, 34):
         directory = root / f'instrumented-evidence-{commit}-api{api}'
         totals = verify_tests(directory, 'instrumented', commit,
@@ -261,6 +278,7 @@ def signed_docs(result, destination, source=Path('docs')):
     require(len(hashes) == len(abis) and all(
         re.fullmatch(r'[0-9a-f]{64}  app-' + abi + r'-release\.apk', line)
         for abi, line in zip(abis, hashes)), 'Invalid signed split inventory')
+    require(result.get('x86_apk') == hashes[abis.index('x86')], 'Missing smoke test of the signed x86 APK')
     lines = [
         '## 本次签名构建的 CI 验证结果',
         '',
@@ -272,6 +290,7 @@ def signed_docs(result, destination, source=Path('docs')):
         lines.append(f'- API {api} 通过 {record["totals"]["passed"]} 项，'
                      f'核验 {record["vpn_flows"]} 条 VPN 流量和 {record["component_pngs"]} 张组件截图。')
     lines.extend([
+        '- API 26 的 32 位 x86 模拟器从同轮已签名 APK 分进程加载三个内核，原生接口返回的版本均与钉版一致。',
         f'- 四个 ABI 的 APK 均通过签名和三核库检查，证书 SHA-256 为 `{signer}`。',
         f'- 同轮安装包产物为 `yuybox-apks-{sha}-release`。手机验收单独记录。',
         '', '### 安装包 SHA-256', '', '```text', *hashes, '```', '', '',
@@ -286,10 +305,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--signed-docs', type=Path)
+    parser.add_argument('--apk-type', choices=('debug', 'release'), help='Require x86 runtime evidence for this build')
     args = parser.parse_args()
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     try:
-        result = verify(args.directory, commit)
+        result = verify(args.directory, commit, args.apk_type)
         if args.signed_docs:
             signed_docs(result, args.signed_docs)
         print(json.dumps(result, indent=2))

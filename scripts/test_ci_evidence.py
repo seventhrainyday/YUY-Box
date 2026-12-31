@@ -98,19 +98,56 @@ class CiEvidenceTest(unittest.TestCase):
         self.assertEqual(14, result['api34']['component_pngs'])
         self.assertEqual(47, result['parser_pass'])
 
+    def write_x86_report(self):
+        path = self.root / f'x86-evidence-{SHA}' / 'x86-smoke.txt'
+        path.parent.mkdir()
+        pins = module.parser_versions()
+        path.write_text(f'commit={SHA}\n' + '2' * 64 + '  app-x86-release.apk\n'
+                        'api=26 abi=x86 bits=32 engine=sing-box version={singbox}\n'
+                        'api=26 abi=x86 bits=32 engine=mihomo version={mihomo}\n'
+                        'api=26 abi=x86 bits=32 engine=xray version={xr}\n'.format(
+                            **pins, xr=pins['xray'].removeprefix('v')))
+        return path
+
+    def test_packaged_build_requires_its_own_x86_runtime_evidence(self):
+        for build in ('debug', 'release'):
+            with self.assertRaises(OSError):
+                module.verify(self.root, SHA, build)
+        path = self.write_x86_report()
+        report = path.read_text()
+        with self.assertRaises(ValueError):
+            module.verify(self.root, SHA, 'debug')
+        path.write_text(report.replace('-release.apk', '-debug.apk'))
+        self.assertTrue(module.verify(self.root, SHA, 'debug')['x86_apk'].endswith('app-x86-debug.apk'))
+        with self.assertRaises(ValueError):
+            module.verify(self.root, SHA, 'release')
+        for invalid in (report.replace(SHA, 'd' * 40), report.replace('x86-', 'x86_64-'),
+                        report.replace('api=26', 'api=34'), report.replace('abi=x86 ', 'abi=x86_64 '),
+                        report.replace('bits=32', 'bits=64', 1), report.replace('xray', 'mihomo'),
+                        report.replace('version=', 'version=9.', 1), report.replace('2' * 64, 'invalid'),
+                        report.rsplit('\n', 2)[0], report + report.splitlines()[-1]):
+            with self.subTest(invalid=invalid):
+                path.write_text(invalid)
+                self.rejected()
+
     def test_signed_copies_include_only_the_verified_run(self):
-        result = module.verify(self.root, SHA)
+        ordinary = module.verify(self.root, SHA)
+        self.write_x86_report()
+        result = module.verify(self.root, SHA, 'release')
         signer = 'b' * 64
         out = self.root / 'output'
         hashes = [f'{str(i) * 64}  app-{abi}-release.apk'
                   for i, abi in enumerate(('arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'))]
         env = dict(GITHUB_SHA=SHA, GITHUB_RUN_ID='123', SIGNER_SHA256=signer, SPLIT_HASHES='\n'.join(hashes))
         with patch.dict('os.environ', env):
+            with self.assertRaises(ValueError):
+                module.signed_docs(ordinary, out)
             for key in env:
                 with patch.dict('os.environ', {key: ''}), self.assertRaises(ValueError):
                     module.signed_docs(result, out)
                 self.assertFalse(out.exists())
             for invalid in (hashes[:2] + hashes[3:], hashes + hashes[:1], hashes[:3] + hashes[2:3],
+                            hashes[:2] + [hashes[2].replace('2' * 64, 'd' * 64)] + hashes[3:],
                             [hashes[0][1:]] + hashes[1:]):
                 with patch.dict('os.environ', SPLIT_HASHES='\n'.join(invalid)), self.assertRaises(ValueError):
                     module.signed_docs(result, out)
@@ -120,7 +157,7 @@ class CiEvidenceTest(unittest.TestCase):
             for line in hashes:
                 self.assertIn(line, report)
             header = report.split('\n\n', 3)[2]
-            for token in (SHA, '123', signer, 'API 26', 'API 34', '47', f'yuybox-apks-{SHA}-release'):
+            for token in (SHA, '123', signer, 'API 26', 'API 34', '32 位 x86', '47', f'yuybox-apks-{SHA}-release'):
                 self.assertIn(token, header)
 
     def test_legacy_five_themes_cannot_satisfy_transparent_evidence(self):
