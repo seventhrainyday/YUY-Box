@@ -75,6 +75,8 @@ object EngineSelection {
         val settings = request.settings
         val selectedId = request.selectedProfileId?.trim().orEmpty()
         if (selectedId.isEmpty()) return settings.defaultEngine
+        // 与校验器和三核生成器一致，同名的休眠分组不能决定当前节点的内核。
+        request.profiles.firstOrNull { it.id == selectedId }?.let { return forProfile(it, settings) }
         val chain = request.groups.firstOrNull { it.id == selectedId && it.type == GroupType.CHAIN }
         if (chain != null) {
             val last = chain.members.lastOrNull()?.let { id -> resolveLastHop(id, request.profiles, request.groups) }
@@ -89,8 +91,6 @@ object EngineSelection {
             val member = defaultMember?.let { id -> request.profiles.firstOrNull { it.id == id } }
             return member?.engineOverride ?: settings.defaultEngine
         }
-        val profile = request.profiles.firstOrNull { it.id == selectedId }
-        if (profile != null) return profile.engineOverride ?: settings.defaultEngine
         return settings.defaultEngine
     }
 

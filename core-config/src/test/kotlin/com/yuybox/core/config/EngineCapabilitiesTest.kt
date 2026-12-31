@@ -486,16 +486,16 @@ class EngineCapabilitiesTest {
         val a = ss("a")
         val bad = anytls("bad")
         val chain = group("chain", GroupType.CHAIN, listOf("a", "bad"))
-        val issues = EngineCapabilities.validate(request(listOf(a, bad), groups = listOf(chain), selected = "a"), KernelEngine.XRAY)
+        val issues = EngineCapabilities.validate(request(listOf(a, bad), groups = listOf(chain), selected = chain.id), KernelEngine.XRAY)
         assertTrue(hasError(issues, "UNSUPPORTED_PROTOCOL", "profiles[1].type"))
         assertTrue(hasError(issues, "UNSUPPORTED_PROTOCOL", "groups[0].members[1]"))
 
         val dup = group("chain", GroupType.CHAIN, listOf("a", "a"))
-        val dupIssues = EngineCapabilities.validate(request(listOf(a), groups = listOf(dup), selected = "a"), KernelEngine.SING_BOX)
+        val dupIssues = EngineCapabilities.validate(request(listOf(a), groups = listOf(dup), selected = dup.id), KernelEngine.SING_BOX)
         assertTrue(hasError(dupIssues, "CHAIN_DUPLICATE", "groups[0].members[1]"))
 
         val empty = group("chain", GroupType.CHAIN, emptyList())
-        val emptyIssues = EngineCapabilities.validate(request(listOf(a), groups = listOf(empty), selected = "a"), KernelEngine.SING_BOX)
+        val emptyIssues = EngineCapabilities.validate(request(listOf(a), groups = listOf(empty), selected = empty.id), KernelEngine.SING_BOX)
         assertTrue(hasError(emptyIssues, "EMPTY_GROUP", "groups[0].members"))
     }
 
@@ -516,7 +516,7 @@ class EngineCapabilitiesTest {
         val a = ss("a", groupId = "sel")
         val sel = group("sel", GroupType.SELECTOR)
         val chain = group("chain", GroupType.CHAIN, listOf("sel", "a"))
-        val req = request(listOf(a), groups = listOf(sel, chain), selected = "a")
+        val req = request(listOf(a), groups = listOf(sel, chain), selected = chain.id)
         val xr = EngineCapabilities.validate(req, KernelEngine.XRAY)
         assertTrue(hasError(xr, "UNSUPPORTED_CHAIN", "groups[1].members[0]"))
         // sing-box 的 detour 可以指向代理组；Mihomo 生成器当前只接受节点跳，矩阵与生成器一致报不支持

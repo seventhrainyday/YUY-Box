@@ -72,6 +72,7 @@ private class Generator(private val request: ConfigRequest) {
 
     private val profileIndexById = HashMap<String, Int>()
     private val groupIndexById = HashMap<String, Int>()
+    private val chainRefs = ChainReferences(groups, groupIndexById, profileIndexById)
     private val firstGroupIdByName = HashMap<String, Int>()
     /** 未被引用且参数无效的 URL_TEST 组 id（已给 warning，生成时跳过该组出站）。 */
     private val invalidGroupIds = HashSet<String>()
@@ -169,30 +170,27 @@ private class Generator(private val request: ConfigRequest) {
     fun build(): ConfigResult {
         indexEntities()
         validateSettings()
-        validateGroups()
         resolveSelection()
 
         val hardReferencedIds = LinkedHashSet<String>()
-        selected?.let { if (!isDirectMode) hardReferencedIds += it.id }
-        selectedGroupId?.let { gid ->
-            profiles.filter { it.enabled && it.groupId == gid }.forEach { hardReferencedIds += it.id }
-        }
+        selected?.let { hardReferencedIds += it.id }
+        val referencedGroupIds = listOfNotNull(selectedGroupId, selectedChainId).toMutableSet()
         if (isRuleMode) {
             for (rule in rules) {
                 if (!rule.enabled) continue
-                if (OutboundRefs.isProfile(rule.outbound)) hardReferencedIds += OutboundRefs.profileId(rule.outbound)
+                val ref = rule.outbound.trim()
+                if (OutboundRefs.isProfile(ref)) hardReferencedIds += OutboundRefs.profileId(ref)
+                if (OutboundRefs.isGroup(ref)) referencedGroupIds += OutboundRefs.groupId(ref)
             }
         }
-        // 被选中或被规则引用的链整链都是硬引用：任何一跳失效、成环、重复都必须报错，
-        // 并且该链的节点跳也视为硬引用，节点自身校验失败时不能降级为警告。
-        val hardChainIds = collectHardChainIds()
-        for (chainId in hardChainIds) collectChainProfileIds(chainId, HashSet(), hardReferencedIds)
-
+        // 分组参数、空组检查和链展开都只对当前会话的可达依赖报错。
+        referencedGroupIds += chainRefs.collectHops(referencedGroupIds) { hardReferencedIds += it }
+        validateGroups(referencedGroupIds)
         validateAllProfiles(hardReferencedIds)
         resolveDetours(hardReferencedIds)
         buildGeneratedProfiles(hardReferencedIds)
         resolveFinalTag()
-        buildGroups()
+        buildGroups(referencedGroupIds)
         if (selectedGroupId != null) {
             val built = generatedGroups[selectedGroupId]
             if (built != null) {
@@ -200,7 +198,7 @@ private class Generator(private val request: ConfigRequest) {
                 finalGroupId = built.group.id
             }
         }
-        buildChains(hardChainIds)
+        buildChains(referencedGroupIds)
         if (selectedChainId != null) {
             val built = generatedChains[selectedChainId]
             if (built != null) {
@@ -399,14 +397,7 @@ private class Generator(private val request: ConfigRequest) {
         }
     }
 
-    private fun validateGroups() {
-        // 未引用的分组参数错误不阻断整条连接生成：只给 warning 并在生成时跳过该组；
-        // 被规则/选中项引用的分组仍是 error。校验实现与 Mihomo/Xray 共用 [GroupParamRules]（同一文案/上下限）。
-        val referencedGroupIds = HashSet<String>()
-        request.selectedProfileId?.trim()?.takeIf { it in groupIndexById }?.let { referencedGroupIds += it }
-        for (rule in rules) {
-            if (rule.enabled && OutboundRefs.isGroup(rule.outbound)) referencedGroupIds += OutboundRefs.groupId(rule.outbound)
-        }
+    private fun validateGroups(referencedGroupIds: Set<String>) {
         for ((index, group) in groups.withIndex()) {
             val problems = GroupParamRules.validate(group)
             if (problems.isEmpty()) continue
@@ -426,12 +417,8 @@ private class Generator(private val request: ConfigRequest) {
     }
 
     private fun resolveSelection() {
-        val selectedId = request.selectedProfileId
-        if (isDirectMode) {
-            selected = selectedId?.let { id -> profileIndexById[id]?.let { profiles[it] } }
-            selectedIndex = selected?.let { profileIndexById[it.id] } ?: -1
-            return
-        }
+        if (isDirectMode) return
+        val selectedId = request.selectedProfileId?.trim()
         if (selectedId.isNullOrBlank()) {
             addError("NO_ACTIVE_PROFILE", "selectedProfileId", "尚未选择节点", "在节点列表点击一个节点，或把路由模式切换为「直连」")
             return
@@ -464,76 +451,13 @@ private class Generator(private val request: ConfigRequest) {
         }
     }
 
-    /** 被选中或被启用规则引用的 CHAIN 组 id（整链硬引用）。 */
-    private fun collectHardChainIds(): Set<String> {
-        val result = LinkedHashSet<String>()
-        if (!isDirectMode) {
-            selectedChainId?.let { result += it }
-        }
-        if (isRuleMode) {
-            for (rule in rules) {
-                if (!rule.enabled) continue
-                if (OutboundRefs.isGroup(rule.outbound)) {
-                    val id = OutboundRefs.groupId(rule.outbound)
-                    if (groupIndexById[id]?.let { groups[it].type == GroupType.CHAIN } == true) result += id
-                }
-            }
-        }
-        return result
-    }
-
-    /** 递归收集链（及其嵌套 CHAIN 组）引用的节点 id，用于把链跳节点纳入硬引用。 */
-    private fun collectChainProfileIds(chainId: String, visiting: MutableSet<String>, out: MutableSet<String>) {
-        if (!visiting.add(chainId)) return
-        val group = groupIndexById[chainId]?.let { groups[it] } ?: return
-        if (group.type != GroupType.CHAIN) return
-        for (raw in group.members) {
-            val ref = parseChainMember(raw)
-            when {
-                ref == null -> Unit
-                ref.second == null -> out += ref.first
-                else -> {
-                    val nestedId = ref.first
-                    val nested = groupIndexById[nestedId]?.let { groups[it] }
-                    if (nested != null && nested.type == GroupType.CHAIN) {
-                        collectChainProfileIds(nestedId, visiting, out)
-                    }
-                }
-            }
-        }
-        visiting.remove(chainId)
-    }
-
-    /**
-     * 解析 CHAIN 组的一个 member：返回 (id, 分组类型)。
-     * 分组类型为 null 表示节点引用；非 null 表示按该类型引用的组（`group:` 前缀允许引用任意组）。
-     * 无法解析（如指向不存在的 `group:` 目标）返回 null，由调用方报 CHAIN_HOP_MISSING。
-     */
-    private fun parseChainMember(raw: String): Pair<String, GroupType?>? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null
-        if (trimmed.startsWith("profile:")) {
-            val id = OutboundRefs.profileId(trimmed)
-            if (id.isEmpty() || profileIndexById[id] == null) return null
-            return id to null
-        }
-        if (trimmed.startsWith("group:")) {
-            val id = OutboundRefs.groupId(trimmed)
-            val group = groupIndexById[id]?.let { groups[it] } ?: return null
-            return id to group.type
-        }
-        profileIndexById[trimmed]?.let { return trimmed to null }
-        groupIndexById[trimmed]?.let { return trimmed to groups[it].type }
-        return null
-    }
-
     // ------------------------------------------------------------------ 节点校验
     private fun validateAllProfiles(hardReferencedIds: Set<String>) {
         for ((index, profile) in profiles.withIndex()) {
             if (!profile.enabled) continue
             val errs = validateProfile(profile, index)
             if (errs.isEmpty()) continue
-            if (profile.id in hardReferencedIds || profile.id == selected?.id) {
+            if (profile.id in hardReferencedIds) {
                 errs.forEach { addError(it.code, it.path, it.message, it.hint) }
                 failedProfiles[profile.id] = errs.first()
             } else {
@@ -1175,7 +1099,7 @@ private class Generator(private val request: ConfigRequest) {
                 "修正或移除该节点的链式代理设置",
             )
             failedProfiles[id] = failure
-            if (id in hardReferencedIds || id == selected?.id) {
+            if (id in hardReferencedIds) {
                 addError(failure.code, failure.path, failure.message, failure.hint)
             } else {
                 addWarning(
@@ -1206,7 +1130,7 @@ private class Generator(private val request: ConfigRequest) {
         for ((index, profile) in profiles.withIndex()) {
             if (!profile.enabled || failedProfiles.containsKey(profile.id)) continue
             val tag = profileTag(profile.id)
-            val hard = profile.id in hardReferencedIds || profile.id == selected?.id
+            val hard = profile.id in hardReferencedIds
             val existing = seenTags.put(tag, profile.id)
             if (existing != null) {
                 if (hard) {
@@ -1253,7 +1177,7 @@ private class Generator(private val request: ConfigRequest) {
             val path = "profiles[$index].detourProfileId"
             val msg = ConfigMessage("MISSING_DETOUR", path, "链式代理目标「${safeName(profiles[profileIndexById[target] ?: index].name.ifBlank { target })}」不可用", "修正或移除该节点的链式代理设置")
             failedProfiles[profile.id] = msg
-            if (profile.id in hardReferencedIds || profile.id == selected?.id) {
+            if (profile.id in hardReferencedIds) {
                 addError(msg.code, msg.path, msg.message, msg.hint)
             } else {
                 addWarning("DETOUR_INVALID", msg.path, "节点「${safeName(profile)}」已跳过：${msg.message}", msg.hint)
@@ -1317,29 +1241,18 @@ private class Generator(private val request: ConfigRequest) {
         }
     }
 
-    private fun buildGroups() {
+    private fun buildGroups(referencedGroupIds: Set<String>) {
         if (isDirectMode) return
-        val referencedGroupIds = HashSet<String>()
-        selectedGroupId?.let { referencedGroupIds += it }
-        if (isRuleMode) {
-            for (rule in rules) {
-                if (rule.enabled && OutboundRefs.isGroup(rule.outbound)) {
-                    referencedGroupIds += OutboundRefs.groupId(rule.outbound)
-                }
-            }
-        }
-        // Chains are emitted below too: their group hops are references even when not the final group.
-        // Use the same parser as chain expansion so prefixed/node/group ID collisions stay consistent.
-        for (chain in groups.filter { it.type == GroupType.CHAIN }) {
-            for (member in chain.members) {
-                val (id, type) = parseChainMember(member) ?: continue
-                if (type == GroupType.SELECTOR || type == GroupType.URL_TEST) referencedGroupIds += id
-            }
-        }
+        // 保留有效的备用链及其组跳，但空组只有被实际选用时才会阻断连接。
+        val chainHops = groups.asSequence().filter { it.type == GroupType.CHAIN }
+            .mapNotNull { it.members.firstOrNull()?.let(chainRefs::parse) }
+            .filter { it.second == GroupType.URL_TEST }.map { it.first }.toSet()
         for ((index, group) in groups.withIndex()) {
             // CHAIN 组由链式代理构建器展开为显式出站链（见 ChainBuilder）；此处不按成员归组。
             if (group.type == GroupType.FOLDER || group.type == GroupType.CHAIN) continue
-            if (group.type == GroupType.URL_TEST && group.id !in referencedGroupIds && group.id != finalGroupId) continue
+            if (group.type == GroupType.URL_TEST && group.id !in referencedGroupIds &&
+                group.id !in chainHops && group.id != finalGroupId
+            ) continue
             // 未引用且参数无效的组：validateGroups 已给 GROUP_PARAM_INVALID warning，这里跳过不写出坏参数出站。
             if (group.id in invalidGroupIds) continue
             val members = profiles.withIndex()
@@ -1395,21 +1308,10 @@ private class Generator(private val request: ConfigRequest) {
      */
     private fun buildChains(hardChainIds: Set<String>) {
         if (isDirectMode) return
-        val hardClosure = LinkedHashSet<String>()
-        fun addClosure(chainId: String) {
-            if (!hardClosure.add(chainId)) return
-            val group = groupIndexById[chainId]?.let { groups[it] } ?: return
-            if (group.type != GroupType.CHAIN) return
-            for (raw in group.members) {
-                val ref = parseChainMember(raw) ?: continue
-                if (ref.second == GroupType.CHAIN) addClosure(ref.first)
-            }
-        }
-        hardChainIds.forEach(::addClosure)
         val building = LinkedHashSet<String>()
         for ((index, group) in groups.withIndex()) {
             if (group.type != GroupType.CHAIN) continue
-            buildChainGroup(index, hardClosure, building)
+            buildChainGroup(index, hardChainIds, building)
         }
     }
 
@@ -1457,7 +1359,7 @@ private class Generator(private val request: ConfigRequest) {
         // （detour 指向自身或后面的跳 = 环；指向前面的跳 = 与链同向，仍属冲突但不成环）。
         val hopNodePositions = HashMap<String, Int>()
         members.forEachIndexed { j, raw ->
-            val ref = parseChainMember(raw) ?: return@forEachIndexed
+            val ref = chainRefs.parse(raw) ?: return@forEachIndexed
             if (ref.second == null) hopNodePositions.putIfAbsent(ref.first, j)
         }
         val descriptors = ArrayList<ChainHopDescriptor>()
@@ -1468,7 +1370,7 @@ private class Generator(private val request: ConfigRequest) {
                 problem("CHAIN_HOP_MISSING", mpath, "链式组的第 ${j + 1} 跳为空", "删除空项或选择一个节点/分组")
                 continue
             }
-            val ref = parseChainMember(raw)
+            val ref = chainRefs.parse(raw)
             if (ref == null) {
                 problem("CHAIN_HOP_MISSING", mpath, "第 ${j + 1} 跳引用的节点或分组不存在（可能已被删除）", "重新选择该跳或删除它")
                 continue

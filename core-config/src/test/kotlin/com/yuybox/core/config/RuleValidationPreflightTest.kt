@@ -373,7 +373,7 @@ class RuleValidationPreflightTest {
         val b = profile("b")
         val sel = group("sel", GroupType.SELECTOR)
         val chain = group("chain", GroupType.CHAIN, listOf("group:sel", "b"))
-        val req = request(listOf(a, b), groups = listOf(sel, chain), selected = "a")
+        val req = request(listOf(a, b), groups = listOf(sel, chain), selected = chain.id)
         val sb = EngineCapabilities.validate(req, KernelEngine.SING_BOX)
         assertTrue("group: 前缀成员应能解析，不应报 CHAIN_NOT_READY：$sb", sb.none { it.code.endsWith("CHAIN_NOT_READY") })
         assertTrue(EngineCapabilities.errorsOf(sb).isEmpty())

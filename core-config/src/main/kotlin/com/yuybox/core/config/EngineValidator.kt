@@ -46,6 +46,7 @@ internal class EngineValidator(
     private val messages = LinkedHashMap<String, ConfigMessage>()
     private val profileIndexById = HashMap<String, Int>()
     private val groupIndexById = HashMap<String, Int>()
+    private val chainRefs = ChainReferences(groups, groupIndexById, profileIndexById)
     private val profileIssueCache = HashMap<String, List<ConfigMessage>>()
     private var invalidProfileIds: Set<String>? = null
     private val chainProblems = LinkedHashMap<String, String>()
@@ -83,22 +84,8 @@ internal class EngineValidator(
         indexEntities()
 
         val hardRefs = LinkedHashSet<String>()
-        val referencedGroupIds = LinkedHashSet<String>()
+        val selectedGroupIds = resolveSelection(hardRefs)
         val ruleReferencedGroupIds = LinkedHashSet<String>()
-        val hopGroupIds = LinkedHashSet<String>()
-        val selectedGroupIds = LinkedHashSet<String>()
-
-        // 链式分组的所有跳（含嵌套）始终参与生成，直接引用具体节点时视为硬引用。
-        if (!isDirect) {
-            for (group in groups) {
-                if (group.type == GroupType.CHAIN) {
-                    collectChainRefs(group.id, hardRefs, referencedGroupIds, hopGroupIds, HashSet())
-                }
-            }
-        }
-
-        selectedGroupIds.addAll(resolveSelection(hardRefs))
-
         if (isRuleMode) {
             for (rule in rules) {
                 if (!rule.enabled) continue
@@ -106,11 +93,12 @@ internal class EngineValidator(
                 if (OutboundRefs.isProfile(ref)) {
                     addProfileRef(OutboundRefs.profileId(ref), hardRefs)
                 } else if (OutboundRefs.isGroup(ref)) {
-                    referencedGroupIds += OutboundRefs.groupId(ref)
                     ruleReferencedGroupIds += OutboundRefs.groupId(ref)
                 }
             }
         }
+        // 仅选中项及本次生效的规则会用到链跳。休眠链不能把无关节点或代理组升级为硬引用。
+        val hopGroupIds = chainRefs.collectHops(selectedGroupIds + ruleReferencedGroupIds) { addProfileRef(it, hardRefs) }
 
         // 逐节点
         for ((index, profile) in profiles.withIndex()) {
@@ -139,7 +127,7 @@ internal class EngineValidator(
         invalidProfileIds = validateDetours(hardRefs)
         chainCycleGroups = findChainCycleGroups()
 
-        validateGroups(referencedGroupIds, selectedGroupIds, hopGroupIds, ruleReferencedGroupIds)
+        validateGroups(selectedGroupIds + hopGroupIds, ruleReferencedGroupIds)
         validateRules()
         validateDns()
         validateLanShare()
@@ -168,7 +156,7 @@ internal class EngineValidator(
         }
     }
 
-    /** 解析当前选中项；返回被选中的 selector/urltest 分组 id（最终出站为组的情况）。 */
+    /** 解析当前选中项，返回用作最终出站的分组（含直接选中的链式组）。 */
     private fun resolveSelection(hardRefs: MutableSet<String>): Set<String> {
         val selectedGroups = LinkedHashSet<String>()
         if (isDirect) return selectedGroups
@@ -206,6 +194,7 @@ internal class EngineValidator(
                 "重新选择一个节点",
             )
             selectedGroup.type == GroupType.CHAIN -> {
+                selectedGroups += selectedId
                 if (selectedGroup.members.none { it.isNotBlank() }) {
                     addError("NO_ACTIVE_PROFILE", "selectedProfileId", "选中的链式分组「${safeName(selectedGroup.name)}」没有可用的跳", "在链式代理编辑器里设置首跳→末跳")
                 }
@@ -230,59 +219,6 @@ internal class EngineValidator(
             val index = profileIndexById[current] ?: break
             current = profiles[index].detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
         }
-    }
-
-    /** 收集 CHAIN 分组成员引用：节点 → 硬引用；选择/测速组 → 分组引用；链式组 → 递归。 */
-    private fun collectChainRefs(
-        groupId: String,
-        hardRefs: MutableSet<String>,
-        referencedGroupIds: MutableSet<String>,
-        hopGroupIds: MutableSet<String>,
-        visiting: MutableSet<String>,
-    ) {
-        val gi = groupIndexById[groupId] ?: return
-        val group = groups[gi]
-        if (group.type != GroupType.CHAIN) return
-        if (!visiting.add(groupId)) return
-        for (rawMember in group.members) {
-            val parsed = parseChainMember(rawMember) ?: continue
-            val memberId = parsed.first
-            val memberType = parsed.second
-            if (memberType == null) {
-                addProfileRef(memberId, hardRefs)
-                continue
-            }
-            referencedGroupIds += memberId
-            when (memberType) {
-                GroupType.CHAIN -> collectChainRefs(memberId, hardRefs, referencedGroupIds, hopGroupIds, visiting)
-                GroupType.SELECTOR, GroupType.URL_TEST -> hopGroupIds += memberId
-                GroupType.FOLDER -> Unit
-            }
-        }
-        visiting.remove(groupId)
-    }
-
-    /**
-     * 解析 CHAIN 组的一个 member，与生成器 parseChainMember 口径一致：
-     * 支持 `profile:<id>` / `group:<id>` 前缀（ChainDraft 会保存 `group:<id>`），也兼容裸 id。
-     * 返回 (id, 分组类型)；null 表示无法解析（不存在/空）。
-     */
-    private fun parseChainMember(raw: String): Pair<String, GroupType?>? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null
-        if (OutboundRefs.isProfile(trimmed)) {
-            val id = OutboundRefs.profileId(trimmed)
-            if (id.isEmpty() || profileIndexById[id] == null) return null
-            return id to null
-        }
-        if (OutboundRefs.isGroup(trimmed)) {
-            val id = OutboundRefs.groupId(trimmed)
-            val group = groupIndexById[id]?.let { groups[it] } ?: return null
-            return id to group.type
-        }
-        profileIndexById[trimmed]?.let { return trimmed to null }
-        groupIndexById[trimmed]?.let { return trimmed to groups[it].type }
-        return null
     }
 
     // ------------------------------------------------------------------ 节点校验
@@ -343,6 +279,11 @@ internal class EngineValidator(
         }
         if (protocolCap.status == CapabilityStatus.PARTIAL) {
             warning("ENGINE_PARTIAL_FEATURE", "type", "协议「${Protocols.displayName(type)}」在 ${engine.wire} 下部分支持：${protocolCap.detail}", hintFor("protocol.$type"))
+        }
+        if (engine == KernelEngine.XRAY) {
+            XrayConfigGenerator.wireGuardDetourError(profile)?.let {
+                error("UNSUPPORTED_FEATURE", "detourProfileId", it, "移除 WireGuard 的前置代理或更换节点")
+            }
         }
 
         // 传输
@@ -428,7 +369,7 @@ internal class EngineValidator(
             val target = profile.detourProfileId?.trim().orEmpty()
             if (target.isNotEmpty()) detourOf[profile.id] = target
         }
-        val cycleNodes = findDetourCycleNodes(detourOf)
+        val cycleNodes = findCycleNodes(detourOf)
 
         for ((index, profile) in canonical) {
             val target = profile.detourProfileId?.trim().orEmpty()
@@ -462,9 +403,9 @@ internal class EngineValidator(
 
     // 编辑器跳过了全局节点检查。仅按需验证规则引用的节点及其前跳，与连接时共用能力判定。
     private fun isProfileUsable(id: String): Boolean =
-        invalidProfileIds?.let { id !in it } ?: isDetourTargetValid(id, forRuleEditor = true)
+        invalidProfileIds?.let { id !in it } ?: isDetourTargetValid(id)
 
-    private fun isDetourTargetValid(targetId: String, forRuleEditor: Boolean = false): Boolean {
+    private fun isDetourTargetValid(targetId: String): Boolean {
         var current: String? = targetId
         val seen = HashSet<String>()
         while (current != null) {
@@ -473,14 +414,12 @@ internal class EngineValidator(
             val profile = profiles[index]
             if (!profile.enabled) return false
             if (profileIssues(profile, index).any { EngineCapabilities.isError(it) }) return false
-            // 完整生成时 Xray 会按实际硬引用报告失败并逐级拒绝依赖者，编辑器同样检查每一跳。
-            if (forRuleEditor && engine == KernelEngine.XRAY && XrayConfigGenerator.wireGuardDetourError(profile) != null) return false
             current = profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
         }
         return true
     }
 
-    private fun findDetourCycleNodes(detourOf: Map<String, String>): Set<String> {
+    private fun findCycleNodes(detourOf: Map<String, String>): Set<String> {
         val cycleNodes = HashSet<String>()
         val done = HashSet<String>()
         for (start in detourOf.keys) {
@@ -510,27 +449,19 @@ internal class EngineValidator(
     }
 
     // ------------------------------------------------------------------ 分组校验
-    private fun validateGroups(
-        referencedGroupIds: Set<String>,
-        selectedGroupIds: Set<String>,
-        hopGroupIds: Set<String>,
-        ruleReferencedGroupIds: Set<String>,
-    ) {
+    private fun validateGroups(selectedOrHopIds: Set<String>, ruleReferencedGroupIds: Set<String>) {
         for ((index, group) in groups.withIndex()) {
+            val referenced = group.id in selectedOrHopIds || group.id in ruleReferencedGroupIds
             when (group.type) {
                 GroupType.FOLDER -> Unit
-                GroupType.CHAIN -> if (!isDirect) validateChainGroup(group, index)
+                GroupType.CHAIN -> validateChainGroup(group, index, if (referenced) ChainUse.ACTIVE else ChainUse.DORMANT)
                 GroupType.SELECTOR, GroupType.URL_TEST -> {
-                    val referenced = group.id in referencedGroupIds ||
-                        group.id in selectedGroupIds ||
-                        group.id in hopGroupIds
                     // 1.0.16 追加审计：SELECTOR 组仅在「当前内核不支持规则引用选择器组」时被规则引用，
                     // 该引用必然在 rules[N].outbound 报 UNSUPPORTED_GROUP；组级错误（空组等）只是连带结果，
                     // 不能再当阻断错误（否则降级候选整体返回 null，弹窗不可达）。
                     val ruleOnlyUnsupportedSelector = group.type == GroupType.SELECTOR &&
                         group.id in ruleReferencedGroupIds &&
-                        group.id !in selectedGroupIds &&
-                        group.id !in hopGroupIds &&
+                        group.id !in selectedOrHopIds &&
                         EngineCapabilities.ruleSelectorGroupRef(engine).status == CapabilityStatus.UNSUPPORTED
                     validateSelectableGroup(group, index, referenced, ruleOnlyUnsupportedSelector)
                 }
@@ -594,10 +525,16 @@ internal class EngineValidator(
         }
     }
 
-    private fun validateChainGroup(group: ProxyGroup, index: Int, reportMembers: Boolean = true) {
+    private enum class ChainUse { ACTIVE, DORMANT, RULE_PREFLIGHT }
+
+    private fun validateChainGroup(group: ProxyGroup, index: Int, use: ChainUse) {
         val path = "groups[$index]"
         fun fail(code: String, memberPath: String, message: String, hint: String = "") {
-            if (reportMembers) addError(code, memberPath, message, hint)
+            when (use) {
+                ChainUse.ACTIVE -> addError(code, memberPath, message, hint)
+                ChainUse.DORMANT -> addWarning("CHAIN_SKIPPED", memberPath, message + GroupParamRules.UNREFERENCED_NOTE, hint)
+                ChainUse.RULE_PREFLIGHT -> Unit // 编辑器只在规则出站展示错误。
+            }
             if (!chainProblems.containsKey(group.id)) chainProblems[group.id] = message
         }
         if (group.members.isEmpty()) {
@@ -615,7 +552,7 @@ internal class EngineValidator(
                 fail("CHAIN_NOT_READY", memberPath, "链式分组存在空的成员 id", "在链式代理编辑器里补充该跳")
                 continue
             }
-            val parsed = parseChainMember(rawMember)
+            val parsed = chainRefs.parse(rawMember)
             if (parsed == null) {
                 fail("CHAIN_NOT_READY", memberPath, "链式分组引用的节点/分组不存在（${safeName(memberId)}）", "在链式代理编辑器里重新选择这一跳")
                 continue
@@ -663,7 +600,7 @@ internal class EngineValidator(
                         fail("UNSUPPORTED_CHAIN", memberPath, "分组「${safeName(member.name)}」只能作为首跳", "把分组移到首跳或改用具体节点")
                         continue
                     }
-                    reportMembers && hopCap.status == CapabilityStatus.PARTIAL -> addWarning(
+                    use == ChainUse.ACTIVE && hopCap.status == CapabilityStatus.PARTIAL -> addWarning(
                         EngineCapabilities.CODE_PARTIAL_FEATURE, memberPath,
                         "链式跳引用分组「${safeName(member.name)}」在 ${engine.wire} 下部分支持：${hopCap.detail}",
                         hintFor("feature.chain_hop_group"),
@@ -689,9 +626,9 @@ internal class EngineValidator(
         while (true) {
             val group = groups[index]
             if (!visited.add(group.id)) return "链式分组「${safeName(group.name)}」形成环"
-            if (invalidProfileIds == null) validateChainGroup(group, index, reportMembers = false)
+            if (invalidProfileIds == null) validateChainGroup(group, index, ChainUse.RULE_PREFLIGHT)
             chainProblems[group.id]?.let { return it }
-            val first = group.members.firstOrNull()?.let(::parseChainMember) ?: return null
+            val first = group.members.firstOrNull()?.let(chainRefs::parse) ?: return null
             if (first.second != GroupType.CHAIN) return null
             index = groupIndexById.getValue(first.first)
         }
@@ -708,41 +645,15 @@ internal class EngineValidator(
     }
 
     private fun findChainCycleGroups(): Set<String> {
-        val cycle = HashSet<String>()
-        val state = HashMap<String, Int>()
-        fun visit(id: String, stack: MutableList<String>) {
-            state[id] = 1
-            stack.add(id)
-            val index = groupIndexById[id]
-            val group = index?.let { groups[it] }
-            if (group != null && group.type == GroupType.CHAIN) {
-                for (rawMember in group.members) {
-                    val parsed = parseChainMember(rawMember) ?: continue
-                    val memberId = parsed.first
-                    if (parsed.second != GroupType.CHAIN) continue
-                    val memberIndex = groupIndexById[memberId] ?: continue
-                    val member = groups[memberIndex]
-                    if (member.type != GroupType.CHAIN) continue
-                    when (state[memberId] ?: 0) {
-                        0 -> visit(memberId, stack)
-                        1 -> {
-                            val start = stack.indexOf(memberId)
-                            if (start >= 0) {
-                                for (i in start until stack.size) cycle += stack[i]
-                            }
-                        }
-                    }
-                }
-            }
-            stack.removeAt(stack.size - 1)
-            state[id] = 2
+        // 仅首跳能引用链式分组，其他位置已由 validateChainGroup 拒绝。
+        val firstHop = HashMap<String, String>()
+        for ((id, index) in groupIndexById) {
+            val group = groups[index]
+            if (group.type != GroupType.CHAIN) continue
+            val (target, type) = group.members.firstOrNull()?.let(chainRefs::parse) ?: continue
+            if (type == GroupType.CHAIN) firstHop[id] = target
         }
-        for (group in groups) {
-            if (group.type == GroupType.CHAIN && (state[group.id] ?: 0) == 0) {
-                visit(group.id, ArrayList())
-            }
-        }
-        return cycle
+        return findCycleNodes(firstHop)
     }
 
     // ------------------------------------------------------------------ 路由规则校验
@@ -970,7 +881,6 @@ internal class EngineValidator(
         }
         if (!isProfileUsable(id)) {
             val reason = profileIssues(profile, index).firstOrNull { EngineCapabilities.isError(it) }?.message
-                ?: if (engine == KernelEngine.XRAY) XrayConfigGenerator.wireGuardDetourError(profile) else null
             error(
                 "MISSING_OUTBOUND", path,
                 "规则引用的节点「${safeName(profile)}」在当前内核不可用：${reason ?: "链式代理无效或配置不完整"}",
