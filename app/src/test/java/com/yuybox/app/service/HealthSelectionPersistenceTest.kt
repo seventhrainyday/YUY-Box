@@ -16,7 +16,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
-import org.yaml.snakeyaml.Yaml
 
 class HealthSelectionPersistenceTest {
     private val original = ProxyGroup("pool", "Pool", GroupType.SELECTOR, defaultMemberId = "a", createdAt = 1)
@@ -69,10 +68,11 @@ class HealthSelectionPersistenceTest {
                 assertEquals(memberTag, outbound.getValue("default").jsonPrimitive.content)
             } else {
                 // Mihomo initializes a selector to the first member in the emitted list.
-                val config = Yaml().load<Map<String, Any>>(result.content)
-                val group = (config.getValue("proxy-groups") as List<*>).map { it as Map<*, *> }
-                    .single { it["name"] == groupTag }
-                assertEquals(memberTag, (group["proxies"] as List<*>).first())
+                val group = result.content.lineSequence()
+                    .dropWhile { it != "  - name: \"$groupTag\"" }.drop(1)
+                    .takeWhile { it.startsWith("    ") }.toList()
+                val firstMember = group.dropWhile { it.trim() != "proxies:" }.drop(1).firstOrNull()
+                assertEquals(result.content, "      - \"$memberTag\"", firstMember)
             }
         }
     }
