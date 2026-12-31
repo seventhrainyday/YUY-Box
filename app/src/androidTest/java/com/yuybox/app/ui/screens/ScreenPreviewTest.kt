@@ -113,7 +113,9 @@ class ScreenPreviewTest {
                 compose.onNodeWithTag("dashboard-version").assertIsDisplayed()
                     .assertTextEquals("v${BuildConfig.VERSION_NAME}")
                     .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { action -> assertTrue(action(layouts)) }
-                assertTrue("Build identifier was clipped on $name", layouts.isNotEmpty() && layouts.none { it.hasVisualOverflow })
+                assertTrue("Build identifier was clipped on $name: " + layouts.map {
+                    "size=${it.size} lines=${it.lineCount} widthOverflow=${it.didOverflowWidth} heightOverflow=${it.didOverflowHeight}"
+                }, layouts.isNotEmpty() && layouts.none { it.hasVisualOverflow })
                 val power = compose.onNodeWithTag("dashboard-power").assertIsDisplayed().fetchSemanticsNode()
                 val nav = requireNotNull(capsuleBounds)
                 // boundsInRoot alone is clipped by the list, masking a truncated bottom ring.

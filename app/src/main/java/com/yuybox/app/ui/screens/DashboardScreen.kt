@@ -329,32 +329,32 @@ private fun connectionTitle(status: ConnectionStatus): String = when(status) {
 }
 
 @Composable
-@OptIn(ExperimentalLayoutApi::class)
 private fun DashboardHeader(viewModel: MainViewModel) {
     val scheme=MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-        GlassCapsule(Modifier.size(50.dp)) {
-            Image(painterResource(com.yuybox.app.R.drawable.ic_launcher_foreground),null,Modifier.fillMaxSize().graphicsLayer { scaleX = 1.48f; scaleY = 1.48f })
-        }
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f)) {
-            Text("YUY-Box", fontSize=22.sp,fontWeight=FontWeight.Bold, style=TextStyle(brush=Brush.linearGradient(listOf(scheme.onSurface,scheme.primary,scheme.tertiary))))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(tr("轻量·高速·稳定", "Light · Fast · Stable"),fontSize=11.sp,color=scheme.onSurfaceVariant)
-                Surface(shape = MaterialTheme.shapes.extraSmall, color = scheme.secondaryContainer) {
-                    Text(
-                        "v" + com.yuybox.app.BuildConfig.VERSION_NAME,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp).testTag("dashboard-version"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = scheme.onSecondaryContainer,
-                    )
-                }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+            GlassCapsule(Modifier.size(50.dp)) {
+                Image(painterResource(com.yuybox.app.R.drawable.ic_launcher_foreground),null,Modifier.fillMaxSize().graphicsLayer { scaleX = 1.48f; scaleY = 1.48f })
             }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("YUY-Box", fontSize=22.sp,fontWeight=FontWeight.Bold, style=TextStyle(brush=Brush.linearGradient(listOf(scheme.onSurface,scheme.primary,scheme.tertiary))))
+                Text(tr("轻量·高速·稳定", "Light · Fast · Stable"),fontSize=11.sp,color=scheme.onSurfaceVariant)
+            }
+            GlassCapsule { IconButton(onClick={viewModel.selectScreen(AppScreen.SETTINGS)}) { Icon(YuyIcons.Settings,tr("设置","Settings")) } }
+            Spacer(Modifier.width(8.dp))
+            val context=LocalContext.current
+            GlassCapsule { IconButton(onClick={context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,context.packageName))}) { Icon(YuyIcons.Notifications,tr("通知设置","Notification settings")) } }
         }
-        GlassCapsule { IconButton(onClick={viewModel.selectScreen(AppScreen.SETTINGS)}) { Icon(YuyIcons.Settings,tr("设置","Settings")) } }
-        Spacer(Modifier.width(8.dp))
-        val context=LocalContext.current
-        GlassCapsule { IconButton(onClick={context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,context.packageName))}) { Icon(YuyIcons.Notifications,tr("通知设置","Notification settings")) } }
+        // Measure the complete identity against the page width, independent of the header actions.
+        Surface(shape = MaterialTheme.shapes.extraSmall, color = scheme.secondaryContainer) {
+            Text(
+                "v" + com.yuybox.app.BuildConfig.VERSION_NAME,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp).testTag("dashboard-version"),
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSecondaryContainer,
+            )
+        }
     }
 }
 
