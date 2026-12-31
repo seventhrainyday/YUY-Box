@@ -4767,6 +4767,7 @@ class YuyVpnService : VpnService(), EngineHost {
         val guard = NodeHealthFailoverGuard()
         val failedProfiles = FailedProfileRegistry()
         val skipBreaker = HealthSkipBreaker()
+        val bindingAlerts = HealthMonitorAlertGate(::monotonicNowMs)
         var lastCurrentId: String? = null
         var lastScopeNote: String = ""
 
@@ -4775,6 +4776,7 @@ class YuyVpnService : VpnService(), EngineHost {
             failedProfiles.clear()
             skipBreaker.reset()
             lastCurrentId = null
+            bindingAlerts.reset()
         }
     }
 
@@ -4821,6 +4823,7 @@ class YuyVpnService : VpnService(), EngineHost {
             if (ServiceState.status.value != ConnectionStatus.STARTING) failoverGuard.reset()
             failedProfiles.clear()
             state.lastCurrentId = null
+            state.bindingAlerts.reset()
             // 未连接时挂起等待，不做周期唤醒。
             ServiceState.status.first { it == ConnectionStatus.STARTED }
             return
@@ -4865,11 +4868,25 @@ class YuyVpnService : VpnService(), EngineHost {
         )
         val session = ServiceState.activeUrlSession()
         val probeTag = current?.let { session?.tagFor(it) }
+        val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
         if (current == null || session == null || probeTag == null) {
+            val gap = checkNotNull(HealthMonitorGap.identify(current != null, session != null, probeTag != null))
             tracker.reset()
             state.lastCurrentId = null
-            delay(intervalMs)
+            if (state.bindingAlerts.shouldNotify(gap, settings.selectedProfileId)) {
+                val notice = gap.notice(isChinese)
+                serviceLog(ServiceState.LEVEL_WARN, "health: monitoring paused (${gap.name.lowercase()}): $notice")
+                postHealthAlertWithRetry(isChinese, notice)
+            }
+            val tripped = state.skipBreaker.onSkipped()
+            delay(if (tripped) intervalMs * NodeHealthPolicy.SKIP_BREAKER_MULTIPLIER else intervalMs)
             return
+        }
+        if (state.bindingAlerts.recovered()) {
+            state.skipBreaker.reset()
+            val notice = HealthMonitorGap.recoveredNotice(isChinese)
+            serviceLog(ServiceState.LEVEL_INFO, "health: $notice")
+            postHealthAlertWithRetry(isChinese, notice)
         }
         if (current.id != state.lastCurrentId) {
             tracker.reset()
@@ -4877,7 +4894,6 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         val engine = ServiceState.engine.value
         // 1.0.16 监控范围明示：范围变化时写一次 INFO 日志（设置页有同样说明）。
-        val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
         val group = current.groupId?.let { gid -> groups.firstOrNull { it.id == gid } }
         val monitorOnly = NodeHealthPolicy.monitorOnly(engine, group, current)
         val scopeNote = NodeHealthPolicy.monitorScopeDescription(isChinese, engine, settings.routeMode, group?.type, monitorOnly)
