@@ -53,13 +53,20 @@ import java.io.File
 object ConfigGenerator {
     fun generate(request: ConfigRequest): ConfigResult = Generator(request).build()
 
+    /** RootConfigCompiler supplies these exact tags and installs their TPROXY listeners. */
+    internal fun generateRoot(request: ConfigRequest, inboundTags: Set<String>): ConfigResult =
+        Generator(request, inboundTags).build()
+
     fun validate(request: ConfigRequest): List<ConfigMessage> = when (val result = generate(request)) {
         is ConfigResult.Failure -> result.errors
         is ConfigResult.Success -> emptyList()
     }
 }
 
-private class Generator(private val request: ConfigRequest) {
+private class Generator(
+    private val request: ConfigRequest,
+    private val rootInboundTags: Set<String> = emptySet(),
+) {
     private val settings: AppSettings = request.settings.resolvedIpv6(request.platform.ipv6Available)
     private val profiles: List<ProxyProfile> = request.profiles
     private val groups: List<ProxyGroup> = request.groups
@@ -325,7 +332,7 @@ private class Generator(private val request: ConfigRequest) {
         if (settings.localMixedEnabled && settings.localSocksPort !in 1..65535) {
             addError("INVALID_PORT_SETTING", "settings.localSocksPort", "本地代理端口必须在 1 到 65535 之间", "在设置里改一个未占用的端口")
         }
-        EngineCapabilities.missingProxyOnlyInboundError(settings)?.let {
+        EngineCapabilities.missingProxyOnlyInboundError(settings)?.takeIf { rootInboundTags.isEmpty() }?.let {
             addError(it.code.removePrefix(EngineCapabilities.ERROR_CODE_PREFIX), it.path, it.message, it.hint)
         }
         // 只有真的会监听本地入站时才要求 lanShare 凭据（与 Mihomo/Xray 的 localMixedEnabled 门控一致）：
@@ -1652,6 +1659,7 @@ private class Generator(private val request: ConfigRequest) {
             )
         ) {
             for (value in values) {
+                if (rule.type == RuleType.INBOUND && value in rootInboundTags) continue
                 val message = RuleValues.formatError(rule.type, value) ?: continue
                 addError("ERROR_INVALID_RULE", "$path.value", message, "检查规则值格式")
                 return null

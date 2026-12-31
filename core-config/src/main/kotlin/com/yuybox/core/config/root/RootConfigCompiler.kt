@@ -32,12 +32,12 @@ object RootConfigCompiler {
                 else -> rule
             }
         }
-        val generated = ConfigGenerator.generate(request.copy(
+        val generated = ConfigGenerator.generateRoot(request.copy(
             settings = request.settings.copy(serviceMode = ServiceMode.PROXY_ONLY),
             rules = transformed,
             platform = request.platform.copy(isAndroid = false, tunAvailable = false, routeProbe = null),
             packageUidMap = emptyMap(),
-        ))
+        ), plan.tags.toSet())
         if (generated !is ConfigResult.Success) return generated
         val original = AppJson.parseToJsonElement(generated.json).jsonObject
         val root = original.toMutableMap()
