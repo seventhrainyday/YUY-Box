@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/fakeip"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/sniffer"
 	"github.com/metacubex/mihomo/config"
 	M "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/tunnel"
 	quic "github.com/metacubex/quic-go"
@@ -245,9 +247,9 @@ func TestAppRouteQUICDomain(t *testing.T) {
 		resolver.DefaultHosts, resolver.DirectHostResolver = oldHosts, oldDirect
 	}()
 	for index, tc := range []struct {
-		name, tag, group, proxy string
-		disabled, other, domain bool
-		reject                  bool
+		name, tag, group, proxy, synthetic string
+		disabled, other, domain            bool
+		reject                             bool
 	}{
 		{name: "SOCKS", tag: "p_selected", domain: true},
 		{name: "VLESS XUDP", tag: "p_xudp", domain: true},
@@ -261,6 +263,8 @@ func TestAppRouteQUICDomain(t *testing.T) {
 		{name: "VLESS packetaddr", tag: "p_packet", reject: true, proxy: "type: vless, uuid: test, packet-encoding: packetaddr"},
 		{name: "URL test to proxy", group: "g_url", tag: "p_selected", domain: true},
 		{name: "fallback to direct", group: "g_fail", tag: "DIRECT"},
+		{name: "no FakeIP mapping", tag: "DIRECT", synthetic: "198.18.1.23"},
+		{name: "foreign FakeIP pool", tag: "DIRECT", synthetic: "2001:2::4"},
 		{name: "disabled", tag: "p_selected", disabled: true},
 		{name: "other UID", tag: "p_selected", other: true},
 		{name: "fallback compatible", group: "g_fail", tag: "COMPATIBLE"},
@@ -269,6 +273,17 @@ func TestAppRouteQUICDomain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			direct, relay := udpSink(t), udpSink(t)
 			dst := direct.LocalAddr().(*net.UDPAddr).AddrPort()
+			directAddr := dst.Addr()
+			if tc.synthetic != "" {
+				oldMapper := resolver.DefaultHostMapper
+				defer func() { resolver.DefaultHostMapper = oldMapper }()
+				pool, err := fakeip.New(fakeip.Options{IPNet: netip.MustParsePrefix("198.18.0.0/15"), Size: 8})
+				if err != nil {
+					t.Fatal(err)
+				}
+				resolver.DefaultHostMapper = dns.NewEnhancer(dns.EnhancerConfig{EnhancedMode: M.DNSFakeIP, FakeIPPool: pool})
+				dst = netip.AddrPortFrom(netip.MustParseAddr(tc.synthetic), dst.Port())
+			}
 			ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
 				t.Fatal(err)
@@ -287,13 +302,13 @@ func TestAppRouteQUICDomain(t *testing.T) {
 				}
 				extra = fmt.Sprintf("  - {name: %s, server: 127.0.0.1, port: %d, udp: true, %s}\n", tc.tag, serverPort, tc.proxy)
 			}
-			raw := fmt.Sprintf("mode: rule\nfind-process-mode: always\nhosts: {cdn.example.com: %s}\n"+
+			raw := fmt.Sprintf("mode: rule\nipv6: true\nfind-process-mode: always\nhosts: {cdn.example.com: %s}\n"+
 				"sniffer: {enable: %t, override-destination: true, sniff: {QUIC: {ports: [%d]}}}\n"+
 				"proxies:\n  - {name: p_selected, type: socks5, server: 127.0.0.1, port: %d, udp: true}\n"+
 				"  - {name: p_xudp, type: vless, server: 127.0.0.1, port: %d, uuid: test, udp: true}\n%s"+
 				"proxy-groups:\n  - {name: g_url, type: url-test, proxies: [DIRECT, p_selected, COMPATIBLE]}\n"+
 				"  - {name: g_fail, type: fallback, proxies: [p_selected, DIRECT, COMPATIBLE]}\n"+
-				"rules:\n  - UID,10123,%s\n  - MATCH,p_selected\n", dst.Addr(), !tc.disabled, dst.Port(), port, port, extra, outbound)
+				"rules:\n  - UID,10123,%s\n  - MATCH,p_selected\n", directAddr, !tc.disabled, dst.Port(), port, port, extra, outbound)
 			cfg, err := config.Parse([]byte(raw))
 			if err != nil {
 				t.Fatal(err)
@@ -392,11 +407,15 @@ func TestAppRouteQUICDomain(t *testing.T) {
 			}
 			if tc.tag == "DIRECT" || tc.tag == "COMPATIBLE" || tc.reject {
 				_ = direct.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-				n, _, err := direct.ReadFromUDP(buf)
+				n, peer, err := direct.ReadFromUDP(buf)
 				if tc.tag == "DIRECT" {
 					if err != nil || !bytes.Equal(buf[:n], initial) {
 						t.Fatalf("direct UDP: %v", err)
 					}
+					if _, err := direct.WriteToUDP([]byte("answer"), peer); err != nil {
+						t.Fatal(err)
+					}
+					checkTUNReply(t, reply, dst)
 				} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
 					t.Fatal("rejected route leaked to direct")
 				}

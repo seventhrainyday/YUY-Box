@@ -1,0 +1,123 @@
+diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
+index 7271598..1adc512 100644
+--- a/component/sniffer/dispatcher.go
++++ b/component/sniffer/dispatcher.go
+@@ -141 +141 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+-		forceSniffer := metadata.SniffCacheHit || sd.forceSniff(metadata)
++		forceSniffer := metadata.AndroidFakeIP() || metadata.SniffCacheHit || sd.forceSniff(metadata)
+diff --git a/constant/metadata.go b/constant/metadata.go
+index 9e0afd2..4bfb60d 100644
+--- a/constant/metadata.go
++++ b/constant/metadata.go
+@@ -233,0 +234,19 @@ type Metadata struct {
++// Android clients may retain synthetic destinations across core switches,
++// even if the new resolver has no pool for that address family.
++var androidFakeRanges = [...]netip.Prefix{
++	netip.MustParsePrefix("198.18.0.0/15"),
++	netip.MustParsePrefix("fc00::/18"),
++	netip.MustParsePrefix("2001:2::/48"),
++}
++
++func (m *Metadata) AndroidFakeIP() bool {
++	if m.OwnerSession != 0 && m.Type == TUN {
++		for _, p := range androidFakeRanges {
++			if p.Contains(m.DstIP.Unmap()) {
++				return true
++			}
++		}
++	}
++	return false
++}
++
+diff --git a/dns/client.go b/dns/client.go
+index 6362fe7..0c0b35a 100644
+--- a/dns/client.go
++++ b/dns/client.go
+@@ -4,0 +5 @@ import (
++	"errors"
+@@ -61 +62,17 @@ func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error)
+-		msg, _, err := dClient.ExchangeWithConn(m, dConn)
++		// A lost datagram must not stall every waiter on this address lookup
++		// until the entire dial deadline. Retransmit once on the same configured
++		// connection with the same ID, respecting the original outer deadline.
++		var msg *D.Msg
++		var err error
++		if network == "udp" && len(m.Question) == 1 && m.Opcode == D.OpcodeQuery &&
++			m.Question[0].Qclass == D.ClassINET && (m.Question[0].Qtype == D.TypeA || m.Question[0].Qtype == D.TypeAAAA) {
++			first, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
++			msg, _, err = dClient.ExchangeWithConnContext(first, m, dConn)
++			cancel()
++			var timeout net.Error
++			if errors.As(err, &timeout) && timeout.Timeout() && ctx.Err() == nil {
++				msg, _, err = dClient.ExchangeWithConnContext(ctx, m, dConn)
++			}
++		} else {
++			msg, _, err = dClient.ExchangeWithConnContext(ctx, m, dConn)
++		}
+diff --git a/dns/resolver.go b/dns/resolver.go
+index eb3f356..9eab686 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -89,0 +90,13 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
++	// A short preference window is only valid once we have an address.
++	// NODATA for A must not discard a slower AAAA-only result.
++	if err != nil {
++		select {
++		case ipv6s, open := <-ch:
++			if !open {
++				return nil, resolver.ErrIPNotFound
++			}
++			return ipv6s, nil
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
+@@ -98,4 +111 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
+-	case ipv6s, open := <-ch:
+-		if !open && err != nil {
+-			return nil, resolver.ErrIPNotFound
+-		}
++	case ipv6s := <-ch:
+diff --git a/dns/util.go b/dns/util.go
+index 0a0c6e4..0f1e04a 100644
+--- a/dns/util.go
++++ b/dns/util.go
+@@ -60,0 +61,5 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
++	// Deliver NODATA to the current callers, but don't retain an empty
++	// address family as a stale result across network transitions.
++	if (q.Qtype == D.TypeA || q.Qtype == D.TypeAAAA) && msg.Rcode == D.RcodeSuccess && len(msgToIP(msg)) == 0 {
++		return
++	}
+diff --git a/tunnel/connection.go b/tunnel/connection.go
+index 3a66a76..aeb6e6f 100644
+--- a/tunnel/connection.go
++++ b/tunnel/connection.go
+@@ -83 +83,3 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
+-		_ = preHandleMetadata(metadata) // error was pre-checked
++		if err := preHandleMetadata(metadata); err != nil {
++			return // Never fall back to the original synthetic address.
++		}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index ead251b..5d892c5 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -314,0 +315,3 @@ func preHandleMetadata(metadata *C.Metadata) error {
++	if metadata.AndroidFakeIP() && !resolver.IsFakeIP(metadata.DstIP) {
++		return errors.New("synthetic destination outside active FakeIP pool")
++	}
+@@ -466 +469,3 @@ func handleUDPConn(packet C.PacketAdapter) {
+-	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
++	// Let the configured UDP sniffer recover a name before rejecting an
++	// orphaned FakeIP. No packet may use the original IP for dialing.
++	if err := preHandleMetadata(metadata.Clone()); err != nil && !(metadata.AndroidFakeIP() && sniffingEnable && snifferDispatcher.Enable()) {
+@@ -494 +499,3 @@ func handleUDPConn(packet C.PacketAdapter) {
+-			_ = preHandleMetadata(metadata) // error was pre-checked
++			if err := preHandleMetadata(metadata); err != nil {
++				return nil, nil, err
++			}
+@@ -508 +515 @@ func handleUDPConn(packet C.PacketAdapter) {
+-				originMetadata.Resolved() && !resolver.IsFakeIP(originMetadata.DstIP) {
++				originMetadata.Resolved() && !originMetadata.AndroidFakeIP() && !resolver.IsFakeIP(originMetadata.DstIP) {
+@@ -603 +610 @@ func handleTCPConn(connCtx C.ConnContext) {
+-		if dispatcher.TCPSniff(conn, metadata) {
++		if dispatcher.TCPSniff(conn, metadata) && metadata.Host != "" && !metadata.Resolved() {
