@@ -6,8 +6,6 @@ import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
-import com.yuybox.core.model.RouteRule
-import com.yuybox.core.model.RuleType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -79,7 +77,7 @@ class NodeHealthPolicyTest {
             NodeHealthPolicy.probePrecheck(
                 serviceStarted = false, vpnMode = true, vpnTunActive = true,
                 hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
-                localInboundAvailable = true, probeTag = "tag",
+                privateListenerAvailable = true, probeTag = "tag",
             ),
         )
         assertEquals(
@@ -87,7 +85,7 @@ class NodeHealthPolicyTest {
             NodeHealthPolicy.probePrecheck(
                 serviceStarted = true, vpnMode = true, vpnTunActive = false,
                 hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
-                localInboundAvailable = true, probeTag = "tag",
+                privateListenerAvailable = true, probeTag = "tag",
             ),
         )
         assertEquals(
@@ -95,7 +93,7 @@ class NodeHealthPolicyTest {
             NodeHealthPolicy.probePrecheck(
                 serviceStarted = true, vpnMode = true, vpnTunActive = true,
                 hasUnderlyingNetwork = false, engine = KernelEngine.SING_BOX,
-                localInboundAvailable = true, probeTag = "tag",
+                privateListenerAvailable = true, probeTag = "tag",
             ),
         )
         assertEquals(
@@ -103,7 +101,7 @@ class NodeHealthPolicyTest {
             NodeHealthPolicy.probePrecheck(
                 serviceStarted = true, vpnMode = true, vpnTunActive = true,
                 hasUnderlyingNetwork = true, engine = KernelEngine.XRAY,
-                localInboundAvailable = false, probeTag = "tag",
+                privateListenerAvailable = false, probeTag = "tag",
             ),
         )
         assertEquals(
@@ -111,7 +109,7 @@ class NodeHealthPolicyTest {
             NodeHealthPolicy.probePrecheck(
                 serviceStarted = true, vpnMode = true, vpnTunActive = true,
                 hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
-                localInboundAvailable = true, probeTag = null,
+                privateListenerAvailable = true, probeTag = null,
             ),
         )
         assertEquals(
@@ -119,7 +117,7 @@ class NodeHealthPolicyTest {
             NodeHealthPolicy.probePrecheck(
                 serviceStarted = true, vpnMode = true, vpnTunActive = true,
                 hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
-                localInboundAvailable = true, probeTag = " ",
+                privateListenerAvailable = true, probeTag = " ",
             ),
         )
         // 环境正常：允许探活（返回 null，由 URL 探活结果决定是否计次）。
@@ -127,7 +125,7 @@ class NodeHealthPolicyTest {
             NodeHealthPolicy.probePrecheck(
                 serviceStarted = true, vpnMode = true, vpnTunActive = true,
                 hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
-                localInboundAvailable = true, probeTag = "tag",
+                privateListenerAvailable = true, probeTag = "tag",
             ),
         )
         // PROXY_ONLY（非 VPN）不需要 TUN；非 Xray 不依赖本地入站。
@@ -135,7 +133,7 @@ class NodeHealthPolicyTest {
             NodeHealthPolicy.probePrecheck(
                 serviceStarted = true, vpnMode = false, vpnTunActive = false,
                 hasUnderlyingNetwork = true, engine = KernelEngine.MIHOMO,
-                localInboundAvailable = false, probeTag = "tag",
+                privateListenerAvailable = false, probeTag = "tag",
             ),
         )
         assertTrue(HealthProbeAttribution.NODE_FAILURE.countsAsNodeFailure)
@@ -476,7 +474,7 @@ class NodeHealthPolicyTest {
         val attribution = NodeHealthPolicy.probePrecheck(
             serviceStarted = true, vpnMode = true, vpnTunActive = true,
             hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
-            localInboundAvailable = true, probeTag = "tag",
+            privateListenerAvailable = true, probeTag = "tag",
             underlyingNetworkValidated = false,
         )
         assertEquals(HealthProbeAttribution.UNDERLYING_NETWORK_NOT_VALIDATED, attribution)
@@ -485,7 +483,7 @@ class NodeHealthPolicyTest {
             NodeHealthPolicy.probePrecheck(
                 serviceStarted = true, vpnMode = true, vpnTunActive = true,
                 hasUnderlyingNetwork = true, engine = KernelEngine.SING_BOX,
-                localInboundAvailable = true, probeTag = "tag",
+                privateListenerAvailable = true, probeTag = "tag",
                 underlyingNetworkValidated = true,
             ) == null,
         )
@@ -669,24 +667,18 @@ class NodeHealthPolicyTest {
     }
 
     @Test
-    fun xrayProbeRouteRiskDetectsDirectRuleForTestUrl() {
-        val directRule = RouteRule(
-            id = "r1", type = RuleType.DOMAIN_SUFFIX, value = "gstatic.com",
-            outbound = com.yuybox.core.model.OutboundRefs.DIRECT,
+    fun xrayMonitorsTheFixedSelectorMemberAndAllowsItsPrivateProbe() {
+        val chosen = profile("a", groupId = "g")
+        val actual = profile("b", groupId = "g")
+        val current = NodeHealthPolicy.currentProfile(
+            chosen.id, listOf(chosen, actual), listOf(group("g", GroupType.SELECTOR)),
+            groupTags = mapOf("g" to "p_b"), groupStates = emptyMap(), tagProfiles = mapOf("p_b" to actual.id),
         )
-        assertTrue(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, false, listOf(directRule), "www.gstatic.com"))
-        // 代理规则不影响：探活走节点。
-        val proxyRule = directRule.copy(outbound = com.yuybox.core.model.OutboundRefs.PROXY)
-        assertFalse(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, false, listOf(proxyRule), "www.gstatic.com"))
-        // 非 RULE 模式不走规则匹配。
-        assertFalse(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.GLOBAL, false, listOf(directRule), "www.gstatic.com"))
-        // 禁用的规则不算。
-        assertFalse(
-            NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, false, listOf(directRule.copy(enabled = false)), "www.gstatic.com"),
-        )
-        // bypassCn：.cn 域名在 RULE 模式下按直连处理，Xray 探活应跳过。
-        assertTrue(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, true, emptyList(), "example.cn"))
-        assertFalse(NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, true, emptyList(), "www.gstatic.com"))
+        assertEquals(actual, current)
+        assertNull(NodeHealthPolicy.probePrecheck(
+            serviceStarted = true, vpnMode = true, vpnTunActive = true, hasUnderlyingNetwork = true,
+            engine = KernelEngine.XRAY, privateListenerAvailable = true, probeTag = "p_b",
+        ))
     }
 
     @Test
@@ -701,7 +693,9 @@ class NodeHealthPolicyTest {
         assertTrue(zh.contains("detour"))
         assertTrue(zh.contains("URL_TEST/CHAIN"))
         assertTrue(zh.contains("Xray"))
-        assertTrue(zh.contains("路由规则"))
+        assertTrue(zh.contains("不经用户路由规则"))
+        assertTrue(zh.contains("独立认证通道"))
+        assertFalse(zh.contains("mixed"))
         val en = NodeHealthPolicy.monitorScopeDescription(
             isChinese = false,
             engine = KernelEngine.SING_BOX,

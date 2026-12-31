@@ -8,7 +8,6 @@ import com.yuybox.core.model.AppSettings
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
-import com.yuybox.core.config.RouteProbeListener
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -161,9 +160,7 @@ object ServiceState {
         // Downloads and manual URL tests use mixed. Diagnostics and Xray node health
         // have a private endpoint even in a VPN with no local proxy enabled.
         val proxy = GeoDataUpdatePolicy.proxy(settings)
-        val routeProbe = meta.routeProbe?.takeIf {
-            network != null && RouteProbeListener.needed(settings.routeMode, engine) && it.port != settings.localSocksPort
-        }
+        val routeProbe = meta.privateProbe(settings)
     }
     @Volatile internal var committedRouting: RoutingSession? = null
     internal val urlSession = MutableStateFlow<UrlTestSession?>(null)

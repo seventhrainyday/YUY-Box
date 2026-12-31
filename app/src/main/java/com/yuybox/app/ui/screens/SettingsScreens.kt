@@ -69,6 +69,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.engine.EngineRegistry
+import com.yuybox.app.engine.xray.XrayHealthProbe
 import com.yuybox.app.system.GeoDataState
 import com.yuybox.app.ui.components.BannerTone
 import com.yuybox.app.ui.components.CodeText
@@ -557,16 +558,22 @@ private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: Settings
                     subtitle = tr(
                         "默认开启。单节点模式下周期 URL 探活；连续 3 次失败自动切换到同订阅/分组内延迟最低且已启用的可用节点，并通知原因与新节点。" +
                             "监控范围：仅单节点（未分组/文件夹节点、SELECTOR 组当前选中节点）；URL_TEST/CHAIN 组与 detour 链不接管；" +
-                            "RULE 模式下 sing-box/Mihomo 按节点 tag 直接测速，Xray 经本地 mixed 应用层探活会走路由规则（测速 URL 被判直连/阻断时跳过本轮、不计失败）。" +
+                            "sing-box 和 Mihomo 按节点标签探活，Xray 经独立认证通道向当前节点发送 HTTPS 请求。探活不需要开启本地入站，也不受用户路由规则影响。" +
                             "切换后已建立的存量长连接不会自动断开，仍走旧节点直到重连；息屏时探活间隔拉长。",
                         "On by default. Periodic URL probes in single-node mode; after 3 consecutive failures, switches to the lowest-latency enabled usable node in the same group/subscription and notifies the reason and new node. " +
                             "Scope: single node only (ungrouped/folder node, SELECTOR group's current node); URL_TEST/CHAIN groups and detour chains are not taken over; " +
-                            "in RULE mode sing-box/Mihomo URL-test the node tag directly while Xray's app-layer probe through the local mixed inbound follows routing rules (skipped when the test URL is routed direct/blocked). " +
+                            "sing-box and Mihomo probe the node by tag. Xray sends HTTPS requests through the selected node using a private authenticated listener. Probes work with the local proxy off and bypass user routing rules. " +
                             "Existing long-lived connections are not closed and keep using the old node until they reconnect; probe interval is longer with the screen off.",
                     ),
                     checked = ui.settings.nodeHealthCheckEnabled,
                     onCheckedChange = { checked -> viewModel.updateSettings { s -> s.copy(nodeHealthCheckEnabled = checked) } },
                 )
+                if (ui.settings.nodeHealthCheckEnabled && XrayHealthProbe.target(ui.settings.testUrl) == null) {
+                    InfoBanner(tr(
+                        "当前测速地址无法用于 Xray 节点健康检查，请使用 443 端口且不含账号密码的 HTTPS 地址。",
+                        "Xray health checks are unavailable for this test URL. Use HTTPS on port 443 without credentials.",
+                    ), tone = BannerTone.WARN)
+                }
                 Spacer(Modifier.height(4.dp))
                 LabeledField(
                     healthIntervalText,

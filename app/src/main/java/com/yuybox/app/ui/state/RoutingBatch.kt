@@ -2,6 +2,7 @@ package com.yuybox.app.ui.state
 
 import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.data.RepoSnapshot
+import com.yuybox.app.engine.xray.XrayHealthProbe
 import com.yuybox.app.service.AppRouteHost
 import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.NodeHealthPolicy
@@ -23,7 +24,6 @@ import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleSets
 import com.yuybox.core.model.RuleType
-import java.net.URI
 
 internal data class RoutingAssets(
     val geoTags: Set<String>,
@@ -98,12 +98,8 @@ internal class RoutingBatch private constructor(
             if (NodeHealthPolicy.engineCompatibleCandidates(peers, settings, engine).isEmpty()) {
                 return "同订阅或分组中没有可用的同内核备用节点"
             }
-            if (engine == KernelEngine.XRAY) {
-                if (!settings.localMixedEnabled) return "Xray 健康检查需要先在设置中开启回环混合入站"
-                val host = runCatching { URI(settings.testUrl).host }.getOrNull()
-                if (host.isNullOrBlank() || NodeHealthPolicy.xrayProbeRouteRisk(RouteMode.RULE, settings.bypassCn, after, host)) {
-                    return "Xray 健康检查地址无效或被规则分配到其他出站，请检查测速设置"
-                }
+            if (engine == KernelEngine.XRAY && XrayHealthProbe.target(settings.testUrl) == null) {
+                return "Xray 节点健康检查需要 HTTPS 测速地址（443 端口，无账号密码）"
             }
         }
         return null

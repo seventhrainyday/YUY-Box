@@ -4,12 +4,9 @@ import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
-import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 import com.yuybox.core.model.RouteMode
-import com.yuybox.core.model.RouteRule
-import com.yuybox.core.model.RuleType
 
 /**
  * 一次 URL 探活的结果：
@@ -33,7 +30,7 @@ enum class HealthProbeAttribution {
     /** 没有可用的非 VPN 底层网络（无网络 / 底层无网络）。 */
     NO_UNDERLYING_NETWORK,
 
-    /** 本地 mixed 入站不可用（Xray 应用层 URL 探活依赖，或端口/开关不可用）。 */
+    /** 独立探活通道未就绪或认证失败。 */
     LOCAL_INBOUND_UNAVAILABLE,
 
     /** 节点尚未参与当前配置 / 没有探活 tag，被跳过。 */
@@ -41,9 +38,6 @@ enum class HealthProbeAttribution {
 
     /** 1.0.16 底层网络存在但系统尚未 VALIDATED（有链路但可能无互联网出口）。 */
     UNDERLYING_NETWORK_NOT_VALIDATED,
-
-    /** 1.0.16 Xray 应用层探活会命中路由规则且测速 URL 被判直连/阻断，测不到节点真实状态。 */
-    XRAY_ROUTE_BYPASSED,
 
     /** 1.0.16 内核本地 API（如 Mihomo Clash API）异常：不是节点自身 URL 探活失败。 */
     ENGINE_API_ERROR,
@@ -62,7 +56,7 @@ enum class HealthProbeErrorCode {
     /** 内核本地 API（如 Mihomo Clash API）异常：不是节点自身 URL 探活失败。 */
     ENGINE_API_ERROR,
 
-    /** 本地混合入站不可用/未开启（Xray 应用层 URL 探活依赖）。 */
+    /** 独立探活通道未就绪或认证失败。 */
     LOCAL_INBOUND_UNAVAILABLE,
 
     /** 内核未运行/未连接/未 STARTED。 */
@@ -198,7 +192,7 @@ object NodeHealthPolicy {
      * 1.0.15 #6 探活前置检查（纯函数）：返回 null 表示环境正常可以探活；
      * 非 null 为跳过归因，调用方不得把本次探活计入节点失败。
      * 覆盖：VPN 未连接/服务未 STARTED、无网络或底层非 VPN 网络不可用、
-     * Xray 应用层探活所需的本地 mixed 入站不可用、节点无探活 tag（被跳过）。
+     * Xray 独立探活通道不可用、节点无探活 tag（被跳过）。
      */
     fun probePrecheck(
         serviceStarted: Boolean,
@@ -206,7 +200,7 @@ object NodeHealthPolicy {
         vpnTunActive: Boolean,
         hasUnderlyingNetwork: Boolean,
         engine: KernelEngine,
-        localInboundAvailable: Boolean,
+        privateListenerAvailable: Boolean,
         probeTag: String?,
         underlyingNetworkValidated: Boolean = true,
     ): HealthProbeAttribution? = when {
@@ -215,14 +209,14 @@ object NodeHealthPolicy {
         // 1.0.16 底层网络存在但系统未 VALIDATED：连得上 Wi-Fi 但没有互联网出口，
         // 不能因此把节点记为失败（探活归因应为环境跳过，等待系统完成连通性校验）。
         !underlyingNetworkValidated -> HealthProbeAttribution.UNDERLYING_NETWORK_NOT_VALIDATED
-        engine == KernelEngine.XRAY && !localInboundAvailable ->
+        engine == KernelEngine.XRAY && !privateListenerAvailable ->
             HealthProbeAttribution.LOCAL_INBOUND_UNAVAILABLE
         probeTag.isNullOrBlank() -> HealthProbeAttribution.NOT_PROBEABLE
         else -> null
     }
 
     /**
-     * URL 探活触发错误的归因：内核未运行/未连接、本地混合入站未开启等环境原因返回跳过归因，
+     * URL 探活触发错误的归因：内核未运行/未连接、独立探活通道不可用等环境原因返回跳过归因，
      * 返回 null 才表示是节点自身的 URL 探活失败（应计入失败次数）。
      */
     fun skippedAttributionForTriggerError(error: String?): HealthProbeAttribution? {
@@ -299,48 +293,6 @@ object NodeHealthPolicy {
     ): Boolean = latestTokenForTag == requestToken && delayTimeSeconds >= requestStartedAtSeconds
 
     /**
-     * 1.0.16 Xray 探活不经路由规则测直连：Xray 只能经本地 mixed 入站做应用层 HEAD，
-     * 会命中当前路由规则。若当前 RULE 模式下已启用规则把测速 URL 判为直连/阻断，
-     * 测到的不是节点健康 → 返回 true，调用方应跳过本轮探活（不算节点失败）。
-     */
-    fun xrayProbeRouteRisk(
-        routeMode: RouteMode,
-        bypassCn: Boolean,
-        rules: List<RouteRule>,
-        testUrlHost: String,
-    ): Boolean {
-        val host = testUrlHost.trim().lowercase().trimEnd('.')
-        if (routeMode != RouteMode.RULE || host.isEmpty()) return false
-        if (bypassCn && (host == "cn" || host.endsWith(".cn"))) return true
-        val ordered = rules.withIndex()
-            .filter { it.value.enabled }
-            .sortedWith(compareBy({ it.value.sortOrder }, { it.index }))
-        for ((_, rule) in ordered) {
-            if (!ruleDirectsAway(rule)) continue
-            val values = rule.value.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-            val matched = when (rule.type) {
-                RuleType.DOMAIN -> values.any { host == it.lowercase() }
-                RuleType.DOMAIN_SUFFIX -> values.any {
-                    val suffix = it.lowercase().trimStart('.', '*')
-                    host == suffix || host.endsWith(".$suffix")
-                }
-                RuleType.DOMAIN_KEYWORD -> values.any { it.lowercase() in host }
-                RuleType.DOMAIN_REGEX -> values.any { pattern ->
-                    runCatching { Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(host) }.getOrDefault(false)
-                }
-                else -> false
-            }
-            if (matched) return true
-        }
-        return false
-    }
-
-    private fun ruleDirectsAway(rule: RouteRule): Boolean {
-        val outbound = rule.outbound.trim()
-        return outbound == OutboundRefs.DIRECT || outbound == OutboundRefs.BLOCK
-    }
-
-    /**
      * 是否允许健康检查接管。selectedProfileId 可能直接指向 CHAIN 组 id（链式代理按组选中），
      * 或者当前节点属于 URL_TEST/CHAIN 组，这些情况都不接管。
      * 1.0.16：带 detourProfileId 的 detour 链节点同样不接管（监控范围明示在设置页/日志）。
@@ -380,7 +332,9 @@ object NodeHealthPolicy {
         val group = selected.groupId?.let { gid -> groups.firstOrNull { it.id == gid } } ?: return selected
         if (group.type != GroupType.SELECTOR) return selected
         val groupTag = groupTags[group.id] ?: return selected
-        val selectedTag = groupStates[groupTag]?.selectedTag?.takeIf { it.isNotBlank() } ?: return selected
+        // Xray resolves a SELECTOR to a fixed profile tag and has no live group state.
+        val selectedTag = groupStates[groupTag]?.selectedTag?.takeIf { it.isNotBlank() }
+            ?: groupTag.takeIf { it in tagProfiles } ?: return selected
         val currentId = tagProfiles[selectedTag] ?: return selected
         return profiles.firstOrNull { it.id == currentId } ?: selected
     }
@@ -643,7 +597,7 @@ object NodeHealthPolicy {
      * 1.0.16 监控范围说明（设置页/日志明示）：
      * 仅单节点（未分组/文件夹节点、SELECTOR 组当前选中节点）被健康检查接管；
      * URL_TEST/CHAIN 组与 detour 链不接管；RULE 模式下 sing-box/Mihomo 按节点 tag 直接测速
-     * 不受路由规则影响，Xray 经本地 mixed 应用层 HEAD 会命中路由规则（测速 URL 被判直连则跳过）。
+     * 不受路由规则影响，Xray 经独立认证通道将 HTTPS HEAD 发往当前固定出站。
      */
     fun monitorScopeDescription(
         isChinese: Boolean,
@@ -659,13 +613,13 @@ object NodeHealthPolicy {
             null -> if (isChinese) "未分组单节点" else "ungrouped single node"
         }
         return if (isChinese) {
-            "健康检查范围：仅单节点（当前为 $groupLabel）；URL_TEST/CHAIN 组与 detour 链不接管；路由模式=${routeMode.name}。" +
-                "sing-box/Mihomo 按节点 tag 直接 URL 测速，不经路由规则；Xray 只能经本地 mixed 应用层 HEAD，" +
-                "会命中当前路由规则，若测速 URL 被规则判为直连/阻断则跳过探活（不计节点失败）。"
+            "健康检查仅覆盖单节点（当前为 $groupLabel）。URL_TEST/CHAIN 组与 detour 链不接管。路由模式为 ${routeMode.name}。" +
+                if (engine == KernelEngine.XRAY) "Xray 通过独立认证通道向当前节点发送 HTTPS HEAD（443 端口），不经用户路由规则。"
+                else "${engine.wire} 按节点 tag 直接测速，不经用户路由规则。"
         } else {
-            "Health-check scope: single node only ($groupLabel); URL_TEST/CHAIN groups and detour chains are not taken over; routeMode=${routeMode.name}. " +
-                "sing-box/Mihomo URL-test the node tag directly (routing rules bypassed); Xray can only do an app-layer HEAD through the local mixed inbound, " +
-                "which follows routing rules — if the test URL is routed direct/blocked the probe is skipped (not counted as a node failure)."
+            "Health checks cover a single node only ($groupLabel). URL_TEST/CHAIN groups and detour chains are excluded. Mode ${routeMode.name}. " +
+                if (engine == KernelEngine.XRAY) "Xray sends HTTPS HEAD requests on port 443 through the selected node using a private authenticated listener."
+                else "${engine.wire} tests the node tag directly."
         }
     }
 }

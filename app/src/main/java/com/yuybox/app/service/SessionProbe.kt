@@ -21,3 +21,8 @@ internal fun sessionProbe(
     val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }
     return RouteProbeListener(port, secret.joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') })
 }
+
+/** Use the committed credentials only when they belong to a private listener on this session. */
+internal fun ActiveMeta.privateProbe(settings: AppSettings): RouteProbeListener? = routeProbe?.takeIf {
+    network != null && RouteProbeListener.needed(settings.routeMode, engine) && it.port != settings.localSocksPort
+}

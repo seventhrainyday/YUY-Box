@@ -189,7 +189,9 @@ class XrayEngine internal constructor(
         eventChannel.trySend(event)
     }
 
-    private fun ownerCallback(host: EngineHost) = XrayOwnerCallback(host) { level, message ->
+    private fun ownerCallback(host: EngineHost) = XrayOwnerCallback(host, ::emitLog)
+
+    private fun emitLog(level: EngineLogLevel, message: String) {
         val log = EngineLog(level, LogRedactor.redact(message), logSeq.incrementAndGet(), clock())
         emit(EngineEvent.Logs(listOf(log)))
     }

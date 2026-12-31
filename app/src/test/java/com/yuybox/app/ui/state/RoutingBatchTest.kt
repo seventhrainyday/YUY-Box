@@ -44,7 +44,12 @@ class RoutingBatchTest {
         assertNotNull(problem(ui.copy(profiles = listOf(primary, peer.copy(enabled = false)))))
         assertNotNull(problem(ui.copy(groups = listOf(auto), profiles = listOf(primary.copy(groupId = auto.id), peer))))
         val xray = ui.settings.copy(defaultEngine = KernelEngine.XRAY)
-        assertNotNull(problem(ui.copy(settings = xray)))
+        assertNull(problem(ui.copy(settings = xray.copy(localMixedEnabled = false))))
+        val blocked = RouteRule("blocked", RuleType.DOMAIN, "www.gstatic.com", outbound = OutboundRefs.BLOCK)
+        assertNull(problem(ui.copy(settings = xray, rules = listOf(blocked))))
+        for (bad in listOf("http://example.org/", "https://example.org:8443/", "https://name@example.org/")) {
+            assertNotNull(problem(ui.copy(settings = xray.copy(testUrl = bad))))
+        }
         assertNull(problem(ui.copy(settings = xray.copy(localMixedEnabled = true))))
     }
 

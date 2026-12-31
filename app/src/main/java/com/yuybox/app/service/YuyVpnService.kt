@@ -2718,6 +2718,7 @@ class YuyVpnService : VpnService(), EngineHost {
             chainHopTags = meta.chainHopTags,
             chainHopProfiles = meta.chainHopProfiles,
             groupTags = meta.groupTags,
+            routeProbe = meta.privateProbe(settings),
         )
 
     /**
@@ -4874,7 +4875,8 @@ class YuyVpnService : VpnService(), EngineHost {
             tagProfiles = ServiceState.tagProfiles.value,
         )
         val session = ServiceState.activeUrlSession()
-        if (current == null || session == null || session.tagFor(current) == null) {
+        val probeTag = current?.let { session?.tagFor(it) }
+        if (current == null || session == null || probeTag == null) {
             tracker.reset()
             state.lastCurrentId = null
             delay(intervalMs)
@@ -4893,16 +4895,6 @@ class YuyVpnService : VpnService(), EngineHost {
             state.lastScopeNote = scopeNote
             serviceLog(ServiceState.LEVEL_INFO, "health: $scopeNote")
         }
-        val probeTag = if (engine == KernelEngine.XRAY) {
-            // Xray 只能测当前链路（应用层 HEAD），必须传实际 finalTag。
-            currentMeta.finalTag.takeIf { it.isNotBlank() && it != "direct" }
-        } else {
-            ServiceState.profileTags.value[current.id]
-        }
-        // 1.0.15 #6 探活失败归因：无网络/底层无网络/本地入站不可用/VPN 未连接/被跳过等
-        // 均不算节点死，不进入失败计数；只有环境正常且 URL 探活真失败/超时才计次。
-        // 1.0.16：底层网络还必须由系统 VALIDATED（有网但无互联网出口时不能把节点记为失败）。
-        val localInboundAvailable = settings.localMixedEnabled && settings.localSocksPort in 1..65535
         val underlying = runCatching { pickUnderlyingNetwork() }.getOrNull()
         val hasUnderlyingNetwork = underlying != null
         val underlyingValidated = underlying != null && runCatching {
@@ -4915,7 +4907,7 @@ class YuyVpnService : VpnService(), EngineHost {
             vpnTunActive = tunPfd != null,
             hasUnderlyingNetwork = hasUnderlyingNetwork,
             engine = engine,
-            localInboundAvailable = localInboundAvailable,
+            privateListenerAvailable = ServiceState.activeRouting()?.routeProbe != null,
             probeTag = probeTag,
             underlyingNetworkValidated = underlyingValidated,
         )
@@ -4929,24 +4921,7 @@ class YuyVpnService : VpnService(), EngineHost {
             delay(if (tripped) intervalMs * NodeHealthPolicy.SKIP_BREAKER_MULTIPLIER else intervalMs)
             return
         }
-        // 1.0.16 Xray 探活不经路由规则测直连：测速 URL 若被当前 RULE 规则判直连/阻断则跳过（不算失败）。
-        if (engine == KernelEngine.XRAY && NodeHealthPolicy.xrayProbeRouteRisk(
-                routeMode = settings.routeMode,
-                bypassCn = settings.bypassCn,
-                rules = runCatching { app.repository.snapshotRules() }.getOrElse { emptyList() },
-                testUrlHost = testUrlHost(settings.testUrl),
-            )
-        ) {
-            serviceLog(
-                ServiceState.LEVEL_INFO,
-                "health: probe skipped (${HealthProbeAttribution.XRAY_ROUTE_BYPASSED.name.lowercase()}) node='${current.name}': " +
-                    "Xray 应用层探活会命中路由规则并被判直连/阻断，测不到节点真实状态，本轮不计失败",
-            )
-            val tripped = state.skipBreaker.onSkipped()
-            delay(if (tripped) intervalMs * NodeHealthPolicy.SKIP_BREAKER_MULTIPLIER else intervalMs)
-            return
-        }
-        val probe = probeNodeHealth(settings, probeTag.orEmpty())
+        val probe = probeNodeHealth(settings, probeTag)
         if (probe.outcome != HealthProbeOutcome.SKIPPED) state.skipBreaker.onProbed()
         if (ServiceState.activeUrlSession() !== session || currentEngine == null || app.repository.tcpTarget(current) == null) {
             // 探测期间连接已停止/重载：本轮结果作废，不累计失败。
@@ -5018,6 +4993,9 @@ class YuyVpnService : VpnService(), EngineHost {
             url = settings.testUrl,
             timeoutMs = settings.testTimeoutMs,
         )
+        if (EngineCommands.latestUrlTestRequest(probeTag) != requestToken) {
+            return HealthProbeResult(HealthProbeOutcome.SKIPPED, HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED)
+        }
         if (triggerError != null) {
             val skipAttribution = NodeHealthPolicy.skippedAttributionForTriggerError(triggerError)
             val code = HealthProbeErrorCode.parse(triggerError) ?: HealthProbeErrorCode.UNKNOWN
@@ -5077,32 +5055,9 @@ class YuyVpnService : VpnService(), EngineHost {
     ): HealthProbeOutcome {
         val session = ServiceState.activeUrlSession() ?: return HealthProbeOutcome.SKIPPED
         val candidateTag = session.tagFor(candidate) ?: return HealthProbeOutcome.SKIPPED
-        val engine = session.engine
-        val tag = if (engine == KernelEngine.XRAY) {
-            currentMeta.finalTag.takeIf { it.isNotBlank() && it != "direct" }
-        } else {
-            candidateTag
-        }
-        if (tag.isNullOrBlank()) return HealthProbeOutcome.SKIPPED
-        if (engine == KernelEngine.XRAY && NodeHealthPolicy.xrayProbeRouteRisk(
-                routeMode = settings.routeMode,
-                bypassCn = settings.bypassCn,
-                rules = runCatching { app.repository.snapshotRules() }.getOrElse { emptyList() },
-                testUrlHost = testUrlHost(settings.testUrl),
-            )
-        ) {
-            return HealthProbeOutcome.SKIPPED
-        }
-        val result = probeNodeHealth(settings, tag).outcome
+        val result = probeNodeHealth(settings, candidateTag).outcome
         return if (ServiceState.activeUrlSession() === session && app.repository.tcpTarget(candidate) != null) result
         else HealthProbeOutcome.SKIPPED
-    }
-
-    /** 从设置里的测速 URL 取 host（供 Xray 探活路由风险判定；解析失败回退字符串切分）。 */
-    private fun testUrlHost(url: String): String = runCatching {
-        java.net.URI(url.trim()).host.orEmpty()
-    }.getOrElse {
-        url.trim().substringAfter("://").substringBefore('/').substringBefore(':')
     }
 
     /**
@@ -5429,7 +5384,7 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         val group = candidate.groupId?.let { gid -> groups.firstOrNull { it.id == gid } }
         val selector = group?.takeIf { it.type == GroupType.SELECTOR }
-        if (selector != null) {
+        if (selector != null && activeEngine != KernelEngine.XRAY) {
             val groupTag = ServiceState.groupTags.value[selector.id]
             val candidateTag = ServiceState.activeUrlSession()?.tagFor(candidate)
             if (groupTag != null && candidateTag != null) {
@@ -5454,7 +5409,11 @@ class YuyVpnService : VpnService(), EngineHost {
     /** 1.0.16 按候选节点在锁外预构建配置（不改写用户设置：selectedProfileIdOverride）。 */
     private suspend fun buildCandidateConfig(app: YuyBoxApp, candidate: ProxyProfile): CandidateBuild =
         when (val outcome = ConnectionManager.build(app, selectedProfileIdOverride = candidate.id)) {
-            is ConnectionManager.BuildOutcome.Success -> CandidateBuild.Ready(outcome)
+            is ConnectionManager.BuildOutcome.Success -> if (outcome.engine == KernelEngine.XRAY &&
+                outcome.finalTag != outcome.profileTags[candidate.id]
+            ) {
+                CandidateBuild.Failed("Xray 组的实际出站与候选节点不一致，请检查组默认成员")
+            } else CandidateBuild.Ready(outcome)
             is ConnectionManager.BuildOutcome.Failure -> CandidateBuild.Failed(
                 outcome.errors.joinToString("；") { it.message }.ifBlank { "配置校验失败" },
             )
