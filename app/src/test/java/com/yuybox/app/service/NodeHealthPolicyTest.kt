@@ -656,17 +656,6 @@ class NodeHealthPolicyTest {
     }
 
     @Test
-    fun healthProbeRequestIdentityRejectsSupersededOrStaleResults() {
-        // 仍是本次请求且记录时间不早于请求发起时间：接受。
-        assertTrue(NodeHealthPolicy.healthProbeResultAccepted(7, 7, 1_700L, 1_700L))
-        assertTrue(NodeHealthPolicy.healthProbeResultAccepted(7, 7, 1_701L, 1_700L))
-        // 被手动测速/候选复测登记了新 token：作废（防冒领）。
-        assertFalse(NodeHealthPolicy.healthProbeResultAccepted(7, 8, 1_701L, 1_700L))
-        // 旧记录（早于请求发起时间）不算本次结果。
-        assertFalse(NodeHealthPolicy.healthProbeResultAccepted(7, 7, 1_699L, 1_700L))
-    }
-
-    @Test
     fun onlyTheEffectivePinnedXraySelectorIsMonitorOnly() {
         val active = profile("b", groupId = "g")
         val pinned = group("g", GroupType.SELECTOR).copy(defaultMemberId = active.id)

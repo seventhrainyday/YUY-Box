@@ -421,7 +421,7 @@ class XrayEngine internal constructor(
     }
 
     /** Health checks must never use mixed-in or follow a user rule into another exit. */
-    override suspend fun urlTestForHealth(targetTag: String, url: String?, timeoutMs: Int?) {
+    override suspend fun urlTestForHealth(targetTag: String, url: String?, timeoutMs: Int?): Int {
         val generationSnapshot = generation
         val active = session
         if (!running || !nativeRunning || active == null) {
@@ -443,6 +443,7 @@ class XrayEngine internal constructor(
         ))
         emitAppDelay(targetTag, delayMs, generationSnapshot)
         emitLog(EngineLogLevel.INFO, "health: Xray 独立通道 HTTPS 探活成功，$delayMs ms")
+        return delayMs
     }
 
     /**

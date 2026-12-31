@@ -9,6 +9,7 @@ import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -65,7 +66,14 @@ internal class FakeHttpServer(
                 if (closed.get()) return
                 continue
             }
-            executor.execute { handle(socket) }
+            try {
+                executor.execute { handle(socket) }
+            } catch (e: RejectedExecutionException) {
+                // A health request may be accepted while the test tears down its controller.
+                socket.close()
+                if (!closed.get()) throw e
+                return
+            }
         }
     }
 

@@ -1,25 +1,29 @@
 package com.yuybox.app.engine.singbox
 
-import com.yuybox.app.logging.EngineTrace
-import com.yuybox.app.logging.NetworkLogClassifier
-
 import android.os.Build
 import android.util.Log
 import com.yuybox.app.engine.Cidr
 import com.yuybox.app.engine.DefaultInterfaceListener
 import com.yuybox.app.engine.Engine
-import com.yuybox.app.engine.EngineGenerationSource
+import com.yuybox.app.engine.EngineDelay
 import com.yuybox.app.engine.EngineEvent
+import com.yuybox.app.engine.EngineGenerationSource
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLog
 import com.yuybox.app.engine.EngineLogLevel
 import com.yuybox.app.engine.EngineSession
+import com.yuybox.app.engine.HealthProbeResponse
 import com.yuybox.app.engine.HostInterface
 import com.yuybox.app.engine.HostInterfaceType
 import com.yuybox.app.engine.HostNetwork
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.TunRequest
+import com.yuybox.app.engine.healthError
+import com.yuybox.app.engine.healthTarget
 import com.yuybox.app.engine.withIpv6Capture
+import com.yuybox.app.logging.EngineTrace
+import com.yuybox.app.logging.NetworkLogClassifier
+import com.yuybox.app.service.HealthProbeErrorCode
 import com.yuybox.app.sub.RuleSetCache
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
@@ -84,6 +88,7 @@ internal interface SingBoxCommandServer {
     fun closeService()
     fun close()
     fun updateWIFIState()
+    fun probeHealth(tag: String, url: String, timeoutMs: Int): HealthProbeResponse
 }
 
 /** 创建 CommandServer 的 seam（生产 = Libbox.newCommandServer，单测 = fake）。 */
@@ -98,6 +103,11 @@ private object LibboxSingBoxBridge : SingBoxBridge {
     ): SingBoxCommandServer {
         val server = Libbox.newCommandServer(handler, platform)
         return object : SingBoxCommandServer {
+            override fun probeHealth(tag: String, url: String, timeoutMs: Int): HealthProbeResponse {
+                val response = server.probeHealth(tag, url, timeoutMs)
+                return HealthProbeResponse(response.status, response.delay)
+            }
+
             override fun start() {
                 server.start()
             }
@@ -466,6 +476,31 @@ class SingBoxEngine internal constructor(
 
     override suspend fun selectOutbound(groupTag: String, outboundTag: String) {
         withContext(Dispatchers.IO) { requireClient().selectOutbound(groupTag, outboundTag) }
+    }
+
+    override suspend fun urlTestForHealth(targetTag: String, url: String?, timeoutMs: Int?): Int {
+        val snapshot = generation
+        val server = commandServer ?: throw healthError(HealthProbeErrorCode.ENGINE_NOT_RUNNING, "sing-box 未连接")
+        val active = session
+        if (active == null || targetTag !in active.profileTags.values) {
+            throw healthError(HealthProbeErrorCode.UNSUPPORTED, "当前配置没有对应的单节点探活目标")
+        }
+        val target = healthTarget(url ?: active.settings.testUrl)
+        val timeout = (timeoutMs ?: active.settings.testTimeoutMs).coerceIn(1000, 30000)
+        val response = withContext(Dispatchers.IO) {
+            try {
+                server.probeHealth(targetTag, target, timeout)
+            } catch (_: Exception) {
+                throw healthError(HealthProbeErrorCode.ENGINE_API_ERROR, "sing-box 探活接口异常")
+            }
+        }
+        if (stopping || commandServer !== server || session !== active || generation != snapshot) {
+            throw healthError(HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED, "探活期间连接发生变化")
+        }
+        val delay = response.checkedDelay()
+        val sample = EngineDelay(targetTag, delayMs = delay, timeSeconds = System.currentTimeMillis() / 1000)
+        emit(EngineEvent.Delays(mapOf(targetTag to sample), snapshot))
+        return delay
     }
 
     override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {

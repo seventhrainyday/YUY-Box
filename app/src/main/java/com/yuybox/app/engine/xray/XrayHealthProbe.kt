@@ -1,6 +1,7 @@
 package com.yuybox.app.engine.xray
 
 import com.yuybox.app.engine.EngineException
+import com.yuybox.app.engine.HealthProbeResponse
 import com.yuybox.app.service.HealthProbeErrorCode
 import com.yuybox.app.sub.LocalProxyEndpoint
 import com.yuybox.app.test.ProbeLoopbackSockets
@@ -44,14 +45,7 @@ internal object XrayHealthProbe {
             // Never propagate the target URL, credentials or proxy challenge text.
             throw EngineException("节点 HTTPS 探活失败或超时")
         }
-        checkTargetStatus(code)
-        return ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
-    }
-
-    /** Only responses inside the TLS tunnel arrive here. A CONNECT 407 is handled before TLS. */
-    internal fun checkTargetStatus(code: Int) {
-        if (code !in 200..399) throw EngineException(HealthProbeErrorCode.encode(
-            HealthProbeErrorCode.TARGET_HTTP_STATUS, "探活目标返回 HTTP $code，无法确认节点健康状态，请检查测速地址",
-        ))
+        val elapsed = ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
+        return HealthProbeResponse(code, elapsed).checkedDelay()
     }
 }

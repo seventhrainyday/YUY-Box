@@ -11,6 +11,7 @@ import com.yuybox.app.engine.HostInterface
 import com.yuybox.app.engine.mihomo.ListenVerifyPath
 import com.yuybox.app.engine.mihomo.ListenVerifyResult
 import com.yuybox.app.engine.HostNetwork
+import com.yuybox.app.engine.HealthProbeResponse
 import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.SocketOwner
 import com.yuybox.app.engine.TunRequest
@@ -170,9 +171,9 @@ class XrayEngineTest {
 
     @Test
     fun httpsTargetRejectionsDoNotCountAsNodeFailuresOrSuccessfulLatency() {
-        for (code in listOf(200, 204, 301, 399)) XrayHealthProbe.checkTargetStatus(code)
+        for (code in listOf(200, 204, 301, 399)) assertEquals(7, HealthProbeResponse(code, 7).checkedDelay())
         for (code in listOf(400, 403, 405, 407, 429, 500, 503, 599)) {
-            val failure = runCatching { XrayHealthProbe.checkTargetStatus(code) }.exceptionOrNull()
+            val failure = runCatching { HealthProbeResponse(code, 7).checkedDelay() }.exceptionOrNull()
             assertTrue(failure is EngineException)
             val message = failure?.message.orEmpty()
             assertTrue("HTTP $code" in message)

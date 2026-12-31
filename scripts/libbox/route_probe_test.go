@@ -15,8 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/daemon"
+	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing/service"
 )
 
 // Exercise the actual service entry point used by libbox. A reachable port alone
@@ -135,5 +138,48 @@ func TestYuyRouteProbeTLS(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound || accepted.Load() != 1 {
 		t.Fatal("authenticated TLS tunnel did not reach the sink exactly once")
+	}
+}
+func TestYuyRouteProbeHealthStatus(t *testing.T) {
+	ctx := include.Context(context.Background())
+	svc := daemon.NewStartedService(daemon.ServiceOptions{Context: ctx, LogMaxLines: 16})
+	defer svc.Close()
+	defer svc.CloseService()
+	const config = `{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"p_fixture"}]}`
+	if err := svc.StartOrReloadService(ctx, config, &daemon.OverrideOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	server := &libbox.CommandServer{StartedService: svc}
+	history := service.PtrFromContext[urltest.HistoryStorage](svc.Instance().Context())
+	for _, code := range []int{204, 301, 403, 407, 429, 500, 503} {
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead {
+				t.Error("expected HEAD")
+			}
+			w.WriteHeader(code)
+		}))
+		old := history.LoadURLTestHistory("p_fixture")
+		result, err := server.ProbeHealth("p_fixture", target.URL, 2000)
+		target.Close()
+		if err != nil || result.Status != int32(code) {
+			t.Fatalf("missing response for %d: %v", code, err)
+		}
+		next := history.LoadURLTestHistory("p_fixture")
+		if code < 400 {
+			if result.Delay <= 0 || next == nil || next == old || next.Delay != uint16(result.Delay) {
+				t.Fatal("lost successful health check")
+			}
+		} else if result.Delay != 0 || next != old {
+			t.Fatalf("target %d changed latency history", code)
+		}
+		if code == 503 {
+			failed, err := server.ProbeHealth("p_fixture", target.URL, 2000)
+			if err != nil || failed.Status != 0 || failed.Delay != 0 || history.LoadURLTestHistory("p_fixture") != nil {
+				t.Fatal("closed endpoint must fail the transport")
+			}
+		}
+	}
+	if _, err := server.ProbeHealth("missing", "", 2000); err == nil {
+		t.Fatal("unknown tag accepted")
 	}
 }

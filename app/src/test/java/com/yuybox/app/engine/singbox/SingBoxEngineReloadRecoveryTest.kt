@@ -3,10 +3,13 @@ package com.yuybox.app.engine.singbox
 import com.yuybox.app.engine.DefaultInterfaceListener
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineSession
+import com.yuybox.app.engine.HealthProbeResponse
 import com.yuybox.app.engine.HostInterface
 import com.yuybox.app.engine.HostNetwork
 import com.yuybox.app.engine.SocketOwner
 import com.yuybox.app.engine.TunRequest
+import com.yuybox.app.service.EngineCommands
+import com.yuybox.app.service.HealthProbeErrorCode
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
@@ -34,6 +37,10 @@ class SingBoxEngineReloadRecoveryTest {
 
         /** 返回 true 时该配置的 startOrReloadService 抛错（模拟新内核/旧内核启动失败）。 */
         var failWhen: (String) -> Boolean = { false }
+
+        var health: (String, String, Int) -> HealthProbeResponse = { _, _, _ -> error("unexpected probe") }
+
+        override fun probeHealth(tag: String, url: String, timeoutMs: Int) = health(tag, url, timeoutMs)
 
         override fun start() {
             ops += "start"
@@ -97,6 +104,42 @@ class SingBoxEngineReloadRecoveryTest {
         tagProfiles = mapOf("p_exit" to "p"),
         finalTag = "p_exit",
     )
+
+    @Test
+    fun healthWaitsForItsOwnResponseAndIgnoresUnrelatedDelayHistory() = runBlocking {
+        val bridge = FakeBridge()
+        val engine = SingBoxEngine(bridge = bridge, localMixedVerify = { _, _ -> })
+        val previous = EngineCommands.engine
+        try {
+            engine.start(session(oldConfig, ServiceMode.VPN), FakeHost())
+            EngineCommands.engine = engine
+            suspend fun probe() = EngineCommands.urlTestForHealth("p_exit", "https://health.example/", 1500)
+            bridge.server.health = { tag, target, timeout ->
+                assertEquals("p_exit", tag)
+                assertEquals("https://health.example/", target)
+                assertEquals(1500, timeout)
+                HealthProbeResponse(204, 17)
+            }
+            repeat(2) { assertNull(probe().second) }
+            bridge.server.health = { _, _, _ -> HealthProbeResponse(503, 0) }
+            assertEquals(HealthProbeErrorCode.TARGET_HTTP_STATUS, HealthProbeErrorCode.parse(probe().second))
+            bridge.server.health = { _, _, _ -> HealthProbeResponse(0, 0) }
+            assertNotNull(probe().second)
+            bridge.server.health = { tag, _, _ ->
+                EngineCommands.beginUrlTestRequest(tag)
+                HealthProbeResponse(200, 17)
+            }
+            assertEquals(HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED, HealthProbeErrorCode.parse(probe().second))
+            bridge.server.health = { _, _, _ ->
+                engine.advanceGeneration()
+                HealthProbeResponse(204, 17)
+            }
+            assertEquals(HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED, HealthProbeErrorCode.parse(probe().second))
+        } finally {
+            EngineCommands.engine = previous
+            engine.stop()
+        }
+    }
 
     @Test
     fun unverifiedSavedRuleSetCannotReachNativeStartOrDisruptAnExistingService() = runBlocking {

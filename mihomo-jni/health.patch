@@ -1,0 +1,52 @@
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index 35eab0e..e9974c2 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -229,0 +230,10 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
++	t, _, err = p.urlTest(ctx, url, expectedStatus, false)
++	return
++}
++
++// Only the host's single-node health probe asks for a target status.
++func (p *Proxy) HealthDelay(ctx context.Context, url string) (uint16, int, error) {
++	return p.urlTest(ctx, url, nil, true)
++}
++
++func (p *Proxy) urlTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16], health bool) (t uint16, targetStatus int, err error) {
+@@ -232,0 +243,4 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
++		// Preserve node history when the target rejects a health request.
++		if health && targetStatus != 0 && (targetStatus < 200 || targetStatus >= 400) {
++			return
++		}
+@@ -322 +336 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+-	if unifiedDelay {
++	if unifiedDelay && !health {
+@@ -338,0 +353,4 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
++	targetStatus = resp.StatusCode
++	if health && (targetStatus < 200 || targetStatus >= 400) {
++		return
++	}
+diff --git a/hub/route/proxies.go b/hub/route/proxies.go
+index e8623b5..bc108e5 100644
+--- a/hub/route/proxies.go
++++ b/hub/route/proxies.go
+@@ -127,0 +128,19 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
++	if query.Get("yuy-health") == "1" {
++		probe, ok := proxy.(interface {
++			HealthDelay(context.Context, string) (uint16, int, error)
++		})
++		if !ok {
++			render.Status(r, http.StatusServiceUnavailable)
++			render.JSON(w, r, newError("health check unavailable"))
++			return
++		}
++		delay, code, err := probe.HealthDelay(ctx, url)
++		if ctx.Err() != nil || err != nil {
++			render.Status(r, http.StatusGatewayTimeout)
++			render.JSON(w, r, ErrRequestTimeout)
++			return
++		}
++		render.JSON(w, r, render.M{"delay": delay, "targetStatus": code})
++		return
++	}
++

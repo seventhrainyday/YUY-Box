@@ -1,5 +1,6 @@
 package com.yuybox.app.engine
 
+import com.yuybox.app.service.HealthProbeErrorCode
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.RouteProbeListener
 import com.yuybox.core.model.AppSettings
@@ -78,8 +79,9 @@ interface Engine {
 
     suspend fun urlTest(targetTag: String, url: String? = null, timeoutMs: Int? = null)
 
-    /** Native tag-specific tests are already independent of user inbounds. */
-    suspend fun urlTestForHealth(targetTag: String, url: String?, timeoutMs: Int?) = urlTest(targetTag, url, timeoutMs)
+    /** A completed single-node check. Positive milliseconds mean success, zero means transport failure. */
+    suspend fun urlTestForHealth(targetTag: String, url: String?, timeoutMs: Int?): Int =
+        throw healthError(HealthProbeErrorCode.UNSUPPORTED, "内核未提供独立探活结果")
 
     suspend fun closeConnection(id: String)
 

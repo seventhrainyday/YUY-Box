@@ -288,18 +288,6 @@ object NodeHealthPolicy {
     }
 
     /**
-     * 1.0.16 探活结果请求身份：延迟事件只有在「仍是该 tag 最新 URL 测速请求（token 一致）」
-     * 且「延迟记录时间不早于本次请求发起时间」时才归本次健康探活，
-     * 防止手动测速/候选复测的结果被健康探活冒领（误判成节点健康或死亡）。
-     */
-    fun healthProbeResultAccepted(
-        requestToken: Long,
-        latestTokenForTag: Long?,
-        delayTimeSeconds: Long,
-        requestStartedAtSeconds: Long,
-    ): Boolean = latestTokenForTag == requestToken && delayTimeSeconds >= requestStartedAtSeconds
-
-    /**
      * 是否允许健康检查接管。selectedProfileId 可能直接指向 CHAIN 组 id（链式代理按组选中），
      * 或者当前节点属于 URL_TEST/CHAIN 组，这些情况都不接管。
      * 1.0.16：带 detourProfileId 的 detour 链节点同样不接管（监控范围明示在设置页/日志）。

@@ -10,6 +10,7 @@ import com.yuybox.app.engine.HostInterface
 import com.yuybox.app.engine.HostNetwork
 import com.yuybox.app.engine.SocketOwner
 import com.yuybox.app.engine.TunRequest
+import com.yuybox.app.service.HealthProbeErrorCode
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
@@ -468,6 +469,38 @@ class MihomoEngineTest {
         }
         assertTrue(bridge.stopCalls.get() >= 1)
         assertTrue(host.closeTunCalls.get() >= 1)
+    }
+
+    @Test
+    fun healthDistinguishesTargetHttpFromControllerStatus() = runBlocking {
+        val bridge = FakeBridge()
+        val engine = MihomoEngine(bridge = bridge)
+        val directory = Files.createTempDirectory("mihomo-health").toFile()
+        try {
+            engine.start(sampleSession(directory.absolutePath), FakeHost())
+            var response = FakeHttpResponse(200, """{"targetStatus":204,"delay":42}""")
+            bridge.api!!.responder = { request ->
+                if ("yuy-health=1" in request.path) response else clashRoute(request)
+            }
+            suspend fun measure() = engine.urlTestForHealth("p_exit", "https://health.example/", 2000)
+            assertEquals(42, measure())
+            for (code in listOf(403, 429, 503, 504)) {
+                response = FakeHttpResponse(200, """{"targetStatus":$code,"delay":0}""")
+                val failure = runCatching { measure() }.exceptionOrNull()
+                assertEquals(HealthProbeErrorCode.TARGET_HTTP_STATUS, HealthProbeErrorCode.parse(failure?.message))
+            }
+            for (bad in listOf(FakeHttpResponse(503, "private detail"), FakeHttpResponse(200, """{"delay":42}"""))) {
+                response = bad
+                val failure = runCatching { measure() }.exceptionOrNull()
+                assertEquals(HealthProbeErrorCode.ENGINE_API_ERROR, HealthProbeErrorCode.parse(failure?.message))
+                assertFalse("private detail" in failure?.message.orEmpty())
+            }
+            response = FakeHttpResponse(504, "")
+            assertEquals(0, measure())
+        } finally {
+            engine.stop()
+            directory.deleteRecursively()
+        }
     }
 
     @Test

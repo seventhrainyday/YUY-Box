@@ -4,6 +4,7 @@ import com.yuybox.app.engine.EngineConnection
 import com.yuybox.app.engine.EngineDelay
 import com.yuybox.app.engine.EngineGroup
 import com.yuybox.app.engine.EngineLogLevel
+import com.yuybox.app.engine.HealthProbeResponse
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -98,8 +99,8 @@ internal class ClashApiClient(
         return conn
     }
 
-    private fun request(method: String, path: String, body: String? = null): String {
-        val conn = open(method, path, body)
+    private fun request(method: String, path: String, body: String? = null, readTimeoutOverride: Int? = null): String {
+        val conn = open(method, path, body, readTimeoutOverride)
         try {
             val code = conn.responseCode
             val stream = if (code in 200..299) runCatching { conn.inputStream }.getOrNull() else conn.errorStream
@@ -184,6 +185,13 @@ internal class ClashApiClient(
         val timeout = timeoutMs.coerceIn(100, 30000)
         val text = request("GET", "/proxies/${encodePathSegment(proxyTag)}/delay?url=${encodeQuery(url)}&timeout=$timeout")
         return ClashApiParser.parseDelay(text)
+    }
+
+    fun healthDelay(proxyTag: String, url: String, timeoutMs: Int): HealthProbeResponse {
+        val timeout = timeoutMs.coerceIn(1000, 30000)
+        val path = "/proxies/${encodePathSegment(proxyTag)}/delay?url=${encodeQuery(url)}&timeout=$timeout&yuy-health=1"
+        // The local API must have time to return the outbound's actual timeout.
+        return ClashApiParser.parseHealthDelay(request("GET", path, readTimeoutOverride = timeout + 2000))
     }
 
     /** GET /group/{tag}/delay?url=..&timeout=.. 返回 成员名→延迟(毫秒)。 */
@@ -373,6 +381,13 @@ internal object ClashApiParser {
     fun parseDelay(text: String): Int {
         val root = parseObject(text) ?: return 0
         return root.intValue("delay")
+    }
+
+    fun parseHealthDelay(text: String): HealthProbeResponse {
+        val root = requireNotNull(parseObject(text))
+        val status = root.intValue("targetStatus")
+        require(status in 100..599)
+        return HealthProbeResponse(status, root.intValue("delay"))
     }
 
     fun parseGroupDelays(text: String): Map<String, Int> {

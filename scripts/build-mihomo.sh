@@ -192,8 +192,9 @@ git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/dial-failure.patch"
 git -C "$SRC" apply --unidiff-zero --whitespace=error "$ROOT/mihomo-jni/route-probe.patch"
 git -C "$SRC" apply --unidiff-zero --whitespace=error "$ROOT/mihomo-jni/app-destination.patch"
 git -C "$SRC" apply --unidiff-zero --whitespace=error "$ROOT/mihomo-jni/fakeip-dns.patch"
+git -C "$SRC" apply --unidiff-zero --whitespace=error "$ROOT/mihomo-jni/health.patch"
 
-[ "$(source_digest)" = 7172258f2e920462505027bf1c157416d3262830ff342b8bdc4798a31ac8d954 ] || die "patched mihomo checksum mismatch"
+[ "$(source_digest)" = b435f280b08aea2f9f926624738a1a6dde99b2b146bb45967a1c1149c53a9dd4 ] || die "patched mihomo checksum mismatch"
 
 # --- 复制 wrapper 到 WORK，并把 mihomo 模块指向校验过的源码 ---
 BUILD_DIR="$WORK/wrapper"

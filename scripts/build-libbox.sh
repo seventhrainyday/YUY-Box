@@ -90,6 +90,7 @@ cd "$SOURCE"
 # 零上下文补丁依赖精确行号。校验归档内的目标文件，再在隔离目录中应用。
 sha256sum --check --strict <<'EOF'
 70f4c3f7ceda5cfdbb20e55266ea8731a9dacc0b86a17031677a032f07a532e2  route/route.go
+18ef5107d34d3ebbca613aa13f62be528f40bff41d5d34265c0b6d06ae61b2d5  common/urltest/urltest.go
 b50989d7dab59ef49f33a75ae549315c7865a54f910bad8d2b18a8d0ca5fa7a5  route/conn.go
 fa8c969a46e342818962b2c5afaa7ade725459fbb7d021fd792666ce4430c539  route/process_cache.go
 fa5ed106caee563f8e2306e4443fe9fa7500737e5f5f384e652679627dd6f6a9  route/router.go
@@ -110,8 +111,10 @@ git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/quic.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/packages.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/route-probe.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/fakeip.patch"
+git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/health.patch"
 cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" route/
 cp "$ROOT/scripts/libbox/fakeip_cache_test.go" dns/transport/fakeip/
+cp "$ROOT/scripts/libbox/health_probe.go" experimental/libbox/
 cp "$ROOT/scripts/libbox/route_probe_test.go" daemon/
 CGO_ENABLED=0 go test -count=1 -v -run '^TestYuy(AppRoute|FakeIP|RouteProbe)' ./route ./dns/transport/fakeip ./daemon
 

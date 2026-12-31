@@ -32,10 +32,21 @@ object EngineCommands {
     /** 该 tag 最近一次 URL 测速请求的 token（null=从未测速）。 */
     fun latestUrlTestRequest(tag: String): Long? = lastUrlTestRequest[tag]
 
-    /** 健康探活专用触发：返回本次请求 token 与触发错误（null=已触发），供调用方核对结果归属。 */
+    /** 健康探活返回本次请求的结果，只有本次取得正延迟时错误才为空。 */
     suspend fun urlTestForHealth(targetTag: String, url: String? = null, timeoutMs: Int? = null): Pair<Long, String?> {
         val token = beginUrlTestRequest(targetTag)
-        return token to dispatchUrlTest(targetTag, url, timeoutMs, health = true)
+        val current = engine ?: return token to HealthProbeErrorCode.encode(HealthProbeErrorCode.ENGINE_NOT_RUNNING, "内核未运行")
+        val generation = current.generation
+        val failure = try {
+            if (current.urlTestForHealth(targetTag, url, timeoutMs) > 0) null else "节点探活失败或超时"
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            e.message ?: "节点探活失败"
+        }
+        return token to if (engine !== current || generation != current.generation || latestUrlTestRequest(targetTag) != token) {
+            HealthProbeErrorCode.encode(HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED, "探活期间会话或请求已更换")
+        } else failure
     }
 
     suspend fun selectOutbound(groupTag: String, outboundTag: String): String? {
@@ -46,15 +57,9 @@ object EngineCommands {
 
     suspend fun urlTest(targetTag: String, url: String? = null, timeoutMs: Int? = null): String? {
         beginUrlTestRequest(targetTag)
-        return dispatchUrlTest(targetTag, url, timeoutMs)
-    }
-
-    /** 触发内核 URL 测速（不登记 token，由调用方决定请求身份）。 */
-    private suspend fun dispatchUrlTest(targetTag: String, url: String?, timeoutMs: Int?, health: Boolean = false): String? {
         val current = engine ?: return "内核未运行，无法 URL 测速"
-        return runCatching {
-            if (health) current.urlTestForHealth(targetTag, url, timeoutMs) else current.urlTest(targetTag, url, timeoutMs)
-        }.fold(onSuccess = { null }, onFailure = { it.message ?: "测速失败" })
+        return runCatching { current.urlTest(targetTag, url, timeoutMs) }
+            .fold(onSuccess = { null }, onFailure = { it.message ?: "测速失败" })
     }
 
     suspend fun closeConnection(id: String): String? {

@@ -4928,7 +4928,7 @@ class YuyVpnService : VpnService(), EngineHost {
             )
             is NodeHealthDecision.Skipped -> serviceLog(
                 ServiceState.LEVEL_INFO,
-                "health: node '${current.name}' probe skipped by environment, failure count not changed" +
+                "health: node '${current.name}' probe skipped, failure count unchanged" +
                     (probe.code?.let { " (code=${it.name})" } ?: ""),
             )
             is NodeHealthDecision.Failover -> {
@@ -4976,17 +4976,8 @@ class YuyVpnService : VpnService(), EngineHost {
         delay(intervalMs)
     }
 
-    /**
-     * 一次 URL 探活：触发内核现有 URL 测速（Xray 走应用层 HEAD 经当前链路），等待延迟事件更新。
-     * 不新建裸 socket、不绕过 VPN；新延迟 > 0 视为成功，0/超时视为失败。
-     * 1.0.15 #6：触发错误若属于环境原因（内核未运行/未连接/本地入站不可用）返回 [HealthProbeOutcome.SKIPPED]，
-     * 不算节点死；其余触发失败才算节点失败。
-     * 1.0.16：结果带请求身份（[EngineCommands.urlTestForHealth] 的 token）——手动测速/候选复测会登记新
-     * token，使在途健康探活结果作废（SKIPPED，不误判节点死亡或健康）；触发错误按结构化错误码归因。
-     */
+    /** 三核均返回本次请求的最终结果。延迟历史可能同秒同值，不能据此确认或否定本次探活。 */
     private suspend fun probeNodeHealth(settings: AppSettings, probeTag: String): HealthProbeResult {
-        val baseline = ServiceState.outboundDelays.value[probeTag]
-        val requestStartedAtSeconds = System.currentTimeMillis() / 1000
         val (requestToken, triggerError) = EngineCommands.urlTestForHealth(
             probeTag,
             url = settings.testUrl,
@@ -5000,7 +4991,7 @@ class YuyVpnService : VpnService(), EngineHost {
             val code = HealthProbeErrorCode.parse(triggerError) ?: HealthProbeErrorCode.UNKNOWN
             serviceLog(
                 if (skipAttribution == null) ServiceState.LEVEL_WARN else ServiceState.LEVEL_INFO,
-                "health: URL probe trigger failed (${skipAttribution?.name?.lowercase() ?: "node_failure"}, code=${code.name}): " +
+                "health: URL probe did not succeed (${skipAttribution?.name?.lowercase() ?: "node_failure"}, code=${code.name}): " +
                     LogRedactor.redact(triggerError).take(160),
             )
             return if (skipAttribution == null) {
@@ -5009,41 +5000,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 HealthProbeResult(HealthProbeOutcome.SKIPPED, code)
             }
         }
-        val waitMs = settings.testTimeoutMs.coerceIn(500, 30_000).toLong() + HEALTH_PROBE_GRACE_MS
-        val updated = withTimeoutOrNull(waitMs) {
-            ServiceState.outboundDelays.first { delays ->
-                val current = delays[probeTag] ?: return@first false
-                // 1.0.16 请求身份：只有仍是本次请求（未被手动测速/候选复测抢占）且晚于发起时间的延迟才算数。
-                if (!NodeHealthPolicy.healthProbeResultAccepted(
-                        requestToken = requestToken,
-                        latestTokenForTag = EngineCommands.latestUrlTestRequest(probeTag),
-                        delayTimeSeconds = current.timeSeconds,
-                        requestStartedAtSeconds = requestStartedAtSeconds,
-                    )
-                ) {
-                    return@first false
-                }
-                baseline == null ||
-                    current.timeSeconds != baseline.timeSeconds ||
-                    current.delayMs != baseline.delayMs
-            }[probeTag]
-        }
-        return when {
-            updated == null -> {
-                if (EngineCommands.latestUrlTestRequest(probeTag) != requestToken) {
-                    serviceLog(
-                        ServiceState.LEVEL_INFO,
-                        "health: probe result superseded by a newer URL test (manual/candidate), not counted",
-                    )
-                    HealthProbeResult(HealthProbeOutcome.SKIPPED, HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED)
-                } else {
-                    serviceLog(ServiceState.LEVEL_WARN, "health: URL probe timed out waiting for result")
-                    HealthProbeResult(HealthProbeOutcome.FAILURE)
-                }
-            }
-            updated.delayMs > 0 -> HealthProbeResult(HealthProbeOutcome.SUCCESS)
-            else -> HealthProbeResult(HealthProbeOutcome.FAILURE)
-        }
+        return HealthProbeResult(HealthProbeOutcome.SUCCESS)
     }
 
     /** 1.0.16 切换后立即验证：对新节点触发一次 URL 探活并等待结果（在 sessionMutex 锁外执行）。 */

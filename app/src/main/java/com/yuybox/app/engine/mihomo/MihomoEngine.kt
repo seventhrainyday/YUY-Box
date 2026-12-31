@@ -1,25 +1,28 @@
 package com.yuybox.app.engine.mihomo
 
-import com.yuybox.app.engine.Engine
-import com.yuybox.app.engine.EngineGenerationSource
 import com.yuybox.app.engine.AdaptivePollPolicy
-import com.yuybox.app.logging.EngineTrace
-import com.yuybox.app.logging.NetworkLogClassifier
+import com.yuybox.app.engine.Engine
 import com.yuybox.app.engine.EngineDelay
 import com.yuybox.app.engine.EngineEvent
 import com.yuybox.app.engine.EngineException
+import com.yuybox.app.engine.EngineGenerationSource
 import com.yuybox.app.engine.EngineHost
 import com.yuybox.app.engine.EngineLog
 import com.yuybox.app.engine.EngineLogLevel
 import com.yuybox.app.engine.EngineSession
-import com.yuybox.app.engine.tunFingerprint
 import com.yuybox.app.engine.EngineTraffic
+import com.yuybox.app.engine.HealthProbeResponse
+import com.yuybox.app.engine.healthError
+import com.yuybox.app.engine.healthTarget
+import com.yuybox.app.engine.tunFingerprint
+import com.yuybox.app.logging.EngineTrace
+import com.yuybox.app.logging.NetworkLogClassifier
+import com.yuybox.app.service.HealthProbeErrorCode
 import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.LogLevel
-import com.yuybox.app.service.HealthProbeErrorCode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -314,6 +317,31 @@ class MihomoEngine internal constructor(
         // 节点切换属于状态变化：立即唤醒可能处于退避中的 proxies 轮询，尽快回报新分组/延迟。
         proxiesPollPolicy.onActivity()
         proxiesPollWakeup.trySend(Unit)
+    }
+
+    override suspend fun urlTestForHealth(targetTag: String, url: String?, timeoutMs: Int?): Int {
+        val snapshot = generation
+        val api = client ?: throw healthError(HealthProbeErrorCode.ENGINE_API_ERROR, "Mihomo 控制接口未连接")
+        val active = session
+        if (active == null || targetTag !in active.profileTags.values || targetTag in groupTags) {
+            throw healthError(HealthProbeErrorCode.UNSUPPORTED, "当前配置没有对应的单节点探活目标")
+        }
+        val target = healthTarget(url ?: active.settings.testUrl)
+        val response = withContext(Dispatchers.IO) {
+            try {
+                api.healthDelay(targetTag, target, timeoutMs ?: active.settings.testTimeoutMs)
+            } catch (e: Exception) {
+                if (!isDelayTimeoutFailure(e)) throw healthError(HealthProbeErrorCode.ENGINE_API_ERROR, "Mihomo 探活接口异常")
+                HealthProbeResponse(0, 0)
+            }
+        }
+        if (stopping || client !== api || session !== active || generation != snapshot) {
+            throw healthError(HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED, "探活期间连接发生变化")
+        }
+        val delay = response.checkedDelay()
+        val sample = EngineDelay(targetTag, delayMs = delay, timeSeconds = System.currentTimeMillis() / 1000)
+        emit(EngineEvent.Delays(mapOf(targetTag to sample), snapshot))
+        return delay
     }
 
     override suspend fun urlTest(targetTag: String, url: String?, timeoutMs: Int?) {
