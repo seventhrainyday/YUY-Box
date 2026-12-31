@@ -4,10 +4,8 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -19,7 +17,13 @@ class LatencyMigrationTest {
         for (version in listOf(1, 2)) {
             val name = "latency-${UUID.randomUUID()}.db"
             try {
-                createLegacyDatabase(context, name, version)
+                createLegacyDatabase(context, name, version) { db ->
+                    db.execSQL("INSERT INTO latency VALUES ('ok', 21, 43, 50100, '21,43')")
+                    db.execSQL("INSERT INTO latency VALUES ('tcp', 22, NULL, 50200, '22')")
+                    db.execSQL("INSERT INTO latency VALUES ('failed', NULL, NULL, 50300, '25')")
+                    db.execSQL("INSERT INTO latency VALUES ('url', NULL, 23, 50400, '23')")
+                    db.execSQL("INSERT INTO latency VALUES ('reset', NULL, NULL, 50500, NULL)")
+                }
                 val db = Room.databaseBuilder(context, AppDatabase::class.java, name).build()
                 try {
                     val rows = db.latencyDao().getAll().associateBy { it.profileId }
@@ -39,33 +43,6 @@ class LatencyMigrationTest {
             } finally {
                 context.deleteDatabase(name)
             }
-        }
-    }
-
-    private fun createLegacyDatabase(context: Context, name: String, version: Int) {
-        val assets = InstrumentationRegistry.getInstrumentation().context.assets
-        val schema = assets.open("com.yuybox.app.data.AppDatabase/$version.json").bufferedReader().use {
-            JSONObject(it.readText()).getJSONObject("database")
-        }
-        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { db ->
-            val entities = schema.getJSONArray("entities")
-            for (i in 0 until entities.length()) {
-                val entity = entities.getJSONObject(i)
-                fun create(item: JSONObject) {
-                    db.execSQL(item.getString("createSql").replace("\${TABLE_NAME}", entity.getString("tableName")))
-                }
-                create(entity)
-                val indices = entity.optJSONArray("indices") ?: continue
-                for (j in 0 until indices.length()) create(indices.getJSONObject(j))
-            }
-            val setup = schema.getJSONArray("setupQueries")
-            for (i in 0 until setup.length()) db.execSQL(setup.getString(i))
-            db.execSQL("INSERT INTO latency VALUES ('ok', 21, 43, 50100, '21,43')")
-            db.execSQL("INSERT INTO latency VALUES ('tcp', 22, NULL, 50200, '22')")
-            db.execSQL("INSERT INTO latency VALUES ('failed', NULL, NULL, 50300, '25')")
-            db.execSQL("INSERT INTO latency VALUES ('url', NULL, 23, 50400, '23')")
-            db.execSQL("INSERT INTO latency VALUES ('reset', NULL, NULL, 50500, NULL)")
-            db.version = version
         }
     }
 }

@@ -7,6 +7,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.yuybox.core.config.RoutingTemplate
 import com.yuybox.core.config.planRoutingRules
+import com.yuybox.core.model.AppJson
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import kotlinx.coroutines.CoroutineScope
@@ -32,21 +33,19 @@ class RuleTemplateTransactionTest {
         val name = "$id.db"
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name).build()
+        val original = RouteRule("old", RuleType.PACKAGE, "com.example.app", sortOrder = -4)
+        val cipher = SecretCipher(context)
+        val payload = cipher.encrypt(AppJson.encodeToString(RouteRule.serializer(), original))
+        createLegacyDatabase(context, name, version = 1) { old ->
+            old.execSQL(
+                "INSERT INTO rules(id, payload, sortOrder) VALUES (?, ?, ?)",
+                arrayOf(original.id, payload, original.sortOrder),
+            )
+        }
         var db = open()
         try {
-            val cipher = SecretCipher(context)
             val settings = SettingsRepository(PreferenceDataStoreFactory.create(scope = scope) { file }, SettingsCodec({ it }, { it }))
             var repo = YuyRepository(db, cipher, settings)
-            val original = RouteRule("old", RuleType.PACKAGE, "com.example.app", sortOrder = -4)
-            repo.saveRule(original)
-            db.close()
-            // Version 1 has the same tables and columns as 2 except for rule_undo.
-            context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { old ->
-                old.execSQL("DROP TABLE rule_undo")
-                old.version = 1
-            }
-            db = open()
-            repo = YuyRepository(db, cipher, settings)
             val snapshot = repo.snapshot()
             assertEquals(listOf(original), snapshot.rules)
             val preview = planRoutingRules(snapshot.rules, RoutingTemplate.STANDARD)
