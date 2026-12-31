@@ -77,6 +77,9 @@ func TestAppRouteProxyDomain(t *testing.T) {
 		{name: "proxy member", rule: "UID,10123,g_proxy", tag: "p_selected", domain: true},
 		{name: "url-test to direct", rule: "UID,10123,g_url", switchGroup: "g_url", tag: "DIRECT", noHosts: true},
 		{name: "url-test to proxy", rule: "UID,10123,g_url", switchGroup: "g_url", tag: "p_selected", domain: true, cached: true},
+		{name: "empty fallback", rule: "UID,10123,g_fail", switchGroup: "g_fail", tag: "COMPATIBLE"},
+		{name: "empty fallback without sniff", rule: "UID,10123,g_fail", switchGroup: "g_fail", tag: "COMPATIBLE", disabled: true},
+		{name: "other app compatible", rule: "UID,10124,REJECT\n  - MATCH,COMPATIBLE", tag: "COMPATIBLE"},
 		{name: "fallback to direct", rule: "UID,10123,g_fail", switchGroup: "g_fail", tag: "DIRECT", noHosts: true, cached: true},
 		{name: "fallback to proxy", rule: "UID,10123,g_fail", switchGroup: "g_fail", tag: "p_selected", domain: true},
 		{name: "inverted UID", rule: "NOT,((UID,10124)),p_selected", tag: "p_selected", domain: true},
@@ -118,7 +121,7 @@ func TestAppRouteProxyDomain(t *testing.T) {
 				"proxy-groups:\n  - {name: g_proxy, type: select, proxies: [p_selected, DIRECT]}\n"+
 				"  - {name: g_direct, type: select, proxies: [DIRECT, p_selected]}\n"+
 				"  - {name: g_url, type: url-test, proxies: [p_selected, DIRECT]}\n"+
-				"  - {name: g_fail, type: fallback, proxies: [p_selected, DIRECT]}\n"+
+				"  - {name: g_fail, type: fallback, proxies: [p_selected, DIRECT, COMPATIBLE]}\n"+
 				"rules:\n  - %s\n  - MATCH,p_selected\n", !tc.disabled, dst.Port(), ln.Addr().(*net.TCPAddr).Port, tc.rule)
 			cfg, err := config.Parse([]byte(raw))
 			if err != nil {
@@ -185,7 +188,8 @@ func TestAppRouteProxyDomain(t *testing.T) {
 			}
 			err = tls.Client(local, clientTLS).Handshake()
 			local.Close()
-			if (err != nil) != (tc.tag == "REJECT") {
+			blocked := tc.tag == "COMPATIBLE" && tc.switchGroup != ""
+			if (err != nil) != (tc.tag == "REJECT" || blocked) {
 				t.Fatalf("unexpected TLS result: %v", err)
 			}
 			select {
@@ -199,7 +203,11 @@ func TestAppRouteProxyDomain(t *testing.T) {
 			if tc.cached && !cacheHit() {
 				t.Fatal("a per-flow retry cleared the shared skip cache")
 			}
-			if len(decision) != 1 || <-decision != fmt.Sprintf("%s 0 %t", tc.tag, tc.domain) {
+			wantDecision := fmt.Sprintf("%s 0 %t", tc.tag, tc.domain)
+			if blocked {
+				wantDecision = tc.switchGroup + " 1 false"
+			}
+			if len(decision) != 1 || <-decision != wantDecision {
 				t.Fatal("incorrect decision or domain evidence")
 			}
 			if tc.tag == "p_selected" {

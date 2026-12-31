@@ -1,19 +1,22 @@
 diff --git a/adapter/adapter.go b/adapter/adapter.go
-index 422232b..f39935f 100644
+index 422232b..35eab0e 100644
 --- a/adapter/adapter.go
 +++ b/adapter/adapter.go
 @@ -7,0 +8 @@ import (
 +	"net/netip"
-@@ -57,2 +58,20 @@ func (p *Proxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
--	conn, err := p.ProxyAdapter.DialContext(ctx, metadata)
--	return conn, err
+@@ -54,0 +56,31 @@ func (p *Proxy) AliveForTestUrl(url string) bool {
++// Groups can switch after matching or between retries. Only the actual
++// leaf chooses its destination. Never let an empty group go direct.
++func (p *Proxy) appTarget(metadata *C.Metadata) (*C.Metadata, error) {
++	if metadata.AppRule && p.Type() == C.Compatible {
++		metadata.AppDomain = false
++		return nil, C.ErrAppIncompatible
++	}
 +	if metadata.AppSniffed {
-+		// Groups can switch members after rule matching or between retries.
-+		// Let the selected leaf choose its target on a private copy each time.
 +		switch p.Type() {
 +		case C.Selector, C.URLTest, C.Fallback, C.LoadBalance, C.Relay:
-+			return p.ProxyAdapter.DialContext(ctx, metadata)
-+		case C.Direct, C.Compatible, C.Reject, C.RejectDrop, C.Dns, C.Pass, C.PassRule, C.Rematch:
++			return metadata, nil
++		case C.Direct, C.Reject, C.RejectDrop, C.Dns, C.Pass, C.PassRule, C.Rematch:
 +			metadata.AppDomain = false
 +		default:
 +			metadata.AppDomain = !p.IsL3Protocol(metadata)
@@ -21,12 +24,131 @@ index 422232b..f39935f 100644
 +		metadata = metadata.Clone()
 +		metadata.AppSniffed = false
 +		if metadata.AppDomain {
-+			metadata.DstIP = netip.Addr{}
++			// Packet adapters need the original address to skip local DNS
++			// and map replies. WriteTo below supplies the wire destination.
++			if metadata.NetWork == C.TCP {
++				metadata.DstIP = netip.Addr{}
++			}
 +		} else if metadata.Resolved() {
 +			metadata.Host = ""
 +		}
 +	}
-+	return p.ProxyAdapter.DialContext(ctx, metadata)
++	return metadata, nil
++}
++
+@@ -57,2 +89,5 @@ func (p *Proxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
+-	conn, err := p.ProxyAdapter.DialContext(ctx, metadata)
+-	return conn, err
++	target, err := p.appTarget(metadata)
++	if err != nil {
++		return nil, err
++	}
++	return p.ProxyAdapter.DialContext(ctx, target)
+@@ -63 +98,8 @@ func (p *Proxy) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
+-	pc, err := p.ProxyAdapter.ListenPacketContext(ctx, metadata)
++	target, err := p.appTarget(metadata)
++	if err != nil {
++		return nil, err
++	}
++	pc, err := p.ProxyAdapter.ListenPacketContext(ctx, target)
++	if err == nil && target != metadata && target.AppDomain {
++		pc = &appPacketConn{PacketConn: pc, origin: target.UDPAddr(), destination: target.UDPRemote()}
++	}
+@@ -66,0 +109,21 @@ func (p *Proxy) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
++// Android UDP senders are keyed by session, UID and both original endpoints.
++// Only packets for that tuple may use the sniffed name. The address chosen
++// by the remote resolver can differ from the one the app connected to.
++type appPacketConn struct {
++	C.PacketConn
++	origin      *net.UDPAddr
++	destination net.Addr
++}
++
++func (c *appPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
++	if dst, ok := addr.(*net.UDPAddr); !ok || dst.AddrPort() != c.origin.AddrPort() {
++		return 0, C.ErrAppIncompatible
++	}
++	return c.PacketConn.WriteTo(data, c.destination)
++}
++
++func (c *appPacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
++	data, put, _, err := c.PacketConn.WaitReadFrom()
++	return data, put, c.origin, err
++}
++
+diff --git a/adapter/outbound/shadowsocks.go b/adapter/outbound/shadowsocks.go
+index 9ca0bdc..1e308c9 100644
+--- a/adapter/outbound/shadowsocks.go
++++ b/adapter/outbound/shadowsocks.go
+@@ -263 +263 @@ func (ss *ShadowSocks) ListenPacketContext(ctx context.Context, metadata *C.Meta
+-		destination := M.SocksaddrFromNet(metadata.UDPAddr())
++		destination := metadata.UDPRemote()
+diff --git a/adapter/outbound/singmux.go b/adapter/outbound/singmux.go
+index 57a64c2..9a68c46 100644
+--- a/adapter/outbound/singmux.go
++++ b/adapter/outbound/singmux.go
+@@ -56 +56 @@ func (s *SingMux) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
+-	pc, err := s.client.ListenPacket(ctx, M.SocksaddrFromNet(metadata.UDPAddr()))
++	pc, err := s.client.ListenPacket(ctx, metadata.UDPRemote())
+diff --git a/adapter/outbound/socks5.go b/adapter/outbound/socks5.go
+index 7f3f111..20cf4b9 100644
+--- a/adapter/outbound/socks5.go
++++ b/adapter/outbound/socks5.go
+@@ -155 +155,5 @@ func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
+-	return NewPacketConn(&socksPacketConn{PacketConn: pc, rAddr: bindUDPAddr, tcpConn: c}, ss), nil
++	conn := &socksPacketConn{PacketConn: pc, rAddr: bindUDPAddr, tcpConn: c}
++	if metadata.AppDomain {
++		conn.appTarget = metadata
++	}
++	return NewPacketConn(conn, ss), nil
+@@ -218,2 +222,3 @@ type socksPacketConn struct {
+-	rAddr   net.Addr
+-	tcpConn net.Conn
++	rAddr     net.Addr
++	tcpConn   net.Conn
++	appTarget *C.Metadata
+@@ -239 +244 @@ func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+-	addr, payload, err := socks5.DecodeUDPPacket(b)
++	addr, payload, err := socks5.DecodeUDPPacket(b[:n])
+@@ -244,0 +250,4 @@ func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
++	// Some relays echo the requested name instead of a resolved address.
++	if udpAddr == nil && uc.appTarget != nil && addr.String() == uc.appTarget.RemoteAddress() {
++		udpAddr = uc.appTarget.UDPAddr()
++	}
+diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
+index 6baddf6..38b49b1 100644
+--- a/adapter/outbound/vless.go
++++ b/adapter/outbound/vless.go
+@@ -371,0 +372,3 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
++	if metadata.AppDomain && v.option.PacketAddr {
++		return nil, C.ErrAppIncompatible // packetaddr only supports IP destinations
++	}
+@@ -397 +400 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
+-				M.SocksaddrFromNet(metadata.UDPAddr())),
++				metadata.UDPRemote()),
+diff --git a/adapter/outbound/vmess.go b/adapter/outbound/vmess.go
+index 04a53af..286d7c1 100644
+--- a/adapter/outbound/vmess.go
++++ b/adapter/outbound/vmess.go
+@@ -307 +307 @@ func (v *Vmess) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
+-					M.SocksaddrFromNet(metadata.UDPAddr()))
++					metadata.UDPRemote())
+@@ -311 +311 @@ func (v *Vmess) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
+-					M.SocksaddrFromNet(metadata.UDPAddr()))
++					metadata.UDPRemote())
+@@ -325 +325 @@ func (v *Vmess) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
+-					M.SocksaddrFromNet(metadata.UDPAddr()))
++					metadata.UDPRemote())
+@@ -328 +328 @@ func (v *Vmess) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
+-					M.SocksaddrFromNet(metadata.UDPAddr()))
++					metadata.UDPRemote())
+@@ -423,0 +424,3 @@ func (v *Vmess) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
++	if metadata.AppDomain && v.option.PacketAddr {
++		return nil, C.ErrAppIncompatible // packetaddr only supports IP destinations
++	}
+@@ -444 +447 @@ func (v *Vmess) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
+-	return NewPacketConn(&vmessPacketConn{Conn: c, rAddr: metadata.UDPAddr()}, v), nil
++	return NewPacketConn(&vmessPacketConn{Conn: c, rAddr: metadata.UDPRemote()}, v), nil
 diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
 index a5c822d..7271598 100644
 --- a/component/sniffer/dispatcher.go
@@ -42,25 +164,58 @@ index a5c822d..7271598 100644
 +		if !metadata.SniffCacheHit {
 +			sd.skipList.Delete(dst)
 +		}
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 1741b19..9b580e7 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -68,0 +69,2 @@ const (
++var ErrAppIncompatible = errors.New("Android application route cannot use an implicit direct or incompatible outbound")
++
 diff --git a/constant/metadata.go b/constant/metadata.go
-index a5964d9..a460072 100644
+index a5964d9..9e0afd2 100644
 --- a/constant/metadata.go
 +++ b/constant/metadata.go
-@@ -221,3 +221,6 @@ type Metadata struct {
+@@ -8,0 +9,2 @@ import (
++
++	M "github.com/metacubex/sing/common/metadata"
+@@ -221,3 +223,7 @@ type Metadata struct {
 -	OwnerSession uint64   `json:"-"`
 -	RawSrcAddr   net.Addr `json:"-"`
 -	RawDstAddr   net.Addr `json:"-"`
++	AppRule       bool     `json:"-"`
 +	OwnerSession  uint64   `json:"-"`
 +	SniffCacheHit bool     `json:"-"`
 +	AppSniffed    bool     `json:"-"`
 +	AppDomain     bool     `json:"-"`
 +	RawSrcAddr    net.Addr `json:"-"`
 +	RawDstAddr    net.Addr `json:"-"`
+@@ -304,0 +311,9 @@ func (m *Metadata) AddrPort() netip.AddrPort {
++// UDPRemote is the destination for a domain-capable UDP adapter. Keep
++// UDPAddr numeric for NAT, direct connections and the local TUN stack.
++func (m *Metadata) UDPRemote() M.Socksaddr {
++	if m.AppDomain {
++		return M.ParseSocksaddrHostPort(m.Host, m.DstPort)
++	}
++	return M.SocksaddrFromNet(m.UDPAddr())
++}
++
 diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
-index 1d2c465..54ec60f 100644
+index 1d2c465..ead251b 100644
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
-@@ -538,0 +539,16 @@ func handleUDPConn(packet C.PacketAdapter) {
+@@ -501,0 +502 @@ func handleUDPConn(packet C.PacketAdapter) {
++			metadata.AppRule = appRule(metadata, rule)
+@@ -502,0 +504,9 @@ func handleUDPConn(packet C.PacketAdapter) {
++			// QUIC DoSniff can clear DstIP. Real TUN endpoints must remain
++			// available for direct members and destination NAT. Never use
++			// a synthetic FakeIP as a routable address.
++			if metadata.AppRule && metadata.SniffHost != "" && metadata.SniffHost == metadata.Host &&
++				originMetadata.Resolved() && !resolver.IsFakeIP(originMetadata.DstIP) {
++				metadata.AppSniffed = true
++				metadata.DstIP = originMetadata.DstIP
++				dialMetadata = metadata
++			}
+@@ -538,0 +549,16 @@ func handleUDPConn(packet C.PacketAdapter) {
 +// Android PACKAGE and UID rules share a compiled UID predicate.
 +func appRule(metadata *C.Metadata, rule C.Rule) bool {
 +	return features.CMFA && metadata.Type == C.TUN && metadata.Uid != 0 && rule != nil &&
@@ -77,7 +232,7 @@ index 1d2c465..54ec60f 100644
 +	return !proxy.IsL3Protocol(metadata)
 +}
 +
-@@ -567 +583,8 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -567 +593,8 @@ func handleTCPConn(connCtx C.ConnContext) {
 -	if sniffingEnable && snifferDispatcher.Enable() {
 +	// The sniffer clears DstIP on override. Never save a missing FakeIP
 +	// mapping as a routable destination for a later DIRECT member.
@@ -87,10 +242,10 @@ index 1d2c465..54ec60f 100644
 +	}
 +	dispatcher := snifferDispatcher
 +	if sniffingEnable && dispatcher.Enable() {
-@@ -570 +593 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -570 +603 @@ func handleTCPConn(connCtx C.ConnContext) {
 -		if snifferDispatcher.TCPSniff(conn, metadata) {
 +		if dispatcher.TCPSniff(conn, metadata) {
-@@ -599,0 +623,13 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -599,0 +633,13 @@ func handleTCPConn(connCtx C.ConnContext) {
 +	// Failed attempts to a shared CDN IP can suppress even a valid ClientHello.
 +	// Retry only when the configured sniffer skipped reading due to its cache.
 +	// Recheck all earlier rules (including LAN protection) and the owner epoch.
@@ -104,12 +259,17 @@ index 1d2c465..54ec60f 100644
 +		}
 +	}
 +
-@@ -601 +637,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -601 +647,8 @@ func handleTCPConn(connCtx C.ConnContext) {
 -	if len(metadata.Host) > 0 {
-+	if metadata.SniffHost != "" && metadata.Host == metadata.SniffHost && appRule(metadata, rule) {
++	metadata.AppRule = appRule(metadata, rule)
++	if metadata.AppRule && metadata.SniffHost != "" && metadata.Host == metadata.SniffHost {
 +		metadata.AppSniffed = true
 +		// resolveMetadata may already have applied a static hosts entry.
 +		if !metadata.Resolved() {
 +			metadata.DstIP = realIP
 +		}
 +	} else if len(metadata.Host) > 0 {
+@@ -815,0 +869,3 @@ func shouldStopRetry(err error) bool {
++	if errors.Is(err, C.ErrAppIncompatible) {
++		return true
++	}
