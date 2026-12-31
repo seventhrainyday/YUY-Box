@@ -2,7 +2,7 @@
 
 ## 2.0.0 root TPROXY 阶段一
 
-设计：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。实现：独立 root 前台面板、su 权限适配、sing-box CLI、IPv4 TCP/UDP TPROXY、UID 名单/路由编译、持久阻断与残留清理（失败先阻断再终止旧 CLI，部分持久化失败保留归属；探测中断残留可清理，清理不依赖完整 TPROXY 能力）、VPN/守卫双向门禁（含 TUN 建立前复检）、包变更广播阻断。无 root 且无残留时停止 root 不申请 su，不阻塞普通连接。重新探测失败或通知拒权时，有归属会话先走阻断流程并保留清理责任；启动或重建中服务销毁也会使监督心跳失效。无归属故障明确显示未接管。显式停止会取消迟到的配置编辑，禁止自动复活；活动 root 配置编辑/模式切换走独立串行重建，规则编辑器按 root UID 策略预检。root 编译使用本次实际 TPROXY 入站清单，普通仅代理模式与用户标签校验继续生效。运行确认逐项核对规则、路由和监听；查询失败保留清理归属与阻断，不报告成功。默认关闭，既有 VpnService 继续默认运行。Mihomo/Xray、IPv6 代理、FakeIP、mixed/LAN 分享、endpoint、root TUN/REDIRECT/eBPF 明确拒绝；root 遥测/自动健康切换/现有 VPN 拨测暂不提供。组合及错误码见 FEATURE_MATRIX 与设计矩阵；最终 CI 强制要求 root 原生配置证据。[验证步骤与 ROOT_* 日志关键字](docs/2.0.0-root-tproxy-validation.md)；真机全部待验，新增 root 原生配置摘要纳入最终证据门禁并随包保存四 ABI ELF 摘要；CI 结果只以最终 HEAD 原始产物为准，旧测试数字不沿用。
+设计：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。实现：独立 root 前台面板、su 权限适配、sing-box CLI、IPv4 TCP/UDP TPROXY、UID 名单/路由编译、持久阻断与残留清理（失败先阻断再终止旧 CLI，部分持久化失败保留归属；探测中断残留可清理，清理不依赖完整 TPROXY 能力）、VPN/守卫双向门禁（含 TUN 建立前复检）、包变更广播阻断。无 root 且无残留时停止 root 不申请 su，不阻塞普通连接。重新探测失败或通知拒权时，有归属会话先走阻断流程并保留清理责任；启动或重建中服务销毁也会使监督心跳失效。无归属故障明确显示未接管。显式停止会取消迟到的配置编辑，禁止自动复活；活动 root 配置编辑/模式切换走独立串行重建，规则编辑器按 root UID 策略预检。root 编译使用本次实际 TPROXY 入站清单，普通仅代理模式与用户标签校验继续生效。运行确认核对私有链完整内容/顺序、首条挂接、路由和监听；规则缺失/插前不会只凭监听就报就绪，阻断时先补回首条守卫与 DROP；查询失败保留清理归属与阻断，不报告成功。默认关闭，既有 VpnService 继续默认运行。Mihomo/Xray、IPv6 代理、FakeIP、mixed/LAN 分享、endpoint、root TUN/REDIRECT/eBPF 明确拒绝；root 遥测/自动健康切换/现有 VPN 拨测暂不提供。组合及错误码见 FEATURE_MATRIX 与设计矩阵；最终 CI 强制要求 root 原生配置证据。[验证步骤与 ROOT_* 日志关键字](docs/2.0.0-root-tproxy-validation.md)；真机全部待验，新增 root 原生配置摘要纳入最终证据门禁并随包保存四 ABI ELF 摘要；CI 结果只以最终 HEAD 原始产物为准，旧测试数字不沿用。
 
 
 > 每次发版请同步更新本文件、`FEATURE_MATRIX.md` 与 `README.md`。

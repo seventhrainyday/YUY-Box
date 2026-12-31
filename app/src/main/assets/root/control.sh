@@ -9,7 +9,12 @@ fail() { echo "$1"; exit 1; }
 ipt() { "$FAMILY" -w 5 "$@"; }
 exists() { ipt -t "$1" -nL "$2" >/dev/null 2>&1; }
 newchain() { exists "$1" "$2" || ipt -t "$1" -N "$2"; }
-link() { ipt -t "$1" -C "$2" -j "$3" 2>/dev/null || ipt -t "$1" -I "$2" 1 -j "$3"; }
+link() {
+    linkrules=$(ipt -t "$1" -S "$2") || return 1
+    firstlink=$(printf '%s\n' "$linkrules" | awk '$1 == "-A" { print; exit }')
+    # Restore priority by inserting before a displaced hook. Never detach protection first.
+    [ "$firstlink" = "-A $2 -j $3" ] || ipt -t "$1" -I "$2" 1 -j "$3"
+}
 unlink() {
     while ipt -t "$1" -C "$2" -j "$3" 2>/dev/null; do ipt -t "$1" -D "$2" -j "$3" || return 1; done
 }
@@ -83,7 +88,7 @@ gate() {
     for FAMILY in iptables ip6tables; do
         # This independent chain is never rebuilt while attached. Insert before any old policy.
         newchain filter YB_R_HOLD
-        if ! ipt -t filter -C YB_R_HOLD -j DROP 2>/dev/null; then ipt -t filter -A YB_R_HOLD -j DROP; fi
+        link filter YB_R_HOLD DROP
         newchain filter YB_R_GUARD
         link filter OUTPUT YB_R_GUARD
         if [ "$FAMILY" = iptables ]; then
@@ -203,6 +208,7 @@ install() {
     fi
     link mangle PREROUTING YB_R_PRE
     link mangle OUTPUT YB_R_OUT
+    recordpolicy || fail ROOT_RULE_INSTALL_FAILED
     echo ROOT_RULES_INSTALLED
 }
 listeners() {
@@ -223,9 +229,48 @@ listeners() {
         done
     done
 }
+# Preserve the canonical private rules installed by successful commands. Checking hooks alone
+# misses flushed UID scopes or a removed IPv6 DROP. Do not include netd's unrelated chains.
+privatepolicy() {
+    policy=$(ipt -t "$1" -S) || return 1
+    printf '%s\n' "$policy" | awk -v table="$1" '
+        $1 == "-A" && $2 == "OUTPUT" && !output++ {
+            if (NF != 4 || $3 != "-j" || $4 != (table == "filter" ? "YB_R_GUARD" : "YB_R_OUT")) bad = 1
+        }
+        table == "mangle" && $1 == "-A" && $2 == "PREROUTING" && !prerouting++ {
+            if (NF != 4 || $3 != "-j" || $4 != "YB_R_PRE") bad = 1
+        }
+        ($1 == "-N" || $1 == "-A") && $2 ~ /^YB_R_/ {
+            # The temporary full-block gate is removed only after readiness verification.
+            if ($1 == "-A" && $2 == "YB_R_SCOPE" && $3 == "-j" && $4 == "YB_R_HOLD") next
+            print
+        }
+        END { if (bad || !output || (table == "mangle" && !prerouting)) exit 1 }'
+}
+recordpolicy() {
+    for FAMILY in iptables ip6tables; do
+        for table in filter mangle; do
+            [ "$FAMILY:$table" != ip6tables:mangle ] || continue
+            policy=$(privatepolicy "$table") || return 1
+            printf '%s\n' "$policy" > "$WORK/policy.$FAMILY.$table.next" || return 1
+            mv -f "$WORK/policy.$FAMILY.$table.next" "$WORK/policy.$FAMILY.$table" || return 1
+        done
+    done
+}
+checkpolicy() {
+    for FAMILY in iptables ip6tables; do
+        for table in filter mangle; do
+            [ "$FAMILY:$table" != ip6tables:mangle ] || continue
+            expected=$(cat "$WORK/policy.$FAMILY.$table") || return 1
+            actual=$(privatepolicy "$table") || return 1
+            [ -n "$expected" ] && [ "$actual" = "$expected" ] || return 1
+        done
+    done
+}
 verify() {
     # Explicit returns also work when callers use this function in an if/&& context.
     listeners || return 1
+    checkpolicy || return 1
     FAMILY=iptables
     ipt -t mangle -C OUTPUT -j YB_R_OUT || return 1
     ipt -t mangle -C PREROUTING -j YB_R_PRE || return 1
@@ -268,7 +313,7 @@ stopall() {
             removegates
             for c in YB_R_GUARD YB_R_SCOPE YB_R_PASS YB_R_HOLD; do removechain filter "$c"; done
         done
-        rm -f "$WORK/owned" "$WORK/fault"
+        rm -f "$WORK/owned" "$WORK/fault" "$WORK"/policy.iptables.* "$WORK"/policy.ip6tables.*
     fi
     echo ROOT_CLEANUP_CONFIRMED
 }

@@ -90,7 +90,8 @@ class RootFirewallTest(unittest.TestCase):
         for family in ('iptables','ip6tables'):
             c=state['chains'][family+':filter']
             self.assertIn(['-j','YB_R_GUARD'], c['OUTPUT'])
-            self.assertIn(['-j','DROP'], c['YB_R_HOLD'])
+            self.assertEqual(['-j','YB_R_GUARD'], c['OUTPUT'][0])
+            self.assertEqual(['-j','DROP'], c['YB_R_HOLD'][0])
             # A complete old/staged scope remains attached, even after an injected install failure.
             targets=[r[-1] for r in c['YB_R_GUARD'] if r[:1]==['-j']]
             self.assertTrue(any(t=='YB_R_SCOPE' or t.startswith('YB_R_NEXT_') for t in targets), targets)
@@ -176,6 +177,63 @@ class RootFirewallTest(unittest.TestCase):
         self.assertEqual(0,result.returncode,result.stderr)
         self.assertIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
         self.assertFalse((self.work/'owned').exists())
+
+    def test_changed_private_policy_or_hook_order_cannot_confirm_readiness(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        # Real listeners remain healthy throughout; only firewall semantics change.
+        with socket.socket() as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            tcp.bind(('127.0.0.1',0)); tcp.listen()
+            port=tcp.getsockname()[1]; udp.bind(('127.0.0.1',port))
+            plan=self.work/'plan.sh'; plan.write_text(plan.read_text()+f"PORTS='{port}'\n")
+            start=Path('/proc/self/stat').read_text().rsplit(') ',1)[1].split()[19]
+            (self.work/'core.pid').write_text(f'{os.getpid()} {start}\n')
+            self.assertEqual(0,self.run_control('verify').returncode)
+            self.assertEqual(0,self.run_control('release').returncode)
+            self.assertEqual(0,self.run_control('verify').returncode)
+            baseline=self.state.read_text()
+            mutations=(
+                ('ip6tables:filter','YB_R_PASS','clear'),
+                ('ip6tables:filter','YB_R_SCOPE','clear'),
+                ('iptables:mangle','YB_R_CLASS','clear'),
+                ('iptables:mangle','YB_R_PRE','clear'),
+                ('iptables:filter','YB_R_PASS','return'),
+                ('iptables:filter','YB_R_SCOPE','reverse'),
+                ('iptables:filter','YB_R_SCOPE','return'),
+                ('iptables:filter','YB_R_GUARD','return'),
+                ('ip6tables:filter','YB_R_HOLD','return'),
+                ('iptables:filter','OUTPUT','accept'),
+                ('ip6tables:filter','OUTPUT','accept'),
+                ('iptables:mangle','OUTPUT','return'),
+                ('iptables:mangle','PREROUTING','return'),
+            )
+            for table,chain,operation in mutations:
+                with self.subTest(table=table,chain=chain,operation=operation):
+                    state=json.loads(baseline)
+                    rules=state['chains'][table][chain]
+                    if operation=='clear': rules.clear()
+                    elif operation=='reverse': rules.reverse()
+                    else: rules.insert(0,['-j',operation.upper()])
+                    self.state.write_text(json.dumps(state))
+                    (self.work/'core.pid').write_text(f'{os.getpid()} {start}\n')
+                    result=self.run_control('verify')
+                    self.assertNotEqual(0,result.returncode)
+                    self.assertNotIn('ROOT_LISTENERS_CONFIRMED',result.stdout)
+                    self.assertTrue((self.work/'owned').exists())
+                    # Avoid treating the socket-owning test runner as a disposable CLI.
+                    (self.work/'core.pid').unlink()
+                    result=self.run_control('block')
+                    self.assertEqual(0,result.returncode,result.stderr)
+                    self.assert_protected(self.snapshot())
+                    for family in ('iptables','ip6tables'):
+                        chains=self.snapshot()['chains'][family+':filter']
+                        first=chains['YB_R_GUARD'][0]
+                        self.assertEqual('-j',first[0])
+                        self.assertTrue(first[1].startswith('YB_R_NEXT_'))
+                        self.assertIn(['-m','owner','--uid-owner','10123','-j','YB_R_HOLD'],chains[first[1]])
+            self.state.write_text(baseline)
+            (self.work/'core.pid').write_text(f'{os.getpid()} {start}\n')
+            (self.work/'policy.ip6tables.filter').unlink()
+            self.assertNotEqual(0,self.run_control('verify').returncode)
 
     def test_existing_private_table_cannot_hide_behind_a_named_alias(self):
         state=self.snapshot(); state.update(route=True,table_name='foreign')
