@@ -352,7 +352,11 @@ private fun DashboardHeader(viewModel: MainViewModel, modifier: Modifier = Modif
             GlassCapsule { IconButton(onClick={context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,context.packageName))}) { Icon(YuyIcons.Notifications,tr("通知设置","Notification settings")) } }
         }
         // Measure the complete identity against the page width, independent of the header actions.
-        Surface(shape = MaterialTheme.shapes.extraSmall, color = scheme.secondaryContainer) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.extraSmall,
+            color = scheme.secondaryContainer,
+        ) {
             Text(
                 "v" + com.yuybox.app.BuildConfig.VERSION_NAME,
                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp).testTag("dashboard-version"),
