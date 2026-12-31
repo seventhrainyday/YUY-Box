@@ -18,6 +18,14 @@ object ChainTags {
         (0 until hopCount).map { hopTag(groupId, it) }
 }
 
+/** 保留活动选择/测速组的标签。备用组通过校验后才能占用剩余标签，输出顺序仍与输入一致。 */
+internal class PoolTagClaims(private val active: Set<String>, tagFor: (String) -> String) {
+    private val required = active.mapTo(HashSet(), tagFor)
+    private val claimed = HashSet<String>()
+
+    fun claim(id: String, tag: String): Boolean = (id in active || tag !in required) && claimed.add(tag)
+}
+
 /** 各内核配置的文本格式与落盘扩展名。 */
 enum class ConfigFormat(val wire: String, val extension: String) {
     SING_BOX_JSON("sing-box-json", "json"),

@@ -577,7 +577,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         // 在生成选择器、测速列表和 DNS 规则前按最终 tag 排除冲突。保留硬引用，不让失效的前跳被同名节点替换。
         val activePools = probedGroupIds.toMutableSet()
         selectedGroup?.let { activePools += it.id }
-        val conflicts = conflictingProfileIds(profileById, validProfileIds, hardProfileIds, activePools, ::pTag)
+        val conflicts = conflictingProfileIds(profileById, validProfileIds, hardProfileIds, groups, activePools, ::pTag)
         for (id in conflicts) {
             validProfileIds.remove(id)
             val path = "profiles[${profileIndex.getValue(id)}]"

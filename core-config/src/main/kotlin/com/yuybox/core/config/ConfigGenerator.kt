@@ -191,9 +191,13 @@ private class Generator(private val request: ConfigRequest) {
         validateGroups(referencedGroupIds)
         validateAllProfiles(hardReferencedIds)
         val candidates = resolveDetours(hardReferencedIds)
-        buildGeneratedProfiles(candidates, hardReferencedIds, referencedGroupIds)
+        val activePools = groups.filter { group ->
+            (group.type == GroupType.SELECTOR || group.type == GroupType.URL_TEST) &&
+                group.id !in invalidGroupIds && (group.id in referencedGroupIds || group.id == selected?.groupId)
+        }.mapTo(HashSet()) { it.id }
+        buildGeneratedProfiles(candidates, hardReferencedIds, activePools)
         resolveFinalTag()
-        buildGroups(referencedGroupIds)
+        buildGroups(activePools)
         if (selectedGroupId != null) {
             val built = generatedGroups[selectedGroupId]
             if (built != null) {
@@ -1071,16 +1075,11 @@ private class Generator(private val request: ConfigRequest) {
     private fun buildGeneratedProfiles(
         candidates: Set<String>,
         hardReferencedIds: Set<String>,
-        referencedGroupIds: Set<String>,
+        activePools: Set<String>,
     ) {
         if (isDirectMode) return
         val failuresBeforeTags = failedProfiles.size
-        // 按节点选中时其所属选择/测速组也是默认出站。先给活动路径保留标签，再按原顺序输出。
-        val activePools = groups.filter { group ->
-            (group.type == GroupType.SELECTOR || group.type == GroupType.URL_TEST) &&
-                group.id !in invalidGroupIds && (group.id in referencedGroupIds || group.id == selected?.groupId)
-        }.mapTo(HashSet()) { it.id }
-        val conflicts = conflictingProfileIds(profilesById, candidates, hardReferencedIds, activePools, ::profileTag)
+        val conflicts = conflictingProfileIds(profilesById, candidates, hardReferencedIds, groups, activePools, ::profileTag)
         for ((index, profile) in profiles.withIndex()) {
             if (profile.id !in candidates) continue
             val tag = profileTag(profile.id)
@@ -1182,8 +1181,9 @@ private class Generator(private val request: ConfigRequest) {
         }
     }
 
-    private fun buildGroups(referencedGroupIds: Set<String>) {
+    private fun buildGroups(activePools: Set<String>) {
         if (isDirectMode) return
+        val tags = PoolTagClaims(activePools, ::groupTag)
         // 保留有效的备用链及其组跳，但空组只有被实际选用时才会阻断连接。
         val chainHops = groups.asSequence().filter { it.type == GroupType.CHAIN }
             .mapNotNull { it.members.firstOrNull()?.let(chainRefs::parse) }
@@ -1191,9 +1191,7 @@ private class Generator(private val request: ConfigRequest) {
         for ((index, group) in groups.withIndex()) {
             // CHAIN 组由链式代理构建器展开为显式出站链（见 ChainBuilder）；此处不按成员归组。
             if (group.type == GroupType.FOLDER || group.type == GroupType.CHAIN) continue
-            if (group.type == GroupType.URL_TEST && group.id !in referencedGroupIds &&
-                group.id !in chainHops && group.id != finalGroupId
-            ) continue
+            if (group.type == GroupType.URL_TEST && group.id !in activePools && group.id !in chainHops) continue
             // 未引用且参数无效的组：validateGroups 已给 GROUP_PARAM_INVALID warning，这里跳过不写出坏参数出站。
             if (group.id in invalidGroupIds) continue
             val members = profiles.withIndex()
@@ -1203,7 +1201,7 @@ private class Generator(private val request: ConfigRequest) {
             val memberTags = members.map { generatedProfiles.getValue(it.id).tag }.distinct()
             val tag = groupTag(group.id)
             if (memberTags.isEmpty()) {
-                if (group.id in referencedGroupIds || group.id == finalGroupId) {
+                if (group.id in activePools) {
                     addError(
                         "EMPTY_GROUP",
                         groupPath(index),
@@ -1219,8 +1217,12 @@ private class Generator(private val request: ConfigRequest) {
                 addError("DUPLICATE_TAG", groupPath(index), "分组标签与已有出站冲突", "重新创建该分组")
                 continue
             }
-            if (generatedGroups.values.any { it.tag == tag }) {
-                addError("DUPLICATE_TAG", groupPath(index), "两个分组规范化后的标签相同，无法同时作为出站", "重新创建其中一个分组")
+            if (!tags.claim(group.id, tag)) {
+                if (group.id in activePools) {
+                    addError("DUPLICATE_TAG", groupPath(index), "两个分组规范化后的标签相同，无法同时作为出站", "重新创建其中一个分组")
+                } else {
+                    addWarning("GROUP_SKIPPED", groupPath(index), "分组「${safeName(group.name)}」的出站标签与其他分组冲突，已跳过")
+                }
                 continue
             }
             val type = if (group.type == GroupType.SELECTOR) "selector" else "urltest"
@@ -1250,7 +1252,8 @@ private class Generator(private val request: ConfigRequest) {
     private fun buildChains(hardChainIds: Set<String>) {
         if (isDirectMode) return
         val building = LinkedHashSet<String>()
-        for ((index, group) in groups.withIndex()) {
+        // 先展开所有活动链（含嵌套链），避免在前的备用链抢占 c_ 合成标签。
+        for ((index, group) in groups.withIndex().sortedBy { it.value.id !in hardChainIds }) {
             if (group.type != GroupType.CHAIN) continue
             buildChainGroup(index, hardChainIds, building)
         }
@@ -1477,7 +1480,7 @@ private class Generator(private val request: ConfigRequest) {
                     generatedGroups.values.any { it.tag == tag } || chainOutbounds.containsKey(tag)
                 ) {
                     problem(
-                        "CHAIN_DUPLICATE_HOP",
+                        "DUPLICATE_TAG",
                         desc.path,
                         "链跳合成出站 tag「$tag」与已有出站冲突",
                         "重新创建该链式组（id 规范化后可能与已有出站相同）",

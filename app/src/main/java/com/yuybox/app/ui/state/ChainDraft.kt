@@ -68,24 +68,23 @@ data class ChainDraft(
 /**
  * 在尚未连接/配置未生成时按契约推算链跳出站 tag（与 ConfigGenerator 一致）：
  * 节点跳用 [ChainTags.hopTag]（下标为 members 下标），组跳用分组出站 tag，
- * 嵌套 CHAIN 取嵌套链末跳 tag。生成器已输出的 tag 优先（见 [known] 参数）。
+ * 嵌套 CHAIN 取嵌套链末跳 tag。传入运行中映射时只取真实生成的标签，避免被跳过的链借用同名标签。
  */
 object ChainTagsResolver {
     fun hopTags(
         group: ProxyGroup,
         groups: List<ProxyGroup>,
         profiles: List<ProxyProfile>,
-        known: Map<String, List<String>> = emptyMap(),
-    ): List<String> = hopTagsInternal(group, groups, profiles, known, HashSet())
+        known: Map<String, List<String>>? = null,
+    ): List<String> = if (known == null) hopTagsInternal(group, groups, profiles, HashSet())
+        else known[group.id].orEmpty()
 
     private fun hopTagsInternal(
         group: ProxyGroup,
         groups: List<ProxyGroup>,
         profiles: List<ProxyProfile>,
-        known: Map<String, List<String>>,
         visiting: MutableSet<String>,
     ): List<String> {
-        known[group.id]?.takeIf { it.isNotEmpty() }?.let { return it }
         if (!visiting.add(group.id)) return emptyList()
         val profilesById = profiles.associateBy { it.id }
         val groupsById = groups.associateBy { it.id }
@@ -105,7 +104,7 @@ object ChainTagsResolver {
                 val hopGroup = groupsById[id]
                 if (hopGroup != null) {
                     if (hopGroup.type == GroupType.CHAIN) {
-                        val last = hopTagsInternal(hopGroup, groups, profiles, known, visiting).lastOrNull()
+                        val last = hopTagsInternal(hopGroup, groups, profiles, visiting).lastOrNull()
                         if (last != null) result += last
                     } else {
                         result += "g_" + id.filter { it.isLetterOrDigit() || it == '_' }
@@ -135,12 +134,11 @@ object ChainView {
         group: ProxyGroup,
         profiles: List<ProxyProfile>,
         groups: List<ProxyGroup>,
-        known: Map<String, List<String>> = emptyMap(),
+        known: Map<String, List<String>>? = null,
     ): List<Hop> {
         val profilesById = profiles.associateBy { it.id }
         val groupsById = groups.associateBy { it.id }
-        val tags = known[group.id]?.takeIf { it.isNotEmpty() }
-            ?: ChainTagsResolver.hopTags(group, groups, profiles, known)
+        val tags = ChainTagsResolver.hopTags(group, groups, profiles, known)
         return group.members.mapIndexed { index, raw ->
             val ref = raw.trim()
             val explicitGroup = ref.startsWith("group:")

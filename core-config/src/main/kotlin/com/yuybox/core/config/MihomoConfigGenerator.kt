@@ -411,7 +411,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         val activePools = groups.filter {
             it.id in referencedGroupIds && (it.type == GroupType.SELECTOR || it.type == GroupType.URL_TEST)
         }.mapTo(HashSet()) { it.id }
-        val conflicts = conflictingProfileIds(profileById, validIds, hardProfileIds, activePools, ::pTag)
+        val conflicts = conflictingProfileIds(profileById, validIds, hardProfileIds, groups, activePools, ::pTag)
         for (id in conflicts) {
             profileProblem(profileById.getValue(id), "DUPLICATE_TAG", "", "节点 id 规范化后的出站标签与其他节点冲突", "重新创建或修改节点 id")
         }
@@ -693,6 +693,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         }
 
         // 组
+        val poolTags = PoolTagClaims(activePools, ::gTag)
         fun groupMembers(g: ProxyGroup): List<ProxyProfile> =
             profileById.values.filter { it.groupId == g.id && it.id in validIds }
                 .sortedWith(compareBy({ it.sortOrder }, { it.name.lowercase() }, { it.id }))
@@ -723,6 +724,12 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 continue
             }
             val name = gTag(g.id)
+            if (!poolTags.claim(g.id, name)) {
+                val path = "groups[${groupIndex[g.id]}]"
+                if (referenced) err("DUPLICATE_TAG", path, "两个分组规范化后的标签相同，无法同时作为出站", "重新创建其中一个分组")
+                else warn("GROUP_SKIPPED", path, "分组「${g.name}」的出站标签与其他分组冲突，已跳过")
+                continue
+            }
             groupTags[g.id] = name
             val defaultMemberId = GroupDefaults.resolveDefaultMemberId(
                 group = g,
@@ -761,12 +768,17 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             proxyGroups += m
         }
 
-        // 链式 proxies
+        // 链式 proxies 只包含本次实际引用的链，合成标签冲突不能跳过任一跳。
+        val activeHopTags = HashSet<String>()
         for ((chainId, hops) in chainHops) {
             val tags = ChainTags.hopTags(chainId, hops.size)
             for ((i, hop) in hops.withIndex()) {
                 if (hop.id !in validIds) {
                     err("CHAIN_HOP_INVALID", "groups[${groupIndex[chainId]}]", "链跳节点「${hop.name}」字段无效", "修正该节点字段或更换链跳")
+                    continue
+                }
+                if (!activeHopTags.add(tags[i])) {
+                    err("DUPLICATE_TAG", "groups[${groupIndex[chainId]}].members[$i]", "链跳规范化后的标签与其他链冲突", "重新创建其中一条链")
                     continue
                 }
                 val dialer = if (i == 0) null else tags[i - 1]

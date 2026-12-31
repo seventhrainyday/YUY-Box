@@ -97,4 +97,14 @@ class ChainUiLogicTest {
         val brokenHops = ChainView.hops(broken, listOf(a, b), listOf(sel), known)
         assertTrue(brokenHops[1].missing)
     }
+
+    @Test
+    fun skippedChainNeverBorrowsTheTagsOfAnActiveChain() {
+        val active = ProxyGroup("x-y", "Active", GroupType.CHAIN, members = listOf("a", "b"))
+        val skipped = active.copy(id = "xy", members = active.members.reversed())
+        val known = mapOf(active.id to listOf("c_xy_0", "c_xy_1"))
+        val hops = ChainView.hops(skipped, listOf(node("a"), node("b")), listOf(active, skipped), known)
+        assertTrue(hops.all { it.tag == null })
+        assertTrue(ChainTagsResolver.hopTags(skipped, emptyList(), emptyList(), emptyMap()).isEmpty())
+    }
 }

@@ -1,5 +1,7 @@
 package com.yuybox.core.config
 
+import com.yuybox.core.model.GroupType
+import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
 
 internal fun ProxyProfile.detourId(): String? = detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
@@ -21,6 +23,7 @@ internal fun conflictingProfileIds(
     profilesById: Map<String, ProxyProfile>,
     candidates: Set<String>,
     hardProfileIds: Set<String>,
+    groups: List<ProxyGroup>,
     referencedGroupIds: Set<String>,
     tagFor: (String) -> String,
 ): Set<String> {
@@ -61,7 +64,17 @@ internal fun conflictingProfileIds(
         claimed += path.keys
         reserved += path.values
     }
+    // 只给仍属于该选择组的默认成员及其完整前跳留位。显式选中和规则固定的节点始终优先。
+    fun reserveDefaults(active: Boolean) {
+        for (group in groups) {
+            if (group.type != GroupType.SELECTOR || (group.id in referencedGroupIds) != active) continue
+            val id = group.defaultMemberId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (id in candidates && profilesById.getValue(id).groupId == group.id) reserve(id)
+        }
+    }
+    reserveDefaults(active = true)
     for (id in candidates) if (profilesById.getValue(id).groupId in referencedGroupIds) reserve(id)
+    reserveDefaults(active = false)
     for (id in candidates) reserve(id)
     return conflicts
 }

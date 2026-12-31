@@ -1297,20 +1297,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 解析链组各跳的当前出站 tag：
-     * 优先用运行中会话的 [ServiceState.chainHopTags]（由生成配置写入），
-     * 否则按 ChainTags 规则为每个节点跳合成 tag（分组跳取其组出站 tag，与生成器一致）。
-     */
-    private fun resolveChainHopTags(group: ProxyGroup): List<String> {
-        return ChainTagsResolver.hopTags(
-            group = group,
-            groups = _ui.value.groups,
-            profiles = _ui.value.profiles,
-            known = ServiceState.chainHopTags.value,
-        )
-    }
-
     /** 整链 URL 测速：对末跳出站 tag 触发内核 URL 测速。 */
     fun testChainUrl(chainGroupId: String) {
         viewModelScope.launch {
@@ -1323,7 +1309,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 fail("URL 测速失败：链式组不存在")
                 return@launch
             }
-            val lastTag = resolveChainHopTags(group).lastOrNull()
+            val lastTag = ServiceState.chainHopTags.value[group.id]?.lastOrNull()
             if (lastTag == null) {
                 fail("URL 测速失败：该链路尚未展开为可用出站，请检查各跳后重新连接")
                 return@launch
