@@ -23,7 +23,7 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     private var config: String? = null
     private var networkIdentity: String? = null
     private var eventOffset = 0
-    override fun residual() = RootRuntime.hasResidual(app)
+    override fun residual() = RootRuntime.hasResidual(app) || File(directory, "probe.owned").exists()
 
     private fun write(name: String, value: String) {
         try {
@@ -37,13 +37,17 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
             check(File(directory, name).setReadable(true, true) && File(directory, name).setWritable(true, true))
         } catch (_: Exception) { throw RootFailure(RootError.ROOT_STORAGE_FAILED) }
     }
-    override suspend fun probe() {
+    private suspend fun authorize() {
         shell.probe()
         if (!File(directory, "plan.sh").exists()) writePlan(RootUidPlan(Process.myUid(), false, emptySet(), emptyList(), emptyMap()))
         // Install script atomically; a surviving supervisor keeps its open old script descriptor.
         write("control.sh", app.assets.open("root/control.sh").bufferedReader().use { it.readText() })
+    }
+    override suspend fun probe() {
+        authorize()
         command("probe", "ROOT_PROBE_OK", RootError.ROOT_KERNEL_UNSUPPORTED)
     }
+    override suspend fun authorizeCleanup() { authorize() }
     fun vpnPresent(): Boolean {
         if (ServiceState.status.value in setOf(ConnectionStatus.STARTED, ConnectionStatus.STARTING, ConnectionStatus.STOPPING)) return true
         if (GuardVpnService.isBlocking(app) || GuardVpnService.isGuardProcessAlive(app)) return true

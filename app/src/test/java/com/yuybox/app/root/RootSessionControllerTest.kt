@@ -13,10 +13,12 @@ class RootSessionControllerTest {
         var owned = false
         var failure: String? = null
         var claimFailureAfterWrite = false
+        var cleanupWithoutCapabilityProbe = false
         var pause: CompletableDeferred<Unit>? = null
         private fun effect(name: String) { calls += name; if (failure == name) throw RootFailure(RootError.ROOT_RULE_INSTALL_FAILED) }
         override fun residual() = owned
         override suspend fun probe() = effect("probe")
+        override suspend fun authorizeCleanup() { if (cleanupWithoutCapabilityProbe) effect("authorize"); else probe() }
         override suspend fun prepare(): String { effect("prepare"); return "RULE" }
         override suspend fun claim() { effect("claim"); owned = true; if (claimFailureAfterWrite) throw RootFailure(RootError.ROOT_STORAGE_FAILED) }
         override suspend fun install() { effect("install"); pause?.await() }
@@ -88,9 +90,17 @@ class RootSessionControllerTest {
         assertEquals(RootPhase.STOPPED, states.last().phase)
         assertFalse(states.last().blocksVpn)
     }
+    @Test fun cleanupDoesNotRequireLostTproxyCapabilities() = runTest {
+        val effects = Effects().apply { owned = true; failure = "probe"; cleanupWithoutCapabilityProbe = true }
+        val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add); c.stop(c.accept())
+        assertEquals(listOf("authorize", "stop"), effects.calls)
+        assertEquals(RootPhase.STOPPED, states.last().phase)
+    }
     @Test fun failedCleanupDoesNotPublishStopped() = runTest {
         val effects = Effects().apply { owned = true; failure = "stop" }; val states = mutableListOf<RootStatus>()
         val c = RootSessionController(effects, states::add); c.stop(c.accept())
+        assertEquals("block", effects.calls.last())
         assertEquals(RootError.ROOT_CLEANUP_FAILED, states.last().error)
         assertEquals(RootPhase.FAILED_BLOCKED, states.last().phase)
     }

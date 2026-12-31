@@ -140,6 +140,36 @@ class RootFirewallTest(unittest.TestCase):
         self.assertEqual({},self.snapshot()['chains'])
         self.assertFalse((self.work/'owned').exists())
 
+    def test_interrupted_probe_has_owned_cleanup_and_can_be_retried(self):
+        result=self.run_control('probe', 'iptables -w 5 -t mangle -F YB_R_PROBE')
+        self.assertNotEqual(0,result.returncode)
+        self.assertTrue((self.work/'probe.owned').exists())
+        result=self.run_control('probe')
+        self.assertEqual(0,result.returncode,result.stderr)
+        self.assertFalse((self.work/'probe.owned').exists())
+        for chains in self.snapshot()['chains'].values(): self.assertNotIn('YB_R_PROBE',chains)
+
+    def test_stop_cleans_probe_without_requiring_tproxy_probe_again(self):
+        self.assertNotEqual(0,self.run_control('probe', 'iptables -w 5 -t mangle -F YB_R_PROBE').returncode)
+        result=self.run_control('stop', 'TPROXY')
+        self.assertEqual(0,result.returncode,result.stderr)
+        self.assertFalse((self.work/'probe.owned').exists())
+        for chains in self.snapshot()['chains'].values(): self.assertNotIn('YB_R_PROBE',chains)
+
+    def test_failed_chain_listing_cannot_be_mistaken_for_successful_cleanup(self):
+        self.assertNotEqual(0,self.run_control('probe', 'iptables -w 5 -t mangle -F YB_R_PROBE').returncode)
+        result=self.run_control('stop', 'iptables -w 5 -t mangle -S')
+        self.assertNotEqual(0,result.returncode)
+        self.assertTrue((self.work/'probe.owned').exists())
+
+    def test_controller_rollback_restores_guard_after_partial_guard_deletion(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        self.assertNotEqual(0,self.run_control('stop', 'iptables -w 5 -t filter -X YB_R_GUARD').returncode)
+        self.assertTrue((self.work/'owned').exists())
+        result=self.run_control('block')
+        self.assertEqual(0,result.returncode,result.stderr)
+        self.assert_protected(self.snapshot())
+
     def test_probe_never_attaches_temporary_chains(self):
         result=self.run_control('probe'); self.assertEqual(0,result.returncode,result.stderr)
         self.assertIn('ROOT_PROBE_OK',result.stdout)

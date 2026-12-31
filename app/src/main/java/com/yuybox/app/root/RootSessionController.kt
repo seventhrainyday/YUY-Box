@@ -11,6 +11,7 @@ internal class RootSessionController(private val effects: Effects, private val p
     interface Effects {
         fun residual(): Boolean
         suspend fun probe()
+        suspend fun authorizeCleanup() = probe()
         suspend fun prepare(): String
         suspend fun claim()
         suspend fun install()
@@ -60,10 +61,11 @@ internal class RootSessionController(private val effects: Effects, private val p
         }
         try {
             publish(RootStatus(RootPhase.STOPPING, generation = token))
-            effects.probe(); current(token)
+            effects.authorizeCleanup(); current(token)
             effects.stop(); current(token)
             publish(RootStatus(RootPhase.STOPPED, generation = token))
         } catch (_: Exception) {
+            runCatching { effects.block() }
             if (sequence.get() == token) publish(RootStatus(RootPhase.FAILED_BLOCKED, RootError.ROOT_CLEANUP_FAILED, generation = token))
         }
     }

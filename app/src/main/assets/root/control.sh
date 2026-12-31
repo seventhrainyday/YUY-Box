@@ -14,7 +14,13 @@ unlink() {
     while ipt -t "$1" -C "$2" -j "$3" 2>/dev/null; do ipt -t "$1" -D "$2" -j "$3" || return 1; done
 }
 # All children before their parent; no system chain is ever flushed.
-removechain() { if exists "$1" "$2"; then ipt -t "$1" -F "$2" && ipt -t "$1" -X "$2"; fi; }
+removechain() {
+    # A failed listing is not evidence that an owned chain disappeared.
+    chainrules=$(ipt -t "$1" -S) || return 1
+    if printf '%s\n' "$chainrules" | grep -q "^-N $2$"; then
+        ipt -t "$1" -F "$2" && ipt -t "$1" -X "$2"
+    fi
+}
 starttime() {
     [ -r "/proc/$1/stat" ] || return 1
     statline=$(cat "/proc/$1/stat") || return 1
@@ -60,7 +66,8 @@ scope() {
 }
 removegates() {
     # Per-command staging chains are built off-hook. Never flush an attached scope after a crash.
-    gates=$(ipt -t filter -S | awk '$1 == "-N" && $2 ~ /^YB_R_NEXT_[0-9]+$/ { print $2 }')
+    allrules=$(ipt -t filter -S) || return 1
+    gates=$(printf '%s\n' "$allrules" | awk '$1 == "-N" && $2 ~ /^YB_R_NEXT_[0-9]+$/ { print $2 }')
     for oldgate in $gates; do unlink filter YB_R_GUARD "$oldgate"; removechain filter "$oldgate"; done
 }
 gate() {
@@ -85,12 +92,24 @@ gate() {
         link filter YB_R_GUARD "$nextchain"
     done
 }
-block() { for FAMILY in iptables ip6tables; do newchain filter YB_R_HOLD; ipt -t filter -C YB_R_HOLD -j DROP 2>/dev/null || ipt -t filter -A YB_R_HOLD -j DROP; if exists filter YB_R_SCOPE; then link filter YB_R_SCOPE YB_R_HOLD; fi; done; }
+# Rebuild an attached drop scope even after a partially completed stop removed old chains.
+block() { gate; }
+
+cleanprobe() {
+    if [ -f "$WORK/probe.owned" ]; then
+        for FAMILY in iptables ip6tables; do removechain mangle YB_R_PROBE; done
+        rm -f "$WORK/probe.owned"
+    fi
+}
 probe() {
     [ "$(id -u)" = 0 ] || fail ROOT_PERMISSION_DENIED
     for tool in ip iptables ip6tables readlink nohup; do command -v "$tool" >/dev/null 2>&1 || fail ROOT_TOOL_MISSING; done
+    cleanprobe
     for FAMILY in iptables ip6tables; do
-        exists mangle YB_R_PROBE && fail ROOT_RULE_CONFLICT
+        if exists mangle YB_R_PROBE; then fail ROOT_RULE_CONFLICT; fi
+    done
+    : > "$WORK/probe.owned"
+    for FAMILY in iptables ip6tables; do
         ipt -t mangle -N YB_R_PROBE || fail ROOT_KERNEL_UNSUPPORTED
         ok=1
         ipt -t mangle -A YB_R_PROBE -m owner --uid-owner "$APP_UID" -j MARK --set-xmark 0x01000000/0x01000000 || ok=0
@@ -101,8 +120,9 @@ probe() {
             ipt -t mangle -A YB_R_PROBE -p udp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || ok=0
         fi
         removechain mangle YB_R_PROBE || fail ROOT_CLEANUP_FAILED
-        [ "$ok" = 1 ] || fail ROOT_KERNEL_UNSUPPORTED
+        if [ "$ok" != 1 ]; then rm -f "$WORK/probe.owned"; fail ROOT_KERNEL_UNSUPPORTED; fi
     done
+    rm -f "$WORK/probe.owned"
     echo ROOT_PROBE_OK
 }
 install() {
@@ -201,6 +221,7 @@ verify() {
     for FAMILY in iptables ip6tables; do ipt -t filter -C OUTPUT -j YB_R_GUARD; ipt -t filter -C YB_R_GUARD -j YB_R_SCOPE; done
 }
 stopall() {
+    cleanprobe
     if [ -f "$WORK/owned" ]; then
         gate
         killone supervisor || fail ROOT_CLEANUP_FAILED
