@@ -424,7 +424,13 @@ jobs:
           for name in uid-rules global direct; do
             "$RUNNER_TEMP/config-parsers/sing-box" check -c "core-config/build/root-tproxy-configs/$name.json"
           done
-          echo ROOT_CONFIG_PARSER_CONFIRMED > root-config-parser-results.txt
+          {
+            echo "commit=$GITHUB_SHA"
+            for name in uid-rules global direct; do
+              digest=$(sha256sum "core-config/build/root-tproxy-configs/$name.json" | cut -d ' ' -f1)
+              echo "ROOT_CONFIG_PARSER_CONFIRMED name=$name sha256=$digest"
+            done
+          } > root-config-parser-results.txt
 
       - name: Upload root configuration evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -580,6 +586,7 @@ jobs:
             app/build/outputs/apk/${{ steps.build.outputs.build_type }}/*.apk
             app/build/outputs/apk-sizes.txt
             app/build/outputs/apk-versions.json
+            app/build/outputs/root-executables.json
           if-no-files-found: error
           retention-days: 30
 

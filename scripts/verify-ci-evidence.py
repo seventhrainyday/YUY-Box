@@ -48,6 +48,10 @@ def verify_tree(root, commit):
     allowed_files = {'run.json', f'{unit}/unit-results.json', f'x86-evidence-{commit}/x86-smoke.txt',
                      f'{native}/native-config-parser-results.txt'}
     allowed_files.update(f'{native}/{name}' for _, name in PARSER_FILES)
+    root_folder = f'root-tproxy-evidence-{commit}'
+    allowed_files.add(f'{root_folder}/root-config-parser-results.txt')
+    allowed_files.update(f'{root_folder}/core-config/build/root-tproxy-configs/{name}.json'
+                         for name in ('uid-rules', 'global', 'direct'))
     allowed_roots = [f'{unit}/{name}/' for name in UNIT_ROOTS]
     for api in (26, 34):
         folder = f'instrumented-evidence-{commit}-api{api}'
@@ -217,11 +221,34 @@ def verify_x86(path, commit, apk_type):
     return lines[1]
 
 
-def verify(root, commit, apk_type=None):
+def verify_root_tproxy(directory, commit):
+    lines = (directory / 'root-config-parser-results.txt').read_text().splitlines()
+    require(lines[:1] == [f'commit={commit}'], 'Root TPROXY evidence SHA mismatch')
+    expected = {'uid-rules', 'global', 'direct'}
+    seen = set()
+    for line in lines[1:]:
+        match = re.fullmatch(r'ROOT_CONFIG_PARSER_CONFIRMED name=(uid-rules|global|direct) sha256=([a-f0-9]{64})', line)
+        require(match is not None, 'Malformed root parser evidence')
+        name, digest = match.groups()
+        require(name not in seen, 'Duplicate root parser configuration')
+        config = directory / 'core-config/build/root-tproxy-configs' / (name + '.json')
+        require(hashlib.sha256(config.read_bytes()).hexdigest() == digest, 'Root parser configuration digest mismatch')
+        parsed = json.loads(config.read_text())
+        require(parsed['inbounds'] and all(i['type'] == 'tproxy' and i['listen'] == '127.0.0.1' for i in parsed['inbounds']),
+                'Root parser configuration is not the transparent inbound path')
+        seen.add(name)
+    require(seen == expected, 'Missing root parser configurations')
+    return len(seen)
+
+
+def verify(root, commit, apk_type=None, root_tproxy=False):
     require(bool(re.fullmatch(r'[0-9a-f]{40}', commit)), 'Full commit SHA required')
     verify_tree(root, commit)
     result = {'commit': commit, 'unit': verify_tests(root / f'unit-evidence-{commit}',
               'unit', commit, UNIT_ROOTS)}
+    root_directory = root / f'root-tproxy-evidence-{commit}'
+    if root_tproxy or root_directory.exists():
+        result['root_parser_pass'] = verify_root_tproxy(root_directory, commit)
     # Branch pushes without packaging still produce the four original artifacts.
     x86 = root / f'x86-evidence-{commit}'
     if apk_type or x86.exists():
@@ -303,7 +330,8 @@ def signed_docs(result, destination, source=Path('docs')):
         '', '### 安装包 SHA-256', '', '```text', *hashes, '```', '', '',
     ])
     destination.mkdir()
-    for name in ('1.0.18-audit.md', '1.0.18-validation.md'):
+    names = ('2.0.0-root-tproxy-design.md', '2.0.0-root-tproxy-validation.md') if 'root_parser_pass' in result else ('1.0.18-audit.md', '1.0.18-validation.md')
+    for name in names:
         title, rest = (source / name).read_text().split('\n', 1)
         (destination / name).write_text(title + '\n\n' + '\n'.join(lines) + rest.lstrip('\n'))
 
@@ -312,11 +340,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--signed-docs', type=Path)
+    parser.add_argument('--root-tproxy', action='store_true', help='Require same-HEAD root configuration parser evidence')
     parser.add_argument('--apk-type', choices=('debug', 'release'), help='Require x86 runtime evidence for this build')
     args = parser.parse_args()
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     try:
-        result = verify(args.directory, commit, args.apk_type)
+        result = verify(args.directory, commit, args.apk_type, args.root_tproxy)
         if args.signed_docs:
             signed_docs(result, args.signed_docs)
         print(json.dumps(result, indent=2))

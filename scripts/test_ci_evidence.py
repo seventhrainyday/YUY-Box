@@ -95,6 +95,26 @@ class CiEvidenceTest(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             module.verify(self.root, SHA)
 
+    def test_root_evidence_required_matches_sha_and_exact_config_bytes(self):
+        with self.assertRaises(OSError):
+            module.verify(self.root, SHA, root_tproxy=True)
+        folder = self.root / f'root-tproxy-evidence-{SHA}'
+        configs = folder / 'core-config/build/root-tproxy-configs'
+        configs.mkdir(parents=True)
+        records = [f'commit={SHA}']
+        for name in ('uid-rules', 'global', 'direct'):
+            config = configs / (name + '.json')
+            config.write_text(json.dumps({'inbounds':[{'type':'tproxy','listen':'127.0.0.1'}]}))
+            records.append(f'ROOT_CONFIG_PARSER_CONFIRMED name={name} sha256={hashlib.sha256(config.read_bytes()).hexdigest()}')
+        report = folder / 'root-config-parser-results.txt'
+        report.write_text('\n'.join(records) + '\n')
+        self.assertEqual(3, module.verify(self.root, SHA, root_tproxy=True)['root_parser_pass'])
+        report.write_text('\n'.join(records).replace(SHA, 'b' * 40))
+        self.rejected()
+        report.write_text('\n'.join(records))
+        config.write_text('{}')
+        self.rejected()
+
     def test_complete_evidence_counts_actual_cases(self):
         result = module.verify(self.root, SHA)
         self.assertEqual(5, result['unit']['passed'])
