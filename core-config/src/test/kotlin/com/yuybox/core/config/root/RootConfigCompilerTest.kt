@@ -32,4 +32,22 @@ class RootConfigCompilerTest {
         assertEquals(true, first.getValue("invert").jsonPrimitive.boolean)
         assertFalse(result.json.contains("package_name")); assertFalse(result.json.contains("user_id"))
     }
+    @Test fun globalAndDirectDoNotResolveInactivePackageRules() {
+        for (mode in listOf(RouteMode.GLOBAL, RouteMode.DIRECT)) {
+            val configured = settings.copy(routeMode = mode)
+            val request = ConfigRequest(profiles = listOf(ProxyProfile("p", "socks", server = "example.com", port = 1080)),
+                groups = emptyList(), rules = listOf(RouteRule("inactive", RuleType.PACKAGE, "uninstalled.app")),
+                selectedProfileId = "p", settings = configured)
+            val plan = RootUidPlan.resolve(configured, request.rules, 10999, { null }, { emptyList() })
+            val result = RootConfigCompiler.generate(request, plan) as ConfigResult.Success
+            val route = AppJson.parseToJsonElement(result.json).jsonObject.getValue("route").jsonObject
+            assertEquals(if (mode == RouteMode.DIRECT) "direct" else result.finalTag, route.getValue("final").jsonPrimitive.content)
+            assertEquals(listOf("root-default"), plan.tags)
+            if (System.getenv("YUYBOX_DUMP_KERNEL_CONFIGS") == "1") {
+                val dir = java.io.File("build/root-tproxy-configs").apply { mkdirs() }
+                java.io.File(dir, mode.name.lowercase() + ".json").writeText(result.json)
+            }
+        }
+    }
+
 }

@@ -421,7 +421,9 @@ jobs:
       - name: Parse root TPROXY configuration with the pinned native parser
         run: |
           test -s core-config/build/root-tproxy-configs/uid-rules.json
-          "$RUNNER_TEMP/config-parsers/sing-box" check -c core-config/build/root-tproxy-configs/uid-rules.json
+          for name in uid-rules global direct; do
+            "$RUNNER_TEMP/config-parsers/sing-box" check -c "core-config/build/root-tproxy-configs/$name.json"
+          done
           echo ROOT_CONFIG_PARSER_CONFIRMED > root-config-parser-results.txt
 
       - name: Upload root configuration evidence

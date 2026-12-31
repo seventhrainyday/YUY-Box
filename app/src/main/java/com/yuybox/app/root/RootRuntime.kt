@@ -17,6 +17,11 @@ object RootRuntime {
     }
     fun dispatch(context: Context, action: String) {
         restore(context)
-        ContextCompat.startForegroundService(context, Intent(context, RootTproxyService::class.java).setAction(action))
+        if (action == RootTproxyService.START && !hasResidual(context)) status.value = RootStatus(RootPhase.PROBING)
+        try { ContextCompat.startForegroundService(context, Intent(context, RootTproxyService::class.java).setAction(action)) }
+        catch (failure: Exception) {
+            status.value = RootStatus(if (hasResidual(context)) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED)
+            throw failure
+        }
     }
 }

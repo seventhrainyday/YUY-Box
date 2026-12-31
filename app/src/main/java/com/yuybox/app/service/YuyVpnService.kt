@@ -6585,6 +6585,9 @@ class YuyVpnService : VpnService(), EngineHost {
     // ===================== EngineHost =====================
 
     override fun openTun(request: TunRequest): Int {
+        check(!com.yuybox.app.root.RootRuntime.blocksVpn(this)) {
+            com.yuybox.core.config.root.RootError.ROOT_ACTIVE_CONFLICT.description
+        }
         val engine = currentEngine
             ?: throw IllegalStateException("stale engine openTun refused: no current engine")
         return openTunForEngine(engine, request)
@@ -6649,6 +6652,9 @@ class YuyVpnService : VpnService(), EngineHost {
                 Log.e(TAG, "addDisallowedApplication(self) failed; aborting TUN setup: ${LogRedactor.redact(t.message ?: t.javaClass.simpleName)}")
                 throw t
             }
+        }
+        check(!com.yuybox.app.root.RootRuntime.blocksVpn(this)) {
+            com.yuybox.core.config.root.RootError.ROOT_ACTIVE_CONFLICT.description
         }
         val pfd = builder.establish()
             ?: throw IllegalStateException(

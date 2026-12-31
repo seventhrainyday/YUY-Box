@@ -22,6 +22,14 @@ class RootTproxyService : Service() {
     private lateinit var effects: AndroidRootEffects
     private lateinit var controller: RootSessionController
     private var health: Job? = null
+    private val packageReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            if (!RootRuntime.hasResidual(this@RootTproxyService)) return
+            val token = controller.accept()
+            health?.cancel()
+            scope.launch { controller.fault(token, RootError.ROOT_PACKAGE_CHANGED) }
+        }
+    }
     override fun onCreate() {
         super.onCreate()
         RootRuntime.restore(this)
@@ -34,6 +42,12 @@ class RootTproxyService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Root TPROXY", NotificationManager.IMPORTANCE_LOW))
         startForeground(NOTIFICATION, notification(RootRuntime.status.value.message))
+        val packages = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED); addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED); addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        androidx.core.content.ContextCompat.registerReceiver(this, packageReceiver, packages, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         health?.cancel()
@@ -71,6 +85,7 @@ class RootTproxyService : Service() {
     }
     override fun onDestroy() {
         // Firewall stays persistent if Android kills this service; never remove protection in onDestroy.
+        runCatching { unregisterReceiver(packageReceiver) }
         scope.cancel()
         if (RootRuntime.status.value.phase == RootPhase.RUNNING) {
             java.io.File(RootRuntime.directory(this), "heartbeat").delete()

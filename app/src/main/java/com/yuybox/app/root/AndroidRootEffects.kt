@@ -82,8 +82,6 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         write("claimed", "root-tproxy-v1\n")
         if (File(directory, "owned").exists()) command("block", "ROOT_BLOCKED", RootError.ROOT_RULE_INSTALL_FAILED)
         write("config.json", checkNotNull(config))
-        write("events", "")
-        eventOffset = 0
         writePlan(checkNotNull(plan))
         heartbeat()
     }
@@ -103,6 +101,8 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     override suspend fun install() { command("install", "ROOT_RULES_INSTALLED", RootError.ROOT_RULE_INSTALL_FAILED) }
     override suspend fun launch() {
         if (vpnPresent()) throw RootFailure(RootError.ROOT_VPN_CONFLICT)
+        write("events", "")
+        eventOffset = 0
         command("launch", "ROOT_LAUNCH_REQUESTED", RootError.ROOT_LISTENER_UNCONFIRMED)
     }
     override suspend fun confirm() {

@@ -451,6 +451,9 @@ class GuardVpnService : VpnService() {
                 .addRoute("::", 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
             revocation.begin()
+            check(!com.yuybox.app.root.RootRuntime.blocksVpn(this)) {
+                com.yuybox.core.config.root.RootError.ROOT_ACTIVE_CONFLICT.description
+            }
             val established = builder.establish()
             if (established == null) {
                 PersistentLog.append("ERROR", "[guard] VpnService.Builder.establish returned null; guard VPN not active")

@@ -53,6 +53,10 @@ internal class RootSessionController(private val effects: Effects, private val p
     }
     suspend fun stop(token: Long) = mutex.withLock {
         if (sequence.get() != token) return@withLock
+        if (!effects.residual()) {
+            publish(RootStatus(RootPhase.STOPPED, generation = token))
+            return@withLock
+        }
         try {
             publish(RootStatus(RootPhase.STOPPING, generation = token))
             effects.probe(); current(token)
