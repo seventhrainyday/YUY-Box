@@ -1,0 +1,51 @@
+diff --git a/proxy/http/server.go b/proxy/http/server.go
+--- a/proxy/http/server.go
++++ b/proxy/http/server.go
+@@ -6,0 +7 @@
++	"crypto/tls"
+@@ -146,0 +148,3 @@
++	if inbound.Tag == "route-probe" && (request.Method != http.MethodConnect || dest.Port != 443) {
++		return errors.New("route probe requires CONNECT to port 443")
++	}
+@@ -179 +183,6 @@
+-	if buffer.Buffered() > 0 {
++	if inbound.Tag == "route-probe" {
++		reader, err = routeProbeReader(ctx, conn, buffer)
++		if err != nil {
++			return err
++		}
++	} else if buffer.Buffered() > 0 {
+@@ -199,0 +209,33 @@
++}
++
++// Inspect the ClientHello only. Never send a TLS response or require SNI.
++// Retain every byte read, including any data pipelined with CONNECT.
++type probeConn struct {
++	net.Conn
++	input io.Reader
++}
++
++func (c probeConn) Read(p []byte) (int, error) { return c.input.Read(p) }
++func (c probeConn) Write([]byte) (int, error)  { return 0, io.ErrClosedPipe }
++
++func routeProbeReader(ctx context.Context, conn net.Conn, input io.Reader) (buf.Reader, error) {
++	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
++		return nil, err
++	}
++	var prefix bytes.Buffer
++	peek := probeConn{conn, io.TeeReader(io.LimitReader(input, 64<<10), &prefix)}
++	hello := false
++	parser := tls.Server(peek, &tls.Config{
++		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
++			hello = true
++			return nil, io.EOF
++		},
++	})
++	_ = parser.HandshakeContext(ctx)
++	if !hello {
++		return nil, errors.New("route probe requires a TLS ClientHello")
++	}
++	if err := conn.SetReadDeadline(time.Time{}); err != nil {
++		return nil, err
++	}
++	return buf.NewReader(io.MultiReader(&prefix, input)), nil

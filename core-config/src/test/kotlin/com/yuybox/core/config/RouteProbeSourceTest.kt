@@ -46,7 +46,7 @@ class RouteProbeSourceTest {
         }
     }
 
-    @Test fun authenticatedProbeListenerRestrictsUserRulesToTcp443AndMihomoRequiresConnect() {
+    @Test fun authenticatedProbeListenerGuardsAgainstPlainHttpEvenOnTcp443() {
         for (engine in KernelEngine.entries) for (mode in RouteMode.entries) for (shared in listOf(null, false, true)) {
             val request = base.copy(
                 platform = base.platform.copy(routeProbe = probe),
@@ -111,16 +111,24 @@ class RouteProbeSourceTest {
             val guards = routes.takeWhile { "unit.example" !in it.toString() }
             assertTrue(force in guards)
             if (sing) {
-                val guard = guards.single { "route-probe" in it.toString() }
+                assertEquals(Json.parseToJsonElement(
+                    """{"inbound":"route-probe","network":"tcp","port":443,"action":"sniff","sniffer":"tls","timeout":"2s"}""",
+                ), guards.first())
+                val guard = guards[1]
                 assertEquals("reject", guard.text("action"))
                 assertEquals("and", guard.text("mode"))
-                assertEquals(Json.parseToJsonElement("""[{"inbound":"route-probe"},{"network":"tcp","port":443,"invert":true}]"""), guard["rules"])
+                assertEquals(Json.parseToJsonElement(
+                    """[{"inbound":"route-probe"},{"network":"tcp","port":443,"protocol":"tls","invert":true}]""",
+                ), guard["rules"])
+                assertEquals("sniff", guards[2].text("action"))
+                assertEquals("hijack-dns", guards[3].text("action"))
             } else {
                 val restrictions = guards.filter { it[inbound] == Json.parseToJsonElement("""["route-probe"]""") }
-                assertEquals(2, restrictions.size)
+                assertEquals(3, restrictions.size)
                 assertTrue(restrictions.all { it.text("outboundTag") == "block" })
                 assertEquals("udp", restrictions[0].text("network"))
                 assertEquals("1-442,444-65535", restrictions[1].text("port"))
+                assertEquals("http", restrictions[2].text("protocol"))
             }
         }
     }

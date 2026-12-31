@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -298,12 +302,16 @@ rules:
 // Capture the real HTTP listener's metadata without opening any outbound connection.
 type probeCapture struct {
 	M.Tunnel
-	seen chan *M.Metadata
+	seen      chan *M.Metadata
+	tlsConfig *tls.Config
 }
 
 func (p probeCapture) HandleTCPConn(conn net.Conn, meta *M.Metadata) {
 	defer conn.Close()
 	p.seen <- meta
+	if meta.Type == M.HTTPS {
+		_ = tls.Server(conn, p.tlsConfig).Handshake()
+	}
 }
 
 func TestAppRoutePrivateListenerRequiresAuthAndActualBind(t *testing.T) {
@@ -338,7 +346,9 @@ func TestAppRoutePrivateListenerRequiresAuthAndActualBind(t *testing.T) {
 	if err := ln.Close(); err != nil {
 		t.Fatal(err)
 	}
-	capture := probeCapture{seen: make(chan *M.Metadata, 2)}
+	fixture := httptest.NewTLSServer(nil)
+	defer fixture.Close()
+	capture := probeCapture{seen: make(chan *M.Metadata, 2), tlsConfig: fixture.TLS}
 	if err := probe.Listen(capture); err != nil {
 		t.Fatal(err)
 	}
@@ -346,23 +356,37 @@ func TestAppRoutePrivateListenerRequiresAuthAndActualBind(t *testing.T) {
 	if err := verifyProbeBinding(probe); err != nil {
 		t.Fatal(err)
 	}
-	// IN-TYPE,HTTPS identifies CONNECT in this pinned listener, even before the
-	// client's TLS handshake. Plain HTTP to port 443 must remain distinguishable.
+	// A successful CONNECT must preserve all TLS bytes. Plain HTTP is classified
+	// separately and blocked by the generated IN-TYPE rule tested above.
 	auth := base64.StdEncoding.EncodeToString([]byte(users[0].Username + ":" + users[0].Password))
 	for _, tc := range []struct {
 		request string
 		want    M.Type
 	}{
 		{"GET http://unit.example:443/", M.HTTP},
-		{"CONNECT unit.example:443", M.HTTPS},
+		{"CONNECT example.com:443", M.HTTPS},
 	} {
 		client, err := net.DialTimeout("tcp4", probe.Address(), 2*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer client.Close()
-		if _, err := fmt.Fprintf(client, "%s HTTP/1.1\r\nHost: unit.example:443\r\nProxy-Authorization: Basic %s\r\n\r\n", tc.request, auth); err != nil {
+		if err := client.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
 			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(client, "%s HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n", tc.request, auth); err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == M.HTTPS {
+			resp, err := http.ReadResponse(bufio.NewReader(client), &http.Request{Method: http.MethodConnect})
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("CONNECT failed: %v", err)
+			}
+			tlsConfig := fixture.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			tlsConfig.ServerName = "example.com"
+			if err := tls.Client(client, tlsConfig).Handshake(); err != nil {
+				t.Fatal(err)
+			}
 		}
 		select {
 		case meta := <-capture.seen:
@@ -372,5 +396,36 @@ func TestAppRoutePrivateListenerRequiresAuthAndActualBind(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("listener did not classify %s", tc.request)
 		}
+	}
+	for _, tc := range []struct{ name, payload string }{
+		{"http-in-connect", "GET / HTTP/1.1\r\nHost: unit.example\r\n\r\n"},
+		{"unknown", "unrecognized transport"},
+		{"stalled-hello", "\x16\x03"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := net.DialTimeout("tcp4", probe.Address(), 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if err := client.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fmt.Fprintf(client, "CONNECT unit.example:443 HTTP/1.1\r\nHost: unit.example:443\r\nProxy-Authorization: Basic %s\r\n\r\n", auth); err != nil {
+				t.Fatal(err)
+			}
+			r := bufio.NewReader(client)
+			resp, err := http.ReadResponse(r, &http.Request{Method: http.MethodConnect})
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("CONNECT failed: %v", err)
+			}
+			if _, err := client.Write([]byte(tc.payload)); err != nil {
+				t.Fatal(err)
+			}
+			_, err = r.ReadByte()
+			if fail, ok := err.(net.Error); err == nil || (ok && fail.Timeout()) || len(capture.seen) != 0 {
+				t.Fatal("invalid probe reached the tunnel or was not closed")
+			}
+		})
 	}
 }

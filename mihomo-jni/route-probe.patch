@@ -1,0 +1,54 @@
+diff --git a/listener/http/proxy.go b/listener/http/proxy.go
+index 4cc03f4..ef1061c 100644
+--- a/listener/http/proxy.go
++++ b/listener/http/proxy.go
+@@ -3,0 +4 @@ import (
++	"bytes"
+@@ -4,0 +6 @@ import (
++	"crypto/tls"
+@@ -9,0 +12 @@ import (
++	"time"
+@@ -74 +77,11 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
+-				tunnel.HandleTCPConn(inbound.NewHTTPS(request, conn, additions...))
++				stream, metadata := inbound.NewHTTPS(request, conn, additions...)
++				if metadata.InName == "route-probe" {
++					if authenticator == nil || resp != nil || metadata.DstPort != 443 {
++						break
++					}
++					stream = probeTunnel(ctx, stream)
++					if stream == nil {
++						break
++					}
++				}
++				tunnel.HandleTCPConn(stream, metadata)
+@@ -179,0 +193,30 @@ func responseWith(request *http.Request, statusCode int) *http.Response {
++
++// HTTPS metadata identifies CONNECT only. Inspect a bounded ClientHello without
++// sending TLS responses, then replay the original bytes to the tunnel.
++type probeConn struct {
++	net.Conn
++	input io.Reader
++}
++
++func (c probeConn) Read(p []byte) (int, error) { return c.input.Read(p) }
++func (c probeConn) Write([]byte) (int, error)  { return 0, io.ErrClosedPipe }
++
++func probeTunnel(ctx context.Context, conn net.Conn) net.Conn {
++	if conn.SetReadDeadline(time.Now().Add(2*time.Second)) != nil {
++		return nil
++	}
++	var prefix bytes.Buffer
++	peek := probeConn{conn, io.TeeReader(io.LimitReader(conn, 64<<10), &prefix)}
++	hello := false
++	parser := tls.Server(peek, &tls.Config{
++		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
++			hello = true
++			return nil, io.EOF
++		},
++	})
++	_ = parser.HandshakeContext(ctx)
++	if !hello || conn.SetReadDeadline(time.Time{}) != nil {
++		return nil
++	}
++	return N.NewCachedConn(conn, prefix.Bytes())
++}

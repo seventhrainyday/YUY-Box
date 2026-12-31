@@ -80,8 +80,8 @@ git init -q "$WORK/sing-box"
 cd "$WORK/sing-box"
 git fetch --depth 1 https://github.com/SagerNet/sing-box.git "refs/tags/$SING_BOX_TAG"
 
-# 只在已核对的源码快照中挂入 TUN 归属守卫和 FakeIP 持久化修复，复用 WORK 时不会叠加补丁。
-# 两份补丁与此提交逐行对应，变更版本时须同步核查普通路由、PreMatch 与缓存生命周期。
+# 只在已核对的源码快照中挂入 TUN 归属守卫、拨测入口和 FakeIP 持久化修复，复用 WORK 时不会叠加补丁。
+# 补丁与此提交逐行对应，变更版本时须同步核查 HTTP 入口、普通路由、PreMatch 与缓存生命周期。
 [ "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SING_BOX_COMMIT" ] || { echo "unexpected sing-box revision for Android app routing" >&2; exit 1; }
 SOURCE="$(mktemp -d "$WORK/libbox-source.XXXXXX")"
 trap 'rm -rf "$SOURCE"' EXIT
@@ -91,11 +91,13 @@ cd "$SOURCE"
 sha256sum --check --strict <<'EOF'
 70f4c3f7ceda5cfdbb20e55266ea8731a9dacc0b86a17031677a032f07a532e2  route/route.go
 fa5ed106caee563f8e2306e4443fe9fa7500737e5f5f384e652679627dd6f6a9  route/router.go
+83f3fb6813e40a137dac7a3c58f42d807e4fc8e5447964f50a57625f2d80199e  protocol/http/inbound.go
 d78007cc49fc589f07ec423bb15193ea2ea4773c8847836c2c17208883ab0eaa  dns/transport/fakeip/store.go
 0eb4b295f973a4898c7593aaa95ad91af7433b28006f960c640b52d306bf621e  experimental/cachefile/cache.go
 EOF
 git init -q
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/routes.patch"
+git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/route-probe.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/fakeip.patch"
 cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" route/
 cp "$ROOT/scripts/libbox/fakeip_cache_test.go" dns/transport/fakeip/

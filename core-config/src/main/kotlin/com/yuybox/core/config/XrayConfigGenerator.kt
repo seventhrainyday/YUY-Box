@@ -1105,8 +1105,9 @@ object XrayConfigGenerator : EngineConfigGenerator {
             }, outboundTag = if (finalIsBalancer) null else finalTag,
                 balancerTag = if (finalIsBalancer) finalTag else null)
             if (probe != null) {
-                // Xray field conditions are conjunctive. Reject UDP and non-443 traffic separately.
-                for ((key, value) in listOf("network" to "udp", "port" to "1-442,444-65535")) {
+                // Xray field conditions are conjunctive. The HTTP inbound also checks the
+                // CONNECT payload natively since protocol matchers cannot reject unknowns.
+                for ((key, value) in listOf("network" to "udp", "port" to "1-442,444-65535", "protocol" to "http")) {
                     routeRules += ruleObj({
                         putJsonArray("inboundTag") { add(JsonPrimitive(RouteProbeListener.TAG)) }
                         put(key, value)

@@ -930,8 +930,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             if (probe == null) {
                 ruleLines += "IN-TYPE,HTTP/HTTPS/SOCKS,$finalTag"
             } else {
-                // Mihomo's HTTPS type means HTTP CONNECT, not payload inspection. Require
-                // that tunnel on TCP/443 here. The probe client enforces TLS inside it.
+                // HTTPS identifies CONNECT. The private listener checks the TLS ClientHello before dispatch.
                 val diagnostic = "IN-NAME,${RouteProbeListener.TAG}"
                 val connect = "AND,((IN-TYPE,HTTPS),(NETWORK,tcp),(DST-PORT,443))"
                 ruleLines += "AND,(($diagnostic),(NOT,(($connect)))),REJECT"

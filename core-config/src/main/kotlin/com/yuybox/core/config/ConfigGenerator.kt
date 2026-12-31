@@ -1961,6 +1961,32 @@ private class Generator(private val request: ConfigRequest) {
     // 先生成路由规则 JSON 数组（同时登记规则集引用与相关校验）
     private fun buildRuleJsons(routeRules: List<RouteRule>): List<JsonObject> {
         val jsonRules = ArrayList<JsonObject>()
+        if (probe != null) {
+            // Check the authenticated tunnel's payload before even the DNS hijack rule.
+            // Allow a cold TLS client to start without extending the global sniff timeout.
+            jsonRules += buildJsonObject {
+                put("inbound", RouteProbeListener.TAG)
+                put("network", "tcp")
+                put("port", 443)
+                put("action", "sniff")
+                put("sniffer", "tls")
+                put("timeout", "2s")
+            }
+            jsonRules += buildJsonObject {
+                put("type", "logical")
+                put("mode", "and")
+                putJsonArray("rules") {
+                    add(buildJsonObject { put("inbound", RouteProbeListener.TAG) })
+                    add(buildJsonObject {
+                        put("network", "tcp")
+                        put("port", 443)
+                        put("protocol", "tls")
+                        put("invert", true)
+                    })
+                }
+                put("action", "reject")
+            }
+        }
         // sniff 是非终结动作：放在最前面，对连接做协议/域名嗅探后继续匹配后续规则。
         // 无条件生成 sniff：即使设置里关闭嗅探、FakeIP 也关闭，hijack-dns 的 protocol=dns 条件仍依赖 sniff，
         // 否则 DNS 劫持会静默失效（不劫持系统 DNS -> 直连泄漏）。
@@ -2008,19 +2034,6 @@ private class Generator(private val request: ConfigRequest) {
                 putJsonArray("inbound") { add(JsonPrimitive("mixed-in")) }
                 put("action", "route")
                 put("outbound", finalTag)
-            }
-            if (probe != null) jsonRules += buildJsonObject {
-                put("type", "logical")
-                put("mode", "and")
-                putJsonArray("rules") {
-                    add(buildJsonObject { put("inbound", RouteProbeListener.TAG) })
-                    add(buildJsonObject {
-                        put("network", "tcp")
-                        put("port", 443)
-                        put("invert", true)
-                    })
-                }
-                put("action", "reject")
             }
         }
         // 局域网域名三内核常驻过滤（规则/全局/直连三种模式都生成）：

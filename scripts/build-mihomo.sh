@@ -189,8 +189,9 @@ source_digest() (
 git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/android-owner.patch"
 git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/reality-compat.patch"
 git -C "$SRC" apply --unidiff-zero "$ROOT/mihomo-jni/dial-failure.patch"
+git -C "$SRC" apply --unidiff-zero --whitespace=error "$ROOT/mihomo-jni/route-probe.patch"
 
-[ "$(source_digest)" = f34be457b710f1e6a874f2d13b26e8f9a27c084b77a501c5c0acff840f423541 ] || die "patched mihomo checksum mismatch"
+[ "$(source_digest)" = d74f7b5068e47840866fea845b9dc356d194ab7683e1beb7a3cc754f4c895dcd ] || die "patched mihomo checksum mismatch"
 
 # --- 复制 wrapper 到 WORK，并把 mihomo 模块指向校验过的源码 ---
 BUILD_DIR="$WORK/wrapper"

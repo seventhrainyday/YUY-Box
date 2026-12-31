@@ -179,6 +179,7 @@ b6dae60824cdf053ba6a45bc17a1893e0b3cb763092d203ca5b2ff18cd7876e3  app/dns/cache_
 debf6a1b18d18bad553c4bfb00be236cd18cc6f88e8e76269de94820b13e5536  app/router/router.go
 492996ca66191309061068f7148db7894611d2726dfa74a17c1e607f66876b95  common/session/session.go
 56b859bc2bba1cdce3597f5d68682ad938b2e316b8c26f7016c7bbb071b35c9a  proxy/freedom/freedom.go
+5157e25a70325043c04bc463503e4512bd351dbbbee36cdb1551f13bc494dcb7  proxy/http/server.go
 507ee85c94db58cbd46b76b0140b063f65a4889f1bfef9ca559d439c7fdac389  proxy/tun/handler.go
 e93b0a519657d244754405ed30e4342a5632dc084bb5fc915ec5672a4804ef6b  proxy/tun/stack.go
 5cf8995d1f7002996844fe8e554fd85550d2ff428700014b23f2f10c486a2b5e  proxy/tun/tun_android.go
@@ -186,7 +187,7 @@ c24eae64a109472603630d9c51f0357f0c22601900f4980a9985aa0c79651714  proxy/tun/udp_
 7dcd8dffff115cf8803a6b54da8d71faf1645cd15471eb5788c65db960ec2e62  transport/internet/dialer.go
 EOF
   git init -q
-  for patch in android-owner dns-cache freedom-dns route-final tun-fd; do
+  for patch in android-owner dns-cache freedom-dns route-final route-probe tun-fd; do
     git apply --unidiff-zero --whitespace=error "$ROOT/xray-jni/$patch.patch"
   done
   cp "$ROOT/xray-jni/testdata/owner_udp_test.go" proxy/tun/

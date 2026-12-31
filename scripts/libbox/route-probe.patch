@@ -1,0 +1,18 @@
+diff --git a/protocol/http/inbound.go b/protocol/http/inbound.go
+--- a/protocol/http/inbound.go
++++ b/protocol/http/inbound.go
+@@ -98,0 +99,4 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adap
++		if h.Tag() == "route-probe" {
++			// Authentication errors in the pinned HTTP handler can contain the supplied password.
++			err = E.New("route probe request rejected")
++		}
+@@ -110,0 +115,9 @@ func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata a
++	if metadata.Inbound == "route-probe" {
++		// Only CONNECT passes through the original TCP socket. Other requests
++		// use an internal pipe, which may synthesize TLS for an absolute HTTPS URL.
++		peer, tcp := conn.RemoteAddr().(*net.TCPAddr)
++		if h.authenticator == nil || !loaded || !tcp || !peer.IP.IsLoopback() || metadata.Destination.Port != 443 {
++			N.CloseOnHandshakeFailure(conn, onClose, E.New("route probe requires a local CONNECT to port 443"))
++			return
++		}
++	}
