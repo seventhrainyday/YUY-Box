@@ -29,6 +29,7 @@ import com.yuybox.core.config.ConfigFormat
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.ServiceMode
 import io.nekohasekai.libbox.BridgeOptions
 import io.nekohasekai.libbox.BridgeSession
@@ -549,7 +550,7 @@ class SingBoxEngine internal constructor(
         options.addCommand(Libbox.CommandOutbounds)
         options.setStatusInterval(intervalNanos)
         val epoch = clientEpoch.incrementAndGet()
-        val client = Libbox.newCommandClient(ClientHandler(epoch), options)
+        val client = Libbox.newCommandClient(ClientHandler(epoch, session?.settings?.routeMode), options)
         try {
             client.connect()
         } catch (t: Throwable) {
@@ -669,7 +670,7 @@ class SingBoxEngine internal constructor(
 
     // ===================== CommandClientHandler =====================
 
-    private inner class ClientHandler(private val epoch: Int) : CommandClientHandler {
+    private inner class ClientHandler(private val epoch: Int, private val routeMode: RouteMode?) : CommandClientHandler {
         override fun connected() {
             if (epoch != clientEpoch.get()) return
             clientConnected = true
@@ -713,7 +714,7 @@ class SingBoxEngine internal constructor(
                 val entry = messageList.next() ?: continue
                 entries += EngineLog(
                     level = EngineLogLevel.fromOrdinal(entry.getLevel()),
-                    message = LogRedactor.redact(NetworkLogClassifier.classify(entry.getMessage())),
+                    message = LogRedactor.redact(NetworkLogClassifier.classify(entry.getMessage(), routeMode)),
                     seq = logSeq.incrementAndGet(),
                     time = now,
                 )

@@ -26,6 +26,7 @@ import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.ServiceMode
 import java.io.File
 import java.io.RandomAccessFile
@@ -635,7 +636,7 @@ class XrayEngine internal constructor(
                 logReplayDedup.reset()
             }
             val generation = logTailGeneration
-            logTailJob = scope.launch { logTailLoop(dir, generation) }
+            logTailJob = scope.launch { logTailLoop(dir, generation, session.settings.routeMode) }
         }
     }
 
@@ -652,7 +653,7 @@ class XrayEngine internal constructor(
         }
     }
 
-    private suspend fun CoroutineScope.logTailLoop(dir: String, generation: Long) {
+    private suspend fun CoroutineScope.logTailLoop(dir: String, generation: Long, routeMode: RouteMode) {
         val access = File(dir, "xray-access.log")
         val error = File(dir, "xray-error.log")
         while (isActive && !stopping) {
@@ -665,8 +666,8 @@ class XrayEngine internal constructor(
                 try {
                     // 每轮最多 4×256KiB，快速追上并触发轮转。
                     repeat(4) {
-                        readNewLines(access, accessOffset, now, EngineLogLevel.INFO, entries) { accessOffset = it }
-                        readNewLines(error, errorOffset, now, EngineLogLevel.WARN, entries) { errorOffset = it }
+                        readNewLines(access, accessOffset, now, EngineLogLevel.INFO, routeMode, entries) { accessOffset = it }
+                        readNewLines(error, errorOffset, now, EngineLogLevel.WARN, routeMode, entries) { errorOffset = it }
                         val accessRot = XrayLogFiles.rotateIfNeeded(access, accessOffset)
                         accessOffset = accessRot.offset
                         if (accessRot.droppedBytes > 0L) {
@@ -727,6 +728,7 @@ class XrayEngine internal constructor(
         startOffset: Long,
         now: Long,
         defaultLevel: EngineLogLevel,
+        routeMode: RouteMode,
         out: MutableList<EngineLog>,
         onOffset: (Long) -> Unit,
     ) {
@@ -756,7 +758,7 @@ class XrayEngine internal constructor(
                 val level = XrayLogParser.level(trimmed, defaultLevel)
                 out += EngineLog(
                     level = level,
-                    message = LogRedactor.redact(NetworkLogClassifier.classify(trimmed)),
+                    message = LogRedactor.redact(NetworkLogClassifier.classify(trimmed, routeMode)),
                     seq = logSeq.incrementAndGet(),
                     time = now,
                     pinned = false,

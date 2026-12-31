@@ -1,11 +1,64 @@
 package com.yuybox.app.logging
 
+import com.yuybox.core.model.RouteMode
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NetworkLogClassifierTest {
+    @Test
+    fun directTimeoutsExplainTheAppliedModeAcrossAllThreeKernels() {
+        val lines = listOf(
+            "outbound/direct[direct]: outbound connection to sample.example:443: i/o timeout",
+            "[TCP] dial DIRECT (match Match/) --> sample.example:443 error: i/o timeout",
+            "[Warning] proxy/freedom: failed to open connection to tcp:sample.example:443 > context deadline exceeded",
+            "accepted tcp:sample.example:443 [tun-in >> direct] i/o timeout",
+        )
+        for (raw in lines) {
+            val classified = NetworkLogClassifier.classify(raw, RouteMode.DIRECT)
+            assertTrue(classified, classified.startsWith("直连连接超时"))
+            assertTrue(classified, classified.contains("routeMode=direct"))
+            assertTrue(classified, classified.contains("当前为全直连模式"))
+            assertFalse(classified, classified.contains("代理服务器不可达"))
+            assertTrue(classified, classified.endsWith(raw))
+            for (mode in listOf(RouteMode.RULE, RouteMode.GLOBAL)) {
+                val otherMode = NetworkLogClassifier.classify(raw, mode)
+                assertTrue(otherMode, otherMode.startsWith("直连连接超时"))
+                assertFalse(otherMode, otherMode.contains("当前为全直连模式"))
+            }
+        }
+    }
+
+    @Test
+    fun proxyNamesContainingDirectDoNotImplyADirectFailure() {
+        for (raw in listOf(
+            "outbound/vless[direct-fast]: connection refused to sample.example:443",
+            "[TCP] dial direct-fast[p_proxy] (match Domain/) --> sample.example:443 error: i/o timeout",
+            "accepted tcp:sample.example:443 [tun-in >> direct-fast] i/o timeout",
+            "[TCP] dial group[p_direct-fast] (match Match/) --> sample.example:443 error: i/o timeout",
+        )) {
+            val classified = NetworkLogClassifier.classify(raw, RouteMode.DIRECT)
+            assertFalse(classified, classified.startsWith("直连"))
+            assertFalse(classified, classified.contains("当前为全直连模式"))
+            assertTrue(classified, classified.endsWith(raw))
+        }
+    }
+
+    @Test
+    fun directRefusalsAndGroupMembersUseNativeOutboundEvidence() {
+        for (raw in listOf(
+            "\u001B[31moutbound/direct[custom_tag]: connection refused to sample.example:443\u001B[0m",
+            "[TCP] dial group[DIRECT] (match Match/) --> sample.example:443 error: connection refused",
+            "accepted tcp:sample.example:443 [tun-in -> direct-lan] connection refused",
+        )) {
+            val classified = NetworkLogClassifier.classify(raw, RouteMode.RULE)
+            assertTrue(classified, classified.startsWith("直连连接被拒绝"))
+            assertTrue(classified, classified.contains("routeMode=rule"))
+            assertTrue(classified, classified.contains(raw))
+        }
+    }
+
     @Test
     fun unsupportedPatternsKeepOriginalLogWithoutCrashing() {
         val failed = NetworkLogPatterns { pattern ->

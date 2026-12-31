@@ -561,6 +561,7 @@ class MihomoEngine internal constructor(
 
     private fun startTelemetry(api: ClashApiClient) {
         telemetryJob?.cancel()
+        val logSettings = settings
         // 新会话/新内核实例：轮询退避与事件去重状态归零，避免上一次会话的退避/残留唤醒影响新会话。
         connectionsPollPolicy.reset()
         proxiesPollPolicy.reset()
@@ -569,7 +570,7 @@ class MihomoEngine internal constructor(
         lastProxiesSnapshot = null
         telemetryJob = scope.launch {
             launch { trafficLoop(api) }
-            launch { logsLoop(api) }
+            launch { logsLoop(api, logSettings) }
             launch { connectionsLoop(api) }
             launch { proxiesLoop(api) }
         }
@@ -623,8 +624,8 @@ class MihomoEngine internal constructor(
         }
     }
 
-    private suspend fun logsLoop(api: ClashApiClient) {
-        val level = when (settings.logLevel) {
+    private suspend fun logsLoop(api: ClashApiClient, logSettings: AppSettings) {
+        val level = when (logSettings.logLevel) {
             LogLevel.DEBUG -> "debug"
             LogLevel.INFO -> "info"
             LogLevel.WARN -> "warning"
@@ -639,7 +640,7 @@ class MihomoEngine internal constructor(
                             listOf(
                                 EngineLog(
                                     level = ClashApiParser.engineLogLevel(parsed.type),
-                                    message = LogRedactor.redact(NetworkLogClassifier.classify(parsed.payload)),
+                                    message = LogRedactor.redact(NetworkLogClassifier.classify(parsed.payload, logSettings.routeMode)),
                                     seq = logSeq.incrementAndGet(),
                                     time = System.currentTimeMillis(),
                                 ),

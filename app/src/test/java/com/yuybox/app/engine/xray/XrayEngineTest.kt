@@ -555,6 +555,39 @@ class XrayEngineTest {
     }
 
     @Test
+    fun directFailureLogsFollowTheSessionAcrossModeReloads() = runBlocking {
+        val dir = Files.createTempDirectory("xray-log-route-mode").toFile().absolutePath
+        val bridge = FakeBridge()
+        val engine = XrayEngine(bridge = bridge, pollIntervalMs = 60_000L)
+        val events = Channel<EngineEvent>(Channel.UNLIMITED)
+        val collector = launch(Dispatchers.Default) { engine.events.collect { events.trySend(it) } }
+        suspend fun nextTimeout(): String = withTimeout(6000) {
+            var found: String? = null
+            while (found == null) {
+                val event = events.receive()
+                if (event is EngineEvent.Logs) found = event.entries.firstOrNull { it.message.startsWith("直连连接超时") }?.message
+            }
+            found
+        }
+        try {
+            engine.start(session(workingDir = dir, settings = AppSettings(routeMode = RouteMode.DIRECT)), FakeHost())
+            File(dir, "xray-error.log").appendText("2026/12/27 00:00:00 [Warning] [901] proxy/freedom: i/o timeout\n")
+            val direct = nextTimeout()
+            assertTrue(direct, direct.contains("routeMode=direct"))
+            assertTrue(direct, direct.contains("当前为全直连模式"))
+            engine.reload(session(workingDir = dir, settings = AppSettings(routeMode = RouteMode.RULE)))
+            File(dir, "xray-error.log").appendText("2026/12/27 00:00:01 [Warning] [902] proxy/freedom: i/o timeout\n")
+            val rule = nextTimeout()
+            assertTrue(rule, rule.contains("routeMode=rule"))
+            assertFalse(rule, rule.contains("当前为全直连模式"))
+        } finally {
+            runCatching { engine.stop() }
+            collector.cancel()
+            File(dir).deleteRecursively()
+        }
+    }
+
+    @Test
     fun xrayAccessAndErrorLogsAreTailoredIntoEngineLogs() = runBlocking {
         val dir = Files.createTempDirectory("xray-log-tail").toFile().absolutePath
         val bridge = FakeBridge()
