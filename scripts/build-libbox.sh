@@ -104,6 +104,7 @@ b7f1ceca66e48365b1ef201def8fe5fd0fcf7eada69294f0ccc41d3713b68306  protocol/vless
 83f3fb6813e40a137dac7a3c58f42d807e4fc8e5447964f50a57625f2d80199e  protocol/http/inbound.go
 d78007cc49fc589f07ec423bb15193ea2ea4773c8847836c2c17208883ab0eaa  dns/transport/fakeip/store.go
 0eb4b295f973a4898c7593aaa95ad91af7433b28006f960c640b52d306bf621e  experimental/cachefile/cache.go
+ce1f12e28602b977d6eba528c744bb67f51a86d53bf84cbafcd501322cdd3572  daemon/instance.go
 EOF
 git init -q
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/routes.patch"
@@ -113,15 +114,18 @@ git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/route-probe.pa
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/fakeip.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/health.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/first-response.patch"
+git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/reload.patch"
 cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" route/
 cp "$ROOT/scripts/libbox/first_response.go" "$ROOT/scripts/libbox/first_response_test.go" route/
 cp "$ROOT/scripts/libbox/fakeip_cache_test.go" dns/transport/fakeip/
 cp "$ROOT/scripts/libbox/health_probe.go" experimental/libbox/
 cp "$ROOT/scripts/libbox/route_probe_test.go" daemon/
-CGO_ENABLED=0 go test -count=1 -v -run '^TestYuy(AppRoute|FakeIP)' ./route ./dns/transport/fakeip
+cp "$ROOT/scripts/libbox/reload_generation_test.go" route/
+cp "$ROOT/scripts/libbox/reload_order_test.go" daemon/
+CGO_ENABLED=0 go test -count=1 -v -run '^TestYuy(AppRoute|FakeIP|Reload)' ./route ./dns/transport/fakeip
 # The daemon tests instantiate the same libbox CommandServer as Android.
 # Its upstream oomprofile package links runtime/pprof internals.
-CGO_ENABLED=0 go test -count=1 -v -ldflags='-checklinkname=0' -run '^TestYuyRouteProbe' ./daemon
+CGO_ENABLED=0 go test -count=1 -v -ldflags='-checklinkname=0' -run '^TestYuy(RouteProbe|Reload)' ./daemon
 
 # --- gomobile bind（四 ABI） ---
 mkdir -p "$(dirname "$OUT_AAR")"

@@ -1,0 +1,77 @@
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -35,14 +35,17 @@
+ var _ adapter.ConnectionManager = (*ConnectionManager)(nil)
+ 
+ type ConnectionManager struct {
++	ctx            context.Context
+ 	logger         logger.ContextLogger
+ 	urlTestHistory *urltest.HistoryStorage
+ 	access         sync.Mutex
+ 	connections    list.List[io.Closer]
++	closed         bool
+ }
+ 
+ func NewConnectionManager(ctx context.Context, logger logger.ContextLogger) *ConnectionManager {
+ 	return &ConnectionManager{
++		ctx:            ctx,
+ 		logger:         logger,
+ 		urlTestHistory: service.PtrFromContext[urltest.HistoryStorage](ctx),
+ 	}
+@@ -53,6 +56,9 @@
+ 		return nil
+ 	}
+ 	scope.Add(func() error {
++		m.access.Lock()
++		m.closed = true
++		m.access.Unlock()
+ 		m.CloseAll()
+ 		return nil
+ 	})
+@@ -82,6 +88,13 @@
+ 
+ func (m *ConnectionManager) TrackConn(conn net.Conn) net.Conn {
+ 	m.access.Lock()
++	// A canceled generation can still receive a late successful dial.
++	// Refuse it even before the final scope cleanup reaches this manager.
++	if m.closed || m.ctx.Err() != nil {
++		m.access.Unlock()
++		_ = conn.Close()
++		return conn
++	}
+ 	element := m.connections.PushBack(conn)
+ 	m.access.Unlock()
+ 	return &trackedConn{
+@@ -93,6 +106,13 @@
+ 
+ func (m *ConnectionManager) TrackPacketConn(conn net.PacketConn) net.PacketConn {
+ 	m.access.Lock()
++	// A canceled generation can still receive a late successful dial.
++	// Refuse it even before the final scope cleanup reaches this manager.
++	if m.closed || m.ctx.Err() != nil {
++		m.access.Unlock()
++		_ = conn.Close()
++		return conn
++	}
+ 	element := m.connections.PushBack(conn)
+ 	m.access.Unlock()
+ 	return &trackedPacketConn{
+--- a/daemon/instance.go
++++ b/daemon/instance.go
+@@ -166,6 +166,16 @@
+ 
+ func (i *Instance) Close() error {
+ 	i.cancel()
++	// A mode change replaces the TUN stack. Close both browser-facing and
++	// outbound sockets while the old TUN can still deliver their termination.
++	// Keep cache-file/FakeIP cleanup in its normal order so existing browser
++	// DNS entries can be restored by the next instance.
++	if i.trafficManager != nil {
++		i.trafficManager.CloseAllConnections()
++	}
++	if i.connectionManager != nil {
++		i.connectionManager.CloseAll()
++	}
+ 	if i.pauseCallback != nil {
+ 		i.pauseManager.UnregisterCallback(i.pauseCallback)
+ 		i.pauseCallback = nil
