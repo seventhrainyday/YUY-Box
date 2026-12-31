@@ -465,3 +465,28 @@ func TestAppRouteFailedRealityDial(t *testing.T) {
 		}
 	}
 }
+
+func TestAppRouteIPv6BeforeSniff(t *testing.T) {
+	defer currentRoute.Store(currentRoute.Load())
+	for _, enabled := range []bool{false, true} {
+		cfg, err := config.Parse([]byte(fmt.Sprintf("ipv6: %t\ndns: {ipv6: false}\n", enabled)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := makeRouteSession(cfg, true, 9)
+		if err != nil {
+			t.Fatal(err)
+		}
+		currentRoute.Store(s)
+		for _, network := range []M.NetWork{M.TCP, M.UDP} {
+			for _, addr := range []string{"2001:db8::2", "192.0.2.1"} {
+				m := &M.Metadata{Type: M.TUN, NetWork: network, DstIP: netip.MustParseAddr(addr), DstPort: 443}
+				_, err = findAndroidOwner(m)
+				blocked := m.DstIP.Is6() && !enabled
+				if (err != nil) != blocked || (m.OwnerSession == 0) != blocked {
+					t.Fatalf("ipv6=%t network=%v address=%s: wrong admission", enabled, network, addr)
+				}
+			}
+		}
+	}
+}

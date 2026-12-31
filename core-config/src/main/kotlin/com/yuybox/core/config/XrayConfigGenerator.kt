@@ -1094,6 +1094,8 @@ object XrayConfigGenerator : EngineConfigGenerator {
         }, outboundTag = "block", balancerTag = null)
         if (settings.ipv6Mode == Ipv6Mode.DISABLED) {
             routeRules += ruleObj({
+                // The Android TUN also applies this policy before sniffing can replace the IP.
+                put("ruleTag", "yuy-block-ipv6")
                 putJsonArray("ip") { add(JsonPrimitive("::/0")) }
             }, outboundTag = "block", balancerTag = null)
         }

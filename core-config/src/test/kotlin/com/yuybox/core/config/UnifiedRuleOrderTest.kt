@@ -5,6 +5,7 @@ import com.yuybox.core.model.DnsRuleType
 import com.yuybox.core.model.DnsTarget
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.TunStack
@@ -233,6 +234,26 @@ class UnifiedRuleOrderTest {
                 assertEquals("stack: \"${expected.wire}\"", actual)
                 assertEquals(rule.enabled && stack != TunStack.GVISOR, result.warnings.any { it.code == "MIHOMO_APP_TUN_GVISOR" })
                 assertEquals(rule.enabled, yamlRuleLines(result.content).any { it.startsWith("UID,10123,") })
+            }
+        }
+    }
+
+    @Test
+    fun mihomoAndroidAllowlistKeepsTcpInTunEvenWithoutAppRules() {
+        val original = request()
+        for (stack in TunStack.entries) {
+            for (mode in RouteMode.entries) {
+                val settings = original.settings.copy(
+                    tunStack = stack,
+                    routeMode = mode,
+                    perAppVpnEnabled = true,
+                    perAppVpnMode = PerAppVpnMode.ALLOWLIST,
+                    perAppVpnPackages = listOf("com.example.app"),
+                )
+                val result = success(original.copy(settings = settings), KernelEngine.MIHOMO)
+                assertTrue(result.content.lineSequence().any { it.trim() == "stack: \"gvisor\"" })
+                assertEquals(stack != TunStack.GVISOR, result.warnings.any { it.code == "MIHOMO_APP_TUN_GVISOR" })
+                assertFalse(result.content.contains("find-process-mode"))
             }
         }
     }

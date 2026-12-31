@@ -76,10 +76,23 @@ diff --git a/proxy/tun/stack.go b/proxy/tun/stack.go
 index 62dd71b..e352e53 100644
 --- a/proxy/tun/stack.go
 +++ b/proxy/tun/stack.go
-@@ -119,0 +120,3 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
+@@ -47,0 +48,3 @@ type StackOptions struct {
++// AndroidBlockIPv6Key applies only to the app-facing TUN, never outbound stacks.
++type AndroidBlockIPv6Key struct{}
++
+@@ -60,0 +64 @@ type stack struct {
++	blockIPv6 bool
+@@ -119,0 +124,4 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 +		if tun, ok := handler.(*Handler); ok {
 +			s.udp.ownerGuard = tun.ownerGuard
++			s.blockIPv6, _ = ctx.Value(AndroidBlockIPv6Key{}).(bool)
 +		}
+@@ -222,0 +231,5 @@ func (s *stack) input(b []byte, rest int) {
++	// Drop the original IP packet before TCP setup or UDP flow reuse. TLS,
++	// HTTP, QUIC and FakeDNS can replace the destination before routing.
++	if s.blockIPv6 && len(b) > 0 && b[0]>>4 == 6 {
++		return
++	}
 diff --git a/proxy/tun/udp_fullcone.go b/proxy/tun/udp_fullcone.go
 index 11fab6e..df06ac7 100644
 --- a/proxy/tun/udp_fullcone.go

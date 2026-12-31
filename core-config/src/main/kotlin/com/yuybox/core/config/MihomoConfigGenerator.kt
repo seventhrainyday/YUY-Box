@@ -11,6 +11,7 @@ import com.yuybox.core.model.IpStrategy
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.PerAppVpnMode
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
@@ -1433,13 +1434,15 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         if (settings.serviceMode == ServiceMode.VPN) {
             root["tun"] = LinkedHashMap<String, Any?>().apply {
                 put("enable", true)
-                // The Android host is excluded from this VPN. Keep the TCP handshake
-                // inside the TUN instead of routing a host listener's reply back into it.
-                val appTun = request.platform.isAndroid && appRulesEnabled
+                // The Android allowlist excludes the host listener in every route mode.
+                // Both mixed and system need its TCP replies to return through the TUN.
+                val allowlist = settings.perAppVpnEnabled && settings.perAppVpnMode == PerAppVpnMode.ALLOWLIST
+                val appTun = request.platform.isAndroid && (allowlist || appRulesEnabled)
                 if (appTun && settings.tunStack != TunStack.GVISOR) {
+                    val reason = if (allowlist) "分应用白名单" else "按应用规则"
                     warn(
                         "MIHOMO_APP_TUN_GVISOR", "settings.tunStack",
-                        "Mihomo 按应用规则使用 gVisor 在 VPN 内完成 TCP 握手，本次连接未使用所选的 ${settings.tunStack.wire} 栈",
+                        "Mihomo 启用$reason 时使用 gVisor 在 VPN 内完成 TCP 握手，本次连接未使用所选的 ${settings.tunStack.wire} 栈",
                     )
                 }
                 put("stack", if (appTun) TunStack.GVISOR.wire else settings.tunStack.wire)

@@ -49,6 +49,14 @@ func ownerContext(config *core.Config, fd int, guard *session.AndroidOwnerGuard)
 		}
 		routes := value.(*router.Config)
 		for _, rule := range routes.Rule {
+			// Only the generator's reserved marker denotes a session-wide ban.
+			// A user ::/0 rule can be conditional or follow an earlier allow.
+			if hasTun && rule.RuleTag == "yuy-block-ipv6" {
+				if rule.GetTag() != "block" {
+					return nil, errors.New("xray: invalid Android IPv6 block rule")
+				}
+				ctx = context.WithValue(ctx, tun.AndroidBlockIPv6Key{}, true)
+			}
 			if !strings.HasPrefix(rule.RuleTag, "yuy-app-") && len(rule.UserEmail) == 0 {
 				continue
 			}

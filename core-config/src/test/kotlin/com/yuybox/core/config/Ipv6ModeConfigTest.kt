@@ -45,6 +45,8 @@ class Ipv6ModeConfigTest {
         val on = content(request(Ipv6Mode.ENABLED, true, fakeIp = true), KernelEngine.XRAY)
         assertTrue(off.contains("\"queryStrategy\":\"UseIPv4\"") || off.contains("\"queryStrategy\": \"UseIPv4\""))
         assertFalse(off.contains("2001:2::/48"))
+        assertTrue(off.contains("yuy-block-ipv6"))
+        assertFalse(on.contains("yuy-block-ipv6"))
         assertEquals(off, autoOff)
         assertEquals(on, autoOn)
         assertTrue(on.contains("2001:2::/48"))

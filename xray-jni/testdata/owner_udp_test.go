@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -8,6 +9,41 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 )
+
+func TestAndroidKernelTunIPv6Admission(t *testing.T) {
+	for _, tc := range []struct {
+		name, src, dst string
+		disabled, drop bool
+	}{
+		{"disabled", "[2001:db8::1]:42100", "[2001:db8::2]:443", true, true},
+		{"enabled", "[2001:db8::1]:42100", "[2001:db8::2]:443", false, false},
+		{"ipv4-dns", "192.0.2.1:42100", "192.0.2.2:53", true, false},
+		{"ipv4-fakedns", "192.0.2.1:42100", "198.18.0.2:443", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, l := newPeer(t, tc.src, tc.dst)
+			ctx := context.WithValue(t.Context(), AndroidBlockIPv6Key{}, tc.disabled)
+			ipStack, err := NewStack(ctx, StackOptions{Tun: l, MTU: testMTU}, &Handler{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := ipStack.(*stack)
+			defer s.Close()
+			// Input is synchronous up to the TCP SYN-ACK and UDP flow registration.
+			s.udp.handleConnection = func(net.Conn, net.Destination) {}
+			s.Input(p.bytes(p.seq, tcpSyn, nil, nil))
+			s.Input(udpPacket(p.src, p.dst, []byte{1}))
+			s.Input(ping(p.src.Addr(), p.dst.Addr()))
+			if tc.drop {
+				if len(s.conns) != 0 || len(s.udp.udpConns) != 0 || len(p.sent) != 0 {
+					t.Fatal("disabled IPv6 reached the transport stack before sniffing")
+				}
+			} else if len(s.conns) != 1 || len(s.udp.udpConns) != 1 || len(p.sent) < 2 {
+				t.Fatal("allowed TCP, UDP or ICMP packet did not reach the transport stack")
+			}
+		})
+	}
+}
 
 func TestAndroidOwnerUDPReuse(t *testing.T) {
 	src := net.UDPDestination(net.ParseAddress("2001:db8::2"), 42222)

@@ -25,8 +25,9 @@ import (
 // The callbacks are fixed at init, only the session changes. No lifecycle lock
 // is taken by a flow (the TUN listener may be joining it during shutdown).
 type routeSession struct {
-	epoch    uint64
-	required bool
+	epoch     uint64
+	required  bool
+	blockIPv6 bool
 	// Key by the exact compiled rule passed back by tunnel.match. Matching
 	// on payload or outbound alone would conflate duplicates and inversions.
 	appRules map[M.Rule]string
@@ -97,7 +98,7 @@ func supportedUIDRule(rule M.Rule) bool {
 }
 
 func makeRouteSession(cfg *config.Config, hasTun bool, epoch uint64) (*routeSession, error) {
-	s := &routeSession{epoch: epoch, lookup: lookupUid, report: reportRoute}
+	s := &routeSession{epoch: epoch, lookup: lookupUid, report: reportRoute, blockIPv6: hasTun && !cfg.General.IPv6}
 	for index, rule := range cfg.Rules {
 		if !needsOwner(rule) {
 			continue
@@ -126,6 +127,11 @@ func makeRouteSession(cfg *config.Config, hasTun bool, epoch uint64) (*routeSess
 func findAndroidOwner(m *M.Metadata) (string, error) {
 	s := currentRoute.Load()
 	if s == nil || m.Type != M.TUN {
+		return "", process.ErrNotFound
+	}
+	// TUN metadata still has the original IPs here. After sniffing an SNI
+	// the destination can be a domain and no longer match IP-CIDR6,::/0.
+	if s.blockIPv6 && (m.SrcIP.Is6() || m.DstIP.Is6()) {
 		return "", process.ErrNotFound
 	}
 	m.OwnerSession = s.epoch

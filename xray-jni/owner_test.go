@@ -281,3 +281,30 @@ func TestAndroidOwnerUnguardedDispatch(t *testing.T) {
 		inst.Close()
 	}
 }
+
+func TestAndroidOwnerTunIPv6Policy(t *testing.T) {
+	for _, tc := range []struct {
+		tag, outbound    string
+		blocked, invalid bool
+	}{
+		{"yuy-block-ipv6", "block", true, false},
+		{"user-rule", "block", false, false},
+		{"yuy-block-ipv6", "direct", false, true},
+	} {
+		const input = `{
+			"inbounds":[{"tag":"tun-in","protocol":"tun","settings":{"name":"testtun"}}],
+			"routing":{"rules":[{"type":"field","ruleTag":"%s","ip":["::/0"],"outboundTag":"%s"}]}
+		}`
+		cfg, err := serial.LoadJSONConfig(strings.NewReader(fmt.Sprintf(input, tc.tag, tc.outbound)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, err := ownerContext(cfg, 1, nil)
+		if (err != nil) != tc.invalid {
+			t.Fatalf("bad IPv6 policy validation for %s: %v", tc.tag, err)
+		}
+		if err == nil && (ctx.Value(tun.AndroidBlockIPv6Key{}) == true) != tc.blocked {
+			t.Fatal("wrong TUN IPv6 policy")
+		}
+	}
+}
