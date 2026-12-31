@@ -8,6 +8,32 @@ import org.junit.Test
 
 class NetworkLogClassifierTest {
     @Test
+    fun proxySocketFailuresAreDistinctFromTlsFirstResponseTimeouts() {
+        for (endpoint in listOf("192.0.2.10:8443", "[2001:db8::10]:8443", "node.example:8443")) {
+            val raw = "[123456 5.0s] connection: open connection to cdn.example:443 using outbound/vless[p_node]: dial tcp $endpoint: i/o timeout"
+            val classified = NetworkLogClassifier.classify(raw, RouteMode.GLOBAL)
+            assertTrue(classified, classified.startsWith("代理端点 TCP 连接超时"))
+            assertTrue(classified, classified.contains("routeMode=global"))
+            assertTrue(classified, classified.endsWith(raw))
+            val refused = NetworkLogClassifier.classify(raw.replace("i/o timeout", "connect: connection refused"))
+            assertTrue(refused, refused.startsWith("代理端点 TCP 连接被拒绝"))
+        }
+        val response = "[123456 15s] connection: [proxy-stage] stage=tls-first-response outcome=timeout outbound=p_node destination=domain budgetMs=15000 TLS first response timed out after sending client payload; proxy transport was ready"
+        val classified = NetworkLogClassifier.classify(response, RouteMode.RULE)
+        assertTrue(classified, classified.startsWith("TLS 首次响应超时"))
+        assertTrue(classified, classified.contains("代理传输已建立且已发送客户端数据"))
+        assertTrue(classified, classified.endsWith(response))
+        val direct = NetworkLogClassifier.classify("outbound/direct[direct]: dial tcp 192.0.2.10:443: i/o timeout", RouteMode.DIRECT)
+        assertTrue(direct, direct.startsWith("直连连接超时"))
+        val unknown = NetworkLogClassifier.classify("outbound/vless[p_node]: context deadline exceeded")
+        assertFalse(unknown, unknown.startsWith("代理端点 TCP"))
+        for (stage in listOf("transport outcome=ready", "tls-client-payload outcome=sent", "tls-first-response outcome=received")) {
+            val ready = "[proxy-stage] stage=$stage outbound=p_node destination=domain"
+            assertEquals(ready, NetworkLogClassifier.classify(ready))
+        }
+    }
+
+    @Test
     fun directTimeoutsExplainTheAppliedModeAcrossAllThreeKernels() {
         val lines = listOf(
             "outbound/direct[direct]: outbound connection to sample.example:443: i/o timeout",

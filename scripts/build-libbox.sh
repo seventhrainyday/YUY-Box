@@ -112,7 +112,9 @@ git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/packages.patch
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/route-probe.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/fakeip.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/health.patch"
+git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/first-response.patch"
 cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" route/
+cp "$ROOT/scripts/libbox/first_response.go" "$ROOT/scripts/libbox/first_response_test.go" route/
 cp "$ROOT/scripts/libbox/fakeip_cache_test.go" dns/transport/fakeip/
 cp "$ROOT/scripts/libbox/health_probe.go" experimental/libbox/
 cp "$ROOT/scripts/libbox/route_probe_test.go" daemon/

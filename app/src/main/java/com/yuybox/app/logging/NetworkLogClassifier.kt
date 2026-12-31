@@ -20,6 +20,7 @@ internal class NetworkLogPatterns(private val compiler: (String) -> Regex = { Re
     val target = compile("""(?i)(?:to |--> |accepted (?:tcp|udp):)([A-Za-z0-9_.\-\[\]:]+:\d{1,5})""")
     val refused = compile("""(?i)connection refused|connect: connection refused|握手.*refused""")
     val timeout = compile("""(?i)i/o timeout|context deadline exceeded|timed out""")
+    val tcpSocketDial = compile("""(?i)\bdial\s+tcp(?:4|6)?\s+(?:\[[0-9a-f:%.]+]|[A-Za-z0-9_.-]+):\d{1,5}:\s""")
     val xrayOutboundFailure = compile("""(?i)failed\s+to\s+process\s+outbound""")
 }
 
@@ -67,10 +68,18 @@ object NetworkLogClassifier {
         val directChoice = if (direct && routeMode == RouteMode.DIRECT)
             "；当前为全直连模式，代理节点与用户分流规则不参与此连接，可切换规则或全局模式后重试" else ""
         return when {
+            plain.contains("[proxy-stage] stage=tls-first-response outcome=timeout") ->
+                "TLS 首次响应超时：代理传输已建立且已发送客户端数据，尚未收到响应；需核查节点侧解析及目标链路$suffix；原始：$message"
             direct && patterns.refused?.containsMatchIn(plain) == true ->
                 "直连连接被拒绝：直连目标端口拒绝连接$suffix$directChoice；原始：$message"
             direct && patterns.timeout?.containsMatchIn(plain) == true ->
                 "直连连接超时：直连目标或当前网络无响应$suffix$directChoice；原始：$message"
+            singBox != null && !direct && patterns.tcpSocketDial?.containsMatchIn(plain) == true &&
+                patterns.timeout?.containsMatchIn(plain) == true ->
+                "代理端点 TCP 连接超时：当前网络到节点的 TCP 连接未建立$suffix；原始：$message"
+            singBox != null && !direct && patterns.tcpSocketDial?.containsMatchIn(plain) == true &&
+                patterns.refused?.containsMatchIn(plain) == true ->
+                "代理端点 TCP 连接被拒绝：节点端口拒绝了当前网络的连接$suffix；原始：$message"
             patterns.refused?.containsMatchIn(plain) == true ->
                 "连接被拒绝：目标端口拒绝或代理服务器不可达$suffix；原始：$message"
             patterns.timeout?.containsMatchIn(plain) == true ->

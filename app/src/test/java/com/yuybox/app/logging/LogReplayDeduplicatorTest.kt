@@ -8,6 +8,22 @@ import java.util.regex.PatternSyntaxException
 
 class LogReplayDeduplicatorTest {
     @Test
+    fun proxyTransportAndFirstResponseStagesSurvivePersistentReplayDeduplication() {
+        val dedup = LogReplayDeduplicator()
+        // The native pre/post-dial text is identical and therefore cannot
+        // serve as transport progress evidence in an exported phone log.
+        val dial = "INFO[0000] [123456 5ms] outbound/vless[p_node]: outbound connection to cdn.example:443"
+        assertTrue(dedup.accept(dial))
+        assertFalse(dedup.accept(dial.replace("5ms", "400ms")))
+        for (stage in listOf("transport outcome=ready", "tls-client-payload outcome=sent", "tls-first-response outcome=timeout")) {
+            val raw = "INFO[0000] [123456 15s] connection: [proxy-stage] stage=$stage outbound=p_node destination=domain"
+            val classified = NetworkLogClassifier.classify(raw)
+            assertTrue(stage, dedup.accept(classified))
+            assertFalse(stage, dedup.accept(classified))
+        }
+    }
+
+    @Test
     fun unsupportedReplayPatternRetainsLogsAndKeepsCompatibleParser() {
         var first = true
         var compilations = 0

@@ -1,0 +1,6 @@
+diff --git a/route/conn.go b/route/conn.go
+index 7078936..e0d27aa 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -134,0 +135 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
++	remoteConn, onClose = m.guardProxyTLSResponse(ctx, this, conn, remoteConn, metadata, onClose)

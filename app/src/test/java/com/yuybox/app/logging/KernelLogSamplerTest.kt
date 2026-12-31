@@ -51,6 +51,9 @@ class KernelLogSamplerTest {
             add(EngineLog(EngineLogLevel.INFO, "outbound/direct[direct]: outbound connection to sample.example"))
             add(EngineLog(EngineLogLevel.DEBUG, "router: match[2] => route(proxy)"))
             add(EngineLog(EngineLogLevel.DEBUG, "router: match[2] => reject"))
+            for (stage in listOf("transport outcome=ready", "tls-client-payload outcome=sent", "tls-first-response outcome=received", "tls-first-response outcome=timeout")) {
+                add(EngineLog(EngineLogLevel.INFO, "[proxy-stage] stage=$stage outbound=p_node destination=domain"))
+            }
         }
         repeat(10) {
             assertEquals(critical, critical.flatMap { sampler.sample(it, "sing-box", 1_000L) })
