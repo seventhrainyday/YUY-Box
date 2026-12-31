@@ -23,11 +23,14 @@ import org.junit.Test
 
 class NodePresentationTest {
     @Test fun staleEngineSampleCannotRestoreAnInvalidatedMeasurement() {
-        val cleared = LatencyRecord("a", null, null, 50_321, listOf(40))
+        val cleared = LatencyRecord("a", null, null, 50_321, listOf(40), failedAt = 50_321)
         val delay = DelayInfo("p_a", "url", 30, 50)
         val state = UiState(profileTags = mapOf("a" to delay.tag), latencies = mapOf("a" to cleared),
             outboundDelays = mapOf(delay.tag to delay))
         assertNull(nodeMeasuredLatency(state, "a"))
+        val tcp = cleared.copy(tcpMs = 17)
+        assertEquals(17, nodeMeasuredLatency(state.copy(latencies = mapOf("a" to tcp)), "a"))
+        assertEquals(30, nodeMeasuredLatency(state.copy(latencies = mapOf("a" to tcp.copy(failedAt = 0))), "a"))
         val fresh = state.copy(outboundDelays = mapOf(delay.tag to delay.copy(timeSeconds = 51)))
         assertEquals(30, nodeMeasuredLatency(fresh, "a"))
     }

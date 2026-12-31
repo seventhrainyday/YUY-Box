@@ -50,6 +50,7 @@ android {
     namespace = "com.yuybox.app"
     compileSdk = 37
     compileSdkMinor = 1
+    sourceSets["androidTest"].assets.srcDir("$projectDir/schemas")
 
     defaultConfig {
         applicationId = "com.yuybox.app"

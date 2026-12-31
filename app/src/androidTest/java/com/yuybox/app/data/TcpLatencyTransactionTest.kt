@@ -64,6 +64,7 @@ class TcpLatencyTransactionTest {
         val reset = repo.snapshotLatencies().getValue(node.id)
         assertNull(reset.tcpMs)
         assertNull(reset.urlMs)
+        assertEquals(50_100L, reset.failedAt)
         assertTrue(reset.history.isEmpty())
         assertNull(repo.tcpTarget(node))
         val fresh = checkNotNull(repo.tcpTarget(repo.snapshotProfiles().single()))
@@ -94,21 +95,52 @@ class TcpLatencyTransactionTest {
         repo.saveProfile(node, now = 1)
         val target = checkNotNull(repo.tcpTarget(repo.snapshotProfiles().single()))
         assertTrue(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(21)) { true })
-        repo.recordUrlLatency(node.id, 32, now = repo.snapshotLatencies().getValue(node.id).testedAt + 1000L) { true }
+        val tcpSecond = repo.snapshotLatencies().getValue(node.id).testedAt / 1000L * 1000L
+        assertTrue(repo.recordUrlLatency(node.id, 32, now = tcpSecond) { true })
         val measured = repo.snapshotLatencies()
         var checks = 0
         assertFalse(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(90)) { ++checks < 3 })
         assertEquals(3, checks)
         assertEquals(measured, repo.snapshotLatencies())
+        // A TCP timeout cannot refresh, invalidate or age a still-valid URL result.
+        assertTrue(repo.recordTcpLatency(target, TcpProbeOutcome.Timeout) { true })
+        val urlOnly = measured.getValue(node.id).copy(tcpMs = null)
+        assertEquals(urlOnly, repo.snapshotLatencies().getValue(node.id))
+        assertTrue(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(23)) { true })
+        assertEquals(urlOnly.copy(tcpMs = 23, history = listOf(21, 32, 23)), repo.snapshotLatencies().getValue(node.id))
         assertTrue(repo.recordTcpLatency(target, TcpProbeOutcome.ProtectFailed) { true })
         val failed = repo.snapshotLatencies().getValue(node.id)
         assertNull(failed.tcpMs)
         assertNull(failed.urlMs)
-        assertEquals(listOf(21, 32), failed.history)
-        repo.recordUrlLatency(node.id, 32, now = failed.testedAt - 1000L) { true }
+        assertEquals(failed.testedAt, failed.failedAt)
+        assertEquals(listOf(21, 32, 23), failed.history)
+        assertFalse(repo.recordUrlLatency(node.id, 32, now = failed.testedAt - 1000L) { true })
+        assertFalse(repo.recordUrlLatency(node.id, 32, now = failed.testedAt) { true })
         assertEquals(failed, repo.snapshotLatencies().getValue(node.id))
         repo.recordUrlLatency(node.id, 43, now = failed.testedAt + 1000L) { true }
         assertEquals(43, repo.snapshotLatencies().getValue(node.id).urlMs)
+    }
+
+    @Test fun urlFailureSurvivesAnInterveningTcpSuccessWithoutSuppressingTheNextSecond() = withRepo { repo ->
+        repo.saveProfile(node, now = 1)
+        val target = checkNotNull(repo.tcpTarget(repo.snapshotProfiles().single()))
+        assertTrue(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(21)) { true })
+        // A fixed future sample second avoids a wall-clock boundary between the Room transactions.
+        val second = (System.currentTimeMillis() / 1000L + 60) * 1000L
+        assertTrue(repo.recordUrlLatency(node.id, 32, now = second) { true })
+        assertTrue(repo.recordUrlLatency(node.id, null, now = second) { true })
+        assertTrue(repo.recordTcpLatency(target, TcpProbeOutcome.Ok(26)) { true })
+        val retry = repo.snapshotLatencies().getValue(node.id)
+        assertEquals(second, retry.failedAt)
+        assertEquals(26, retry.tcpMs)
+        assertNull(retry.urlMs)
+        assertFalse(repo.recordUrlLatency(node.id, 32, now = second + 999) { true })
+        assertEquals(retry, repo.snapshotLatencies().getValue(node.id))
+        assertTrue(repo.recordUrlLatency(node.id, 37, now = second + 1000) { true })
+        val recovered = repo.snapshotLatencies().getValue(node.id)
+        assertEquals(37, recovered.urlMs)
+        assertEquals(second, recovered.failedAt)
+        assertEquals(listOf(21, 32, 26, 37), recovered.history)
     }
 
     @Test fun replayAndInFlightWritesCannotCrossDeletionImportOrRestore() = withRepo { repo ->
@@ -130,6 +162,7 @@ class TcpLatencyTransactionTest {
             val empty = repo.snapshotLatencies().getValue(node.id)
             assertNull(empty.tcpMs)
             assertNull(empty.urlMs)
+            assertEquals(10_100L, empty.failedAt)
             assertTrue(empty.history.isEmpty())
         }
         checkRecreation {
@@ -147,6 +180,13 @@ class TcpLatencyTransactionTest {
         assertNull(repo.snapshotLatencies().getValue(node.id).urlMs)
         assertTrue(repo.recordUrlLatency(node.id, 28, now = 13_000L) { it == live })
         assertEquals(listOf(28), repo.snapshotLatencies().getValue(node.id).history)
+        repo.clearLatencies(setOf(node.id))
+        val cleared = repo.snapshotLatencies().getValue(node.id)
+        assertEquals(cleared.testedAt, cleared.failedAt)
+        assertTrue(cleared.history.isEmpty())
+        assertFalse(repo.recordUrlLatency(node.id, 28, now = cleared.testedAt) { true })
+        assertTrue(repo.recordUrlLatency(node.id, 32, now = cleared.testedAt + 1000L) { true })
+        assertEquals(listOf(32), repo.snapshotLatencies().getValue(node.id).history)
     }
 
     @Test fun subscriptionRefreshPreservesStableTargetsAndFencesReappearingIds() = withRepo { repo ->
@@ -165,6 +205,8 @@ class TcpLatencyTransactionTest {
         val remapped = repo.snapshotLatencies().getValue(renamed.id)
         assertNull(remapped.urlMs)
         assertEquals(listOf(20), remapped.history)
+        assertEquals(3500L, remapped.failedAt)
+        assertFalse(repo.recordUrlLatency(renamed.id, 20, now = 3999L) { it == renamed })
         repo.replaceSubscriptionProfiles(sub.id, emptyList(), now = 4000L)
         assertTrue(repo.snapshotLatencies().isEmpty())
         repo.replaceSubscriptionProfiles(sub.id, listOf(node), now = 5000L)

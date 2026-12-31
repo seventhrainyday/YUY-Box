@@ -185,8 +185,12 @@ class YuyRepository(
             tcpMs = entity.tcpMs,
             urlMs = entity.urlMs,
             testedAt = entity.testedAt,
+            failedAt = entity.failedAt,
             history = entity.historyCsv?.split(',')?.mapNotNull { it.trim().toIntOrNull() }.orEmpty(),
         )
+
+    private fun invalidatedLatency(id: String, now: Long, historyCsv: String? = null) =
+        LatencyEntity(id, tcpMs = null, urlMs = null, testedAt = now, historyCsv = historyCsv, failedAt = now)
 
     // ---------- 加密写入 ----------
     private fun profileEntity(profile: ProxyProfile): ProfileEntity {
@@ -215,7 +219,7 @@ class YuyRepository(
             if (old != null && old.sameLatencyTarget(profile)) {
                 profile.copy(latencyGeneration = old.latencyGeneration)
             } else {
-                invalidated += LatencyEntity(profile.id, null, null, now, null)
+                invalidated += invalidatedLatency(profile.id, now)
                 profile.copy(latencyGeneration = stamp)
             }
         }
@@ -853,7 +857,7 @@ class YuyRepository(
                 val old = oldById[oldId] ?: continue
                 val history = oldLatencies[oldId]?.historyCsv ?: continue
                 if (old.sameLatencyTarget(updated)) {
-                    latencyDao.upsert(LatencyEntity(updated.id, null, null, now, history))
+                    latencyDao.upsert(invalidatedLatency(updated.id, now, history))
                 }
             }
             (oldIds - newIds).chunked(900).forEach { latencyDao.deleteByIds(it) }
@@ -960,8 +964,11 @@ class YuyRepository(
             val url = existing?.urlMs?.takeUnless { outcome == TcpProbeOutcome.ProtectFailed }
             val testedAt = existing?.testedAt?.takeIf { url != null }
                 ?: maxOf(existing?.testedAt ?: 0L, System.currentTimeMillis())
+            // Ordinary TCP errors leave a measured URL intact. Only invalidate live URL replays
+            // when no usable result survives. A later TCP success retains the original barrier.
+            val failedAt = if (ms == null && url == null) testedAt else existing?.failedAt ?: 0L
             if (!current()) return@withTransaction false
-            latencyDao.upsert(LatencyEntity(id, ms, url, testedAt, history.joinToString(",")))
+            latencyDao.upsert(LatencyEntity(id, ms, url, testedAt, history.joinToString(","), failedAt))
             if (!current()) throw StaleProbe() // Roll back if superseded during the write.
             true
         }
@@ -985,6 +992,7 @@ class YuyRepository(
                     tcpMs = next.tcpMs,
                     urlMs = next.urlMs,
                     testedAt = next.testedAt,
+                    failedAt = next.failedAt,
                     historyCsv = next.history.joinToString(","),
                 ),
             )
@@ -1001,7 +1009,7 @@ class YuyRepository(
         } else if (ids.isNotEmpty()) {
             db.withTransaction {
                 val now = System.currentTimeMillis()
-                val reset = profileDao.getAll().filter { it.id in ids }.map { LatencyEntity(it.id, null, null, now, null) }
+                val reset = profileDao.getAll().filter { it.id in ids }.map { invalidatedLatency(it.id, now) }
                 if (reset.isNotEmpty()) latencyDao.upsertAll(reset)
                 latencyDao.deleteOrphans()
             }

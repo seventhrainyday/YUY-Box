@@ -1,5 +1,6 @@
 package com.yuybox.app.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -57,4 +58,5 @@ data class LatencyEntity(
     val urlMs: Int?,
     val testedAt: Long,
     val historyCsv: String?,
+    @ColumnInfo(defaultValue = "0") val failedAt: Long,
 )

@@ -193,11 +193,12 @@ class NodeBatchTest {
     }
 
     @Test fun failedProbeRejectsEarlierAndSameSecondReplaysButAllowsTheNextLiveReading() {
-        val cleared = LatencyRecord(manual.id, null, null, testedAt = 50_321, history = listOf(40))
+        val cleared = LatencyRecord(manual.id, null, null, testedAt = 50_321, history = listOf(40), failedAt = 50_321)
         assertFalse(cleared.acceptsLiveDelay(49))
         assertFalse(cleared.acceptsLiveDelay(50))
         assertTrue(cleared.acceptsLiveDelay(51))
-        assertTrue(cleared.copy(urlMs = 20).acceptsLiveDelay(50))
+        assertFalse(cleared.copy(tcpMs = 20).acceptsLiveDelay(50))
+        assertTrue(cleared.copy(tcpMs = 20, failedAt = 0).acceptsLiveDelay(50))
         assertTrue(manual.sameLatencyTarget(manual.copy(name = "new name")))
         assertFalse(manual.sameLatencyTarget(manual.copy(server = "replaced.example")))
         assertFalse(manual.sameLatencyTarget(manual.copy(port = 8443)))

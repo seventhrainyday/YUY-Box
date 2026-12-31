@@ -5,6 +5,15 @@ import androidx.room.AutoMigration
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.AutoMigrationSpec
+import androidx.sqlite.db.SupportSQLiteDatabase
+
+/** Existing empty rows include failed probes and target resets. Keep their replay protection. */
+class BackfillLatencyFailures : AutoMigrationSpec {
+    override fun onPostMigrate(db: SupportSQLiteDatabase) {
+        db.execSQL("UPDATE latency SET failedAt = testedAt WHERE tcpMs IS NULL AND urlMs IS NULL")
+    }
+}
 
 @Database(
     entities = [
@@ -15,8 +24,11 @@ import androidx.room.RoomDatabase
         SubscriptionEntity::class,
         LatencyEntity::class,
     ],
-    version = 2,
-    autoMigrations = [AutoMigration(from = 1, to = 2)],
+    version = 3,
+    autoMigrations = [
+        AutoMigration(from = 1, to = 2),
+        AutoMigration(from = 2, to = 3, spec = BackfillLatencyFailures::class),
+    ],
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {

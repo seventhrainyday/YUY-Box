@@ -11,12 +11,12 @@ data class LatencyRecord(
     val testedAt: Long,
     /** 最近若干次延迟（毫秒），用于延迟历史小图。 */
     val history: List<Int> = emptyList(),
+    /** Latest failed measurement or target invalidation in epoch ms. TCP successes never advance it. */
+    val failedAt: Long = 0L,
 ) {
-    /** A TCP success cannot prove a replayed URL sample came after a failure in the same second. */
-    internal fun acceptsLiveDelay(timeSeconds: Long): Boolean {
-        val last = testedAt / 1000L
-        return timeSeconds > last || (timeSeconds == last && (urlMs ?: 0) > 0)
-    }
+    /** A TCP success can share a second with a URL success, but cannot erase a prior failure. */
+    internal fun acceptsLiveDelay(timeSeconds: Long): Boolean =
+        timeSeconds >= testedAt / 1000L && timeSeconds > failedAt / 1000L
 
     /** Engine timestamps have second precision. A failure wins a tie, whichever callback arrives first. */
     internal fun withUrlSample(ms: Int?, now: Long, historySize: Int): LatencyRecord? {
@@ -27,6 +27,7 @@ data class LatencyRecord(
             tcpMs = tcpMs.takeIf { sample != null },
             urlMs = sample,
             testedAt = maxOf(testedAt, now),
+            failedAt = if (sample == null) maxOf(failedAt, now) else failedAt,
             history = if (sample == null) history else (history + sample).takeLast(historySize),
         )
     }
