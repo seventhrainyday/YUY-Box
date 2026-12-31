@@ -22,6 +22,45 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NodePresentationTest {
+    @Test fun deletionCountsOtherGroupsAndSearchExclusionsOnceEvenForDisabledNodes() {
+        val base = ProxyProfile("work", Protocols.VLESS, "Desk", groupId = "work")
+        val profiles = listOf(base, base.copy(id = "hidden", name = "Phone", enabled = false),
+            base.copy(id = "home", groupId = "home"), base.copy(id = "free", name = "Tablet", groupId = null))
+        val selection = profiles.associate { it.id to it.latencyGeneration }
+        fun check(group: NodeGroup?, query: String, outside: Int, hidden: Int) {
+            val rows = NodeMatches(profiles, query).rows(group)
+            val plan = checkNotNull(rows.deletion(rows.filter, selection))
+            assertEquals(selection.keys, plan.confirmed.ids)
+            assertEquals(outside, plan.otherGroups)
+            assertEquals(hidden, plan.hiddenBySearch)
+        }
+        check(NodeGroup("work"), "desk", outside = 2, hidden = 1)
+        check(UNGROUPED, "desk", outside = 3, hidden = 1)
+        check(null, "desk", outside = 0, hidden = 2)
+        check(null, "", outside = 0, hidden = 0)
+    }
+
+    @Test fun deletionRejectsStaleResultsAndTracksOnlyTheConfirmedProfiles() {
+        val chosen = ProxyProfile("chosen", Protocols.VLESS, latencyGeneration = 5)
+        val unrelated = chosen.copy(id = "other")
+        val rows = NodeMatches(listOf(chosen, unrelated), "").rows(null)
+        val current = rows.filter
+        val selected = mutableMapOf(chosen.id to chosen.latencyGeneration)
+        assertNull(rows.deletion(current.copy(query = "pending"), selected))
+        assertNull(rows.deletion(current.copy(group = UNGROUPED), selected))
+        assertNull(rows.deletion(current.copy(profiles = listOf(chosen)), selected))
+        assertNull(rows.deletion(current, emptyMap()))
+        assertNull(rows.deletion(current, selected + ("missing" to 1L)))
+        assertNull(rows.deletion(current, mapOf(chosen.id to 4L)))
+        val snapshot = checkNotNull(rows.deletion(current, selected)).confirmed
+        selected[unrelated.id] = unrelated.latencyGeneration
+        assertEquals(setOf(chosen.id), snapshot.ids)
+        assertTrue(snapshot.matches(listOf(unrelated.copy(name = "new"), chosen)))
+        assertFalse(snapshot.matches(listOf(unrelated)))
+        assertFalse(snapshot.matches(listOf(chosen.copy(groupId = "work"))))
+        assertFalse(snapshot.matches(listOf(chosen.copy(latencyGeneration = 6))))
+    }
+
     @Test fun staleEngineSampleCannotRestoreAnInvalidatedMeasurement() {
         val cleared = LatencyRecord("a", null, null, 50_321, listOf(40), failedAt = 50_321)
         val delay = DelayInfo("p_a", "url", 30, 50)

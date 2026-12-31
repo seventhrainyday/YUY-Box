@@ -400,18 +400,23 @@ class YuyRepository(
             createdAt = System.currentTimeMillis(),
             updatedAt = System.currentTimeMillis(),
         )
+        // The freshly generated clone UUID has no existing dependents.
         return db.withTransaction { writeTargets(listOf(clone), clone.updatedAt, emptyMap()).rows.single() }
     }
 
-    suspend fun deleteProfiles(ids: Set<String>) {
-        if (ids.isEmpty()) return
-        val cleanup = db.withTransaction { deleteProfilesInTransaction(ids) }
-        publishDeletedProfiles(ids, cleanup)
+    internal suspend fun deleteProfiles(confirmed: ConfirmedProfiles): Boolean {
+        val cleanup = db.withTransaction {
+            val current = snapshotProfiles()
+            if (!confirmed.matches(current)) return@withTransaction null
+            deleteProfilesInTransaction(confirmed.ids, current)
+        } ?: return false
+        publishDeletedProfiles(confirmed.ids, cleanup)
+        return true
     }
 
-    private suspend fun deleteProfilesInTransaction(ids: Set<String>): SubscriptionReferenceCleanup.Result {
+    private suspend fun deleteProfilesInTransaction(ids: Set<String>, profiles: List<ProxyProfile>): SubscriptionReferenceCleanup.Result {
         nextTargetStamp()
-        val remaining = snapshotProfiles().filter { it.id !in ids }.associateBy { it.id }
+        val remaining = profiles.filter { it.id !in ids }.associateBy { it.id }
         val groups = snapshotGroups()
         val rules = snapshotRules()
         val cleanup = SubscriptionReferenceCleanup.clean(
@@ -478,10 +483,10 @@ class YuyRepository(
     /** 按连接参数去重（忽略名称/标签/排序/id），保留每组第一个，返回删除数量。 */
     suspend fun dedupeProfiles(): Int {
         val (ids, cleanup) = db.withTransaction {
-            val profiles = snapshotProfiles().sortedWith(compareBy({ it.sortOrder }, { it.createdAt }))
+            val profiles = snapshotProfiles()
             val seen = HashSet<String>()
             val duplicates = LinkedHashSet<String>()
-            for (profile in profiles) {
+            for (profile in profiles.sortedWith(compareBy({ it.sortOrder }, { it.createdAt }))) {
                 val key = buildString {
                     append(profile.type).append('\u0001')
                     append(profile.server.lowercase()).append('\u0001')
@@ -492,7 +497,7 @@ class YuyRepository(
                 if (!seen.add(key)) duplicates += profile.id
             }
             if (duplicates.isEmpty()) return@withTransaction null
-            duplicates to deleteProfilesInTransaction(duplicates)
+            duplicates to deleteProfilesInTransaction(duplicates, profiles)
         } ?: return 0
         publishDeletedProfiles(ids, cleanup)
         return ids.size

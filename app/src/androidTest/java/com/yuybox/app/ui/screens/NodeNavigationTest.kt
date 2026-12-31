@@ -10,6 +10,7 @@ import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasText
@@ -19,6 +20,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.ViewModelProvider
@@ -119,6 +122,23 @@ class NodeNavigationTest {
             compose.runOnIdle { fixture.value = fixture.value.copy(profiles = rows.drop(1)) }
             compose.onNodeWithTag("nav-PROFILES").performClick()
             checkPage(39)
+
+            // A selection can outlive its visible group. A refresh can then replace one of its IDs.
+            compose.onNodeWithTag("node-groups").performScrollToIndex(1)
+            compose.onNodeWithText("未分组").performClick()
+            compose.onNodeWithText("删除").performScrollTo().performClick()
+            compose.onNodeWithText("确定删除选中的 39 个节点吗？").assertIsDisplayed()
+            compose.onNodeWithText("含其他分组的 39 个节点。").assertIsDisplayed()
+            compose.runOnIdle {
+                fixture.value = fixture.value.copy(profiles = rows.drop(1).map {
+                    if (it.id == "demo-24") it.copy(latencyGeneration = 1) else it
+                })
+            }
+            compose.onNodeWithTag("node-delete-confirm").assertIsNotEnabled()
+            compose.onNodeWithText("取消").performClick()
+            compose.onNodeWithText("已选 38 ·", substring = true).assertIsDisplayed()
+            compose.onNodeWithTag("node-groups").performScrollToKey("test")
+            compose.onNodeWithText("示例组").performClick()
 
             // A removed URL test group must not leave an invisible filter or stale bulk action.
             compose.onNodeWithTag("nav-ROUTING").performClick()

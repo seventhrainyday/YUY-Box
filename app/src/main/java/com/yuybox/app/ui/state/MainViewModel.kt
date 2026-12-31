@@ -12,6 +12,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.yuybox.app.BuildConfig
 import com.yuybox.app.YuyBoxApp
+import com.yuybox.app.data.ConfirmedProfiles
 import com.yuybox.app.data.DeepLinkAction
 import com.yuybox.app.data.DeepLinkPolicy
 import com.yuybox.app.data.LatencyRecord
@@ -1139,14 +1140,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteProfiles(ids: Set<String>) {
-        if (ids.isEmpty()) return
+    internal fun deleteProfiles(confirmed: ConfirmedProfiles) {
         viewModelScope.launch {
             val selected = _ui.value.settings.selectedProfileId
             val wasConnected = ServiceState.status.value == ConnectionStatus.STARTED || ServiceState.status.value == ConnectionStatus.STARTING
-            repository.deleteProfiles(ids)
+            if (!repository.deleteProfiles(confirmed)) {
+                fail("所选节点已变更，未删除任何节点，请重新选择")
+                return@launch
+            }
             pruneNodeTraffic()
-            if (selected != null && selected in ids) {
+            if (selected != null && selected in confirmed.ids) {
                 if (wasConnected) {
                     stopRequested = true
                     ConnectionManager.stopService(app)

@@ -19,8 +19,9 @@ internal class NodePageState {
     private var displayedQuery = ""
     private var displayedSort = ProfileSort.MANUAL
 
-    // null exits multi-select, an empty set keeps it open without selecting any nodes.
-    var selection by mutableStateOf<Set<String>?>(null)
+    // Keep each selected ID tied to its local generation across subscription refreshes.
+    // null exits multi-select, an empty map keeps it open without selecting any nodes.
+    var selection by mutableStateOf<Map<String, Long>?>(null)
 
     // Reset only for a new result. A tab return reruns the producer with the same criteria.
     fun onRowsReady(query: String, sort: ProfileSort) {
@@ -34,9 +35,9 @@ internal class NodePageState {
         group = next
     }
 
-    fun toggle(id: String) {
-        val ids = selection.orEmpty()
-        selection = if (id in ids) ids - id else ids + id
+    fun toggle(profile: ProxyProfile) {
+        val selected = selection.orEmpty()
+        selection = if (profile.id in selected) selected - profile.id else selected + (profile.id to profile.latencyGeneration)
     }
 }
 
@@ -47,7 +48,9 @@ internal fun rememberNodePageState(profiles: List<ProxyProfile>): NodePageState 
     LaunchedEffect(profiles) {
         val selected = page.selection ?: return@LaunchedEffect
         if (profiles.isEmpty()) page.selection = null
-        else if (selected.isNotEmpty()) page.selection = selected.intersect(profiles.mapTo(hashSetOf()) { it.id })
+        else if (selected.isNotEmpty()) page.selection = profiles.asSequence()
+            .filter { selected[it.id] == it.latencyGeneration }
+            .associate { it.id to it.latencyGeneration }
     }
     return page
 }

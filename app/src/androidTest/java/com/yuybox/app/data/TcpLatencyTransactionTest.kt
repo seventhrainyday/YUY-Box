@@ -145,6 +145,19 @@ class TcpLatencyTransactionTest {
         assertEquals(listOf(21, 32, 26, 37), recovered.history)
     }
 
+    @Test fun deletionChecksTheWholeConfirmedBatchInsideTheTransaction() = withRepo { repo ->
+        val other = node.copy(id = "other", groupId = "work")
+        repo.insertProfiles(listOf(node, other))
+        val confirmed = ConfirmedProfiles(repo.snapshotProfiles())
+        repo.saveProfile(other.copy(server = "replacement.example"))
+        val updated = repo.snapshotProfiles()
+        assertFalse(repo.deleteProfiles(confirmed))
+        assertEquals(updated, repo.snapshotProfiles())
+        repo.saveProfile(node.copy(id = "unrelated"))
+        assertTrue(repo.deleteProfiles(ConfirmedProfiles(updated)))
+        assertEquals("unrelated", repo.snapshotProfiles().single().id)
+    }
+
     @Test fun replayAndInFlightWritesCannotCrossDeletionImportOrRestore() = withRepo { repo ->
         repo.saveProfile(node, now = 10_100L)
         suspend fun checkRecreation(recreate: suspend (ProxyProfile) -> Unit) {
@@ -168,7 +181,7 @@ class TcpLatencyTransactionTest {
             assertTrue(empty.history.isEmpty())
         }
         checkRecreation {
-            repo.deleteProfiles(setOf(node.id))
+            assertTrue(repo.deleteProfiles(ConfirmedProfiles(listOf(it))))
             assertFalse(repo.recordUrlLatency(node.id, 26, now = 40_000L) { true })
             assertTrue(repo.snapshotLatencies().isEmpty())
             repo.saveProfile(it, now = 10_100L)

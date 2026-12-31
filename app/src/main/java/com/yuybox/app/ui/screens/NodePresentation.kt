@@ -1,5 +1,6 @@
 package com.yuybox.app.ui.screens
 
+import com.yuybox.app.data.ConfirmedProfiles
 import com.yuybox.app.data.ProfileOrder
 import com.yuybox.core.model.FieldKeys
 import com.yuybox.core.model.GroupType
@@ -84,7 +85,19 @@ internal data class NodeRows(val filter: NodeFilter, val rows: List<ProxyProfile
         if (filter != current) return emptyList()
         return rows.filter { it.id in eligible && (selected == null || it.id in selected) }
     }
+
+    fun deletion(current: NodeFilter, selection: Map<String, Long>): NodeDeletion? {
+        if (filter != current || selection.isEmpty()) return null
+        val targets = current.profiles.filter { selection[it.id] == it.latencyGeneration }
+        if (targets.size != selection.size) return null
+        val visible = rows.count { it.id in selection }
+        // Assign nodes hidden by both filters to the group count exactly once.
+        val otherGroups = current.group?.let { group -> targets.count { it.groupId != group.id } } ?: 0
+        return NodeDeletion(ConfirmedProfiles(targets), otherGroups, targets.size - visible - otherGroups)
+    }
 }
+
+internal class NodeDeletion(val confirmed: ConfirmedProfiles, val otherGroups: Int, val hiddenBySearch: Int)
 
 /** No expiry information is not an expired subscription. */
 internal fun subscriptionRemainingDays(expireEpochSeconds: Long?, nowMillis: Long): Long? =

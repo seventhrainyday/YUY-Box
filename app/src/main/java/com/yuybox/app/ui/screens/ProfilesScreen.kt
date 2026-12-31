@@ -137,14 +137,15 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
     val filterGroup = page.group
     val sortMode = page.sort
     val selectionMode = page.selection != null
-    val selection = page.selection.orEmpty()
+    val selectedGenerations = page.selection.orEmpty()
+    val selection = selectedGenerations.keys
     var importSheet by remember { mutableStateOf(false) }
     var editorOpen by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<ProxyProfile?>(null) }
     var qrProfile by remember { mutableStateOf<ProxyProfile?>(null) }
     var groupManagerOpen by remember { mutableStateOf(false) }
     var batchRenameOpen by remember { mutableStateOf(false) }
-    var deleteConfirm by remember { mutableStateOf<Set<String>?>(null) }
+    var deleteConfirm by remember { mutableStateOf<NodeDeletion?>(null) }
     var manageMenu by remember { mutableStateOf(false) }
     var addSubOpen by remember { mutableStateOf(false) }
     val listState = page.list
@@ -206,6 +207,11 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
     }
     val result = remember(matches, filterGroup) { matches.rows(filterGroup) }
     val filtered = result.rows
+    val selectionChanged = tr("列表已更新，请重新选择要删除的节点。", "The list changed. Select the profiles to delete again.")
+    fun requestDelete(targets: Map<String, Long>) {
+        deleteConfirm = result.deletion(filter, targets)
+        if (deleteConfirm == null) Toast.makeText(context, selectionChanged, Toast.LENGTH_SHORT).show()
+    }
 
     // 拖拽排序：只允许手动顺序模式；把手动顺序里的可见拖拽合并回全量顺序，
     // 过滤/搜索时未显示的节点保持在原槽位，不会改写跨组/跨订阅顺序。
@@ -250,7 +256,7 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
                             text = { Text(tr("多选", "Multi-select")) },
                             onClick = {
                                 manageMenu = false
-                                if (!selectionMode) page.selection = emptySet()
+                                if (!selectionMode) page.selection = emptyMap()
                             },
                         )
                         DropdownMenuItem(
@@ -336,7 +342,7 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val allVisibleSelected = filtered.isNotEmpty() && filtered.all { it.id in selection }
-                        OutlinedButton(onClick = { page.selection = if (allVisibleSelected) emptySet() else filtered.map { it.id }.toSet() },
+                        OutlinedButton(onClick = { page.selection = if (allVisibleSelected) emptyMap() else filtered.associate { it.id to it.latencyGeneration } },
                             enabled = result.filter == filter && filtered.isNotEmpty()) {
                             Text(if (allVisibleSelected) tr("取消全选", "Clear") else tr("全选", "Select all"))
                         }
@@ -349,7 +355,7 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
                         OutlinedButton(onClick = { batchRenameOpen = true }, enabled = selection.isNotEmpty()) {
                             Text(tr("重命名", "Rename"))
                         }
-                        OutlinedButton(onClick = { deleteConfirm = selection }, enabled = selection.isNotEmpty()) {
+                        OutlinedButton(onClick = { requestDelete(selectedGenerations) }, enabled = selection.isNotEmpty() && result.filter == filter) {
                             Text(tr("删除", "Delete"))
                         }
                         OutlinedButton(onClick = { page.selection = null }) {
@@ -383,9 +389,9 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
                                     selectionMode = selectionMode,
                                     dragHighlighted = false,
                                     onClick = {
-                                        if (selectionMode) page.toggle(profile.id) else viewModel.selectProfile(profile.id)
+                                        if (selectionMode) page.toggle(profile) else viewModel.selectProfile(profile.id)
                                     },
-                                    onLongClick = { page.toggle(profile.id) },
+                                    onLongClick = { page.toggle(profile) },
                                     onEdit = {
                                         editingProfile = profile
                                         editorOpen = true
@@ -402,7 +408,7 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
                                             Toast.makeText(context, linkCopiedMsg, Toast.LENGTH_SHORT).show()
                                         }
                                     },
-                                    onDelete = { deleteConfirm = setOf(profile.id) },
+                                    onDelete = { requestDelete(mapOf(profile.id to profile.latencyGeneration)) },
                                     onToggleEnabled = { viewModel.setProfileEnabled(profile.id, !profile.enabled) },
                                     onTcpTest = { viewModel.testTcp(profile.id) },
                                     onUrlTest = { viewModel.testUrl(profile.id) },
@@ -440,9 +446,9 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
                                     selectionMode = selectionMode,
                                     dragHighlighted = isTarget || isDragging,
                                     onClick = {
-                                        if (selectionMode) page.toggle(profile.id) else viewModel.selectProfile(profile.id)
+                                        if (selectionMode) page.toggle(profile) else viewModel.selectProfile(profile.id)
                                     },
-                                    onLongClick = { page.toggle(profile.id) },
+                                    onLongClick = { page.toggle(profile) },
                                     onEdit = {
                                         editingProfile = profile
                                         editorOpen = true
@@ -459,7 +465,7 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
                                             Toast.makeText(context, linkCopiedMsg, Toast.LENGTH_SHORT).show()
                                         }
                                     },
-                                    onDelete = { deleteConfirm = setOf(profile.id) },
+                                    onDelete = { requestDelete(mapOf(profile.id to profile.latencyGeneration)) },
                                     onToggleEnabled = { viewModel.setProfileEnabled(profile.id, !profile.enabled) },
                                     onTcpTest = { viewModel.testTcp(profile.id) },
                                     onUrlTest = { viewModel.testUrl(profile.id) },
@@ -569,24 +575,34 @@ internal fun ProfilesScreen(ui: UiState, viewModel: MainViewModel, page: NodePag
         )
     }
 
-    deleteConfirm?.let { ids ->
+    deleteConfirm?.let { deletion ->
+        val valid = remember(deletion, ui.profiles) { deletion.confirmed.matches(ui.profiles) }
+        val total = deletion.confirmed.ids.size
         AlertDialog(
             onDismissRequest = { deleteConfirm = null },
             title = { Text(tr("删除节点", "Delete profiles")) },
             text = {
-                Text(
-                    tr(
-                        "确定删除选中的 ${ids.size} 个节点吗？此操作不可撤销（可通过备份恢复）。",
-                        "Delete ${ids.size} selected profile(s)? This cannot be undone (restore from backup if needed).",
-                    ),
-                )
+                if (!valid) {
+                    Text(selectionChanged)
+                } else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(tr("确定删除选中的 $total 个节点吗？", "Delete $total selected profile(s)?"))
+                    if (deletion.otherGroups > 0) Text(tr(
+                        "含其他分组的 ${deletion.otherGroups} 个节点。",
+                        "Includes ${deletion.otherGroups} outside the current group.",
+                    ), color = MaterialTheme.colorScheme.error)
+                    if (deletion.hiddenBySearch > 0) Text(tr(
+                        "含搜索隐藏的 ${deletion.hiddenBySearch} 个节点。",
+                        "Includes ${deletion.hiddenBySearch} hidden by the search.",
+                    ), color = MaterialTheme.colorScheme.error)
+                    Text(tr("此操作不可撤销（可通过备份恢复）。", "This cannot be undone (restore from backup if needed)."))
+                }
             },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(modifier = Modifier.testTag("node-delete-confirm"), enabled = valid, onClick = {
                     deleteConfirm = null
-                    viewModel.deleteProfiles(ids)
+                    viewModel.deleteProfiles(deletion.confirmed)
                     page.selection = null
-                }) { Text(tr("删除", "Delete"), color = MaterialTheme.colorScheme.error) }
+                }) { Text(tr("删除", "Delete"), color = if (valid) MaterialTheme.colorScheme.error else Color.Unspecified) }
             },
             dismissButton = { TextButton(onClick = { deleteConfirm = null }) { Text(tr("取消", "Cancel")) } },
         )

@@ -61,7 +61,8 @@ class SubscriptionOutboxRecoveryTest {
             // Deleting another node while this outbox is pending must not prune the old
             // traffic key before it can be moved to the newly committed profile ID.
             repository.saveProfile(ProxyProfile("unrelated", "shadowsocks", "other", "example.com", 8388))
-            repository.deleteProfiles(setOf("unrelated"))
+            val unrelated = repository.snapshotProfiles().single { it.id == "unrelated" }
+            assertTrue(repository.deleteProfiles(ConfirmedProfiles(listOf(unrelated))))
             repository.pruneNodeTraffic()
             assertEquals(12L, traffic.records.value.getValue(old.id).uploadTotal)
             assertTrue(trafficFile.delete())
