@@ -122,6 +122,7 @@ class SessionControlQueue(
     private val lock = Any()
     private val pending = ArrayDeque<Entry>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    private var submissionSequence = 0L
 
     /** 返回 false 表示队列已满被拒绝（调用方必须写明确错误，不能静默丢弃）。 */
     fun submit(command: SessionControlCommand): Boolean {
@@ -130,6 +131,7 @@ class SessionControlQueue(
                 false
             } else {
                 pending.addLast(Entry(command, nowMs()))
+                submissionSequence += 1
                 true
             }
         }
@@ -163,6 +165,9 @@ class SessionControlQueue(
     fun hasPending(): Boolean = synchronized(lock) { pending.isNotEmpty() }
 
     fun pendingCount(): Int = synchronized(lock) { pending.size }
+
+    /** Accepted commands invalidate health plans even before the consumer obtains sessionMutex. */
+    internal fun submittedSequence(): Long = synchronized(lock) { submissionSequence }
 
     /**
      * 1.0.16 第八轮追加审计 (d)：排队等待超过 [maxWaitMs] 仍未执行的任意控制命令出队返回。

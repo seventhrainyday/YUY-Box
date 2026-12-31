@@ -4848,6 +4848,7 @@ class YuyVpnService : VpnService(), EngineHost {
             delay(HEALTH_IDLE_POLL_MS)
             return
         }
+        val switchSession = healthSwitchSessionGuard()
         val settings = runCatching { app.settingsRepository.current() }.getOrNull()
         if (settings == null) {
             delay(HEALTH_IDLE_POLL_MS)
@@ -4943,7 +4944,9 @@ class YuyVpnService : VpnService(), EngineHost {
         }
         val probe = probeNodeHealth(settings, probeTag)
         if (probe.outcome != HealthProbeOutcome.SKIPPED) state.skipBreaker.onProbed()
-        if (ServiceState.activeUrlSession() !== session || currentEngine == null || app.repository.tcpTarget(current) == null) {
+        if (!switchSession.isCurrent() || ServiceState.activeUrlSession() !== session ||
+            currentEngine == null || app.repository.tcpTarget(current) == null
+        ) {
             // 探测期间连接已停止/重载：本轮结果作废，不累计失败。
             tracker.reset()
             delay(intervalMs)
@@ -5001,7 +5004,7 @@ class YuyVpnService : VpnService(), EngineHost {
                 } else {
                     failoverNodeHealth(
                         app, settings, profiles, groups, current, failedProfiles,
-                        decision.consecutiveFailures, failoverGuard,
+                        decision.consecutiveFailures, failoverGuard, switchSession,
                     )
                 }
             }
@@ -5063,6 +5066,7 @@ class YuyVpnService : VpnService(), EngineHost {
         failedProfiles: FailedProfileRegistry,
         failures: Int,
         failoverGuard: NodeHealthFailoverGuard,
+        switchSession: HealthSwitchSessionGuard,
     ) {
         val isChinese = java.util.Locale.getDefault().language.startsWith("zh")
         val failedIds = failedProfiles.snapshot()
@@ -5137,7 +5141,12 @@ class YuyVpnService : VpnService(), EngineHost {
             }
             // 2) 锁内只做提交点：重验状态/设置/当前节点未变 → selectOutbound/落盘/reload 终态确认。
             val attempt = sessionMutex.withLock {
-                commitHealthSwitch(app, expectedCurrentId, candidate, plan, expectedSelected)
+                switchSession.commit(
+                    changed = { healthSessionChanged() },
+                    applied = { it.switched },
+                ) { stillCurrent ->
+                    commitHealthSwitch(app, expectedCurrentId, candidate, plan, expectedSelected, stillCurrent)
+                }
             }
             lastReloadOutcome = attempt.reloadOutcome
             lastRollbackUnavailable = attempt.rollbackUnavailable
@@ -5426,6 +5435,7 @@ class YuyVpnService : VpnService(), EngineHost {
         candidate: ProxyProfile,
         plan: HealthSwitchPlan,
         expectedSelectedId: String?,
+        stillCurrent: () -> Boolean,
     ): HealthSwitchAttempt {
         if (ServiceState.status.value != ConnectionStatus.STARTED || currentEngine == null) {
             return HealthSwitchAttempt(false, "连接状态已变化，已放弃切换", aborted = true)
@@ -5467,11 +5477,25 @@ class YuyVpnService : VpnService(), EngineHost {
         if (expectedSelector != null && latestGroups.firstOrNull { it.id == expectedSelector.id } != expectedSelector) {
             return HealthSwitchAttempt(false, "选择组已变化，已放弃切换", aborted = true)
         }
+        // Settings/Room reads suspend. A newly accepted user command invalidates this plan
+        // even if it keeps the same selected node and has not acquired sessionMutex yet.
+        if (!stillCurrent()) return healthSessionChanged()
         return when (plan) {
             is HealthSwitchPlan.Selector -> commitSelectorSwitch(app, latestSettings, plan, latestCandidate)
             is HealthSwitchPlan.Reload -> commitReloadSwitch(app, latestSettings, plan.outcome, latestCandidate.id, plan.selector)
             is HealthSwitchPlan.Rejected -> HealthSwitchAttempt(false, plan.error)
         }
+    }
+
+    private fun healthSessionChanged() =
+        HealthSwitchAttempt(false, "运行会话已变化，已放弃旧健康切换计划", aborted = true)
+
+    private fun healthSwitchSessionGuard() = HealthSwitchSessionGuard {
+        val engine = currentEngine
+        val routing = ServiceState.activeRouting()
+        if (engine == null || routing == null || controlQueue.hasPending()) null else HealthSwitchSessionGuard.Snapshot(
+            engine, engine.generation, routing, controlQueue.submittedSequence(),
+        )
     }
 
     private fun healthSelectionPersistence(app: YuyBoxApp) = HealthSelectionPersistence(
