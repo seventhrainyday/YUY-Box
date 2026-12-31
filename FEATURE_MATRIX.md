@@ -4,6 +4,20 @@
 
 设计：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。实现：独立 root 前台面板、su 权限适配、sing-box CLI、IPv4 TCP/UDP TPROXY、UID 名单/路由编译、持久阻断与残留清理（失败先阻断再终止旧 CLI，部分持久化失败保留归属）、VPN/守卫双向门禁（含 TUN 建立前复检）、包变更广播阻断。无 root 且无残留时停止 root 不申请 su，不阻塞普通连接。活动 root 配置编辑/模式切换走独立串行重建，规则编辑器按 root UID 策略预检。默认关闭，既有 VpnService 继续默认运行。Mihomo/Xray、IPv6 代理、FakeIP、mixed/LAN 分享、endpoint、root TUN/REDIRECT/eBPF 明确拒绝；root 遥测/自动健康切换/现有 VPN 拨测暂不提供。组合及错误码见设计矩阵。[验证步骤与 ROOT_* 日志关键字](docs/2.0.0-root-tproxy-validation.md)；真机全部待验，新增 root 原生配置摘要纳入最终证据门禁并随包保存四 ABI ELF 摘要；CI 结果只以最终 HEAD 原始产物为准，旧测试数字不沿用。
 
+| 截流方案 / 组合 | 阶段一支持范围 | 明确失败行为 |
+| --- | --- | --- |
+| 默认 VpnService / 无 root | 保持既有三核路径，root 不自动启动 | root 无授权不影响既有模式 |
+| TPROXY + sing-box | IPv4 TCP/UDP、allowlist/denylist、PACKAGE/完整 UID、GLOBAL/RULE/DIRECT；设备待验 | 接管后异常保留 DROP，ROOT_* 固定错误码 |
+| TPROXY + Mihomo/Xray 或节点覆盖 | 不支持 | ROOT_ENGINE_UNSUPPORTED：root TPROXY 第一阶段仅支持 sing-box |
+| root + VPN / 守卫 / 残留 | 互斥，显式停止旧路径并确认清理 | ROOT_VPN_CONFLICT / ROOT_ACTIVE_CONFLICT |
+| root + IPv6 代理 | 不支持；受管 IPv6 阻断 | ROOT_IPV6_UNSUPPORTED：请先禁用 IPv6 |
+| root + FakeIP | 不支持 | ROOT_FAKEIP_UNSUPPORTED：请先关闭 FakeIP |
+| root + 本地 mixed/LAN 分享、特殊 endpoint | 不支持 | ROOT_COMBINATION_UNSUPPORTED |
+| su 缺失 / 拒绝 / 超时 | 不接管、不启动其他模式 | ROOT_SU_UNAVAILABLE / ROOT_PERMISSION_DENIED / ROOT_SU_TIMEOUT |
+| iptables/ip6tables/ip 或内核能力缺失 | 不假成功；已接管则保留阻断 | ROOT_TOOL_MISSING / ROOT_KERNEL_UNSUPPORTED |
+| PACKAGE 未知 / 共享 UID | 不猜包、不删除规则 | ROOT_PACKAGE_UNRESOLVED / ROOT_PACKAGE_AMBIGUOUS |
+| root TUN / REDIRECT / eBPF | 规划项，本阶段无入口；不自动切换 | 明确不支持，不以其他路径替代 |
+| root 遥测 / 自动健康切换 / VPN 拨测 | 阶段一面板明确不可用 | 不显示虚构流量或探测通过 |
 
 > 当前开发分支为 `fix/1.0.18`，见 [当前审计](docs/1.0.18-audit.md) 和 [真机复验清单](docs/1.0.18-validation.md)。
 > 下列历史验证记录以 2026-12 全仓审计修复后的 `fix/1.0.16` 与 2026-12-30 热修 `fix/1.0.17` 为准（验证完成：HEAD `2f29fb4`，1292 单测，已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674））；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。

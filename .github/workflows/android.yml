@@ -617,7 +617,7 @@ jobs:
           args=()
           if [[ -n "$APK_TYPE" ]]; then args+=(--apk-type "$APK_TYPE"); fi
           if [[ "$APK_TYPE" == release ]]; then args+=(--signed-docs signed-docs); fi
-          python3 scripts/verify-ci-evidence.py ci-evidence "${args[@]}"
+          python3 scripts/verify-ci-evidence.py ci-evidence --root-tproxy "${args[@]}"
 
       - name: Upload audit and validation copies for this signed build
         if: needs.build.outputs.build_type == 'release'
