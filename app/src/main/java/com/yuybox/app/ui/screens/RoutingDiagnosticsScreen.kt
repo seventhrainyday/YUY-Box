@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.yuybox.app.test.RouteProbeLevel
+import com.yuybox.app.test.RouteProbeSample
 import com.yuybox.app.ui.components.AppIcon
 import com.yuybox.app.ui.components.BannerTone
 import com.yuybox.app.ui.components.GlassCapsule
@@ -50,7 +51,9 @@ import com.yuybox.app.ui.components.PillText
 import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.icons.YuyIcons
 import com.yuybox.app.ui.state.AppRuleLogic
+import com.yuybox.app.ui.state.CheckKind
 import com.yuybox.app.ui.state.InstalledApp
+import com.yuybox.app.ui.state.PROBE_IP_SCOPE
 import com.yuybox.app.ui.state.PROBE_SCOPE
 import com.yuybox.app.ui.state.RouteCheck
 import com.yuybox.app.ui.state.RouteFix
@@ -291,6 +294,9 @@ private fun RouteReportList(
                     if (report.hasProbes) {
                         Text(tr(PROBE_SCOPE, "A probe pass confirms only the rule engine path of a private HTTP probe simulating mixed-in. It does not verify actual TUN traffic or PACKAGE, UID or INBOUND matches for apps."),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(tr(PROBE_IP_SCOPE, "Only the Exit IP sample queries and displays its exit IP. Other categories verify their own HTTPS paths without extra IP queries. Samples may use different outbounds."),
+                            modifier = Modifier.padding(top = 6.dp),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 ReportExport(report)
@@ -348,7 +354,15 @@ private fun CheckCard(check: RouteCheck, ui: UiState, stale: Boolean, onFix: (Ro
         }
         check.sample?.let { Text(it.host, style = MaterialTheme.typography.bodySmall) }
         Text(check.reason, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
-        check.exitIp?.let { Text(tr("出口 IP · ", "Exit IP · ") + it, fontWeight = FontWeight.SemiBold) }
+        if (check.kind == CheckKind.PROBE) {
+            Text(tr("实测出站 · ", "Observed outbound · ") + (check.actualOutbound ?: tr("未确认", "Unconfirmed")),
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.testTag("route-probe-outbound-" + (check.sample?.name ?: "unknown")))
+        }
+        check.exitIp?.takeIf { check.sample == RouteProbeSample.EXIT }?.let {
+            Text(tr("本项出口 IP · ", "This sample's exit IP · ") + it, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.testTag("route-probe-exit-ip"))
+        }
         check.expected?.let {
             Spacer(Modifier.height(8.dp))
             MatchDetails(it, ui, tr("模拟预期", "Prediction"))

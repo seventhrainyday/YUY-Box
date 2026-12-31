@@ -359,6 +359,27 @@ class RouteProbeTest {
         }
     }
 
+    @Test fun resultsKeepObservedOutboundsEvenWhenTheyDisagreeWithThePrediction() {
+        val expected = RouteProbeExpected(OutboundRefs.profile("expected"), 3, "p_expected")
+        val mismatch = RouteProbePolicy.evaluate(RouteProbeSample.TELEGRAM, expected, "p_expected",
+            setOf("p_actual"), 200, null)
+        assertEquals(RouteProbeLevel.FAILED, mismatch.level)
+        assertEquals(setOf("p_actual"), mismatch.actualOutbounds)
+        val missing = RouteProbePolicy.evaluate(RouteProbeSample.TELEGRAM, expected, "p_expected",
+            emptySet(), 200, null)
+        assertEquals(RouteProbeLevel.WARNING, missing.level)
+        assertTrue(missing.actualOutbounds.isEmpty())
+    }
+
+    @Test fun categoryResultsNeverDisplayAnIpFromAnotherSample() {
+        val expected = RouteProbeExpected(OutboundRefs.DIRECT, 1, "direct")
+        val result = RouteProbePolicy.evaluate(RouteProbeSample.TELEGRAM, expected, "direct",
+            setOf("direct"), 200, "192.0.2.10")
+        assertEquals(RouteProbeLevel.PASS, result.level)
+        assertNull(result.exitIp)
+        assertEquals(setOf("direct"), result.actualOutbounds)
+    }
+
     @Test fun unreachableIsNotProofOfBlockingAndAResponseDoesNotProveRouting() {
         fun outcome(expected: String, tag: String, actual: String?, http: Int?) =
             RouteProbePolicy.evaluate(RouteProbeSample.GOOGLE, RouteProbeExpected(expected, 3, tag), tag,

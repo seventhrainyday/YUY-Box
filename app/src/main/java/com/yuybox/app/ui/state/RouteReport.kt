@@ -27,6 +27,7 @@ internal enum class CheckKind(val title: String) {
 }
 
 internal const val PROBE_SCOPE = "拨测「通过」仅确认私有 HTTP 探针在规则引擎中的路径（模拟 mixed-in）。未验证真实 TUN 流量或应用的 PACKAGE、UID、INBOUND 规则命中情况。"
+internal const val PROBE_IP_SCOPE = "仅「出口 IP」项查询并显示该样本的出口 IP；其他分类验证各自的 HTTPS 路径，不额外查询 IP。各项可能走不同出站。"
 
 internal data class RouteCheck(
     val kind: CheckKind,
@@ -38,7 +39,23 @@ internal data class RouteCheck(
     val exitIp: String? = null,
     val expected: RoutingMatch? = null,
     val probeIssue: RouteProbeIssue? = null,
+    /** Local display only; node and group names must stay out of logs and exported reports. */
+    val actualOutbound: String? = null,
 )
+
+/** Resolve only the observed tag. A prediction or current group selection is not per-request evidence. */
+internal fun probeOutboundLabel(
+    actual: Set<String>, profileNames: Map<String, String>, groupNames: Map<String, String>,
+): String {
+    val tag = actual.singleOrNull()?.takeUnless { it.isBlank() || '*' in it } ?: return "未确认"
+    return when (tag) {
+        "direct", "DIRECT", "direct-lan" -> "直连"
+        "block", "REJECT", "REJECT-DROP" -> "拦截"
+        else -> profileNames[tag]?.takeIf(String::isNotBlank)?.let { "节点 · " + it }
+            ?: groupNames[tag]?.takeIf(String::isNotBlank)?.let { "分组 · " + it + "（成员未确认）" }
+            ?: "未确认"
+    }
+}
 
 internal data class RouteSimulation(val input: String, val matches: List<RoutingMatch>, val dnsCount: Int? = null) {
     val agreement = RoutingDiagnostics.agreement(matches)

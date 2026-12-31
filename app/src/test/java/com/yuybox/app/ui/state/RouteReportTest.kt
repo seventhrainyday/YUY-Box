@@ -78,12 +78,29 @@ class RouteReportTest {
         }
         val exported = RouteReport(KernelEngine.XRAY, simulations = listOf(RouteSimulation("private.example", matches)),
             checks = listOf(RouteCheck(CheckKind.PROBE, RouteProbeLevel.FAILED, "private-reason 10567", RouteFix.LOGS,
-                2, RouteProbeSample.EXIT, "192.0.2.10", matches.first()))).export()
+                2, RouteProbeSample.EXIT, "192.0.2.10", matches.first(), actualOutbound = "private-observed-node"))).export()
         for (hidden in listOf("private", app.value, "10567", "192.0.2.10", RouteProbeSample.EXIT.host, RoutingCategory.E_HENTAI.label)) {
             assertFalse(hidden, hidden in exported)
         }
         assertTrue("一致" in exported && "xray · 2 · PACKAGE · 代理" in exported)
         assertTrue("FAILED" in exported && "查看日志" in exported)
+    }
+
+    @Test fun observedNamesComeOnlyFromTheMeasuredTagAndNeverGuessGroupMembers() {
+        val profiles = mapOf("p_expected" to "Expected fixture", "p_actual" to "Observed fixture")
+        val groups = mapOf("g_pool" to "Fixture pool", "p_actual" to "Collapsed selector")
+        assertEquals("节点 · Observed fixture", probeOutboundLabel(setOf("p_actual"), profiles, groups))
+        assertEquals("分组 · Fixture pool（成员未确认）", probeOutboundLabel(setOf("g_pool"), profiles, groups))
+        for (tags in listOf(emptySet(), setOf("p_unknown"), setOf("***"), setOf(""),
+            setOf("p_actual", "p_expected"))) {
+            assertEquals("未确认", probeOutboundLabel(tags, profiles, groups))
+        }
+        for (tag in listOf("direct", "DIRECT", "direct-lan")) {
+            assertEquals("直连", probeOutboundLabel(setOf(tag), profiles, groups))
+        }
+        for (tag in listOf("block", "REJECT", "REJECT-DROP")) {
+            assertEquals("拦截", probeOutboundLabel(setOf(tag), profiles, groups))
+        }
     }
 
     @Test fun reportsDescribeTheProbeBoundaryAndOnlyFixedErrorLabels() {

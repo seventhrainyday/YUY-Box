@@ -3,6 +3,7 @@ package com.yuybox.app.ui.screens
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -12,8 +13,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import com.yuybox.app.test.RouteProbeLevel
+import com.yuybox.app.test.RouteProbeSample
 import com.yuybox.app.ui.state.CheckKind
 import com.yuybox.app.ui.state.InstalledApp
+import com.yuybox.app.ui.state.PROBE_IP_SCOPE
 import com.yuybox.app.ui.state.PROBE_SCOPE
 import com.yuybox.app.ui.state.RouteCheck
 import com.yuybox.app.ui.state.RouteFix
@@ -87,6 +90,38 @@ class RoutingDiagnosticsScreenTest {
         compose.onNodeWithTag("route-test-results").performScrollToNode(hasText(RouteFix.APP.label, substring = true))
         compose.onNodeWithText(RouteFix.APP.label, substring = true).performClick()
         compose.runOnIdle { assertEquals(RouteFix.APP to 1, repair) }
+    }
+
+    @Test fun probeCardsShowObservedNamesAndLimitTheIpToItsOwnSample() {
+        val report = RouteReport(KernelEngine.XRAY, checks = listOf(
+            RouteCheck(CheckKind.PROBE, RouteProbeLevel.PASS, "HTTPS reachable", RouteFix.LOGS,
+                sample = RouteProbeSample.EXIT, exitIp = "192.0.2.10", actualOutbound = "节点 · Fixture A"),
+            RouteCheck(CheckKind.PROBE, RouteProbeLevel.PASS, "HTTPS reachable", RouteFix.LOGS,
+                sample = RouteProbeSample.TELEGRAM, exitIp = "192.0.2.20", actualOutbound = "节点 · Fixture B"),
+            RouteCheck(CheckKind.PROBE, RouteProbeLevel.WARNING, "No evidence", RouteFix.CONNECT,
+                sample = RouteProbeSample.GOOGLE),
+        ))
+        compose.setContent {
+            RoutingDiagnosticsScreen(
+                UiState(), emptyList(), false, Modifier.fillMaxSize(),
+                onRetryApps = {}, onDismiss = {}, onFix = { _, _ -> },
+                onTest = { _, _, _ -> report },
+            )
+        }
+        compose.onNodeWithTag("route-test-form").performScrollToNode(hasTestTag("route-test-auto"))
+        compose.onNodeWithTag("route-test-auto").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("route-test-results")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("route-test-results").performScrollToNode(hasText(PROBE_IP_SCOPE))
+        compose.onNodeWithText(PROBE_IP_SCOPE).assertIsDisplayed()
+        compose.onNodeWithTag("route-test-results").performScrollToNode(hasTestTag("route-probe-outbound-EXIT"))
+        compose.onNodeWithTag("route-probe-outbound-EXIT").assertTextEquals("实测出站 · 节点 · Fixture A")
+        compose.onNodeWithTag("route-test-results").performScrollToNode(hasTestTag("route-probe-exit-ip"))
+        compose.onNodeWithTag("route-probe-exit-ip").assertTextEquals("本项出口 IP · 192.0.2.10")
+        compose.onNodeWithTag("route-test-results").performScrollToNode(hasTestTag("route-probe-outbound-TELEGRAM"))
+        compose.onNodeWithTag("route-probe-outbound-TELEGRAM").assertTextEquals("实测出站 · 节点 · Fixture B")
+        compose.onNodeWithText("192.0.2.20", substring = true).assertDoesNotExist()
+        compose.onNodeWithTag("route-test-results").performScrollToNode(hasTestTag("route-probe-outbound-GOOGLE"))
+        compose.onNodeWithTag("route-probe-outbound-GOOGLE").assertTextEquals("实测出站 · 未确认")
     }
 
     @Test fun cancellingInterruptsTheRunnerAndDoesNotPublishAReport() {

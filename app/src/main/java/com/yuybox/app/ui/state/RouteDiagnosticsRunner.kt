@@ -210,6 +210,11 @@ internal suspend fun MainViewModel.testRoutes(
         val result = predicted.getValue(target)
         result.outbound?.let { RouteProbeExpected(it, result.number, result.outboundTag) }
     }
+    ensureCurrent()
+    val profileTags = ServiceState.profileTags.value
+    val groupTags = ServiceState.groupTags.value
+    val profileNames = profiles.mapNotNull { profile -> profileTags[profile.id]?.let { it to profile.name } }.toMap()
+    val groupNames = state.groups.mapNotNull { group -> groupTags[group.id]?.let { it to group.name } }.toMap()
     for (result in results) {
         val expected = predicted.getValue(result.sample.host)
         val fix = when {
@@ -218,7 +223,8 @@ internal suspend fun MainViewModel.testRoutes(
             else -> RouteFix.LOGS
         }
         checks += RouteCheck(CheckKind.PROBE, result.level, result.reason, fix, expected.number,
-            result.sample, result.exitIp, expected, result.issue)
+            result.sample, result.exitIp, expected, result.issue,
+            actualOutbound = probeOutboundLabel(result.actualOutbounds, profileNames, groupNames))
     }
     ensureCurrent()
     for (node in RouteNodeChecks.run(profiles, state.groups, rules, settings, expectedConfigHash = expectedHash)) {

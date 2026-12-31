@@ -56,13 +56,14 @@ internal data class RouteProbeExpected(
     val outboundTag: String? = null,
 )
 
-/** [exitIp] is only for the local screen. Do not stringify or serialize the object into a report. */
+/** [exitIp] and [actualOutbounds] are local screen data. Never stringify or serialize into a report. */
 internal class RouteProbeResult(
     val sample: RouteProbeSample,
     val level: RouteProbeLevel,
     val reason: String,
     val exitIp: String? = null,
     val issue: RouteProbeIssue? = null,
+    val actualOutbounds: Set<String> = emptySet(),
 )
 
 internal object RouteProbePolicy {
@@ -105,7 +106,10 @@ internal object RouteProbePolicy {
     ): RouteProbeResult {
         val prefix = expected?.ruleNumber?.let { "预期第 $it 条 · " }.orEmpty() +
             "预期 " + expectedLabel(expected) + " · 实测 " + observedLabel(actual) + " · "
-        fun result(level: RouteProbeLevel, reason: String) = RouteProbeResult(sample, level, prefix + reason, ip)
+        fun result(level: RouteProbeLevel, reason: String) = RouteProbeResult(
+            sample, level, prefix + reason, ip.takeIf { sample == RouteProbeSample.EXIT },
+            actualOutbounds = actual.toSet(),
+        )
         val connected = http != null
         val expectBlock = expected?.outbound == OutboundRefs.BLOCK
         if (expectBlock && connected) return result(RouteProbeLevel.FAILED, "应拦截但收到了 HTTPS 应答，请检查顺序")
