@@ -11,10 +11,12 @@ import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.net.SocketAddress
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import kotlinx.coroutines.Dispatchers
@@ -29,9 +31,13 @@ import okhttp3.Call
 import okhttp3.ConnectionSpec
 import okhttp3.Request
 
+private class ProbeAuthRejected : IOException()
+private class UnverifiedProbePeer : IOException()
+
 /** Deliberately separate from node latency tests, which force a specific proxy or protect the socket. */
 internal object RouteProbes {
     private val slots = Semaphore(3)
+    private class Reply(val http: Int? = null, val ip: String? = null, val issue: RouteProbeIssue? = null)
 
     fun samples(rules: List<RouteRule>): List<RouteProbeSample> {
         val tags = RoutingPlan.geoTags(rules).map { it.lowercase() }.toSet()
@@ -45,6 +51,7 @@ internal object RouteProbes {
         engine: KernelEngine,
         samples: List<RouteProbeSample>,
         expectedConfigHash: String?,
+        verifyPeer: (Socket) -> Boolean = ProbePeer::acceptedHere,
         expected: (String) -> RouteProbeExpected?,
     ): List<RouteProbeResult> = withContext(Dispatchers.IO) {
         val session = ServiceState.activeRouting()
@@ -72,7 +79,7 @@ internal object RouteProbes {
                     if (!current()) return@withPermit changed(sample)
                     val prediction = predictions[sample]
                     val liveTag = resolveTag(engine, session, prediction)
-                    probe(engine, endpoint, address, sample, prediction, liveTag, ::current)
+                    probe(engine, endpoint, address, sample, prediction, liveTag, verifyPeer, ::current)
                 }
             }
         }.awaitAll()
@@ -115,11 +122,12 @@ internal object RouteProbes {
         sample: RouteProbeSample,
         prediction: RouteProbeExpected?,
         liveTag: String?,
+        verifyPeer: (Socket) -> Boolean,
         current: () -> Boolean,
     ): RouteProbeResult = coroutineScope {
         val baseline = ServiceState.logs.value.lastOrNull()?.id ?: 0L
         val active = ServiceState.connections.value.keys.toSet()
-        val socket = ProbeLoopbackSockets(address, current)
+        val socket = ProbeLoopbackSockets(address, verifyPeer, current)
         val call = socket.call(endpoint, sample)
         val response = async(Dispatchers.IO) {
             try {
@@ -127,13 +135,20 @@ internal object RouteProbes {
                     val ip = if (sample == RouteProbeSample.EXIT && reply.isSuccessful) {
                         RouteProbePolicy.exitIp(reply.peekBody(4096).string())
                     } else null
-                    reply.code to ip
+                    Reply(reply.code, ip)
                 }
+            } catch (_: UnverifiedProbePeer) {
+                Reply(issue = RouteProbeIssue.LISTENER)
+            } catch (_: ProbeAuthRejected) {
+                Reply(issue = RouteProbeIssue.AUTHENTICATION)
+            } catch (_: InterruptedIOException) {
+                // Includes socket timeouts and OkHttp's overall call deadline.
+                Reply(issue = RouteProbeIssue.TIMEOUT)
             } catch (_: IOException) {
                 // Never include URLs, node addresses or authentication errors in an exported result.
-                null to null
+                Reply()
             } catch (_: SecurityException) {
-                null to null
+                Reply()
             }
         }
         var actual = emptySet<String>()
@@ -155,16 +170,19 @@ internal object RouteProbes {
                         RouteProbeEvidence.fromLogs(engine, fresh, source, sample.host)
                     }
                 }
-                if (response.isCompleted && (actual.isNotEmpty() || source == null || --remaining == 0)) break
+                if (response.isCompleted && (response.await().issue != null || actual.isNotEmpty() || source == null || --remaining == 0)) break
                 delay(100)
             }
             if (!current()) return@coroutineScope changed(sample)
-            val (http, ip) = response.await()
-            if (http == null && !socket.connected) {
+            val reply = response.await()
+            reply.issue?.let { issue ->
+                return@coroutineScope RouteProbeResult(sample, RouteProbeLevel.WARNING, issue.reason, issue = issue)
+            }
+            if (reply.http == null && !socket.connected) {
                 return@coroutineScope RouteProbeResult(sample, RouteProbeLevel.WARNING,
                     "独立拨测通道无法建立，未验证目标，请断开后重新连接")
             }
-            RouteProbePolicy.evaluate(sample, prediction, liveTag, actual, http, ip)
+            RouteProbePolicy.evaluate(sample, prediction, liveTag, actual, reply.http, reply.ip)
         } finally {
             if (!response.isCompleted) call.cancel()
         }
@@ -186,7 +204,11 @@ internal object RouteProbes {
 }
 
 /** Use only the authenticated loopback HTTP listener committed for this session. */
-internal class ProbeLoopbackSockets(private val address: String, private val current: () -> Boolean) : SocketFactory() {
+internal class ProbeLoopbackSockets(
+    private val address: String,
+    private val verifyPeer: (Socket) -> Boolean = ProbePeer::acceptedHere,
+    private val current: () -> Boolean,
+) : SocketFactory() {
     init { require(RouteProbeSource.valid(address)) }
 
     @Volatile private var clientSocket: Socket? = null
@@ -197,7 +219,18 @@ internal class ProbeLoopbackSockets(private val address: String, private val cur
     fun call(endpoint: LocalProxyEndpoint, sample: RouteProbeSample): Call {
         require(endpoint.host == "127.0.0.1" && endpoint.port in 1..65535)
         require(!endpoint.username.isNullOrBlank() && !endpoint.password.isNullOrBlank())
-        val client = SubscriptionHttpClients.viaProxy(endpoint).newBuilder()
+        val proxy = SubscriptionHttpClients.viaProxy(endpoint)
+        val client = proxy.newBuilder()
+            .proxyAuthenticator { route, response ->
+                // OkHttp synthesizes a 407 before sending CONNECT. Only a second challenge
+                // on the credentialed CONNECT indicates rejection by the private listener.
+                val request = response.request
+                when {
+                    request.method != "CONNECT" -> null
+                    response.code == 407 && request.header("Proxy-Authorization") != null -> throw ProbeAuthRejected()
+                    else -> proxy.proxyAuthenticator.authenticate(route, response)
+                }
+            }
             .socketFactory(this)
             // CONNECT is a tunnel, not evidence of TLS. Disallow cleartext target requests.
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
@@ -216,7 +249,17 @@ internal class ProbeLoopbackSockets(private val address: String, private val cur
 
     override fun createSocket(): Socket {
         if (!current()) throw IOException("Session changed")
-        val socket = Socket(Proxy.NO_PROXY)
+        val socket = object : Socket(Proxy.NO_PROXY) {
+            override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                if (!current()) throw IOException("Session changed")
+                super.connect(endpoint, timeout)
+                val verified = try { verifyPeer(this) } catch (_: Exception) { false }
+                if (!verified || !current()) {
+                    close()
+                    throw UnverifiedProbePeer()
+                }
+            }
+        }
         try {
             socket.bind(InetSocketAddress(InetAddress.getByName(address), 0))
             clientSocket = socket

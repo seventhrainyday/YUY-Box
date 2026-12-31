@@ -218,7 +218,7 @@ internal suspend fun MainViewModel.testRoutes(
             else -> RouteFix.LOGS
         }
         checks += RouteCheck(CheckKind.PROBE, result.level, result.reason, fix, expected.number,
-            result.sample, result.exitIp, expected)
+            result.sample, result.exitIp, expected, result.issue)
     }
     ensureCurrent()
     for (node in RouteNodeChecks.run(profiles, state.groups, rules, settings, expectedConfigHash = expectedHash)) {

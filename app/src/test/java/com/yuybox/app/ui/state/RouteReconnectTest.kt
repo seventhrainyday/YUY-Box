@@ -109,7 +109,7 @@ class RouteReconnectTest {
                         }
                     }
                     Thread(received).start()
-                    val result = RouteProbes.run(engine, listOf(sample), expected) {
+                    val result = RouteProbes.run(engine, listOf(sample), expected, verifyPeer = { it.port == listener.localPort }) {
                         RouteProbeExpected(target, plan.after.indexOfFirst { it.outbound == target } + 1, generated.profileTags["telegram"])
                     }.single()
                     assertEquals("CONNECT ${sample.host}:443 HTTP/1.1", received.get(6, TimeUnit.SECONDS))

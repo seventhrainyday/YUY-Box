@@ -1,6 +1,7 @@
 package com.yuybox.app.ui.state
 
 import com.yuybox.app.service.connectionGeoTags
+import com.yuybox.app.test.RouteProbeIssue
 import com.yuybox.app.test.RouteProbeLevel
 import com.yuybox.app.test.RouteProbeSample
 import com.yuybox.core.config.ConfigRequest
@@ -22,8 +23,10 @@ internal enum class RouteFix(val label: String) {
 
 internal enum class CheckKind(val title: String) {
     DATA("Geo 数据"), APP("应用与 UID"), OUTBOUND("出站配置"), SHADOWED("规则被遮蔽"),
-    DUPLICATE("规则重复"), CONFIG("规则配置"), PROBE("实际拨测"),
+    DUPLICATE("规则重复"), CONFIG("规则配置"), PROBE("HTTP 探针拨测"),
 }
+
+internal const val PROBE_SCOPE = "拨测「通过」仅确认私有 HTTP 探针在规则引擎中的路径（模拟 mixed-in）。未验证真实 TUN 流量或应用的 PACKAGE、UID、INBOUND 规则命中情况。"
 
 internal data class RouteCheck(
     val kind: CheckKind,
@@ -34,6 +37,7 @@ internal data class RouteCheck(
     val sample: RouteProbeSample? = null,
     val exitIp: String? = null,
     val expected: RoutingMatch? = null,
+    val probeIssue: RouteProbeIssue? = null,
 )
 
 internal data class RouteSimulation(val input: String, val matches: List<RoutingMatch>, val dnsCount: Int? = null) {
@@ -45,9 +49,12 @@ internal data class RouteReport(
     val checks: List<RouteCheck> = emptyList(),
     val simulations: List<RouteSimulation> = emptyList(),
 ) {
+    val hasProbes get() = checks.any { it.kind == CheckKind.PROBE }
+
     /** Construct from allowlisted fields only. No user text, endpoint, address, UID, package, tag or log. */
     fun export(): String = buildString {
         appendLine("YUY-Box · 分流规则测试 · " + engine.wire)
+        if (hasProbes) appendLine(PROBE_SCOPE)
         for ((i, result) in simulations.withIndex()) {
             val outcome = when (result.agreement) { true -> "一致"; false -> "不同"; null -> "无法判断" }
             appendLine("样本 " + (i + 1) + " · " + outcome)
@@ -66,7 +73,7 @@ internal data class RouteReport(
         }
         for (item in checks) {
             val fields = listOfNotNull(item.level.name, item.kind.title, item.number?.let { "#$it" },
-                item.sample?.label, item.fix.label.takeIf { item.level != RouteProbeLevel.PASS })
+                item.sample?.label, item.probeIssue?.label, item.fix.label.takeIf { item.level != RouteProbeLevel.PASS })
             appendLine(fields.joinToString(" · "))
         }
     }

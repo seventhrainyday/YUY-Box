@@ -14,6 +14,7 @@ import androidx.compose.ui.test.performTextInput
 import com.yuybox.app.test.RouteProbeLevel
 import com.yuybox.app.ui.state.CheckKind
 import com.yuybox.app.ui.state.InstalledApp
+import com.yuybox.app.ui.state.PROBE_SCOPE
 import com.yuybox.app.ui.state.RouteCheck
 import com.yuybox.app.ui.state.RouteFix
 import com.yuybox.app.ui.state.RouteReport
@@ -48,6 +49,7 @@ class RoutingDiagnosticsScreenTest {
                     if (mode == RouteTestMode.SELF_CHECK) {
                         RouteReport(KernelEngine.XRAY, checks = listOf(
                             RouteCheck(CheckKind.APP, RouteProbeLevel.FAILED, "UID changed", RouteFix.APP, 1),
+                            RouteCheck(CheckKind.PROBE, RouteProbeLevel.PASS, "Probe", RouteFix.LOGS),
                         ))
                     } else {
                         val matches = KernelEngine.entries.map { RoutingMatch(it, 1, rule, null, OutboundRefs.DIRECT, "Matched") }
@@ -72,6 +74,8 @@ class RoutingDiagnosticsScreenTest {
         compose.onNodeWithTag("route-test-form").performScrollToNode(hasTestTag("route-test-auto"))
         compose.onNodeWithTag("route-test-auto").performClick()
         compose.waitUntil(10_000) { compose.onAllNodes(hasTestTag("route-test-results")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("route-test-results").performScrollToNode(hasText(PROBE_SCOPE))
+        compose.onNodeWithText(PROBE_SCOPE).assertIsDisplayed()
         compose.onNodeWithTag("route-test-results").performScrollToNode(hasText("UID changed"))
         compose.onNodeWithText("UID changed").assertIsDisplayed()
         compose.runOnIdle {

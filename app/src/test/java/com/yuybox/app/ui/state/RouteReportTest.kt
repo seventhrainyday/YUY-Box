@@ -1,5 +1,6 @@
 package com.yuybox.app.ui.state
 
+import com.yuybox.app.test.RouteProbeIssue
 import com.yuybox.app.test.RouteProbeLevel
 import com.yuybox.app.test.RouteProbeSample
 import com.yuybox.core.config.RoutingCategory
@@ -83,5 +84,20 @@ class RouteReportTest {
         }
         assertTrue("一致" in exported && "xray · 2 · PACKAGE · 代理" in exported)
         assertTrue("FAILED" in exported && "查看日志" in exported)
+    }
+
+    @Test fun reportsDescribeTheProbeBoundaryAndOnlyFixedErrorLabels() {
+        val report = RouteReport(KernelEngine.MIHOMO)
+        assertFalse(report.hasProbes)
+        assertFalse(PROBE_SCOPE in report.export())
+        val verified = report.copy(checks = RouteProbeIssue.entries.map {
+            RouteCheck(CheckKind.PROBE, RouteProbeLevel.WARNING, "private-challenge", RouteFix.CONNECT, probeIssue = it)
+        })
+        assertTrue(verified.hasProbes)
+        val text = verified.export()
+        assertEquals(1, text.lines().count { it == PROBE_SCOPE })
+        for (term in listOf("mixed-in", "TUN", "INBOUND", "PACKAGE", "UID")) assertTrue(term in PROBE_SCOPE)
+        for (issue in RouteProbeIssue.entries) assertTrue(issue.label in text)
+        assertFalse("private-challenge" in text)
     }
 }

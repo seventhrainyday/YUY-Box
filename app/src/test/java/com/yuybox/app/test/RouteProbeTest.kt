@@ -20,6 +20,8 @@ import com.yuybox.core.model.RuleType
 import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.net.Inet6Address
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -189,7 +191,7 @@ class RouteProbeTest {
                     }
                 }
                 Thread(accepted).start()
-                val result = RouteProbes.run(engine, listOf(sample), "live") {
+                val result = RouteProbes.run(engine, listOf(sample), "live", verifyPeer = { it.port == listener.localPort }) {
                     RouteProbeExpected(OutboundRefs.BLOCK, 1, "REJECT")
                 }.single()
                 addresses.add(accepted.get(6, TimeUnit.SECONDS))
@@ -199,6 +201,81 @@ class RouteProbeTest {
             val report = ServiceState.logs.value.map { it.message }.filter { it.startsWith("[route-probe]") }
             assertTrue(report.any { "ADS=PASS" in it })
             assertTrue(report.none { line -> sample.host in line || probe.password in line || addresses.any { it in line } })
+        }
+    }
+
+    @Test fun mappedAddressMustMatchTheExactLoopbackTuple() {
+        val endpoint = InetSocketAddress("127.1.2.3", 21001)
+        val mapped = Inet6Address.getByAddress(null, ByteArray(10) + byteArrayOf(-1, -1, 127, 1, 2, 3), -1)
+        assertTrue(ProbePeer.matches(InetSocketAddress(mapped, endpoint.port), endpoint))
+        assertFalse(ProbePeer.matches(InetSocketAddress(mapped, endpoint.port + 1), endpoint))
+        assertFalse(ProbePeer.matches(InetSocketAddress("127.1.2.4", endpoint.port), endpoint))
+        assertFalse(ProbePeer.matches(null, endpoint))
+    }
+
+    @Test fun unownedPeerAndSessionChangeDuringConnectSendNoCredentials() = withRunningEngine { engine ->
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
+            listener.soTimeout = 5000
+            val probe = RouteProbeListener(listener.localPort, "a".repeat(64))
+            for (mode in listOf("unknown", "denied", "reload")) {
+                ServiceState.committedRouting = session(probe)
+                val received = FutureTask {
+                    listener.accept().use { socket ->
+                        socket.soTimeout = 3000
+                        socket.getInputStream().read()
+                    }
+                }
+                Thread(received).start()
+                val result = RouteProbes.run(engine, listOf(RouteProbeSample.GOOGLE), "live", verifyPeer = { socket ->
+                    assertTrue(socket.isConnected && socket.port == listener.localPort)
+                    when (mode) {
+                        "unknown" -> false
+                        "denied" -> throw SecurityException("private-error")
+                        else -> {
+                            ServiceState.committedRouting = session(probe)
+                            true
+                        }
+                    }
+                }) { RouteProbeExpected(OutboundRefs.DIRECT, 1, "DIRECT") }.single()
+                assertEquals(-1, received.get(6, TimeUnit.SECONDS))
+                assertEquals(RouteProbeLevel.WARNING, result.level)
+                if (mode == "reload") assertTrue("作废" in result.reason)
+                else assertEquals(RouteProbeIssue.LISTENER, result.issue)
+                assertFalse("private-error" in result.reason)
+            }
+        }
+    }
+
+    @Test fun rejectedAuthAndTimeoutAreDistinctAndNeverProveBlocking() = withRunningEngine { engine ->
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
+            listener.soTimeout = 5000
+            val probe = RouteProbeListener(listener.localPort, "a".repeat(64))
+            ServiceState.committedRouting = session(probe)
+            for (issue in listOf(RouteProbeIssue.AUTHENTICATION, RouteProbeIssue.TIMEOUT)) {
+                val accepted = FutureTask {
+                    listener.accept().use { socket ->
+                        socket.soTimeout = 10000
+                        val lines = socket.getInputStream().bufferedReader()
+                        val headers = generateSequence { lines.readLine()?.takeIf(String::isNotEmpty) }.toList()
+                        assertEquals(1, headers.count { it.startsWith("Proxy-Authorization: Basic ") })
+                        if (issue == RouteProbeIssue.AUTHENTICATION) {
+                            val challenge = "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                                "Proxy-Authenticate: Basic realm=private-challenge\r\nContent-Length: 0\r\n\r\n"
+                            socket.getOutputStream().write(challenge.toByteArray())
+                        } else {
+                            assertEquals(-1, lines.read()) // OkHttp call deadline closes the pending CONNECT.
+                        }
+                    }
+                }
+                Thread(accepted).start()
+                val result = RouteProbes.run(engine, listOf(RouteProbeSample.ADS), "live",
+                    verifyPeer = { it.port == listener.localPort }) { RouteProbeExpected(OutboundRefs.BLOCK, 1, "REJECT") }.single()
+                accepted.get(11, TimeUnit.SECONDS)
+                assertEquals(RouteProbeLevel.WARNING, result.level)
+                assertEquals(issue, result.issue)
+                assertEquals(issue.reason, result.reason)
+                assertFalse(ServiceState.logs.value.any { "private-challenge" in it.message || probe.password in it.message })
+            }
         }
     }
 
@@ -241,8 +318,8 @@ class RouteProbeTest {
     @Test fun committedLocalInboundReceivesBoundConnectOnlyAndNeverFallsBack() {
         val sample = RouteProbeSample.YOUTUBE
         val source = RouteProbeSource.newAddress()
-        val socket = ProbeLoopbackSockets(source) { true }
         val listener = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val socket = ProbeLoopbackSockets(source, verifyPeer = { it.port == listener.localPort }) { true }
         listener.use {
             listener.soTimeout = 5_000
             val accepted = FutureTask {
