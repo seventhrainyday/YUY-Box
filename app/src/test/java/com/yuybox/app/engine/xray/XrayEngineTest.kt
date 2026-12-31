@@ -15,7 +15,9 @@ import com.yuybox.app.engine.PerAppPolicy
 import com.yuybox.app.engine.SocketOwner
 import com.yuybox.app.engine.TunRequest
 import com.yuybox.app.service.ActiveMeta
+import com.yuybox.app.service.HealthProbeAttribution
 import com.yuybox.app.service.HealthProbeErrorCode
+import com.yuybox.app.service.NodeHealthPolicy
 import com.yuybox.app.service.SessionNetwork
 import com.yuybox.app.service.sessionProbe
 import com.yuybox.app.service.toEngineSession
@@ -164,6 +166,22 @@ class XrayEngineTest {
         assertTrue("$operation 应抛 EngineException，实际=$thrown", thrown is EngineException)
         val message = thrown?.message.orEmpty()
         assertTrue("$operation 应明确说明 Xray 不支持：$message", message.contains("Xray 不支持"))
+    }
+
+    @Test
+    fun httpsTargetRejectionsDoNotCountAsNodeFailuresOrSuccessfulLatency() {
+        for (code in listOf(200, 204, 301, 399)) XrayHealthProbe.checkTargetStatus(code)
+        for (code in listOf(400, 403, 405, 407, 429, 500, 503, 599)) {
+            val failure = runCatching { XrayHealthProbe.checkTargetStatus(code) }.exceptionOrNull()
+            assertTrue(failure is EngineException)
+            val message = failure?.message.orEmpty()
+            assertTrue("HTTP $code" in message)
+            assertEquals(HealthProbeErrorCode.TARGET_HTTP_STATUS, HealthProbeErrorCode.parse(message))
+            val attribution = NodeHealthPolicy.skippedAttributionForTriggerError(message)
+            assertEquals(HealthProbeAttribution.TARGET_HTTP_STATUS, attribution)
+            assertFalse(checkNotNull(attribution).countsAsNodeFailure)
+        }
+        assertNull(NodeHealthPolicy.skippedAttributionForTriggerError("节点 HTTPS 探活失败或超时"))
     }
 
     @Test

@@ -36,6 +36,9 @@ enum class HealthProbeAttribution {
     /** 节点尚未参与当前配置 / 没有探活 tag，被跳过。 */
     NOT_PROBEABLE,
 
+    /** 已收到目标站 HTTP 应答，但该应答不能作为可用延迟或节点故障证据。 */
+    TARGET_HTTP_STATUS,
+
     /** 1.0.16 底层网络存在但系统尚未 VALIDATED（有链路但可能无互联网出口）。 */
     UNDERLYING_NETWORK_NOT_VALIDATED,
 
@@ -64,6 +67,9 @@ enum class HealthProbeErrorCode {
 
     /** 引擎不支持该测速目标（非当前链路等）。 */
     UNSUPPORTED,
+
+    /** 目标站拒绝请求、限流或服务异常，区别于代理认证和连接失败。 */
+    TARGET_HTTP_STATUS,
 
     /** 健康探活等待期间被手动测速/候选复测抢占（请求身份不匹配），本轮结果作废。 */
     PROBE_REQUEST_SUPERSEDED,
@@ -228,6 +234,7 @@ object NodeHealthPolicy {
             HealthProbeErrorCode.ENGINE_NOT_RUNNING -> return HealthProbeAttribution.VPN_NOT_CONNECTED
             HealthProbeErrorCode.PROBE_REQUEST_SUPERSEDED -> return HealthProbeAttribution.SKIPPED
             HealthProbeErrorCode.UNSUPPORTED -> return HealthProbeAttribution.NOT_PROBEABLE
+            HealthProbeErrorCode.TARGET_HTTP_STATUS -> return HealthProbeAttribution.TARGET_HTTP_STATUS
             else -> Unit
         }
         val text = error.lowercase()
