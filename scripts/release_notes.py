@@ -1,7 +1,16 @@
 """Use the tagged changelog section and this build's verified hashes for GitHub Releases."""
+import argparse
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
+import sys
+
+
+MARKER = '<!-- yuybox-release:'
+END = MARKER + 'end -->'
+CHECKS = '### 安装包校验'
 
 
 def release_section(changelog, tag):
@@ -21,9 +30,35 @@ def release_section(changelog, tag):
     return body
 
 
+def digest(text):
+    return sha256(text.replace('\r\n', '\n').encode('utf-8')).hexdigest()
+
+
+def merge_notes(existing, generated):
+    """Preserve manual text outside the generated section, including its line endings."""
+    if MARKER in generated:
+        raise ValueError('Reserved release marker in changelog')
+    block = f'{MARKER}begin {digest(generated)} -->\n{generated}\n{END}'
+    if MARKER not in existing:
+        if CHECKS in existing:
+            raise ValueError('Review unmarked APK checksums before replacing assets')
+        return (existing + '\n\n' if existing else '') + block
+
+    match = re.search(re.escape(MARKER) + r'begin ([a-f0-9]{64}) -->\r?\n(.*?)\r?\n' +
+                      re.escape(END), existing, re.DOTALL)
+    if existing.count(MARKER) != 2 or not match or digest(match[2]) != match[1]:
+        raise ValueError('Generated release notes were edited. Move manual changes outside the markers')
+    return existing[:match.start()] + block + existing[match.end():]
+
+
 if __name__ == '__main__':
-    print(release_section(Path('CHANGELOG.md').read_text(encoding='utf-8'), os.environ['GITHUB_REF_NAME']))
-    print('\n### 安装包校验\n')
-    print(f"提交 `{os.environ['GITHUB_SHA']}`，构建记录 `{os.environ['GITHUB_RUN_ID']}`。")
-    print(f"签名证书 SHA-256 为 `{os.environ['SIGNER_SHA256']}`。\n")
-    print('```text', os.environ['SPLIT_HASHES'].strip(), '```', sep='\n')
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--existing', type=Path, help='gh release view --json body output')
+    args = parser.parse_args()
+    existing = json.loads(args.existing.read_text(encoding='utf-8'))['body'] if args.existing else ''
+    section = release_section(Path('CHANGELOG.md').read_text(encoding='utf-8'), os.environ['GITHUB_REF_NAME'])
+    generated = '\n'.join((section, '', CHECKS, '',
+                           f"提交 `{os.environ['GITHUB_SHA']}`，构建记录 `{os.environ['GITHUB_RUN_ID']}`。",
+                           f"签名证书 SHA-256 为 `{os.environ['SIGNER_SHA256']}`。", '',
+                           '```text', os.environ['SPLIT_HASHES'].strip(), '```'))
+    sys.stdout.write(merge_notes(existing, generated))

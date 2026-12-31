@@ -588,12 +588,18 @@ jobs:
             exit 1
           fi
           (cd apks/apk/release && sha256sum --check --strict <<< "$SPLIT_HASHES")
-          python3 scripts/release_notes.py > "$RUNNER_TEMP/notes.md"
           printf 'Uploading: %s\n' "${APKS[@]}"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          EXISTING="$RUNNER_TEMP/release.json"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body > "$EXISTING"; then
+            # Reject an edited or ambiguous generated section before replacing APKs.
+            python3 scripts/release_notes.py --existing "$EXISTING" > /dev/null
             gh release upload "$TAG" "${APKS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            # Keep manual edits made during the upload too.
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body > "$EXISTING"
+            python3 scripts/release_notes.py --existing "$EXISTING" > "$RUNNER_TEMP/notes.md"
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
           else
+            python3 scripts/release_notes.py > "$RUNNER_TEMP/notes.md"
             gh release create "$TAG" "${APKS[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "YUY-Box $TAG" --notes-file "$RUNNER_TEMP/notes.md"
           fi
