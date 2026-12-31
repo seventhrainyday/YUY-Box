@@ -21,3 +21,6 @@ app/libs/libxray*.aar
 *.aab
 *.ap_*
 .env*
+
+# CI-produced privileged sing-box executables, one per ABI.
+app/src/main/jniLibs/*/libyuyroot.so

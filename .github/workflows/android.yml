@@ -96,10 +96,41 @@ jobs:
           bash scripts/build-${{ matrix.script }}.sh
           test -s app/libs/${{ matrix.name }}.aar
 
+  root-native:
+    needs: redaction
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: root-core
+        with:
+          path: app/src/main/jniLibs
+          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh') }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        if: steps.root-core.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Build privileged Android executable for all four ABIs
+        if: steps.root-core.outputs.cache-hit != 'true'
+        run: |
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "ndk;$NDK_VERSION"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          bash scripts/build-root-singbox.sh
+      - name: Assert privileged executable format
+        run: |
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            test -s "app/src/main/jniLibs/$abi/libyuyroot.so"
+            file "app/src/main/jniLibs/$abi/libyuyroot.so" | grep -q 'ELF.*executable'
+          done
+
   instrumented:
     # 1.0.17：Android ICU 正则兼容性 / Application 启动冒烟（instrumented test 跑在真实 Android 运行时，
     # 只跑 JVM 单测无法发现 ICU 拒绝的 Pattern）。所有触发均执行，包括 fix/**。
-    needs: kernels
+    needs: [kernels, root-native]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -159,6 +190,13 @@ jobs:
           fail-on-cache-miss: true
           path: app/libs/libxray.aar
           key: libxray-26.12.22-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**', 'core-config/src/test/resources/golden/xray/*.json') }}
+
+      - name: Restore privileged sing-box executables
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          fail-on-cache-miss: true
+          path: app/src/main/jniLibs
+          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh') }}
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86 / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
@@ -237,7 +275,7 @@ jobs:
   build:
     # 所有触发（含 fix/* push）都跑单测 + lint；APK 打包/断言/上传与 tag 发布由下方各步的 if 限定，
     # 避免修复分支要等合 main 才暴露测试/lint 问题。build 依赖 redaction 先通过。
-    needs: kernels
+    needs: [kernels, root-native]
     runs-on: ubuntu-latest
     timeout-minutes: 180
     outputs:
@@ -297,6 +335,13 @@ jobs:
           fail-on-cache-miss: true
           path: app/libs/libxray.aar
           key: libxray-26.12.22-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**', 'core-config/src/test/resources/golden/xray/*.json') }}
+
+      - name: Restore privileged sing-box executables
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          fail-on-cache-miss: true
+          path: app/src/main/jniLibs
+          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh') }}
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86 / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
