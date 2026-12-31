@@ -67,7 +67,7 @@ private class Generator(private val request: ConfigRequest) {
 
     private val errors = LinkedHashMap<String, ConfigMessage>()
     private val warnings = LinkedHashMap<String, ConfigMessage>()
-    private val probe = request.routeProbeListener { addError(it.code, it.path, it.message) }
+    private val probe = request.routeProbeListener(KernelEngine.SING_BOX) { addError(it.code, it.path, it.message) }
     private val usedRuleSets = LinkedHashMap<String, RuleSetFile>()
 
     private val profileIndexById = HashMap<String, Int>()

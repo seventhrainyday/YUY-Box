@@ -131,7 +131,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         fun effectiveEngine(p: ProxyProfile): KernelEngine = p.engineOverride ?: KernelEngine.MIHOMO
         val isDirect = settings.routeMode == RouteMode.DIRECT
         val isRule = settings.routeMode == RouteMode.RULE
-        val probe = request.routeProbeListener { errors += it }
+        val probe = request.routeProbeListener(KernelEngine.MIHOMO) { errors += it }
         val fakeIpActive = settings.dns.fakeIp
         warn("BUILTIN_SAFETY_RULE_PRIORITY", "rules", "假 IP 拒绝与 LAN 名称保护先于用户规则；规则模式 FakeIP 开启时还会优先拒绝 DoT 853，TUN DNS 劫持覆盖 53")
         val selectedId = request.selectedProfileId?.trim().orEmpty()
