@@ -39,6 +39,9 @@ interface ProfileDao {
     @Query("SELECT MAX(updatedAt) FROM profiles")
     suspend fun latestTargetStamp(): Long?
 
+    @Query("UPDATE profiles SET updatedAt = :stamp WHERE id IN (:ids)")
+    suspend fun updateTargetStamp(ids: List<String>, stamp: Long)
+
     @Query("SELECT MAX(sortOrder) FROM profiles")
     suspend fun maxSortOrder(): Int?
 

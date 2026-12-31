@@ -6,7 +6,9 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.yuybox.app.service.NodeTrafficStore
+import com.yuybox.app.service.UrlTestSession
 import com.yuybox.app.test.TcpProbeOutcome
+import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProfileSource
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyProfile
@@ -215,5 +217,58 @@ class TcpLatencyTransactionTest {
         assertFalse(repo.recordUrlLatency(first.id, 21, now = 7000L) { it.latencyTargetKey() == key })
         assertNull(repo.snapshotLatencies().getValue(first.id).urlMs)
         assertTrue(repo.recordUrlLatency(first.id, 22, now = 7000L) { it == returned })
+    }
+
+    @Test fun detourEditFencesLiveAndQueuedSamplesAcrossMultipleHops() = withRepo { repo ->
+        val relay = node.copy(id = "relay", detourProfileId = node.id)
+        val exit = node.copy(id = "exit", detourProfileId = relay.id)
+        val other = node.copy(id = "other")
+        repo.insertProfiles(listOf(node, relay, exit, other), now = 1000L)
+        val before = repo.snapshotProfiles().associateBy { it.id }
+        val live = UrlTestSession(KernelEngine.SING_BOX, 1L, before.keys.associateWith { it }, null,
+            before.mapValues { it.value.latencyTargetKey() })
+        val queued = checkNotNull(repo.tcpTarget(before.getValue(exit.id)))
+        assertTrue(repo.recordTcpLatency(queued, TcpProbeOutcome.Ok(9)) { true })
+        val now = (System.currentTimeMillis() / 1000L + 2) * 1000L
+        for (id in before.keys) {
+            assertTrue(repo.recordUrlLatency(id, 22, now) { live.tagFor(it) == id })
+        }
+        repo.saveProfile(node.copy(name = "Renamed"), now + 1000L)
+        val measured = repo.snapshotLatencies()
+        assertEquals(22, measured.getValue(exit.id).urlMs)
+        assertEquals(9, measured.getValue(exit.id).tcpMs)
+        repo.saveProfile(node.copy(server = "two.example"), now + 2000L)
+        val after = repo.snapshotProfiles().associateBy { it.id }
+        val cleared = repo.snapshotLatencies()
+        for (id in listOf(node.id, relay.id, exit.id)) {
+            assertNull(live.tagFor(after.getValue(id)))
+            assertEquals(LatencyRecord(id, null, null, now + 2000L, failedAt = now + 2000L), cleared.getValue(id))
+        }
+        assertEquals(other.id, live.tagFor(after.getValue(other.id)))
+        assertEquals(measured.getValue(other.id), cleared.getValue(other.id))
+        repo.saveProfile(node, now + 3000L)
+        assertNull(repo.tcpTarget(before.getValue(exit.id)))
+        assertFalse(repo.recordTcpLatency(queued, TcpProbeOutcome.Ok(12)) { true })
+        assertFalse(repo.recordUrlLatency(exit.id, 23, now + 4000L) { live.tagFor(it) == exit.id })
+        val current = repo.snapshotProfiles().single { it.id == exit.id }
+        assertTrue(repo.recordUrlLatency(exit.id, 24, now + 4000L) { it == current })
+    }
+
+    @Test fun subscriptionDetourChangesInvalidateManualDependentsEvenWhenRemoteIdIsStable() = withRepo { repo ->
+        val sub = Subscription("sub", "Example", "https://subscription.example")
+        val other = node.copy(id = "other")
+        repo.insertProfiles(listOf(node, other), now = 1000L)
+        repo.saveSubscription(sub)
+        val remote = node.copy(id = "remote", detourProfileId = node.id)
+        val relay = repo.replaceSubscriptionProfiles(sub.id, listOf(remote), now = 2000L).single()
+        val exit = node.copy(id = "exit", detourProfileId = relay.id)
+        repo.saveProfile(exit, now = 3000L)
+        val old = repo.snapshotProfiles().single { it.id == exit.id }.latencyTargetKey()
+        assertTrue(repo.recordUrlLatency(exit.id, 23, now = 4000L) { it.latencyTargetKey() == old })
+        val updated = repo.replaceSubscriptionProfiles(sub.id, listOf(remote.copy(detourProfileId = other.id)), now = 5000L).single()
+        assertEquals(relay.id, updated.id)
+        assertEquals(other.id, updated.detourProfileId)
+        assertNull(repo.snapshotLatencies().getValue(exit.id).urlMs)
+        assertFalse(repo.recordUrlLatency(exit.id, 24, now = 6000L) { it.latencyTargetKey() == old })
     }
 }

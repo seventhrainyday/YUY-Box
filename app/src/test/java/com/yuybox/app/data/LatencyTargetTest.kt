@@ -33,4 +33,29 @@ class LatencyTargetTest {
         assertFalse(encoded.contains("latencyGeneration"))
         assertEquals(node.copy(latencyGeneration = 0L), AppJson.decodeFromString(ProxyProfile.serializer(), encoded))
     }
+
+    @Test fun invalidationIncludesOnlyDirectAndTransitiveDetourDependents() {
+        val relay = node.copy(id = "relay", detourProfileId = node.id)
+        val exit = node.copy(id = "exit", detourProfileId = relay.id)
+        val sibling = node.copy(id = "sibling", detourProfileId = " ${node.id} ")
+        val other = node.copy(id = "other")
+        val previous = listOf(exit, sibling, other, node, relay).associateBy { it.id }
+        val renamed = relay.copy(name = "Renamed", groupId = "work")
+        assertTrue(changedLatencyTargets(listOf(renamed), previous).isEmpty())
+        val expected = setOf(node.id, relay.id, exit.id, sibling.id)
+        for (edited in listOf(node.copy(server = "other.example"), node.copy(port = 8443), node.copy(fields = emptyMap()))) {
+            assertEquals(expected, changedLatencyTargets(listOf(renamed, edited), previous))
+        }
+        // Re-import or first appearance resolves every reference to that ID, even with identical fields.
+        assertEquals(expected, changedLatencyTargets(listOf(node), previous - node.id))
+        assertEquals(setOf(relay.id, exit.id), changedLatencyTargets(listOf(relay.copy(detourProfileId = null)), previous))
+    }
+
+    @Test fun longAndCyclicDetourChainsDoNotRecurse() {
+        val chain = List(5000) { index -> node.copy(id = index.toString(), detourProfileId = (index - 1).toString()) }
+        val first = chain.first().copy(detourProfileId = chain.last().id)
+        val previous = (chain + first).associateBy { it.id }
+        assertEquals(previous.keys, changedLatencyTargets(listOf(first.copy(port = 8443)), previous))
+        assertTrue(changedLatencyTargets(listOf(first.copy(name = "cosmetic")), previous).isEmpty())
+    }
 }

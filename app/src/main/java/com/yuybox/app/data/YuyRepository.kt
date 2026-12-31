@@ -207,25 +207,27 @@ class YuyRepository(
         )
     }
 
-    /** Drop orphan rows normally and install a fresh replay barrier whenever an ID reappears. */
+    private data class TargetWrite(val rows: List<ProxyProfile>, val invalidated: Set<String>)
+
+    /** [previous] must include all potentially affected rows, even outside the edited subscription. */
     private suspend fun writeTargets(
-        profiles: List<ProxyProfile>, now: Long, previous: Map<String, ProxyProfile> = emptyMap(),
-    ): List<ProxyProfile> {
-        if (profiles.isEmpty()) return emptyList()
-        val invalidated = ArrayList<LatencyEntity>()
+        profiles: List<ProxyProfile>, now: Long, previous: Map<String, ProxyProfile>,
+    ): TargetWrite {
+        if (profiles.isEmpty()) return TargetWrite(emptyList(), emptySet())
+        val invalidated = changedLatencyTargets(profiles, previous)
         val stamp = nextTargetStamp()
         val stamped = profiles.map { profile ->
-            val old = previous[profile.id]
-            if (old != null && old.sameLatencyTarget(profile)) {
-                profile.copy(latencyGeneration = old.latencyGeneration)
-            } else {
-                invalidated += invalidatedLatency(profile.id, now)
-                profile.copy(latencyGeneration = stamp)
-            }
+            val generation = if (profile.id in invalidated) stamp else previous.getValue(profile.id).latencyGeneration
+            profile.copy(latencyGeneration = generation)
         }
         profileDao.upsertAll(stamped.map(::profileEntity))
-        if (invalidated.isNotEmpty()) latencyDao.upsertAll(invalidated)
-        return stamped
+        if (invalidated.isNotEmpty()) {
+            // Only the local generation changes on dependent nodes. Keep their encrypted payloads intact.
+            val dependents = invalidated - profiles.mapTo(HashSet()) { it.id }
+            dependents.chunked(900).forEach { profileDao.updateTargetStamp(it, stamp) }
+            latencyDao.upsertAll(invalidated.map { invalidatedLatency(it, now) })
+        }
+        return TargetWrite(stamped, invalidated)
     }
 
     private fun groupEntity(group: ProxyGroup): GroupEntity =
@@ -322,7 +324,7 @@ class YuyRepository(
             ruleDao.clearUndo()
             subscriptionDao.clearAll()
             latencyDao.clearAll()
-            writeTargets(profiles.map { it.copy(updatedAt = now) }, now)
+            writeTargets(profiles.map { it.copy(updatedAt = now) }, now, emptyMap())
             if (groups.isNotEmpty()) {
                 groupDao.upsertAll(groups.map { groupEntity(it) })
             }
@@ -356,7 +358,13 @@ class YuyRepository(
                 updatedAt = now,
             )
         }
-        db.withTransaction { writeTargets(imported, now) }
+        db.withTransaction {
+            // Even an identical import reusing an ID starts a new measurement generation.
+            val replaced = imported.mapTo(HashSet()) { it.id }
+            val retained = profileDao.getAll().asSequence().filterNot { it.id in replaced }
+                .mapNotNull(::decodeProfileOrNull).associateBy { it.id }
+            writeTargets(imported, now, retained)
+        }
     }
 
     suspend fun saveProfile(profile: ProxyProfile, now: Long = System.currentTimeMillis()) {
@@ -366,8 +374,10 @@ class YuyRepository(
             updatedAt = now,
         )
         db.withTransaction {
-            val previous = profileDao.get(stamped.id)?.let(::decodeProfileOrNull)
-            val prior = previous?.let { mapOf(it.id to it) }.orEmpty()
+            val old = profileDao.get(stamped.id)?.let(::decodeProfileOrNull)
+            // A cosmetic edit cannot invalidate other nodes. Avoid decrypting the entire list for it.
+            val prior = if (old != null && old.sameLatencyTarget(stamped)) mapOf(old.id to old)
+            else profileDao.getAll().asSequence().mapNotNull(::decodeProfileOrNull).associateBy { it.id }
             writeTargets(listOf(stamped), now, prior)
         }
     }
@@ -379,7 +389,7 @@ class YuyRepository(
     }
 
     suspend fun cloneProfile(id: String): ProxyProfile? {
-        val existing = profileDao.getAll().firstOrNull { it.id == id } ?: return null
+        val existing = profileDao.get(id) ?: return null
         val decoded = decodeProfile(existing)
         val clone = decoded.copy(
             id = UUID.randomUUID().toString(),
@@ -390,7 +400,7 @@ class YuyRepository(
             createdAt = System.currentTimeMillis(),
             updatedAt = System.currentTimeMillis(),
         )
-        return db.withTransaction { writeTargets(listOf(clone), clone.updatedAt).single() }
+        return db.withTransaction { writeTargets(listOf(clone), clone.updatedAt, emptyMap()).rows.single() }
     }
 
     suspend fun deleteProfiles(ids: Set<String>) {
@@ -841,16 +851,19 @@ class YuyRepository(
                     updatedAt = now,
                 )
             }
-            val finalMerged = writeTargets(prepared, now, oldById)
+            // Stamp the entire refresh in one pass: the detour and its dependents may belong to
+            // different subscriptions, and the remap can edit both ends of an edge together.
+            val finalOthers = remappedOthers.map { p -> cleanupById[p.id] ?: p }
+            val changedOthers = finalOthers.filterIndexed { i, p -> p != otherProfiles.getOrNull(i) }
+            val retained = (otherProfiles + oldProfiles.filter { it.id in newIds }).associateBy { it.id }
+            val written = writeTargets(prepared + changedOthers, now, retained)
+            val finalMerged = written.rows.take(prepared.size)
             val groupByIdBefore = allGroups.associateBy { it.id }
             val changedGroups = cleanup.groups.filter { g -> groupByIdBefore[g.id] != g }
             if (changedGroups.isNotEmpty()) groupDao.upsertAll(changedGroups.map(::groupEntity))
             val ruleByIdBefore = allRules.associateBy { it.id }
             val changedRules = cleanup.rules.filter { r -> ruleByIdBefore[r.id] != r }
             if (changedRules.isNotEmpty()) ruleDao.upsertAll(changedRules.map(::ruleEntity))
-            val finalOthers = remappedOthers.map { p -> cleanupById[p.id] ?: p }
-            val changedOthers = finalOthers.filterIndexed { i, p -> p != otherProfiles.getOrNull(i) }
-            writeTargets(changedOthers, now, otherProfiles.associateBy { it.id })
             // A remapped ID has a new engine tag. Preserve chart history for an unchanged target,
             // but leave its current reading empty until the new tag has been measured.
             for (updated in finalMerged) {
@@ -858,7 +871,7 @@ class YuyRepository(
                 if (oldId == updated.id || updated.id in oldIds) continue
                 val old = oldById[oldId] ?: continue
                 val history = oldLatencies[oldId]?.historyCsv ?: continue
-                if (old.sameLatencyTarget(updated)) {
+                if (old.sameLatencyTarget(updated) && updated.detourProfileId?.trim() !in written.invalidated) {
                     latencyDao.upsert(invalidatedLatency(updated.id, now, history))
                 }
             }
