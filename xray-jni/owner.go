@@ -19,7 +19,15 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/proxy/http"
+	"github.com/xtls/xray-core/proxy/hysteria"
+	"github.com/xtls/xray-core/proxy/shadowsocks"
+	"github.com/xtls/xray-core/proxy/shadowsocks_2022"
+	"github.com/xtls/xray-core/proxy/socks"
+	"github.com/xtls/xray-core/proxy/trojan"
 	"github.com/xtls/xray-core/proxy/tun"
+	vless "github.com/xtls/xray-core/proxy/vless/outbound"
+	vmess "github.com/xtls/xray-core/proxy/vmess/outbound"
 )
 
 // Use the config as parsed by the actual kernel. Unrelated configs (including
@@ -102,7 +110,21 @@ func ownerContext(config *core.Config, fd int, guard *session.AndroidOwnerGuard)
 	if !hasTun || guard == nil || guard.Lookup == nil || guard.Report == nil {
 		return nil, errors.New("xray: Android app routing requires an active TUN and owner callback")
 	}
-	return context.WithValue(ctx, session.AndroidOwnerKey{}, guard), nil
+	// Build an immutable capability map for this instance. A URL_TEST rule
+	// names a balancer, but the dispatcher receives its concrete member.
+	// Freedom, blackhole, DNS and IP tunnels must keep the original target.
+	bound := *guard
+	bound.DomainOutbounds = make(map[string]bool)
+	for _, out := range config.Outbound {
+		switch out.ProxySettings.GetType() {
+		case serial.GetMessageType(&vless.Config{}), serial.GetMessageType(&vmess.Config{}),
+			serial.GetMessageType(&trojan.ClientConfig{}), serial.GetMessageType(&http.ClientConfig{}),
+			serial.GetMessageType(&socks.ClientConfig{}), serial.GetMessageType(&hysteria.ClientConfig{}),
+			serial.GetMessageType(&shadowsocks.ClientConfig{}), serial.GetMessageType(&shadowsocks_2022.ClientConfig{}):
+			bound.DomainOutbounds[out.Tag] = true
+		}
+	}
+	return context.WithValue(ctx, session.AndroidOwnerKey{}, &bound), nil
 }
 
 func jniOwnerGuard(generation int64) *session.AndroidOwnerGuard {
