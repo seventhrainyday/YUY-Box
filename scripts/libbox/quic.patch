@@ -9,7 +9,7 @@ index 66bdcf0..fbe4486 100644
 +	if isVLESSQUIC(this, metadata) {
 +		var cancel context.CancelCauseFunc
 +		ctx, cancel = context.WithCancelCause(ctx)
-+		quicTimer = time.AfterFunc(quicDialBudget, func() { cancel(context.DeadlineExceeded) })
++		quicTimer = time.AfterFunc(m.quicDialBudget(this), func() { cancel(context.DeadlineExceeded) })
 +		onClose = N.AppendClose(onClose, func(err error) { cancel(err) })
 +	}
 @@ -189,0 +199,4 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial

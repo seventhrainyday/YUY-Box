@@ -147,9 +147,24 @@ func (r *Router) logAppRoute(ctx context.Context, metadata *adapter.InboundConte
 		" rule=", name, " outbound=", outbound, target, " network=", metadata.Network, " destination=", destination)
 }
 
-// A stalled VLESS tunnel setup otherwise consumes the full TCP dial timeout
-// before TUN can signal failure to the HTTP/3 client. Never switch the exit.
-const quicDialBudget = 1500 * time.Millisecond
+// URL tests measure the entire request, not a single RTT. Use a recent
+// successful measurement for the actual exit as a hint, with room for
+// handshake variation. A cold or stale path gets a separate initial budget.
+func (m *ConnectionManager) quicDialBudget(dialer N.Dialer) time.Duration {
+	const cold = 2500 * time.Millisecond
+	exit, ok := dialer.(adapter.Outbound)
+	if !ok || exit.Tag() == "" {
+		return cold
+	}
+	sample := m.urlTestHistory.LoadURLTestHistory(exit.Tag())
+	if sample == nil || sample.Delay == 0 {
+		return cold
+	}
+	if age := time.Since(sample.Time); age < 0 || age > 5*time.Minute {
+		return cold
+	}
+	return min(4*time.Second, max(1500*time.Millisecond, 3*time.Duration(sample.Delay)*time.Millisecond))
+}
 
 func isVLESSQUIC(dialer N.Dialer, metadata adapter.InboundContext) bool {
 	if metadata.InboundType != C.TypeTun || metadata.Network != N.NetworkUDP || metadata.Protocol != C.ProtocolQUIC || metadata.Destination.Port != 443 {

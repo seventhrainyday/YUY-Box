@@ -583,11 +583,17 @@ type stalledAppDialer struct {
 	*appTestExit
 	ctx     context.Context
 	succeed bool
+	setup   time.Duration
 }
 
 func (d *stalledAppDialer) ListenPacket(ctx context.Context, dest M.Socksaddr) (net.PacketConn, error) {
 	d.ctx = ctx
 	if d.succeed {
+		select {
+		case <-time.After(d.setup):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		return &testQUICPacket{}, nil
 	}
 	<-ctx.Done()
@@ -620,6 +626,28 @@ func TestYuyAppRouteQUICDialBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := NewConnectionManager(t.Context(), log.NewNOPFactory().Logger())
 		meta := adapter.InboundContext{InboundType: C.TypeTun, Network: N.NetworkUDP, Protocol: C.ProtocolQUIC, Destination: M.ParseSocksaddr("cdn.example.org:443")}
+		d := &stalledAppDialer{appTestExit: &appTestExit{tag: "p_selected"}}
+		if m.quicDialBudget(d) != 2500*time.Millisecond {
+			t.Fatal("cold start must allow a delayed handshake")
+		}
+		m.urlTestHistory = urltest.NewHistoryStorage()
+		for _, tc := range []struct {
+			tag       string
+			delay     uint16
+			age, want time.Duration
+		}{
+			{"other", 50, 0, 2500 * time.Millisecond},
+			{d.tag, 0, 0, 2500 * time.Millisecond},
+			{d.tag, 20, 6 * time.Minute, 2500 * time.Millisecond},
+			{d.tag, 20, -time.Minute, 2500 * time.Millisecond},
+			{d.tag, 65535, 0, 4 * time.Second},
+			{d.tag, 200, 0, 1500 * time.Millisecond},
+		} {
+			m.urlTestHistory.StoreURLTestHistory(tc.tag, &adapter.URLTestHistory{Time: time.Now().Add(-tc.age), Delay: tc.delay})
+			if got := m.quicDialBudget(d); got != tc.want {
+				t.Fatalf("delay=%d age=%v budget=%v want=%v", tc.delay, tc.age, got, tc.want)
+			}
+		}
 		for _, connect := range []bool{false, true} {
 			meta.UDPConnect = connect
 			in := &testQUICInbound{}
@@ -632,7 +660,12 @@ func TestYuyAppRouteQUICDialBudget(t *testing.T) {
 			}
 		}
 		meta.UDPConnect = false
-		d := &stalledAppDialer{appTestExit: &appTestExit{tag: "p_selected"}, succeed: true}
+		// An otherwise healthy high-latency setup exceeds the old 1.5s limit.
+		m.urlTestHistory.StoreURLTestHistory(d.tag, &adapter.URLTestHistory{Time: time.Now(), Delay: 1100})
+		d.succeed, d.setup = true, 3*time.Second
+		if got := m.quicDialBudget(d); got != 3300*time.Millisecond {
+			t.Fatalf("wrong high-latency dial budget: %v", got)
+		}
 		ready := false
 		in := &testQUICInbound{onReady: func() {
 			time.Sleep(6 * time.Second)
