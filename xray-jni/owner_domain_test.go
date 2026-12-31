@@ -34,6 +34,7 @@ func TestAndroidOwnerDomainOnWire(t *testing.T) {
 		{name: "cold-http", uid: 10123, rule: app, member: "p_selected", delayed: true, http: true, want: host},
 		{name: "url-test-fallback", uid: 10123, rule: app, member: "p_selected$", balanced: true, want: host},
 		{name: "url-test-other-member", uid: 10123, rule: app, member: "member$", balanced: true, delayed: true, want: host},
+		{name: "url-test-direct", uid: 10123, rule: app, member: "direct", balanced: true, want: "127.0.0.1"},
 		{name: "direct", uid: 10123, rule: app, member: "direct", want: "127.0.0.1"},
 		{name: "unmatched", uid: 10124, member: "p_default", want: ip},
 		{name: "unmatched-cold", uid: 10124, member: "p_default", delayed: true, want: ip},
@@ -58,6 +59,8 @@ func TestAndroidOwnerDomainOnWire(t *testing.T) {
 			defaultPort, selectedPort := other, port
 			if tc.member == "p_default" || tc.member == "member$" {
 				defaultPort, selectedPort = port, other
+			} else if tc.member == "direct" {
+				selectedPort = other
 			}
 			text := fmt.Sprintf(ownerConfig, defaultPort, selectedPort, "p_selected")
 			if tc.uid == 0 {
@@ -68,15 +71,17 @@ func TestAndroidOwnerDomainOnWire(t *testing.T) {
 			}
 			if tc.member == "direct" {
 				dest = xnet.DestinationFromAddr(proxy.Addr())
-				text = fmt.Sprintf(ownerConfig, other, other, "direct")
+				if !tc.balanced {
+					text = fmt.Sprintf(ownerConfig, other, other, "direct")
+				}
 			}
 			if tc.balanced {
 				text = strings.Replace(text, `"tag":"p_selected"`, `"tag":"p_selected$"`, 1)
 				text = strings.Replace(text, `"tag":"p_default"`, `"tag":"member$"`, 1)
 				text = strings.Replace(text, `"outboundTag":"p_selected"`, `"balancerTag":"g_auto"`, 1)
 				text = strings.Replace(text, `"outboundTag":"p_default"`, `"outboundTag":"member$"`, 1)
-				text = strings.Replace(text, `"routing":{`, `"observatory":{"subjectSelector":["p_selected$","member$"]},
-					"routing":{"balancers":[{"tag":"g_auto","selector":["p_selected$","member$"],
+				text = strings.Replace(text, `"routing":{`, `"observatory":{"subjectSelector":["p_selected$","member$","direct"]},
+					"routing":{"balancers":[{"tag":"g_auto","selector":["p_selected$","member$","direct"],
 					"strategy":{"type":"leastPing"},"fallbackTag":"p_selected$"}],`, 1)
 			}
 			if tc.firstRule != "" {
