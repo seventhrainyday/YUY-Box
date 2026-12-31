@@ -656,6 +656,35 @@ class NodeHealthPolicyTest {
     }
 
     @Test
+    fun directlySelectedGroupUsesOnlyItsLiveSingleMember() {
+        val chosen = profile("a", groupId = "g")
+        val actual = profile("b", groupId = "g")
+        val selector = group("g", GroupType.SELECTOR).copy(defaultMemberId = " b ")
+        val members = listOf(chosen, actual)
+        for (type in GroupType.entries) {
+            assertEquals(type == GroupType.SELECTOR, NodeHealthPolicy.isEnabled(
+                true, selector.id, members, listOf(selector.copy(type = type)), RouteMode.RULE,
+            ))
+        }
+        fun resolve(tag: String?, member: ProxyProfile = actual, states: Map<String, GroupView> = emptyMap()) =
+            NodeHealthPolicy.currentProfile(
+                selector.id, listOf(chosen, member), listOf(selector),
+                tag?.let { mapOf(selector.id to it) }.orEmpty(), states, mapOf("p_b" to actual.id),
+            )
+        // Xray exposes the resolved profile tag directly. Other engines expose a group selection.
+        assertEquals(actual, resolve("p_b"))
+        assertTrue(NodeHealthPolicy.monitorOnly(KernelEngine.XRAY, selector, actual))
+        assertEquals(actual, resolve("g_g", states = mapOf(
+            "g_g" to GroupView(tag = "g_g", type = "Selector", selectedTag = "p_b", selectable = true),
+        )))
+        assertNull(resolve(null))
+        assertNull(resolve("unknown"))
+        assertNull(resolve("p_b", actual.copy(groupId = "other")))
+        assertNull(resolve("p_b", actual.copy(enabled = false)))
+        assertNull(resolve("p_b", actual.copy(detourProfileId = chosen.id)))
+    }
+
+    @Test
     fun onlyTheEffectivePinnedXraySelectorIsMonitorOnly() {
         val active = profile("b", groupId = "g")
         val pinned = group("g", GroupType.SELECTOR).copy(defaultMemberId = active.id)

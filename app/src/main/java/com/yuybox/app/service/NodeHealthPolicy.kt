@@ -2,6 +2,7 @@ package com.yuybox.app.service
 
 import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.model.AppSettings
+import com.yuybox.core.model.GroupDefaults
 import com.yuybox.core.model.GroupType
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ProxyGroup
@@ -300,9 +301,9 @@ object NodeHealthPolicy {
         routeMode: RouteMode,
     ): Boolean {
         if (!enabled || selectedId == null || routeMode == RouteMode.DIRECT) return false
-        // selectedProfileId 直接指向组：CHAIN 组是链式选中；URL_TEST 组由内核自动接管；其他组不是单节点。
-        if (groups.any { it.id == selectedId }) return false
-        val profile = profiles.firstOrNull { it.id == selectedId } ?: return false
+        // 和配置生成器一样优先识别节点。直接选中选择组时，稍后由运行中的标签确定唯一成员。
+        val profile = profiles.firstOrNull { it.id == selectedId }
+            ?: return groups.any { it.id == selectedId && it.type == GroupType.SELECTOR }
         // 1.0.16 detour 链（节点经另一节点出站）：探活的是整条链，按监控范围明示不接管。
         if (!profile.detourProfileId.isNullOrBlank()) return false
         val group = profile.groupId?.let { gid -> groups.firstOrNull { it.id == gid } }
@@ -313,7 +314,7 @@ object NodeHealthPolicy {
      * 解析当前实际承载流量的节点：
      * - 未分组/文件夹：就是 selectedProfileId 指向的节点；
      * - SELECTOR 组：优先取内核回报的组内当前 selectedTag 对应节点（手动组内切换后与设置可能不同），
-     *   tag 映射缺失时回退到 selectedProfileId 指向的节点。
+     *   直接选中组时必须确认实际成员，不能用默认成员或列表首项猜测。
      */
     fun currentProfile(
         selectedId: String?,
@@ -323,21 +324,22 @@ object NodeHealthPolicy {
         groupStates: Map<String, GroupView>,
         tagProfiles: Map<String, String>,
     ): ProxyProfile? {
-        val selected = profiles.firstOrNull { it.id == selectedId } ?: return null
-        val group = selected.groupId?.let { gid -> groups.firstOrNull { it.id == gid } } ?: return selected
+        val selected = profiles.firstOrNull { it.id == selectedId }
+        val groupId = if (selected != null) selected.groupId else selectedId
+        val group = groups.firstOrNull { it.id == groupId } ?: return selected
         if (group.type != GroupType.SELECTOR) return selected
         val groupTag = groupTags[group.id] ?: return selected
         // Xray resolves a SELECTOR to a fixed profile tag and has no live group state.
         val selectedTag = groupStates[groupTag]?.selectedTag?.takeIf { it.isNotBlank() }
             ?: groupTag.takeIf { it in tagProfiles } ?: return selected
-        val currentId = tagProfiles[selectedTag] ?: return selected
-        return profiles.firstOrNull { it.id == currentId } ?: selected
+        val currentId = tagProfiles[selectedTag] ?: return null
+        return profiles.firstOrNull { it.id == currentId && it.groupId == group.id && it.enabled && it.detourProfileId.isNullOrBlank() }
     }
 
     /** An explicit Xray selector default takes precedence over any reloaded selectedProfileId. */
     fun monitorOnly(engine: KernelEngine, group: ProxyGroup?, current: ProxyProfile): Boolean =
         engine == KernelEngine.XRAY && group?.type == GroupType.SELECTOR && group.id == current.groupId &&
-            group.defaultMemberId == current.id
+            GroupDefaults.isDefaultMember(group, current.id)
 
     fun fixedSelectorNotice(isChinese: Boolean, failures: Int): String = if (isChinese) {
         "Xray 选择组的固定默认节点已连续 $failures 次探活失败。当前仅监控，请手动更换或清除组默认成员后重连。"
