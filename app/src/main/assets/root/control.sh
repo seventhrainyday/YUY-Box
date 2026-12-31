@@ -21,6 +21,15 @@ removechain() {
         ipt -t "$1" -F "$2" && ipt -t "$1" -X "$2"
     fi
 }
+# Dump all tables: an absent private table is valid; a failed dump is not.
+readroutes() {
+    allroutes=$(ip -4 route show table all) || return 1
+    if routes=$(ip -4 route show table 20200 2>/dev/null); then return 0; fi
+    # Some ip versions fail on an absent table. Accept only a complete dump proving absence;
+    # an unknown table alias could name 20200, so it cannot prove that cleanup succeeded.
+    if printf '%s\n' "$allroutes" | awk '{ for (i = 1; i < NF; i++) if ($i == "table") { t = $(i + 1); if (t == "20200" || (t !~ /^[0-9]+$/ && t != "local" && t != "main" && t != "default")) bad = 1 } } END { exit !bad }'; then return 1; fi
+    routes=''
+}
 starttime() {
     [ -r "/proc/$1/stat" ] || return 1
     statline=$(cat "/proc/$1/stat") || return 1
@@ -104,6 +113,8 @@ cleanprobe() {
 probe() {
     [ "$(id -u)" = 0 ] || fail ROOT_PERMISSION_DENIED
     for tool in ip iptables ip6tables readlink nohup; do command -v "$tool" >/dev/null 2>&1 || fail ROOT_TOOL_MISSING; done
+    readroutes || fail ROOT_KERNEL_UNSUPPORTED
+    ip -4 rule show >/dev/null || fail ROOT_KERNEL_UNSUPPORTED
     cleanprobe
     for FAMILY in iptables ip6tables; do
         if exists mangle YB_R_PROBE; then fail ROOT_RULE_CONFLICT; fi
@@ -136,7 +147,7 @@ install() {
         done
         rules=$(ip -4 rule show) || fail ROOT_RULE_CONFLICT
         if printf '%s\n' "$rules" | grep -Eq '^900[01]:|lookup 20200|fwmark 0x1000000'; then fail ROOT_RULE_CONFLICT; fi
-        routes=$(ip -4 route show table 20200 2>/dev/null || true)
+        readroutes || fail ROOT_RULE_CONFLICT
         [ -z "$routes" ] || fail ROOT_RULE_CONFLICT
     fi
     : > "$WORK/owned"
@@ -182,10 +193,12 @@ install() {
     # Reject unexpected traffic on the capture route, including unrecognized connmark.
     ipt -t mangle -A YB_R_PRE -i lo -m mark --mark 0x01000000/0x01000000 -j DROP
     ip -4 route replace local 0.0.0.0/0 dev lo table 20200
-    if ! ip -4 rule show | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable'; then
+    rules=$(ip -4 rule show) || fail ROOT_RULE_INSTALL_FAILED
+    if ! printf '%s\n' "$rules" | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable'; then
         ip -4 rule add pref 9001 fwmark 0x01000000/0x01000000 unreachable
     fi
-    if ! ip -4 rule show | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200'; then
+    rules=$(ip -4 rule show) || fail ROOT_RULE_INSTALL_FAILED
+    if ! printf '%s\n' "$rules" | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200'; then
         ip -4 rule add pref 9000 fwmark 0x01000000/0x01000000 lookup 20200
     fi
     link mangle PREROUTING YB_R_PRE
@@ -211,14 +224,20 @@ listeners() {
     done
 }
 verify() {
-    listeners || fail ROOT_LISTENER_UNCONFIRMED
+    # Explicit returns also work when callers use this function in an if/&& context.
+    listeners || return 1
     FAMILY=iptables
-    ipt -t mangle -C OUTPUT -j YB_R_OUT
-    ipt -t mangle -C PREROUTING -j YB_R_PRE
-    ip -4 rule show | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200'
-    ip -4 rule show | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable'
-    ip -4 route show table 20200 | grep -q '^local default dev lo'
-    for FAMILY in iptables ip6tables; do ipt -t filter -C OUTPUT -j YB_R_GUARD; ipt -t filter -C YB_R_GUARD -j YB_R_SCOPE; done
+    ipt -t mangle -C OUTPUT -j YB_R_OUT || return 1
+    ipt -t mangle -C PREROUTING -j YB_R_PRE || return 1
+    rules=$(ip -4 rule show) || return 1
+    printf '%s\n' "$rules" | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200' || return 1
+    printf '%s\n' "$rules" | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable' || return 1
+    readroutes || return 1
+    printf '%s\n' "$routes" | grep -q '^local default dev lo ' || return 1
+    for FAMILY in iptables ip6tables; do
+        ipt -t filter -C OUTPUT -j YB_R_GUARD || return 1
+        ipt -t filter -C YB_R_GUARD -j YB_R_SCOPE || return 1
+    done
 }
 stopall() {
     cleanprobe
@@ -230,9 +249,20 @@ stopall() {
         unlink mangle OUTPUT YB_R_OUT
         unlink mangle PREROUTING YB_R_PRE
         for c in YB_R_OUT YB_R_CLASS YB_R_PRE; do removechain mangle "$c"; done
-        while ip -4 rule show | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200'; do ip -4 rule del pref 9000 fwmark 0x01000000/0x01000000 lookup 20200; done
-        while ip -4 rule show | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable'; do ip -4 rule del pref 9001 fwmark 0x01000000/0x01000000 unreachable; done
-        if ip -4 route show table 20200 | grep -q '^local default dev lo'; then ip -4 route del local 0.0.0.0/0 dev lo table 20200; fi
+        while :; do
+            rules=$(ip -4 rule show) || fail ROOT_CLEANUP_FAILED
+            printf '%s\n' "$rules" | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200' || break
+            ip -4 rule del pref 9000 fwmark 0x01000000/0x01000000 lookup 20200
+        done
+        while :; do
+            rules=$(ip -4 rule show) || fail ROOT_CLEANUP_FAILED
+            printf '%s\n' "$rules" | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable' || break
+            ip -4 rule del pref 9001 fwmark 0x01000000/0x01000000 unreachable
+        done
+        readroutes || fail ROOT_CLEANUP_FAILED
+        if printf '%s\n' "$routes" | grep -q '^local default dev lo '; then ip -4 route del local 0.0.0.0/0 dev lo table 20200; fi
+        readroutes || fail ROOT_CLEANUP_FAILED
+        [ -z "$routes" ] || fail ROOT_CLEANUP_FAILED
         for FAMILY in iptables ip6tables; do
             unlink filter OUTPUT YB_R_GUARD
             removegates
@@ -257,7 +287,7 @@ stopall() {
 case "$ACTION" in
     probe) probe ;;
     install) install ;;
-    verify) verify && echo ROOT_LISTENERS_CONFIRMED ;;
+    verify) verify || fail ROOT_LISTENER_UNCONFIRMED; echo ROOT_LISTENERS_CONFIRMED ;;
     release) verify; for FAMILY in iptables ip6tables; do unlink filter YB_R_SCOPE YB_R_HOLD; done; echo ROOT_RUNNING ;;
     block)
         if [ -f "$WORK/owned" ]; then

@@ -4,6 +4,7 @@ No network namespace or host firewall is modified. This is control-flow evidence
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -21,7 +22,9 @@ if os.environ.get('YUY_ROOT_FAIL') and os.environ['YUY_ROOT_FAIL'] in ' '.join([
 if tool=='id': done(output='0\n')
 if tool=='ip':
  if a[:4]==['-4','rule','show'] or a[:3]==['-4','rule','show']: done(output='\n'.join(s['rules'])+'\n' if s['rules'] else '')
- if a[:3]==['-4','route','show']: done(output='local default dev lo scope host\n' if s['route'] else '')
+ if a[:3]==['-4','route','show']:
+  if a[3:]==['table','20200'] and not s['route']: done(2)
+  done(output='local default dev lo table '+s.get('table_name','20200')+' scope host\n' if s['route'] else '')
  if a[:3]==['-4','route','replace']: s['route']=True; done()
  if a[:3]==['-4','route','del']: s['route']=False; done()
  if a[:3]==['-4','rule','add']:
@@ -126,6 +129,61 @@ class RootFirewallTest(unittest.TestCase):
         self.assertNotEqual(0,result.returncode)
         self.assertTrue((self.work/'owned').exists())
         self.assert_protected(self.snapshot())
+
+    def test_failed_rule_inspection_cannot_confirm_stop(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        result=self.run_control('stop', 'ip -4 rule show')
+        self.assertNotEqual(0,result.returncode)
+        self.assertNotIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        self.assertTrue((self.work/'owned').exists())
+        self.assert_protected(self.snapshot())
+
+    def test_failed_route_inspection_cannot_confirm_stop(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        result=self.run_control('stop', 'ip -4 route show')
+        self.assertNotEqual(0,result.returncode)
+        self.assertNotIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        self.assertTrue((self.work/'owned').exists())
+        self.assert_protected(self.snapshot())
+
+    def test_live_sockets_do_not_hide_failed_firewall_or_policy_checks(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        # These are real process-owned loopback sockets; no root or host firewall changes.
+        with socket.socket() as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            tcp.bind(('127.0.0.1',0)); tcp.listen()
+            port=tcp.getsockname()[1]; udp.bind(('127.0.0.1',port))
+            plan=self.work/'plan.sh'; plan.write_text(plan.read_text()+f"PORTS='{port}'\n")
+            start=Path('/proc/self/stat').read_text().rsplit(') ',1)[1].split()[19]
+            (self.work/'core.pid').write_text(f'{os.getpid()} {start}\n')
+            result=self.run_control('verify')
+            self.assertEqual(0,result.returncode,result.stderr)
+            for failure in ('iptables -w 5 -t mangle -C OUTPUT',
+                            'iptables -w 5 -t mangle -C PREROUTING',
+                            'ip -4 rule show','ip -4 route show',
+                            'iptables -w 5 -t filter -C OUTPUT',
+                            'iptables -w 5 -t filter -C YB_R_GUARD',
+                            'ip6tables -w 5 -t filter -C OUTPUT'):
+                with self.subTest(failure=failure):
+                    result=self.run_control('verify',failure)
+                    self.assertNotEqual(0,result.returncode)
+                    self.assertNotIn('ROOT_LISTENERS_CONFIRMED',result.stdout)
+
+    def test_reboot_cleared_objects_can_be_cleaned_without_a_private_route_table(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        state=self.snapshot(); state.update(chains={},rules=[],route=False)
+        self.state.write_text(json.dumps(state))
+        result=self.run_control('stop')
+        self.assertEqual(0,result.returncode,result.stderr)
+        self.assertIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        self.assertFalse((self.work/'owned').exists())
+
+    def test_existing_private_table_cannot_hide_behind_a_named_alias(self):
+        state=self.snapshot(); state.update(route=True,table_name='foreign')
+        self.state.write_text(json.dumps(state))
+        result=self.run_control('install')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('ROOT_RULE_CONFLICT',result.stdout)
+        self.assertFalse((self.work/'owned').exists())
 
     def test_foreign_priority_refused_before_claim_or_mutation(self):
         state=self.snapshot(); state['rules']=['9000: from all lookup 100']; self.state.write_text(json.dumps(state))
