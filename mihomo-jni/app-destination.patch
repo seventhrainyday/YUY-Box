@@ -1,3 +1,32 @@
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index 422232b..f39935f 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -7,0 +8 @@ import (
++	"net/netip"
+@@ -57,2 +58,20 @@ func (p *Proxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
+-	conn, err := p.ProxyAdapter.DialContext(ctx, metadata)
+-	return conn, err
++	if metadata.AppSniffed {
++		// Groups can switch members after rule matching or between retries.
++		// Let the selected leaf choose its target on a private copy each time.
++		switch p.Type() {
++		case C.Selector, C.URLTest, C.Fallback, C.LoadBalance, C.Relay:
++			return p.ProxyAdapter.DialContext(ctx, metadata)
++		case C.Direct, C.Compatible, C.Reject, C.RejectDrop, C.Dns, C.Pass, C.PassRule, C.Rematch:
++			metadata.AppDomain = false
++		default:
++			metadata.AppDomain = !p.IsL3Protocol(metadata)
++		}
++		metadata = metadata.Clone()
++		metadata.AppSniffed = false
++		if metadata.AppDomain {
++			metadata.DstIP = netip.Addr{}
++		} else if metadata.Resolved() {
++			metadata.Host = ""
++		}
++	}
++	return p.ProxyAdapter.DialContext(ctx, metadata)
 diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
 index a5c822d..7271598 100644
 --- a/component/sniffer/dispatcher.go
@@ -14,51 +43,58 @@ index a5c822d..7271598 100644
 +			sd.skipList.Delete(dst)
 +		}
 diff --git a/constant/metadata.go b/constant/metadata.go
-index a5964d9..7057a67 100644
+index a5964d9..a460072 100644
 --- a/constant/metadata.go
 +++ b/constant/metadata.go
-@@ -221,3 +221,5 @@ type Metadata struct {
+@@ -221,3 +221,6 @@ type Metadata struct {
 -	OwnerSession uint64   `json:"-"`
 -	RawSrcAddr   net.Addr `json:"-"`
 -	RawDstAddr   net.Addr `json:"-"`
 +	OwnerSession  uint64   `json:"-"`
 +	SniffCacheHit bool     `json:"-"`
++	AppSniffed    bool     `json:"-"`
 +	AppDomain     bool     `json:"-"`
 +	RawSrcAddr    net.Addr `json:"-"`
 +	RawDstAddr    net.Addr `json:"-"`
 diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
-index 1d2c465..b02cbca 100644
+index 1d2c465..54ec60f 100644
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
 @@ -538,0 +539,16 @@ func handleUDPConn(packet C.PacketAdapter) {
-+// Android PACKAGE and UID rules share a compiled UID predicate. Only proxies
-+// which accept a domain may bypass the local hosts rewrite after matching it.
-+func appProxy(metadata *C.Metadata, rule C.Rule, proxy C.Proxy) bool {
-+	if !features.CMFA || metadata.Type != C.TUN || metadata.Uid == 0 || rule == nil ||
-+		AppRouteNeedsOwner == nil || !AppRouteNeedsOwner(rule) || proxy.IsL3Protocol(metadata) {
-+		return false
-+	}
-+	for a := C.ProxyAdapter(proxy); a != nil; a = a.Unwrap(metadata, false) {
-+		switch a.Type() {
-+		case C.Direct, C.Compatible, C.Reject, C.RejectDrop, C.Dns:
-+			return false
-+		}
-+	}
-+	return true
++// Android PACKAGE and UID rules share a compiled UID predicate.
++func appRule(metadata *C.Metadata, rule C.Rule) bool {
++	return features.CMFA && metadata.Type == C.TUN && metadata.Uid != 0 && rule != nil &&
++		AppRouteNeedsOwner != nil && AppRouteNeedsOwner(rule)
 +}
 +
-@@ -567 +583,2 @@ func handleTCPConn(connCtx C.ConnContext) {
++func mayProxy(metadata *C.Metadata, proxy C.Proxy) bool {
++	switch proxy.Type() {
++	case C.Direct, C.Compatible, C.Reject, C.RejectDrop, C.Dns:
++		return false
++	case C.Selector, C.URLTest, C.Fallback, C.LoadBalance, C.Relay:
++		return true // Do not predict the group's choice at dial time.
++	}
++	return !proxy.IsL3Protocol(metadata)
++}
++
+@@ -567 +583,8 @@ func handleTCPConn(connCtx C.ConnContext) {
 -	if sniffingEnable && snifferDispatcher.Enable() {
++	// The sniffer clears DstIP on override. Never save a missing FakeIP
++	// mapping as a routable destination for a later DIRECT member.
++	var realIP netip.Addr
++	if !preHandleFailed {
++		realIP = metadata.DstIP
++	}
 +	dispatcher := snifferDispatcher
 +	if sniffingEnable && dispatcher.Enable() {
-@@ -570 +587 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -570 +593 @@ func handleTCPConn(connCtx C.ConnContext) {
 -		if snifferDispatcher.TCPSniff(conn, metadata) {
 +		if dispatcher.TCPSniff(conn, metadata) {
-@@ -599,0 +617,13 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -599,0 +623,13 @@ func handleTCPConn(connCtx C.ConnContext) {
 +	// Failed attempts to a shared CDN IP can suppress even a valid ClientHello.
 +	// Retry only when the configured sniffer skipped reading due to its cache.
 +	// Recheck all earlier rules (including LAN protection) and the owner epoch.
-+	if metadata.SniffCacheHit && appProxy(metadata, rule, proxy) {
++	if metadata.SniffCacheHit && appRule(metadata, rule) && mayProxy(metadata, proxy) {
 +		peekMutex.Lock()
 +		dispatcher.TCPSniff(conn, metadata)
 +		peekMutex.Unlock()
@@ -68,9 +104,12 @@ index 1d2c465..b02cbca 100644
 +		}
 +	}
 +
-@@ -601 +631,4 @@ func handleTCPConn(connCtx C.ConnContext) {
+@@ -601 +637,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 -	if len(metadata.Host) > 0 {
-+	if metadata.SniffHost != "" && metadata.Host == metadata.SniffHost && appProxy(metadata, rule, proxy) {
-+		metadata.DstIP = netip.Addr{}
-+		metadata.AppDomain = true
++	if metadata.SniffHost != "" && metadata.Host == metadata.SniffHost && appRule(metadata, rule) {
++		metadata.AppSniffed = true
++		// resolveMetadata may already have applied a static hosts entry.
++		if !metadata.Resolved() {
++			metadata.DstIP = realIP
++		}
 +	} else if len(metadata.Host) > 0 {

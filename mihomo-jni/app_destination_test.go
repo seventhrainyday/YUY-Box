@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -21,6 +22,33 @@ import (
 	"github.com/metacubex/mihomo/tunnel"
 )
 
+// Change the real group's selection after rule matching but before the
+// group's own DialContext selects its member, without relying on timing.
+type switchOnDial struct {
+	M.Proxy
+	next string
+}
+
+func (p switchOnDial) DialContext(ctx context.Context, m *M.Metadata) (M.Conn, error) {
+	p.Adapter().(interface{ ForceSet(string) }).ForceSet(p.next)
+	return p.Proxy.DialContext(ctx, m)
+}
+
+// The original TUN destination is a literal. Unexpected local lookups must
+// fail the handshake without reaching a system or network resolver.
+type literalOnly struct{ resolver.Resolver }
+
+func (literalOnly) Invalid() bool { return true }
+func (literalOnly) LookupIP(_ context.Context, host string) ([]netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{ip}, nil
+	}
+	return nil, resolver.ErrIPNotFound
+}
+func (r literalOnly) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
+	return r.LookupIP(ctx, host)
+}
+
 // A real IP from the local resolver enters the TUN. Verify the target on
 // the SOCKS wire, not just the rule log or the sniffer's intermediate result.
 func TestAppRouteProxyDomain(t *testing.T) {
@@ -30,20 +58,27 @@ func TestAppRouteProxyDomain(t *testing.T) {
 	clientTLS := web.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 	clientTLS.ServerName = "cdn.example.com"
 	oldHosts := resolver.DefaultHosts
+	oldDirect := resolver.DirectHostResolver
+	resolver.DirectHostResolver = literalOnly{}
 	defer func() {
 		currentRoute.Store(nil)
 		tunnel.OnSuspend()
 		tunnel.UpdateSniffer(nil)
 		resolver.DefaultHosts = oldHosts
+		resolver.DirectHostResolver = oldDirect
 	}()
 	for _, tc := range []struct {
-		name, rule, tag                            string
+		name, rule, tag, switchGroup               string
 		cached, disabled, domain, noHosts, delayed bool
 	}{
 		{name: "local hosts", rule: "UID,10123,p_selected", tag: "p_selected", domain: true},
 		{name: "shared IP cache", rule: "UID,10123,p_selected", tag: "p_selected", domain: true, cached: true},
 		{name: "cold browser", rule: "UID,10123,p_selected", tag: "p_selected", domain: true, cached: true, noHosts: true, delayed: true},
 		{name: "proxy member", rule: "UID,10123,g_proxy", tag: "p_selected", domain: true},
+		{name: "url-test to direct", rule: "UID,10123,g_url", switchGroup: "g_url", tag: "DIRECT", noHosts: true},
+		{name: "url-test to proxy", rule: "UID,10123,g_url", switchGroup: "g_url", tag: "p_selected", domain: true, cached: true},
+		{name: "fallback to direct", rule: "UID,10123,g_fail", switchGroup: "g_fail", tag: "DIRECT", noHosts: true, cached: true},
+		{name: "fallback to proxy", rule: "UID,10123,g_fail", switchGroup: "g_fail", tag: "p_selected", domain: true},
 		{name: "inverted UID", rule: "NOT,((UID,10124)),p_selected", tag: "p_selected", domain: true},
 		{name: "sniffer disabled", rule: "UID,10123,p_selected", tag: "p_selected", disabled: true},
 		{name: "other app", rule: "UID,10124,REJECT", tag: "p_selected", cached: true},
@@ -82,12 +117,26 @@ func TestAppRouteProxyDomain(t *testing.T) {
 				"proxies:\n  - {name: p_selected, type: socks5, server: 127.0.0.1, port: %d}\n"+
 				"proxy-groups:\n  - {name: g_proxy, type: select, proxies: [p_selected, DIRECT]}\n"+
 				"  - {name: g_direct, type: select, proxies: [DIRECT, p_selected]}\n"+
+				"  - {name: g_url, type: url-test, proxies: [p_selected, DIRECT]}\n"+
+				"  - {name: g_fail, type: fallback, proxies: [p_selected, DIRECT]}\n"+
 				"rules:\n  - %s\n  - MATCH,p_selected\n", !tc.disabled, dst.Port(), ln.Addr().(*net.TCPAddr).Port, tc.rule)
 			cfg, err := config.Parse([]byte(raw))
 			if err != nil {
 				t.Fatal(err)
 			}
 			resolver.DefaultHosts = resolver.NewHosts(cfg.Hosts)
+			if tc.switchGroup != "" {
+				group := cfg.Proxies[tc.switchGroup]
+				initial := "p_selected"
+				if tc.domain {
+					initial = "DIRECT"
+				}
+				group.Adapter().(interface{ ForceSet(string) }).ForceSet(initial)
+				if group.Unwrap(nil, false).Name() != initial {
+					t.Fatal("initial group selection was not applied")
+				}
+				cfg.Proxies[tc.switchGroup] = switchOnDial{group, tc.tag}
+			}
 			s, err := makeRouteSession(cfg, true, 17)
 			if err != nil {
 				t.Fatal(err)
