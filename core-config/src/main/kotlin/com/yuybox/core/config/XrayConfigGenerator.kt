@@ -77,6 +77,11 @@ object XrayConfigGenerator : EngineConfigGenerator {
     private fun wireGuardAllowedRaw(profile: ProxyProfile): String =
         profile.fields["allowedIPs"] ?: profile.fields["allowedIps"].orEmpty()
 
+    internal fun wireGuardDetourError(profile: ProxyProfile): String? =
+        if (profile.type.equals(Protocols.WIREGUARD, true) && !profile.detourProfileId.isNullOrBlank()) {
+            "Xray WireGuard 不支持链式代理 detour，不能绕过前跳直连"
+        } else null
+
     private fun tlsExplicitlyOff(profile: ProxyProfile): Boolean =
         profile.field(FieldKeys.TLS).trim().lowercase() in setOf("false", "0", "no", "off") ||
             profile.field(FieldKeys.SECURITY).trim().equals("none", true)
@@ -593,9 +598,7 @@ object XrayConfigGenerator : EngineConfigGenerator {
         }
         for (id in validProfileIds.toList()) {
             val profile = profileById.getValue(id)
-            if (profile.type.equals(Protocols.WIREGUARD, true) && !profile.detourProfileId.isNullOrBlank()) {
-                rejectDetour(profile, "UNSUPPORTED_FEATURE", "Xray WireGuard 不支持链式代理 detour，不能绕过前跳直连")
-            }
+            wireGuardDetourError(profile)?.let { rejectDetour(profile, "UNSUPPORTED_FEATURE", it) }
         }
         // Xray 特有的出站拒绝传递到每个依赖者，不能留下悬空的 dialerProxy。
         var removed: Boolean

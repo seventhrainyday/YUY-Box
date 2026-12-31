@@ -462,9 +462,9 @@ internal class EngineValidator(
 
     // 编辑器跳过了全局节点检查。仅按需验证规则引用的节点及其前跳，与连接时共用能力判定。
     private fun isProfileUsable(id: String): Boolean =
-        invalidProfileIds?.let { id !in it } ?: isDetourTargetValid(id)
+        invalidProfileIds?.let { id !in it } ?: isDetourTargetValid(id, forRuleEditor = true)
 
-    private fun isDetourTargetValid(targetId: String): Boolean {
+    private fun isDetourTargetValid(targetId: String, forRuleEditor: Boolean = false): Boolean {
         var current: String? = targetId
         val seen = HashSet<String>()
         while (current != null) {
@@ -473,6 +473,8 @@ internal class EngineValidator(
             val profile = profiles[index]
             if (!profile.enabled) return false
             if (profileIssues(profile, index).any { EngineCapabilities.isError(it) }) return false
+            // 完整生成时 Xray 会按实际硬引用报告失败并逐级拒绝依赖者，编辑器同样检查每一跳。
+            if (forRuleEditor && engine == KernelEngine.XRAY && XrayConfigGenerator.wireGuardDetourError(profile) != null) return false
             current = profile.detourProfileId?.trim()?.takeIf { it.isNotEmpty() }
         }
         return true
@@ -633,6 +635,10 @@ internal class EngineValidator(
                 val issue = profileIssues(profile, profileIndex).firstOrNull { EngineCapabilities.isError(it) }
                 if (issue != null) {
                     fail(issue.code, memberPath, "链式分组的节点「${safeName(profile)}」在 ${engine.wire} 下不可用：${issue.message}", issue.hint)
+                } else if (engine == KernelEngine.SING_BOX && Protocols.isEndpoint(profile.type.lowercase())) {
+                    fail("CHAIN_HOP_UNSUPPORTED", memberPath, "sing-box 不支持 WireGuard 等端点作为链式跳", "改用普通出站节点")
+                } else if (engine == KernelEngine.XRAY && memberIndex > 0 && profile.type.equals(Protocols.WIREGUARD, true)) {
+                    fail("CHAIN_HOP_UNSUPPORTED", memberPath, "Xray WireGuard 出站无法通过前跳拨号", "把 WireGuard 移到首跳或更换节点")
                 } else if (!profile.detourProfileId.isNullOrBlank()) {
                     fail("CHAIN_HOP_DETOUR_CONFLICT", memberPath, "链式跳「${safeName(profile)}」已设置前置代理", "移除该节点的前置代理或更换链式跳")
                 } else if (!isProfileUsable(profile.id)) {
@@ -740,6 +746,8 @@ internal class EngineValidator(
     }
 
     // ------------------------------------------------------------------ 路由规则校验
+    private val appWireGuard = AppRouteWireGuard(request, engine, ::isProfileUsable)
+
     private fun validateRules() {
         for ((index, rule) in rules.withIndex()) {
             if (!rule.enabled) continue
@@ -805,6 +813,7 @@ internal class EngineValidator(
             validateRuleValues(rule, values, path) { code, at, message, hint -> ruleError(code, at, message, hint) }
         }
         validateRuleOutbound(rule.outbound, "$path.outbound") { code, at, message, hint -> ruleError(code, at, message, hint) }
+        appWireGuard.warning(rule, path)?.let(::add)
         // FakeIP 开启时，当前内核的 FakeIP 段不能被用户 IP-CIDR 规则指向 DIRECT：
         // 假 IP 正式映射前/记录缺失时直连会失败或泄漏，必须先经 sniffing 还原域名。
         // 仅按当前内核段判断（sing-box/Mihomo: 198.18/15 + fc00::/18；Xray: 198.18/15 + 2001:2::/48），
@@ -960,10 +969,11 @@ internal class EngineValidator(
             return
         }
         if (!isProfileUsable(id)) {
-            val issue = profileIssues(profile, index).firstOrNull { EngineCapabilities.isError(it) }
+            val reason = profileIssues(profile, index).firstOrNull { EngineCapabilities.isError(it) }?.message
+                ?: if (engine == KernelEngine.XRAY) XrayConfigGenerator.wireGuardDetourError(profile) else null
             error(
                 "MISSING_OUTBOUND", path,
-                "规则引用的节点「${safeName(profile)}」在当前内核不可用：${issue?.message ?: "链式代理无效或配置不完整"}",
+                "规则引用的节点「${safeName(profile)}」在当前内核不可用：${reason ?: "链式代理无效或配置不完整"}",
                 "把规则指向一个可用节点/分组，或切换内核",
             )
         }

@@ -2079,6 +2079,10 @@ private class Generator(private val request: ConfigRequest) {
             }
         }
         if (isRuleMode) {
+            val appWireGuard = AppRouteWireGuard(
+                request, KernelEngine.SING_BOX, generatedProfiles::containsKey,
+                generatedProxy = finalGroupId?.let(OutboundRefs::group) ?: selected?.id?.let(OutboundRefs::profile),
+            )
             for ((ruleIndex, rule) in routeRules.withIndex()) {
                 val path = "rules[$ruleIndex]"
                 val values = RuleValues.split(rule.type, rule.value)
@@ -2117,6 +2121,7 @@ private class Generator(private val request: ConfigRequest) {
                     addError(appError.code, appError.path, appError.message, appError.hint)
                     continue
                 }
+                appWireGuard.warning(rule, path)?.let { addWarning(it.code, it.path, it.message, it.hint) }
                 if (rule.type == RuleType.IP_CIDR || rule.type == RuleType.GEOIP) ensureIpResolution()
                 val inverted = LinkedHashMap<String, JsonElement>(condition)
                 if (rule.invert) inverted["invert"] = JsonPrimitive(true)
