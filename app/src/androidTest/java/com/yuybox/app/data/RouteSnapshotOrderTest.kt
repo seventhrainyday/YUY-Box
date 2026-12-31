@@ -17,6 +17,8 @@ import com.yuybox.core.model.OutboundRefs
 import com.yuybox.core.model.Protocols
 import com.yuybox.core.model.ProxyGroup
 import com.yuybox.core.model.ProxyProfile
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
@@ -32,44 +34,69 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RouteSnapshotOrderTest {
-    @Test fun appliedTemplateGeneratesIdenticalXrayConfigFromSnapshotAndFlows() = runBlocking {
+    private fun withRepository(test: suspend (YuyRepository) -> Unit) = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val file = File(context.cacheDir, "${UUID.randomUUID()}.preferences_pb")
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
         try {
             val store = PreferenceDataStoreFactory.create(scope = scope) { file }
-            val repo = YuyRepository(db, SecretCipher(context), SettingsRepository(store, SettingsCodec({ it }, { it })))
-            // Insert in reverse display order. The middle rows tie on both sortOrder and NOCASE name.
-            val rows = listOf(
-                Triple("a", "Beta", 0), Triple("d", "ALPHA", 0),
-                Triple("b", "alpha", 0), Triple("z", "Zulu", -1),
-            )
-            for ((id, name, order) in rows) {
-                repo.saveGroup(ProxyGroup("g-$id", name, sortOrder = order))
-                repo.saveProfile(ProxyProfile("p-$id", Protocols.SOCKS, name, "$id.example.org", 443,
-                    groupId = "g-$id", sortOrder = order))
-            }
-            val before = repo.snapshot()
-            val plan = planRoutingRules(before.rules, RoutingTemplate.FEW,
-                overrides = mapOf(RoutingCategory.TELEGRAM to OutboundRefs.profile("p-a")))
-            repo.commitRuleBatch(before, plan.after)
-
-            val connection = repo.snapshot()
-            val editor = RepoSnapshot(repo.profiles.first(), repo.groups.first(), repo.rules.first())
-            assertEquals(listOf("p-z", "p-b", "p-d", "p-a"), connection.profiles.map { it.id })
-            assertEquals(listOf("g-z", "g-b", "g-d", "g-a"), connection.groups.map { it.id })
-            assertEquals(plan.after, connection.rules)
-            assertEquals(connection, editor)
-            val applied = xrayConfig(connection)
-            assertEquals(applied, xrayConfig(editor))
-            // The old unordered snapshot reversed the selected and Telegram servers in dns-direct.domains.
-            assertNotEquals(applied, xrayConfig(connection.copy(profiles = connection.profiles.reversed())))
+            test(YuyRepository(db, SecretCipher(context), SettingsRepository(store, SettingsCodec({ it }, { it }))))
         } finally {
             db.close()
             scope.cancel()
             file.delete()
         }
+    }
+
+    @Test fun tiedRulePrioritiesKeepEditorOrderAcrossBackupRestores() = withRepository { repo ->
+        // The first and last priorities must win over IDs. Ties use case-sensitive IDs like the editor.
+        val expected = listOf(
+            RouteRule("z", RuleType.DOMAIN, "first.example.org", sortOrder = -1),
+            RouteRule("B", RuleType.DOMAIN, "second.example.org", outbound = OutboundRefs.DIRECT),
+            RouteRule("a", RuleType.DOMAIN, "third.example.org"),
+            RouteRule("A", RuleType.DOMAIN, "last.example.org", sortOrder = 1),
+        )
+        val backup = RepoSnapshot(
+            profiles = listOf(ProxyProfile("p-z", Protocols.SOCKS, "Zulu", "z.example.org", 443)),
+            rules = expected,
+        )
+        val applied = xrayConfig(backup)
+        for (rows in listOf(expected.reversed(), expected)) {
+            repo.restoreAll(backup.copy(rules = rows))
+            val snapshot = repo.snapshot()
+            assertEquals(expected, snapshot.rules)
+            assertEquals(expected, repo.rules.first())
+            assertEquals(applied, xrayConfig(snapshot))
+        }
+    }
+
+    @Test fun appliedTemplateGeneratesIdenticalXrayConfigFromSnapshotAndFlows() = withRepository { repo ->
+        // Insert in reverse display order. The middle rows tie on both sortOrder and NOCASE name.
+        val rows = listOf(
+            Triple("a", "Beta", 0), Triple("d", "ALPHA", 0),
+            Triple("b", "alpha", 0), Triple("z", "Zulu", -1),
+        )
+        for ((id, name, order) in rows) {
+            repo.saveGroup(ProxyGroup("g-$id", name, sortOrder = order))
+            repo.saveProfile(ProxyProfile("p-$id", Protocols.SOCKS, name, "$id.example.org", 443,
+                groupId = "g-$id", sortOrder = order))
+        }
+        val before = repo.snapshot()
+        val plan = planRoutingRules(before.rules, RoutingTemplate.FEW,
+            overrides = mapOf(RoutingCategory.TELEGRAM to OutboundRefs.profile("p-a")))
+        repo.commitRuleBatch(before, plan.after)
+
+        val connection = repo.snapshot()
+        val editor = RepoSnapshot(repo.profiles.first(), repo.groups.first(), repo.rules.first())
+        assertEquals(listOf("p-z", "p-b", "p-d", "p-a"), connection.profiles.map { it.id })
+        assertEquals(listOf("g-z", "g-b", "g-d", "g-a"), connection.groups.map { it.id })
+        assertEquals(plan.after, connection.rules)
+        assertEquals(connection, editor)
+        val applied = xrayConfig(connection)
+        assertEquals(applied, xrayConfig(editor))
+        // The old unordered snapshot reversed the selected and Telegram servers in dns-direct.domains.
+        assertNotEquals(applied, xrayConfig(connection.copy(profiles = connection.profiles.reversed())))
     }
 
     private fun xrayConfig(snapshot: RepoSnapshot): String {

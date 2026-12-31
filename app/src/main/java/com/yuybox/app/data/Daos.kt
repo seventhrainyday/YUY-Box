@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.Flow
 // Connection snapshots and the diagnostics UI must feed the generators in identical order.
 private const val PROFILE_LIST_QUERY = "SELECT * FROM profiles ORDER BY sortOrder ASC, name COLLATE NOCASE ASC, id ASC"
 private const val GROUP_LIST_QUERY = "SELECT * FROM groups ORDER BY sortOrder ASC, name COLLATE NOCASE ASC, id ASC"
+private const val RULE_LIST_QUERY = "SELECT * FROM rules ORDER BY sortOrder ASC, id ASC"
 
 @Dao
 interface ProfileDao {
@@ -83,10 +84,10 @@ interface RuleDao {
     @Query("DELETE FROM rule_undo")
     suspend fun clearUndo()
 
-    @Query("SELECT * FROM rules ORDER BY sortOrder ASC")
+    @Query(RULE_LIST_QUERY)
     fun observeAll(): Flow<List<RuleEntity>>
 
-    @Query("SELECT * FROM rules ORDER BY sortOrder ASC")
+    @Query(RULE_LIST_QUERY)
     suspend fun getAll(): List<RuleEntity>
 
     @Upsert
