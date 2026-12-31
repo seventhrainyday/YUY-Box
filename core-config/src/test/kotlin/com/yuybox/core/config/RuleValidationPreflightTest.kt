@@ -83,7 +83,7 @@ class RuleValidationPreflightTest {
         issues.any { it.code == "ERROR_$code" && it.path == path }
 
     private fun editor(req: ConfigRequest, engine: KernelEngine) = EngineCapabilities.rulePreflight(
-        engine, req.rules.single(), req.profiles, req.groups, req.settings,
+        engine, req.rules.single(), req.profiles, req.groups, req.settings.copy(selectedProfileId = req.selectedProfileId),
         platform = req.platform, packageUidMap = req.packageUidMap,
     )
 
@@ -147,6 +147,67 @@ class RuleValidationPreflightTest {
             val direct = req.copy(rules = listOf(appRule.copy(outbound = OutboundRefs.DIRECT)))
             assertTrue(EngineCapabilities.errorsOf(editor(direct, engine)).isEmpty())
             assertTrue(EngineConfigs.generate(direct, engine) is EngineConfigResult.Success)
+        }
+    }
+
+    @Test
+    fun proxyPreflightUsesTheCurrentSelectionWithoutCheckingUnrelatedNodes() {
+        val legacy = profile("legacy", Protocols.SOCKS, mapOf(FieldKeys.SOCKS_VERSION to "4a"), groupId = "auto")
+        val detour = profile("exit").copy(detourProfileId = legacy.id)
+        val auto = group("auto", GroupType.URL_TEST)
+        val chain = group("via", GroupType.CHAIN, listOf("first", "profile:legacy"))
+        val selector = group("select", GroupType.SELECTOR)
+        val profiles = listOf(profile("first", groupId = selector.id), legacy, detour)
+        val base = request(profiles, listOf(auto, selector), listOf(rule("app", RuleType.PACKAGE, "com.example.app")))
+        for (engine in listOf(KernelEngine.MIHOMO, KernelEngine.XRAY)) {
+            for (id in listOf(legacy.id, detour.id, auto.id, chain.id, "deleted")) {
+                val req = base.copy(selectedProfileId = id, groups = if (id == chain.id) base.groups + chain else base.groups)
+                val issues = editor(req, engine)
+                val code = if (id == chain.id) "CHAIN_NOT_READY" else "MISSING_OUTBOUND"
+                assertTrue("$engine $id: $issues", hasError(issues, code, "rules[0].outbound"))
+                assertTrue(EngineConfigs.generate(req, engine) is EngineConfigResult.Failure)
+            }
+            // Selecting a group is different from a rule directly referencing an Xray selector.
+            for (id in listOf("first", selector.id, null)) {
+                val issues = editor(base.copy(selectedProfileId = id), engine)
+                assertTrue("$engine $id: $issues", EngineCapabilities.errorsOf(issues).isEmpty())
+            }
+            val mixed = base.copy(profiles = profiles + profile("v5", groupId = auto.id))
+            assertTrue(EngineCapabilities.errorsOf(editor(mixed.copy(selectedProfileId = auto.id), engine)).isEmpty())
+            assertTrue(hasError(editor(mixed.copy(selectedProfileId = legacy.id), engine), "MISSING_OUTBOUND", "rules[0].outbound"))
+            val direct = base.copy(selectedProfileId = legacy.id, rules = listOf(base.rules.single().copy(outbound = OutboundRefs.DIRECT)))
+            assertTrue(EngineCapabilities.errorsOf(editor(direct, engine)).isEmpty())
+        }
+        assertTrue(EngineCapabilities.errorsOf(editor(base.copy(selectedProfileId = legacy.id), KernelEngine.SING_BOX)).isEmpty())
+    }
+
+    @Test
+    fun editorFollowsNestedChainsAndOnlyAcceptsSupportedFirstHops() {
+        val socks = profile("legacy", Protocols.SOCKS, mapOf(FieldKeys.SOCKS_VERSION to "4"))
+        val inner = group("inner", GroupType.CHAIN, listOf("first", "profile:legacy"))
+        val outer = group("outer", GroupType.CHAIN, listOf("group:inner", "last"))
+        val base = request(listOf(profile("first"), socks, profile("last")), listOf(outer, inner),
+            listOf(rule("app", RuleType.UID, "10123", OutboundRefs.group(outer.id))))
+        for (nested in listOf("group:inner", "inner")) {
+            val req = base.copy(groups = listOf(outer.copy(members = listOf(nested, "last")), inner))
+            for (engine in KernelEngine.entries) {
+                val issues = editor(req, engine)
+                val supported = engine == KernelEngine.SING_BOX
+                assertEquals("$engine $nested: $issues", supported, EngineCapabilities.errorsOf(issues).isEmpty())
+                assertEquals(supported, EngineConfigs.generate(req, engine) is EngineConfigResult.Success)
+            }
+        }
+        val invalid = listOf(
+            listOf(outer, inner.copy(members = listOf("first", "missing"))),
+            listOf(outer, inner.copy(members = listOf("outer", "first"))),
+            listOf(outer, inner.copy(members = listOf("first"))),
+            listOf(outer.copy(members = listOf("last", "group:inner")), inner),
+        )
+        for (groups in invalid) for (ref in listOf(OutboundRefs.group(outer.id), OutboundRefs.PROXY)) {
+            val req = base.copy(groups = groups, selectedProfileId = outer.id, rules = listOf(base.rules.single().copy(outbound = ref)))
+            val issues = editor(req, KernelEngine.SING_BOX)
+            assertTrue("$groups $ref: $issues", hasError(issues, "CHAIN_NOT_READY", "rules[0].outbound"))
+            assertTrue(EngineConfigs.generate(req, KernelEngine.SING_BOX) is EngineConfigResult.Failure)
         }
     }
 

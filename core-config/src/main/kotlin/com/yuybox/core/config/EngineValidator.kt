@@ -148,7 +148,7 @@ internal class EngineValidator(
     }
 
     /**
-     * 单条规则预检（规则编辑器保存前）：只跑规则校验，不触发选中项/分组/DNS 等全局检查。
+     * 单条规则预检（规则编辑器保存前）：只检查该规则使用的出站及其依赖，proxy 引用当前选中项。
      * 调用方（[EngineCapabilities.rulePreflight]）会把 routeMode 设为 RULE，保证与连接前口径一致。
      */
     fun runRulePreflight(): List<ConfigMessage> {
@@ -602,7 +602,10 @@ internal class EngineValidator(
             fail("EMPTY_GROUP", "$path.members", "链式分组「${safeName(group.name)}」没有任何跳", "在链式代理编辑器里按首跳→末跳顺序添加节点/分组")
             return
         }
-        val seen = HashSet<String>()
+        if (group.members.size < 2) {
+            fail("CHAIN_TOO_SHORT", "$path.members", "链式分组「${safeName(group.name)}」至少需要两跳", "添加节点跳")
+        }
+        val seen = HashSet<Pair<String, GroupType?>>()
         for ((memberIndex, rawMember) in group.members.withIndex()) {
             val memberPath = "$path.members[$memberIndex]"
             val memberId = rawMember.trim()
@@ -610,13 +613,13 @@ internal class EngineValidator(
                 fail("CHAIN_NOT_READY", memberPath, "链式分组存在空的成员 id", "在链式代理编辑器里补充该跳")
                 continue
             }
-            if (!seen.add(memberId)) {
-                fail("CHAIN_DUPLICATE", memberPath, "链式分组重复引用同一跳（${safeName(memberId)}）", "删除重复的跳；同一跳不能在一条链中出现两次")
-            }
             val parsed = parseChainMember(rawMember)
             if (parsed == null) {
                 fail("CHAIN_NOT_READY", memberPath, "链式分组引用的节点/分组不存在（${safeName(memberId)}）", "在链式代理编辑器里重新选择这一跳")
                 continue
+            }
+            if (!seen.add(parsed)) {
+                fail("CHAIN_DUPLICATE", memberPath, "链式分组重复引用同一跳（${safeName(memberId)}）", "删除重复的跳；同一跳不能在一条链中出现两次")
             }
             val refId = parsed.first
             val groupType = parsed.second
@@ -630,6 +633,8 @@ internal class EngineValidator(
                 val issue = profileIssues(profile, profileIndex).firstOrNull { EngineCapabilities.isError(it) }
                 if (issue != null) {
                     fail(issue.code, memberPath, "链式分组的节点「${safeName(profile)}」在 ${engine.wire} 下不可用：${issue.message}", issue.hint)
+                } else if (!profile.detourProfileId.isNullOrBlank()) {
+                    fail("CHAIN_HOP_DETOUR_CONFLICT", memberPath, "链式跳「${safeName(profile)}」已设置前置代理", "移除该节点的前置代理或更换链式跳")
                 } else if (!isProfileUsable(profile.id)) {
                     fail("CHAIN_NOT_READY", memberPath, "链式分组的节点「${safeName(profile)}」链式代理无效或不可用", "修正或移除该节点的链式代理设置")
                 }
@@ -638,39 +643,51 @@ internal class EngineValidator(
             val groupIndex = groupIndexById[refId]
             if (groupIndex != null) {
                 val member = groups[groupIndex]
-                when (member.type) {
-                    GroupType.FOLDER -> fail("GROUP_NOT_OUTBOUND", memberPath, "分组「${safeName(member.name)}」是普通文件夹，不能作为链式跳", "把该分组改为选择组/自动测速组，或改用具体节点")
-                    GroupType.CHAIN -> {
-                        if (chainCycleGroups.contains(group.id) && chainCycleGroups.contains(member.id)) {
-                            fail("CHAIN_CYCLE", memberPath, "链式分组「${safeName(group.name)}」引用的链式分组「${safeName(member.name)}」形成环", "删除造成环的成员")
-                        }
-                        if (member.members.isEmpty()) {
-                            fail("CHAIN_NOT_READY", memberPath, "链式跳引用的链式分组「${safeName(member.name)}」没有任何跳", "补全该链式分组")
-                        }
+                val hopCap = EngineCapabilities.chainHopGroup(engine)
+                when {
+                    member.type == GroupType.FOLDER -> {
+                        fail("GROUP_NOT_OUTBOUND", memberPath, "分组「${safeName(member.name)}」是普通文件夹，不能作为链式跳", "改用具体节点")
+                        continue
                     }
-                    GroupType.SELECTOR, GroupType.URL_TEST -> {
-                        val hopCap = EngineCapabilities.chainHopGroup(engine)
-                        when (hopCap.status) {
-                            CapabilityStatus.UNSUPPORTED -> fail(
-                                "UNSUPPORTED_CHAIN", memberPath,
-                                "链式跳不能引用分组「${safeName(member.name)}」：${hopCap.detail}",
-                                "把该跳改为具体节点",
-                            )
-                            CapabilityStatus.PARTIAL -> if (reportMembers) addWarning(
-                                EngineCapabilities.CODE_PARTIAL_FEATURE, memberPath,
-                                "链式跳引用分组「${safeName(member.name)}」在 ${engine.wire} 下部分支持：${hopCap.detail}",
-                                hintFor("feature.chain_hop_group"),
-                            )
-                            CapabilityStatus.SUPPORTED -> Unit
-                        }
-                        if (!hasSupportedMember(member.id)) {
-                            fail("CHAIN_NOT_READY", memberPath, "链式跳引用的分组「${safeName(member.name)}」没有当前内核可用的成员", "向该分组添加可用节点")
-                        }
+                    hopCap.status == CapabilityStatus.UNSUPPORTED -> {
+                        fail("UNSUPPORTED_CHAIN", memberPath, "链式跳不能引用分组「${safeName(member.name)}」：${hopCap.detail}", "把该跳改为具体节点")
+                        continue
                     }
+                    memberIndex != 0 -> {
+                        fail("UNSUPPORTED_CHAIN", memberPath, "分组「${safeName(member.name)}」只能作为首跳", "把分组移到首跳或改用具体节点")
+                        continue
+                    }
+                    reportMembers && hopCap.status == CapabilityStatus.PARTIAL -> addWarning(
+                        EngineCapabilities.CODE_PARTIAL_FEATURE, memberPath,
+                        "链式跳引用分组「${safeName(member.name)}」在 ${engine.wire} 下部分支持：${hopCap.detail}",
+                        hintFor("feature.chain_hop_group"),
+                    )
+                }
+                if (member.type == GroupType.CHAIN) {
+                    if (group.id in chainCycleGroups && member.id in chainCycleGroups) {
+                        fail("CHAIN_CYCLE", memberPath, "链式分组「${safeName(group.name)}」引用的链式分组「${safeName(member.name)}」形成环", "删除造成环的成员")
+                    }
+                } else if (!hasSupportedMember(member.id)) {
+                    fail("CHAIN_NOT_READY", memberPath, "链式跳引用的分组「${safeName(member.name)}」没有当前内核可用的成员", "向该分组添加可用节点")
                 }
                 continue
             }
             fail("CHAIN_NOT_READY", memberPath, "链式分组引用的节点/分组不存在（${safeName(memberId)}）", "在链式代理编辑器里重新选择这一跳")
+        }
+    }
+
+    // 只有首跳可引用分组。沿首跳逐层检查，避免深层导入链和循环引用耗尽调用栈。
+    private fun ruleChainProblem(start: Int): String? {
+        var index = start
+        val visited = HashSet<String>()
+        while (true) {
+            val group = groups[index]
+            if (!visited.add(group.id)) return "链式分组「${safeName(group.name)}」形成环"
+            if (invalidProfileIds == null) validateChainGroup(group, index, reportMembers = false)
+            chainProblems[group.id]?.let { return it }
+            val first = group.members.firstOrNull()?.let(::parseChainMember) ?: return null
+            if (first.second != GroupType.CHAIN) return null
+            index = groupIndexById.getValue(first.first)
         }
     }
 
@@ -898,7 +915,17 @@ internal class EngineValidator(
         val ref = raw.trim()
         when {
             ref.isEmpty() -> error("MISSING_OUTBOUND", path, "规则出站为空", "选择 direct/代理/具体节点或分组")
-            ref == OutboundRefs.DIRECT || ref == OutboundRefs.BLOCK || ref == OutboundRefs.PROXY -> Unit
+            ref == OutboundRefs.DIRECT || ref == OutboundRefs.BLOCK -> Unit
+            ref == OutboundRefs.PROXY -> {
+                // 完整校验由 resolveSelection 检查。编辑器允许先建规则再选节点。
+                if (invalidProfileIds != null) return
+                val id = request.selectedProfileId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+                if (id in profileIndexById) {
+                    validateProfileOutbound(id, path, error)
+                } else {
+                    validateGroupOutbound(id, path, error, selected = true)
+                }
+            }
             ref == OutboundRefs.DNS -> {
                 val cap = EngineCapabilities.ruleOutboundDns(engine)
                 when (cap.status) {
@@ -942,7 +969,12 @@ internal class EngineValidator(
         }
     }
 
-    private fun validateGroupOutbound(id: String, path: String, error: (String, String, String, String) -> Unit) {
+    private fun validateGroupOutbound(
+        id: String,
+        path: String,
+        error: (String, String, String, String) -> Unit,
+        selected: Boolean = false,
+    ) {
         val index = groupIndexById[id]
         if (index == null) {
             error("MISSING_OUTBOUND", path, "规则引用的分组不存在", "重新选择规则出站")
@@ -956,9 +988,7 @@ internal class EngineValidator(
                 "把该分组类型改为「选择组」或「自动测速组」，或让规则指向具体节点",
             )
             GroupType.CHAIN -> {
-                // 单规则预检时只检查这条链，错误定位到当前规则的出站。
-                if (invalidProfileIds == null) validateChainGroup(group, index, reportMembers = false)
-                val problem = chainProblems[group.id]
+                val problem = ruleChainProblem(index)
                 if (problem != null) {
                     error("CHAIN_NOT_READY", path, "链式分组「${safeName(group.name)}」尚未就绪：$problem", "在链式代理编辑器中选择可用的跳并重新生成配置")
                 } else if (EngineCapabilities.chain(engine).status == CapabilityStatus.UNSUPPORTED) {
@@ -966,7 +996,7 @@ internal class EngineValidator(
                 }
             }
             GroupType.SELECTOR -> {
-                val cap = EngineCapabilities.ruleSelectorGroupRef(engine)
+                val cap = if (selected) EngineCapabilities.group(engine, group) else EngineCapabilities.ruleSelectorGroupRef(engine)
                 when (cap.status) {
                     CapabilityStatus.UNSUPPORTED -> {
                         error(
