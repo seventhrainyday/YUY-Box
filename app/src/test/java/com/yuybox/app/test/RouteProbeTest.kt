@@ -25,6 +25,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -122,6 +123,37 @@ class RouteProbeTest {
             ServiceState.appliedConfigHash.value = oldHash
             ServiceState.engine.value = oldEngine
             ServiceState.clearLogs()
+        }
+    }
+
+    @Test fun skippedProbeLogsAllSamplesOnceAtInfoEvenWithStrictFilter() = withRunningEngine { engine ->
+        val samples = listOf(RouteProbeSample.EXIT, RouteProbeSample.YOUTUBE, RouteProbeSample.EXIT)
+        val old = ServiceState.logLevelThreshold
+        try {
+            ServiceState.configureLogs(500, ServiceState.LEVEL_ERROR)
+            val baseline = ServiceState.logs.value.lastOrNull()?.id ?: 0L
+            val results = RouteProbes.run(engine, samples, "stale") { error("not expected") }
+            assertEquals(2, results.size)
+            val log = ServiceState.logs.value.single { it.id > baseline }
+            assertTrue(log.pinned)
+            assertEquals(ServiceState.LEVEL_INFO, log.level)
+            assertEquals("[route-probe] engine=mihomo EXIT=WARNING YOUTUBE=WARNING", log.message)
+        } finally {
+            ServiceState.configureLogs(500, old)
+        }
+    }
+
+    @Test fun cancelledOrAbortedProbeNeverClaimsResultsOrLogsTheException() = withRunningEngine { engine ->
+        for ((exception, status) in listOf(CancellationException("private detail") to "CANCELLED",
+            IllegalStateException("private detail") to "ABORTED")) {
+            val failure = runCatching {
+                RouteProbes.run(engine, listOf(RouteProbeSample.EXIT), "live") { throw exception }
+            }.exceptionOrNull()
+            assertEquals(exception.javaClass, failure?.javaClass)
+            val summary = ServiceState.logs.value.last()
+            assertTrue(summary.pinned)
+            assertEquals(ServiceState.LEVEL_INFO, summary.level)
+            assertEquals("[route-probe] engine=mihomo status=$status samples=1", summary.message)
         }
     }
 

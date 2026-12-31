@@ -19,6 +19,7 @@ import java.net.Socket
 import java.net.SocketAddress
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -55,15 +56,35 @@ internal object RouteProbes {
         verifyPeer: (Socket) -> Boolean = ProbePeer::acceptedHere,
         expected: (String) -> RouteProbeExpected?,
     ): List<RouteProbeResult> = withContext(Dispatchers.IO) {
+        val targets = samples.distinct()
+        if (targets.isEmpty()) return@withContext emptyList()
+        try {
+            runBatch(engine, targets, expectedConfigHash, verifyPeer, expected)
+        } catch (e: CancellationException) {
+            summary(engine, "status=CANCELLED samples=" + targets.size)
+            throw e
+        } catch (e: Exception) {
+            // Exception text can contain the destination or the proxy challenge.
+            summary(engine, "status=ABORTED samples=" + targets.size)
+            throw e
+        }
+    }
+
+    private suspend fun runBatch(
+        engine: KernelEngine,
+        targets: List<RouteProbeSample>,
+        expectedConfigHash: String?,
+        verifyPeer: (Socket) -> Boolean,
+        expected: (String) -> RouteProbeExpected?,
+    ): List<RouteProbeResult> = coroutineScope {
         val session = ServiceState.activeRouting()
         val generation = ServiceState.appliedGeneration.value
         val groups = ServiceState.groups.value
-        val targets = samples.distinct()
         val issue = unavailable(engine, session, expectedConfigHash)
         if (issue != null) {
-            return@withContext targets.map { sample ->
+            return@coroutineScope targets.map { sample ->
                 RouteProbeResult(sample, RouteProbeLevel.WARNING, issue)
-            }.also { log(engine, it.take(1)) }
+            }.also { log(engine, it, skipped = true) }
         }
         checkNotNull(session)
         fun current() = ServiceState.activeRouting() === session && ServiceState.appliedGeneration.value == generation &&
@@ -191,18 +212,22 @@ internal object RouteProbes {
         }
     }
 
-    private fun log(engine: KernelEngine, results: List<RouteProbeResult>) {
-        if (results.isEmpty()) return
-        ServiceState.appendLogs(results.map {
+    private fun log(engine: KernelEngine, results: List<RouteProbeResult>, skipped: Boolean = false) {
+        // For a common preflight failure one explanation suffices. The summary
+        // still lists every requested sample, including warnings and failures.
+        val details = if (skipped) results.take(1) else results
+        ServiceState.appendLogs(details.map {
             val level = if (it.level == RouteProbeLevel.PASS) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN
             LogLine(System.currentTimeMillis(), level, ServiceState.levelName(level),
                 "[route-probe] engine=" + engine.wire + " sample=" + it.sample.name + " result=" + it.level + " " + it.reason)
         })
-        // Keep a single redacted audit line even if the display threshold suppresses details.
-        val level = if (results.all { it.level == RouteProbeLevel.PASS }) ServiceState.LEVEL_INFO else ServiceState.LEVEL_WARN
-        val summary = results.joinToString(" ") { it.sample.name + "=" + it.level.name }
+        summary(engine, results.joinToString(" ") { it.sample.name + "=" + it.level.name })
+    }
+
+    private fun summary(engine: KernelEngine, outcome: String) {
+        val level = ServiceState.LEVEL_INFO
         ServiceState.appendLogs(listOf(LogLine(System.currentTimeMillis(), level, ServiceState.levelName(level),
-            "[route-probe] engine=" + engine.wire + " " + summary)), force = true)
+            "[route-probe] engine=" + engine.wire + " " + outcome)), force = true)
     }
 }
 
