@@ -14,7 +14,7 @@ manifest() {
   for directory in "${sample_dirs[@]}"; do
     test -d "$directory"
   done
-  rg --files --no-ignore --null "${sample_dirs[@]}" | LC_ALL=C sort -z | xargs -0 -r sha256sum
+  find "${sample_dirs[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
 }
 manifest > "$scratch/before"
 test -s "$scratch/before"
