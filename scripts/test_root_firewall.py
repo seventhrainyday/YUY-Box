@@ -134,6 +134,12 @@ class RootFirewallTest(unittest.TestCase):
         self.assertFalse((self.work/'owned').exists())
         self.assertEqual(state['rules'],self.snapshot()['rules'])
 
+    def test_block_before_ownership_does_not_leave_orphan_chains(self):
+        result=self.run_control('block')
+        self.assertEqual(0,result.returncode,result.stderr)
+        self.assertEqual({},self.snapshot()['chains'])
+        self.assertFalse((self.work/'owned').exists())
+
     def test_probe_never_attaches_temporary_chains(self):
         result=self.run_control('probe'); self.assertEqual(0,result.returncode,result.stderr)
         self.assertIn('ROOT_PROBE_OK',result.stdout)

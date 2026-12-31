@@ -12,12 +12,13 @@ class RootSessionControllerTest {
         val calls = mutableListOf<String>()
         var owned = false
         var failure: String? = null
+        var claimFailureAfterWrite = false
         var pause: CompletableDeferred<Unit>? = null
         private fun effect(name: String) { calls += name; if (failure == name) throw RootFailure(RootError.ROOT_RULE_INSTALL_FAILED) }
         override fun residual() = owned
         override suspend fun probe() = effect("probe")
         override suspend fun prepare(): String { effect("prepare"); return "RULE" }
-        override suspend fun claim() { effect("claim"); owned = true }
+        override suspend fun claim() { effect("claim"); owned = true; if (claimFailureAfterWrite) throw RootFailure(RootError.ROOT_STORAGE_FAILED) }
         override suspend fun install() { effect("install"); pause?.await() }
         override suspend fun launch() = effect("launch")
         override suspend fun confirm() = effect("confirm")
@@ -49,6 +50,14 @@ class RootSessionControllerTest {
         val c = RootSessionController(effects, states::add); c.start(c.accept())
         assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
         assertFalse(states.last().blocksVpn); assertEquals(listOf("probe"), effects.calls)
+    }
+    @Test fun persistedClaimSurvivesPartialStorageFailure() = runTest {
+        val effects = Effects().apply { claimFailureAfterWrite = true }; val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add); c.start(c.accept())
+        assertEquals(RootPhase.FAILED_BLOCKED, states.last().phase)
+        assertEquals(RootError.ROOT_STORAGE_FAILED, states.last().error)
+        assertEquals("block", effects.calls.last())
+        assertTrue(effects.owned)
     }
     @Test fun acceptedStopInvalidatesInFlightStartBeforeRelease() = runTest {
         val gate = CompletableDeferred<Unit>()

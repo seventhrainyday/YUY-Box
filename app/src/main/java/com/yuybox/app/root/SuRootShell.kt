@@ -46,6 +46,10 @@ internal class SuRootShell : RootShell {
             if (!process.waitFor(25, TimeUnit.SECONDS)) throw RootFailure(RootError.ROOT_SU_TIMEOUT)
             reader.join(1000)
             RootResult(process.exitValue(), synchronized(buffer) { buffer.toString() })
+        } catch (failure: RootFailure) {
+            throw failure
+        } catch (_: Exception) {
+            throw RootFailure(RootError.ROOT_PERMISSION_DENIED)
         } finally {
             process.destroy()
             if (process.isAlive) process.destroyForcibly()

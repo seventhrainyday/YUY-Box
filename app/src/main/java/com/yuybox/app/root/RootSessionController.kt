@@ -44,6 +44,7 @@ internal class RootSessionController(private val effects: Effects, private val p
             effects.release(); current(token)
             publish(RootStatus(RootPhase.RUNNING, mode = mode, generation = token))
         } catch (failure: Exception) {
+            claimed = claimed || effects.residual()
             if (claimed) runCatching { effects.block() }
             if (sequence.get() == token) publish(RootStatus(
                 if (claimed) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED,

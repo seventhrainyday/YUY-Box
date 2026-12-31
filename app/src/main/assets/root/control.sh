@@ -238,7 +238,13 @@ case "$ACTION" in
     install) install ;;
     verify) verify && echo ROOT_LISTENERS_CONFIRMED ;;
     release) verify; for FAMILY in iptables ip6tables; do unlink filter YB_R_SCOPE YB_R_HOLD; done; echo ROOT_RUNNING ;;
-    block) block; echo ROOT_BLOCKED ;;
+    block)
+        if [ -f "$WORK/owned" ]; then
+            block
+            killone supervisor || fail ROOT_CLEANUP_FAILED
+            killone core || fail ROOT_CLEANUP_FAILED
+        fi
+        echo ROOT_BLOCKED ;;
     stop) stopall ;;
     launch)
         [ -x "$CORE" ] || fail ROOT_CORE_UNAVAILABLE
