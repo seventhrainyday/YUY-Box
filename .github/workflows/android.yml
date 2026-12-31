@@ -439,6 +439,7 @@ jobs:
           fi
           for config in "${CONFIGS[@]}"; do
             BUILD_CONFIG_JAVA="$config" bash scripts/assert-kernel-versions.sh
+            python3 scripts/assert-build-identity.py --revision "$GITHUB_SHA" --build-config "$config"
           done
 
       - name: Verify ABI-split APKs (signatures, per-ABI kernel .so, sizes)

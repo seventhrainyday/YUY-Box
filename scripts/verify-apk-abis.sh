@@ -106,6 +106,7 @@ for apk in "${APKS[@]}"; do
   case " $TYPES " in *" $build_type "*) ;; *) TYPES="$TYPES $build_type" ;; esac
 
   "$APKSIGNER" verify "$apk" || fail "apksigner verify 失败: $rel"
+  python3 scripts/assert-build-identity.py --revision "${GITHUB_SHA:-$(git rev-parse HEAD)}" --apk "$apk"
 
   size_bytes="$(stat -c %s "$apk" 2>/dev/null || stat -f %z "$apk")"
   size_human="$(ls -lh "$apk" | awk '{print $5}')"

@@ -27,7 +27,8 @@ internal class XrayLogPatterns(compiler: (String, RegexOption) -> Regex = { patt
  *
  * 出站失败（`failed to process outbound`）在 Xray 里常以 `[Info]` 打印，但属于需要用户注意的
  * 失败：若映射后的级别低于 WARN（INFO/DEBUG/TRACE），提升为 WARN；WARN/ERROR/FATAL/PANIC
- * 保持原级别，普通 Info/Debug 行不受影响。匹配前移除 ANSI 转义，兼容彩色日志。
+ * 保持原级别。终因精确为本地 proxy/tun reset 的连接结束保留原生级别，避免把客户端
+ * 关闭连接当成远端故障。匹配前移除 ANSI 转义，兼容彩色日志。
  */
 internal object XrayLogParser {
     private val patterns by lazy { XrayLogPatterns() }
@@ -52,6 +53,7 @@ internal object XrayLogParser {
         // 仅提升 INFO/DEBUG/TRACE，绝不把 WARN/ERROR/FATAL/PANIC 降级。
         return if (
             NetworkLogClassifier.isXrayOutboundFailure(clean) &&
+            !clean.trimEnd().endsWith("> proxy/tun: connection reset") &&
             mapped.ordinal > EngineLogLevel.WARN.ordinal
         ) {
             EngineLogLevel.WARN

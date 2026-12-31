@@ -6,6 +6,33 @@ import org.junit.Test
 
 class XrayLogParserTest {
     @Test
+    fun localTunResetKeepsNativeSeverityWhileRemoteFailuresRemainWarnings() {
+        val prefix = "2026/12/31 00:00:01.123456 "
+        val reset = "[42] app/proxyman/outbound: failed to process outbound traffic > " +
+            "proxy/vless/outbound: connection ends > proxy/vless/outbound: failed to transfer request payload > " +
+            "proxy/tun: connection reset"
+        for ((header, expected) in listOf(
+            "Info" to EngineLogLevel.INFO, "Debug" to EngineLogLevel.DEBUG,
+            "Warning" to EngineLogLevel.WARN, "Error" to EngineLogLevel.ERROR,
+            "Fatal" to EngineLogLevel.FATAL, "Panic" to EngineLogLevel.PANIC,
+        )) {
+            assertEquals(expected, XrayLogParser.level("$prefix[$header] $reset", EngineLogLevel.WARN))
+        }
+        assertEquals(EngineLogLevel.INFO,
+            XrayLogParser.level("\u001B[33m${prefix}[Info] $reset\u001B[0m  ", EngineLogLevel.WARN))
+        // No recognized native header must keep the error file's WARN fallback.
+        assertEquals(EngineLogLevel.WARN, XrayLogParser.level(reset, EngineLogLevel.WARN))
+        for (cause in listOf(
+            "proxy/tun: connection reset by peer", "read tcp: connection reset by peer",
+            "dial tcp: connection refused", "dial tcp: i/o timeout",
+            "proxy/tun: connection reset > dial tcp: i/o timeout",
+        )) {
+            val failure = "${prefix}[Info] [42] failed to process outbound traffic > $cause"
+            assertEquals(cause, EngineLogLevel.WARN, XrayLogParser.level(failure, EngineLogLevel.INFO))
+        }
+    }
+
+    @Test
     fun rejectedHeaderPatternPreservesDefaultAndOutboundFailureSignal() {
         val patterns = XrayLogPatterns { _, _ -> throw java.util.regex.PatternSyntaxException("ICU rejected", "test", 0) }
         assertEquals(EngineLogLevel.INFO, XrayLogParser.level("unrecognized raw log", EngineLogLevel.INFO, patterns))

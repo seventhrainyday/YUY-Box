@@ -11,6 +11,47 @@ class PersistentLogCoreTest {
     private fun tempDir(): File = Files.createTempDirectory("yuybox-log-test").toFile()
 
     @Test
+    fun sameVersionUpgradeKeepsEachProcessesOwnSourceIdentity() {
+        val dir = tempDir()
+        try {
+            val oldIdentity = BuildIdentity.describe("a".repeat(40), false, "release")
+            val newIdentity = BuildIdentity.describe("b".repeat(40), false, "release")
+            val first = PersistentLogCore(dir)
+            first.start(101, "1.0.18", "test", 1_700_000_000_000, oldIdentity)
+            first.append("INFO", "before-upgrade", 1_700_000_000_001)
+            first.flush()
+            val second = PersistentLogCore(dir)
+            second.start(202, "1.0.18", "test", 1_700_000_000_100, newIdentity)
+            second.append("INFO", "after-upgrade", 1_700_000_000_101)
+            val text = second.exportText()
+            val oldBoundary = text.indexOf("PROCESS START pid=101 version=1.0.18 $oldIdentity")
+            val newBoundary = text.indexOf("PROCESS START pid=202 version=1.0.18 $newIdentity")
+            assertTrue(oldBoundary >= 0 && oldBoundary < text.indexOf("before-upgrade"))
+            assertTrue(newBoundary > text.indexOf("before-upgrade") && newBoundary < text.indexOf("after-upgrade"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rotatedFilesKeepSourceIdentityAfterProcessStartHasExpired() {
+        val dir = tempDir()
+        try {
+            val identity = BuildIdentity.describe("c".repeat(40), false, "release")
+            val core = PersistentLogCore(dir, maxFiles = 2, maxBytes = 1_000)
+            core.start(303, "1.0.18", "test", 1_700_000_000_000, identity)
+            repeat(20) { core.append("INFO", "payload-$it " + "x".repeat(500), 1_700_000_000_001 + it) }
+            core.flush()
+            val files = core.logFilesForTest()
+            assertEquals(2, files.size)
+            assertTrue(files.all { it.readText().contains("LOG CONTEXT pid=303 version=1.0.18 $identity") })
+            assertTrue(files.none { it.readText().contains("PROCESS START") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun batchFlushRotatesBySizeKeepingLatestFiles() {
         val dir = tempDir()
         val core = PersistentLogCore(dir, maxFiles = 3, maxBytes = 200, redact = { it })

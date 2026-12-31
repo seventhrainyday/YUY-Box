@@ -22,6 +22,7 @@ import com.yuybox.app.data.SettingsIssue
 import com.yuybox.app.data.SettingsUnavailableException
 import com.yuybox.app.engine.EngineRegistry
 import com.yuybox.app.logging.PersistentLog
+import com.yuybox.app.logging.BuildIdentity
 import com.yuybox.app.security.PinHasher
 import com.yuybox.app.ui.theme.AppLanguage
 import com.yuybox.app.ui.theme.resolveLanguage
@@ -2349,13 +2350,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val engineVersion = ServiceState.engineVersion.value.ifBlank { EngineRegistry.version(engine) }
         val header = buildString {
             appendLine("YUY-Box ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine("build: ${BuildIdentity.current}")
             appendLine("${EngineRegistry.displayName(engine)} ${engineVersion.ifBlank { KERNEL_VERSION }}")
             appendLine(ServiceState.engineTag(engine, engineVersion))
             appendLine("sing-box ${app.libboxReportedVersion.ifBlank { KERNEL_VERSION }}")
             appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL}, Android SDK ${Build.VERSION.SDK_INT}")
             appendLine("exportedAt: ${sdf.format(Date())}")
             appendLine("note: credentials, UUIDs, subscription links and tokens are redacted automatically.")
-            appendLine("persistentLogs: files/logs (recent 3 files, rotated by day/size; PROCESS START marks process boundaries)")
+            appendLine("persistentLogs: files/logs (recent 3 files; PROCESS START/LOG CONTEXT identify source builds; history may come from older APKs, missing revision is unverified)")
             appendLine("---")
         }
         // 导出包含历史进程日志（files/logs 实时落盘）；若落盘不可用则退回内存日志。

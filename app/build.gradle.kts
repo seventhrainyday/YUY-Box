@@ -19,6 +19,26 @@ fun deriveVersionCode(name: String): Int {
     return parts.getOrElse(0) { 0 } * 10_000 + parts.getOrElse(1) { 0 } * 100 + parts.getOrElse(2) { 0 }
 }
 val effectiveVersionName = injectedVersionName ?: "1.0.18"
+// Make successive maintenance APKs distinguishable, including local modified builds.
+val sourceRevision = providers.exec {
+    workingDir(rootDir)
+    commandLine("git", "rev-parse", "--verify", "HEAD")
+    isIgnoreExitValue = true
+}.standardOutput.asText.get().trim().let { revision ->
+    revision.takeIf { it.length == 40 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } } ?: "unknown"
+}
+val sourceDirty = sourceRevision == "unknown" || providers.exec {
+    workingDir(rootDir)
+    commandLine("git", "status", "--porcelain", "--untracked-files=no")
+    isIgnoreExitValue = true
+}.standardOutput.asText.get().isNotBlank()
+val generateBuildIdentity by tasks.registering(WriteProperties::class) {
+    destinationFile.set(layout.buildDirectory.file("generated/buildIdentity/assets/yuybox-build.properties"))
+    property("revision", sourceRevision)
+    property("dirty", sourceDirty.toString())
+    property("version", effectiveVersionName)
+}
+tasks.named("preBuild") { dependsOn(generateBuildIdentity) }
 val releaseSigningReady = releaseKeystore != null && listOf(
     "YUYBOX_KEYSTORE_PASSWORD", "YUYBOX_KEY_ALIAS", "YUYBOX_KEY_PASSWORD",
 ).all { !System.getenv(it).isNullOrBlank() }
@@ -51,6 +71,7 @@ android {
     compileSdk = 37
     compileSdkMinor = 1
     sourceSets["androidTest"].assets.srcDir("$projectDir/schemas")
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/buildIdentity/assets"))
 
     defaultConfig {
         applicationId = "com.yuybox.app"
@@ -60,6 +81,8 @@ android {
         versionName = effectiveVersionName
         vectorDrawables.useSupportLibrary = true
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "SOURCE_REVISION", "\"$sourceRevision\"")
+        buildConfigField("boolean", "SOURCE_DIRTY", sourceDirty.toString())
         // 三内核版本：与 core-model 的 KERNEL_VERSION / MIHOMO_VERSION / XRAY_VERSION 以及
         // scripts/build-*.sh 的钉版变量由 scripts/assert-kernel-versions.sh 在 CI 断言一致。
         buildConfigField("String", "LIBBOX_VERSION", "\"1.14.12\"")

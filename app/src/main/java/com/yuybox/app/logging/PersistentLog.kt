@@ -41,14 +41,23 @@ class PersistentLogCore(
     private var currentDay: String = ""
     private var currentSize: Long = 0L
     private var fileCounter: Int = 0
+    private var processContext: String? = null
     /** 批量日志缓冲：未达到 batchBytes 且未到 flush 周期时先留在内存，顺序与写入顺序一致。 */
     private val pending = ArrayDeque<PendingLine>()
     private var pendingBytes: Int = 0
     /** 落盘侧重放去重：内核重连清空内存日志后重放同连接 ID 同内容，导出文件中只保留一次。 */
     private val replayDedup = LogReplayDeduplicator()
 
-    fun start(pid: Long, version: String, device: String, now: Long = System.currentTimeMillis()) {
+    fun start(
+        pid: Long,
+        version: String,
+        device: String,
+        now: Long = System.currentTimeMillis(),
+        buildIdentity: String = BuildIdentity.describe("unknown", false, "unknown"),
+    ) {
         synchronized(lock) {
+            // Retention can remove PROCESS START; repeat its source identity on rotation.
+            processContext = "pid=$pid version=$version $buildIdentity"
             dir.mkdirs()
             val existing = logFilesLocked()
             val day = dayKey(now)
@@ -60,7 +69,7 @@ class PersistentLogCore(
             }
             writeRawLocked(
                 formatTime(now) +
-                    " ===== PROCESS START pid=$pid version=$version device=$device previousLogFiles=${existing.size} =====",
+                    " ===== PROCESS START $processContext device=$device previousLogFiles=${existing.size} =====",
             )
             pruneLocked()
         }
@@ -206,6 +215,7 @@ class PersistentLogCore(
         currentFile = candidate
         currentDay = day
         currentSize = 0L
+        processContext?.let { writeRawLocked(formatTime(now) + " ===== LOG CONTEXT $it =====") }
         pruneLocked()
     }
 
@@ -264,6 +274,7 @@ object PersistentLog {
         c.start(
             pid = Process.myPid().toLong(),
             version = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+            buildIdentity = BuildIdentity.current,
             device = "${Build.MANUFACTURER} ${Build.MODEL}, Android SDK ${Build.VERSION.SDK_INT}",
         )
         core = c
