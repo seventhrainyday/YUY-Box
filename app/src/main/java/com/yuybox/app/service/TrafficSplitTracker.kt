@@ -295,10 +295,13 @@ class TrafficSplitTracker {
         if (!total.available) {
             // 总流量不可用期间的累计值不可信：下一次可用采样重新建立基线，不把不可用区间算进窗口，
             // 也不把不可用区间计入静默时长。
-            selfCheckLastTotalUpload = null
-            selfCheckLastTotalDownload = null
-            selfCheckSilenceSinceMs = -1L
+            clearSelfCheckWindow()
             return
+        }
+        // A gap longer than the entire window gives no evidence of recent activity.
+        val previous = selfCheckSamples.lastOrNull()
+        if (previous != null && nowMs - previous.atMs > RULE_DIRECT_SILENCE_WINDOW_MS) {
+            clearSelfCheckWindow()
         }
         val prevUpload = selfCheckLastTotalUpload
         val prevDownload = selfCheckLastTotalDownload
@@ -366,7 +369,10 @@ class TrafficSplitTracker {
 
     /** 降级期间按固定间隔生成一次 WARN 文案，避免 1s 刷新刷屏。 */
     private fun selfCheckWarning(nowMs: Long): String? {
-        if (!directSilenceDegraded) return null
+        // Keep the total-only display until direct resumes, but never repeat stale idle warnings.
+        if (!directSilenceDegraded || selfCheckWindowTotalBytes <= RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES ||
+            selfCheckWindowSamples < RULE_DIRECT_SILENCE_MIN_SAMPLES
+        ) return null
         if (lastSelfCheckWarnAtMs >= 0L &&
             nowMs - lastSelfCheckWarnAtMs < RULE_DIRECT_SILENCE_WARN_INTERVAL_MS
         ) {
@@ -429,8 +435,8 @@ class TrafficSplitTracker {
         const val RULE_DIRECT_SILENCE_WINDOW_MS = 30_000L
         /** 窗口内至少需要的有效采样数，避免单次抖动误判。 */
         const val RULE_DIRECT_SILENCE_MIN_SAMPLES = 3
-        /** 窗口内总流量增量必须超过该阈值（100 KiB），避免空闲/极少流量误降级。 */
-        const val RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES = 100L * 1024L
+        /** 窗口内总流量增量必须超过 1 MiB，避免少量后台流量触发降级。 */
+        const val RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES = 1024L * 1024L
         /** 同一降级告警的最小日志间隔（限频，避免 1s 刷新刷屏）。 */
         const val RULE_DIRECT_SILENCE_WARN_INTERVAL_MS = 5 * 60_000L
         /** 自检诊断日志的最小输出间隔（限频）。 */

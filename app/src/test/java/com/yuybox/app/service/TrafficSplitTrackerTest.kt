@@ -376,17 +376,17 @@ class TrafficSplitTrackerTest {
         assertFalse(first.directSilenceDegraded)
         assertNull(first.selfCheckWarning)
 
-        // 每秒增长 24KB：30s 滑动窗口内总增量远超 100KB 阈值，但窗口未满 30s 前不得降级。
+        // 每秒增长 48KB：30s 滑动窗口内总增量远超 1 MiB 阈值，但窗口未满 30s 前不得降级。
         for (sec in 1 until window / 1000) {
-            up += 12_000
-            down += 12_000
+            up += 24_000
+            down += 24_000
             val split = tracker.snapshot(total(upTotal = up, downTotal = down), start + sec * 1000)
             assertTrue("窗口未到仍显示两行 (sec=$sec)", split.available)
             assertFalse(split.directSilenceDegraded)
         }
 
-        up += 12_000
-        down += 12_000
+        up += 24_000
+        down += 24_000
         val degraded = tracker.snapshot(total(upTotal = up, downTotal = down), start + window)
         assertFalse("规则模式 direct 恒 0 超过窗口必须降级为总速度", degraded.available)
         assertTrue(degraded.directSilenceDegraded)
@@ -404,6 +404,41 @@ class TrafficSplitTrackerTest {
     }
 
     @Test
+    fun backgroundTrafficAndThresholdAreInsufficientForDegradation() {
+        val limit = TrafficSplitTracker.RULE_DIRECT_SILENCE_MIN_TRAFFIC_BYTES
+        assertEquals(1024L * 1024L, limit)
+        for (bytes in listOf(688_817L, limit, limit + 1)) {
+            val tracker = TrafficSplitTracker()
+            tracker.markKnownSources(RouteMode.RULE, "p_node")
+            tracker.snapshot(total(upTotal = 0), 1_000)
+            tracker.snapshot(total(upTotal = bytes / 2), 16_000)
+            val split = tracker.snapshot(total(upTotal = bytes), 31_000)
+            assertEquals(bytes, split.selfCheckWindowTotalBytes)
+            assertEquals(bytes > limit, split.directSilenceDegraded)
+            assertEquals(bytes > limit, split.selfCheckWarning != null)
+            assertEquals(bytes <= limit, split.available)
+        }
+    }
+
+    @Test
+    fun interruptedObservationNeverCountsBytesOutsideTheNewWindow() {
+        for (missing in listOf(false, true)) {
+            val tracker = TrafficSplitTracker()
+            tracker.markKnownSources(RouteMode.RULE, "p_node")
+            tracker.snapshot(total(upTotal = 0), 1_000)
+            tracker.snapshot(total(upTotal = 2_000_000), 2_000)
+            if (missing) tracker.snapshot(total(available = false), 3_000)
+            val resume = if (missing) 4_000L else 40_000L
+            tracker.snapshot(total(upTotal = 5_000_000), resume)
+            tracker.snapshot(total(upTotal = 5_000_100), resume + 1_000)
+            val split = tracker.snapshot(total(upTotal = 5_000_200), resume + 27_000)
+            assertEquals(200L, split.selfCheckWindowTotalBytes)
+            assertTrue(split.available)
+            assertNull(split.selfCheckWarning)
+        }
+    }
+
+    @Test
     fun ruleModeSelfCheckRequiresMinimumSamples() {
         val tracker = TrafficSplitTracker()
         tracker.markKnownSources(RouteMode.RULE, "p_node")
@@ -413,11 +448,11 @@ class TrafficSplitTrackerTest {
         val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
         tracker.snapshot(total(upTotal = 9000, downTotal = 18000), start)
         // 只有 2 次采样：即使时间窗口已到、窗口总增量超过阈值，也不得凭少量样本误降级。
-        val twoSamples = tracker.snapshot(total(upTotal = 200_000, downTotal = 300_000), start + window)
+        val twoSamples = tracker.snapshot(total(upTotal = 600_000, downTotal = 700_000), start + window)
         assertTrue(twoSamples.available)
         assertFalse(twoSamples.directSilenceDegraded)
 
-        val threeSamples = tracker.snapshot(total(upTotal = 200_000, downTotal = 300_000), start + window)
+        val threeSamples = tracker.snapshot(total(upTotal = 600_000, downTotal = 700_000), start + window)
         assertFalse(threeSamples.available)
         assertTrue(threeSamples.directSilenceDegraded)
     }
@@ -437,8 +472,8 @@ class TrafficSplitTrackerTest {
         var degradedAt = start
         var degraded = tracker.snapshot(total(upTotal = up, downTotal = down), start)
         for (sec in 1..window / 1000) {
-            up += 12_000
-            down += 12_000
+            up += 24_000
+            down += 24_000
             degradedAt = start + sec * 1000
             degraded = tracker.snapshot(total(upTotal = up, downTotal = down), degradedAt)
         }
@@ -451,7 +486,11 @@ class TrafficSplitTrackerTest {
         assertTrue(quiet.directSilenceDegraded)
         assertNull("限频窗口内不得重复刷告警", quiet.selfCheckWarning)
 
-        val nextWarn = tracker.snapshot(total(upTotal = up, downTotal = down), degradedAt + interval)
+        val idle = tracker.snapshot(total(upTotal = up, downTotal = down), degradedAt + interval)
+        assertNull("空闲或断采期间不得重复告警", idle.selfCheckWarning)
+        assertFalse("直连数据未恢复，继续只显示总量", idle.available)
+        tracker.snapshot(total(upTotal = up, downTotal = down + 600_000), degradedAt + interval + 15_000)
+        val nextWarn = tracker.snapshot(total(upTotal = up, downTotal = down + 1_200_000), degradedAt + interval + window)
         assertNotNull("超过限频间隔后应再次告警", nextWarn.selfCheckWarning)
         assertTrue("窗口应随时间滚动续期", nextWarn.selfCheckWindowStartMs > firstWindowStart)
     }
@@ -470,8 +509,8 @@ class TrafficSplitTrackerTest {
         var degradedAt = start
         var degraded = tracker.snapshot(total(upTotal = up, downTotal = down), start)
         for (sec in 1..window / 1000) {
-            up += 12_000
-            down += 12_000
+            up += 24_000
+            down += 24_000
             degradedAt = start + sec * 1000
             degraded = tracker.snapshot(total(upTotal = up, downTotal = down), degradedAt)
         }
@@ -525,9 +564,9 @@ class TrafficSplitTrackerTest {
         assertTrue(firstTraffic.available)
         assertFalse(firstTraffic.directSilenceDegraded)
 
-        // 后续采样持续增长，使 30s 窗口内总增量超过 100KB。
-        val growingUp = 150_000L
-        val growingDown = 180_000L
+        // 后续采样持续增长，使 30s 窗口内总增量超过 1 MiB。
+        val growingUp = 650_000L
+        val growingDown = 680_000L
         val second = tracker.snapshot(
             total(upTotal = growingUp, downTotal = growingDown),
             firstTrafficAt + 1000,
@@ -567,13 +606,13 @@ class TrafficSplitTrackerTest {
         val window = TrafficSplitTracker.RULE_DIRECT_SILENCE_WINDOW_MS
         tracker.snapshot(total(upTotal = 9200, downTotal = 18300), start)
         val beforeWindow = tracker.snapshot(
-            total(upTotal = 200_000, downTotal = 250_000),
+            total(upTotal = 600_000, downTotal = 650_000),
             start + window - 1,
         )
         assertTrue(beforeWindow.available)
         assertFalse(beforeWindow.directSilenceDegraded)
         val degraded = tracker.snapshot(
-            total(upTotal = 200_000, downTotal = 250_000),
+            total(upTotal = 600_000, downTotal = 650_000),
             start + window,
         )
 
@@ -593,8 +632,8 @@ class TrafficSplitTrackerTest {
         var down = 18000L
         tracker.snapshot(total(upTotal = up, downTotal = down), start)
         for (sec in 1..window / 1000 + 60) {
-            up += 12_000
-            down += 12_000
+            up += 24_000
+            down += 24_000
             val split = tracker.snapshot(total(upTotal = up, downTotal = down), start + sec * 1000)
             assertTrue("global 模式仍可按已知零值显示两行", split.available)
             assertFalse(split.directSilenceDegraded)
@@ -621,8 +660,8 @@ class TrafficSplitTrackerTest {
         var down = 14000L
         tracker.snapshot(total(upTotal = up, downTotal = down), start)
         for (sec in 1..window / 1000 + 60) {
-            up += 12_000
-            down += 12_000
+            up += 24_000
+            down += 24_000
             val split = tracker.snapshot(total(upTotal = up, downTotal = down), start + sec * 1000)
             assertTrue("direct 模式仍可按已知零值显示两行", split.available)
             assertFalse(split.directSilenceDegraded)
@@ -650,8 +689,8 @@ class TrafficSplitTrackerTest {
         // direct 只上报 1 字节：窗口内仍不得降级，但旧样本滑出后新的 30s 窗口必须重新自检。
         tracker.onOutbound("direct", 1, 0)
         for (sec in 1..32) {
-            up += 12_000
-            down += 12_000
+            up += 24_000
+            down += 24_000
             val split = tracker.snapshot(total(upTotal = up, downTotal = down), start + sec * 1000)
             if (sec == 31) {
                 assertTrue("direct 采样仍在窗口内时不得降级", split.available)
@@ -677,8 +716,8 @@ class TrafficSplitTrackerTest {
         tracker.snapshot(total(upTotal = up, downTotal = down), start)
         var degraded: TrafficSplit? = null
         for (sec in 1..30) {
-            up += 12_000
-            down += 12_000
+            up += 24_000
+            down += 24_000
             degraded = tracker.snapshot(total(upTotal = up, downTotal = down), start + sec * 1000)
         }
         val degradedSplit = degraded!!
@@ -686,8 +725,8 @@ class TrafficSplitTrackerTest {
         assertTrue(degradedSplit.directSilenceDegraded)
 
         // direct 恢复：当前窗口出现 direct 增量，立即恢复两行。
-        up += 12_000
-        down += 12_000
+        up += 24_000
+        down += 24_000
         tracker.onOutbound("direct", 100, 200)
         val recovered = tracker.snapshot(total(upTotal = up, downTotal = down), start + 31_000)
         assertTrue(recovered.available)
@@ -696,14 +735,14 @@ class TrafficSplitTrackerTest {
 
         // direct 停止上报：其样本在窗口内期间保持两行；滑出窗口后的新 30s 窗口再次降级。
         for (sec in 32..61) {
-            up += 12_000
-            down += 12_000
+            up += 24_000
+            down += 24_000
             val split = tracker.snapshot(total(upTotal = up, downTotal = down), start + sec * 1000)
             assertTrue("direct 样本仍在窗口内时保持两行 (sec=$sec)", split.available)
             assertFalse(split.directSilenceDegraded)
         }
-        up += 12_000
-        down += 12_000
+        up += 24_000
+        down += 24_000
         val reDegraded = tracker.snapshot(total(upTotal = up, downTotal = down), start + 62_000)
         assertFalse("direct 停后新的 30s 滑动窗口仍应降级", reDegraded.available)
         assertTrue(reDegraded.directSilenceDegraded)
@@ -721,7 +760,7 @@ class TrafficSplitTrackerTest {
         var down = 18000L
         tracker.snapshot(total(upTotal = up, downTotal = down), start)
         var last = tracker.snapshot(total(upTotal = up, downTotal = down), start)
-        // 每秒仅增长 1KB：30s 窗口总增量约 30KB，始终低于 100KB 阈值。
+        // 每秒仅增长 1KB：30s 窗口总增量约 30KB，始终低于 1 MiB 阈值。
         for (sec in 1..60) {
             up += 1_000
             last = tracker.snapshot(total(upTotal = up, downTotal = down), start + sec * 1000)
@@ -818,7 +857,7 @@ class TrafficSplitTrackerTest {
             while (step < 80 && degradedAtMs < 0L) {
                 step++
                 val t = start + step * periodMs
-                // 每秒 24KB 增长：30s 窗口内总增量远超 100KiB 阈值。
+                // 每方向每秒 24KB 增长：30s 窗口内总增量远超 1 MiB 阈值。
                 val grow = 24_000L * periodMs / 1000L
                 up += grow
                 down += grow
