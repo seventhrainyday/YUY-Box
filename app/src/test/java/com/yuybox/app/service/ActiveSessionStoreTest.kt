@@ -116,7 +116,10 @@ class ActiveSessionStoreTest {
         assertTrue(cold.password != first.password)
         val changed = checkNotNull(sessionProbe(settings.copy(localSocksPort = first.port), first) { port++ })
         assertTrue(changed.password != first.password && changed.port != first.port)
-        assertEquals(null, sessionProbe(settings.copy(localMixedEnabled = false), first))
+        val privateOnly = settings.copy(localMixedEnabled = false)
+        assertTrue(first === sessionProbe(privateOnly, first) { error("unexpected new port") })
+        val privateCold = checkNotNull(sessionProbe(privateOnly, null) { port++ })
+        assertTrue(privateCold.password != first.password && privateCold.port != privateOnly.localSocksPort)
         for (mode in listOf(RouteMode.DIRECT, RouteMode.GLOBAL)) {
             assertEquals(null, sessionProbe(settings.copy(routeMode = mode), first))
         }

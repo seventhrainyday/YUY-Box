@@ -152,7 +152,18 @@ object ServiceState {
     val routeMode = MutableStateFlow(RouteMode.RULE)
     // Publish the resolver snapshot, listener and UID bindings as one unit. Disk may already
     // hold a pending reload and cannot establish which configuration the engine is running.
-    internal class RoutingSession(val network: SessionNetwork?, val proxy: GeoDataProxyRoute, val appUids: Map<String, Int>)
+    internal class RoutingSession(settings: AppSettings, meta: ActiveMeta) {
+        val engine = meta.engine
+        val network = meta.network
+        val appUids = meta.appRouteUids
+        val finalTag = meta.finalTag
+        // Only the mixed listener may be used for downloads or URL tests. Diagnostics have
+        // their own authenticated endpoint, including in a VPN with no local proxy enabled.
+        val proxy = GeoDataUpdatePolicy.proxy(settings)
+        val routeProbe = meta.routeProbe?.takeIf {
+            network != null && settings.routeMode == RouteMode.RULE && it.port != settings.localSocksPort
+        }
+    }
     @Volatile internal var committedRouting: RoutingSession? = null
     internal val urlSession = MutableStateFlow<UrlTestSession?>(null)
 
@@ -162,11 +173,11 @@ object ServiceState {
 
     @Synchronized
     internal fun commitRouting(settings: AppSettings, meta: ActiveMeta) {
-        val proxy = GeoDataUpdatePolicy.proxy(settings, meta.routeProbe, meta.finalTag)
-        committedRouting = RoutingSession(meta.network, proxy, meta.appRouteUids)
+        val session = RoutingSession(settings, meta)
+        committedRouting = session
         val next = EngineCommands.engine?.takeIf { it.id == meta.engine }?.let {
             UrlTestSession(meta.engine, it.generation, meta.profileTags,
-                (proxy as? GeoDataProxyRoute.Ready)?.finalTag, meta.network?.latencyTargets.orEmpty())
+                meta.finalTag.takeIf { session.proxy is GeoDataProxyRoute.Ready }, meta.network?.latencyTargets.orEmpty())
         }
         val previous = urlSession.value
         if (previous != null && previous == next?.copy(startedSeconds = previous.startedSeconds)) return

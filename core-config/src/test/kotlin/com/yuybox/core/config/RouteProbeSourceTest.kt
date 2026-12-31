@@ -58,12 +58,13 @@ class RouteProbeSourceTest {
             val result = EngineConfigs.generate(request, engine) as EngineConfigResult.Success
             val baseline = EngineConfigs.generate(request.copy(platform = base.platform), engine) as EngineConfigResult.Success
             assertFalse(RouteProbeListener.TAG in baseline.content)
-            if (mode != RouteMode.RULE || shared == null) {
+            if (mode != RouteMode.RULE) {
                 assertEquals(baseline.content, result.content)
                 continue
             }
             val text = result.content
-            assertEquals(shared, EngineFixtures.FAKE_PASSWORD in text)
+            val mixed = shared != null
+            assertEquals(shared == true, EngineFixtures.FAKE_PASSWORD in text)
             assertTrue(probe.password in text)
             assertFalse(probe.password in ConfigRedactor.redactJson(text))
             if (engine == KernelEngine.MIHOMO) {
@@ -73,8 +74,12 @@ class RouteProbeSourceTest {
                 val rules = text.substringAfter("\nrules:\n").lineSequence().takeWhile { it.startsWith("  - ") }
                     .map { it.removePrefix("  - ").removeSurrounding("\"") }.toList()
                 // Only IP safety rejects may precede the private listener and mixed-port guards.
-                assertEquals(listOf(guard, force), rules.dropWhile { it.endsWith(",REJECT,no-resolve") }.take(2))
-                assertTrue(rules.indexOf(force) < rules.indexOf("DOMAIN,unit.example,REJECT"))
+                val guards = if (mixed) listOf(guard, force) else listOf(guard)
+                assertEquals(guards, rules.dropWhile { it.endsWith(",REJECT,no-resolve") }.take(guards.size))
+                assertTrue(rules.indexOf(guards.last()) < rules.indexOf("DOMAIN,unit.example,REJECT"))
+                assertEquals(mixed, "mixed-port:" in text)
+                assertEquals(mixed, force in rules)
+                assertFalse("IN-TYPE,HTTP/HTTPS/SOCKS," + result.finalTag in rules)
                 assertTrue("IN-TYPE,HTTP/HTTPS/SOCKS,DIRECT" in text)
                 assertTrue("""
                     listeners:
@@ -90,6 +95,7 @@ class RouteProbeSourceTest {
             }
             val json = Json.parseToJsonElement(text).jsonObject
             val inbounds = json.getValue("inbounds").jsonArray
+            assertEquals(mixed, inbounds.any { it.jsonObject.text("tag") == "mixed-in" })
             assertEquals(Json.parseToJsonElement(baseline.content).jsonObject["inbounds"], inbounds.dropLast(1))
             val listener = inbounds.last().jsonObject
             assertEquals("route-probe", listener.text("tag"))
@@ -103,13 +109,16 @@ class RouteProbeSourceTest {
             assertEquals(probe.password, user.text(if (sing) "password" else "pass"))
             val inbound = if (sing) "inbound" else "inboundTag"
             val routes = json.getValue(if (sing) "route" else "routing").jsonObject.getValue("rules").jsonArray.map { it.jsonObject }
-            val force = routes.single { it[inbound] == Json.parseToJsonElement("""["mixed-in"]""") }
-            assertEquals(result.finalTag, force.text(if (sing) "outbound" else "outboundTag"))
-            assertEquals(if (sing) setOf("inbound", "action", "outbound") else setOf("type", "inboundTag", "outboundTag"), force.keys)
+            val guards = routes.takeWhile { "unit.example" !in it.toString() }
+            val forced = routes.filter { it[inbound] == Json.parseToJsonElement("""["mixed-in"]""") }
+            if (mixed) {
+                val force = forced.single()
+                assertTrue(force in guards)
+                assertEquals(result.finalTag, force.text(if (sing) "outbound" else "outboundTag"))
+                assertEquals(if (sing) setOf("inbound", "action", "outbound") else setOf("type", "inboundTag", "outboundTag"), force.keys)
+            } else assertTrue(forced.isEmpty())
             val userRule = routes.single { it[inbound] == Json.parseToJsonElement("""["mixed-in","route-probe"]""") }
             assertEquals("direct", userRule.text(if (sing) "outbound" else "outboundTag"))
-            val guards = routes.takeWhile { "unit.example" !in it.toString() }
-            assertTrue(force in guards)
             if (sing) {
                 assertEquals(Json.parseToJsonElement(
                     """{"inbound":"route-probe","network":"tcp","port":443,"action":"sniff","sniffer":"tls","timeout":"2s"}""",

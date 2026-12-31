@@ -14,7 +14,7 @@ internal fun sessionProbe(
     current: RouteProbeListener?,
     freePort: () -> Int = { ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort } },
 ): RouteProbeListener? {
-    if (!settings.localMixedEnabled || settings.routeMode != RouteMode.RULE) return null
+    if (settings.routeMode != RouteMode.RULE) return null
     if (current != null && current.port != settings.localSocksPort) return current
     val port = generateSequence(freePort).take(4).first { it != settings.localSocksPort }
     val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }

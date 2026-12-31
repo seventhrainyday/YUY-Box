@@ -206,7 +206,6 @@ fun RoutingScreen(
     viewModel: MainViewModel,
     modifier: Modifier = Modifier,
     onOpenGeo: () -> Unit,
-    onOpenInbound: () -> Unit,
 ) {
     var templateDialog by remember { mutableStateOf<Boolean?>(null) }
     var testing by remember { mutableStateOf(false) }
@@ -270,7 +269,6 @@ fun RoutingScreen(
                 testing = false
                 when (fix) {
                     RouteFix.GEO, RouteFix.SRS -> onOpenGeo()
-                    RouteFix.INBOUND -> onOpenInbound()
                     RouteFix.NODES -> viewModel.selectScreen(AppScreen.PROFILES)
                     RouteFix.CONNECT -> viewModel.selectScreen(AppScreen.DASHBOARD)
                     RouteFix.LOGS -> viewModel.selectScreen(AppScreen.LOGS)

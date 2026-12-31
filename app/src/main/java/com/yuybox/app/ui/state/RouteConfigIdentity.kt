@@ -3,7 +3,6 @@ package com.yuybox.app.ui.state
 import com.yuybox.app.engine.TunFingerprint
 import com.yuybox.app.service.ServiceState
 import com.yuybox.app.service.SessionNetwork
-import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.app.util.ConfigFingerprint
 import com.yuybox.core.config.ConfigRequest
 import com.yuybox.core.config.EngineConfigResult
@@ -16,7 +15,7 @@ internal fun ConfigRequest.forDiagnostics(
     session: ServiceState.RoutingSession?, readNetwork: () -> SessionNetwork,
 ): ConfigRequest {
     val network = session?.network ?: readNetwork()
-    return network.bind(this, (session?.proxy as? GeoDataProxyRoute.Ready)?.routeProbe)
+    return network.bind(this, session?.routeProbe)
 }
 
 internal enum class FingerprintBlock { NO_NETWORK_SNAPSHOT, DATA_CHANGED, DATA_INVALID, APP_BINDING, UNREADABLE_RULE, GENERATION_FAILED }

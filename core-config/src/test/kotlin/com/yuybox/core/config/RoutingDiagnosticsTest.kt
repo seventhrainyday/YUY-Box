@@ -338,8 +338,14 @@ class RoutingDiagnosticsTest {
         val proxyOnly = RoutingDiagnostics(base.copy(rules = listOf(mixed), settings = base.settings.copy(serviceMode = ServiceMode.PROXY_ONLY)), noGeo)
         proxyOnly.simulate("example.org").expect(selected)
         proxyOnly.simulateProbe("example.org").expect(OutboundRefs.BLOCK, 1)
-        RoutingDiagnostics(base.copy(settings = base.settings.copy(localMixedEnabled = false)), noGeo)
-            .simulateProbe("example.org").expect(null)
+        val privateOnly = base.copy(settings = base.settings.copy(localMixedEnabled = false),
+            platform = base.platform.copy(routeProbe = RouteProbeListener(2081, "a".repeat(64))),
+            rules = listOf(app, tun, mixed))
+        RoutingDiagnostics(privateOnly, noGeo).simulateProbe("example.org").expect(OutboundRefs.BLOCK, 3)
+        for (mode in listOf(RouteMode.DIRECT, RouteMode.GLOBAL)) {
+            RoutingDiagnostics(privateOnly.copy(settings = privateOnly.settings.copy(routeMode = mode)), noGeo)
+                .simulateProbe("example.org").expect(null)
+        }
     }
 
     @Test fun xrayUnreachableRulesReferToEditorRowsWithoutBlockingOtherMatches() {

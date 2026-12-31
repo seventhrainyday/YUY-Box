@@ -17,7 +17,7 @@ import java.time.temporal.ChronoUnit
 
 internal enum class RouteFix(val label: String) {
     GEO("更新 Geo"), SRS("更新规则集"), RULES("调整规则"), NODES("查看节点"),
-    INBOUND("入站设置"), CONNECT("查看连接"), LOGS("查看日志"), APP("重新选择应用"),
+    CONNECT("查看连接"), LOGS("查看日志"), APP("重新选择应用"),
 }
 
 internal enum class CheckKind(val title: String) {

@@ -925,17 +925,16 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         }
         // IPv6 DISABLED 真阻断：TUN 捕获到 IPv6（::/0）直接 REJECT，不只靠 ipv6:false + AAAA 空应答。
         if (settings.ipv6Mode == Ipv6Mode.DISABLED) ruleLines += "IP-CIDR6,::/0,REJECT,no-resolve"
+        // HTTPS identifies CONNECT. The private listener checks the TLS ClientHello before dispatch.
+        val diagnostic = "IN-NAME,${RouteProbeListener.TAG}"
+        if (probe != null) {
+            val connect = "AND,((IN-TYPE,HTTPS),(NETWORK,tcp),(DST-PORT,443))"
+            ruleLines += "AND,(($diagnostic),(NOT,(($connect)))),REJECT"
+        }
         // An explicit local proxy client must not fall through to user DIRECT/bypass rules.
         if (settings.localMixedEnabled && !isDirect && finalTag.isNotBlank()) {
-            if (probe == null) {
-                ruleLines += "IN-TYPE,HTTP/HTTPS/SOCKS,$finalTag"
-            } else {
-                // HTTPS identifies CONNECT. The private listener checks the TLS ClientHello before dispatch.
-                val diagnostic = "IN-NAME,${RouteProbeListener.TAG}"
-                val connect = "AND,((IN-TYPE,HTTPS),(NETWORK,tcp),(DST-PORT,443))"
-                ruleLines += "AND,(($diagnostic),(NOT,(($connect)))),REJECT"
-                ruleLines += "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,(($diagnostic)))),$finalTag"
-            }
+            ruleLines += if (probe == null) "IN-TYPE,HTTP/HTTPS/SOCKS,$finalTag"
+                else "AND,((IN-TYPE,HTTP/HTTPS/SOCKS),(NOT,(($diagnostic)))),$finalTag"
         }
         // TUN LAN traffic keeps its independent local DNS/direct path.
         for (suffix in DnsServerRules.LAN_DOMAIN_SUFFIXES) ruleLines += "DOMAIN-SUFFIX,$suffix,${if (lanServers.isEmpty()) "REJECT" else "DIRECT"}"

@@ -54,7 +54,6 @@ internal class RouteProbeResult(
     val level: RouteProbeLevel,
     val reason: String,
     val exitIp: String? = null,
-    val needsInbound: Boolean = false,
 )
 
 internal object RouteProbePolicy {

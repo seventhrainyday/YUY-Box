@@ -24,7 +24,6 @@ import com.yuybox.core.config.EngineConfigs
 import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.config.LogRedactor
 import com.yuybox.core.config.RouteProbeListener
-import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.core.config.resolvedIpv6
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
@@ -269,8 +268,7 @@ object ConnectionManager {
         )
         val host = AppRouteHost.read(app, rules, effectiveSettings, excludeSelf = engine != KernelEngine.SING_BOX)
         val probe = try {
-            val active = (ServiceState.geoProxyRoute() as? GeoDataProxyRoute.Ready)
-                ?.takeIf { ServiceState.engine.value == engine }
+            val active = ServiceState.activeRouting()?.takeIf { it.engine == engine && ServiceState.engine.value == engine }
             sessionProbe(settings, active?.routeProbe)
         } catch (_: Exception) {
             return@withContext BuildOutcome.Failure(listOf(ConfigMessage(

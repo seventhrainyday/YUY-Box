@@ -50,7 +50,11 @@ class NativeParserSamplesTest {
             for (fakeIp in listOf(false, true)) for (privateDns in listOf(false, true)) {
                 val base = EngineFixtures.request(listOf(node), settings = EngineFixtures.baseSettings(mode))
                 val request = base.copy(
-                    settings = base.settings.copy(dns = base.settings.dns.copy(fakeIp = fakeIp)),
+                    settings = base.settings.copy(
+                        dns = base.settings.dns.copy(fakeIp = fakeIp),
+                        // Exercise an authenticated probe alone and alongside the public mixed listener.
+                        localMixedEnabled = mode != RouteMode.RULE || !privateDns || fakeIp,
+                    ),
                     platform = base.platform.copy(
                         lanDnsServers = if (privateDns) listOf("192.168.1.53") else emptyList(),
                         routeProbe = if (mode == RouteMode.RULE && privateDns) RouteProbeListener(2081, "a".repeat(64)) else null,

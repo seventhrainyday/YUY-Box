@@ -213,7 +213,6 @@ internal suspend fun MainViewModel.testRoutes(
     for (result in results) {
         val expected = predicted.getValue(result.sample.host)
         val fix = when {
-            result.needsInbound -> RouteFix.INBOUND
             result.level == RouteProbeLevel.WARNING -> RouteFix.CONNECT
             expected.outbound == null -> RouteFix.RULES
             else -> RouteFix.LOGS

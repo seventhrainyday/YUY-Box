@@ -56,7 +56,8 @@ data class ConfigPlatform(
 
 internal fun ConfigRequest.routeProbeListener(report: (ConfigMessage) -> Unit): RouteProbeListener? {
     val probe = platform.routeProbe ?: return null
-    if (!settings.localMixedEnabled || settings.routeMode != RouteMode.RULE) return null
+    if (settings.routeMode != RouteMode.RULE) return null
+    // Keep the user-facing port free even when its switch is off.
     if (probe.port == settings.localSocksPort) {
         report(ConfigMessage("INVALID_PORT_SETTING", "platform.routeProbe.port", "分流拨测与本地代理的端口冲突，请重新连接"))
         return null

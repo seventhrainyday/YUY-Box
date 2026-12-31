@@ -9,6 +9,7 @@ import com.yuybox.app.service.ServiceState
 import com.yuybox.app.service.SessionNetwork
 import com.yuybox.app.service.sessionProbe
 import com.yuybox.app.service.testActiveStore
+import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.app.test.RouteProbeExpected
 import com.yuybox.app.test.RouteProbeSample
 import com.yuybox.app.test.RouteProbes
@@ -38,13 +39,13 @@ import org.junit.Test
 class RouteReconnectTest {
     private val engine = KernelEngine.XRAY
     private val settings = AppSettings(defaultEngine = engine, selectedProfileId = "selected", ipv6Mode = Ipv6Mode.AUTO,
-        localMixedEnabled = true, routeMode = RouteMode.RULE)
+        localMixedEnabled = false, routeMode = RouteMode.RULE)
     private val nodes = listOf("selected", "telegram").map { ProxyProfile(it, Protocols.SOCKS, it, "$it.example.org", 443) }
     private val target = OutboundRefs.profile("telegram")
     private val plan = planRoutingRules(emptyList(), RoutingTemplate.FEW, overrides = mapOf(RoutingCategory.TELEGRAM to target))
     private val editor = ConfigRequest(nodes, emptyList(), plan.after, settings.selectedProfileId, settings)
 
-    @Test fun templateSurvivesTwoReconnectionsAndActuallyIssuesAuthenticatedConnect() = runBlocking {
+    @Test fun templateSurvivesTwoReconnectionsAndIssuesAuthenticatedConnectWithLocalProxyOff() = runBlocking {
         val wifi = LanDnsNetworkPolicy.Candidate(true, false, true, false, true, listOf(InetAddress.getByName("192.168.42.1")))
         val cell = LanDnsNetworkPolicy.Candidate(false, false, true, true, false, listOf(InetAddress.getByName("10.0.0.53")))
         val vpn = wifi.copy(vpn = true, validated = true)
@@ -82,7 +83,9 @@ class RouteReconnectTest {
                     ServiceState.appliedConfigHash.value = applied
                     ServiceState.appliedGeneration.value = generation
                     ServiceState.status.value = ConnectionStatus.STARTED
+                    assertTrue(ServiceState.geoProxyRoute() is GeoDataProxyRoute.Unavailable)
                     val check = editor.forDiagnostics(ServiceState.activeRouting()) { error("must not resample the VPN") }
+                    assertSame(loaded.meta.routeProbe, check.platform.routeProbe)
                     assertEquals(Ipv6Mode.ENABLED, check.settings.ipv6Mode)
                     assertEquals(after.lanDnsServers, editor.forDiagnostics(null) { after }.platform.lanDnsServers)
                     fun hash(input: ConfigRequest) = RouteConfigIdentity.generate(input, engine, "geo").hash

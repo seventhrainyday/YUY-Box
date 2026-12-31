@@ -1,9 +1,11 @@
 package com.yuybox.app.test
 
+import com.yuybox.app.service.ActiveMeta
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.ConnectionView
 import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.ServiceState
+import com.yuybox.app.service.SessionNetwork
 import com.yuybox.app.sub.LocalProxyEndpoint
 import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.core.config.RouteProbeListener
@@ -92,6 +94,12 @@ class RouteProbeTest {
         assertTrue(observed(view.copy(outbound = "p_other")).isEmpty())
     }
 
+    private fun session(probe: RouteProbeListener?, mixed: Boolean = false) = ServiceState.RoutingSession(
+        AppSettings(localMixedEnabled = mixed, localSocksPort = 12345),
+        ActiveMeta(engine = KernelEngine.MIHOMO, finalTag = "p_default", routeProbe = probe,
+            network = SessionNetwork(false, emptyList())),
+    )
+
     private fun withRunningEngine(block: suspend (KernelEngine) -> Unit) = runBlocking {
         val oldStatus = ServiceState.status.value
         val oldMode = ServiceState.routeMode.value
@@ -102,7 +110,7 @@ class RouteProbeTest {
             ServiceState.status.value = ConnectionStatus.STARTED
             ServiceState.routeMode.value = RouteMode.RULE
             ServiceState.engine.value = KernelEngine.MIHOMO
-            ServiceState.committedRouting = ServiceState.RoutingSession(null, GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), RouteProbeListener(20001, "a".repeat(64))), emptyMap())
+            ServiceState.committedRouting = session(RouteProbeListener(20001, "a".repeat(64)))
             ServiceState.appliedConfigHash.value = "live"
             block(KernelEngine.MIHOMO)
         } finally {
@@ -134,10 +142,16 @@ class RouteProbeTest {
         }.single()
         assertEquals(RouteProbeLevel.WARNING, changed.level)
         assertTrue("作废" in changed.reason)
-        ServiceState.committedRouting = ServiceState.RoutingSession(null, GeoDataProxyRoute.Unavailable("disabled"), emptyMap())
-        val unavailable = RouteProbes.run(engine, listOf(RouteProbeSample.EXIT), "live") { error("unavailable") }.single()
-        assertTrue(unavailable.needsInbound)
-        assertEquals(RouteProbeLevel.WARNING, unavailable.level)
+    }
+
+    @Test fun legacyOrConflictingListenerNeverFallsBackToThePublicProxy() = withRunningEngine { engine ->
+        for (probe in listOf(null, RouteProbeListener(12345, "b".repeat(64)))) {
+            ServiceState.committedRouting = session(probe, mixed = true)
+            assertTrue(ServiceState.geoProxyRoute() is GeoDataProxyRoute.Ready)
+            val result = RouteProbes.run(engine, listOf(RouteProbeSample.EXIT), "live") { error("unavailable") }.single()
+            assertTrue("未发送" in result.reason && "重新连接" in result.reason && "入站" !in result.reason)
+            assertEquals(RouteProbeLevel.WARNING, result.level)
+        }
     }
 
     @Test fun currentSessionNeedsAFreshSocketVerdictAndWritesOnlySafeAttribution() = withRunningEngine { engine ->
@@ -145,7 +159,8 @@ class RouteProbeTest {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
             listener.soTimeout = 5_000
             val probe = RouteProbeListener(listener.localPort, "a".repeat(64))
-            ServiceState.committedRouting = ServiceState.RoutingSession(null, GeoDataProxyRoute.Ready(LocalProxyEndpoint(port = 12345), probe), emptyMap())
+            ServiceState.committedRouting = session(probe)
+            assertTrue(ServiceState.geoProxyRoute() is GeoDataProxyRoute.Unavailable)
             val addresses = mutableSetOf<String>()
             repeat(2) {
                 val accepted = FutureTask {

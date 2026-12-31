@@ -706,7 +706,6 @@ internal fun MainScaffold(
                         AppScreen.ROUTING -> RoutingScreen(
                             ui, viewModel, Modifier.fillMaxSize(),
                             onOpenGeo = { openSettings(SettingsEntry.GEO) },
-                            onOpenInbound = { openSettings(SettingsEntry.TUN) },
                         )
                         AppScreen.DNS -> DnsScreen(ui, viewModel, Modifier.fillMaxSize())
                         AppScreen.SUBSCRIPTIONS -> SubscriptionsScreen(ui, viewModel, Modifier.fillMaxSize())

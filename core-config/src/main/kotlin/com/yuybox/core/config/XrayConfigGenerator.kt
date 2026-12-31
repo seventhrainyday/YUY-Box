@@ -1104,15 +1104,15 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 putJsonArray("inboundTag") { add(JsonPrimitive("mixed-in")) }
             }, outboundTag = if (finalIsBalancer) null else finalTag,
                 balancerTag = if (finalIsBalancer) finalTag else null)
-            if (probe != null) {
-                // Xray field conditions are conjunctive. The HTTP inbound also checks the
-                // CONNECT payload natively since protocol matchers cannot reject unknowns.
-                for ((key, value) in listOf("network" to "udp", "port" to "1-442,444-65535", "protocol" to "http")) {
-                    routeRules += ruleObj({
-                        putJsonArray("inboundTag") { add(JsonPrimitive(RouteProbeListener.TAG)) }
-                        put(key, value)
-                    }, outboundTag = "block", balancerTag = null)
-                }
+        }
+        if (probe != null) {
+            // Xray field conditions are conjunctive. The HTTP inbound also checks the
+            // CONNECT payload natively since protocol matchers cannot reject unknowns.
+            for ((key, value) in listOf("network" to "udp", "port" to "1-442,444-65535", "protocol" to "http")) {
+                routeRules += ruleObj({
+                    putJsonArray("inboundTag") { add(JsonPrimitive(RouteProbeListener.TAG)) }
+                    put(key, value)
+                }, outboundTag = "block", balancerTag = null)
             }
         }
         // hijack-dns 收窄范围：发往局域网路由器/私有 IP 的 53 查询不劫持，直接直连（在 port 53 劫持之前）。
@@ -1634,16 +1634,16 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 }
             }
         }
+        val proxySniffing = if (sniffingEnabled) buildJsonObject {
+            put("enabled", true)
+            put("destOverride", destOverride)
+            put("metadataOnly", false)
+            put("routeOnly", false)
+        } else null
         if (settings.localMixedEnabled) {
             if (settings.lanShareEnabled && (settings.lanUsername.isBlank() || settings.lanPassword.isBlank())) {
                 err("LAN_NO_AUTH", "settings.lanShareEnabled", "局域网共享需要设置用户名和密码", "填写局域网用户名/密码，或关闭局域网共享")
             }
-            val proxySniffing = if (sniffingEnabled) buildJsonObject {
-                put("enabled", true)
-                put("destOverride", destOverride)
-                put("metadataOnly", false)
-                put("routeOnly", false)
-            } else null
             inbounds += buildJsonObject {
                 put("tag", "mixed-in")
                 put("protocol", "mixed")
@@ -1665,21 +1665,21 @@ object XrayConfigGenerator : EngineConfigGenerator {
                 }
                 if (proxySniffing != null) put("sniffing", proxySniffing)
             }
-            if (probe != null) inbounds += buildJsonObject {
-                put("tag", RouteProbeListener.TAG)
-                put("protocol", "http")
-                put("listen", "127.0.0.1")
-                put("port", probe.port)
-                putJsonObject("settings") {
-                    putJsonArray("accounts") {
-                        add(buildJsonObject {
-                            put("user", probe.username)
-                            put("pass", probe.password)
-                        })
-                    }
+        }
+        if (probe != null) inbounds += buildJsonObject {
+            put("tag", RouteProbeListener.TAG)
+            put("protocol", "http")
+            put("listen", "127.0.0.1")
+            put("port", probe.port)
+            putJsonObject("settings") {
+                putJsonArray("accounts") {
+                    add(buildJsonObject {
+                        put("user", probe.username)
+                        put("pass", probe.password)
+                    })
                 }
-                if (proxySniffing != null) put("sniffing", proxySniffing)
             }
+            if (proxySniffing != null) put("sniffing", proxySniffing)
         }
 
         // ------------------------------------------------------------ 组装

@@ -96,7 +96,7 @@ class SessionRollbackTest {
     }
 
     @Test fun rollbackRestoresNetworkProbeAndAppBindingsTogether() {
-        val settings = AppSettings(localMixedEnabled = true)
+        val settings = AppSettings(localMixedEnabled = false)
         val probe = checkNotNull(sessionProbe(settings, null) { 20001 })
         val meta = oldMeta.copy(network = SessionNetwork(true, listOf("192.168.42.1")),
             routeProbe = probe, appRouteUids = mapOf("test.package" to 10001))
@@ -107,7 +107,9 @@ class SessionRollbackTest {
         val restored = checkNotNull(ServiceState.committedRouting)
         assertEquals(meta.network, restored.network)
         assertEquals(meta.appRouteUids, restored.appUids)
-        assertTrue((restored.proxy as com.yuybox.app.system.GeoDataProxyRoute.Ready).routeProbe === probe)
+        assertTrue(restored.proxy is com.yuybox.app.system.GeoDataProxyRoute.Unavailable)
+        assertTrue(restored.routeProbe === probe)
+        assertEquals(meta.finalTag, restored.finalTag)
         assertEquals("old", ServiceState.appliedConfigHash.value)
         assertEquals(3L, ServiceState.appliedGeneration.value)
         ServiceState.resetSessionMetadata()

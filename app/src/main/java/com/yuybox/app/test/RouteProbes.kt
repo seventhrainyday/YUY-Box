@@ -4,7 +4,6 @@ import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.ServiceState
 import com.yuybox.app.sub.LocalProxyEndpoint
 import com.yuybox.app.sub.SubscriptionHttpClients
-import com.yuybox.app.system.GeoDataProxyRoute
 import com.yuybox.core.config.RouteProbeSource
 import com.yuybox.core.config.RoutingPlan
 import com.yuybox.core.model.KernelEngine
@@ -48,31 +47,31 @@ internal object RouteProbes {
         expectedConfigHash: String?,
         expected: (String) -> RouteProbeExpected?,
     ): List<RouteProbeResult> = withContext(Dispatchers.IO) {
-        val route = ServiceState.geoProxyRoute()
+        val session = ServiceState.activeRouting()
         val generation = ServiceState.appliedGeneration.value
         val groups = ServiceState.groups.value
         val targets = samples.distinct()
-        val issue = unavailable(engine, route, expectedConfigHash)
+        val issue = unavailable(engine, session, expectedConfigHash)
         if (issue != null) {
             return@withContext targets.map { sample ->
-                RouteProbeResult(sample, RouteProbeLevel.WARNING, issue, needsInbound = route is GeoDataProxyRoute.Unavailable)
+                RouteProbeResult(sample, RouteProbeLevel.WARNING, issue)
             }.also { log(engine, it.take(1)) }
         }
-        route as GeoDataProxyRoute.Ready
-        fun current() = ServiceState.geoProxyRoute() === route && ServiceState.appliedGeneration.value == generation &&
+        checkNotNull(session)
+        fun current() = ServiceState.activeRouting() === session && ServiceState.appliedGeneration.value == generation &&
             ServiceState.engine.value == engine && ServiceState.routeMode.value == RouteMode.RULE &&
             ServiceState.appliedConfigHash.value == expectedConfigHash && ServiceState.groups.value == groups
         // The simulator and its Geo readers may have per-batch caches. Call it serially, before I/O.
         val predictions = targets.associateWith { expected(it.host) }
         val address = RouteProbeSource.newAddress()
-        val listener = checkNotNull(route.routeProbe)
+        val listener = checkNotNull(session.routeProbe)
         val endpoint = LocalProxyEndpoint(port = listener.port, username = listener.username, password = listener.password)
         val results = targets.map { sample ->
             async {
                 slots.withPermit {
                     if (!current()) return@withPermit changed(sample)
                     val prediction = predictions[sample]
-                    val liveTag = resolveTag(engine, route, prediction)
+                    val liveTag = resolveTag(engine, session, prediction)
                     probe(engine, endpoint, address, sample, prediction, liveTag, ::current)
                 }
             }
@@ -82,12 +81,11 @@ internal object RouteProbes {
         checked
     }
 
-    private fun unavailable(engine: KernelEngine, route: GeoDataProxyRoute, expectedConfigHash: String?): String? = when {
-        route is GeoDataProxyRoute.Disconnected -> "请先连接 YUY-Box，未发送拨测请求"
-        ServiceState.engine.value != engine -> "当前内核与检查配置不同，请重连"
+    private fun unavailable(engine: KernelEngine, session: ServiceState.RoutingSession?, expectedConfigHash: String?): String? = when {
+        session == null -> "请先连接 YUY-Box，未发送拨测请求"
+        session.engine != engine || ServiceState.engine.value != engine -> "当前内核与检查配置不同，请重连"
         ServiceState.routeMode.value != RouteMode.RULE -> "请切换到规则模式并重连后拨测"
-        route !is GeoDataProxyRoute.Ready -> "请在设置中开启本地 SOCKS/HTTP 入站并重连后拨测"
-        route.routeProbe == null || route.routeProbe.port == route.endpoint.port -> "当前连接没有分流拨测通道，请重新连接"
+        session.routeProbe == null -> "当前连接缺少独立拨测通道，未发送拨测请求，请断开后重新连接"
         expectedConfigHash.isNullOrBlank() -> "无法生成自检配置指纹，未发送拨测请求，请查看自检结果和日志"
         ServiceState.appliedConfigHash.value.isBlank() -> "连接尚未确认生效，未发送拨测请求，请稍后重试"
         ServiceState.appliedConfigHash.value != expectedConfigHash ->
@@ -98,12 +96,12 @@ internal object RouteProbes {
     private fun changed(sample: RouteProbeSample) =
         RouteProbeResult(sample, RouteProbeLevel.WARNING, "拨测期间连接发生变化，本次结果已作废")
 
-    private fun resolveTag(engine: KernelEngine, route: GeoDataProxyRoute.Ready, expected: RouteProbeExpected?): String? {
+    private fun resolveTag(engine: KernelEngine, session: ServiceState.RoutingSession, expected: RouteProbeExpected?): String? {
         val ref = expected?.outbound ?: return null
         return when {
             ref == OutboundRefs.DIRECT -> if (engine == KernelEngine.MIHOMO) "DIRECT" else "direct"
             ref == OutboundRefs.BLOCK -> if (engine == KernelEngine.MIHOMO) "REJECT" else "block"
-            ref == OutboundRefs.PROXY -> route.finalTag
+            ref == OutboundRefs.PROXY -> session.finalTag
             OutboundRefs.isProfile(ref) -> ServiceState.profileTags.value[OutboundRefs.profileId(ref)]
             OutboundRefs.isGroup(ref) -> ServiceState.groupTags.value[OutboundRefs.groupId(ref)]
             else -> null
@@ -164,7 +162,7 @@ internal object RouteProbes {
             val (http, ip) = response.await()
             if (http == null && !socket.connected) {
                 return@coroutineScope RouteProbeResult(sample, RouteProbeLevel.WARNING,
-                    "本地拨测通道无法建立，未验证目标，请检查入站并重连", needsInbound = true)
+                    "独立拨测通道无法建立，未验证目标，请断开后重新连接")
             }
             RouteProbePolicy.evaluate(sample, prediction, liveTag, actual, http, ip)
         } finally {

@@ -223,8 +223,8 @@ internal fun RoutingDiagnosticsScreen(
                     item {
                         YuyCard {
                             Text(tr("自动检测", "Self-check"), style = MaterialTheme.typography.titleMedium)
-                            Text(tr("检查 Geo、重复与遮蔽规则、应用和节点。连接后会访问内置样本站点与出口 IP 服务，探测节点并记录拨测日志。不会访问上方输入的目标或修改规则。",
-                                "Review geo data, conflicts, apps and nodes. When connected, check built-in sites, exit IP and nodes, and log results. Pasted targets stay local. No rules are changed."),
+                            Text(tr("检查 Geo、重复与遮蔽规则、应用和节点。规则模式连接后，自检通过独立认证通道访问内置样本站点与出口 IP 服务，无需开启本地 SOCKS/HTTP。会探测节点并记录结果，不访问上方输入的目标或修改规则。",
+                                "Check geo data, conflicts, apps and nodes. In rule mode, a separate authenticated connection tests built-in sites and exit IP even with local SOCKS/HTTP off. Self-check probes nodes and logs results. It never visits pasted targets or changes rules."),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                             Spacer(Modifier.height(10.dp))
                             OutlinedButton(onClick = { request = RouteTestRequest(RouteTestMode.SELF_CHECK) }, modifier = Modifier.fillMaxWidth().testTag("route-test-auto")) {

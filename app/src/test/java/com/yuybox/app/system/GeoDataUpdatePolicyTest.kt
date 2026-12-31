@@ -1,6 +1,10 @@
 package com.yuybox.app.system
 
+import com.yuybox.app.service.ActiveMeta
+import com.yuybox.app.service.ServiceState
+import com.yuybox.app.service.SessionNetwork
 import com.yuybox.app.sub.LocalProxyEndpoint
+import com.yuybox.core.config.RouteProbeListener
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.RouteMode
 import org.junit.Assert.assertEquals
@@ -42,16 +46,23 @@ class GeoDataUpdatePolicyTest {
     }
 
     @Test fun diagnosticsUseOnlyThePrivateListenerOfTheCommittedRuleSession() {
-        val source = com.yuybox.core.config.RouteProbeListener(20001, "b".repeat(64))
-        val ready = GeoDataUpdatePolicy.proxy(enabled, source, "p_default") as GeoDataProxyRoute.Ready
-        assertEquals(source, ready.routeProbe)
-        assertEquals("p_default", ready.finalTag)
-        assertEquals(null, ready.endpoint.password)
-        assertFalse(ready.toString().contains(source.password))
-        for (other in listOf(enabled.copy(routeMode = RouteMode.GLOBAL), enabled.copy(localSocksPort = source.port))) {
-            assertEquals(null, (GeoDataUpdatePolicy.proxy(other, source) as GeoDataProxyRoute.Ready).routeProbe)
+        val source = RouteProbeListener(20001, "b".repeat(64))
+        val meta = ActiveMeta(routeProbe = source, finalTag = "p_default", network = SessionNetwork(false, emptyList()))
+        for (mixed in listOf(false, true)) {
+            val settings = enabled.copy(localMixedEnabled = mixed)
+            val session = ServiceState.RoutingSession(settings, meta)
+            assertEquals(source, session.routeProbe)
+            assertEquals(meta.finalTag, session.finalTag)
+            assertFalse(session.toString().contains(source.password))
+            if (mixed) assertEquals(LocalProxyEndpoint(port = settings.localSocksPort),
+                (session.proxy as GeoDataProxyRoute.Ready).endpoint)
+            else assertTrue(session.proxy is GeoDataProxyRoute.Unavailable)
+            for (other in listOf(settings.copy(routeMode = RouteMode.GLOBAL), settings.copy(routeMode = RouteMode.DIRECT),
+                settings.copy(localSocksPort = source.port))) {
+                assertEquals(null, ServiceState.RoutingSession(other, meta).routeProbe)
+            }
+            assertEquals(null, ServiceState.RoutingSession(settings, meta.copy(network = null)).routeProbe)
+            assertEquals(null, ServiceState.RoutingSession(settings, meta.copy(routeProbe = null)).routeProbe)
         }
-        assertEquals(null, (GeoDataUpdatePolicy.proxy(enabled) as GeoDataProxyRoute.Ready).routeProbe)
-        assertTrue(GeoDataUpdatePolicy.proxy(AppSettings(), source, "p_default") is GeoDataProxyRoute.Unavailable)
     }
 }

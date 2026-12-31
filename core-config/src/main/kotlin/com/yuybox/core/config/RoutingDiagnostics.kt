@@ -151,8 +151,8 @@ class RoutingDiagnostics(private val request: ConfigRequest, private val geo: Ro
     /** Prediction for an actual routed probe only. The caller verifies its live, source-bound listener. */
     fun simulateProbe(target: String, resolvedIps: List<String> = emptyList()): List<RoutingMatch> {
         val host = normalizeHost(target)
-        if (host.isNullOrEmpty() || !settings.localMixedEnabled || settings.routeMode != RouteMode.RULE) {
-            return KernelEngine.entries.map { RoutingMatch(it, null, null, null, null, "拨测需要有效目标、规则模式与本地入站") }
+        if (host.isNullOrEmpty() || settings.routeMode != RouteMode.RULE) {
+            return KernelEngine.entries.map { RoutingMatch(it, null, null, null, null, "拨测需要有效目标和规则模式") }
         }
         val flow = Flow(host, null, null, 443, "tls", probe = true)
         return KernelEngine.entries.map { simulate(it, flow, resolvedIps) }
