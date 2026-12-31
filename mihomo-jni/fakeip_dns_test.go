@@ -142,12 +142,17 @@ func TestAppRouteFakeIPDirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolver.DefaultHostMapper = dns.NewEnhancer(dns.EnhancerConfig{EnhancedMode: M.DNSFakeIP, FakeIPPool: pool})
+	activePool := dns.NewEnhancer(dns.EnhancerConfig{EnhancedMode: M.DNSFakeIP, FakeIPPool: pool})
 	live := pool.Lookup(tlsConfig.ServerName)
 	for _, tc := range []struct {
 		name, ip                            string
 		noSniff, noOverride, reject, mapped bool
+		ordinary, redirHost                 bool
 	}{
+		{name: "ordinary without UID rules", ip: "198.18.1.20", ordinary: true},
+		{name: "ordinary after disabling FakeIP", ip: "198.18.1.20", ordinary: true, redirHost: true},
+		{name: "ordinary foreign IPv6 pool", ip: "2001:2::1", ordinary: true, redirHost: true},
+		{name: "ordinary without sniffer", ip: "198.18.1.20", ordinary: true, redirHost: true, noSniff: true, reject: true},
 		{name: "missing IPv4 mapping", ip: "198.18.1.20"},
 		{name: "no active IPv6 pool", ip: "fc00::1234"},
 		{name: "previous engine IPv6 pool", ip: "2001:2::1"},
@@ -170,9 +175,17 @@ func TestAppRouteFakeIPDirect(t *testing.T) {
 				}
 				return net.IPv4(127, 0, 0, 1), true
 			})
-			raw := fmt.Sprintf("mode: rule\nipv6: true\nfind-process-mode: always\n"+
+			resolver.DefaultHostMapper = activePool
+			if tc.redirHost {
+				resolver.DefaultHostMapper = dns.NewEnhancer(dns.EnhancerConfig{EnhancedMode: M.DNSMapping})
+			}
+			processMode, rules := "find-process-mode: always\n", "'UID,10123,DIRECT', 'MATCH,REJECT'"
+			if tc.ordinary {
+				processMode, rules = "", "'MATCH,DIRECT'"
+			}
+			raw := fmt.Sprintf("mode: rule\nipv6: true\n%s"+
 				"sniffer: {enable: %t, override-destination: %t, sniff: {TLS: {ports: [%d]}}}\n"+
-				"rules: [ 'IP-CIDR,198.18.0.0/15,REJECT,no-resolve', 'IP-CIDR6,fc00::/18,REJECT,no-resolve', 'IP-CIDR6,2001:2::/48,REJECT,no-resolve', 'UID,10123,DIRECT', 'MATCH,REJECT' ]\n", !tc.noSniff, !tc.noOverride, port)
+				"rules: [ 'IP-CIDR,198.18.0.0/15,REJECT,no-resolve', 'IP-CIDR6,fc00::/18,REJECT,no-resolve', 'IP-CIDR6,2001:2::/48,REJECT,no-resolve', %s ]\n", processMode, !tc.noSniff, !tc.noOverride, port, rules)
 			cfg, err := config.Parse([]byte(raw))
 			if err != nil {
 				t.Fatal(err)
@@ -183,6 +196,10 @@ func TestAppRouteFakeIPDirect(t *testing.T) {
 			}
 			dst := netip.AddrPortFrom(netip.MustParseAddr(tc.ip), port)
 			s.lookup = func(_ uint64, _ int, _, remote netip.AddrPort) int {
+				if tc.ordinary {
+					t.Error("ordinary TUN flow unexpectedly requested a UID")
+					return -1
+				}
 				if remote != dst {
 					return -1
 				}
@@ -219,13 +236,16 @@ func TestAppRouteFakeIPDirect(t *testing.T) {
 			case <-time.After(4 * time.Second):
 				t.Fatal("dispatch did not complete")
 			}
+			if tc.ordinary && (s.required || m.OwnerSession != s.epoch || m.Uid != 0 || len(decision) != 0) {
+				t.Fatal("ordinary Android TUN needs the session epoch without owner lookup or an app rule")
+			}
 			if tc.reject {
 				if err == nil || queries.Load() != 0 || len(decision) != 0 {
 					t.Fatalf("orphan reached an outbound: %v, %d queries", err, queries.Load())
 				}
 				return
 			}
-			if err != nil || m.Host != tlsConfig.ServerName || m.DstIP.IsValid() || len(decision) != 1 || <-decision != "DIRECT" {
+			if err != nil || m.Host != tlsConfig.ServerName || m.DstIP.IsValid() || (!tc.ordinary && (len(decision) != 1 || <-decision != "DIRECT")) {
 				t.Fatalf("expected DNS-backed DIRECT TLS: %v, host=%q, ip=%s", err, m.Host, m.DstIP)
 			}
 			want := int32(2)
