@@ -17,7 +17,7 @@ for pair in 'arm64-v8a arm64 aarch64-linux-android26' 'armeabi-v7a arm armv7a-li
     GOARCH="$arch" GOARM=7 CC="$NDK_BIN/$target-clang" CXX="$NDK_BIN/$target-clang++" \
       go build -p 3 -trimpath -buildvcs=false \
       -tags 'with_quic,with_wireguard,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0' \
-      -ldflags "-X github.com/SagerNet/sing-box/constant.Version=1.14.12 -checklinkname=0 -s -w -buildid=" \
+      -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.14.12 -checklinkname=0 -s -w -buildid=" \
       -o "$ROOT/app/src/main/jniLibs/$abi/libyuyroot.so" ./cmd/sing-box
     test -x "$ROOT/app/src/main/jniLibs/$abi/libyuyroot.so"
 done

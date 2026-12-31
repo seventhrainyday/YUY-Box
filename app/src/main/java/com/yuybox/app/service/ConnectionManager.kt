@@ -160,6 +160,12 @@ object ConnectionManager {
         /** 用户选择「跳过不支持的规则（本次）」时排除的规则 id（不落库）；null=沿用进程内会话跳过集。 */
         skippedRuleIds: Set<String>? = null,
     ): BuildOutcome = withContext(Dispatchers.IO) {
+        if (com.yuybox.app.root.RootRuntime.blocksVpn(app)) {
+            return@withContext BuildOutcome.Failure(listOf(ConfigMessage(
+                "ROOT_ACTIVE_CONFLICT", "settings.serviceMode",
+                com.yuybox.core.config.root.RootError.ROOT_ACTIVE_CONFLICT.description,
+            )))
+        }
         try {
             app.repository.snapshotSubscriptions().filter { it.pendingLocalSync != null }.forEach {
                 app.repository.replayPendingLocalSync(it.id)
@@ -447,6 +453,9 @@ object ConnectionManager {
         reload: Boolean = false,
         userInitiated: Boolean = true,
     ) {
+        check(!com.yuybox.app.root.RootRuntime.blocksVpn(app)) {
+            com.yuybox.core.config.root.RootError.ROOT_ACTIVE_CONFLICT.description
+        }
         val dispatchSequence = serviceDispatchSequence.incrementAndGet()
         val dispatchGeneration = ProcessRestart.readSessionGeneration(app)
         // 1.0.16 第二轮追加审计：非用户发起的新连接（如开机自连/后台）在 user-stop 后直接拒绝，

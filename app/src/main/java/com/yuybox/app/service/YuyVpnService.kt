@@ -611,6 +611,11 @@ class YuyVpnService : VpnService(), EngineHost {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action != ACTION_STOP && com.yuybox.app.root.RootRuntime.blocksVpn(this)) {
+            PersistentLog.append("ERROR", "[ROOT] ROOT_ACTIVE_CONFLICT: VPN start/reload refused")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         // 1.0.16 第四轮追加审计：记录最新 startId（stopSelf(startId) 语义：之后再有新的 START 送达时，
         // 旧停止的 stopSelf 不再生效，排队 START 不会被 onDestroy 吞掉）。
         lastStartCommandId = startId

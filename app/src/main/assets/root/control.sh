@@ -64,6 +64,13 @@ gate() {
         if ! ipt -t filter -C YB_R_HOLD -j DROP 2>/dev/null; then ipt -t filter -A YB_R_HOLD -j DROP; fi
         newchain filter YB_R_GUARD
         link filter OUTPUT YB_R_GUARD
+        for proto in tcp udp; do
+            ipt -t filter -C YB_R_GUARD -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m mark ! --mark 0x01000000/0x01000000 -j DROP 2>/dev/null || {
+                if [ "$FAMILY" = iptables ]; then
+                    ipt -t filter -I YB_R_GUARD 1 -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m mark ! --mark 0x01000000/0x01000000 -j DROP
+                fi
+            }
+        done
         # Hold the previous scope while rebuilding; then protect the new scope as a union.
         if exists filter YB_R_SCOPE; then link filter YB_R_SCOPE YB_R_HOLD; fi
         newchain filter YB_R_NEXT

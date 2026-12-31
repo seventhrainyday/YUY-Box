@@ -84,6 +84,13 @@
         </service>
 
         <service
+            android:name=".root.RootTproxyService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="root_transparent_proxy_control" />
+        </service>
+
+        <service
             android:name=".service.YuyVpnService"
             android:exported="false"
             android:foregroundServiceType="specialUse"

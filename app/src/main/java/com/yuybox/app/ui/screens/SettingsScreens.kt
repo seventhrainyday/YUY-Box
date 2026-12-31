@@ -337,6 +337,11 @@ private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: Settings
                 )
             }
         }
+        if (page == SettingsEntry.SERVICE) item(key = "root-control") {
+            SettingsCard("root 截流（实验功能）") {
+                com.yuybox.app.root.RootControlPanel()
+            }
+        }
         if (page == SettingsEntry.SERVICE) item(key = "service") {
             SettingsCard(tr("服务模式与网络", "Service & network")) {
                 DropdownField(

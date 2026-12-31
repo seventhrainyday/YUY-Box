@@ -72,6 +72,11 @@ class GuardVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action != ACTION_STOP && com.yuybox.app.root.RootRuntime.blocksVpn(this)) {
+            com.yuybox.app.logging.PersistentLog.append("ERROR", "[ROOT] ROOT_ACTIVE_CONFLICT: guard start refused")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         lastStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {

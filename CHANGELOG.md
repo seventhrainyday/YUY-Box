@@ -2,7 +2,7 @@
 
 ## [2.0.0] - 开发中
 
-设计先行：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。默认关闭，独立于既有 VpnService。sing-box IPv4 TCP/UDP 为实现目标；Mihomo/Xray、IPv6 代理、FakeIP、root TUN/REDIRECT/eBPF 本阶段不支持并明确报错。设计已独立提交；现已加入固定错误码、权限/组合门禁抽象和 2.0.0 测试版标识。已加入 su 权限适配、幂等规则脚本、持久阻断与独立 CLI 的 CI 构建；已加入当前用户 UID 唯一反查、allowlist/denylist、PACKAGE/UID→可信 TPROXY 入站编译和取反规则测试；状态机与面板继续实现中，未经真机验证；旧版测试数字不作为本阶段证据。
+设计先行：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。默认关闭，独立于既有 VpnService。sing-box IPv4 TCP/UDP 为实现目标；Mihomo/Xray、IPv6 代理、FakeIP、root TUN/REDIRECT/eBPF 本阶段不支持并明确报错。设计已独立提交；现已加入固定错误码、权限/组合门禁抽象和 2.0.0 测试版标识。已加入 su 权限适配、幂等规则脚本、持久阻断与独立 CLI 的 CI 构建；已加入当前用户 UID 唯一反查、allowlist/denylist、PACKAGE/UID→可信 TPROXY 入站编译和取反规则测试；已加入独立前台控制面、串行状态机、存活/监听核对、持久残留保护和 VPN/守卫双向门禁；CI 验证进行中，未经真机验证；旧版测试数字不作为本阶段证据。
 
 
 ## 1.0.18（2026-12-31）
