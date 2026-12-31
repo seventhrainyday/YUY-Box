@@ -211,7 +211,7 @@ internal object EngineMatrix {
         ),
         row(
             CapabilityCategory.TRANSPORT, "feature.udp_over_tcp", "UDP over TCP",
-            ok("Shadowsocks / SOCKS / Naive 出站", SB), ok("Shadowsocks（v1/v2）", MH),
+            ok("Shadowsocks / SOCKS4a / SOCKS5 / Naive 出站", SB), ok("Shadowsocks（v1/v2）", MH),
             no("Xray-core v26.12.22 无 udp-over-tcp 出站选项", XR),
         ),
         row(
@@ -716,7 +716,9 @@ internal object EngineMatrix {
                         KernelEngine.MIHOMO -> type == Protocols.SHADOWSOCKS
                         KernelEngine.XRAY -> false
                     }
-                    if (applicable) {
+                    if (eng == KernelEngine.SING_BOX && type == Protocols.SOCKS && profile.field(FieldKeys.SOCKS_VERSION).trim() == "4") {
+                        no("SOCKS4 无法传递 UDP over TCP 所需的控制域名，请关闭该选项或使用 SOCKS4a / SOCKS5", SB)
+                    } else if (applicable) {
                         EngineMatrix.capability(eng, "feature.udp_over_tcp")
                     } else {
                         no("${eng.wire} 的 ${Protocols.displayName(type)} 出站不支持 udp-over-tcp", "")
@@ -741,7 +743,7 @@ internal object EngineMatrix {
             add("feature.hysteria2_obfs", "fields.${FieldKeys.OBFS}", "Hysteria2 obfs")
         }
         if (type == Protocols.SOCKS) {
-            val version = profile.field(FieldKeys.SOCKS_VERSION).trim().ifBlank { "5" }
+            val version = profile.field(FieldKeys.SOCKS_VERSION).trim().lowercase().ifBlank { "5" }
             if (version != "5") {
                 add(
                     "protocol.socks", "fields.${FieldKeys.SOCKS_VERSION}", "socks 出站版本（当前 $version）",

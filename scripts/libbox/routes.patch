@@ -23,10 +23,25 @@ index 01508da..372096e 100644
 @@ -27,0 +28 @@ func TLSClientHello(ctx context.Context, metadata *adapter.InboundContext, reade
 +			metadata.SniffedHost = domain
 diff --git a/protocol/socks/outbound.go b/protocol/socks/outbound.go
-index 344c798..7a9f690 100644
+index 344c798..e5506aa 100644
 --- a/protocol/socks/outbound.go
 +++ b/protocol/socks/outbound.go
-@@ -69,0 +70,4 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+@@ -48,0 +49,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
++	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
++	// UoT negotiates via a domain, which only 4a and 5 can carry.
++	if version == socks.Version4 && uotOptions.Enabled {
++		return nil, E.New("SOCKS4 cannot carry the UDP-over-TCP control domain, use SOCKS4a or SOCKS5")
++	}
++	// URLTest chooses TCP and UDP members independently using Network().
++	if version != socks.Version5 && !uotOptions.Enabled {
++		if options.Network != "" && common.Contains(options.Network.Build(), N.NetworkUDP) {
++			return nil, E.New("SOCKS4 and SOCKS4a do not support native UDP")
++		}
++		options.Network = N.NetworkTCP
++	}
+@@ -60 +71,0 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+-	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
+@@ -69,0 +81,4 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 +func (h *Outbound) CanRouteAppDomain(network string) bool {
 +	return !h.resolve
 +}

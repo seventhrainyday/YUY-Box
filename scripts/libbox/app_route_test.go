@@ -403,6 +403,11 @@ func (s *appTestMemberSwitch) RoutedConnection(_ context.Context, conn net.Conn,
 	return conn
 }
 
+func (s *appTestMemberSwitch) RoutedPacketConnection(_ context.Context, conn N.PacketConn, _ adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) N.PacketConn {
+	s.update()
+	return conn
+}
+
 type appTestDialRecorder struct {
 	adapter.ConnectionManager
 	exits *appTestExits
@@ -417,11 +422,19 @@ func (d *appTestDialRecorder) NewConnection(_ context.Context, dialer N.Dialer, 
 	}
 }
 
-// Use real SOCKS outbounds and the native URLTest selection algorithm. Change
-// the winning member between resolving the route and dispatching the dial.
-func TestYuyAppRouteURLTestSOCKS(t *testing.T) {
-	f := newAppTest(t, `{"package_name":"com.example.app","outbound":"auto"}`, N.NetworkTCP)
-	f.meta.Protocol, f.meta.SniffedHost = C.ProtocolTLS, "cdn.example.org"
+func (d *appTestDialRecorder) NewPacketConnection(_ context.Context, dialer N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	d.exits.udpNAT, _ = conn.(*fakeIPNATPacketConn)
+	d.exits.last = metadata
+	d.exits.sent = append(d.exits.sent, dialer.(adapter.Outbound).Tag())
+	if onClose != nil {
+		onClose(nil)
+	}
+}
+
+func newAppSOCKSGroup(t *testing.T, network string, tags []string) (*appTestFixture, *group.URLTest, *urltest.HistoryStorage) {
+	t.Helper()
+	f := newAppTest(t, `{"package_name":"com.example.app","outbound":"auto"}`, network)
+	f.meta.SniffedHost = "cdn.example.org"
 	f.meta.DestinationAddresses = []netip.Addr{f.meta.Destination.Addr}
 	f.r.connection = &appTestDialRecorder{exits: &f.exits}
 	f.exits.members = make(map[string]adapter.Outbound)
@@ -438,7 +451,6 @@ func TestYuyAppRouteURLTestSOCKS(t *testing.T) {
 		}
 		f.exits.members[tag] = member
 	}
-	tags := []string{"socks5", "direct", "socks4a", "socks4"}
 	selector, err := group.NewURLTest(ctx, f.r, f.r.logger, "auto", option.URLTestOutboundOptions{Outbounds: tags})
 	if err != nil {
 		t.Fatal(err)
@@ -449,6 +461,15 @@ func TestYuyAppRouteURLTestSOCKS(t *testing.T) {
 	if err := auto.Start(adapter.StartStateStart, nil); err != nil {
 		t.Fatal(err)
 	}
+	return f, auto, history
+}
+
+// Use real SOCKS outbounds and the native URLTest selection algorithm. Change
+// the winning member between resolving the route and dispatching the dial.
+func TestYuyAppRouteURLTestSOCKS(t *testing.T) {
+	tags := []string{"socks5", "direct", "socks4a", "socks4"}
+	f, auto, history := newAppSOCKSGroup(t, N.NetworkTCP, tags)
+	f.meta.Protocol = C.ProtocolTLS
 	for i, tag := range tags {
 		next := tags[(i+1)%len(tags)]
 		f.r.trackers = []adapter.ConnectionTracker{&appTestMemberSwitch{update: func() {
@@ -467,6 +488,53 @@ func TestYuyAppRouteURLTestSOCKS(t *testing.T) {
 			}
 		} else if m.Destination != M.ParseSocksaddr("cdn.example.org:443") || m.RouteOriginalDestination != f.meta.Destination || len(m.DestinationAddresses) != 0 {
 			t.Fatalf("%s must use the sniffed domain", tag)
+		}
+	}
+}
+
+func TestYuyAppRouteURLTestSOCKSUDP(t *testing.T) {
+	// TCP probe results must never make a SOCKS4/4a server a UDP relay.
+	f, auto, history := newAppSOCKSGroup(t, N.NetworkUDP, []string{"socks4", "socks4a", "socks5", "direct"})
+	f.meta.Protocol = C.ProtocolQUIC
+	history.StoreURLTestHistory("socks4a", &adapter.URLTestHistory{Delay: 1})
+	auto.PerformUpdateCheck()
+	if auto.Selected(N.NetworkTCP).Tag() != "socks4a" || auto.Selected(N.NetworkUDP).Tag() != "socks5" {
+		t.Fatal("SOCKS group did not separate TCP and UDP capabilities")
+	}
+	f.r.trackers = []adapter.ConnectionTracker{&appTestMemberSwitch{update: func() {
+		history.StoreURLTestHistory("direct", &adapter.URLTestHistory{Delay: 2})
+		auto.PerformUpdateCheck()
+	}}}
+	if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "socks5" ||
+		f.exits.last.Destination != M.ParseSocksaddr("cdn.example.org:443") || f.exits.udpNAT == nil {
+		t.Fatalf("current QUIC flow must retain the chosen SOCKS5 relay and domain: %v %v", err, f.exits.sent)
+	}
+	if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "socks5,direct" ||
+		f.exits.last.Destination != f.meta.Destination || f.exits.udpNAT != nil {
+		t.Fatalf("new QUIC flow must use the new DIRECT member and original IP: %v %v", err, f.exits.sent)
+	}
+	f, _, _ = newAppSOCKSGroup(t, N.NetworkUDP, []string{"socks4", "socks4a"})
+	if err := f.route(t); err == nil || !strings.Contains(err.Error(), "UDP is not supported by outbound: auto") ||
+		len(f.exits.sent) != 0 || strings.Contains(f.logs.String(), "[app-route]") {
+		t.Fatalf("TCP-only group must fail without a false app match or fallback: %v", err)
+	}
+}
+
+func TestYuyAppRouteSOCKSUDPOptions(t *testing.T) {
+	f := newAppTest(t, `{"user_id":10123,"outbound":"p_selected"}`, N.NetworkUDP)
+	for _, tc := range []struct {
+		version    string
+		uot, valid bool
+	}{
+		{"4", false, false}, {"4a", false, false}, {"5", false, true},
+		{"4", true, false}, {"4a", true, true}, {"5", true, true},
+	} {
+		member, err := socks.NewOutbound(t.Context(), f.r, f.r.logger, "exit", option.SOCKSOutboundOptions{
+			ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 1080}, Version: tc.version,
+			Network: N.NetworkUDP, UDPOverTCP: &option.UDPOverTCPOptions{Enabled: tc.uot},
+		})
+		if tc.valid != (err == nil) || tc.valid && strings.Join(member.Network(), ",") != N.NetworkUDP {
+			t.Fatalf("SOCKS%s UDP over TCP=%v: %v", tc.version, tc.uot, err)
 		}
 	}
 }

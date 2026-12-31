@@ -118,6 +118,23 @@ class RuleValidationPreflightTest {
     }
 
     @Test
+    fun singBoxRejectsUdpOverTcpOnlyForSocks4WithoutDomainSupport() {
+        for (version in listOf("4", "4a", "4A", "5")) {
+            val socks = profile("exit", Protocols.SOCKS, mapOf(FieldKeys.SOCKS_VERSION to version, FieldKeys.UDP_OVER_TCP to "true"))
+            val req = request(listOf(socks), rules = listOf(rule("app", RuleType.UID, "10123")))
+            val issues = editor(req, KernelEngine.SING_BOX)
+            val result = EngineConfigs.generate(req, KernelEngine.SING_BOX)
+            if (version == "4") {
+                assertTrue(issues.any { it.path == "rules[0].outbound" && "SOCKS4" in it.message && EngineCapabilities.isError(it) })
+                assertTrue(result is EngineConfigResult.Failure && result.errors.any { it.path == "profiles[0].fields.udpOverTcp" })
+            } else {
+                assertTrue("$version $issues", EngineCapabilities.errorsOf(issues).isEmpty())
+                assertTrue("$version $result", result is EngineConfigResult.Success)
+            }
+        }
+    }
+
+    @Test
     fun editorChecksReferencedGroupAndDetourOnly() {
         val socks = profile("legacy", Protocols.SOCKS, mapOf(FieldKeys.SOCKS_VERSION to "4"), groupId = "auto")
         val detoured = profile("exit").copy(detourProfileId = socks.id)

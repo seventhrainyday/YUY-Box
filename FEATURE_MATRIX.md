@@ -62,7 +62,7 @@
 | 证书 pin | ✅（SPKI SHA-256） | ❌ 节点模型是 SPKI pin，Mihomo 接受的是证书 DER SHA-256，无法安全转换；生成期明确报错 | ❌ 节点模型是 SPKI pin，Xray 接受的是 DER SHA-256，无法安全转换；生成期明确报错 |
 | VLESS Encryption | ❌ | ❌ | ✅ |
 | mux | ✅ smux/yamux/h2mux | ✅ smux/yamux/h2mux | 🟡 仅 mux.cool |
-| UDP over TCP | ✅（SS/SOCKS/Naive） | ✅（SS） | ❌ |
+| UDP over TCP | ✅（SS/SOCKS4a/SOCKS5/Naive） | ✅（SS） | ❌ |
 | hopInterval / serverPorts 端口跳跃 | ✅ | ✅（Hysteria/Hysteria2） | ❌ |
 | SS SIP003 插件 | ✅ | ✅ | ❌ |
 | Hysteria2 salamander obfs | ✅ | ✅ | ❌ |
