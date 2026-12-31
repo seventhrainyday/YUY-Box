@@ -75,6 +75,7 @@ class XrayEngineTest {
         var versionProvider: () -> String = { "26.12.22" }
         var statsProvider: () -> String = { "{}" }
         var onStart: (() -> Unit)? = null
+        var onStop: (() -> Unit)? = null
 
         @Synchronized
         override fun start(configJson: String, tunFd: Int, homeDir: String, owner: XrayOwnerCallback): String? {
@@ -86,6 +87,7 @@ class XrayEngineTest {
         @Synchronized
         override fun stop(): String? {
             stopCalls++
+            onStop?.invoke()
             return stopError
         }
 
@@ -575,11 +577,21 @@ class XrayEngineTest {
             val direct = nextTimeout()
             assertTrue(direct, direct.contains("routeMode=direct"))
             assertTrue(direct, direct.contains("当前为全直连模式"))
+            bridge.onStop = {
+                File(dir, "xray-error.log").appendText(
+                    "2026/12/27 00:00:01 [Warning] [903] proxy/freedom: final old i/o timeout\nincomplete old line",
+                )
+            }
             engine.reload(session(workingDir = dir, settings = AppSettings(routeMode = RouteMode.RULE)))
+            bridge.onStop = null
+            val oldTail = nextTimeout()
+            assertTrue(oldTail, oldTail.contains("final old"))
+            assertTrue(oldTail, oldTail.contains("routeMode=direct"))
             File(dir, "xray-error.log").appendText("2026/12/27 00:00:01 [Warning] [902] proxy/freedom: i/o timeout\n")
             val rule = nextTimeout()
             assertTrue(rule, rule.contains("routeMode=rule"))
             assertFalse(rule, rule.contains("当前为全直连模式"))
+            assertFalse(rule, rule.contains("incomplete old"))
         } finally {
             runCatching { engine.stop() }
             collector.cancel()

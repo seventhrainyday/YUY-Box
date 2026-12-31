@@ -169,6 +169,9 @@ class XrayEngine internal constructor(
     @Volatile
     private var logTailDir: String? = null
 
+    /** The source file reader keeps its own context until that kernel has stopped and drained. */
+    private var logTailRouteMode: RouteMode? = null
+
     /** 最近一次挂过 tail 的日志目录：停止后 session 已清空，清空日志仍可截断遗留源文件。 */
     @Volatile
     private var lastLogDir: String? = null
@@ -319,6 +322,7 @@ class XrayEngine internal constructor(
                 }
             }
             running = false
+            pauseLogTailForReload()
             var fd = tunFd
             // 1.0.16 #4：新内核是否已 start；后验失败必须 bridge.stop() 关掉它再抛错，
             // 否则旧会话恢复时会出现「两个 Xray 内核同时在跑」/ 失败内核继续占端口。
@@ -341,6 +345,7 @@ class XrayEngine internal constructor(
                 // 新内核实例的连接 ID 可能从 1 重新计数：清掉上一次实例的重放去重表，
                 // 避免把新连接的同 ID/同内容日志误判为旧日志重放。
                 synchronized(logFileLock) { logReplayDedup.reset() }
+                startLogTail(session)
                 val error = bridge.start(session.config, fd, session.workingDir, ownerCallback(attachedHost))
                 if (error != null) throw EngineException("Xray 配置重载失败：$error")
                 nativeStarted = true
@@ -623,7 +628,7 @@ class XrayEngine internal constructor(
         synchronized(logFileLock) {
             lastLogDir = dir
             val existing = logTailJob
-            if (existing != null && existing.isActive && logTailDir == dir) return
+            if (existing != null && existing.isActive && logTailDir == dir && logTailRouteMode == session.settings.routeMode) return
             // 上一次 job 已结束、或 reload 换了 workingDir：先让旧循环失效，避免它继续读旧目录。
             logTailGeneration++
             existing?.cancel()
@@ -635,6 +640,7 @@ class XrayEngine internal constructor(
                 errorOffset = 0L
                 logReplayDedup.reset()
             }
+            logTailRouteMode = session.settings.routeMode
             val generation = logTailGeneration
             logTailJob = scope.launch { logTailLoop(dir, generation, session.settings.routeMode) }
         }
@@ -647,6 +653,7 @@ class XrayEngine internal constructor(
             logTailJob?.cancel()
             logTailJob = null
             logTailDir = null
+            logTailRouteMode = null
             accessOffset = 0L
             errorOffset = 0L
             logReplayDedup.reset()
@@ -654,8 +661,6 @@ class XrayEngine internal constructor(
     }
 
     private suspend fun CoroutineScope.logTailLoop(dir: String, generation: Long, routeMode: RouteMode) {
-        val access = File(dir, "xray-access.log")
-        val error = File(dir, "xray-error.log")
         while (isActive && !stopping) {
             delay(500L)
             if (!running) continue
@@ -664,33 +669,7 @@ class XrayEngine internal constructor(
                 if (generation != logTailGeneration || !running || stopping) return
                 val entries = ArrayList<EngineLog>()
                 try {
-                    // 每轮最多 4×256KiB，快速追上并触发轮转。
-                    repeat(4) {
-                        readNewLines(access, accessOffset, now, EngineLogLevel.INFO, routeMode, entries) { accessOffset = it }
-                        readNewLines(error, errorOffset, now, EngineLogLevel.WARN, routeMode, entries) { errorOffset = it }
-                        val accessRot = XrayLogFiles.rotateIfNeeded(access, accessOffset)
-                        accessOffset = accessRot.offset
-                        if (accessRot.droppedBytes > 0L) {
-                            entries += EngineLog(
-                                level = EngineLogLevel.WARN,
-                                message = "Xray access 源日志超过 1 MiB 硬上限，已截断并丢弃未读尾部 ${accessRot.droppedBytes} bytes",
-                                seq = logSeq.incrementAndGet(),
-                                time = now,
-                                pinned = true,
-                            )
-                        }
-                        val errorRot = XrayLogFiles.rotateIfNeeded(error, errorOffset)
-                        errorOffset = errorRot.offset
-                        if (errorRot.droppedBytes > 0L) {
-                            entries += EngineLog(
-                                level = EngineLogLevel.WARN,
-                                message = "Xray error 源日志超过 1 MiB 硬上限，已截断并丢弃未读尾部 ${errorRot.droppedBytes} bytes",
-                                seq = logSeq.incrementAndGet(),
-                                time = now,
-                                pinned = true,
-                            )
-                        }
-                    }
+                    readLogTailBatch(dir, routeMode, now, entries)
                 } catch (_: Throwable) {
                     // 日志文件可能暂时不存在/被截断：下一轮重试，不影响内核。
                 }
@@ -698,6 +677,64 @@ class XrayEngine internal constructor(
                 if (entries.isNotEmpty() && generation == logTailGeneration) {
                     emit(EngineEvent.Logs(entries))
                 }
+            }
+        }
+    }
+
+    /** Stop the old reader and consume its final complete lines before another kernel can append. */
+    private fun pauseLogTailForReload() {
+        synchronized(logFileLock) {
+            logTailGeneration++
+            logTailJob?.cancel()
+            logTailJob = null
+            val dir = logTailDir ?: return
+            val routeMode = logTailRouteMode ?: return
+            val entries = ArrayList<EngineLog>()
+            try {
+                var before: Pair<Long, Long>
+                do {
+                    before = accessOffset to errorOffset
+                    readLogTailBatch(dir, routeMode, System.currentTimeMillis(), entries)
+                } while (before != (accessOffset to errorOffset))
+            } catch (_: Exception) {
+                emitPinnedLog(EngineLogLevel.WARN, "Xray 重载前日志读取失败，未读取内容不归因于新会话")
+            }
+            // Any incomplete last line has no reliable generation after the next append.
+            val accessLength = File(dir, "xray-access.log").length()
+            val errorLength = File(dir, "xray-error.log").length()
+            val unread = (accessLength - accessOffset).coerceAtLeast(0L) + (errorLength - errorOffset).coerceAtLeast(0L)
+            if (unread > 0L) emitPinnedLog(EngineLogLevel.WARN, "Xray 重载边界保留未解析源日志 $unread bytes，跳过其会话归因")
+            accessOffset = accessLength
+            errorOffset = errorLength
+            if (entries.isNotEmpty()) emit(EngineEvent.Logs(entries))
+        }
+    }
+
+    /** Called with logFileLock held, both by the periodic reader and the stopped-kernel drain. */
+    private fun readLogTailBatch(dir: String, routeMode: RouteMode, now: Long, entries: MutableList<EngineLog>) {
+        val access = File(dir, "xray-access.log")
+        val error = File(dir, "xray-error.log")
+        // 每轮最多 4×256KiB，快速追上并触发轮转。
+        repeat(4) {
+            readNewLines(access, accessOffset, now, EngineLogLevel.INFO, routeMode, entries) { accessOffset = it }
+            readNewLines(error, errorOffset, now, EngineLogLevel.WARN, routeMode, entries) { errorOffset = it }
+            val accessRot = XrayLogFiles.rotateIfNeeded(access, accessOffset)
+            accessOffset = accessRot.offset
+            if (accessRot.droppedBytes > 0L) {
+                entries += EngineLog(
+                    level = EngineLogLevel.WARN,
+                    message = "Xray access 源日志超过 1 MiB 硬上限，已截断并丢弃未读尾部 ${accessRot.droppedBytes} bytes",
+                    seq = logSeq.incrementAndGet(), time = now, pinned = true,
+                )
+            }
+            val errorRot = XrayLogFiles.rotateIfNeeded(error, errorOffset)
+            errorOffset = errorRot.offset
+            if (errorRot.droppedBytes > 0L) {
+                entries += EngineLog(
+                    level = EngineLogLevel.WARN,
+                    message = "Xray error 源日志超过 1 MiB 硬上限，已截断并丢弃未读尾部 ${errorRot.droppedBytes} bytes",
+                    seq = logSeq.incrementAndGet(), time = now, pinned = true,
+                )
             }
         }
     }
