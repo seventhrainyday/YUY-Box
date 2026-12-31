@@ -3,6 +3,7 @@ package route
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"net"
 	"net/netip"
 	"strings"
@@ -62,7 +63,10 @@ func (s fakeIPMapping) Lookup(netip.Addr) (string, bool) { return s.domain, s.do
 
 type appTestExits struct {
 	adapter.OutboundManager
-	sent []string
+	sent   []string
+	last   adapter.InboundContext
+	udpNAT *fakeIPNATPacketConn
+	ipOnly bool
 }
 
 func (o *appTestExits) Outbound(tag string) (adapter.Outbound, bool) {
@@ -83,12 +87,23 @@ type appTestExit struct {
 	exits *appTestExits
 }
 
-func (o *appTestExit) Tag() string       { return o.tag }
-func (o *appTestExit) Network() []string { return []string{N.NetworkTCP, N.NetworkUDP} }
-func (o *appTestExit) NewConnection(context.Context, net.Conn, adapter.InboundContext, N.CloseHandlerFunc) {
+func (o *appTestExit) Tag() string { return o.tag }
+func (o *appTestExit) Type() string {
+	if o.tag == "direct" {
+		return C.TypeDirect
+	}
+	return C.TypeVLESS
+}
+func (o *appTestExit) CanRouteAppDomain(string) bool { return !o.exits.ipOnly }
+func (o *appTestExit) Network() []string             { return []string{N.NetworkTCP, N.NetworkUDP} }
+func (o *appTestExit) NewConnection(_ context.Context, conn net.Conn, metadata adapter.InboundContext, _ N.CloseHandlerFunc) {
+	defer conn.Close()
+	o.exits.last = metadata
 	o.exits.sent = append(o.exits.sent, o.tag)
 }
-func (o *appTestExit) NewPacketConnection(context.Context, N.PacketConn, adapter.InboundContext, N.CloseHandlerFunc) {
+func (o *appTestExit) NewPacketConnection(_ context.Context, conn N.PacketConn, metadata adapter.InboundContext, _ N.CloseHandlerFunc) {
+	o.exits.udpNAT, _ = conn.(*fakeIPNATPacketConn)
+	o.exits.last = metadata
 	o.exits.sent = append(o.exits.sent, o.tag)
 }
 
@@ -291,5 +306,105 @@ func TestYuyAppRouteNoGuardForOtherRoutes(t *testing.T) {
 	f.meta.InboundType = C.TypeMixed
 	if err := f.route(t); err != nil || strings.Join(f.exits.sent, ",") != "p_default" {
 		t.Fatal("TUN guard leaked into other inbounds", err)
+	}
+}
+
+// Feed actual ClientHello / Host bytes through sniff and the rule engine. The
+// application has a real CDN address, exactly as with DNS geosite-cn -> direct.
+func TestYuyAppRouteSniffedProxyTarget(t *testing.T) {
+	const pkg = `{"package_name":"com.example.app","outbound":"p_selected"}`
+	for _, tc := range []struct {
+		name, rule, host, outbound string
+		http, domain               bool
+	}{
+		{"tls-package", pkg, "iplark.com", "p_selected", false, true},
+		{"http-uid", `{"user_id":10123,"outbound":"p_selected"}`, "CDN.Example.org.:8443", "p_selected", true, true},
+		{"direct", `{"package_name":"com.example.app","outbound":"direct"}`, "iplark.com", "direct", false, false},
+		{"reject", `{"package_name":"com.example.app","action":"reject"}`, "iplark.com", "block", false, false},
+		{"other-application", `{"user_id":10124,"outbound":"p_selected"}`, "iplark.com", "p_default", false, false},
+		{"earlier-ip-rule", `{"ip_cidr":"198.51.100.0/24","outbound":"p_default"},` + pkg, "iplark.com", "p_default", false, false},
+		{"no-sni", pkg, "198.51.100.2", "p_selected", false, false},
+		{"control-host", pkg, "v1.mux.cool", "p_selected", true, false},
+		{"invalid-host", pkg, "bad..example.org", "p_selected", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAppTest(t, `{"action":"sniff","timeout":"2s"},`+tc.rule, N.NetworkTCP)
+			f.meta.Domain = "stale-reverse.example.org"
+			f.meta.DestinationAddresses = []netip.Addr{f.meta.Destination.Addr}
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				peer.SetDeadline(time.Now().Add(3 * time.Second))
+				if tc.http {
+					peer.Write([]byte("GET / HTTP/1.1\r\nHost: " + tc.host + "\r\n\r\n"))
+				} else {
+					// The recording outbound closes the pipe after the first flight.
+					_ = tls.Client(peer, &tls.Config{ServerName: tc.host}).HandshakeContext(t.Context())
+				}
+			}()
+			err := f.r.routeConnection(t.Context(), conn, f.meta, nil)
+			conn.Close()
+			<-done
+			if f.platform.request == nil || f.platform.request.DestinationAddress != f.meta.Destination.AddrString() {
+				t.Fatal("socket lookup did not use original IP")
+			}
+			if tc.outbound == "block" {
+				if !R.IsRejected(err) || len(f.exits.sent) != 0 {
+					t.Fatal("reject sent traffic")
+				}
+				return
+			}
+			if err != nil || strings.Join(f.exits.sent, ",") != tc.outbound {
+				t.Fatalf("wrong exit: %v %v", err, f.exits.sent)
+			}
+			m := f.exits.last
+			if m.Protocol != C.ProtocolTLS && m.Protocol != C.ProtocolHTTP {
+				t.Fatal("payload was not sniffed")
+			}
+			kind := "ip"
+			if tc.domain {
+				kind = "domain"
+				want := "iplark.com"
+				if tc.http {
+					want = "cdn.example.org"
+				}
+				if m.Destination != (M.Socksaddr{Fqdn: want, Port: f.meta.Destination.Port}) ||
+					m.RouteOriginalDestination != f.meta.Destination || len(m.DestinationAddresses) != 0 {
+					t.Fatal("proxy retained the CDN IP, used the Host port or lost the original address")
+				}
+			} else if m.Destination != f.meta.Destination || m.RouteOriginalDestination.IsValid() {
+				t.Fatal("unexpected address override")
+			}
+			if !strings.Contains(f.logs.String(), " destination="+kind) || strings.Contains(f.logs.String(), tc.host) {
+				t.Fatal("app-route must only record the destination kind")
+			}
+		})
+	}
+}
+
+func TestYuyAppRouteQUICDestination(t *testing.T) {
+	for _, ipOnly := range []bool{false, true} {
+		f := newAppTest(t, `{"package_name":"com.example.app","outbound":"p_selected"}`, N.NetworkUDP)
+		f.meta.Destination = M.ParseSocksaddr("[2001:db8::8]:443")
+		f.meta.Protocol, f.meta.Domain, f.meta.SniffedHost = C.ProtocolQUIC, "iplark.com", "iplark.com"
+		f.exits.ipOnly = ipOnly
+		if err := f.route(t); err != nil {
+			t.Fatal(err)
+		}
+		m, nat := f.exits.last, f.exits.udpNAT
+		if ipOnly {
+			if m.Destination != f.meta.Destination || nat != nil {
+				t.Fatal("packetaddr requires IP")
+			}
+			continue
+		}
+		if m.Destination != M.ParseSocksaddr("iplark.com:443") || m.FakeIP || nat == nil ||
+			nat.rewriteReadDestination(f.meta.Destination) != m.Destination ||
+			nat.rewriteWriteDestination(M.ParseSocksaddr("[2001:db8::9]:443")) != f.meta.Destination {
+			t.Fatal("QUIC must send the domain and map a different CDN reply back to the original TUN address")
+		}
 	}
 }

@@ -1,41 +1,97 @@
+diff --git a/adapter/inbound.go b/adapter/inbound.go
+index eb17b17..53002be 100644
+--- a/adapter/inbound.go
++++ b/adapter/inbound.go
+@@ -71,0 +72 @@ type InboundContext struct {
++	SniffedHost  string // Only observed on the wire, never from a DNS reverse mapping.
+diff --git a/common/sniff/http.go b/common/sniff/http.go
+index 76ae760..66847a7 100644
+--- a/common/sniff/http.go
++++ b/common/sniff/http.go
+@@ -27,0 +28 @@ func HTTPHost(_ context.Context, metadata *adapter.InboundContext, reader io.Rea
++		metadata.SniffedHost = domain
+diff --git a/common/sniff/quic.go b/common/sniff/quic.go
+index 3ce6a18..0a8dcba 100644
+--- a/common/sniff/quic.go
++++ b/common/sniff/quic.go
+@@ -319,0 +320 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
++		metadata.SniffedHost = domain
+diff --git a/common/sniff/tls.go b/common/sniff/tls.go
+index 01508da..372096e 100644
+--- a/common/sniff/tls.go
++++ b/common/sniff/tls.go
+@@ -27,0 +28 @@ func TLSClientHello(ctx context.Context, metadata *adapter.InboundContext, reade
++			metadata.SniffedHost = domain
+diff --git a/protocol/socks/outbound.go b/protocol/socks/outbound.go
+index 344c798..7a9f690 100644
+--- a/protocol/socks/outbound.go
++++ b/protocol/socks/outbound.go
+@@ -69,0 +70,4 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
++func (h *Outbound) CanRouteAppDomain(network string) bool {
++	return !h.resolve
++}
++
+diff --git a/protocol/vless/outbound.go b/protocol/vless/outbound.go
+index b3cbaf0..cff6c0d 100644
+--- a/protocol/vless/outbound.go
++++ b/protocol/vless/outbound.go
+@@ -108,0 +109,4 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
++func (h *Outbound) CanRouteAppDomain(network string) bool {
++	return network != N.NetworkUDP || !h.packetAddr
++}
++
+diff --git a/protocol/vmess/outbound.go b/protocol/vmess/outbound.go
+index f104867..b94d503 100644
+--- a/protocol/vmess/outbound.go
++++ b/protocol/vmess/outbound.go
+@@ -119,0 +120,4 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
++func (h *Outbound) CanRouteAppDomain(network string) bool {
++	return network != N.NetworkUDP || !h.packetAddr
++}
++
 diff --git a/route/route.go b/route/route.go
-index ebb4fcc..55be7e6 100644
+index ebb4fcc..3f59efb 100644
 --- a/route/route.go
 +++ b/route/route.go
 @@ -137,0 +138 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 +			r.logAppRoute(ctx, &metadata, selectedRule, "block")
 @@ -139,0 +141 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 +			r.logAppRoute(ctx, &metadata, selectedRule, "dns")
-@@ -162,0 +165 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
+@@ -162,0 +165,2 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
++	r.routeAppDestination(&metadata, selectedRule, chain[len(chain)-1])
 +	r.logAppRoute(ctx, &metadata, selectedRule, chain[len(chain)-1].Tag())
-@@ -299,0 +303 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+@@ -299,0 +304 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 +			r.logAppRoute(ctx, &metadata, selectedRule, "block")
-@@ -301,0 +306 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+@@ -301,0 +307 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 +			r.logAppRoute(ctx, &metadata, selectedRule, "dns")
-@@ -321,0 +327 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
+@@ -321,0 +328,5 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
++	if r.routeAppDestination(&metadata, selectedRule, chain[len(chain)-1]) {
++		// Map all replies back to the original TUN IP, including replies from a different CDN IP.
++		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.RouteOriginalDestination, metadata.Destination)
++	}
 +	r.logAppRoute(ctx, &metadata, selectedRule, chain[len(chain)-1].Tag())
-@@ -344,0 +351,4 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+@@ -344,0 +356,4 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 +	if err == errAppOwner || err == errMissingFakeIP {
 +		r.logger.ErrorContext(ctx, err)
 +		return adapter.PreMatchResult{Action: adapter.PreMatchReject}
 +	}
-@@ -424,0 +435 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+@@ -424,0 +440 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 +			r.logAppRoute(ctx, &metadata, currentRule, "block")
-@@ -432,0 +444 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
+@@ -432,0 +449 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 +			r.logAppRoute(ctx, &metadata, currentRule, "dns")
-@@ -535,0 +548 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
+@@ -535,0 +553 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 +		r.logAppRoute(ctx, &metadataCopy, matchedRule, outbound.Tag())
-@@ -558 +571,3 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
+@@ -558 +576,3 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
 -	r.searchProcessInfo(ctx, metadata)
 +	if err := r.prepareAppOwner(ctx, metadata); err != nil {
 +		return err
 +	}
-@@ -578,2 +593,2 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
+@@ -578,2 +598,2 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
 -		if !loaded {
 -			return E.New("missing fakeip record, try enable `experimental.cache_file`")
 +		if !loaded || domain == "" {
 +			return errMissingFakeIP
-@@ -581,8 +596,4 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
+@@ -581,8 +601,4 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
 -		if domain != "" {
 -			metadata.OriginDestination = metadata.Destination
 -			metadata.Destination = M.Socksaddr{
@@ -48,7 +104,7 @@ index ebb4fcc..55be7e6 100644
 +		metadata.Destination = M.Socksaddr{
 +			Fqdn: domain,
 +			Port: metadata.Destination.Port,
-@@ -589,0 +601,2 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
+@@ -589,0 +606,2 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
 +		metadata.FakeIP = true
 +		r.logger.DebugContext(ctx, "found fakeip domain: ", domain)
 diff --git a/route/router.go b/route/router.go

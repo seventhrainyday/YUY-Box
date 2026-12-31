@@ -5,11 +5,17 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	R "github.com/sagernet/sing-box/route/rule"
+	"github.com/sagernet/sing-mux"
+	"github.com/sagernet/sing-vmess"
+	"github.com/sagernet/sing-vmess/packetaddr"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/common/uot"
 )
 
 var errAppOwner = errors.New("[app-route] engine=sing-box TUN owner unavailable, connection rejected")
@@ -61,6 +67,42 @@ func (r *Router) prepareAppOwner(ctx context.Context, metadata *adapter.InboundC
 	return nil
 }
 
+// Keep the address used for UID lookup and rule matching intact until both the
+// winning rule and its final group member are known. A geosite-cn DNS answer
+// can be a local CDN address which is unusable from the selected proxy.
+func (r *Router) routeAppDestination(metadata *adapter.InboundContext, rule adapter.Rule, outbound adapter.Outbound) bool {
+	if metadata.InboundType != C.TypeTun || metadata.ProcessInfo == nil || r.appRoutes.rules[rule] == "" ||
+		!metadata.Destination.IsIP() || metadata.FakeIP || metadata.RouteOriginalDestination.IsValid() ||
+		metadata.SniffedHost == "" || metadata.SniffError != nil {
+		return false
+	}
+	switch outbound.Type() {
+	case C.TypeVMess, C.TypeVLESS, C.TypeSOCKS:
+		// packetaddr UDP and SOCKS4 require the original IP.
+		proxy, ok := outbound.(interface{ CanRouteAppDomain(string) bool })
+		if !ok || !proxy.CanRouteAppDomain(metadata.Network) {
+			return false
+		}
+	case C.TypeHTTP, C.TypeTrojan, C.TypeShadowsocks, C.TypeHysteria, C.TypeHysteria2,
+		C.TypeTUIC, C.TypeAnyTLS, C.TypeNaive, C.TypeSSH:
+	default:
+		return false // Direct, IP tunnels and unknown outbound types.
+	}
+	host := strings.ToLower(strings.TrimSuffix(metadata.SniffedHost, "."))
+	if !M.IsDomainName(host) || !strings.Contains(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	// Sniffed input must not turn a normal flow into a proxy control stream.
+	switch host {
+	case mux.Destination.Fqdn, vmess.MuxDestination.Fqdn, uot.MagicAddress, uot.LegacyMagicAddress, packetaddr.SeqPacketMagicAddress:
+		return false
+	}
+	metadata.RouteOriginalDestination = metadata.Destination
+	metadata.Destination = M.Socksaddr{Fqdn: host, Port: metadata.Destination.Port}
+	metadata.DestinationAddresses = nil
+	return true
+}
+
 func (r *Router) logAppRoute(ctx context.Context, metadata *adapter.InboundContext, rule adapter.Rule, outbound string) {
 	if r.appRoutes.rules == nil || metadata.InboundType != C.TypeTun || metadata.ProcessInfo == nil {
 		return
@@ -83,6 +125,10 @@ func (r *Router) logAppRoute(ctx context.Context, metadata *adapter.InboundConte
 	} else if len(packages) > 1 {
 		pkg = "<shared>"
 	}
+	destination := "ip"
+	if metadata.Destination.IsDomain() {
+		destination = "domain"
+	}
 	r.logger.InfoContext(ctx, "[app-route] engine=sing-box package=", pkg, " uid=", metadata.ProcessInfo.UserId,
-		" rule=", name, " outbound=", outbound, target, " network=", metadata.Network)
+		" rule=", name, " outbound=", outbound, target, " network=", metadata.Network, " destination=", destination)
 }
