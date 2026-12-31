@@ -1,0 +1,9 @@
+diff --git a/route/process_cache.go b/route/process_cache.go
+index 68594a5..bfff152 100644
+--- a/route/process_cache.go
++++ b/route/process_cache.go
+@@ -7 +6,0 @@ import (
+-	"strings"
+@@ -65 +64 @@ func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.Inboun
+-		r.logger.InfoContext(ctx, "found package name: ", strings.Join(processInfo.AndroidPackageNames, ", "))
++		r.logger.InfoContext(ctx, "found package name: ", packageLogLabel(processInfo.AndroidPackageNames))

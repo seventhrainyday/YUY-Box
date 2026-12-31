@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -561,4 +563,86 @@ func TestYuyAppRouteQUICDestination(t *testing.T) {
 			t.Fatal("QUIC must send the domain and map a different CDN reply back to the original TUN address")
 		}
 	}
+}
+
+type stalledAppDialer struct {
+	*appTestExit
+	ctx     context.Context
+	succeed bool
+}
+
+func (d *stalledAppDialer) ListenPacket(ctx context.Context, dest M.Socksaddr) (net.PacketConn, error) {
+	d.ctx = ctx
+	if d.succeed {
+		return &testQUICPacket{}, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (d *stalledAppDialer) DialContext(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
+	d.ctx = ctx
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type testQUICPacket struct{ net.PacketConn }
+
+func (*testQUICPacket) Close() error { return nil }
+
+type testQUICInbound struct {
+	N.PacketConn
+	failure error
+	onReady func()
+}
+
+func (*testQUICInbound) Close() error                       { return nil }
+func (p *testQUICInbound) HandshakeFailure(err error) error { p.failure = err; return nil }
+func (p *testQUICInbound) HandshakeSuccess() error {
+	p.onReady()
+	return net.ErrClosed // End this fixture before starting the packet copy loops.
+}
+
+func TestYuyAppRouteQUICDialBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewConnectionManager(t.Context(), log.NewNOPFactory().Logger())
+		meta := adapter.InboundContext{InboundType: C.TypeTun, Network: N.NetworkUDP, Protocol: C.ProtocolQUIC, Destination: M.ParseSocksaddr("cdn.example.org:443")}
+		for _, connect := range []bool{false, true} {
+			meta.UDPConnect = connect
+			in := &testQUICInbound{}
+			d := &stalledAppDialer{appTestExit: &appTestExit{tag: "p_selected"}}
+			closed := 0
+			start := time.Now()
+			m.NewPacketConnection(t.Context(), d, in, meta, func(error) { closed++ })
+			if elapsed := time.Since(start); elapsed != 1500*time.Millisecond || !errors.Is(in.failure, context.DeadlineExceeded) || closed != 1 {
+				t.Fatalf("no timely failure to TUN: elapsed=%v failure=%v closed=%d", elapsed, in.failure, closed)
+			}
+		}
+		meta.UDPConnect = false
+		d := &stalledAppDialer{appTestExit: &appTestExit{tag: "p_selected"}, succeed: true}
+		ready := false
+		in := &testQUICInbound{onReady: func() {
+			time.Sleep(6 * time.Second)
+			ready = d.ctx.Err() == nil
+		}}
+		m.NewPacketConnection(t.Context(), d, in, meta, nil)
+		if !ready || d.ctx.Err() == nil {
+			t.Fatal("healthy flow must stay live until close")
+		}
+		for _, change := range []func(*adapter.InboundContext){
+			func(v *adapter.InboundContext) { v.Network = N.NetworkTCP },
+			func(v *adapter.InboundContext) { v.InboundType = C.TypeSOCKS },
+			func(v *adapter.InboundContext) { v.Protocol = "" },
+			func(v *adapter.InboundContext) { v.Destination.Port = 8443 },
+		} {
+			other := meta
+			change(&other)
+			if isVLESSQUIC(d, other) {
+				t.Fatal("unrelated flow received HTTP/3 dial deadline")
+			}
+		}
+		d.tag = "direct"
+		if isVLESSQUIC(d, meta) {
+			t.Fatal("DIRECT must keep its own dial policy")
+		}
+	})
 }

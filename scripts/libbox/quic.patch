@@ -1,0 +1,24 @@
+diff --git a/route/conn.go b/route/conn.go
+index 66bdcf0..fbe4486 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -181,0 +182,9 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
++	// Limit the initial proxy dial only. An established HTTP/3 session must
++	// not inherit a deadline, even with a transport tied to this context.
++	var quicTimer *time.Timer
++	if isVLESSQUIC(this, metadata) {
++		var cancel context.CancelCauseFunc
++		ctx, cancel = context.WithCancelCause(ctx)
++		quicTimer = time.AfterFunc(quicDialBudget, func() { cancel(context.DeadlineExceeded) })
++		onClose = N.AppendClose(onClose, func(err error) { cancel(err) })
++	}
+@@ -189,0 +199,4 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
++		if quicTimer != nil && !quicTimer.Stop() {
++			common.Close(remoteConn)
++			err = context.DeadlineExceeded
++		}
+@@ -221,0 +235,4 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
++		if quicTimer != nil && !quicTimer.Stop() {
++			common.Close(remotePacketConn)
++			err = context.DeadlineExceeded
++		}

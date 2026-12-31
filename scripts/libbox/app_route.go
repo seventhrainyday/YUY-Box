@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -15,6 +16,7 @@ import (
 	"github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing-vmess/packetaddr"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/uot"
 )
 
@@ -131,4 +133,16 @@ func (r *Router) logAppRoute(ctx context.Context, metadata *adapter.InboundConte
 	}
 	r.logger.InfoContext(ctx, "[app-route] engine=sing-box package=", pkg, " uid=", metadata.ProcessInfo.UserId,
 		" rule=", name, " outbound=", outbound, target, " network=", metadata.Network, " destination=", destination)
+}
+
+// A stalled VLESS tunnel setup otherwise consumes the full TCP dial timeout
+// before TUN can signal failure to the HTTP/3 client. Never switch the exit.
+const quicDialBudget = 1500 * time.Millisecond
+
+func isVLESSQUIC(dialer N.Dialer, metadata adapter.InboundContext) bool {
+	if metadata.InboundType != C.TypeTun || metadata.Network != N.NetworkUDP || metadata.Protocol != C.ProtocolQUIC || metadata.Destination.Port != 443 {
+		return false
+	}
+	exit, ok := dialer.(adapter.Outbound)
+	return ok && exit.Type() == C.TypeVLESS
 }

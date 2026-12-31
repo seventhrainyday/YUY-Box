@@ -90,6 +90,7 @@ cd "$SOURCE"
 # 零上下文补丁依赖精确行号。校验归档内的目标文件，再在隔离目录中应用。
 sha256sum --check --strict <<'EOF'
 70f4c3f7ceda5cfdbb20e55266ea8731a9dacc0b86a17031677a032f07a532e2  route/route.go
+b50989d7dab59ef49f33a75ae549315c7865a54f910bad8d2b18a8d0ca5fa7a5  route/conn.go
 fa5ed106caee563f8e2306e4443fe9fa7500737e5f5f384e652679627dd6f6a9  route/router.go
 51234d8f85c872022c1ce11f168e9544e033405d228e4a092b907ac3219c4c1b  adapter/inbound.go
 6467523070f3bdc90f79c04522c119faa2b032e0a1a4578879e1c40e92cbbdf7  common/sniff/http.go
@@ -104,6 +105,7 @@ d78007cc49fc589f07ec423bb15193ea2ea4773c8847836c2c17208883ab0eaa  dns/transport/
 EOF
 git init -q
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/routes.patch"
+git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/quic.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/route-probe.patch"
 git apply --unidiff-zero --whitespace=error "$ROOT/scripts/libbox/fakeip.patch"
 cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" route/
