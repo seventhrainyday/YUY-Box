@@ -71,8 +71,9 @@ internal class RootSessionController(private val effects: Effects, private val p
     }
     suspend fun fault(token: Long, error: RootError) = mutex.withLock {
         if (sequence.get() != token) return@withLock
-        runCatching { effects.block() }
-        publish(RootStatus(RootPhase.FAILED_BLOCKED, error, generation = token))
+        val claimed = effects.residual()
+        if (claimed) runCatching { effects.block() }
+        publish(RootStatus(if (claimed) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED, error, generation = token))
     }
     suspend fun probeOnly(token: Long) = mutex.withLock {
         if (sequence.get() != token) return@withLock
@@ -82,8 +83,10 @@ internal class RootSessionController(private val effects: Effects, private val p
             if (effects.residual()) effects.block()
             publish(RootStatus(if (effects.residual()) RootPhase.FAILED_BLOCKED else RootPhase.STOPPED, generation = token, probePassed = true))
         } catch (failure: Exception) {
+            val claimed = effects.residual()
+            if (claimed) runCatching { effects.block() }
             if (sequence.get() == token) publish(RootStatus(
-                if (effects.residual()) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED,
+                if (claimed) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED,
                 (failure as? RootFailure)?.code ?: RootError.ROOT_KERNEL_UNSUPPORTED, generation = token,
             ))
         }

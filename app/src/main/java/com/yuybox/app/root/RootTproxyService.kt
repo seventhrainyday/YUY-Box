@@ -57,13 +57,11 @@ class RootTproxyService : Service() {
         }
         health?.cancel()
         val token = controller.accept()
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED && intent?.action == START) {
-            RootRuntime.status.value = RootStatus(if (effects.residual()) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED, RootError.ROOT_NOTIFICATION_DENIED)
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
+        val notificationDenied = Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED && intent?.action == START
         scope.launch {
-            when (intent?.action) {
+            if (notificationDenied) controller.fault(token, RootError.ROOT_NOTIFICATION_DENIED)
+            else when (intent?.action) {
                 START -> controller.start(token)
                 STOP -> controller.stop(token)
                 PROBE -> controller.probeOnly(token)
@@ -92,7 +90,7 @@ class RootTproxyService : Service() {
         // Firewall stays persistent if Android kills this service; never remove protection in onDestroy.
         runCatching { unregisterReceiver(packageReceiver) }
         scope.cancel()
-        if (RootRuntime.status.value.phase == RootPhase.RUNNING) {
+        if (effects.residual()) {
             java.io.File(RootRuntime.directory(this), "heartbeat").delete()
             RootRuntime.status.value = RootStatus(RootPhase.FAILED_BLOCKED, RootError.ROOT_PROCESS_DIED)
         }

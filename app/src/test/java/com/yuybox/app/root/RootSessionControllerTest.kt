@@ -83,6 +83,39 @@ class RootSessionControllerTest {
         assertFalse(states.last().blocksVpn)
         assertEquals(listOf("probe"), effects.calls)
     }
+    @Test fun failedProbeBlocksExistingOwnershipBeforePublishingFailure() = runTest {
+        val effects = Effects().apply { owned = true; failure = "probe" }
+        val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects) { state ->
+            assertEquals("block", effects.calls.last())
+            states += state
+        }
+        c.probeOnly(c.accept())
+        assertEquals(listOf("probe", "block"), effects.calls)
+        assertEquals(RootPhase.FAILED_BLOCKED, states.last().phase)
+        assertFalse(states.last().probePassed)
+        assertTrue(effects.owned)
+    }
+    @Test fun notificationFailureBlocksExistingSessionAndPreservesCleanupOwnership() = runTest {
+        val effects = Effects().apply { owned = true }
+        val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects) { state ->
+            assertEquals(listOf("block"), effects.calls)
+            states += state
+        }
+        c.fault(c.accept(), RootError.ROOT_NOTIFICATION_DENIED)
+        assertEquals(RootPhase.FAILED_BLOCKED, states.last().phase)
+        assertEquals(RootError.ROOT_NOTIFICATION_DENIED, states.last().error)
+        assertTrue(effects.owned)
+    }
+    @Test fun notificationFailureWithoutOwnershipDoesNotClaimNetworkBlocked() = runTest {
+        val effects = Effects(); val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add)
+        c.fault(c.accept(), RootError.ROOT_NOTIFICATION_DENIED)
+        assertTrue(effects.calls.isEmpty())
+        assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
+        assertFalse(states.last().blocksVpn)
+    }
     @Test fun stopWithoutRootOwnershipDoesNotRequestSuOrBlockVpn() = runTest {
         val effects = Effects().apply { failure = "probe" }; val states = mutableListOf<RootStatus>()
         val c = RootSessionController(effects, states::add); c.stop(c.accept())
