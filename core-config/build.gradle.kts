@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.gradle.api.tasks.testing.Test
 
 plugins {
     id("org.jetbrains.kotlin.jvm")
@@ -14,6 +15,21 @@ kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
     }
+}
+
+tasks.withType<Test>().configureEach {
+    val exportConfigs = providers.environmentVariable("YUYBOX_DUMP_KERNEL_CONFIGS").orNull == "1"
+    val updateGoldens = providers.environmentVariable("YUYBOX_UPDATE_GOLDEN").orNull == "1"
+    val exportLinuxSmoke = !providers.environmentVariable("YUYBOX_LINUX_SMOKE_DIR").orNull.isNullOrBlank()
+    inputs.property("strictEngineTests", providers.environmentVariable("YUYBOX_STRICT_ENGINE_TESTS").orElse("0"))
+    inputs.property("exportKernelConfigs", exportConfigs)
+    inputs.property("updateGoldens", updateGoldens)
+    inputs.property("exportLinuxSmoke", exportLinuxSmoke)
+    // Exported configurations contain this checkout's absolute working paths. Cached test
+    // reports cannot stand in for regenerating them, their working directories or goldens.
+    val writesFixtures = exportConfigs || updateGoldens || exportLinuxSmoke
+    outputs.upToDateWhen { !writesFixtures }
+    outputs.doNotCacheIf("Configuration exports and golden updates must execute in this checkout") { writesFixtures }
 }
 
 dependencies {

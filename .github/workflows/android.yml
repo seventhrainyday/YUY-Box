@@ -323,6 +323,15 @@ jobs:
           YUYBOX_LINUX_SMOKE_DIR: ${{ runner.temp }}/linux-smoke-configs
         run: ./gradlew --no-daemon --continue ${{ inputs.record_dependency_hashes && '--write-verification-metadata sha256' || '' }} :core-model:test :core-link:test :core-config:test :core-backup:test :app:testDebugUnitTest
 
+      - name: Verify configuration exports regenerate with the Gradle build cache enabled
+        if: ${{ !inputs.record_dependency_hashes && !inputs.refresh_config_goldens }}
+        env:
+          YUYBOX_UPDATE_GOLDEN: '0'
+          YUYBOX_DUMP_KERNEL_CONFIGS: '1'
+          YUYBOX_STRICT_ENGINE_TESTS: '1'
+          YUYBOX_LINUX_SMOKE_DIR: ${{ runner.temp }}/linux-smoke-configs
+        run: bash scripts/test-config-export-regeneration.sh
+
       - name: Check the generated Room schema against the reviewed migration
         run: git diff --exit-code -- app/schemas/com.yuybox.app.data.AppDatabase/
 
