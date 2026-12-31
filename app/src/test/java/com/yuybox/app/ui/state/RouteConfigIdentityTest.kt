@@ -53,21 +53,45 @@ class RouteConfigIdentityTest {
         val data = "private-data-marker"
         val live = ConfigFingerprint(engine, generated.format, generated.content, tun, data)
         val identity = RouteConfigIdentity.generate(input, engine, data)
+        val generation = ConfigFingerprint.generated(engine, generated.format, input)
         val applied = live.applied(7)
         val check = identity.log(input, engine, live.hash, 7)
         assertTrue("result=MATCH" in check && "generation=7" in check && "dnsCount=1" in check)
-        assertTrue(live.fields in applied && live.fields in check)
+        assertTrue("generation=7" in applied && generated.format.wire in applied)
         assertTrue("result=MISMATCH" in identity.log(input, engine, "other", 7))
         assertTrue("result=NO_APPLIED" in identity.log(input, engine, "", 0))
         for (cause in FingerprintBlock.entries) {
             val skipped = RouteConfigIdentity.generate(input, engine, data, cause)
             assertNull(skipped.hash)
             val line = skipped.log(input, engine, live.hash, 7)
-            assertTrue("result=$cause" in line && "expected=none" in line)
+            assertTrue("result=$cause" in line)
+            assertFalse("expected=" in line || "applied=" in line)
         }
         for (privateValue in listOf(node.id, node.name, node.server, node.fields.getValue(FieldKeys.UUID), rule.value,
             dns, tun, data, live.hash, checkNotNull(input.platform.routeProbe).password)) {
-            assertFalse(privateValue in check || privateValue in applied)
+            assertFalse(privateValue in check || privateValue in applied || privateValue in generation)
+        }
+    }
+
+    @Test fun logComparisonDoesNotDependOnFieldIdsAcrossKernelRestarts() {
+        for (engine in KernelEngine.entries) {
+            val original = request.copy(platform = request.platform.copy(lanDnsServers = listOf("192.0.2.1")))
+            val changed = original.copy(selectedProfileId = "replacement",
+                platform = original.platform.copy(lanDnsServers = listOf("192.0.2.2")))
+            val format = (EngineConfigs.generate(original, engine) as EngineConfigResult.Success).format
+            assertEquals(ConfigFingerprint.generated(engine, format, original), ConfigFingerprint.generated(engine, format, changed))
+            val first = ConfigFingerprint(engine, format, "config1", "tun1", "data1")
+            val second = ConfigFingerprint(engine, format, "config2", "tun2", "data2")
+            assertNotEquals(first.hash, second.hash)
+            assertEquals(first.applied(1), second.applied(1))
+
+            val before = RouteConfigIdentity.generate(original, engine, "data1")
+            val after = RouteConfigIdentity.generate(original, engine, "data2")
+            val committed = checkNotNull(before.hash)
+            val match = before.log(original, engine, committed, 1)
+            assertTrue("result=MATCH" in match)
+            assertEquals(match, after.log(original, engine, checkNotNull(after.hash), 1))
+            assertEquals(match.replace("result=MATCH", "result=MISMATCH"), after.log(original, engine, committed, 1))
         }
     }
 }

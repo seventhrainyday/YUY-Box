@@ -334,8 +334,7 @@ object ConnectionManager {
                     selected != null -> selected.name
                     else -> result.finalTag
                 }
-                PersistentLog.append("INFO", "[route-fingerprint] generated engine=${engine.wire} " +
-                    "config=${ConfigFingerprint.id(result.content)} ${ConfigFingerprint.inputs(request)}")
+                PersistentLog.append("INFO", ConfigFingerprint.generated(engine, result.format, request))
                 BuildOutcome.Success(
                     configJson = result.content,
                     warnings = result.warnings + autoIpv6Warnings + subscriptionWarnings + ruleSkipWarnings,

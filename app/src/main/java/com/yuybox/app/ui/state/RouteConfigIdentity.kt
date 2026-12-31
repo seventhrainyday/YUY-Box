@@ -35,8 +35,7 @@ internal class RouteConfigIdentity private constructor(
             else -> "MATCH"
         }
         return "[route-fingerprint] check engine=${engine.wire} generation=$generation result=$result " +
-            "applied=${ConfigFingerprint.id(applied)} expected=${ConfigFingerprint.id(hash)} " +
-            "${fingerprint?.fields.orEmpty()} ${ConfigFingerprint.inputs(request)}"
+            ConfigFingerprint.inputs(request)
     }
 
     companion object {
