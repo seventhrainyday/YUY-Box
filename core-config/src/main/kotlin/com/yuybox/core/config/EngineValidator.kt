@@ -47,7 +47,7 @@ internal class EngineValidator(
     private val profileIndexById = HashMap<String, Int>()
     private val groupIndexById = HashMap<String, Int>()
     private val profileIssueCache = HashMap<String, List<ConfigMessage>>()
-    private val invalidProfileIds = HashSet<String>()
+    private var invalidProfileIds: Set<String>? = null
     private val chainProblems = LinkedHashMap<String, String>()
     private var chainCycleGroups: Set<String> = emptySet()
 
@@ -136,7 +136,7 @@ internal class EngineValidator(
             }
         }
 
-        validateDetours(hardRefs)
+        invalidProfileIds = validateDetours(hardRefs)
         chainCycleGroups = findChainCycleGroups()
 
         validateGroups(referencedGroupIds, selectedGroupIds, hopGroupIds, ruleReferencedGroupIds)
@@ -414,7 +414,8 @@ internal class EngineValidator(
     }
 
     // ------------------------------------------------------------------ 链式（节点 detour）
-    private fun validateDetours(hardRefs: Set<String>) {
+    private fun validateDetours(hardRefs: Set<String>): Set<String> {
+        val invalidProfileIds = HashSet<String>()
         val canonical = ArrayList<Pair<Int, ProxyProfile>>()
         for ((index, profile) in profiles.withIndex()) {
             if (!profile.enabled) continue
@@ -456,7 +457,12 @@ internal class EngineValidator(
                 )
             }
         }
+        return invalidProfileIds
     }
+
+    // 编辑器跳过了全局节点检查。仅按需验证规则引用的节点及其前跳，与连接时共用能力判定。
+    private fun isProfileUsable(id: String): Boolean =
+        invalidProfileIds?.let { id !in it } ?: isDetourTargetValid(id)
 
     private fun isDetourTargetValid(targetId: String): Boolean {
         var current: String? = targetId
@@ -577,7 +583,7 @@ internal class EngineValidator(
                 )
             }
         }
-        if (supportedMemberCount(group.id) == 0) {
+        if (!hasSupportedMember(group.id)) {
             if (referenced && !ruleOnlyUnsupportedSelector) {
                 addError("EMPTY_GROUP", path, "分组「${safeName(group.name)}」没有当前内核可用的成员，但被规则或选中项引用", "向分组添加可用节点，或把规则/选中项改到其他出站")
             } else {
@@ -586,10 +592,10 @@ internal class EngineValidator(
         }
     }
 
-    private fun validateChainGroup(group: ProxyGroup, index: Int) {
+    private fun validateChainGroup(group: ProxyGroup, index: Int, reportMembers: Boolean = true) {
         val path = "groups[$index]"
         fun fail(code: String, memberPath: String, message: String, hint: String = "") {
-            addError(code, memberPath, message, hint)
+            if (reportMembers) addError(code, memberPath, message, hint)
             if (!chainProblems.containsKey(group.id)) chainProblems[group.id] = message
         }
         if (group.members.isEmpty()) {
@@ -624,7 +630,7 @@ internal class EngineValidator(
                 val issue = profileIssues(profile, profileIndex).firstOrNull { EngineCapabilities.isError(it) }
                 if (issue != null) {
                     fail(issue.code, memberPath, "链式分组的节点「${safeName(profile)}」在 ${engine.wire} 下不可用：${issue.message}", issue.hint)
-                } else if (profile.id in invalidProfileIds) {
+                } else if (!isProfileUsable(profile.id)) {
                     fail("CHAIN_NOT_READY", memberPath, "链式分组的节点「${safeName(profile)}」链式代理无效或不可用", "修正或移除该节点的链式代理设置")
                 }
                 continue
@@ -650,14 +656,14 @@ internal class EngineValidator(
                                 "链式跳不能引用分组「${safeName(member.name)}」：${hopCap.detail}",
                                 "把该跳改为具体节点",
                             )
-                            CapabilityStatus.PARTIAL -> addWarning(
+                            CapabilityStatus.PARTIAL -> if (reportMembers) addWarning(
                                 EngineCapabilities.CODE_PARTIAL_FEATURE, memberPath,
                                 "链式跳引用分组「${safeName(member.name)}」在 ${engine.wire} 下部分支持：${hopCap.detail}",
                                 hintFor("feature.chain_hop_group"),
                             )
                             CapabilityStatus.SUPPORTED -> Unit
                         }
-                        if (supportedMemberCount(member.id) == 0) {
+                        if (!hasSupportedMember(member.id)) {
                             fail("CHAIN_NOT_READY", memberPath, "链式跳引用的分组「${safeName(member.name)}」没有当前内核可用的成员", "向该分组添加可用节点")
                         }
                     }
@@ -668,16 +674,14 @@ internal class EngineValidator(
         }
     }
 
-    private fun supportedMemberCount(groupId: String): Int {
-        var count = 0
+    private fun hasSupportedMember(groupId: String): Boolean {
         for ((index, profile) in profiles.withIndex()) {
             if (!profile.enabled) continue
             if (profile.groupId != groupId) continue
             if (profileIndexById[profile.id] != index) continue
-            if (profile.id in invalidProfileIds) continue
-            count++
+            if (isProfileUsable(profile.id)) return true
         }
-        return count
+        return false
     }
 
     private fun findChainCycleGroups(): Set<String> {
@@ -928,7 +932,7 @@ internal class EngineValidator(
             error("MISSING_OUTBOUND", path, "规则引用的节点「${safeName(profile)}」已被禁用", "启用该节点或修改规则出站")
             return
         }
-        if (id in invalidProfileIds) {
+        if (!isProfileUsable(id)) {
             val issue = profileIssues(profile, index).firstOrNull { EngineCapabilities.isError(it) }
             error(
                 "MISSING_OUTBOUND", path,
@@ -952,6 +956,8 @@ internal class EngineValidator(
                 "把该分组类型改为「选择组」或「自动测速组」，或让规则指向具体节点",
             )
             GroupType.CHAIN -> {
+                // 单规则预检时只检查这条链，错误定位到当前规则的出站。
+                if (invalidProfileIds == null) validateChainGroup(group, index, reportMembers = false)
                 val problem = chainProblems[group.id]
                 if (problem != null) {
                     error("CHAIN_NOT_READY", path, "链式分组「${safeName(group.name)}」尚未就绪：$problem", "在链式代理编辑器中选择可用的跳并重新生成配置")
@@ -978,7 +984,7 @@ internal class EngineValidator(
                     )
                     CapabilityStatus.SUPPORTED -> Unit
                 }
-                if (supportedMemberCount(group.id) == 0) {
+                if (!hasSupportedMember(group.id)) {
                     error("MISSING_OUTBOUND", path, "规则引用的分组「${safeName(group.name)}」没有当前内核可用的成员", "向该分组添加可用节点")
                 }
             }
@@ -989,7 +995,7 @@ internal class EngineValidator(
                     CapabilityStatus.PARTIAL -> addWarning(EngineCapabilities.CODE_PARTIAL_FEATURE, path, "规则引用的分组「${safeName(group.name)}」：${cap.detail}", hintFor("feature.urltest_group"))
                     CapabilityStatus.SUPPORTED -> Unit
                 }
-                if (supportedMemberCount(group.id) == 0) {
+                if (!hasSupportedMember(group.id)) {
                     error("MISSING_OUTBOUND", path, "规则引用的分组「${safeName(group.name)}」没有当前内核可用的成员", "向该分组添加可用节点")
                 }
             }

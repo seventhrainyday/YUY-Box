@@ -13,6 +13,10 @@ import com.yuybox.core.model.RouteMode
 import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.RuleValues
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -77,6 +81,74 @@ class RuleValidationPreflightTest {
 
     private fun hasError(issues: List<ConfigMessage>, code: String, path: String): Boolean =
         issues.any { it.code == "ERROR_$code" && it.path == path }
+
+    private fun editor(req: ConfigRequest, engine: KernelEngine) = EngineCapabilities.rulePreflight(
+        engine, req.rules.single(), req.profiles, req.groups, req.settings,
+        platform = req.platform, packageUidMap = req.packageUidMap,
+    )
+
+    @Test
+    fun appSocksVersionsMatchFromEditorToGeneratedOutbound() {
+        for (version in listOf("4", "4a", "5")) for (engine in KernelEngine.entries) {
+            val socks = profile("exit", Protocols.SOCKS, mapOf(FieldKeys.SOCKS_VERSION to version))
+            val appRule = rule("r", RuleType.PACKAGE, "com.example.app", OutboundRefs.profile(socks.id))
+            val req = request(listOf(profile("default"), socks), rules = listOf(appRule))
+            val issues = editor(req, engine)
+            val result = EngineConfigs.generate(req, engine)
+            if (engine != KernelEngine.SING_BOX && version != "5") {
+                assertTrue("$engine SOCKS$version: $issues", issues.any {
+                    it.code == "ERROR_MISSING_OUTBOUND" && it.path == "rules[0].outbound" && "SOCKS5" in it.message
+                })
+                assertTrue(result is EngineConfigResult.Failure && result.errors.any {
+                    it.path == "profiles[1].fields.socksVersion" && "SOCKS5" in it.message
+                })
+            } else {
+                assertTrue("$engine SOCKS$version: $issues", EngineCapabilities.errorsOf(issues).isEmpty())
+                assertTrue("$engine SOCKS$version: $result", result is EngineConfigResult.Success)
+                if (engine == KernelEngine.SING_BOX) {
+                    // The native SOCKS4 guard depends on the exact version reaching the selected exit.
+                    result as EngineConfigResult.Success
+                    val tag = result.profileTags.getValue(socks.id)
+                    val exit = Json.parseToJsonElement(result.content).jsonObject.getValue("outbounds").jsonArray
+                        .map { it.jsonObject }.single { it["tag"]?.jsonPrimitive?.content == tag }
+                    assertEquals(version, exit.getValue("version").jsonPrimitive.content)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun editorChecksReferencedGroupAndDetourOnly() {
+        val socks = profile("legacy", Protocols.SOCKS, mapOf(FieldKeys.SOCKS_VERSION to "4"), groupId = "auto")
+        val detoured = profile("exit").copy(detourProfileId = socks.id)
+        val auto = group("auto", GroupType.URL_TEST)
+        val appRule = rule("r", RuleType.UID, "10123", OutboundRefs.group(auto.id))
+        val req = request(listOf(profile("default"), socks, detoured), listOf(auto), listOf(appRule))
+        for (engine in listOf(KernelEngine.MIHOMO, KernelEngine.XRAY)) {
+            assertTrue(hasError(editor(req, engine), "MISSING_OUTBOUND", "rules[0].outbound"))
+            assertTrue(EngineConfigs.generate(req, engine) is EngineConfigResult.Failure)
+            val viaDetour = req.copy(rules = listOf(appRule.copy(outbound = OutboundRefs.profile(detoured.id))))
+            assertTrue(hasError(editor(viaDetour, engine), "MISSING_OUTBOUND", "rules[0].outbound"))
+            assertTrue(EngineConfigs.generate(viaDetour, engine) is EngineConfigResult.Failure)
+            val chain = group("chain", GroupType.CHAIN, listOf("default", socks.id))
+            val chained = req.copy(
+                groups = req.groups + chain,
+                rules = listOf(appRule.copy(outbound = OutboundRefs.group(chain.id))),
+            )
+            assertTrue(hasError(editor(chained, engine), "CHAIN_NOT_READY", "rules[0].outbound"))
+            assertTrue(EngineConfigs.generate(chained, engine) is EngineConfigResult.Failure)
+            val mixed = req.copy(profiles = req.profiles + profile("compatible", groupId = auto.id))
+            assertTrue(EngineCapabilities.errorsOf(editor(mixed, engine)).isEmpty())
+            val generated = EngineConfigs.generate(mixed, engine)
+            assertTrue("$engine: $generated", generated is EngineConfigResult.Success)
+            generated as EngineConfigResult.Success
+            assertTrue("compatible" in generated.profileTags && socks.id !in generated.profileTags)
+            assertTrue(generated.warnings.any { it.code == "PROFILE_SKIPPED" && it.path == "profiles[1]" })
+            val direct = req.copy(rules = listOf(appRule.copy(outbound = OutboundRefs.DIRECT)))
+            assertTrue(EngineCapabilities.errorsOf(editor(direct, engine)).isEmpty())
+            assertTrue(EngineConfigs.generate(direct, engine) is EngineConfigResult.Success)
+        }
+    }
 
     @Test
     fun allEnginesAcceptTheSameAppAndUidRulesForEveryCommonOutbound() {
