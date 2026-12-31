@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # YUY-Box Mihomo JNI 构建入口（本机 / CI 都可用）：
-#   从 MetaCubeX/mihomo 钉版源码构建三 ABI 的 libmihomo.so，并打包为
+#   从 MetaCubeX/mihomo 钉版源码构建四 ABI 的 libmihomo.so，并打包为
 #   app/libs/libmihomo.aar（AndroidManifest.xml + jni/<abi>/libmihomo.so + 空 classes.jar）。
 #
 # 概要：
@@ -19,7 +19,7 @@
 #   MIHOMO_TAG      默认 v1.19.36（版本号 ldflags 固定为 v1.19.36）
 #   MIHOMO_REPO     mihomo git 仓库地址，默认 https://github.com/MetaCubeX/mihomo.git
 #   MIHOMO_COMMIT   期望 commit；v1.19.36 默认钉死
-#   TARGETS         默认 "arm64-v8a armeabi-v7a x86_64"（逗号或空格分隔）
+#   TARGETS         默认 "arm64-v8a armeabi-v7a x86 x86_64"（逗号或空格分隔）
 #   ANDROID_API     NDK API level，默认 24（minSdk 24）
 #   WORK            构建目录，默认 ${TMPDIR:-/tmp}/yuybox-mihomo-build
 #   OUT_AAR         输出路径，默认 <repo>/app/libs/libmihomo.aar
@@ -31,7 +31,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MIHOMO_TAG="${MIHOMO_TAG:-v1.19.36}"
 MIHOMO_REPO="${MIHOMO_REPO:-https://github.com/MetaCubeX/mihomo.git}"
-TARGETS="${TARGETS:-arm64-v8a armeabi-v7a x86_64}"
+TARGETS="${TARGETS:-arm64-v8a armeabi-v7a x86 x86_64}"
 TARGETS="${TARGETS//,/ }"
 ANDROID_API="${ANDROID_API:-24}"
 GO_BUILD_P="${GO_BUILD_P:-1}"
@@ -45,8 +45,8 @@ log() { echo "==> $*"; }
 [ -n "${TARGETS// /}" ] || die "TARGETS is empty"
 for abi in $TARGETS; do
   case "$abi" in
-    arm64-v8a|armeabi-v7a|x86_64) ;;
-    *) die "unsupported ABI in TARGETS: $abi (supported: arm64-v8a armeabi-v7a x86_64)" ;;
+    arm64-v8a|armeabi-v7a|x86|x86_64) ;;
+    *) die "unsupported ABI in TARGETS: $abi (supported: arm64-v8a armeabi-v7a x86 x86_64)" ;;
   esac
 done
 
@@ -261,6 +261,11 @@ for abi in $TARGETS; do
       goarch=arm
       goarm="7"
       clang="armv7a-linux-androideabi${ANDROID_API}-clang"
+      ;;
+    x86)
+      goarch=386
+      goarm=""
+      clang="i686-linux-android${ANDROID_API}-clang"
       ;;
     x86_64)
       goarch=amd64

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # 校验三内核 ABI 分包 APK：
-#   - 每个 APK 只包含一个 ABI 的原生库目录（arm64-v8a / armeabi-v7a / x86_64），不做 universal；
+#   - 每个 APK 只包含一个 ABI 的原生库目录（arm64-v8a / armeabi-v7a / x86 / x86_64），不做 universal；
 #   - 该 ABI 的 .so 集合包含三个内核 AAR 在该 ABI 下的全部 .so（三内核都打进）；
 #     非内核依赖自带的 .so 允许存在，但内核 AAR 的 .so 不允许错放到别的 ABI；
 #   - apksigner verify 通过；
-#   - 每个构建类型（debug/release）恰好各有 3 个 ABI APK；
+#   - 每个构建类型（debug/release）恰好各有 4 个 ABI APK；
 #   - 输出每个 APK 的体积与内核 .so，并写入 app/build/outputs/apk-sizes.txt。
 #
 # 用法：scripts/verify-apk-abis.sh [apk-root]（默认 app/build/outputs/apk；可同时含 debug/release）
@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 APK_ROOT="${1:-$ROOT/app/build/outputs/apk}"
-ABIS=(arm64-v8a armeabi-v7a x86_64)
+ABIS=(arm64-v8a armeabi-v7a x86 x86_64)
 AARS=("$ROOT/app/libs/libbox.aar" "$ROOT/app/libs/libmihomo.aar" "$ROOT/app/libs/libxray.aar")
 SIZES_FILE="$ROOT/app/build/outputs/apk-sizes.txt"
 
@@ -83,6 +83,7 @@ for apk in "${APKS[@]}"; do
   abi_count="$(printf '%s\n' "$apk_abis" | grep -c . || true)"
   [ "$abi_count" -eq 1 ] || fail "$rel 混入多个 ABI: $(printf '%s' "$apk_abis" | tr '\n' ' ')"
   abi="$apk_abis"
+  [[ "$(basename "$apk")" == "app-$abi-$build_type.apk" ]] || fail "$rel 文件名与实际 ABI 不匹配: $abi"
   case " ${ABIS[*]} " in
     *" $abi "*) ;;
     *) fail "$rel 含未声明的 ABI: $abi" ;;
@@ -120,10 +121,10 @@ for apk in "${APKS[@]}"; do
   fi
 done
 
-# 每个构建类型必须恰好覆盖三个 ABI。
+# 每个构建类型必须恰好覆盖四个 ABI。
 for build_type in $TYPES; do
   for abi in "${ABIS[@]}"; do
-    [ -n "${SEEN["$build_type:$abi"]:-}" ] || fail "$build_type 构建缺少 $abi APK（应生成 3 个 ABI 分包，不做 universal）"
+    [ -n "${SEEN["$build_type:$abi"]:-}" ] || fail "$build_type 构建缺少 $abi APK（应生成 4 个 ABI 分包，不做 universal）"
   done
   echo "ok: $build_type 覆盖 ${ABIS[*]}" | tee -a "$SIZES_FILE"
 done

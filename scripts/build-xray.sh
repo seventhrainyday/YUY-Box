@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # YUY-Box Xray 内核构建入口（CI 与本机都用它）：
-#   从 XTLS/Xray-core 钉版源码（v26.12.22）交叉编译三 ABI 的
+#   从 XTLS/Xray-core 钉版源码（v26.12.22）交叉编译四 ABI 的
 #   app/libs/libxray.aar（AndroidManifest.xml + jni/<abi>/libxray.so）。
 #
 # xray-jni/ 是 Go module（module yuybox/xray-jni，go 1.27）+ 最小 Go 封装 + JNI C shim
@@ -17,7 +17,7 @@
 #
 # 可选环境变量：
 #   XRAY_TAG      默认 v26.12.22（F 线 CI 版本断言读取本变量）
-#   TARGETS       默认 arm64-v8a,armeabi-v7a,x86_64（逗号分隔，可覆盖，如只构建 arm64-v8a）
+#   TARGETS       默认 arm64-v8a,armeabi-v7a,x86,x86_64（逗号分隔，可覆盖，如只构建 arm64-v8a）
 #   ANDROID_API   默认 24（minSdk 26 的 App 可加载）
 #   WORK          构建目录，默认 ${TMPDIR:-/tmp}/yuybox-xray-build
 #   OUT_AAR       输出路径，默认 <repo>/app/libs/libxray.aar
@@ -26,12 +26,12 @@
 #   JAVA17_HOME   JDK 17 的 JAVA_HOME
 #   GOGC / GOMEMLIMIT 等 Go 内存参数原样继承（1 vCPU/1.5GB 容器可设 GOMEMLIMIT=1GiB）
 #
-# 产物不含预编译二进制：每次从钉版源码编译的三个 ABI .so 打进单独 AAR。
+# 产物不含预编译二进制：每次从钉版源码编译的四个 ABI .so 打进单独 AAR。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 XRAY_TAG="${XRAY_TAG:-v26.12.22}"
-TARGETS="${TARGETS:-arm64-v8a,armeabi-v7a,x86_64}"
+TARGETS="${TARGETS:-arm64-v8a,armeabi-v7a,x86,x86_64}"
 ANDROID_API="${ANDROID_API:-24}"
 WORK="${WORK:-${TMPDIR:-/tmp}/yuybox-xray-build}"
 OUT_AAR="${OUT_AAR:-$ROOT/app/libs/libxray.aar}"
@@ -236,11 +236,14 @@ for raw_abi in "${ABI_LIST[@]}"; do
     armeabi-v7a)
       goarch="arm"; goarm="7"; clang_prefix="armv7a-linux-androideabi"
       ;;
+    x86)
+      goarch="386"; goarm=""; clang_prefix="i686-linux-android"
+      ;;
     x86_64)
       goarch="amd64"; goarm=""; clang_prefix="x86_64-linux-android"
       ;;
     *)
-      fail "unsupported ABI '$abi' (supported: arm64-v8a, armeabi-v7a, x86_64)"
+      fail "unsupported ABI '$abi' (supported: arm64-v8a, armeabi-v7a, x86, x86_64)"
       ;;
   esac
   cc_bin="$NDK_BIN/${clang_prefix}${ANDROID_API}-clang"

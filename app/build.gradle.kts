@@ -138,9 +138,9 @@ android {
         abi {
             isEnable = true
             reset()
-            // 三个内核 AAR 均包含 arm64-v8a / armeabi-v7a / x86_64；每个 ABI 一个 APK，不做 universal，
+            // 三个内核 AAR 均包含 arm64-v8a / armeabi-v7a / x86 / x86_64；每个 ABI 一个 APK，不做 universal，
             // 也不按需下载内核（内核 so 全部随 APK 打包）。
-            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            include("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
             isUniversalApk = false
         }
     }

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# 构建后断言：三个内核 AAR 都存在，且每个 AAR 都含 arm64-v8a / armeabi-v7a / x86_64 的 .so。
+# 构建后断言：三个内核 AAR 都存在，且每个 AAR 都含 arm64-v8a / armeabi-v7a / x86 / x86_64 的 .so。
 # AAR 内原生库标准布局为 jni/<abi>/*.so（同时兼容 lib/<abi>/*.so）。
 # 任一缺失/为空/缺 ABI 都直接失败；CI 不允许跳过或使用占位二进制。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ABIS=(arm64-v8a armeabi-v7a x86_64)
+ABIS=(arm64-v8a armeabi-v7a x86 x86_64)
 AARS=(
   "app/libs/libbox.aar:sing-box"
   "app/libs/libmihomo.aar:Mihomo"
@@ -31,4 +31,4 @@ for entry in "${AARS[@]}"; do
   done
 done
 
-echo "Kernel AAR assertions passed: all three AARs contain arm64-v8a / armeabi-v7a / x86_64 .so"
+echo "Kernel AAR assertions passed: all three AARs contain arm64-v8a / armeabi-v7a / x86 / x86_64 .so"

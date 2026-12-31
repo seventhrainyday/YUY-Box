@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # YUY-Box 唯一的内核构建入口（CI 与本机都用它）：
-# 从 SagerNet/sing-box v1.14.12 源码用 gomobile 构建三 ABI（arm64-v8a / armeabi-v7a / x86_64）
+# 从 SagerNet/sing-box v1.14.12 源码用 gomobile 构建四 ABI（arm64-v8a / armeabi-v7a / x86 / x86_64）
 # 的 app/libs/libbox.aar。
 #
 # 依赖（脚本只做探测，不写死本机路径）：
@@ -11,7 +11,7 @@
 #
 # 可选环境变量：
 #   SING_BOX_TAG    只接受已验证补丁的 v1.14.12
-#   TARGETS         默认 android/arm64,android/arm,android/amd64
+#   TARGETS         默认 android/arm64,android/arm,android/386,android/amd64
 #   WORK            构建目录，默认 ${TMPDIR:-/tmp}/yuybox-libbox-build
 #   OUT_AAR         输出路径，默认 <repo>/app/libs/libbox.aar
 #   JAVA17_HOME     JDK 17 的 JAVA_HOME（默认探测 /usr/lib/jvm/*17* 或当前 JAVA_HOME）
@@ -20,7 +20,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SING_BOX_TAG="${SING_BOX_TAG:-v1.14.12}"
 SING_BOX_COMMIT="68c269c0f816ab3740a29f8531ba544e56694506"
 [ "$SING_BOX_TAG" = v1.14.12 ] || { echo "error: unsupported sing-box tag for Android patches" >&2; exit 1; }
-TARGETS="${TARGETS:-android/arm64,android/arm,android/amd64}"
+TARGETS="${TARGETS:-android/arm64,android/arm,android/386,android/amd64}"
 WORK="${WORK:-${TMPDIR:-/tmp}/yuybox-libbox-build}"
 OUT_AAR="${OUT_AAR:-$ROOT/app/libs/libbox.aar}"
 
@@ -104,7 +104,7 @@ cp "$ROOT/scripts/libbox/fakeip_cache_test.go" dns/transport/fakeip/
 cp "$ROOT/scripts/libbox/route_probe_test.go" daemon/
 CGO_ENABLED=0 go test -count=1 -v -run '^TestYuy(AppRoute|FakeIP|RouteProbe)' ./route ./dns/transport/fakeip ./daemon
 
-# --- gomobile bind（三 ABI） ---
+# --- gomobile bind（四 ABI） ---
 mkdir -p "$(dirname "$OUT_AAR")"
 rm -f "$OUT_AAR"
 gomobile bind \

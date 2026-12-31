@@ -102,15 +102,24 @@ class CiEvidenceTest(unittest.TestCase):
         result = module.verify(self.root, SHA)
         signer = 'b' * 64
         out = self.root / 'output'
-        env = dict(GITHUB_SHA=SHA, GITHUB_RUN_ID='123', SIGNER_SHA256=signer)
+        hashes = [f'{str(i) * 64}  app-{abi}-release.apk'
+                  for i, abi in enumerate(('arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'))]
+        env = dict(GITHUB_SHA=SHA, GITHUB_RUN_ID='123', SIGNER_SHA256=signer, SPLIT_HASHES='\n'.join(hashes))
         with patch.dict('os.environ', env):
             for key in env:
                 with patch.dict('os.environ', {key: ''}), self.assertRaises(ValueError):
                     module.signed_docs(result, out)
                 self.assertFalse(out.exists())
+            for invalid in (hashes[:2] + hashes[3:], hashes + hashes[:1], hashes[:3] + hashes[2:3],
+                            [hashes[0][1:]] + hashes[1:]):
+                with patch.dict('os.environ', SPLIT_HASHES='\n'.join(invalid)), self.assertRaises(ValueError):
+                    module.signed_docs(result, out)
             module.signed_docs(result, out, Path(__file__).resolve().parent.parent / 'docs')
         for name in ('1.0.18-audit.md', '1.0.18-validation.md'):
-            header = (out / name).read_text().split('\n\n', 3)[2]
+            report = (out / name).read_text()
+            for line in hashes:
+                self.assertIn(line, report)
+            header = report.split('\n\n', 3)[2]
             for token in (SHA, '123', signer, 'API 26', 'API 34', '47', f'yuybox-apks-{SHA}-release'):
                 self.assertIn(token, header)
 

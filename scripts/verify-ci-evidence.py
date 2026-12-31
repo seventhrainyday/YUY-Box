@@ -256,6 +256,11 @@ def signed_docs(result, destination, source=Path('docs')):
     require(os.environ['GITHUB_SHA'] == sha, 'Signed build SHA mismatch')
     require(re.fullmatch(r'[1-9][0-9]*', run), 'Invalid workflow run ID')
     require(re.fullmatch(r'[a-f0-9]{64}', signer), 'Missing verified APK signer')
+    hashes = os.environ['SPLIT_HASHES'].splitlines()
+    abis = ('arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64')
+    require(len(hashes) == len(abis) and all(
+        re.fullmatch(r'[0-9a-f]{64}  app-' + abi + r'-release\.apk', line)
+        for abi, line in zip(abis, hashes)), 'Invalid signed split inventory')
     lines = [
         '## 本次签名构建的 CI 验证结果',
         '',
@@ -267,8 +272,9 @@ def signed_docs(result, destination, source=Path('docs')):
         lines.append(f'- API {api} 通过 {record["totals"]["passed"]} 项，'
                      f'核验 {record["vpn_flows"]} 条 VPN 流量和 {record["component_pngs"]} 张组件截图。')
     lines.extend([
-        f'- 三个 ABI 的 APK 均通过签名和三核库检查，证书 SHA-256 为 `{signer}`。',
-        f'- 同轮安装包产物为 `yuybox-apks-{sha}-release`。手机验收单独记录。', '', '',
+        f'- 四个 ABI 的 APK 均通过签名和三核库检查，证书 SHA-256 为 `{signer}`。',
+        f'- 同轮安装包产物为 `yuybox-apks-{sha}-release`。手机验收单独记录。',
+        '', '### 安装包 SHA-256', '', '```text', *hashes, '```', '', '',
     ])
     destination.mkdir()
     for name in ('1.0.18-audit.md', '1.0.18-validation.md'):

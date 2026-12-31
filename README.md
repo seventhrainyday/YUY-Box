@@ -277,7 +277,7 @@ W 轮（收尾轮）已完成：守卫接管 GuardTakeoverGate 原子化、hard 
 
 ## 安装
 
-- 要求：Android 8.0+（API 26），arm64-v8a / armeabi-v7a / x86_64 三套 ABI 分包。
+- 要求：Android 8.0+（API 26），arm64-v8a / armeabi-v7a / x86 / x86_64 四套 ABI 分包。
 - 从 [Releases](https://github.com/seventhrainyday/YUY-Box/releases) 或 [Actions](https://github.com/seventhrainyday/YUY-Box/actions/workflows/android.yml) 的 Artifacts 下载与设备架构对应的 APK 安装。
 - 首次连接 VPN 会弹出系统「VPN 连接请求」，需允许。
 
@@ -334,21 +334,21 @@ scripts/build-libbox.sh
 
 ```bash
 # Mihomo v1.19.36（钉版 commit d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0）：
-#   scripts/build-mihomo.sh + mihomo-jni/（Go c-shared，NDK clang 交叉编译三 ABI）
+#   scripts/build-mihomo.sh + mihomo-jni/（Go c-shared，NDK clang 交叉编译四 ABI）
 bash scripts/build-mihomo.sh
-# 产物：app/libs/libmihomo.aar（jni/arm64-v8a、jni/armeabi-v7a、jni/x86_64 的 libmihomo.so）
+# 产物：app/libs/libmihomo.aar（jni/arm64-v8a、jni/armeabi-v7a、jni/x86、jni/x86_64 的 libmihomo.so）
 
 # Xray-core v26.12.22：
 #   scripts/build-xray.sh + xray-jni/（Go module，Go 1.27 GOTOOLCHAIN=auto，-buildmode=c-shared）
 bash scripts/build-xray.sh
 # 产物：app/libs/libxray.aar（jni/<abi>/libxray.so；原生 TUN 由 Xray tun inbound 读取 xray.tun.fd）
 
-# 断言：版本一致 + 三个 AAR 都含三 ABI 的 .so（CI 与本地共用）
+# 断言：版本一致 + 三个 AAR 都含四 ABI 的 .so（CI 与本地共用）
 bash scripts/assert-kernel-versions.sh
 bash scripts/assert-kernel-aars.sh
 ```
 
-依赖：Go（sing-box gomobile 需 1.26；Mihomo ≥1.20；Xray 需 Go 1.27，脚本自动用 `GOTOOLCHAIN=auto` 拉取）、Android SDK/NDK 28（`ANDROID_NDK_HOME` 或探测 SDK 下 `ndk/28*`）、JDK 17 的 `jni.h`（`JAVA17_HOME`/`JAVA_HOME` 或 NDK sysroot）。脚本支持 `TARGETS` 只构建单 ABI（如容器内 `TARGETS=arm64-v8a`），CI 构建三 ABI。
+依赖：Go（sing-box gomobile 需 1.26；Mihomo ≥1.20；Xray 需 Go 1.27，脚本自动用 `GOTOOLCHAIN=auto` 拉取）、Android SDK/NDK 28（`ANDROID_NDK_HOME` 或探测 SDK 下 `ndk/28*`）、JDK 17 的 `jni.h`（`JAVA17_HOME`/`JAVA_HOME` 或 NDK sysroot）。脚本支持 `TARGETS` 只构建单 ABI（如容器内 `TARGETS=arm64-v8a`），CI 构建四 ABI。
 
 ### 3. 构建 APK
 
@@ -402,7 +402,7 @@ XRAY_BIN=/tmp/xray-v26.12.22/xray \
 
 - 触发：push 到 `main` / `fix/*` / PR / 手动 `workflow_dispatch`；推送 `v*` 标签时自动创建 GitHub Release 并附上 APK。
 - 1.0.15 起 CI 结构：`redaction` job（脱敏扫描，全分支运行）→ `build`（`needs: redaction`）；`fix/*` push 跑单元测试 + lint，发布/签名步骤仅在 main / tag / PR / dispatch 触发。
-- 每次流程：安装 Android SDK/NDK 28 + Go 1.27.5 + gomobile → `scripts/assert-kernel-versions.sh` 断言三内核脚本/版本一致 → **分别缓存并构建**三内核 AAR：`libbox.aar`（sing-box 1.14.12，`scripts/build-libbox.sh`）、`libmihomo.aar`（Mihomo v1.19.36，`scripts/build-mihomo.sh`，cache key 含脚本与 `mihomo-jni/**` hash）、`libxray.aar`（Xray v26.12.22，`scripts/build-xray.sh`，cache key 含脚本与 `xray-jni/**` hash）；任一构建失败 job 直接失败，不 continue-on-error → `scripts/assert-kernel-aars.sh` 断言三个 AAR 都含 arm64-v8a/armeabi-v7a/x86_64 的 `.so` → 跑全部单元测试 → lint → 构建 APK（按 ABI 分包）→ 断言 tag 版本与 BuildConfig 三内核版本 → `scripts/verify-apk-abis.sh` 验签、断言每 ABI APK 只含对应 ABI 的三内核 so 并输出 `apk-sizes.txt` → 上传 Artifacts。
+- 每次流程：安装 Android SDK/NDK 28 + Go 1.27.5 + gomobile → `scripts/assert-kernel-versions.sh` 断言三内核脚本/版本一致 → **分别缓存并构建**三内核 AAR：`libbox.aar`（sing-box 1.14.12，`scripts/build-libbox.sh`）、`libmihomo.aar`（Mihomo v1.19.36，`scripts/build-mihomo.sh`，cache key 含脚本与 `mihomo-jni/**` hash）、`libxray.aar`（Xray v26.12.22，`scripts/build-xray.sh`，cache key 含脚本与 `xray-jni/**` hash）；任一构建失败 job 直接失败，不 continue-on-error → `scripts/assert-kernel-aars.sh` 断言三个 AAR 都含 arm64-v8a/armeabi-v7a/x86/x86_64 的 `.so` → 跑全部单元测试 → lint → 构建 APK（按 ABI 分包）→ 断言 tag 版本与 BuildConfig 三内核版本 → `scripts/verify-apk-abis.sh` 验签、断言每 ABI APK 只含对应 ABI 的三内核 so 并输出 `apk-sizes.txt` → 上传 Artifacts。
 - 已配置仓库 Secrets（`YUYBOX_KEYSTORE_BASE64`、`YUYBOX_KEYSTORE_PASSWORD`、`YUYBOX_KEY_ALIAS`、`YUYBOX_KEY_PASSWORD`）时产出**签名 Release APK**；未配置时只产出 debug APK。
 - 注意：libbox 编译约 8–10 分钟；三个内核均固定使用 NDK `28.0.13004108`（`libcronet.a` 需要 NDK 28）。Mihomo/Xray 自建 JNI AAR 编译时间以 CI 为准。
 
@@ -700,7 +700,7 @@ Repository（StateFlow，后台线程）
 - 备份文件可选口令加密（PBKDF2-HMAC-SHA256 12 万次 + AES-256-GCM），口令不写入文件。
 - `allowBackup=false`、`dataExtractionRules` 排除全部数据。
 - 签名 keystore 不提交进仓库；发布前用 `apksigner verify` 校验，并做覆盖安装验证。
-- 三个内核 AAR（libbox/libmihomo/libxray）只从钉版源码自建，均不入库；`scripts/assert-kernel-versions.sh` 断言脚本、BuildConfig 与 core-model 常量版本一致；CI 检查 AAR 三 ABI 与 APK 按 ABI 分包内容，禁止静默使用占位/未知二进制。
+- 三个内核 AAR（libbox/libmihomo/libxray）只从钉版源码自建，均不入库；`scripts/assert-kernel-versions.sh` 断言脚本、BuildConfig 与 core-model 常量版本一致；CI 检查 AAR 四 ABI 与 APK 按 ABI 分包内容，禁止静默使用占位/未知二进制。
 - 仓库测试/文档只使用假地址（`example.com`、`198.51.100.x`）与假凭据。
 
 ## 许可证与致谢

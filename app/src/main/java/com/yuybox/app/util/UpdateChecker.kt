@@ -269,7 +269,7 @@ object UpdateChecker {
     }
 
     /**
-     * 只选 APK 资产：优先当前设备 ABI 对应的分包（arm64-v8a / armeabi-v7a / x86_64），
+     * 只选 APK 资产：优先当前设备 ABI 对应的分包（arm64-v8a / armeabi-v7a / x86 / x86_64），
      * 其次 universal；都没有时返回 null，由 UI 回退到 release 页面。
      */
     private fun pickApkAsset(release: ReleaseCandidate, preferredAbi: String?): ReleaseAsset? {

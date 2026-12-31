@@ -160,7 +160,7 @@ jobs:
           path: app/libs/libxray.aar
           key: libxray-26.12.22-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**', 'core-config/src/test/resources/golden/xray/*.json') }}
 
-      - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86_64 .so
+      - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86 / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
 
       - name: Prepare local.properties
@@ -243,6 +243,7 @@ jobs:
     outputs:
       build_type: ${{ steps.build.outputs.build_type }}
       signer: ${{ steps.signer.outputs.sha256 }}
+      splits: ${{ steps.signer.outputs.splits }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -297,7 +298,7 @@ jobs:
           path: app/libs/libxray.aar
           key: libxray-26.12.22-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**', 'core-config/src/test/resources/golden/xray/*.json') }}
 
-      - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86_64 .so
+      - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86 / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
 
       - name: Resolve version and signing flags from tag
@@ -456,7 +457,7 @@ jobs:
           expected=64181674ac5d44001db1ea965e22ddff1127d0c629875b557291eca9f4b965b0
           shopt -s nullglob
           apks=(app/build/outputs/apk/release/*.apk)
-          [[ ${#apks[@]} -eq 3 ]]
+          [[ ${#apks[@]} -eq 4 ]]
           for apk in "${apks[@]}"; do
             "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$apk" |
               awk -v expected="$expected" '
@@ -470,6 +471,12 @@ jobs:
               ' || { echo "::error::Missing or unexpected release signer: $apk"; exit 1; }
           done
           echo "sha256=$expected" >> "$GITHUB_OUTPUT"
+          cd app/build/outputs/apk/release
+          {
+            echo 'splits<<SPLITS'
+            sha256sum app-{arm64-v8a,armeabi-v7a,x86,x86_64}-release.apk
+            echo 'SPLITS'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload APK artifacts
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
@@ -503,6 +510,7 @@ jobs:
       - name: Verify raw results and manifests against checkout HEAD
         env:
           SIGNER_SHA256: ${{ needs.build.outputs.signer }}
+          SPLIT_HASHES: ${{ needs.build.outputs.splits }}
           APK_TYPE: ${{ needs.build.outputs.build_type }}
         run: |
           args=()
@@ -541,15 +549,17 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          SPLIT_HASHES: ${{ needs.build.outputs.splits }}
         run: |
           set -euo pipefail
           TAG="$GITHUB_REF_NAME"
           # download-artifact 保留上传时的相对目录（release/...），递归查找全部 APK。
           mapfile -t APKS < <(find apks -type f -name '*.apk' | sort)
-          if [ "${#APKS[@]}" -eq 0 ]; then
-            echo "::error::No APK files found under apks/"
+          if [ "${#APKS[@]}" -ne 4 ]; then
+            echo "::error::Expected exactly four signed APKs under apks/"
             exit 1
           fi
+          (cd apks/apk/release && sha256sum --check --strict <<< "$SPLIT_HASHES")
           printf 'Uploading: %s\n' "${APKS[@]}"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" "${APKS[@]}" --repo "${{ github.repository }}" --clobber
