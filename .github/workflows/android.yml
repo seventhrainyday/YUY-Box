@@ -590,9 +590,10 @@ jobs:
           (cd apks/apk/release && sha256sum --check --strict <<< "$SPLIT_HASHES")
           python3 scripts/release_notes.py > "$RUNNER_TEMP/notes.md"
           printf 'Uploading: %s\n' "${APKS[@]}"
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${APKS[@]}" --repo "${{ github.repository }}" --clobber
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${APKS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
           else
-            gh release create "$TAG" "${APKS[@]}" --repo "${{ github.repository }}" --verify-tag \
+            gh release create "$TAG" "${APKS[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "YUY-Box $TAG" --notes-file "$RUNNER_TEMP/notes.md"
           fi
