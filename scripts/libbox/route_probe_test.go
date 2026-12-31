@@ -140,6 +140,7 @@ func TestYuyRouteProbeTLS(t *testing.T) {
 		t.Fatal("authenticated TLS tunnel did not reach the sink exactly once")
 	}
 }
+
 func TestYuyRouteProbeHealthStatus(t *testing.T) {
 	ctx := include.Context(context.Background())
 	svc := daemon.NewStartedService(daemon.ServiceOptions{Context: ctx, LogMaxLines: 16})
@@ -181,5 +182,11 @@ func TestYuyRouteProbeHealthStatus(t *testing.T) {
 	}
 	if _, err := server.ProbeHealth("missing", "", 2000); err == nil {
 		t.Fatal("unknown tag accepted")
+	}
+	if err := server.CloseService(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.ProbeHealth("p_fixture", "", 2000); err == nil {
+		t.Fatal("stopped service reported a node result")
 	}
 }

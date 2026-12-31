@@ -116,7 +116,10 @@ cp "$ROOT/scripts/libbox/app_route.go" "$ROOT/scripts/libbox/app_route_test.go" 
 cp "$ROOT/scripts/libbox/fakeip_cache_test.go" dns/transport/fakeip/
 cp "$ROOT/scripts/libbox/health_probe.go" experimental/libbox/
 cp "$ROOT/scripts/libbox/route_probe_test.go" daemon/
-CGO_ENABLED=0 go test -count=1 -v -run '^TestYuy(AppRoute|FakeIP|RouteProbe)' ./route ./dns/transport/fakeip ./daemon
+CGO_ENABLED=0 go test -count=1 -v -run '^TestYuy(AppRoute|FakeIP)' ./route ./dns/transport/fakeip
+# The daemon tests instantiate the same libbox CommandServer as Android.
+# Its upstream oomprofile package links runtime/pprof internals.
+CGO_ENABLED=0 go test -count=1 -v -ldflags='-checklinkname=0' -run '^TestYuyRouteProbe' ./daemon
 
 # --- gomobile bind（四 ABI） ---
 mkdir -p "$(dirname "$OUT_AAR")"
