@@ -71,7 +71,7 @@ android {
     compileSdk = 37
     compileSdkMinor = 1
     sourceSets["androidTest"].assets.srcDir("$projectDir/schemas")
-    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/buildIdentity/assets"))
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/buildIdentity/assets").get().asFile)
 
     defaultConfig {
         applicationId = "com.yuybox.app"
