@@ -1,6 +1,7 @@
 package com.yuybox.app.engine
 
 import com.yuybox.app.logging.LogReplayDeduplicator
+import com.yuybox.app.logging.KernelLogSampler
 
 /**
  * 统一日志级别。ordinal 与 ServiceState 的 LEVEL_* 常量一致（0 panic .. 6 trace）。
@@ -198,10 +199,17 @@ class EngineLogSeqGate(
 ) {
     private var highWater = 0L
     private val replayDedup = LogReplayDeduplicator(replayDedupMaxEntries)
+    private val sampler = KernelLogSampler()
 
     @Synchronized
-    fun filter(entries: List<EngineLog>, threshold: Int = EngineLogLevel.TRACE.ordinal): List<EngineLog> {
+    fun filter(
+        entries: List<EngineLog>,
+        threshold: Int = EngineLogLevel.TRACE.ordinal,
+        engine: String = "kernel",
+        now: Long = System.currentTimeMillis(),
+    ): List<EngineLog> {
         val out = ArrayList<EngineLog>(entries.size)
+        out += sampler.drain(now).filter { it.level.ordinal <= threshold }
         for (entry in entries) {
             if (entry.seq > 0L) {
                 if (entry.seq <= highWater) continue
@@ -211,14 +219,21 @@ class EngineLogSeqGate(
             // and avoid evicting visible lines from the deduplication cache.
             if (!entry.pinned && entry.level.ordinal > threshold) continue
             if (!replayDedup.accept(entry.message)) continue
-            out += entry
+            out += sampler.sample(entry, engine, now)
         }
         return out
     }
 
     @Synchronized
+    fun flushSamples(
+        threshold: Int = EngineLogLevel.TRACE.ordinal,
+        now: Long = System.currentTimeMillis(),
+    ): List<EngineLog> = sampler.drain(now, force = true).filter { it.level.ordinal <= threshold }
+
+    @Synchronized
     fun reset() {
         highWater = 0L
         replayDedup.reset()
+        sampler.reset()
     }
 }

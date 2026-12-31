@@ -2825,6 +2825,7 @@ class YuyVpnService : VpnService(), EngineHost {
 
     private fun attachEventCollector(engine: Engine) {
         engineEventsJob?.cancel()
+        ServiceEventMapper.flushLogSamples(logSeqGate)
         logSeqGate.reset()
         // 新内核实例的连接 ID 可能复用旧值：落盘侧重放去重表也随新会话重置；
         // 同一内核的 command client 重连重放不会走这里，仍保持去重。
@@ -3824,6 +3825,7 @@ class YuyVpnService : VpnService(), EngineHost {
         currentConfigHash = ""
         currentMeta = ActiveMeta.LEGACY
         trafficTracker.reset()
+        ServiceEventMapper.flushLogSamples(logSeqGate)
         logSeqGate.reset()
         ServiceState.resetSession()
         // 连接失败/停止后不留半状态：会话元数据清空，下一次成功启动再提交。

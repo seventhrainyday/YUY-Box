@@ -21,6 +21,7 @@ object ServiceEventMapper {
             is EngineEvent.Logs -> applyLogs(event.entries, gate)
             EngineEvent.LogsCleared -> {
                 // 内核启动/reload/重连会清它自己的旧日志；保留 pinned 生命周期行，并重置 seq 高水位。
+                flushLogSamples(gate)
                 gate.reset()
                 ServiceState.clearLogs(keepPinned = true)
             }
@@ -81,7 +82,17 @@ object ServiceEventMapper {
                 message = entry.message + if (verdict.suppressed > 0) " (suppressed=${verdict.suppressed})" else "",
             )
         }
-        val accepted = gate.filter(filtered, ServiceState.logLevelThreshold)
+        val accepted = gate.filter(filtered, ServiceState.logLevelThreshold, ServiceState.engine.value.wire, now)
+        appendAcceptedLogs(accepted, now)
+    }
+
+    /** Persist the final partial sampling window before clearing or replacing an engine session. */
+    fun flushLogSamples(gate: EngineLogSeqGate) {
+        val now = System.currentTimeMillis()
+        appendAcceptedLogs(gate.flushSamples(ServiceState.logLevelThreshold, now), now)
+    }
+
+    private fun appendAcceptedLogs(accepted: List<EngineLog>, now: Long) {
         if (accepted.isEmpty()) return
         // 按原始顺序成批追加；pinned 与普通行分段，pinned 段 force=true 以绕过日志级别阈值。
         var buffer = ArrayList<LogLine>()
@@ -159,6 +170,7 @@ object ServiceEventMapper {
  */
 object EngineSwitchPolicy {
     fun prepareEngineSwitch(gate: EngineLogSeqGate) {
+        ServiceEventMapper.flushLogSamples(gate)
         ServiceState.clearLogs(keepPinned = true)
         gate.reset()
         // 新内核的连接 ID 可能复用旧值：清掉落盘侧重放去重表，避免把新连接日志当成旧日志重放。
