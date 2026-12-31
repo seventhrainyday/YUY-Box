@@ -17,6 +17,7 @@ object RootRuntime {
     }
     fun dispatch(context: Context, action: String) {
         restore(context)
+        if (action == RootTproxyService.STOP) status.value = RootStatus(RootPhase.STOPPING)
         if (action == RootTproxyService.START && !hasResidual(context)) status.value = RootStatus(RootPhase.PROBING)
         try { ContextCompat.startForegroundService(context, Intent(context, RootTproxyService::class.java).setAction(action)) }
         catch (failure: Exception) {

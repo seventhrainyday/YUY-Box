@@ -874,6 +874,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 配置 hash 与上次相同则跳过；校验失败时旧连接/旧配置保持不动。
      */
     fun reloadIfConnected() {
+        if (com.yuybox.app.root.RootRuntime.status.value.phase in setOf(
+                com.yuybox.app.root.RootPhase.PROBING, com.yuybox.app.root.RootPhase.BLOCKING,
+                com.yuybox.app.root.RootPhase.STARTING, com.yuybox.app.root.RootPhase.RUNNING,
+            )) {
+            reloadJob?.cancel()
+            reloadJob = viewModelScope.launch {
+                kotlinx.coroutines.delay(RELOAD_DEBOUNCE_MS)
+                val root = com.yuybox.app.root.RootRuntime.status.value.phase
+                if (root !in setOf(com.yuybox.app.root.RootPhase.STOPPING,
+                        com.yuybox.app.root.RootPhase.STOPPED, com.yuybox.app.root.RootPhase.FAILED_BLOCKED,
+                        com.yuybox.app.root.RootPhase.FAILED_UNOWNED)) {
+                    runCatching { com.yuybox.app.root.RootRuntime.dispatch(app, com.yuybox.app.root.RootTproxyService.START) }
+                        .onFailure { fail("ROOT_SERVICE_START_FAILED：root 配置重新应用请求失败") }
+                }
+            }
+            return
+        }
         val status = ServiceState.status.value
         if (status != ConnectionStatus.STARTED && status != ConnectionStatus.STARTING) return
         reloadJob?.cancel()
@@ -1412,6 +1429,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settings = settings,
             ),
         )
+        if (com.yuybox.app.root.RootRuntime.hasResidual(app)) {
+            val messages = try {
+                val pm = app.packageManager
+                val plan = com.yuybox.core.config.root.RootUidPlan.resolve(settings, listOf(rule), android.os.Process.myUid(),
+                    { runCatching { pm.getPackageUid(it, 0) }.getOrNull() },
+                    { pm.getPackagesForUid(it)?.toList().orEmpty() })
+                val request = ConfigRequest(
+                    profiles = state.profiles, groups = state.groups, rules = listOf(rule),
+                    selectedProfileId = settings.selectedProfileId, settings = settings,
+                    availableRuleSets = app.ruleSetUpdater.cachedTags(),
+                    ruleSetDir = app.ruleSetUpdater.directory.absolutePath,
+                    platform = com.yuybox.core.config.ConfigPlatform(isAndroid = false, tunAvailable = false, ipv6Available = false),
+                )
+                when (val result = com.yuybox.core.config.root.RootConfigCompiler.generate(request, plan)) {
+                    is com.yuybox.core.config.ConfigResult.Success -> result.warnings
+                    is com.yuybox.core.config.ConfigResult.Failure -> result.errors
+                }
+            } catch (failure: com.yuybox.core.config.root.RootFailure) {
+                listOf(ConfigMessage(failure.code.name, "rules", failure.code.description))
+            }
+            return RulePreflightResult(engine, messages)
+        }
         val host = AppRouteHost.read(app, listOf(rule), settings, excludeSelf = engine != KernelEngine.SING_BOX)
         val assets = rulePreflightAssets(engine, rule,
             hasSrs = { app.ruleSetUpdater.readCached(it) != null },

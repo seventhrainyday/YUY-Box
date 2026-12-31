@@ -30,7 +30,7 @@ fun RootControlPanel() {
             Button(onClick = { dispatch(RootTproxyService.START) }) { Text("启动 / 应用") }
         }
         OutlinedButton(onClick = { dispatch(RootTproxyService.STOP) }) { Text("停止 / 清理残留") }
-        Text("IPv4 TCP/UDP；受管 IPv6 阻断。编辑节点、名单、规则或 GLOBAL/RULE/DIRECT 后点「启动 / 应用」重建，旧连接会关闭。失败保留阻断，显式停止才解除。", style = MaterialTheme.typography.bodySmall)
+        Text("IPv4 TCP/UDP；受管 IPv6 阻断。运行中编辑节点、名单、规则或 GLOBAL/RULE/DIRECT 会串行重建，旧连接会关闭；失败后请点「启动 / 应用」重试。失败保留阻断，显式停止才解除。", style = MaterialTheme.typography.bodySmall)
         Text("本阶段无 root 流量遥测、自动健康切换或现有 VPN 拨测；设备数据面待验。系统 DNS 无法按调用应用 UID 区分；名单外系统 DNS 沿用系统网络。", style = MaterialTheme.typography.bodySmall)
     }
 }
