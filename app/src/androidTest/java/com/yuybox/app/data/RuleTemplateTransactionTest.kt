@@ -39,7 +39,7 @@ class RuleTemplateTransactionTest {
         createLegacyDatabase(context, name, version = 1) { old ->
             old.execSQL(
                 "INSERT INTO rules(id, payload, sortOrder) VALUES (?, ?, ?)",
-                arrayOf(original.id, payload, original.sortOrder),
+                arrayOf<Any>(original.id, payload, original.sortOrder),
             )
         }
         var db = open()
