@@ -51,6 +51,7 @@ class CiEvidenceTest(unittest.TestCase):
                 for engine, rule in (('sing-box', 'PACKAGE[2]'), ('mihomo', 'UID[1]'), ('xray', 'PACKAGE-0')):
                     cases.append(f'engine={engine} missing-outbound=rejected')
                     for scenario, out in (('node', 'p_selected'), ('direct', 'direct'), ('block', 'block')):
+                        cases.append(f'engine={engine} case={scenario} probe-peer=accepted mixed=off')
                         prefix = f'engine={engine} case={scenario} package=com.yuybox.probe.'
                         peer = 'blocked' if out == 'block' else out
                         tag = {'block': 'REJECT', 'direct': 'DIRECT'}.get(out, out) if engine == 'mihomo' else out
@@ -186,6 +187,19 @@ class CiEvidenceTest(unittest.TestCase):
     def test_missing_api_artifact_is_rejected(self):
         shutil.rmtree(self.api34)
         self.rejected()
+
+    def test_vpn_requires_each_private_listener_at_start_and_reload(self):
+        path = self.api34 / 'app-route.txt'
+        original = path.read_text()
+        for engine in ('sing-box', 'mihomo', 'xray'):
+            for case in ('node', 'direct', 'block'):
+                row = f'engine={engine} case={case} probe-peer=accepted mixed=off\n'
+                self.assertIn(row, original)
+                for replacement in ('', row.replace('accepted', 'connected'), row.replace('off', 'on')):
+                    with self.subTest(engine=engine, case=case, replacement=replacement):
+                        path.write_text(original.replace(row, replacement))
+                        with self.assertRaises(ValueError):
+                            module.verify_app_routes(path, SHA)
 
     def test_vpn_rejects_rule_drift_and_cross_engine_decisions(self):
         path = self.api34 / 'app-route.txt'

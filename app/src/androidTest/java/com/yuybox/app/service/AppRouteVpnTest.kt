@@ -13,6 +13,8 @@ import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.system.ForegroundRestoreSource
 import com.yuybox.app.system.ProcessRestart
 import com.yuybox.app.system.RestoreHandoffPolicy
+import com.yuybox.app.test.ProbeLoopbackSockets
+import com.yuybox.core.config.RouteProbeSource
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.OutboundRefs
@@ -26,6 +28,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.net.InetSocketAddress
 import java.util.UUID
 
 /** Run once per process by scripts/app-route/run.sh after installing two independent probe APKs. */
@@ -46,6 +49,24 @@ class AppRouteVpnTest {
             }
             delay(100)
         }
+    }
+
+    // Exercise the production verifier against the current Go listener, both after startup
+    // and after reload. Close before CONNECT so this check never needs an external endpoint.
+    private fun verifyProbeListener(engine: KernelEngine, scenario: String) {
+        val session = checkNotNull(ServiceState.activeRouting())
+        check(session.engine == engine)
+        val listener = checkNotNull(session.routeProbe)
+        val sockets = ProbeLoopbackSockets(RouteProbeSource.newAddress()) { ServiceState.activeRouting() === session }
+        try {
+            sockets.createSocket().use { socket ->
+                socket.connect(InetSocketAddress("127.0.0.1", listener.port), 3_000)
+                check(socket.isConnected && !socket.isClosed)
+            }
+        } catch (error: Exception) {
+            throw AssertionError("$engine $scenario probe listener check failed (${error.javaClass.simpleName})")
+        }
+        evidence.appendText("engine=${engine.wire} case=$scenario probe-peer=accepted mixed=off\n")
     }
 
     private suspend fun probe(engine: KernelEngine, pkg: String, uid: Int, scenario: String, expected: String) {
@@ -121,7 +142,7 @@ class AppRouteVpnTest {
         app.settingsRepository.update {
             AppSettings(
                 selectedProfileId = "default", defaultEngine = engine, bypassLan = false, sniffEnabled = false,
-                nodeHealthCheckEnabled = false, autoReconnect = false, perAppVpnEnabled = true,
+                nodeHealthCheckEnabled = false, autoReconnect = false, localMixedEnabled = false, perAppVpnEnabled = true,
                 perAppVpnMode = PerAppVpnMode.ALLOWLIST, perAppVpnPackages = listOf(selectedApp, controlApp),
             )
         }
@@ -144,6 +165,7 @@ class AppRouteVpnTest {
                     (result as ConnectionManager.BuildOutcome.Failure).errors.toString()
                 }
                 check(result.engine == engine && result.appRouteUids[selectedApp] == selectedUid)
+                check(!result.settings.localMixedEnabled && result.routeProbe != null)
                 val oldHash = ServiceState.appliedConfigHash.value
                 if (!reload && engine == KernelEngine.MIHOMO) {
                     restoreMihomoFromMain(result)
@@ -157,6 +179,7 @@ class AppRouteVpnTest {
                 reload = true
                 // Allow the kernel's control channel to finish replaying its initial log buffer.
                 delay(1200)
+                verifyProbeListener(engine, scenario)
                 probe(engine, selectedApp, selectedUid, scenario, if (scenario == "node") "p_selected" else scenario)
                 probe(engine, controlApp, controlUid, scenario, "p_default")
             }

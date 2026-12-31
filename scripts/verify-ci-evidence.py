@@ -149,6 +149,8 @@ def verify_app_routes(path, commit):
         control_rule = 'other' if engine == 'xray' else 'Match'
         native_tags = {'block': 'REJECT', 'direct': 'DIRECT'} if engine == 'mihomo' else {}
         for case, target in (('node', 'p_selected'), ('direct', 'direct'), ('block', 'block')):
+            require(next(lines, '') == f'engine={engine} case={case} probe-peer=accepted mixed=off',
+                    f'{engine} {case}: private probe peer was not verified')
             for app in ('selected', 'control'):
                 row = next(lines, '')
                 prefix = f'engine={engine} case={case} package=com.yuybox.probe.{app} '
@@ -290,6 +292,7 @@ def signed_docs(result, destination, source=Path('docs')):
         lines.append(f'- API {api} 通过 {record["totals"]["passed"]} 项，'
                      f'核验 {record["vpn_flows"]} 条 VPN 流量和 {record["component_pngs"]} 张组件截图。')
     lines.extend([
+        '- API 26 和 34 在关闭本地混合入站后，分别核验三核首次启动及两次重载时独立探针的已接受连接。',
         '- API 26 的 32 位 x86 模拟器从同轮已签名 APK 分进程加载三个内核，原生接口返回的版本均与钉版一致。',
         f'- 四个 ABI 的 APK 均通过签名和三核库检查，证书 SHA-256 为 `{signer}`。',
         f'- 同轮安装包产物为 `yuybox-apks-{sha}-release`。手机验收单独记录。',
