@@ -5,6 +5,9 @@ import com.yuybox.core.backup.BackupCodec
 import com.yuybox.core.backup.BackupPayload
 import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.GeoDataMode
+import com.yuybox.core.model.OutboundRefs
+import com.yuybox.core.model.RouteRule
+import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.Subscription
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,6 +17,29 @@ import org.junit.Test
 
 /** 审计第 7 项：恢复备份时安全字段默认不导入，显式勾选后才覆盖。 */
 class RestorePolicyTest {
+    @Test fun previewCountsActualRuleChangesAndPreservesTiedFirstMatch() {
+        val block = RouteRule("z", RuleType.DOMAIN, "a.example.org", outbound = OutboundRefs.BLOCK)
+        val direct = block.copy(id = "a", outbound = OutboundRefs.DIRECT)
+        val original = BackupPayload(rules = listOf(direct, block))
+        val incoming = BackupCodec.decode(BackupCodec.encode(original.copy(rules = listOf(block, direct))))
+        val preview = restorePreview(original, incoming)
+        assertTrue(preview.hasTiedRules)
+        val plan = RestorePolicy.prepareRules(preview.incoming.rules)
+        assertEquals(listOf(block, direct.copy(sortOrder = 1)), plan.rows)
+        assertEquals(1, preview.diff.rulesChanged)
+        assertTrue(restorePreview(original.copy(rules = plan.rows), incoming).diff.isEmpty)
+        assertFalse(restorePreview(original, incoming.copy(rules = plan.rows)).hasTiedRules)
+    }
+
+    @Test fun duplicateIdsAreRemovedBeforeTieDetectionAndUniquePrioritiesArePreserved() {
+        val first = RouteRule("z", RuleType.DOMAIN, "a.example.org", sortOrder = -30)
+        val last = first.copy(id = "a", sortOrder = 90)
+        val plan = RestorePolicy.prepareRules(listOf(first, last, first.copy(sortOrder = 90)))
+        assertEquals(1, plan.duplicates)
+        assertFalse(plan.hasTies)
+        assertEquals(listOf(first, last), plan.rows)
+    }
+
     private val current = AppSettings(
         geoDataUpdateViaProxy = true,
         geoDataMirror = "https://current.example",

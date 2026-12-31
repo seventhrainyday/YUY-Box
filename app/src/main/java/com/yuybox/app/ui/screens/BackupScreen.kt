@@ -297,6 +297,15 @@ private fun RestorePreviewDialog(preview: RestorePreviewState, onConfirm: () -> 
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
+                if (preview.hasTiedRules) {
+                    Text(
+                        tr(
+                            "备份中有优先级相同的路由规则。恢复时会保留它们在备份中的先后顺序，并为规则重新编号。",
+                            "Some routing rules have equal priority. Restore will keep their order in the backup and renumber the rules.",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 DiffSection(tr("订阅", "Subscriptions"), diff.subscriptionsAdded, diff.subscriptionsRemoved, diff.subscriptionsChanged)
                 if (diff.subscriptionUrlChanges.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))

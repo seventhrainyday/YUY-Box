@@ -1,5 +1,6 @@
 package com.yuybox.app.ui.state
 
+import com.yuybox.app.data.RestorePolicy
 import com.yuybox.app.system.geoMirrorOrigin
 import com.yuybox.core.backup.BackupCodec
 import com.yuybox.core.backup.BackupPayload
@@ -12,6 +13,7 @@ data class RestorePreviewState(
     val incoming: BackupPayload,
     val sensitiveChanges: List<SensitiveFieldChange>,
     val importSensitive: Boolean = false,
+    val hasTiedRules: Boolean = false,
 ) {
     // The user can still restore unrelated settings when a backup contains a malformed mirror.
     val invalidMirrorSelected: Boolean get() = importSensitive && geoMirrorOrigin(incoming.settings.geoDataMirror) == null
@@ -52,5 +54,7 @@ internal fun restorePreview(current: BackupPayload, incoming: BackupPayload): Re
         SensitiveFieldChange("lanUsername", "局域网用户名", mask(old.lanUsername), mask(new.lanUsername)),
         SensitiveFieldChange("lanPassword", "局域网密码", mask(old.lanPassword), mask(new.lanPassword)),
     )
-    return RestorePreviewState(BackupCodec.preview(current, incoming), incoming, changes)
+    val plan = RestorePolicy.prepareRules(incoming.rules)
+    val diff = BackupCodec.preview(current, incoming.copy(rules = plan.rows))
+    return RestorePreviewState(diff, incoming, changes, hasTiedRules = plan.hasTies)
 }

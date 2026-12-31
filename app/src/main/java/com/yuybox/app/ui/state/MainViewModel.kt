@@ -1605,17 +1605,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun moveDnsRule(id: String, up: Boolean) {
-        updateDns { dns ->
-            val sorted = dns.rules.sortedWith(compareBy({ it.sortOrder }, { it.id })).toMutableList()
-            val index = sorted.indexOfFirst { it.id == id }
-            if (index < 0) return@updateDns dns
-            val target = if (up) index - 1 else index + 1
-            if (target !in sorted.indices) return@updateDns dns
-            val item = sorted.removeAt(index)
-            sorted.add(target, item)
-            val reordered = sorted.mapIndexed { i, rule -> rule.copy(sortOrder = i) }
-            dns.copy(rules = reordered)
-        }
+        updateDns { it.moveRule(id, up) }
     }
 
     // ======================= 设置 =======================

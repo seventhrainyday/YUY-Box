@@ -45,6 +45,8 @@ import com.yuybox.app.ui.components.SwitchRow
 import com.yuybox.app.ui.components.YuyCard
 import com.yuybox.app.ui.state.MainViewModel
 import com.yuybox.app.ui.state.UiState
+import com.yuybox.app.ui.state.moveRule
+import com.yuybox.app.ui.state.orderedRules
 import com.yuybox.app.ui.theme.tr
 import com.yuybox.core.model.DnsDetour
 import com.yuybox.core.model.DnsProtocol
@@ -164,7 +166,7 @@ fun DnsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifi
         draft = transform(draft)
         dirty = true
     }
-    val sortedRules = remember(draft.rules) { draft.rules.sortedWith(compareBy({ it.sortOrder }, { it.id })) }
+    val sortedRules = remember(draft.rules) { draft.orderedRules() }
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(16.dp),
@@ -284,22 +286,10 @@ fun DnsScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = Modifi
                         Text("→ " + dnsTargetLabel(rule.target), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     IconButton(onClick = {
-                        if (index > 0) {
-                            val list = sortedRules.toMutableList()
-                            val item = list.removeAt(index)
-                            list.add(index - 1, item)
-                            draft = draft.copy(rules = list.mapIndexed { i, r -> r.copy(sortOrder = i) })
-                            dirty = true
-                        }
+                        if (index > 0) update { it.moveRule(rule.id, up = true) }
                     }, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowUpward, contentDescription = tr("上移", "Up")) }
                     IconButton(onClick = {
-                        if (index < sortedRules.lastIndex) {
-                            val list = sortedRules.toMutableList()
-                            val item = list.removeAt(index)
-                            list.add(index + 1, item)
-                            draft = draft.copy(rules = list.mapIndexed { i, r -> r.copy(sortOrder = i) })
-                            dirty = true
-                        }
+                        if (index < sortedRules.lastIndex) update { it.moveRule(rule.id, up = false) }
                     }, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.ArrowDownward, contentDescription = tr("下移", "Down")) }
                     IconButton(onClick = { editingRule = rule }, modifier = Modifier.size(36.dp)) { Icon(YuyIcons.Edit, contentDescription = tr("编辑 DNS 规则", "Edit")) }
                     IconButton(onClick = {

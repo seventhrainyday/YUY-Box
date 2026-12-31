@@ -310,7 +310,9 @@ class YuyRepository(
         }
         val profiles = dedupe(snapshot.profiles, { it.id }, "节点")
         val groups = dedupe(snapshot.groups, { it.id }, "分组")
-        val rules = dedupe(snapshot.rules, { it.id }, "规则")
+        val rulePlan = RestorePolicy.prepareRules(snapshot.rules)
+        val rules = rulePlan.rows
+        if (rulePlan.duplicates > 0) reports += "备份中规则有 ${rulePlan.duplicates} 个重复 ID，已只保留首个并跳过其余重复项"
         val subscriptions = dedupe(snapshot.subscriptions, { it.id }, "订阅")
         db.withTransaction {
             nextTargetStamp() // Seed the watermark before clearing the old database.

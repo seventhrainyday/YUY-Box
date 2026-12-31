@@ -49,25 +49,29 @@ class RouteSnapshotOrderTest {
         }
     }
 
-    @Test fun tiedRulePrioritiesKeepEditorOrderAcrossBackupRestores() = withRepository { repo ->
-        // The first and last priorities must win over IDs. Ties use case-sensitive IDs like the editor.
-        val expected = listOf(
+    @Test fun tiedRulePrioritiesPreserveBackupOrderInBothFlowsAndConfig() = withRepository { repo ->
+        val rows = listOf(
             RouteRule("z", RuleType.DOMAIN, "first.example.org", sortOrder = -1),
             RouteRule("B", RuleType.DOMAIN, "second.example.org", outbound = OutboundRefs.DIRECT),
             RouteRule("a", RuleType.DOMAIN, "third.example.org"),
             RouteRule("A", RuleType.DOMAIN, "last.example.org", sortOrder = 1),
         )
-        val backup = RepoSnapshot(
-            profiles = listOf(ProxyProfile("p-z", Protocols.SOCKS, "Zulu", "z.example.org", 443)),
-            rules = expected,
-        )
-        val applied = xrayConfig(backup)
-        for (rows in listOf(expected.reversed(), expected)) {
-            repo.restoreAll(backup.copy(rules = rows))
+        // Old Room data has no backup index, so its tie-breaker must remain deterministic.
+        for (rule in rows.reversed()) repo.saveRule(rule)
+        assertEquals(rows, repo.snapshotRules())
+        assertEquals(rows, repo.rules.first())
+
+        for (input in listOf(rows.reversed(), rows)) {
+            val backup = RepoSnapshot(
+                profiles = listOf(ProxyProfile("p-z", Protocols.SOCKS, "Zulu", "z.example.org", 443)),
+                rules = input,
+            )
+            repo.restoreAll(backup)
+            val expected = input.sortedBy { it.sortOrder }.mapIndexed { i, rule -> rule.copy(sortOrder = i) }
             val snapshot = repo.snapshot()
             assertEquals(expected, snapshot.rules)
             assertEquals(expected, repo.rules.first())
-            assertEquals(applied, xrayConfig(snapshot))
+            assertEquals(xrayConfig(backup), xrayConfig(snapshot))
         }
     }
 
