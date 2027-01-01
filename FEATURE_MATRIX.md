@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- |
 | VPN Service | 原有 VpnService | 原有 VpnService | 原有 VpnService | 原有 Android UID 路径 |
 | TPROXY(ROOT) | tproxy 入站 | tproxy listener | dokodemo-door + tproxy | OUTPUT UID 通道，支持 PACKAGE/完整 UID |
-| TUN(ROOT) | 原生 TUN | 原生 TUN listener | 明示 TUN2SOCKS 桥 | 无法恢复 UID，规则模式下 PACKAGE/UID 明确拒绝 |
+| TUN(ROOT) | 原生 TUN | 原生 TUN listener | 明示 TUN2SOCKS 桥 | 先按截流范围等价计算应用规则；实际依赖应用身份时明确拒绝 |
 | eBPF(ROOT) | TC/eBPF → 原生 TUN，实验 | TC/eBPF → 原生 TUN，实验 | ROOT_ENGINE_UNSUPPORTED | 同 TUN |
 | TUN2SOCKS(ROOT) | 独立桥 → SOCKS | 独立桥 → SOCKS | 独立桥 → SOCKS | 同 TUN |
 | BPF2SOCKS(ROOT) | TC/eBPF → 独立桥 → SOCKS | TC/eBPF → 独立桥 → SOCKS | TC/eBPF → 独立桥 → SOCKS | 同 TUN |
@@ -21,7 +21,7 @@
 | root 启动前本 App VPN/守卫仍在运行 | 建持久 gate 后自动停止，确认交接后启动；失败保留阻断 |
 | 第三方 VPN、专用链/mark/table/TC 冲突 | 明确拒绝，不覆盖其他软件对象 |
 | 原偏好启用 IPv6/FakeIP/mixed/LAN 分享 | 仅 root 会话副本关闭；原偏好不改写，受管 IPv6 阻断 |
-| 规则模式 PACKAGE/UID + TUN/eBPF/桥 | ROOT_APP_RULE_UNSUPPORTED；不猜 UID，不丢弃规则 |
+| 规则模式 PACKAGE/UID + TUN/eBPF/桥 | 截流范围内恒真/恒假的谓词自动等价处理；需要区分受管应用时 ROOT_APP_RULE_UNSUPPORTED，并记录原规则索引/类型 |
 | PACKAGE 未知、共享 UID、空 allowlist、超量通道 | 分别明确 ROOT_PACKAGE_UNRESOLVED / ROOT_PACKAGE_AMBIGUOUS / ROOT_EMPTY_ALLOWLIST / ROOT_TOO_MANY_UIDS |
 | su、owner/connmark、策略路由、TUN、TC/eBPF 或程序缺失 | ROOT_* 明确失败，不启动另一模式 |
 | 故障、配置更新或网络规则变化 | 先阻断再终止/重建，核对程序、监听、TUN/TC、规则内容和路由后发布 RUNNING |

@@ -20,7 +20,6 @@ data class RootUidPlan(
             settings: AppSettings, rules: List<RouteRule>, appUid: Int,
             uidForPackage: (String) -> Int?, packagesForUid: (Int) -> List<String>,
         ): RootUidPlan {
-            if (settings.serviceMode.isRoot) RootPolicy.validateAppRules(settings, rules)
             val bindings = linkedMapOf<String, Int>()
             fun resolvePackage(pkg: String): Int {
                 val uid = uidForPackage(pkg)?.takeIf { it > 0 }
@@ -35,6 +34,10 @@ data class RootUidPlan(
             if (allow && scope.any { it in RootPolicy.BYPASS_UIDS || it == appUid }) throw RootFailure(RootError.ROOT_UID_EXCLUDED)
             val channels = linkedSetOf<Int>()
             val plan = RootUidPlan(appUid, allow, scope, emptyList(), bindings)
+            if (settings.serviceMode.isRoot && !RootPolicy.preservesUid(settings.serviceMode)) {
+                RootAppRules.specialize(settings, rules, plan, ::resolvePackage)
+                return plan.copy(packageUids = bindings.toMap())
+            }
             if (settings.routeMode == RouteMode.RULE) for (rule in rules.filter { it.enabled }) {
                 if (rule.type != RuleType.PACKAGE && rule.type != RuleType.UID) continue
                 for (token in RuleValues.split(rule.type, rule.value)) {

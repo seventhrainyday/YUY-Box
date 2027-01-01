@@ -11,13 +11,15 @@ object RootConfigCompiler {
         val settings = RootPolicy.sessionSettings(request.settings)
         val mode = settings.serviceMode
         RootPolicy.validate(settings, engine)
-        RootPolicy.validateAppRules(settings, request.rules)
         if (plan.channelUids.size > RootPolicy.MAX_UIDS) throw RootFailure(RootError.ROOT_TOO_MANY_UIDS)
         if (!RootPolicy.preservesUid(mode) && plan.channelUids.isNotEmpty()) {
             throw RootFailure(RootError.ROOT_APP_RULE_UNSUPPORTED)
         }
         val tags = plan.tags.toSet()
-        val transformed = (if (settings.routeMode == RouteMode.RULE) request.rules else emptyList()).map { rule ->
+        val activeRules = RootAppRules.specialize(settings, request.rules, plan) { pkg ->
+            plan.packageUids[pkg] ?: throw RootFailure(RootError.ROOT_PACKAGE_UNRESOLVED)
+        }
+        val transformed = activeRules.map { rule ->
             if (!rule.enabled) rule else when (rule.type) {
                 RuleType.PACKAGE, RuleType.UID -> {
                     val ids = RuleValues.split(rule.type, rule.value).map { token ->
@@ -57,6 +59,10 @@ object RootConfigCompiler {
         }
         if (generated !is ConfigResult.Success) return generated
         val warnings = generated.warnings.filterNot { it.code == "PROXY_ONLY_SYSTEM_DNS" }.toMutableList()
+        if (activeRules != request.rules && settings.routeMode == RouteMode.RULE) warnings += ConfigMessage(
+            "ROOT_APP_RULE_SCOPE_SPECIALIZED", "rules",
+            "已按本次应用截流范围等价计算恒真或恒假的应用出站规则；用户保存的规则未修改",
+        )
         if (mode == ServiceMode.ROOT_TUN && engine == KernelEngine.XRAY) warnings += ConfigMessage(
             "ROOT_TUN_USES_SOCKS_BRIDGE", "settings.serviceMode",
             "Xray 的 TUN(ROOT) 使用 TUN2SOCKS 桥接到本地 SOCKS 入站",

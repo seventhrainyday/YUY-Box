@@ -235,6 +235,53 @@ class RootRuntimeConfigTest {
         }
     }
 
+    @Test fun everyTunAndBridgeCombinationCompilesEquivalentCaptureScopeApplicationRules() {
+        for (engine in KernelEngine.entries) for (mode in modes.keys.filterNot(RootPolicy::preservesUid)) {
+            if (engine == KernelEngine.XRAY && mode == ServiceMode.ROOT_EBPF) continue
+            val request = request(engine, mode, identities = true).let { it.copy(settings = it.settings.copy(
+                perAppVpnEnabled = true, perAppVpnMode = PerAppVpnMode.ALLOWLIST,
+                perAppVpnPackages = listOf("com.example.app"),
+            )) }
+            val originalRules = request.rules.toList()
+            val plan = plan(request)
+            assertTrue(plan.channelUids.isEmpty()); assertEquals(setOf(10123), plan.scopeUids)
+            val result = success(RootConfigCompiler.generate(request, plan))
+            assertTrue(result.warnings.any { it.code == "ROOT_APP_RULE_SCOPE_SPECIALIZED" })
+            assertFalse(result.json.contains("root-uid-")); assertFalse(result.json.contains("com.example.app"))
+            assertEquals(originalRules, request.rules)
+            when (engine) {
+                KernelEngine.SING_BOX -> {
+                    assertSingBox(result, plan, mode)
+                    val rules = AppJson.parseToJsonElement(result.json).jsonObject.getValue("route").jsonObject.getValue("rules").jsonArray
+                    assertTrue(rules.any { it.jsonObject["inbound"]?.jsonArray?.map { tag -> tag.jsonPrimitive.content } == plan.tags &&
+                        it.jsonObject["outbound"]?.jsonPrimitive?.content == "direct" })
+                }
+                KernelEngine.MIHOMO -> {
+                    assertMihomo(result, plan, mode)
+                    assertTrue(yamlRules(result.json).contains("IN-NAME,root-default,DIRECT"))
+                }
+                KernelEngine.XRAY -> {
+                    assertXray(result, plan, mode)
+                    val rules = AppJson.parseToJsonElement(result.json).jsonObject.getValue("routing").jsonObject.getValue("rules").jsonArray
+                    assertTrue(rules.any { it.jsonObject["inboundTag"]?.jsonArray?.map { tag -> tag.jsonPrimitive.content } == plan.tags &&
+                        it.jsonObject["outboundTag"]?.jsonPrimitive?.content == "direct" })
+                }
+            }
+        }
+    }
+
+    @Test fun compilerRechecksActualIdentityDependenceWithAnEmptyHandcraftedPlan() {
+        for (engine in KernelEngine.entries) for (mode in modes.keys.filterNot(RootPolicy::preservesUid)) {
+            if (engine == KernelEngine.XRAY && mode == ServiceMode.ROOT_EBPF) continue
+            val request = request(engine, mode, identities = true)
+            val plan = RootUidPlan(10999, false, emptySet(), emptyList(), mapOf("com.example.app" to 10123))
+            try { RootConfigCompiler.generate(request, plan); fail() } catch (failure: RootFailure) {
+                assertEquals(RootError.ROOT_APP_RULE_UNSUPPORTED, failure.code)
+                assertEquals(1, failure.ruleIndex); assertEquals(RuleType.PACKAGE, failure.ruleType)
+            }
+        }
+    }
+
     @Test fun globalAndDirectNeverResolveOrActivateIdentityRulesAcrossAllModes() {
         for (engine in KernelEngine.entries) for (mode in modes.keys) for (routeMode in listOf(RouteMode.GLOBAL, RouteMode.DIRECT)) {
             if (engine == KernelEngine.XRAY && mode == ServiceMode.ROOT_EBPF) continue

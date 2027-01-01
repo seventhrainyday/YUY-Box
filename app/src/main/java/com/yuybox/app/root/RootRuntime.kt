@@ -12,7 +12,10 @@ object RootRuntime {
     internal val commands = RootCommandGate()
     val status = MutableStateFlow(RootStatus())
     fun directory(context: Context) = File(context.filesDir, "root-tproxy")
-    internal val ownershipMarkers = listOf("claimed", "owned", "probe.owned", "bpf.state", "core.pid", "bridge.pid", "supervisor.pid")
+    internal val ownershipMarkers = listOf(
+        "claimed", "owned", "probe.owned", "network.state", "network.state.next",
+        "bpf.state", "core.pid", "bridge.pid", "supervisor.pid",
+    )
     fun hasResidual(context: Context): Boolean = ownershipMarkers.any { File(directory(context), it).exists() }
     fun hasNetworkOwnership(context: Context): Boolean = ownershipMarkers.any {
         it != "probe.owned" && File(directory(context), it).exists()

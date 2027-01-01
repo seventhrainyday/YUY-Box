@@ -97,23 +97,39 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         RootPolicy.validate(settings, selected.engine)
         requireExecutables(selected)
         val pm = app.packageManager
-        val next = RootUidPlan.resolve(settings, rules, Process.myUid(),
-            { runCatching { pm.getPackageUid(it, 0) }.getOrNull() },
-            { pm.getPackagesForUid(it)?.toList().orEmpty() })
+        val next = diagnoseAppRules(selected) {
+            RootUidPlan.resolve(settings, rules, Process.myUid(),
+                { runCatching { pm.getPackageUid(it, 0) }.getOrNull() },
+                { pm.getPackagesForUid(it)?.toList().orEmpty() })
+        }
         val (readyRequest, snapshot) = prepareAssets(request, selected)
         val result = try {
-            RootConfigCompiler.generate(readyRequest, next) as? ConfigResult.Success
-                ?: throw RootFailure(RootError.ROOT_CONFIG_INVALID)
+            diagnoseAppRules(selected) {
+                RootConfigCompiler.generate(readyRequest, next) as? ConfigResult.Success
+                    ?: throw RootFailure(RootError.ROOT_CONFIG_INVALID)
+            }
         } catch (failure: Exception) {
             runCatching { snapshot.discard() }
             throw failure
         }
         config = result.json
+        result.warnings.filter { it.code == "ROOT_APP_RULE_SCOPE_SPECIALIZED" }.forEach {
+            com.yuybox.app.logging.PersistentLog.append("INFO", "[ROOT] ${it.code}: ${it.message}")
+        }
         plan = next
         spec = selected
         assets = snapshot
         assetsClaimed = false
         return selected.mode.name
+    }
+    private inline fun <T> diagnoseAppRules(selected: RootLaunchSpec, block: () -> T): T = try {
+        block()
+    } catch (failure: RootFailure) {
+        failure.appRuleDiagnostic?.let {
+            com.yuybox.app.logging.PersistentLog.append("ERROR",
+                "[ROOT] ROOT_APP_RULE_REJECTED mode=${selected.mode.name} engine=${selected.engine.name} $it")
+        }
+        throw failure
     }
     override suspend fun discardPrepared() {
         if (!assetsClaimed) {

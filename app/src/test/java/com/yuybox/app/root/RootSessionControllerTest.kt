@@ -20,6 +20,9 @@ class RootSessionControllerTest {
         var claimFailureAfterWrite = false
         var cleanupWithoutCapabilityProbe = false
         var discarded = 0
+        var existingVpn = false
+        var existingGuard = false
+        var persistentGate = false
         var pause: CompletableDeferred<Unit>? = null
         private fun effect(name: String) { calls += name; if (failure == name) throw RootFailure(failureCode) }
         override fun residual() = owned || probeResidual
@@ -30,9 +33,12 @@ class RootSessionControllerTest {
         override suspend fun discardPrepared() { discarded++ }
         override fun engineName() = "MIHOMO"
         override suspend fun claim() { effect("claim"); owned = true; if (claimFailureAfterWrite) throw RootFailure(RootError.ROOT_STORAGE_FAILED) }
-        override suspend fun install() { effect("install"); pause?.await() }
-        override suspend fun handoff() = effect("handoff")
-        override suspend fun launch() = effect("launch")
+        override suspend fun install() { effect("install"); persistentGate = true; pause?.await() }
+        override suspend fun handoff() {
+            effect("handoff"); check(persistentGate)
+            existingVpn = false; existingGuard = false
+        }
+        override suspend fun launch() { effect("launch"); check(!existingVpn && !existingGuard) }
         override suspend fun confirm() = effect("confirm")
         override suspend fun release() = effect("release")
         override suspend fun block() = effect("block")
@@ -47,6 +53,26 @@ class RootSessionControllerTest {
         assertEquals("MIHOMO", states.last().engine)
         c.stop(c.accept()); c.stop(c.accept())
         assertEquals(RootPhase.STOPPED, states.last().phase)
+    }
+    @Test fun oneStartAutomaticallyHandsBothOwnVpnAndGuardToRootAfterGateInstallation() = runTest {
+        val effects = Effects().apply { existingVpn = true; existingGuard = true }
+        val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add)
+        c.start(c.accept())
+        assertEquals(RootPhase.RUNNING, states.last().phase)
+        assertTrue(effects.persistentGate); assertFalse(effects.existingVpn); assertFalse(effects.existingGuard)
+        assertEquals(1, effects.calls.count { it == "handoff" })
+        assertTrue(effects.calls.indexOf("install") < effects.calls.indexOf("handoff"))
+        assertTrue(effects.calls.indexOf("handoff") < effects.calls.indexOf("launch"))
+    }
+    @Test fun installFailurePreservesExistingVpnAndGuardWithoutAnUnprotectedHandoff() = runTest {
+        val effects = Effects().apply { existingVpn = true; existingGuard = true; failure = "install" }
+        val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add)
+        c.start(c.accept())
+        assertEquals(RootPhase.FAILED_BLOCKED, states.last().phase)
+        assertTrue(effects.existingVpn); assertTrue(effects.existingGuard)
+        assertFalse("handoff" in effects.calls); assertFalse("launch" in effects.calls)
     }
     @Test fun everyFailureAfterClaimKeepsBlockAndNeverStopsAutomatically() = runTest {
         for (stage in listOf("install", "handoff", "launch", "confirm", "release")) {
@@ -248,10 +274,12 @@ class RootSessionControllerTest {
     @Test fun everyRealSessionMarkerStillRestoresBlockingResponsibility() {
         withRuntimeDirectory { context, directory ->
             File(directory, "probe.owned").writeText("probe-v2\n")
-            for (name in listOf("claimed", "owned", "bpf.state", "core.pid", "bridge.pid", "supervisor.pid")) {
+            for (name in listOf("claimed", "owned", "network.state", "network.state.next",
+                "bpf.state", "core.pid", "bridge.pid", "supervisor.pid")) {
                 val marker = File(directory, name).apply { writeText("owned") }
                 RootRuntime.status.value = RootStatus()
                 RootRuntime.restore(context)
+                assertTrue(name, RootRuntime.hasResidual(context))
                 assertTrue(name, RootRuntime.hasNetworkOwnership(context))
                 assertEquals(name, RootPhase.FAILED_BLOCKED, RootRuntime.status.value.phase)
                 RootRuntime.status.value = RootStatus(RootPhase.RUNNING)

@@ -4,8 +4,6 @@ import com.yuybox.core.model.AppSettings
 import com.yuybox.core.model.Ipv6Mode
 import com.yuybox.core.model.IpStrategy
 import com.yuybox.core.model.KernelEngine
-import com.yuybox.core.model.RouteMode
-import com.yuybox.core.model.RouteRule
 import com.yuybox.core.model.RuleType
 import com.yuybox.core.model.ServiceMode
 
@@ -37,7 +35,7 @@ enum class RootError(val description: String) {
     ROOT_PROBE_CLEANUP_FAILED("探测临时对象清理未确认；残留标记保留，请停止并清理"),
     ROOT_PROBE_STORAGE_FAILED("探测诊断或归属记录无法保存；未报告探测成功"),
     ROOT_PROBE_PROTOCOL_FAILED("探测未返回完整成功标记；请查看日志中的命令、退出码与错误详情"),
-    ROOT_RULE_CONFLICT("专用链、mark、策略优先级或路由表冲突；未覆盖其他软件规则"),
+    ROOT_RULE_CONFLICT("自动回收与资源避让后仍无法确认对象归属或找到空闲值；日志列明冲突项与脱敏规则摘要"),
     ROOT_RULE_INSTALL_FAILED("root 截流规则安装失败；已有阻断保护保留"),
     ROOT_CLEANUP_FAILED("root 清理未确认；残留标记保留，请重试清理"),
     ROOT_MODE_UNSUPPORTED("请求的运行模式不能用于 root 会话；未切换到其他模式"),
@@ -45,7 +43,7 @@ enum class RootError(val description: String) {
     ROOT_IPV6_UNSUPPORTED("root 会话副本必须禁用 IPv6；受管 IPv6 将被阻断"),
     ROOT_FAKEIP_UNSUPPORTED("root 会话副本必须关闭 FakeIP"),
     ROOT_COMBINATION_UNSUPPORTED("所选 root 模式不支持此入站或节点组合"),
-    ROOT_APP_RULE_UNSUPPORTED("此 root 模式不能可靠恢复应用 UID，规则模式不支持 PACKAGE/UID 出站规则；应用截流名单仍可用"),
+    ROOT_APP_RULE_UNSUPPORTED("此规则需要区分截流范围内的不同应用，但所选 TUN/桥模式不能恢复应用 UID；日志列明规则索引与类型。应用截流名单仍可用"),
     ROOT_VPN_CONFLICT("已有 VPN 无法安全停止或第三方 VPN 正在运行；root 未接管网络"),
     ROOT_ACTIVE_CONFLICT("root 正在运行或有残留；请先停止并确认清理"),
     ROOT_PACKAGE_UNRESOLVED("应用未安装、不可见或 UID 无效，无法建立 root 应用策略"),
@@ -65,7 +63,15 @@ enum class RootError(val description: String) {
     ROOT_CANCELLED("root 启动已被后续命令取消，阻断保护保留"),
 }
 
-class RootFailure(val code: RootError) : IllegalStateException(code.name + ": " + code.description)
+class RootFailure(
+    val code: RootError,
+    /** Zero-based source index and enum only; never include a package name or rule value. */
+    val ruleIndex: Int? = null,
+    val ruleType: RuleType? = null,
+) : IllegalStateException(code.name + ": " + code.description) {
+    val appRuleDiagnostic: String? get() = if (code == RootError.ROOT_APP_RULE_UNSUPPORTED)
+        "rule_index=${ruleIndex ?: -1} type=${ruleType?.name ?: "UNKNOWN"} reason=captured_uid_identity_unavailable" else null
+}
 
 object RootPolicy {
     const val MARK = "0x01000000/0x01000000"
@@ -116,14 +122,6 @@ object RootPolicy {
         preservesUid(mode)
 
     fun extension(engine: KernelEngine): String = if (engine == KernelEngine.MIHOMO) "yaml" else "json"
-
-    fun validateAppRules(settings: AppSettings, rules: List<RouteRule>) {
-        if (!preservesUid(settings.serviceMode) && settings.routeMode == RouteMode.RULE && rules.any {
-                it.enabled && (it.type == RuleType.PACKAGE || it.type == RuleType.UID)
-            }) {
-            throw RootFailure(RootError.ROOT_APP_RULE_UNSUPPORTED)
-        }
-    }
 
     fun validate(settings: AppSettings, engine: KernelEngine) {
         val mode = effectiveMode(settings.serviceMode)

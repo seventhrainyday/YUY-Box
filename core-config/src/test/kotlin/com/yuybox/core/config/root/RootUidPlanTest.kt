@@ -44,15 +44,18 @@ class RootUidPlanTest {
             plan(rules = listOf(rule(RuleType.UID, "$values,110000")))
         }
     }
-    @Test fun tunAndBridgeModesRejectIdentityRulesButKeepCaptureScope() {
+    @Test fun tunAndBridgeModesSpecializeConstantIdentityRulesAndKeepCaptureScope() {
         for (mode in listOf(ServiceMode.ROOT_TUN, ServiceMode.ROOT_EBPF, ServiceMode.ROOT_TUN2SOCKS, ServiceMode.ROOT_BPF2SOCKS)) {
             val s = settings.copy(serviceMode = mode, perAppVpnEnabled = true,
                 perAppVpnMode = PerAppVpnMode.ALLOWLIST, perAppVpnPackages = listOf("example.app"))
             assertTrue(plan(s).captures(10123))
             assertFalse(plan(s).captures(10124))
             for (type in listOf(RuleType.PACKAGE, RuleType.UID)) {
+                val identity = rule(type, if (type == RuleType.PACKAGE) "example.app" else "10123")
+                // Every captured connection has this identity, so no lookup is needed.
+                assertTrue(plan(s, listOf(identity)).channelUids.isEmpty())
                 assertCode(RootError.ROOT_APP_RULE_UNSUPPORTED) {
-                    plan(s, listOf(rule(type, if (type == RuleType.PACKAGE) "example.app" else "10123")))
+                    plan(s.copy(perAppVpnEnabled = false), listOf(identity))
                 }
             }
             val inactive = listOf(rule(RuleType.PACKAGE, "missing.app"))
