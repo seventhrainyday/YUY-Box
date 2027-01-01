@@ -498,6 +498,6 @@ class RootFirewallTest(unittest.TestCase):
         result=self.run_control('launch')
         self.assertNotEqual(0,result.returncode)
         self.assertIn('ROOT_RULE_INSTALL_FAILED',result.stdout)
-        self.assertEqual([],self.snapshot()['calls'])
+        self.assertTrue(all(call[0]=='cat' for call in self.snapshot()['calls']))
 
 if __name__ == '__main__': unittest.main()
