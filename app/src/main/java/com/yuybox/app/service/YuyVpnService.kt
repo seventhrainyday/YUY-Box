@@ -612,8 +612,21 @@ class YuyVpnService : VpnService(), EngineHost {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action != ACTION_STOP && com.yuybox.app.root.RootRuntime.blocksVpn(this)) {
+            startForegroundNow()
+            val userInitiated = intent?.getBooleanExtra(ProcessRestart.EXTRA_USER_INITIATED, false) == true
+            val rootCommandVersion = com.yuybox.app.root.RootRuntime.commands.version()
+            ioScope.launch {
+                val settings = (application as YuyBoxApp).settingsRepository.currentState().settings
+                if (settings?.serviceMode?.isRoot == true && intent?.action in setOf(ACTION_START, ACTION_RELOAD) &&
+                    (userInitiated || !ProcessRestart.hasUserStopMarker(this@YuyVpnService)) &&
+                    rootCommandVersion == com.yuybox.app.root.RootRuntime.commands.version()) {
+                    runCatching { com.yuybox.app.root.RootRuntime.dispatch(this@YuyVpnService, com.yuybox.app.root.RootTproxyService.START,
+                        userInitiated) }
+                }
+                if (currentEngine == null && ServiceState.engineStopConfirmed.value &&
+                    ServiceState.status.value == ConnectionStatus.STOPPED) stopSelf(startId)
+            }
             PersistentLog.append("ERROR", "[ROOT] ROOT_ACTIVE_CONFLICT: VPN start/reload refused")
-            stopSelf(startId)
             return START_NOT_STICKY
         }
         // 1.0.16 第四轮追加审计：记录最新 startId（stopSelf(startId) 语义：之后再有新的 START 送达时，
@@ -636,7 +649,9 @@ class YuyVpnService : VpnService(), EngineHost {
                     advanceSessionGeneration()
                 }
                 // 1.0.16 追加审计：用户停止写 restore-request disabled + 失效 generation + user-stop marker。
-                runCatching { com.yuybox.app.system.ProcessRestart.recordUserStop(applicationContext) }
+                val rootHandoff = intent.getBooleanExtra(EXTRA_ROOT_HANDOFF, false) &&
+                    File(com.yuybox.app.root.RootRuntime.directory(this), "owned").exists()
+                if (!rootHandoff) runCatching { com.yuybox.app.system.ProcessRestart.recordUserStop(applicationContext) }
                 // 1.0.16 第十一轮：只终结「排在本次 STOP 之前」的恢复请求；STOP 之后才到达的新 START 由它自己写终态。
                 signalRestoreFailedForStop("user-stop", startId)
                 // 1.0.16 第四轮：走控制队列（FIFO），与随后到达的 ACTION_START 严格按到达顺序执行。
@@ -1812,6 +1827,13 @@ class YuyVpnService : VpnService(), EngineHost {
             handleActiveUnavailable(e.message.orEmpty(), restore, requestGeneration)
             return
         }
+        if (settings.serviceMode.isRoot) {
+            if (requestGeneration == sessionGeneration.current() && !ProcessRestart.hasUserStopMarker(app)) {
+                com.yuybox.app.root.RootRuntime.dispatch(app, com.yuybox.app.root.RootTproxyService.START,
+                    userInitiated = false, automaticRestore = true)
+            }
+            return
+        }
         ServiceState.configureLogs(settings.logMaxLines, ServiceState.thresholdFor(settings.logLevel))
         ServiceState.serviceMode.value = settings.serviceMode
         // 25：routeMode/bypassCn 只在会话成功提交后才更新（见 commitSessionSettings）。
@@ -2430,6 +2452,13 @@ class YuyVpnService : VpnService(), EngineHost {
                     app.settingsRepository.currentState().requireConnectionSettings()
                 } catch (e: com.yuybox.app.data.SettingsUnavailableException) {
                     handleActiveUnavailable(e.message.orEmpty())
+                    return@withLock
+                }
+                if (settings.serviceMode.isRoot) {
+                    if (request.generation == sessionGeneration.current() && !ProcessRestart.hasUserStopMarker(app)) {
+                        com.yuybox.app.root.RootRuntime.dispatch(app, com.yuybox.app.root.RootTproxyService.START,
+                            userInitiated = false, automaticRestore = true)
+                    }
                     return@withLock
                 }
                 when (val load = activeStore().load()) {
@@ -7222,6 +7251,7 @@ class YuyVpnService : VpnService(), EngineHost {
         const val ACTION_CYCLE_MODE = "com.yuybox.app.action.CYCLE_MODE"
         const val ACTION_RELOAD = "com.yuybox.app.action.RELOAD"
         const val ACTION_STOP = "com.yuybox.app.action.STOP"
+        const val EXTRA_ROOT_HANDOFF = "com.yuybox.app.extra.ROOT_HANDOFF"
         const val ACTIVE_DIR = "active"
         const val ACTIVE_CONFIG = "config.json"
         private const val FAILURE_NOTIFICATION_ID = YuyNotifications.NOTIFICATION_ID + 1

@@ -13,6 +13,8 @@ import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.ServiceState
 import com.yuybox.app.service.YuyNotifications
+import com.yuybox.app.service.RuntimeModeUi
+import com.yuybox.app.root.RootRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,25 +47,29 @@ class YuyWidgetProvider : AppWidgetProvider() {
 
         private fun updateWidget(context: Context, manager: AppWidgetManager, id: Int) {
             val views = RemoteViews(context.packageName, R.layout.widget_yuy)
-            val status = ServiceState.status.value
+            RootRuntime.restore(context)
+            val root = RootRuntime.status.value
+            val status = RuntimeModeUi.connectionStatus(ServiceState.status.value, root)
             val connected = status == ConnectionStatus.STARTED
             val profile = ServiceState.connectedProfileName.value
             val traffic = ServiceState.traffic.value
             val subtitle = when (status) {
                 ConnectionStatus.STARTED -> {
+                    if (root.blocksVpn) RuntimeModeUi.rootMode(root)?.let(RuntimeModeUi::label) ?: "root 已连接" else {
                     val name = profile.ifBlank { "已连接" }
                     val speed = "↑${YuyNotifications.formatSpeed(traffic.uplinkBps)} ↓${YuyNotifications.formatSpeed(traffic.downlinkBps)}"
                     "$name · $speed"
+                    }
                 }
                 ConnectionStatus.STARTING -> "正在启动…"
                 ConnectionStatus.STOPPING -> "正在停止…"
-                ConnectionStatus.FAILED -> "启动失败"
+                ConnectionStatus.FAILED -> if (root.blocksVpn) "root 异常 · 请清理" else "启动失败"
                 ConnectionStatus.STOPPED -> "未连接"
             }
             views.setTextViewText(R.id.widget_status, subtitle)
             views.setTextViewText(
                 R.id.widget_button,
-                when (status) {
+                if (root.blocksVpn && status == ConnectionStatus.FAILED) "清理" else when (status) {
                     ConnectionStatus.STARTED, ConnectionStatus.STARTING -> "断开"
                     else -> "连接"
                 },

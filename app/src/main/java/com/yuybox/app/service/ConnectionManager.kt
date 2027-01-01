@@ -453,6 +453,10 @@ object ConnectionManager {
         reload: Boolean = false,
         userInitiated: Boolean = true,
     ) {
+        if (outcome.settings.serviceMode.isRoot) {
+            com.yuybox.app.root.RootRuntime.dispatch(app, com.yuybox.app.root.RootTproxyService.START, userInitiated)
+            return
+        }
         check(!com.yuybox.app.root.RootRuntime.blocksVpn(app)) {
             com.yuybox.core.config.root.RootError.ROOT_ACTIVE_CONFLICT.description
         }
@@ -531,13 +535,19 @@ object ConnectionManager {
      * 时同样必须派发 ACTION_STOP 让服务侧做真实收尾（StopFinalizePolicy）。
      * 返回 true 表示当前确认可视为停止完成；false 表示守卫/引擎确认仍未完成（调用方提示可重试）。
      */
-    fun stopService(context: Context): Boolean {
+    fun stopService(context: Context, rootHandoff: Boolean = false): Boolean {
+        if (!rootHandoff && com.yuybox.app.root.RootRuntime.blocksVpn(context)) {
+            com.yuybox.app.root.RootRuntime.dispatch(context, com.yuybox.app.root.RootTproxyService.STOP)
+            return !com.yuybox.app.root.RootRuntime.hasResidual(context) &&
+                com.yuybox.app.root.RootRuntime.status.value.phase == com.yuybox.app.root.RootPhase.STOPPED
+        }
         serviceDispatchSequence.incrementAndGet()
         // 26 + 1.0.16 追加审计：用户主动停止写 user-stop marker、restore-request disabled 并失效 generation。
-        runCatching { ProcessRestart.recordUserStop(context) }
+        if (!rootHandoff) runCatching { ProcessRestart.recordUserStop(context) }
         // 用户主动停止是唯一允许恢复直连的路径：同时停止切内核守卫 VPN（若处于阻断状态）。
-        val guardStopConfirmed = runCatching { GuardVpnService.stop(context) }.getOrDefault(false)
+        val guardStopConfirmed = runCatching { GuardVpnService.stop(context, recordUserStop = !rootHandoff) }.getOrDefault(false)
         val intent = Intent(context, YuyVpnService::class.java).setAction(YuyVpnService.ACTION_STOP)
+            .putExtra(YuyVpnService.EXTRA_ROOT_HANDOFF, rootHandoff)
         val alreadyStopped = ServiceState.status.value == ConnectionStatus.STOPPED
         val guardBlocking = runCatching { GuardVpnService.isBlocking(context) }.getOrDefault(true)
         val guardAlive = runCatching { GuardVpnService.isGuardProcessAlive(context) }.getOrDefault(true)

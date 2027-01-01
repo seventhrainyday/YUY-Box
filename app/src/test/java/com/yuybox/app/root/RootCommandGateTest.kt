@@ -21,4 +21,15 @@ class RootCommandGateTest {
         assertTrue(gate.start(true))
         assertTrue(gate.automaticStartAllowed())
     }
+    @Test fun stopAndLaterStartsInvalidateADeferredVpnDispatch() {
+        val gate = RootCommandGate()
+        gate.start(true)
+        val captured = gate.version()
+        gate.stop()
+        assertNotEquals(captured, gate.version())
+        val stopped = gate.version()
+        gate.start(true)
+        assertNotEquals(stopped, gate.version())
+        assertNotEquals(captured, gate.version())
+    }
 }

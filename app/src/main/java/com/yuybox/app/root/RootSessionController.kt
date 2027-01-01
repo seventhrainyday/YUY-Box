@@ -16,6 +16,8 @@ internal class RootSessionController(private val effects: Effects, private val p
         suspend fun prepareProbe() {}
         suspend fun authorizeCleanup() = probe()
         suspend fun prepare(): String
+        /** Release only new local staging data, never a claimed session's resources. */
+        suspend fun discardPrepared() {}
         fun engineName(): String = ""
         suspend fun claim()
         suspend fun install()
@@ -56,6 +58,7 @@ internal class RootSessionController(private val effects: Effects, private val p
         } catch (failure: Exception) {
             claimed = claimed || effects.residual()
             if (claimed) retainBlock()
+            withContext(NonCancellable) { runCatching { effects.discardPrepared() } }
             if (sequence.get() == token) publish(RootStatus(
                 if (claimed) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED,
                 (failure as? RootFailure)?.code ?: RootError.ROOT_RULE_INSTALL_FAILED, mode, token, engine = effects.engineName(),

@@ -10,9 +10,17 @@ import com.yuybox.app.service.ConnectionManager
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.GuardVpnService
 import com.yuybox.app.service.ServiceState
+import com.yuybox.app.service.connectionGeoTags
+import com.yuybox.app.service.connectionRuleSets
+import com.yuybox.app.system.GeoDataProvisioner
+import com.yuybox.app.system.GeoDataState
+import com.yuybox.app.system.GeoDataTransaction
 import com.yuybox.core.config.*
 import com.yuybox.core.config.root.*
 import com.yuybox.core.model.ServiceMode
+import com.yuybox.core.model.KernelEngine
+import com.yuybox.core.model.RuleSets
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -23,6 +31,8 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     private var plan: RootUidPlan? = null
     private var config: String? = null
     private var spec: RootLaunchSpec? = null
+    private var assets: RootAssetSnapshot? = null
+    private var assetsClaimed = false
     private var networkIdentity: String? = null
     private var eventOffset = 0
     override fun residual() = RootRuntime.hasResidual(app) || File(directory, "probe.owned").exists()
@@ -85,24 +95,79 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         val next = RootUidPlan.resolve(settings, rules, Process.myUid(),
             { runCatching { pm.getPackageUid(it, 0) }.getOrNull() },
             { pm.getPackagesForUid(it)?.toList().orEmpty() })
-        val result = RootConfigCompiler.generate(request, next) as? ConfigResult.Success
-            ?: throw RootFailure(RootError.ROOT_CONFIG_INVALID)
+        val (readyRequest, snapshot) = prepareAssets(request, selected)
+        val result = try {
+            RootConfigCompiler.generate(readyRequest, next) as? ConfigResult.Success
+                ?: throw RootFailure(RootError.ROOT_CONFIG_INVALID)
+        } catch (failure: Exception) {
+            runCatching { snapshot.discard() }
+            throw failure
+        }
         config = result.json
         plan = next
         spec = selected
+        assets = snapshot
+        assetsClaimed = false
         return selected.mode.name
+    }
+    override suspend fun discardPrepared() {
+        if (!assetsClaimed) {
+            assets?.discard()
+            assets = null
+        }
     }
     private suspend fun request(): ConfigRequest {
         val original = app.settingsRepository.currentState().requireConnectionSettings()
         val settings = RootPolicy.sessionSettings(original)
-        val profiles = app.repository.snapshotProfiles()
+        val subscriptions = app.repository.snapshotSubscriptions()
+        subscriptions.filter { it.pendingLocalSync != null }.forEach { app.repository.replayPendingLocalSync(it.id) }
+        val disabled = subscriptions.filter { !it.enabled }.mapTo(hashSetOf()) { it.id }
+        val profiles = app.repository.snapshotProfiles().map { profile ->
+            if (profile.subscriptionId != null && profile.subscriptionId in disabled) profile.copy(enabled = false) else profile
+        }
         val groups = app.repository.snapshotGroups()
         val rules = app.repository.snapshotRules()
         return ConfigRequest(profiles, groups, rules, settings.selectedProfileId, settings,
             ruleSetDir = app.ruleSetUpdater.directory.absolutePath,
             availableRuleSets = app.ruleSetUpdater.cachedTags(), workingDir = directory.absolutePath,
+            geoDataAvailable = false,
             platform = ConfigPlatform(isAndroid = false, tunAvailable = false, ipv6Available = false,
                 lanDnsServers = ConnectionManager.lanDnsServers(app)))
+    }
+    private suspend fun prepareAssets(request: ConfigRequest, selected: RootLaunchSpec): Pair<ConfigRequest, RootAssetSnapshot> {
+        val snapshot = try { RootAssetSnapshot.create(directory) }
+        catch (_: Exception) { throw RootFailure(RootError.ROOT_STORAGE_FAILED) }
+        try {
+            val needed = request.connectionGeoTags(selected.engine)
+            if (selected.engine == KernelEngine.SING_BOX) {
+                val available = request.connectionRuleSets(selected.engine, allowDownload = true,
+                    ensure = { tags ->
+                        if (app.ruleSetUpdater.ensureAvailable(tags, request.settings.geoDataMode).isNotEmpty()) {
+                            throw RootFailure(RootError.ROOT_RESOURCES_UNAVAILABLE)
+                        }
+                    }, cached = app.ruleSetUpdater::cachedTags)
+                check(available.containsAll(needed))
+                for (tag in needed) snapshot.ruleSet(tag, checkNotNull(app.ruleSetUpdater.readCached(tag)).bytes)
+            } else if (needed.isNotEmpty()) {
+                val includeGfw = needed.any(RuleSets::isGfwTag)
+                GeoDataProvisioner.ensure(app, includeGfw) {
+                    app.geoDataUpdater.updateBlocking(includeGfw, request.settings.geoDataMode, request.settings.geoDataMirror)
+                }
+                synchronized(GeoDataTransaction.lock) {
+                    check(GeoDataProvisioner.status(app.filesDir, verifySha = true).state == GeoDataState.READY)
+                    val meta = GeoDataProvisioner.readMeta(app.filesDir)
+                    snapshot.geoData(app.filesDir, meta?.geositeSha256 ?: GeoDataProvisioner.GEOSITE_SHA256,
+                        meta?.geoipSha256 ?: GeoDataProvisioner.GEOIP_SHA256)
+                }
+            }
+            return request.copy(ruleSetDir = snapshot.ruleSetDirectory.absolutePath,
+                availableRuleSets = if (selected.engine == KernelEngine.SING_BOX) needed else emptySet(),
+                geoDataAvailable = selected.engine != KernelEngine.SING_BOX && needed.isNotEmpty()) to snapshot
+        } catch (failure: Exception) {
+            runCatching { snapshot.discard() }
+            if (failure is CancellationException) throw failure
+            throw RootFailure(RootError.ROOT_RESOURCES_UNAVAILABLE)
+        }
     }
     private fun requireExecutables(selected: RootLaunchSpec) {
         if (selected.requiredExecutables.any { name ->
@@ -114,15 +179,19 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     override suspend fun claim() {
         // Cross-mode exclusion marker precedes any firewall mutation.
         write("claimed", "root-runtime-v2\n")
-        if (File(directory, "owned").exists()) command("block", "ROOT_BLOCKED", RootError.ROOT_RULE_INSTALL_FAILED)
+        command("block", "ROOT_BLOCKED", RootError.ROOT_RULE_INSTALL_FAILED)
         val selected = checkNotNull(spec)
         write(selected.configName, checkNotNull(config))
         if (selected.bridge) write(RootLaunchSpec.BRIDGE_CONFIG_NAME, selected.bridgeConfig)
-        writePlan(checkNotNull(plan), selected)
+        // Once plan replacement begins, a failed AtomicFile permission update may still
+        // leave a durable reference. Keep the snapshot until explicit confirmed cleanup.
+        assetsClaimed = true
+        writePlan(checkNotNull(plan), selected, checkNotNull(assets).directory)
         write("session.meta", selected.mode.name + "\n" + selected.engine.name + "\n")
         heartbeat()
+        runCatching { RootAssetSnapshot.discardOthers(directory, checkNotNull(assets).directory) }
     }
-    private fun writePlan(plan: RootUidPlan, selected: RootLaunchSpec) {
+    private fun writePlan(plan: RootUidPlan, selected: RootLaunchSpec, assetDirectory: File = directory) {
         val ownerStart = File("/proc/self/stat").readText().substringAfterLast(") ").split(' ')[19]
         fun executable(name: String) = RootQuote.word(File(app.applicationInfo.nativeLibraryDir, name).absolutePath)
         write("plan.sh", listOf(
@@ -139,13 +208,14 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
             "BRIDGE_CONFIG=" + RootQuote.word(File(directory, RootLaunchSpec.BRIDGE_CONFIG_NAME).absolutePath),
             "BPF=" + executable(RootLaunchSpec.BPF_NAME),
             "TUN_NAME=" + RootQuote.word(RootPolicy.TUN_NAME),
+            "GEO_DIR=" + RootQuote.word(assetDirectory.absolutePath),
             "OWNER_PID=" + Process.myPid(), "OWNER_START=" + ownerStart,
         ).joinToString("\n", postfix = "\n"))
     }
     override suspend fun install() { command("install", "ROOT_RULES_INSTALLED", RootError.ROOT_RULE_INSTALL_FAILED) }
     override suspend fun handoff() {
         if (ownVpnPresent()) {
-            ConnectionManager.stopService(app)
+            ConnectionManager.stopService(app, rootHandoff = true)
             val stopped = withTimeoutOrNull(15_000) {
                 while (ownVpnPresent() || vpnPresent()) delay(100)
                 true
@@ -159,11 +229,14 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     override suspend fun launch() {
         if (vpnPresent()) throw RootFailure(RootError.ROOT_VPN_CONFLICT)
         write("events", "")
+        write("fault", "")
         eventOffset = 0
         command("launch", "ROOT_LAUNCH_REQUESTED", RootError.ROOT_LISTENER_UNCONFIRMED)
     }
     override suspend fun confirm() {
         repeat(30) {
+            heartbeat()
+            recordedFault()?.let { throw RootFailure(it) }
             if (commandOrNull("verify", "ROOT_LISTENERS_CONFIRMED")) {
                 if (vpnPresent()) throw RootFailure(RootError.ROOT_VPN_CONFLICT)
                 return
@@ -176,9 +249,13 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     override suspend fun block() { command("block", "ROOT_BLOCKED", RootError.ROOT_RULE_INSTALL_FAILED) }
     override suspend fun stop() {
         command("stop", "ROOT_CLEANUP_CONFIRMED", RootError.ROOT_CLEANUP_FAILED)
-        if (File(directory, "owned").exists()) throw RootFailure(RootError.ROOT_CLEANUP_FAILED)
+        if (RootRuntime.ownershipMarkers.filterNot { it == "claimed" }.any { File(directory, it).exists() }) {
+            throw RootFailure(RootError.ROOT_CLEANUP_FAILED)
+        }
         if (File(directory, "claimed").exists() && !File(directory, "claimed").delete()) throw RootFailure(RootError.ROOT_STORAGE_FAILED)
-        plan = null; config = null; spec = null
+        if (RootRuntime.hasResidual(app)) throw RootFailure(RootError.ROOT_CLEANUP_FAILED)
+        plan = null; config = null; spec = null; assets = null
+        runCatching { RootAssetSnapshot.discardOthers(directory) }
         for (name in listOf("config.json", "config.yaml", RootLaunchSpec.BRIDGE_CONFIG_NAME, "session.meta")) File(directory, name).delete()
     }
     private fun networkKey(): String {
@@ -188,10 +265,18 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         return network.toString() + ":" + properties?.interfaceName
     }
     private fun heartbeat() { write("heartbeat", (android.os.SystemClock.elapsedRealtime() / 1000).toString()) }
+    private fun recordedFault(): RootError? {
+        val fault = File(directory, "fault")
+        if (!fault.exists()) return null
+        if (fault.length() == 0L) return null
+        val code = runCatching { fault.takeIf { it.length() <= 128 }?.readText()?.trim() }.getOrNull()
+        return RootError.entries.firstOrNull { it.name == code } ?: RootError.ROOT_PROCESS_DIED
+    }
     suspend fun health(): RootError? {
+        heartbeat()
         if (networkKey() != networkIdentity) return RootError.ROOT_NETWORK_CHANGED
         if (vpnPresent()) return RootError.ROOT_NETWORK_CHANGED
-        if (File(directory, "fault").exists()) return RootError.ROOT_PROCESS_DIED
+        recordedFault()?.let { return it }
         if (!commandOrNull("verify", "ROOT_LISTENERS_CONFIRMED")) return RootError.ROOT_NETWORK_CHANGED
         val pm = app.packageManager
         if (plan?.packageUids?.any { (pkg, uid) ->
@@ -207,7 +292,9 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         heartbeat()
         return null
     }
-    private fun invocation(action: String, arguments: List<String> = emptyList()): String = "/system/bin/sh " + RootQuote.word(File(directory, "control.sh").absolutePath) +
+    private fun invocation(action: String, arguments: List<String> = emptyList()): String =
+        "YUY_ROOT_BPF=" + RootQuote.word(File(app.applicationInfo.nativeLibraryDir, RootLaunchSpec.BPF_NAME).absolutePath) +
+        " /system/bin/sh " + RootQuote.word(File(directory, "control.sh").absolutePath) +
         (listOf(directory.absolutePath, action) + arguments).joinToString(separator = " ", prefix = " ", transform = RootQuote::word)
     private suspend fun commandOrNull(action: String, expected: String): Boolean = runCatching {
         val result = shell.run(invocation(action))

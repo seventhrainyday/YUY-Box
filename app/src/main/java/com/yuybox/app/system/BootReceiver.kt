@@ -25,7 +25,12 @@ class BootReceiver : BroadcastReceiver() {
                 val app = context.applicationContext as YuyBoxApp
                 val settings = app.settingsRepository.current()
                 SubscriptionScheduler.ensureScheduled(app, settings.subscriptionIntervalHours)
-                if (!settings.autoConnectOnBoot || settings.selectedProfileId.isNullOrBlank()) return@launch
+                if (!settings.autoConnectOnBoot || ProcessRestart.hasUserStopMarker(app)) return@launch
+                if (settings.serviceMode.isRoot) {
+                    BackgroundControl.startSelected(app, userInitiated = false)
+                    return@launch
+                }
+                if (settings.selectedProfileId.isNullOrBlank()) return@launch
                 val needsConsent = settings.serviceMode == ServiceMode.VPN && VpnService.prepare(app) != null
                 if (needsConsent) {
                     Log.i(TAG, "autoConnectOnBoot skipped: VPN consent not granted")

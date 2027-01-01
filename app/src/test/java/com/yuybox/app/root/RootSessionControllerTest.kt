@@ -14,12 +14,14 @@ class RootSessionControllerTest {
         var failure: String? = null
         var claimFailureAfterWrite = false
         var cleanupWithoutCapabilityProbe = false
+        var discarded = 0
         var pause: CompletableDeferred<Unit>? = null
         private fun effect(name: String) { calls += name; if (failure == name) throw RootFailure(RootError.ROOT_RULE_INSTALL_FAILED) }
         override fun residual() = owned
         override suspend fun probe() = effect("probe")
         override suspend fun authorizeCleanup() { if (cleanupWithoutCapabilityProbe) effect("authorize"); else probe() }
         override suspend fun prepare(): String { effect("prepare"); return "RULE" }
+        override suspend fun discardPrepared() { discarded++ }
         override fun engineName() = "MIHOMO"
         override suspend fun claim() { effect("claim"); owned = true; if (claimFailureAfterWrite) throw RootFailure(RootError.ROOT_STORAGE_FAILED) }
         override suspend fun install() { effect("install"); pause?.await() }
@@ -55,6 +57,7 @@ class RootSessionControllerTest {
         val c = RootSessionController(effects, states::add); c.start(c.accept())
         assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
         assertFalse(states.last().blocksVpn); assertEquals(listOf("prepare", "probe"), effects.calls)
+        assertEquals(1, effects.discarded)
     }
     @Test fun invalidSelectionNeverRequestsSuOrDisturbsVpn() = runTest {
         val effects = Effects().apply { failure = "prepare" }; val states = mutableListOf<RootStatus>()

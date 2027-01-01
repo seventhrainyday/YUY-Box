@@ -13,6 +13,8 @@ import com.yuybox.app.R
 import com.yuybox.app.YuyBoxApp
 import com.yuybox.app.service.ConnectionStatus
 import com.yuybox.app.service.ServiceState
+import com.yuybox.app.service.RuntimeModeUi
+import com.yuybox.app.root.RootRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,7 +46,9 @@ class YuyTileService : TileService() {
 
     private fun updateTile() {
         val tile = qsTile ?: return
-        val status = ServiceState.status.value
+        RootRuntime.restore(this)
+        val root = RootRuntime.status.value
+        val status = RuntimeModeUi.connectionStatus(ServiceState.status.value, root)
         tile.state = when (status) {
             ConnectionStatus.STARTED -> Tile.STATE_ACTIVE
             ConnectionStatus.STARTING, ConnectionStatus.STOPPING -> Tile.STATE_UNAVAILABLE
@@ -54,9 +58,11 @@ class YuyTileService : TileService() {
         tile.icon = Icon.createWithResource(this, R.drawable.ic_tile)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when (status) {
-                ConnectionStatus.STARTED -> ServiceState.connectedProfileName.value.ifBlank { "已连接" }
+                ConnectionStatus.STARTED -> if (root.blocksVpn) RuntimeModeUi.rootMode(root)?.let(RuntimeModeUi::label) ?: "root 已连接"
+                    else ServiceState.connectedProfileName.value.ifBlank { "已连接" }
                 ConnectionStatus.STARTING -> "启动中"
-                ConnectionStatus.FAILED -> "启动失败"
+                ConnectionStatus.STOPPING -> "正在清理"
+                ConnectionStatus.FAILED -> if (root.blocksVpn) "root 异常 · 点击清理" else "启动失败"
                 else -> "未连接"
             }
         }

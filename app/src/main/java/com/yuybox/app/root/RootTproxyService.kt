@@ -16,7 +16,7 @@ import com.yuybox.app.logging.PersistentLog
 import com.yuybox.core.config.root.RootError
 import kotlinx.coroutines.*
 
-/** Explicit control service. It never creates a TUN or falls back to VpnService. */
+/** Privileged backends own their TUN; this control service never acquires a VpnService fd. */
 class RootTproxyService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var effects: AndroidRootEffects
@@ -36,6 +36,9 @@ class RootTproxyService : Service() {
         effects = AndroidRootEffects(application as YuyBoxApp)
         controller = RootSessionController(effects) { state ->
             RootRuntime.status.value = state
+            com.yuybox.app.system.YuyWidgetProvider.updateAll(this)
+            runCatching { android.service.quicksettings.TileService.requestListeningState(this,
+                android.content.ComponentName(this, com.yuybox.app.system.YuyTileService::class.java)) }
             PersistentLog.append(if (state.error == null) "INFO" else "ERROR", "[ROOT] " + state.phase.name + " " + (state.error?.name ?: if (state.probePassed) "ROOT_PROBE_OK" else "ROOT_STATE") + " mode=" + state.mode)
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(state.message))
         }
@@ -50,10 +53,16 @@ class RootTproxyService : Service() {
         androidx.core.content.ContextCompat.registerReceiver(this, packageReceiver, packages, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP) RootRuntime.commands.stop()
+        if (intent?.action == STOP) {
+            RootRuntime.commands.stop()
+            runCatching { com.yuybox.app.system.ProcessRestart.recordUserStop(this) }
+        }
         if (intent?.action == START && !intent.getBooleanExtra(USER_INITIATED, true) && !RootRuntime.commands.automaticStartAllowed()) {
             PersistentLog.append("INFO", "[ROOT] ROOT_CANCELLED: delayed configuration edit rejected after explicit stop")
             return START_NOT_STICKY
+        }
+        if (intent?.action == START && intent.getBooleanExtra(USER_INITIATED, true)) {
+            com.yuybox.app.system.ProcessRestart.clearUserStopMarker(this)
         }
         health?.cancel()
         val token = controller.accept()
