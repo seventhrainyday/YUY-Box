@@ -100,7 +100,7 @@ internal class RootSessionController(private val effects: Effects, private val p
             if (claimed) retainBlock()
             if (sequence.get() == token) publish(RootStatus(
                 if (claimed) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED,
-                (failure as? RootFailure)?.code ?: RootError.ROOT_KERNEL_UNSUPPORTED, generation = token,
+                (failure as? RootFailure)?.code ?: RootError.ROOT_PROBE_PROTOCOL_FAILED, generation = token,
             ))
         }
     }

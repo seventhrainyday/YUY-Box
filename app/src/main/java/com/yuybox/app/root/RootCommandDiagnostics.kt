@@ -1,0 +1,92 @@
+package com.yuybox.app.root
+
+import com.yuybox.core.config.LogRedactor
+import com.yuybox.core.config.root.RootError
+
+/** Privileged output stays in memory until this boundary has redacted it. */
+internal object RootCommandDiagnostics {
+    private val failure = Regex("ROOT_PROBE_FAILURE step=([a-z0-9_]{1,64}) code=(ROOT_[A-Z0-9_]+) exit=([0-9]{1,3})")
+    private val actionName = Regex("[a-z_]{1,32}")
+    private val ipv4 = Regex("(?<![A-Za-z0-9_])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?::[0-9]{1,5})?")
+    private val ipv6 = Regex("(?<![A-Za-z0-9_])\\[?(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.-]+)?\\]?(?::[0-9]{1,5})?")
+    private val privatePath = Regex("/data/(?:app|user(?:_de)?/[0-9]+|data)/[^\\s'\":]+")
+    private val operationalAddresses = setOf("127.0.0.1", "0.0.0.0", "172.19.0.1", "172.19.0.2")
+    private val invisible = setOf(Character.FORMAT.toInt(), Character.LINE_SEPARATOR.toInt(), Character.PARAGRAPH_SEPARATOR.toInt())
+    private const val MAX_LINES = 48
+    private const val MAX_LINE = 1024
+
+    class Report(val error: RootError, val lines: List<String>)
+
+    fun report(
+        action: String,
+        command: String,
+        result: RootResult,
+        fallback: RootError,
+        privatePaths: Map<String, String> = emptyMap(),
+    ): Report {
+        val safeAction = action.takeIf(actionName::matches) ?: "unknown"
+        val headers = result.output.lineSequence().mapNotNull { line ->
+            failure.matchEntire(line)?.takeIf { it.groupValues[3].toInt() in 0..255 }
+        }.toList()
+        // The first failed operation remains the cause even if its cleanup also fails.
+        val code = headers.firstOrNull()?.groupValues?.get(2)?.let(::error)
+            ?: result.output.lineSequence().mapNotNull(::error).firstOrNull() ?: fallback
+        val lines = ArrayList<String>()
+        var truncated = false
+        fun add(message: String) {
+            if (lines.size >= MAX_LINES) { truncated = true; return }
+            // Redact a complete field before truncation, so a cut cannot expose half a credential.
+            val safe = sanitize(message, privatePaths).replace("\n", "\\n")
+            lines.add("[ROOT] " + safe.take(MAX_LINE) + if (safe.length > MAX_LINE) " <truncated>" else "")
+        }
+        add("ROOT_COMMAND_FAILED action=$safeAction code=${code.name} exit=${result.exitCode}")
+        if (headers.isNotEmpty()) {
+            var step: String? = null
+            for (line in result.output.lineSequence()) {
+                val header = failure.matchEntire(line)
+                when {
+                    header != null && header.groupValues[3].toInt() in 0..255 -> {
+                        step = header.groupValues[1]
+                        add("${header.value} action=$safeAction")
+                    }
+                    step != null && line.startsWith("ROOT_PROBE_COMMAND ") ->
+                        add("ROOT_PROBE_COMMAND step=$step command=" + line.removePrefix("ROOT_PROBE_COMMAND "))
+                    step != null && line.startsWith("ROOT_PROBE_STDERR ") ->
+                        add("ROOT_PROBE_STDERR step=$step stderr=" + line.removePrefix("ROOT_PROBE_STDERR "))
+                }
+            }
+        } else {
+            add("ROOT_COMMAND action=$safeAction command=$command")
+            val safeOutput = sanitize(result.output, privatePaths)
+            if (safeOutput.isNotBlank()) safeOutput.lineSequence().forEach {
+                add("ROOT_COMMAND_STDOUT action=$safeAction stdout=$it")
+            }
+        }
+        val safeStderr = sanitize(result.stderr, privatePaths)
+        if (safeStderr.isBlank() && headers.isEmpty()) {
+            add("ROOT_COMMAND_STDERR action=$safeAction stderr=<empty>")
+        } else if (safeStderr.isNotBlank()) {
+            safeStderr.lineSequence().forEach { add("ROOT_COMMAND_STDERR action=$safeAction stderr=$it") }
+        }
+        if (truncated) lines.add("[ROOT] ROOT_COMMAND_DIAGNOSTICS_TRUNCATED action=$safeAction")
+        return Report(code, lines)
+    }
+
+    private fun error(value: String): RootError? = RootError.entries.firstOrNull { it.name == value }
+
+    private fun sanitize(value: String, paths: Map<String, String>): String {
+        // Remove control characters before the common credential redactor sees the text.
+        var safe = LogRedactor.stripAnsi(value).filter {
+            it == '\n' || it == '\t' || (!it.isISOControl() && Character.getType(it) !in invisible)
+        }
+        safe = LogRedactor.redact(safe)
+        for ((path, replacement) in paths.entries.sortedByDescending { it.key.length }) {
+            if (path.isNotEmpty()) safe = safe.replace(path, replacement)
+        }
+        safe = privatePath.replace(safe, "<private-path>")
+        safe = ipv4.replace(safe) {
+            if (it.value.substringBefore(':') in operationalAddresses) it.value else "<address>"
+        }
+        return ipv6.replace(safe, "<address>")
+    }
+}

@@ -8,6 +8,8 @@ root 使用独立三核 CLI。TPROXY 三核原生；TUN 由 sing-box/Mihomo 原�
 
 IPv6、FakeIP、本地 mixed/LAN 分享只在 root 会话副本中关闭，用户偏好不改写。受管 IPv6 阻断；系统 netd DNS 不能冒充调用应用 UID。root 暂不提供流量遥测、自动健康切换和 VPN 规则拨测。所有设备数据面仍须按清单验收。
 
+root 能力探测按失败步骤给出错误码；日志包含具体命令、退出码与脱敏 stderr，并保留首个失败和清理失败。su 标准输出和错误输出独立采集，管理器的 stderr 提示不影响身份判断。
+
 [模式和事务设计](docs/2.0.0-root-tproxy-design.md) · [完整验证清单](docs/2.0.0-root-tproxy-validation.md)。最终证据要求同 HEAD 的单测、双 API、双 lint、17 组合原生解析、五 CLI×四 ABI ELF、Android CLI 加载与签名验证。当前不引用旧 SHA 的通过数，不合 main、不改 v1.0.18 tag、不发 Release。
 
 

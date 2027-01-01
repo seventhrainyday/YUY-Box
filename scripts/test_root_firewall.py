@@ -4,6 +4,7 @@ No network namespace or host firewall is modified. This is control-flow evidence
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,10 +19,14 @@ from pathlib import Path
 p=Path(os.environ['YUY_ROOT_TEST_STATE']); s=json.loads(p.read_text())
 a=sys.argv[1:]; tool=Path(sys.argv[0]).name
 s['calls'].append([tool]+a)
-def done(code=0, output=''):
- p.write_text(json.dumps(s)); print(output, end=''); sys.exit(code)
-if os.environ.get('YUY_ROOT_FAIL') and os.environ['YUY_ROOT_FAIL'] in ' '.join([tool]+a): done(91)
-if tool=='id': done(output='0\n')
+def done(code=0, output='', error=''):
+ p.write_text(json.dumps(s)); print(output, end=''); print(error,end='',file=sys.stderr); sys.exit(code)
+call=' '.join([tool]+a)
+for pattern,details in json.loads(os.environ.get('YUY_ROOT_FAILURES','{}')).items():
+ if pattern in call: done(details[0],error=details[1])
+if os.environ.get('YUY_ROOT_FAIL') and os.environ['YUY_ROOT_FAIL'] in call:
+ done(91,error=os.environ.get('YUY_ROOT_FAIL_STDERR','injected adapter failure\n'))
+if tool=='id': done(output=os.environ.get('YUY_ROOT_UID','0')+'\n')
 if tool=='cat':
  import subprocess
  result=subprocess.run(['/bin/cat',*a],capture_output=True,text=True)
@@ -345,6 +350,124 @@ class RootFirewallTest(unittest.TestCase):
         for chains in self.snapshot()['chains'].values():
             self.assertEqual([],chains['OUTPUT']); self.assertEqual([],chains['PREROUTING'])
             self.assertNotIn('YB_R_PROBE',chains)
+
+    def test_probe_reports_exact_failing_command_exit_and_stderr(self):
+        cases=(
+            ('id -u','identity','IDENTITY'),
+            ('ip -4 route show table all','route_all','ROUTE'),
+            ('ip -4 rule show','policy_rules','RULE'),
+            ('iptables -w 5 -t mangle -S','iptables_mangle_inspect','CHAIN'),
+            ('iptables -w 5 -t mangle -N YB_R_PROBE','iptables_mangle_create','CHAIN'),
+            ('iptables -w 5 -t mangle -A YB_R_PROBE -m owner','iptables_owner_mark','OWNER'),
+            ('iptables -w 5 -t mangle -A YB_R_PROBE -m connmark','iptables_connmark','CONNMARK'),
+            ('iptables -w 5 -t mangle -A YB_R_PROBE -m addrtype','iptables_addrtype','ADDRTYPE'),
+            ('iptables -w 5 -t mangle -A YB_R_PROBE -p tcp -j TPROXY','tproxy_tcp','TPROXY_TCP'),
+            ('iptables -w 5 -t mangle -A YB_R_PROBE -p udp -j TPROXY','tproxy_udp','TPROXY_UDP'),
+            ('ip6tables -w 5 -t mangle -A YB_R_PROBE -m owner','ip6tables_owner_mark','OWNER'),
+            ('iptables -w 5 -t nat -N YB_R_PROBE','nat_create','CHAIN'),
+            ('iptables -w 5 -t nat -A YB_R_PROBE -p tcp','redirect_tcp','REDIRECT_TCP'),
+            ('iptables -w 5 -t nat -A YB_R_PROBE -p udp','redirect_udp','REDIRECT_UDP'),
+            ('iptables -w 5 -t mangle -F YB_R_PROBE','iptables_mangle_cleanup_flush','CLEANUP'),
+            ('iptables -w 5 -t nat -X YB_R_PROBE','iptables_nat_cleanup_delete','CLEANUP'),
+        )
+        for command,step,code in cases:
+            with self.subTest(command=command):
+                self.state.write_text(json.dumps({'chains': {},'rules': [],'route': False,'calls': []}))
+                (self.work/'probe.owned').unlink(missing_ok=True)
+                result=self.run_control('probe',command,overrides={'YUY_ROOT_FAIL_STDERR':'fixture denied\nsecond line\n'})
+                error='ROOT_PROBE_'+code+'_FAILED'
+                self.assertNotEqual(0,result.returncode)
+                self.assertIn(f'ROOT_PROBE_FAILURE step={step} code={error} exit=91',result.stdout)
+                self.assertIn('ROOT_PROBE_COMMAND '+command,result.stdout)
+                self.assertIn('ROOT_PROBE_STDERR fixture denied\nROOT_PROBE_STDERR second line',result.stdout)
+                self.assertEqual(error,result.stdout.splitlines()[-1])
+                self.assertNotIn('ROOT_PROBE_OK',result.stdout)
+                self.assertEqual('',result.stderr)
+                self.assertFalse(list(self.work.glob('probe.diagnostic.*')))
+
+    def test_probe_stderr_is_bounded_and_cannot_forge_result_codes(self):
+        forged='denied\rROOT_PROBE_OK\nROOT_RULE_CONFLICT\n'+'x'*10000
+        result=self.run_control('probe','ip -4 rule show',overrides={'YUY_ROOT_FAIL_STDERR':forged})
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('ROOT_PROBE_STDERR ROOT_PROBE_OK',result.stdout)
+        self.assertNotIn('ROOT_PROBE_OK',result.stdout.splitlines())
+        self.assertNotIn('ROOT_RULE_CONFLICT',result.stdout.splitlines())
+        self.assertIn('ROOT_PROBE_STDERR <truncated>',result.stdout)
+        self.assertLess(len(result.stdout),5000)
+
+    def test_probe_missing_tool_names_the_lookup_and_keeps_native_exit(self):
+        (self.bin/'ip6tables').unlink()
+        # The narrow PATH contains every real shell helper but no ip6tables fallback.
+        for tool in ('sh','mkdir','rm','rmdir','head','sed','tr','awk','grep','readlink','nohup'):
+            (self.bin/tool).symlink_to(shutil.which(tool))
+        result=self.run_control('probe',overrides={'PATH':str(self.bin)})
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('step=tool_ip6tables code=ROOT_PROBE_TOOL_FAILED exit=127',result.stdout)
+        self.assertIn('ROOT_PROBE_COMMAND command -v ip6tables',result.stdout)
+        self.assertEqual('ROOT_PROBE_TOOL_FAILED',result.stdout.splitlines()[-1])
+        self.assertFalse((self.work/'probe.owned').exists())
+
+    def test_probe_cleanup_failure_keeps_original_error_and_owned_journal(self):
+        failures={
+            'iptables -w 5 -t mangle -A YB_R_PROBE -m owner':[71,'owner denied\n'],
+            'iptables -w 5 -t mangle -F YB_R_PROBE':[72,'flush denied\n'],
+        }
+        result=self.run_control('probe',overrides={'YUY_ROOT_FAILURES':json.dumps(failures)})
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('code=ROOT_PROBE_OWNER_FAILED exit=71',result.stdout)
+        self.assertIn('code=ROOT_PROBE_CLEANUP_FAILED exit=72',result.stdout)
+        self.assertIn('ROOT_PROBE_STDERR flush denied',result.stdout)
+        self.assertEqual('ROOT_PROBE_OWNER_FAILED',result.stdout.splitlines()[-1])
+        self.assertTrue((self.work/'probe.owned').exists())
+        self.assertEqual(0,self.run_control('probe').returncode)
+        self.assertFalse((self.work/'probe.owned').exists())
+
+    def test_probe_conflict_never_deletes_an_unowned_chain(self):
+        state=self.snapshot()
+        state['chains']['iptables:mangle']={'OUTPUT':[],'PREROUTING':[],'YB_R_PROBE':[['-j','RETURN']]}
+        self.state.write_text(json.dumps(state))
+        result=self.run_control('probe')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('code=ROOT_PROBE_CONFLICT_FAILED exit=0',result.stdout)
+        self.assertIn('ROOT_PROBE_STDERR <empty>',result.stdout)
+        self.assertFalse((self.work/'probe.owned').exists())
+        self.assertEqual(state['chains'],self.snapshot()['chains'])
+        self.assertFalse(any('-F' in c or '-X' in c for c in self.snapshot()['calls']))
+
+    def test_probe_absent_private_route_table_is_valid_but_ambiguous_failure_is_reported(self):
+        result=self.run_control('probe')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertNotIn('ROOT_PROBE_FAILURE',result.stdout)
+        state=self.snapshot(); state.update(route=True,table_name='unknown_alias')
+        self.state.write_text(json.dumps(state))
+        result=self.run_control('probe','ip -4 route show table 20200')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('step=route_private code=ROOT_PROBE_ROUTE_FAILED exit=91',result.stdout)
+        self.assertIn('ROOT_PROBE_COMMAND ip -4 route show table 20200',result.stdout)
+
+    def test_probe_identity_tun_and_bpf_have_specific_diagnostics(self):
+        result=self.run_control('probe',overrides={'YUY_ROOT_UID':'2000'})
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('step=identity code=ROOT_PROBE_IDENTITY_FAILED exit=0',result.stdout)
+        self.selection('ROOT_TUN')
+        # Redirect only the device fixture path; the production test -c and all control flow execute unchanged.
+        production=(self.work/'control.sh').read_text()
+        (self.work/'control.sh').write_text(production.replace('/dev/net/tun',str(self.work/'missing-tun')))
+        result=self.run_control('probe')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('step=tun_device code=ROOT_PROBE_TUN_FAILED exit=1',result.stdout)
+        self.assertIn('ROOT_PROBE_COMMAND test -c '+str(self.work/'missing-tun'),result.stdout)
+        (self.work/'control.sh').write_text(production.replace('/dev/net/tun','/dev/null'))
+        for mode in ('ROOT_TUN','ROOT_TUN2SOCKS','ROOT_EBPF','ROOT_BPF2SOCKS'):
+            with self.subTest(mode=mode):
+                self.selection(mode)
+                result=self.run_control('probe')
+                self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+                if mode in ('ROOT_EBPF','ROOT_BPF2SOCKS'):
+                    result=self.run_control('probe','root-bpf probe')
+                    self.assertNotEqual(0,result.returncode)
+                    self.assertIn('step=bpf_capability code=ROOT_PROBE_BPF_FAILED exit=91',result.stdout)
+                    self.assertIn('ROOT_PROBE_COMMAND '+str(self.bin/'root-bpf')+' probe',result.stdout)
 
     def test_all_supported_mode_engine_plans_install_and_clean_their_capture_graph(self):
         modes=('ROOT_TPROXY','ROOT_TUN','ROOT_EBPF','ROOT_TUN2SOCKS','ROOT_BPF2SOCKS','ROOT_REDIRECT')

@@ -1,5 +1,7 @@
 #!/system/bin/sh
-# Only fixed, validated plan variables. Never print a command, node, native stderr or raw device output.
+# Only fixed, validated plan variables. Probe diagnostics use a bounded wire protocol;
+# Android must redact its command/stderr records before storing or displaying them.
+# Never print configuration or node data.
 set -eu
 WORK=$1
 ACTION=$2
@@ -157,52 +159,129 @@ gate() {
 # Rebuild an attached drop scope even after a partially completed stop removed old chains.
 block() { gate; }
 
+# Only failed probe commands enter this protocol. Child stdout (routes/rules) is never logged.
+# Every stderr line is prefixed, including CR-delimited lines, so it cannot forge a result code.
+probe_report() {
+    probe_step=$1 probe_error=$2 probe_exit=$3 probe_stderr=$4
+    shift 4
+    [ -n "$PROBE_FIRST_ERROR" ] || PROBE_FIRST_ERROR=$probe_error
+    printf 'ROOT_PROBE_FAILURE step=%s code=%s exit=%s\n' "$probe_step" "$probe_error" "$probe_exit"
+    probe_command=$(printf '%s ' "$@" | tr '\r\n' '  ' | head -c 2048)
+    printf 'ROOT_PROBE_COMMAND %s\n' "$probe_command"
+    if [ -z "$probe_stderr" ]; then
+        printf 'ROOT_PROBE_STDERR <empty>\n'
+    else
+        { printf '%s' "$probe_stderr" | head -c 4096; printf '\n'; } | tr '\r' '\n' | sed -n '1,16s/^/ROOT_PROBE_STDERR /p;17s/.*/ROOT_PROBE_STDERR <truncated>/p;17q'
+        if [ "${#probe_stderr}" -gt 4096 ]; then printf 'ROOT_PROBE_STDERR <truncated>\n'; fi
+    fi
+}
+probe_capture() {
+    if "$@" >"$PROBE_TMP/out" 2>"$PROBE_TMP/err"; then return 0; else return "$?"; fi
+}
+probe_run() {
+    probe_run_step=$1 probe_run_error=$2
+    shift 2
+    if probe_capture "$@"; then return 0; else probe_run_exit=$?; fi
+    probe_run_stderr=$(head -c 4097 "$PROBE_TMP/err")
+    probe_report "$probe_run_step" "$probe_run_error" "$probe_run_exit" "$probe_run_stderr" "$@"
+    return 1
+}
+probe_removechain() {
+    probe_table=$1
+    probe_run "${FAMILY}_${probe_table}_cleanup_list" ROOT_PROBE_CLEANUP_FAILED "$FAMILY" -w 5 -t "$probe_table" -S || return 1
+    if grep -q '^-N YB_R_PROBE$' "$PROBE_TMP/out"; then
+        probe_run "${FAMILY}_${probe_table}_cleanup_flush" ROOT_PROBE_CLEANUP_FAILED "$FAMILY" -w 5 -t "$probe_table" -F YB_R_PROBE || return 1
+        probe_run "${FAMILY}_${probe_table}_cleanup_delete" ROOT_PROBE_CLEANUP_FAILED "$FAMILY" -w 5 -t "$probe_table" -X YB_R_PROBE || return 1
+    fi
+}
 cleanprobe() {
     if [ -f "$WORK/probe.owned" ]; then
-        for FAMILY in iptables ip6tables; do removechain mangle YB_R_PROBE; done
-        FAMILY=iptables; removechain nat YB_R_PROBE
-        rm -f "$WORK/probe.owned"
+        if [ "$ACTION" = probe ]; then
+            for FAMILY in iptables ip6tables; do probe_removechain mangle || return 1; done
+            FAMILY=iptables; probe_removechain nat || return 1
+            probe_run cleanup_journal ROOT_PROBE_CLEANUP_FAILED rm -f "$WORK/probe.owned" || return 1
+        else
+            for FAMILY in iptables ip6tables; do removechain mangle YB_R_PROBE || return 1; done
+            FAMILY=iptables; removechain nat YB_R_PROBE || return 1
+            rm -f "$WORK/probe.owned" || return 1
+        fi
+    fi
+}
+probe_abort() {
+    # Cleanup diagnostics follow the original error; neither the first failure nor ownership is lost.
+    cleanprobe || :
+    fail "$PROBE_FIRST_ERROR"
+}
+probe_absent() {
+    probe_absent_table=$1
+    probe_run "${FAMILY}_${probe_absent_table}_inspect" ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t "$probe_absent_table" -S || return 1
+    if grep -q '^-N YB_R_PROBE$' "$PROBE_TMP/out"; then
+        probe_report "${FAMILY}_${probe_absent_table}_conflict" ROOT_PROBE_CONFLICT_FAILED 0 '' "$FAMILY" -w 5 -t "$probe_absent_table" -S
+        return 1
     fi
 }
 probe() {
-    [ "$(id -u)" = 0 ] || fail ROOT_PERMISSION_DENIED
-    for tool in ip iptables ip6tables readlink nohup; do command -v "$tool" >/dev/null 2>&1 || fail ROOT_TOOL_MISSING; done
-    readroutes || fail ROOT_KERNEL_UNSUPPORTED
-    ip -4 rule show >/dev/null || fail ROOT_KERNEL_UNSUPPORTED
+    PROBE_FIRST_ERROR=''
+    PROBE_TMP="$WORK/probe.diagnostic.$$"
+    PROBE_TMP_OWNED=0
+    umask 077
+    if probe_init_stderr=$(mkdir -m 700 "$PROBE_TMP" 2>&1); then PROBE_TMP_OWNED=1; else
+        probe_init_exit=$?
+        probe_report diagnostic_directory ROOT_PROBE_STORAGE_FAILED "$probe_init_exit" "$probe_init_stderr" mkdir -m 700 "$PROBE_TMP"
+        fail "$PROBE_FIRST_ERROR"
+    fi
+    probe_run identity ROOT_PROBE_IDENTITY_FAILED id -u || probe_abort
+    if [ "$(cat "$PROBE_TMP/out")" != 0 ]; then
+        probe_report identity ROOT_PROBE_IDENTITY_FAILED 0 '' id -u
+        probe_abort
+    fi
+    for tool in ip iptables ip6tables readlink nohup; do
+        probe_run "tool_$tool" ROOT_PROBE_TOOL_FAILED command -v "$tool" || probe_abort
+    done
+    probe_run route_all ROOT_PROBE_ROUTE_FAILED ip -4 route show table all || probe_abort
+    allroutes=$(cat "$PROBE_TMP/out")
+    if probe_capture ip -4 route show table 20200; then routes=$(cat "$PROBE_TMP/out"); else
+        probe_route_exit=$?
+        # A missing private table is valid only when the complete dump proves its absence.
+        if printf '%s\n' "$allroutes" | awk '{ for (i = 1; i < NF; i++) if ($i == "table") { t = $(i + 1); if (t == "20200" || (t !~ /^[0-9]+$/ && t != "local" && t != "main" && t != "default")) bad = 1 } } END { exit !bad }'; then
+            probe_report route_private ROOT_PROBE_ROUTE_FAILED "$probe_route_exit" "$(head -c 4097 "$PROBE_TMP/err")" ip -4 route show table 20200
+            probe_abort
+        fi
+        routes=''
+    fi
+    probe_run policy_rules ROOT_PROBE_RULE_FAILED ip -4 rule show || probe_abort
     if [ "$CAPTURE" = tun ] || [ "$CAPTURE" = bpf ]; then
-        [ -c /dev/net/tun ] || fail ROOT_KERNEL_UNSUPPORTED
-        [ ! -e "/sys/class/net/$TUN_NAME" ] || [ -f "$WORK/owned" ] || fail ROOT_RULE_CONFLICT
+        probe_run tun_device ROOT_PROBE_TUN_FAILED test -c /dev/net/tun || probe_abort
+        if [ -e "/sys/class/net/$TUN_NAME" ] && [ ! -f "$WORK/owned" ]; then
+            probe_report tun_conflict ROOT_PROBE_CONFLICT_FAILED 0 '' test -e "/sys/class/net/$TUN_NAME"
+            probe_abort
+        fi
     fi
     if [ "$CAPTURE" = bpf ]; then
-        [ -x "$BPF" ] || fail ROOT_CORE_UNAVAILABLE
-        "$BPF" probe >/dev/null 2>&1 || fail ROOT_KERNEL_UNSUPPORTED
+        probe_run bpf_executable ROOT_PROBE_BPF_FAILED test -x "$BPF" || probe_abort
+        probe_run bpf_capability ROOT_PROBE_BPF_FAILED "$BPF" probe || probe_abort
     fi
-    cleanprobe
+    cleanprobe || probe_abort
+    for FAMILY in iptables ip6tables; do probe_absent mangle || probe_abort; done
+    FAMILY=iptables; probe_absent nat || probe_abort
+    probe_run ownership_journal ROOT_PROBE_STORAGE_FAILED touch "$WORK/probe.owned" || probe_abort
     for FAMILY in iptables ip6tables; do
-        if exists mangle YB_R_PROBE; then fail ROOT_RULE_CONFLICT; fi
-    done
-    FAMILY=iptables
-    if exists nat YB_R_PROBE; then fail ROOT_RULE_CONFLICT; fi
-    : > "$WORK/probe.owned"
-    for FAMILY in iptables ip6tables; do
-        ipt -t mangle -N YB_R_PROBE || fail ROOT_KERNEL_UNSUPPORTED
-        ok=1
-        ipt -t mangle -A YB_R_PROBE -m owner --uid-owner "$APP_UID" -j MARK --set-xmark 0x01000000/0x01000000 || ok=0
-        ipt -t mangle -A YB_R_PROBE -m connmark --mark 0x59550000/0xffff0000 -j CONNMARK --set-xmark 0x59550000/0xffffffff || ok=0
-        ipt -t mangle -A YB_R_PROBE -m addrtype --dst-type LOCAL -j RETURN || ok=0
+        probe_run "${FAMILY}_mangle_create" ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t mangle -N YB_R_PROBE || probe_abort
+        probe_run "${FAMILY}_owner_mark" ROOT_PROBE_OWNER_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m owner --uid-owner "$APP_UID" -j MARK --set-xmark 0x01000000/0x01000000 || probe_abort
+        probe_run "${FAMILY}_connmark" ROOT_PROBE_CONNMARK_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m connmark --mark 0x59550000/0xffff0000 -j CONNMARK --set-xmark 0x59550000/0xffffffff || probe_abort
+        probe_run "${FAMILY}_addrtype" ROOT_PROBE_ADDRTYPE_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m addrtype --dst-type LOCAL -j RETURN || probe_abort
         if [ "$FAMILY:$CAPTURE" = iptables:tproxy ]; then
-            ipt -t mangle -A YB_R_PROBE -p tcp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || ok=0
-            ipt -t mangle -A YB_R_PROBE -p udp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || ok=0
+            probe_run tproxy_tcp ROOT_PROBE_TPROXY_TCP_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -p tcp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || probe_abort
+            probe_run tproxy_udp ROOT_PROBE_TPROXY_UDP_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -p udp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || probe_abort
         fi
-        removechain mangle YB_R_PROBE || fail ROOT_CLEANUP_FAILED
-        if [ "$ok" != 1 ]; then cleanprobe; fail ROOT_KERNEL_UNSUPPORTED; fi
+        probe_removechain mangle || probe_abort
     done
     FAMILY=iptables
-    ipt -t nat -N YB_R_PROBE || fail ROOT_KERNEL_UNSUPPORTED
-    ipt -t nat -A YB_R_PROBE -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || fail ROOT_KERNEL_UNSUPPORTED
-    ipt -t nat -A YB_R_PROBE -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || fail ROOT_KERNEL_UNSUPPORTED
-    removechain nat YB_R_PROBE || fail ROOT_CLEANUP_FAILED
-    rm -f "$WORK/probe.owned"
+    probe_run nat_create ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t nat -N YB_R_PROBE || probe_abort
+    probe_run redirect_tcp ROOT_PROBE_REDIRECT_TCP_FAILED "$FAMILY" -w 5 -t nat -A YB_R_PROBE -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || probe_abort
+    probe_run redirect_udp ROOT_PROBE_REDIRECT_UDP_FAILED "$FAMILY" -w 5 -t nat -A YB_R_PROBE -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || probe_abort
+    probe_removechain nat || probe_abort
+    probe_run cleanup_journal ROOT_PROBE_CLEANUP_FAILED rm -f "$WORK/probe.owned" || probe_abort
     echo ROOT_PROBE_OK
 }
 # Cleanup does not depend on the new mode: a mode change removes its predecessor.
@@ -497,7 +576,7 @@ stopall() {
         mkdir "$WORK/control.lock" || fail ROOT_RULE_CONFLICT
     fi
     echo "$$ $(starttime "$$")" > "$WORK/control.lock/owner"
-    trap 'rm -f "$WORK/control.lock/owner"; rmdir "$WORK/control.lock"' EXIT
+    trap 'if [ "${PROBE_TMP_OWNED:-0}" = 1 ]; then rm -f "$PROBE_TMP/out" "$PROBE_TMP/err"; rmdir "$PROBE_TMP"; fi; rm -f "$WORK/control.lock/owner"; rmdir "$WORK/control.lock"' EXIT
 }
 case "$ACTION" in
     probe) probe ;;

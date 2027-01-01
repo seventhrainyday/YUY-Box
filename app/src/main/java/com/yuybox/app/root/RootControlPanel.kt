@@ -23,6 +23,7 @@ fun RootControlPanel() {
         Text("在主页连接 / 断开", style = MaterialTheme.typography.titleSmall)
         Text("连接时自动交接现有 VPN / 守卫，并为本次 root 会话隔离 IPv6、FakeIP 与本地入站设置。原设置保留，停止后继续按原设置使用。", style = MaterialTheme.typography.bodySmall)
         Text(status.message, color = if (status.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        if (status.error != null) Text("日志与诊断中可查看失败步骤、命令、退出码与脱敏错误详情。", style = MaterialTheme.typography.bodySmall)
         if (status.mode.isNotEmpty()) Text("已应用模式：" + status.mode, style = MaterialTheme.typography.bodySmall)
         dispatchError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         OutlinedButton(onClick = { dispatch(RootTproxyService.PROBE) }, enabled = !status.blocksVpn) { Text("探测系统能力") }

@@ -26,7 +26,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionController.Effects {
-    private val shell = SuRootShell()
+    private val shell = SuRootShell(onFailure = { command, result, error ->
+        recordFailure("su", command, result, error)
+    })
     private val directory = RootRuntime.directory(app)
     private var plan: RootUidPlan? = null
     private var config: String? = null
@@ -62,7 +64,9 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         authorize()
         val selected = checkNotNull(spec)
         // Probe arguments select capabilities without replacing a surviving session's cleanup plan.
-        command("probe", "ROOT_PROBE_OK", RootError.ROOT_KERNEL_UNSUPPORTED, listOf(selected.mode.name, selected.engine.name))
+        com.yuybox.app.logging.PersistentLog.append("INFO",
+            "[ROOT] ROOT_PROBE_BEGIN mode=${selected.mode.name} engine=${selected.engine.name}")
+        command("probe", "ROOT_PROBE_OK", RootError.ROOT_PROBE_PROTOCOL_FAILED, listOf(selected.mode.name, selected.engine.name))
     }
     override suspend fun prepareProbe() {
         val request = request()
@@ -301,9 +305,19 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         result.ok && result.output.lineSequence().any { it == expected }
     }.getOrDefault(false)
     private suspend fun command(action: String, expected: String, fallback: RootError, arguments: List<String> = emptyList()) {
-        val result = shell.run(invocation(action, arguments))
+        val script = invocation(action, arguments)
+        val result = shell.run(script)
         if (!result.ok || result.output.lineSequence().none { it == expected }) {
-            throw RootFailure(result.output.lineSequence().mapNotNull { line -> RootError.entries.firstOrNull { it.name == line } }.firstOrNull() ?: fallback)
+            throw RootFailure(recordFailure(action, script, result, fallback))
         }
+    }
+    private fun recordFailure(action: String, command: String, result: RootResult, fallback: RootError): RootError {
+        val report = RootCommandDiagnostics.report(action, command, result, fallback, mapOf(
+            directory.absolutePath to "<root-work>",
+            app.applicationInfo.nativeLibraryDir to "<native-lib>",
+            app.filesDir.absolutePath to "<app-files>",
+        ))
+        report.lines.forEach { com.yuybox.app.logging.PersistentLog.append("ERROR", it) }
+        return report.error
     }
 }
