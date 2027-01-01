@@ -7,6 +7,7 @@ import com.yuybox.core.config.EngineSelection
 import com.yuybox.core.model.KernelEngine
 import com.yuybox.core.model.ServiceMode
 import com.yuybox.app.service.ConnectionStatus
+import com.yuybox.app.service.RuntimeModeUi
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.material3.ColorScheme
@@ -24,7 +25,8 @@ internal fun dashboardShowsNode(direct: Boolean, chain: Boolean, connected: Bool
     pending: Boolean, selectedName: String?, connectedName: String): Boolean =
     !direct && !chain && !selectedName.isNullOrBlank() && (!connected || (!pending && selectedName == connectedName))
 
-internal fun dashboardEngine(ui: UiState, running: KernelEngine?): KernelEngine = running ?: EngineSelection.resolve(
+internal fun dashboardEngine(ui: UiState, running: KernelEngine?): KernelEngine = RuntimeModeUi.rootEngine(ui.rootStatus) ?:
+    running?.takeUnless { ui.rootStatus.blocksVpn } ?: EngineSelection.resolve(
     ConfigRequest(ui.profiles, ui.groups, ui.rules, ui.settings.selectedProfileId, ui.settings),
 )
 

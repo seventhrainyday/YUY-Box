@@ -186,7 +186,7 @@ fun DashboardScreen(ui: UiState, viewModel: MainViewModel, modifier: Modifier = 
             }
         }
         item(key = "hero") { StatusHeroCard(ui, viewModel, selected, selectedChain, profilesById) }
-        item(key = "traffic") { TrafficCards(ui.serviceStatus, ui.startedAt, viewModel, dashboardChartHeight(availableDp, headerDp), motion) }
+        item(key = "traffic") { TrafficCards(ui.serviceStatus, ui.startedAt, viewModel, dashboardChartHeight(availableDp, headerDp), motion, ui.rootStatus.blocksVpn) }
         item(key = "kernel-route") { KernelAndRoutes(ui, viewModel) }
         item(key = "power") { PowerOrb(ui, viewModel, motion) }
         item(key = "quick") { QuickToggles(ui, viewModel) }
@@ -213,11 +213,15 @@ private fun StatusHeroCard(
     val glass = LocalGlass.current
     val duration = dashboardUptime(connected, ui.startedAt, now)
     val running by com.yuybox.app.service.ServiceState.engine.collectAsStateWithLifecycle()
-    val engine = remember(connected, running, ui.settings, ui.groups, ui.profiles) {
+    val engine = remember(connected, running, ui.rootStatus, ui.settings, ui.groups, ui.profiles) {
         dashboardEngine(ui, running.takeIf { connected })
     }
     val viaVpn = dashboardProbeUsesVpn(ui, running)
     val currentName = when {
+        ui.rootStatus.blocksVpn -> when (ui.settings.routeMode) {
+            RouteMode.DIRECT -> tr("直连", "Direct")
+            else -> selectedChain?.name ?: selected?.name ?: tr("配置节点", "Configured node")
+        }
         connected -> dashboardNodeLabel(ui.connectedProfileName, tr("直连", "Direct"), tr("阻断", "Block"))
         ui.settings.routeMode == RouteMode.DIRECT -> tr("直连", "Direct")
         else -> selectedChain?.name ?: selected?.name ?: tr("选择节点", "Select a node")
@@ -247,12 +251,16 @@ private fun StatusHeroCard(
                     ConnectionStatus.STOPPED -> tr("轻触下方电源连接", "Tap power to connect")
                 }, style=MaterialTheme.typography.bodySmall, color=scheme.onSurfaceVariant)
             }
-            val vpn = (if (connected) ui.connectedServiceMode else ui.settings.serviceMode.name) == ServiceMode.VPN.name
+            val mode = (if (connected) ui.connectedServiceMode else ui.settings.serviceMode.name).let { name ->
+                ServiceMode.entries.firstOrNull { it.name == name } ?: ui.settings.serviceMode
+            }
+            val vpn = mode == ServiceMode.VPN
             GlassCapsule(shape = RoundedCornerShape(glass.radius(11.dp))) {
                 Row(Modifier.padding(horizontal = 9.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Icon(if (vpn) YuyIcons.Lock else YuyIcons.Globe, null, Modifier.size(14.dp), tint = scheme.primary)
-                    Text(if (vpn) tr("TUN 模式", "TUN / VPN") else tr("仅代理", "Proxy"), style = MaterialTheme.typography.labelMedium)
+                    Text(if (mode.isRoot) com.yuybox.app.service.RuntimeModeUi.label(mode)
+                        else if (vpn) tr("TUN 模式", "TUN / VPN") else tr("仅代理", "Proxy"), style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -264,7 +272,7 @@ private fun StatusHeroCard(
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text(tr("当前节点", "Current node"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelSmall)
+                Text(if (ui.rootStatus.blocksVpn) tr("配置节点", "Configured node") else tr("当前节点", "Current node"), color=scheme.onSurfaceVariant, style=MaterialTheme.typography.labelSmall)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     val flag = remember(currentName) { explicitNodeFlag(currentName) }
                     val name = nodeDisplayName(currentName, flag)
@@ -530,7 +538,7 @@ private fun buildChainNames(selected: ProxyProfile, profilesById: Map<String, Pr
 
 @Composable
 private fun TrafficCards(
-    status: ConnectionStatus, startedAt: Long, viewModel: MainViewModel, chartHeight: Int, motion: Boolean,
+    status: ConnectionStatus, startedAt: Long, viewModel: MainViewModel, chartHeight: Int, motion: Boolean, root: Boolean,
 ) {
     // UI only: read the existing stream, no new engine polling or persisted history.
     val traffic by viewModel.trafficFlow.collectAsStateWithLifecycle()
@@ -566,7 +574,8 @@ private fun TrafficCards(
                 tr("本次会话", "Session"), null, scheme.onSurfaceVariant, Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
-            if(!available) Text(if(status==ConnectionStatus.STARTED) tr("等待流量采样…","Waiting for samples…") else tr("连接后显示实时流量","Connect to see live traffic"),modifier=Modifier.weight(1f),fontSize=10.sp,lineHeight=14.sp,color=scheme.onSurfaceVariant)
+            if(!available) Text(if (root) tr("root 会话暂不提供流量统计", "Traffic statistics are unavailable in root sessions")
+                else if(status==ConnectionStatus.STARTED) tr("等待流量采样…","Waiting for samples…") else tr("连接后显示实时流量","Connect to see live traffic"),modifier=Modifier.weight(1f),fontSize=10.sp,lineHeight=14.sp,color=scheme.onSurfaceVariant)
             if (available) {
                 Text("↑ " + formatBytes(traffic.uploadTotal) + "   ↓ " + formatBytes(traffic.downloadTotal),
                     Modifier.weight(1f), fontSize = 10.sp, lineHeight = 14.sp, color = scheme.onSurfaceVariant,
@@ -771,6 +780,16 @@ private fun ChainCard(ui: UiState, selected: ProxyProfile?, selectedChain: Proxy
 private fun LatencyCard(ui: UiState, viewModel: MainViewModel, selected: ProxyProfile?, selectedChain: ProxyGroup?) {
     val currentEngine by com.yuybox.app.service.ServiceState.engine.collectAsStateWithLifecycle()
     YuyCard(Modifier.fillMaxWidth()) {
+        if (ui.rootStatus.blocksVpn) {
+            Text(tr("root 会话暂不提供运行内核的 URL / 链路测速。TCP 测速仅检测本机到节点的连接。",
+                "URL and chain tests are unavailable in root sessions. TCP tests check the device-to-profile connection."),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (selected != null) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = { viewModel.testTcp(selected.id) }) { Text(tr("TCP 测速", "TCP test")) }
+            }
+            return@YuyCard
+        }
         if (selectedChain != null && selected == null) {
             val hops = ChainView.hops(selectedChain, ui.profiles, ui.groups, ui.chainHopTags)
             val lastTag = hops.lastOrNull()?.tag

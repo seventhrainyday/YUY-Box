@@ -337,11 +337,6 @@ private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: Settings
                 )
             }
         }
-        if (page == SettingsEntry.SERVICE) item(key = "root-control") {
-            SettingsCard("root 截流（实验功能）") {
-                com.yuybox.app.root.RootControlPanel()
-            }
-        }
         if (page == SettingsEntry.SERVICE) item(key = "service") {
             SettingsCard(tr("服务模式与网络", "Service & network")) {
                 DropdownField(
@@ -349,6 +344,12 @@ private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: Settings
                     value = ui.settings.serviceMode.name,
                     options = listOf(
                         ServiceMode.VPN.name to tr("VPN（TUN 全局隧道）", "VPN (TUN tunnel)"),
+                        ServiceMode.ROOT_TPROXY.name to "TPROXY (ROOT)",
+                        ServiceMode.ROOT_TUN.name to "TUN (ROOT)",
+                        ServiceMode.ROOT_EBPF.name to "eBPF (ROOT)",
+                        ServiceMode.ROOT_TUN2SOCKS.name to "TUN2SOCKS (ROOT)",
+                        ServiceMode.ROOT_BPF2SOCKS.name to "BPF2SOCKS (ROOT)",
+                        ServiceMode.ROOT_REDIRECT.name to "REDIRECT (ROOT)",
                         ServiceMode.PROXY_ONLY.name to tr("仅代理（本地 SOCKS/HTTP 入站）", "Proxy only (local SOCKS/HTTP)"),
                     ),
                     onSelect = { viewModel.updateSettings { s -> s.copy(serviceMode = ServiceMode.valueOf(it)) } },
@@ -358,11 +359,20 @@ private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: Settings
                     when (ui.settings.serviceMode) {
                         ServiceMode.VPN -> tr("通过 Android VpnService 建立 TUN 虚拟网卡，应用流量进入所选内核。需要授予 VPN 权限。", "Uses Android VpnService to create a TUN interface; requires VPN permission.")
                         ServiceMode.PROXY_ONLY -> tr("不建立 VPN，只在本机提供 SOCKS/HTTP 混合入站（默认 127.0.0.1:${ui.settings.localSocksPort}）；应用需手动设置代理。", "No VPN tunnel; serves a local SOCKS/HTTP inbound only.")
-                        else -> tr("通过 root 截流服务接管应用流量；启动前检查所选内核和系统能力。", "Uses root capture; checks the selected core and system capabilities before starting.")
+                        ServiceMode.ROOT_TPROXY -> tr("三核均使用透明代理入站接管 IPv4 TCP/UDP，保留按应用分流。", "All three cores use transparent IPv4 TCP/UDP inbounds with app routing.")
+                        ServiceMode.ROOT_TUN -> tr("sing-box / Mihomo 使用原生 TUN；Xray 使用 TUN2SOCKS 桥接。", "Native TUN for sing-box / Mihomo; TUN2SOCKS bridge for Xray.")
+                        ServiceMode.ROOT_EBPF -> tr("实验模式：按应用截流后，由 TC/eBPF 将 IPv4 TCP/UDP 送入 sing-box / Mihomo 原生 TUN；Xray 不支持。", "Experimental TC/eBPF capture feeds IPv4 TCP/UDP into the native sing-box / Mihomo TUN. Xray is unsupported.")
+                        ServiceMode.ROOT_TUN2SOCKS -> tr("独立 TUN2SOCKS 将流量送入所选内核的 SOCKS 入站，三核均可用。", "A separate TUN2SOCKS bridge feeds the selected core's SOCKS inbound.")
+                        ServiceMode.ROOT_BPF2SOCKS -> tr("实验模式：TC/eBPF 将流量送入 TUN2SOCKS 桥，再接所选内核的 SOCKS 入站。需要系统 TC/eBPF 支持。", "Experimental TC/eBPF capture feeds a TUN2SOCKS bridge into the selected core's SOCKS inbound. Requires TC/eBPF support.")
+                        ServiceMode.ROOT_REDIRECT -> tr("兼容模式：透明转发 TCP 与 DNS；其余受管 UDP 阻断。", "Compatibility mode: redirects TCP and DNS; blocks other managed UDP.")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (ui.settings.serviceMode.isRoot || ui.rootStatus.blocksVpn) {
+                    Spacer(Modifier.height(8.dp))
+                    com.yuybox.app.root.RootControlPanel()
+                }
                 Spacer(Modifier.height(4.dp))
                 SwitchRow(
                     title = tr("允许应用绕过 VPN（allowBypass）", "Allow apps to bypass VPN"),

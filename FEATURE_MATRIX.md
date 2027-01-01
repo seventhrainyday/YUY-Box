@@ -1,23 +1,34 @@
 # 功能矩阵（FEATURE_MATRIX）
 
-## 2.0.0 root 截流阶段一
+## 2.0.0 全运行模式
 
-设计：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。实现：独立 root 前台面板、su 权限适配、sing-box CLI、IPv4 TCP/UDP TPROXY、UID 名单/路由编译、持久阻断与残留清理（失败先阻断再终止旧 CLI，部分持久化失败保留归属；探测中断残留可清理，清理不依赖完整 TPROXY 能力）、VPN/守卫双向门禁（含 TUN 建立前复检）、包变更广播阻断。无 root 且无残留时停止 root 不申请 su，不阻塞普通连接。重新探测失败或通知拒权时，有归属会话先走阻断流程并保留清理责任；启动或重建中服务销毁也会使监督心跳失效。无归属故障明确显示未接管。显式停止会取消迟到的配置编辑，禁止自动复活；活动 root 配置编辑/模式切换走独立串行重建，规则编辑器按 root UID 策略预检。root 编译使用本次实际 TPROXY 入站清单，普通仅代理模式与用户标签校验继续生效。运行确认核对私有链完整内容/顺序、首条挂接、路由和监听；规则缺失/插前不会只凭监听就报就绪，阻断时先补回首条守卫与 DROP；查询失败保留清理归属与阻断，不报告成功。默认关闭，既有 VpnService 继续默认运行。Mihomo/Xray、IPv6 代理、FakeIP、mixed/LAN 分享、endpoint、root TUN/REDIRECT/eBPF 明确拒绝；root 遥测/自动健康切换/现有 VPN 拨测暂不提供。组合及错误码见设计矩阵。[验证步骤与 ROOT_* 日志关键字](docs/2.0.0-root-tproxy-validation.md)；真机全部待验，新增 root 原生配置摘要纳入最终证据门禁并随包保存四 ABI ELF 摘要；CI 结果只以最终 HEAD 原始产物为准，旧测试数字不沿用。
+默认 VPN Service 和仅代理继续使用既有三核路径。root 使用独立 CLI 与统一启停事务，缺能力、缺授权、配置错误或校验失败明确报错；已接管的流量保留持久 DROP，只有显式停止且精确清理确认后解除。以下是实现路径，均不代表用户设备数据面通过。
 
-| 截流方案 / 组合 | 阶段一支持范围 | 明确失败行为 |
-| --- | --- | --- |
-| 默认 VpnService / 无 root | 保持既有三核路径，root 不自动启动 | root 无授权不影响既有模式 |
-| TPROXY + sing-box | IPv4 TCP/UDP、allowlist/denylist、PACKAGE/完整 UID、GLOBAL/RULE/DIRECT；设备待验 | 接管后异常保留 DROP，ROOT_* 固定错误码 |
-| TPROXY + Mihomo/Xray 或节点覆盖 | 不支持 | ROOT_ENGINE_UNSUPPORTED：root TPROXY 第一阶段仅支持 sing-box |
-| root + VPN / 守卫 / 残留 | 互斥，显式停止旧路径并确认清理 | ROOT_VPN_CONFLICT / ROOT_ACTIVE_CONFLICT |
-| root + IPv6 代理 | 不支持；受管 IPv6 阻断 | ROOT_IPV6_UNSUPPORTED：请先禁用 IPv6 |
-| root + FakeIP | 不支持 | ROOT_FAKEIP_UNSUPPORTED：请先关闭 FakeIP |
-| root + 本地 mixed/LAN 分享、特殊 endpoint | 不支持 | ROOT_COMBINATION_UNSUPPORTED |
-| su 缺失 / 拒绝 / 超时 | 不接管、不启动其他模式 | ROOT_SU_UNAVAILABLE / ROOT_PERMISSION_DENIED / ROOT_SU_TIMEOUT |
-| iptables/ip6tables/ip 或内核能力缺失 | 不假成功；已接管则保留阻断 | ROOT_TOOL_MISSING / ROOT_KERNEL_UNSUPPORTED |
-| PACKAGE 未知 / 共享 UID | 不猜包、不删除规则 | ROOT_PACKAGE_UNRESOLVED / ROOT_PACKAGE_AMBIGUOUS |
-| root TUN / REDIRECT / eBPF | 规划项，本阶段无入口；不自动切换 | 明确不支持，不以其他路径替代 |
-| root 遥测 / 自动健康切换 / VPN 拨测 | 阶段一面板明确不可用 | 不显示虚构流量或探测通过 |
+| 运行模式 | sing-box | Mihomo | Xray | 应用出站规则 |
+| --- | --- | --- | --- | --- |
+| VPN Service | 原有 VpnService | 原有 VpnService | 原有 VpnService | 原有 Android UID 路径 |
+| TPROXY(ROOT) | tproxy 入站 | tproxy listener | dokodemo-door + tproxy | OUTPUT UID 通道，支持 PACKAGE/完整 UID |
+| TUN(ROOT) | 原生 TUN | 原生 TUN listener | 明示 TUN2SOCKS 桥 | 无法恢复 UID，规则模式下 PACKAGE/UID 明确拒绝 |
+| eBPF(ROOT) | TC/eBPF → 原生 TUN，实验 | TC/eBPF → 原生 TUN，实验 | ROOT_ENGINE_UNSUPPORTED | 同 TUN |
+| TUN2SOCKS(ROOT) | 独立桥 → SOCKS | 独立桥 → SOCKS | 独立桥 → SOCKS | 同 TUN |
+| BPF2SOCKS(ROOT) | TC/eBPF → 独立桥 → SOCKS | TC/eBPF → 独立桥 → SOCKS | TC/eBPF → 独立桥 → SOCKS | 同 TUN |
+| REDIRECT(ROOT) | redirect 入站 | redir listener | dokodemo-door + redirect | OUTPUT UID 通道，支持 PACKAGE/完整 UID |
+
+所有 root 路径均是 IPv4；独立 DNS 监听处理受管 TCP/UDP 53。REDIRECT 其余 UDP 明确阻断，其他 root 路径代理 TCP/UDP；ICMP 等非 TCP/UDP 流量不假定受代理支持。应用 allowlist/denylist 与 root/self/shell 排除独立于出站规则，TUN/桥模式也可使用截流名单。
+
+| 条件 | 行为 |
+| --- | --- |
+| root 启动前本 App VPN/守卫仍在运行 | 建持久 gate 后自动停止，确认交接后启动；失败保留阻断 |
+| 第三方 VPN、专用链/mark/table/TC 冲突 | 明确拒绝，不覆盖其他软件对象 |
+| 原偏好启用 IPv6/FakeIP/mixed/LAN 分享 | 仅 root 会话副本关闭；原偏好不改写，受管 IPv6 阻断 |
+| 规则模式 PACKAGE/UID + TUN/eBPF/桥 | ROOT_APP_RULE_UNSUPPORTED；不猜 UID，不丢弃规则 |
+| PACKAGE 未知、共享 UID、空 allowlist、超量通道 | 分别明确 ROOT_PACKAGE_UNRESOLVED / ROOT_PACKAGE_AMBIGUOUS / ROOT_EMPTY_ALLOWLIST / ROOT_TOO_MANY_UIDS |
+| su、owner/connmark、策略路由、TUN、TC/eBPF 或程序缺失 | ROOT_* 明确失败，不启动另一模式 |
+| 故障、配置更新或网络规则变化 | 先阻断再终止/重建，核对程序、监听、TUN/TC、规则内容和路由后发布 RUNNING |
+| root 遥测、自动健康切换、VPN 拨测、特殊 endpoint | 明确不可用；不显示虚构结果 |
+
+实现、错误边界及完整清单见 [设计](docs/2.0.0-root-tproxy-design.md) / [验证](docs/2.0.0-root-tproxy-validation.md)。证据必须绑定最终 HEAD；17 个支持组合的原生解析与五 CLI×四 ABI 检查不能替代设备连通性、DNS、泄漏和故障注入验收。
+
 
 > 当前开发分支为 `fix/1.0.18`，见 [当前审计](docs/1.0.18-audit.md) 和 [真机复验清单](docs/1.0.18-validation.md)。
 > 下列历史验证记录以 2026-12 全仓审计修复后的 `fix/1.0.16` 与 2026-12-30 热修 `fix/1.0.17` 为准（验证完成：HEAD `2f29fb4`，1292 单测，已合并 main（c7a2bdb）/ 已打 tag v1.0.16 / 已发 Release（run 52535694674））；每次发版请同步更新本文件、`PROGRESS.md` 与 `README.md`。

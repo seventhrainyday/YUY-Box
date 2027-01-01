@@ -1,20 +1,15 @@
 <p align="center"><img src="docs/assets/icon-1024.png" width="128" alt="YUY-Box icon"></p>
 
-## 2.0.0 root 截流预览
+## 2.0.0 全运行模式测试分支
 
-设计：[方案与状态机](docs/2.0.0-root-tproxy-design.md)。实现：独立 root 前台面板、su 权限适配、sing-box CLI、IPv4 TCP/UDP TPROXY、UID 名单/路由编译、持久阻断与残留清理（失败先阻断再终止旧 CLI，部分持久化失败保留归属；探测中断残留可清理，清理不依赖完整 TPROXY 能力）、VPN/守卫双向门禁（含 TUN 建立前复检）、包变更广播阻断。无 root 且无残留时停止 root 不申请 su，不阻塞普通连接。重新探测失败或通知拒权时，有归属会话先走阻断流程并保留清理责任；启动或重建中服务销毁也会使监督心跳失效。无归属故障明确显示未接管。显式停止会取消迟到的配置编辑，禁止自动复活；活动 root 配置编辑/模式切换走独立串行重建，规则编辑器按 root UID 策略预检。root 编译使用本次实际 TPROXY 入站清单，普通仅代理模式与用户标签校验继续生效。运行确认核对私有链完整内容/顺序、首条挂接、路由和监听；规则缺失/插前不会只凭监听就报就绪，阻断时先补回首条守卫与 DROP；查询失败保留清理归属与阻断，不报告成功。默认关闭，既有 VpnService 继续默认运行。Mihomo/Xray、IPv6 代理、FakeIP、mixed/LAN 分享、endpoint、root TUN/REDIRECT/eBPF 明确拒绝；root 遥测/自动健康切换/现有 VPN 拨测暂不提供。组合及错误码见 FEATURE_MATRIX 与设计矩阵；最终 CI 强制要求 root 原生配置证据。[验证步骤与 ROOT_* 日志关键字](docs/2.0.0-root-tproxy-validation.md)；真机全部待验，新增 root 原生配置摘要纳入最终证据门禁并随包保存四 ABI ELF 摘要；CI 结果只以最终 HEAD 原始产物为准，旧测试数字不沿用。
+运行模式统一为 VPN Service、TPROXY(ROOT)、TUN(ROOT)、eBPF(ROOT)、TUN2SOCKS(ROOT)、BPF2SOCKS(ROOT)、REDIRECT(ROOT)，保留仅代理。主页连接会按实际选择启动；root 先建立持久阻断，再交接本 App 的 VPN/守卫。系统能力、授权或所需程序不足会明确失败。普通 VPN 默认行为继续保留。
 
+root 使用独立三核 CLI。TPROXY 三核原生；TUN 由 sing-box/Mihomo 原生处理，Xray 明示使用 SOCKS 桥；eBPF 为真实 TC/SCHED_CLS 到 TUN 的实验后端（Xray 不支持）；TUN2SOCKS/BPF2SOCKS 经独立桥服务三核；REDIRECT 仅 TCP，除独立 DNS 外的受管 UDP 被阻断。TUN/桥无法可靠保留应用 UID，规则模式下 PACKAGE/UID 出站规则明确拒绝，应用截流名单仍在 OUTPUT 按 UID 分类。
 
-# YUY-Box
+IPv6、FakeIP、本地 mixed/LAN 分享只在 root 会话副本中关闭，用户偏好不改写。受管 IPv6 阻断；系统 netd DNS 不能冒充调用应用 UID。root 暂不提供流量遥测、自动健康切换和 VPN 规则拨测。所有设备数据面仍须按清单验收。
 
-> 支持 **sing-box 1.14.12 / Mihomo v1.19.36 / Xray v26.12.22** 三内核的 Android 代理客户端，从零实现的全新项目（不基于 NekoBox 代码）。
-> 外观信息结构参考 NekoBox，界面与实现全部重写；使用 Kotlin + Jetpack Compose + Material 3。
+[模式和事务设计](docs/2.0.0-root-tproxy-design.md) · [完整验证清单](docs/2.0.0-root-tproxy-validation.md)。最终证据要求同 HEAD 的单测、双 API、双 lint、17 组合原生解析、五 CLI×四 ABI ELF、Android CLI 加载与签名验证。当前不引用旧 SHA 的通过数，不合 main、不改 v1.0.18 tag、不发 Release。
 
-[![Android CI](https://github.com/seventhrainyday/YUY-Box/actions/workflows/android.yml/badge.svg)](https://github.com/seventhrainyday/YUY-Box/actions/workflows/android.yml)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
-![minSdk](https://img.shields.io/badge/minSdk-26-3DDC84)
-![targetSdk](https://img.shields.io/badge/targetSdk-37-3DDC84)
-![kernels](https://img.shields.io/badge/kernels-sing--box%201.14.12%20%7C%20Mihomo%20v1.19.36%20%7C%20Xray%20v26.12.22-5E5E5E)
 
 ## 目录
 

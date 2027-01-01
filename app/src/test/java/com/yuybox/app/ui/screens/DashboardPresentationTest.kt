@@ -92,6 +92,14 @@ class DashboardPresentationTest {
         assertEquals(KernelEngine.SING_BOX, dashboardEngine(selected, KernelEngine.SING_BOX))
     }
 
+    @Test fun rootDashboardUsesItsConfirmedEngineWithoutBorrowingVpnState() {
+        val ui = UiState(settings = AppSettings(defaultEngine = KernelEngine.MIHOMO),
+            rootStatus = com.yuybox.app.root.RootStatus(com.yuybox.app.root.RootPhase.RUNNING, engine = "XRAY"))
+        assertEquals(KernelEngine.XRAY, dashboardEngine(ui, KernelEngine.SING_BOX))
+        val unknown = ui.copy(rootStatus = com.yuybox.app.root.RootStatus(com.yuybox.app.root.RootPhase.FAILED_BLOCKED))
+        assertEquals(KernelEngine.MIHOMO, dashboardEngine(unknown, KernelEngine.SING_BOX))
+    }
+
     @Test fun directionsUseTheSamePaletteAsTheGraph() {
         for (scheme in listOf(DarkColors, LightColors)) {
             assertEquals(scheme.primary, TrafficColors(scheme).download)

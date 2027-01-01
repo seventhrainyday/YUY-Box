@@ -37,6 +37,11 @@ import com.yuybox.app.service.LogLine
 import com.yuybox.app.service.NodeTrafficRecord
 import com.yuybox.app.service.OutboundTraffic
 import com.yuybox.app.service.ServiceState
+import com.yuybox.app.service.RuntimeModeUi
+import com.yuybox.app.root.RootPhase
+import com.yuybox.app.root.RootRuntime
+import com.yuybox.app.root.RootStatus
+import com.yuybox.app.root.RootTproxyService
 import com.yuybox.app.service.TrafficStats
 import com.yuybox.app.sub.BackgroundSelectionFallbackPolicy
 import com.yuybox.app.sub.BackgroundUpdateReload
@@ -115,6 +120,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
@@ -126,6 +132,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -204,6 +211,7 @@ data class UiState(
     val subscriptions: List<Subscription> = emptyList(),
     val latencies: Map<String, LatencyRecord> = emptyMap(),
     val serviceStatus: ConnectionStatus = ConnectionStatus.STOPPED,
+    val rootStatus: RootStatus = RootStatus(),
     val serviceError: String? = null,
     val serviceWarnings: List<String> = emptyList(),
     /** 1.0.16 #34：通知权限关闭时健康告警的替代提示（主页应用内横幅）；null=无。 */
@@ -328,10 +336,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 高频状态（流量/日志/连接）独立暴露为 Flow，由需要它们的「叶子」Composable 直接收集；
      * 不再进 UiState，避免每 500ms 流量刷新导致整个页面重组（审计第 16 项）。
      */
-    val trafficFlow: StateFlow<TrafficStats> = ServiceState.traffic
+    val trafficFlow: StateFlow<TrafficStats> = combine(ServiceState.traffic, RootRuntime.status, RuntimeModeUi::traffic)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, TrafficStats())
     val logsFlow: StateFlow<List<LogLine>> = ServiceState.logs
-    val connectionsFlow: StateFlow<List<ConnectionView>> = ServiceState.connections
-        .map { it.values.sortedByDescending { c -> c.createdAt } }
+    val connectionsFlow: StateFlow<List<ConnectionView>> = combine(ServiceState.connections, RootRuntime.status) { connections, root ->
+        if (root.blocksVpn) emptyList() else connections.values.sortedByDescending { it.createdAt }
+    }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val connectionMutex = Mutex()
@@ -470,10 +480,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun collectServiceState() {
+        RootRuntime.restore(app)
         viewModelScope.launch {
-            ServiceState.status.collect { status ->
-                _ui.update { it.copy(serviceStatus = status) }
-                if (status == ConnectionStatus.FAILED || status == ConnectionStatus.STOPPED) {
+            combine(ServiceState.status, RootRuntime.status) { vpn, root ->
+                RuntimeModeUi.connectionStatus(vpn, root) to root
+            }.collect { (status, root) ->
+                _ui.update { it.copy(serviceStatus = status, rootStatus = root) }
+                if (status == ConnectionStatus.FAILED || (status == ConnectionStatus.STOPPED &&
+                        !RuntimeModeUi.keepConnectingAfterStop(status, connectionJob?.isActive == true, stopRequested))) {
                     userWantsConnected = false
                     lastReloadHash = null
                     reloadHashes.clearCandidate()
@@ -481,11 +495,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     clearRuleSkips(RuleSkipState.Reason.DISCONNECT)
                     // 失败/阻断/停止都必须退出 busy，绝不能永久转圈；错误通过 serviceError/actionError 显示。
                     _ui.update { it.copy(busy = false, pendingRestartNotice = null) }
+                } else if (status == ConnectionStatus.STARTED) {
+                    _ui.update { it.copy(busy = false) }
                 }
             }
         }
         viewModelScope.launch {
-            ServiceState.error.collect { e ->
+            combine(ServiceState.error, RootRuntime.status) { vpn, root ->
+                if (root.error != null) root.message else if (root.blocksVpn) null else vpn
+            }.collect { e ->
                 // 1.0.16 第三轮：内核/引擎错误原文出口（UI 错误横幅）统一脱敏，不展示凭据。
                 _ui.update { it.copy(serviceError = e?.let { LogRedactor.redact(it) }) }
                 // reload 失败（包括恢复旧配置时的错误）后清空 hash，允许重试同一配置。
@@ -502,10 +520,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            ServiceState.warnings.collect { w -> _ui.update { it.copy(serviceWarnings = w) } }
+            combine(ServiceState.warnings, RootRuntime.status) { warnings, root -> if (root.blocksVpn) emptyList() else warnings }
+                .collect { w -> _ui.update { it.copy(serviceWarnings = w) } }
         }
         viewModelScope.launch {
-            ServiceState.healthAlertBanner.collect { banner ->
+            combine(ServiceState.healthAlertBanner, RootRuntime.status) { banner, root -> banner.takeUnless { root.blocksVpn } }.collect { banner ->
                 _ui.update { it.copy(healthAlertBanner = banner) }
             }
         }
@@ -520,13 +539,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            ServiceState.outboundDelays.collect { d -> _ui.update { it.copy(outboundDelays = d) } }
+            combine(ServiceState.outboundDelays, RootRuntime.status) { values, root -> if (root.blocksVpn) emptyMap() else values }
+                .collect { d -> _ui.update { it.copy(outboundDelays = d) } }
         }
         viewModelScope.launch {
-            ServiceState.groups.collect { g -> _ui.update { it.copy(groupsState = g) } }
+            combine(ServiceState.groups, RootRuntime.status) { values, root -> if (root.blocksVpn) emptyMap() else values }
+                .collect { g -> _ui.update { it.copy(groupsState = g) } }
         }
         viewModelScope.launch {
-            ServiceState.outboundTraffic.collect { t -> _ui.update { it.copy(outboundTraffic = t) } }
+            combine(ServiceState.outboundTraffic, RootRuntime.status) { values, root -> if (root.blocksVpn) emptyMap() else values }
+                .collect { t -> _ui.update { it.copy(outboundTraffic = t) } }
         }
         viewModelScope.launch {
             ServiceState.exitIpChecks.state.collect { check ->
@@ -540,13 +562,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ServiceState.chainHopTags.collect { t -> _ui.update { it.copy(chainHopTags = t) } }
         }
         viewModelScope.launch {
-            ServiceState.connectedProfileName.collect { n -> _ui.update { it.copy(connectedProfileName = n) } }
+            combine(ServiceState.connectedProfileName, RootRuntime.status) { name, root -> if (root.blocksVpn) "" else name }
+                .collect { n -> _ui.update { it.copy(connectedProfileName = n) } }
         }
         viewModelScope.launch {
-            ServiceState.startedAt.collect { t -> _ui.update { it.copy(startedAt = t) } }
+            combine(ServiceState.startedAt, RootRuntime.status) { time, root -> if (root.blocksVpn) root.startedAt else time }
+                .collect { t -> _ui.update { it.copy(startedAt = t) } }
         }
         viewModelScope.launch {
-            ServiceState.serviceMode.collect { m -> _ui.update { it.copy(connectedServiceMode = m.name) } }
+            combine(ServiceState.serviceMode, RootRuntime.status, ::Pair).collect { (vpn, root) ->
+                _ui.update { it.copy(connectedServiceMode = RuntimeModeUi.connectedMode(vpn, root).name) }
+            }
         }
     }
 
@@ -688,6 +714,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun isSettingsLoaded(): Boolean = _ui.value.settingsLoaded
 
     fun connect() {
+        if (_ui.value.settings.serviceMode.isRoot) {
+            stopRequested = false
+            clearRuleSkips(RuleSkipState.Reason.RECONNECT)
+            connectInternal()
+            return
+        }
         val alreadyConnected = ServiceState.status.value == ConnectionStatus.STARTED ||
             ServiceState.status.value == ConnectionStatus.STARTING
         // 1.0.16 第四轮追加审计：刚点过断开（stopRequested=true）时 ServiceState 可能还没翻到 STOPPED，
@@ -710,6 +742,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         connectionJob = viewModelScope.launch {
             connectionMutex.withLock {
                 _ui.update { it.copy(busy = true, actionError = null, configErrors = emptyList()) }
+                if (_ui.value.settings.serviceMode.isRoot) {
+                    runCatching { RootRuntime.dispatch(app, RootTproxyService.START) }.onFailure {
+                        userWantsConnected = false
+                        fail("ROOT_SERVICE_START_FAILED：root 前台服务启动失败，请保持应用在前台后重试")
+                        _ui.update { state -> state.copy(busy = false) }
+                    }
+                    return@withLock
+                }
+                if (RootRuntime.blocksVpn(app)) {
+                    val cleaned = runCatching {
+                        RootRuntime.dispatch(app, RootTproxyService.STOP, userInitiated = false)
+                        withTimeoutOrNull(15_000) {
+                            RootRuntime.status.first { it.phase == RootPhase.STOPPED && !RootRuntime.hasResidual(app) }
+                        } != null
+                    }.getOrDefault(false)
+                    if (!cleaned || !userWantsConnected) {
+                        _ui.update { it.copy(busy = false, actionError = "ROOT_CLEANUP_FAILED：root 清理尚未确认，未启动其他服务模式；请重试停止并清理") }
+                        return@withLock
+                    }
+                }
                 val outcome = ConnectionManager.build(app)
                 if (!userWantsConnected) {
                     _ui.update { it.copy(busy = false) }
@@ -848,6 +900,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingOutcome = null
         // 断开即结束「本次连接」：「仅本次跳过」必须清除，下次连接重新提示。
         clearRuleSkips(RuleSkipState.Reason.DISCONNECT)
+        if (RootRuntime.blocksVpn(app)) {
+            runCatching { RootRuntime.dispatch(app, RootTproxyService.STOP) }.onFailure {
+                fail("ROOT_SERVICE_START_FAILED：root 停止请求未送达，阻断保护与清理责任保留")
+            }
+            _ui.update { it.copy(busy = false, pendingRestartNotice = null) }
+            return
+        }
         val stopConfirmed = ConnectionManager.stopService(app)
         _ui.update { it.copy(busy = false, pendingRestartNotice = null) }
         // 1.0.16 第二轮追加审计：把「手动停止一次后不自动恢复（含开机自连失效，需手动连接）」写进 UI 说明。
@@ -885,6 +944,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (root !in setOf(com.yuybox.app.root.RootPhase.STOPPING,
                         com.yuybox.app.root.RootPhase.STOPPED, com.yuybox.app.root.RootPhase.FAILED_BLOCKED,
                         com.yuybox.app.root.RootPhase.FAILED_UNOWNED)) {
+                    if (!_ui.value.settings.serviceMode.isRoot) {
+                        if (!stopRequested) connectInternal()
+                        return@launch
+                    }
                     runCatching { com.yuybox.app.root.RootRuntime.dispatch(app, com.yuybox.app.root.RootTproxyService.START, userInitiated = false) }
                         .onFailure { fail("ROOT_SERVICE_START_FAILED：root 配置重新应用请求失败") }
                 }
@@ -893,6 +956,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val status = ServiceState.status.value
         if (status != ConnectionStatus.STARTED && status != ConnectionStatus.STARTING) return
+        if (_ui.value.settings.serviceMode.isRoot) {
+            reloadJob?.cancel()
+            reloadJob = viewModelScope.launch {
+                delay(RELOAD_DEBOUNCE_MS)
+                if (ServiceState.status.value in setOf(ConnectionStatus.STARTED, ConnectionStatus.STARTING) && !stopRequested) connectInternal()
+            }
+            return
+        }
         reloadJob?.cancel()
         reloadJob = viewModelScope.launch {
             kotlinx.coroutines.delay(RELOAD_DEBOUNCE_MS)
@@ -1429,15 +1500,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settings = settings,
             ),
         )
-        if (com.yuybox.app.root.RootRuntime.hasResidual(app)) {
+        if (settings.serviceMode.isRoot || com.yuybox.app.root.RootRuntime.hasResidual(app)) {
             val messages = try {
                 val pm = app.packageManager
-                val plan = com.yuybox.core.config.root.RootUidPlan.resolve(settings, listOf(rule), android.os.Process.myUid(),
+                val sessionSettings = com.yuybox.core.config.root.RootPolicy.sessionSettings(settings)
+                val plan = com.yuybox.core.config.root.RootUidPlan.resolve(sessionSettings, listOf(rule), android.os.Process.myUid(),
                     { runCatching { pm.getPackageUid(it, 0) }.getOrNull() },
                     { pm.getPackagesForUid(it)?.toList().orEmpty() })
                 val request = ConfigRequest(
                     profiles = state.profiles, groups = state.groups, rules = listOf(rule),
-                    selectedProfileId = settings.selectedProfileId, settings = settings,
+                    selectedProfileId = settings.selectedProfileId, settings = sessionSettings,
                     availableRuleSets = app.ruleSetUpdater.cachedTags(),
                     ruleSetDir = app.ruleSetUpdater.directory.absolutePath,
                     platform = com.yuybox.core.config.ConfigPlatform(isAndroid = false, tunAvailable = false, ipv6Available = false),
