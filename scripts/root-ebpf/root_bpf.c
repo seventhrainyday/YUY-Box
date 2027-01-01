@@ -48,6 +48,15 @@ struct session {
 struct request { struct nlmsghdr n; struct tcmsg t; unsigned char attrs[1024]; };
 struct netlink { int fd; uint32_t sequence; };
 
+/* CI namespace diagnostics contain fixed operation names and errno only. */
+static void diagnostic(const char *operation) {
+#ifdef YUY_BPF_DIAGNOSTIC
+    fprintf(stderr, "ROOT_BPF_DIAGNOSTIC operation=%s errno=%d\n", operation, errno);
+#else
+    (void)operation;
+#endif
+}
+
 /* The instruction array is also exercised by the unprivileged host test.
  * Only the reserved mark is consumed. Non IPv4 marked traffic is dropped,
  * and unmarked traffic continues through any later administrator filters.
@@ -255,7 +264,7 @@ static int exchange(struct netlink *nl, struct request *r, message_callback call
                 if (n->nlmsg_len >= NLMSG_LENGTH(sizeof(int)) && *(int *)NLMSG_DATA(n) != 0) return -1;
                 return 0;
             }
-            if (callback && callback(n, context) != 0) return -1;
+            if (callback && callback(n, context) != 0) { diagnostic("netlink-message"); return -1; }
         }
         if (remaining) return -1;
     }
@@ -330,7 +339,7 @@ static int filter_message(struct nlmsghdr *n, void *context) {
 static int query_filter(struct netlink *nl, unsigned device, unsigned expected, unsigned *seen) {
     struct request r; request_init(&r, RTM_GETTFILTER, NLM_F_DUMP, device); r.t.tcm_parent = FILTER_PARENT;
     struct filter_query q = { device, expected, 0, 0 };
-    if (exchange(nl, &r, filter_message, &q) != 0 || q.conflict || q.seen > 1) return -1;
+    if (exchange(nl, &r, filter_message, &q) != 0 || q.conflict || q.seen > 1) { diagnostic("query-filter"); return -1; }
     *seen = q.seen; return 0;
 }
 static int attach_filter(struct netlink *nl, unsigned device, int program) {
@@ -396,8 +405,8 @@ static int attach_session(struct netlink *nl, int dir, const char *tun) {
     }
     if (!result && write_state(dir, &s) != 0) result = OWNERSHIP;
     for (unsigned i = 0; !result && i < s.count; ++i)
-        if (attach_filter(nl, s.devices[i].index, program) != 0) result = FAILED;
-    if (!result && verify_session(nl, &s, tun) != 0) result = FAILED;
+        if (attach_filter(nl, s.devices[i].index, program) != 0) { diagnostic("attach-filter"); result = FAILED; }
+    if (!result && verify_session(nl, &s, tun) != 0) { diagnostic("verify-attached"); result = FAILED; }
     close(program);
     /* A failed partial installation deliberately retains the journal. The caller
      * holds its OUTPUT gate until detach has independently confirmed cleanup. */

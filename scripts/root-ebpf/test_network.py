@@ -12,7 +12,15 @@ import tempfile
 
 
 def command(*args, **kwargs):
-    return subprocess.run(args, check=True, capture_output=True, **kwargs)
+    result = subprocess.run(args, capture_output=True, **kwargs)
+    if result.returncode:
+        # This process runs only in the disposable fixture namespace, with no node data.
+        error = result.stderr.decode(errors='replace') if isinstance(result.stderr, bytes) else result.stderr
+        print(error, file=sys.stderr)
+        if len(args) > 1 and args[1] in ('attach', 'verify'):
+            subprocess.run(['tc', '-details', 'filter', 'show', 'dev', 'lo', 'egress'], check=False)
+        result.check_returncode()
+    return result
 
 
 def inside(binary):
