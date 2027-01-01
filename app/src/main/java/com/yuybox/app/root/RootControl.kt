@@ -3,7 +3,7 @@ package com.yuybox.app.root
 import com.yuybox.core.config.root.RootError
 
 /** No privileged output in toString, logs or thrown exceptions. */
-internal class RootResult(val exitCode: Int, val output: String = "") {
+internal class RootResult(val exitCode: Int, val output: String = "", val stderr: String = "") {
     val ok: Boolean get() = exitCode == 0
     override fun toString() = "RootResult(exitCode=" + exitCode + ")"
 }
