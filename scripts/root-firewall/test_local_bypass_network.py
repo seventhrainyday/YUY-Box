@@ -48,6 +48,16 @@ def inside():
     command('ip', '-6', 'route', 'add', 'default', 'dev', 'fixture0')
     command('iptables', '-N', 'YUY_FIXTURE_FOREIGN')
     command('iptables', '-A', 'YUY_FIXTURE_FOREIGN', '-j', 'RETURN')
+    command('iptables', '-t', 'mangle', '-N', 'YUY_COEXIST_FOREIGN')
+    command('iptables', '-t', 'mangle', '-A', 'YUY_COEXIST_FOREIGN', '-m', 'mark', '--mark',
+            '0x01000000/0x01000000', '-j', 'RETURN')
+    command('iptables', '-t', 'mangle', '-A', 'YUY_COEXIST_FOREIGN', '-m', 'connmark', '--mark',
+            '0x59550000/0xffff0000', '-j', 'RETURN')
+    command('ip', '-4', 'rule', 'add', 'pref', '9000', 'fwmark', '0x01000000/0x01000000', 'lookup', '20200')
+    command('ip', '-4', 'route', 'add', 'local', 'default', 'dev', 'lo', 'table', '20200')
+    foreign_rules = command('ip', '-4', 'rule', 'show').stdout
+    foreign_routes = command('ip', '-4', 'route', 'show', 'table', '20200').stdout
+    foreign_chain = command('iptables', '-t', 'mangle', '-S', 'YUY_COEXIST_FOREIGN').stdout
     with tempfile.TemporaryDirectory(prefix='yuy-local-bypass-netns-') as name:
         base = Path(name)
         wrappers = base / 'bin'
@@ -81,6 +91,14 @@ def inside():
         assert 'ROOT_PROBE_OK' in probe.stdout and 'ROOT_LOCAL_BYPASS_FALLBACK' in probe.stdout
         installed = control('install')
         assert 'ROOT_RULES_INSTALLED' in installed.stdout and 'ROOT_LOCAL_BYPASS_FALLBACK' in installed.stdout
+        assert 'ROOT_RULE_SELECTED mark=33554432 connmark=1498808320 table=20201 priority=8998 fallback_priority=8999' in installed.stdout
+        allocation = (work / 'network.state').read_text()
+        # Exercise upgrade/residual recovery without accepting chain names alone.
+        (work / 'owned').unlink()
+        (work / 'network.state').unlink()
+        recovered = control('install')
+        assert 'ROOT_RULE_RECOVERED source=signature' in recovered.stdout
+        assert (work / 'network.state').read_text() == allocation
         before = drops('iptables', 'YB_R_HOLD')
         send(socket.AF_INET, '203.0.113.9')
         assert drops('iptables', 'YB_R_HOLD') > before, 'install did not retain its readiness gate'
@@ -129,16 +147,20 @@ signal.pause()
             stopped = control('stop')
             assert 'ROOT_CLEANUP_CONFIRMED' in stopped.stdout
             backend.wait(timeout=5)
-            assert not (work / 'owned').exists() and not list(work.glob('local-addresses.*'))
+            assert not (work / 'owned').exists() and not (work / 'network.state').exists() and not list(work.glob('local-addresses.*'))
             for family in ('iptables', 'ip6tables'):
                 assert 'YB_R_' not in command(family, '-S').stdout
             assert '-A YUY_FIXTURE_FOREIGN -j RETURN' in command('iptables', '-S').stdout
+            assert foreign_rules == command('ip', '-4', 'rule', 'show').stdout
+            assert foreign_routes == command('ip', '-4', 'route', 'show', 'table', '20200').stdout
+            assert foreign_chain == command('iptables', '-t', 'mangle', '-S', 'YUY_COEXIST_FOREIGN').stdout
         finally:
             if backend.poll() is None:
                 backend.kill()
             backend.wait(timeout=5)
             backend.stdout.close()
     print('ROOT_LOCAL_BYPASS_NETNS_CONFIRMED: local IPv4/IPv6, managed neighbors, address changes, precise cleanup')
+    print('ROOT_RULE_COEXIST_NETNS_CONFIRMED: dynamic mark/connmark/table/priorities, residual recovery, preserved foreign objects')
 
 
 def main():

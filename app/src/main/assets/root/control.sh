@@ -30,7 +30,6 @@ case "$MODE" in
     ROOT_EBPF|ROOT_BPF2SOCKS) CAPTURE=bpf;;
     *) fail ROOT_MODE_UNSUPPORTED;;
 esac
-[ "$TUN_NAME" = yuyrtun ] || fail ROOT_RULE_CONFLICT
 USES_BRIDGE=0
 case "$MODE:$ENGINE" in ROOT_TUN2SOCKS:*|ROOT_BPF2SOCKS:*|ROOT_TUN:XRAY) USES_BRIDGE=1;; esac
 CHANNEL_COUNT=0
@@ -39,6 +38,44 @@ for channel_uid in $CHANNEL_UIDS; do CHANNEL_COUNT=$((CHANNEL_COUNT + 1)); done
 GATE_SEQUENCE=0
 LOCAL4_READY=0 LOCAL6_READY=0 LOCAL4_FALLBACK=0 LOCAL6_FALLBACK=0
 LOCAL4_ADDRESSES='' LOCAL6_ADDRESSES=''
+PACKET_MARK=16777216 CONNMARK_BASE=1498742784 ROUTE_PREF=9000 BLOCK_PREF=9001 ROUTE_TABLE=20200
+NETWORK_SAVED=0
+ROUTING_OWNED=0
+conflict() {
+    # Only locally generated identifiers and numeric summaries enter this protocol.
+    printf 'ROOT_RULE_CONFLICT kind=%s summary=%s\n' "$1" "$2" >&2
+    fail ROOT_RULE_CONFLICT
+}
+networkformat() {
+    MARK_HEX=$(printf '0x%x' "$PACKET_MARK")
+    MARK_MATCH="$MARK_HEX/$MARK_HEX"
+    CONNMARK_HEX=$(printf '0x%x' "$CONNMARK_BASE")
+    export YUY_ROOT_CAPTURE_MARK=$PACKET_MARK
+}
+loadnetwork() {
+    [ -e "$WORK/network.state" ] || { networkformat; return; }
+    [ ! -L "$WORK/network.state" ] || conflict ownership network_state_symlink
+    network_fields=$(cat "$WORK/network.state") || conflict ownership network_state_unreadable
+    if printf '%s\n' "$network_fields" | awk -v uid="$APP_UID" '
+        NF { if (++lines != 1 || NF != 7 || $1 != "v1" || $2 != uid) exit 1
+            for (i = 2; i <= 7; i++) if ($i !~ /^[0-9]+$/) exit 1
+            mark = $3 + 0; while (mark > 1 && mark % 2 == 0) mark /= 2
+            if (mark != 1 || $3 < 16777216 || $3 > 1073741824 || $4 < 1493172224 || $4 > 1509883904 || $4 % 65536 != 0 || $5 < 2 || $5 > 32000 || $6 != $5 + 1 || $7 < 20200 || $7 > 20455) exit 1
+        } END { if (lines != 1) exit 1 }'; then :; else conflict ownership network_state_invalid; fi
+    read -r network_version network_uid PACKET_MARK CONNMARK_BASE ROUTE_PREF BLOCK_PREF ROUTE_TABLE <<EOF
+$network_fields
+EOF
+    NETWORK_SAVED=1
+    ROUTING_OWNED=1
+    networkformat
+}
+savenetwork() {
+    printf 'v1 %s %s %s %s %s %s\n' "$APP_UID" "$PACKET_MARK" "$CONNMARK_BASE" "$ROUTE_PREF" "$BLOCK_PREF" "$ROUTE_TABLE" > "$WORK/network.state.next" || return 1
+    mv -f "$WORK/network.state.next" "$WORK/network.state" || return 1
+    NETWORK_SAVED=1
+}
+loadnetwork
+[ "$TUN_NAME" = yuyrtun ] || conflict interface tun_name_mismatch
 ipt() { "$FAMILY" -w 5 "$@"; }
 exists() { ipt -t "$1" -nL "$2" >/dev/null 2>&1; }
 newchain() { exists "$1" "$2" || ipt -t "$1" -N "$2"; }
@@ -62,10 +99,10 @@ removechain() {
 # Dump all tables: an absent private table is valid; a failed dump is not.
 readroutes() {
     allroutes=$(ip -4 route show table all) || return 1
-    if routes=$(ip -4 route show table 20200 2>/dev/null); then return 0; fi
+    if routes=$(ip -4 route show table "$ROUTE_TABLE" 2>/dev/null); then return 0; fi
     # Some ip versions fail on an absent table. Accept only a complete dump proving absence;
     # an unknown table alias could name 20200, so it cannot prove that cleanup succeeded.
-    if printf '%s\n' "$allroutes" | awk '{ for (i = 1; i < NF; i++) if ($i == "table") { t = $(i + 1); if (t == "20200" || (t !~ /^[0-9]+$/ && t != "local" && t != "main" && t != "default")) bad = 1 } } END { exit !bad }'; then return 1; fi
+    if printf '%s\n' "$allroutes" | awk -v selected="$ROUTE_TABLE" '{ for (i = 1; i < NF; i++) if ($i == "table") { t = $(i + 1); if (t == selected || (t !~ /^[0-9]+$/ && t != "local" && t != "main" && t != "default")) bad = 1 } } END { exit !bad }'; then return 1; fi
     routes=''
 }
 starttime() {
@@ -248,14 +285,18 @@ gate() {
             for proto in tcp udp; do
                 # The bridge runs as root. Marking its SOCKS connection with the capture mark
                 # would feed it back into the TC backend, so only UID 0 gets this exception.
-                ipt -t filter -C YB_R_GUARD -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m owner ! --uid-owner 0 -m conntrack ! --ctstate DNAT -m mark ! --mark 0x01000000/0x01000000 -j DROP 2>/dev/null ||
-                    ipt -t filter -I YB_R_GUARD 1 -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m owner ! --uid-owner 0 -m conntrack ! --ctstate DNAT -m mark ! --mark 0x01000000/0x01000000 -j DROP
+                ipt -t filter -C YB_R_GUARD -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m owner ! --uid-owner 0 -m conntrack ! --ctstate DNAT -m mark ! --mark "$MARK_MATCH" -j DROP 2>/dev/null ||
+                    ipt -t filter -I YB_R_GUARD 1 -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m owner ! --uid-owner 0 -m conntrack ! --ctstate DNAT -m mark ! --mark "$MARK_MATCH" -j DROP
             done
         fi
         # Hold the previous scope while rebuilding; then protect the new scope as a union.
         if exists filter YB_R_SCOPE; then link filter YB_R_SCOPE YB_R_HOLD; fi
         nextchain=YB_R_NEXT_$$_$GATE_SEQUENCE
-        exists filter "$nextchain" && fail ROOT_RULE_CONFLICT
+        while exists filter "$nextchain"; do
+            GATE_SEQUENCE=$((GATE_SEQUENCE + 1))
+            [ "$GATE_SEQUENCE" -le 256 ] || conflict chain "family:$FAMILY,table:filter,chain:$nextchain"
+            nextchain=YB_R_NEXT_$$_$GATE_SEQUENCE
+        done
         ipt -t filter -N "$nextchain"
         scope filter "$nextchain" YB_R_HOLD
         link filter YB_R_GUARD "$nextchain"
@@ -469,9 +510,233 @@ detachbpf() {
     fi
 }
 adoptresidual() {
-    for marker in bpf.state core.pid bridge.pid supervisor.pid; do
+    for marker in network.state bpf.state core.pid bridge.pid supervisor.pid; do
         if [ -f "$WORK/$marker" ]; then : > "$WORK/owned"; break; fi
     done
+}
+inventorynetwork() {
+    NETWORK_INVENTORY=''
+    for FAMILY in iptables ip6tables; do
+        for table in filter mangle nat; do
+            if inspected=$(ipt -t "$table" -S 2>/dev/null); then :; else
+                # These IPv6 tables are optional and never mutated by this backend.
+                case "$FAMILY:$table" in ip6tables:mangle|ip6tables:nat) continue;; esac
+                conflict inspect "family:$FAMILY,table:$table"
+            fi
+            NETWORK_INVENTORY="$NETWORK_INVENTORY
+@@ $FAMILY $table
+$inspected"
+        done
+    done
+    inspected=$(ip -4 rule show) || conflict inspect policy_rules
+    NETWORK_INVENTORY="$NETWORK_INVENTORY
+@@ rules 4
+$inspected"
+    if inspected=$(ip -6 rule show 2>/dev/null); then
+        NETWORK_INVENTORY="$NETWORK_INVENTORY
+@@ rules 6
+$inspected"
+    fi
+    inspected=$(ip -4 route show table all) || conflict inspect route_tables
+    NETWORK_INVENTORY="$NETWORK_INVENTORY
+@@ routes
+$inspected"
+}
+recovernetwork() {
+    # A missing allocation journal must never turn default values into ownership.
+    # Recover the actual bit from our installed PASS chain, then find its unique
+    # complete lookup+unreachable selector pair. Gate-only leftovers own no route.
+    recovered=$(printf '%s\n' "$NETWORK_INVENTORY" | awk '
+        function number(text, i,n,c) {
+            if(text ~ /^0[xX]/) { text=tolower(substr(text,3));n=0;for(i=1;i<=length(text);i++){c=index("0123456789abcdef",substr(text,i,1))-1;if(c<0)return -1;n=n*16+c};return n }
+            return text ~ /^[0-9]+$/ ? text+0 : -1
+        }
+        $1=="@@" { section=$2;family=$2;table=$3;version=$3;next }
+        family=="iptables" && table=="filter" && $1=="-A" && ($2=="YB_R_PASS"||$2=="YB_R_GUARD") {
+            for(i=3;i<NF;i++)if($i=="--mark") {
+                split($(i+1),a,"/");v=number(a[1]);m=number(a[2])
+                if(v!=m||v<16777216||v>1073741824)bad=1
+                else if($2=="YB_R_PASS") { if(pass&&pass!=v)bad=1;pass=v } else guard=v
+            }
+        }
+        family=="iptables" && table=="mangle" && $1=="-A" && $2=="YB_R_CLASS" {
+            target="";for(i=3;i<NF;i++)if($i=="-j")target=$(i+1)
+            for(i=3;i<NF;i++)if($i=="--set-xmark"&&target=="CONNMARK") { split($(i+1),a,"/");v=int(number(a[1])/65536)*65536;if(base&&base!=v)bad=1;base=v }
+        }
+        section=="rules" && version==4 && $1 ~ /^[0-9]+:$/ && $2=="from" && $3=="all" && $4=="fwmark" {
+            split($5,a,"/");value=number(a[1]);mask=number(a[2]);pref=$1;sub(/:$/,"",pref)
+            if(NF==7&&$6=="lookup"&&$7 ~ /^[0-9]+$/) { count++;rp[count]=pref+0;rv[count]=value;rm[count]=mask;rt[count]=$7+0 }
+            if(NF==6&&$6=="unreachable") unreachable[pref+0 ":" value ":" mask]=1
+        }
+        END {
+            if(bad) { print "error:inconsistent_private_marks";exit }
+            mark=pass?pass:(guard?guard:16777216);if(!base)base=1498742784
+            checked=mark;while(checked>1&&checked%2==0)checked/=2
+            if(checked!=1||base<1493172224||base>1509883904) { print "error:private_marks_out_of_range";exit }
+            for(i=1;i<=count;i++)if(pass&&rv[i]==pass&&rm[i]==pass&&unreachable[(rp[i]+1) ":" pass ":" pass]) {
+                if(selected&&(priority!=rp[i]||route!=rt[i])) { print "error:ambiguous_private_policy";exit }
+                selected=1;priority=rp[i];route=rt[i]
+            }
+            if(selected&&(priority<2||priority>32000||route<20200||route>20455)) { print "error:private_policy_out_of_range";exit }
+            printf "%.0f %.0f %d %d %d %d\n",mark,base,selected?priority:9000,selected?priority+1:9001,selected?route:20200,selected
+        }')
+    case "$recovered" in error:*) conflict ownership "${recovered#error:}";; esac
+    read -r PACKET_MARK CONNMARK_BASE ROUTE_PREF BLOCK_PREF ROUTE_TABLE ROUTING_OWNED <<EOF
+$recovered
+EOF
+    networkformat
+}
+checkownership() {
+    inventorynetwork
+    # The complete reserved chain vocabulary and an owner-UID scope identify old
+    # versions if their journal was lost. A similar prefix alone proves nothing.
+    ownership=$(printf '%s\n' "$NETWORK_INVENTORY" | awk -v uid="$APP_UID" '
+        function private(name) { return name ~ /^YB_R_(HOLD|GUARD|SCOPE|PASS|OUT|CLASS|PRE|NAT_OUT|DNS|NEXT_[0-9]+(_[0-9]+)?)$/ }
+        $1 == "@@" { family=$2; table=$3; next }
+        $1 == "-N" && $2 ~ /^YB_R_/ {
+            if (!private($2)) { print "conflict:" family ":" table ":" $2; bad=1; exit }
+            found=1;if(!first)first=family ":" table ":" $2
+        }
+        $1 == "-A" {
+            if ($2 ~ /^YB_R_(SCOPE|OUT|NAT_OUT|NEXT_[0-9]+(_[0-9]+)?)$/) for (i=3;i<NF;i++) if ($i == "--uid-owner" && $(i+1) == uid && $(NF-1)=="-j" && $NF=="RETURN") signature=1
+            for (i=3;i<NF;i++) if (($i == "-j" || $i == "-g") && $(i+1) ~ /^YB_R_/ && !private($2)) {
+                target=$(i+1)
+                valid=(NF==4&&$3=="-j"&&(($2=="OUTPUT"&&((table=="filter"&&target=="YB_R_GUARD")||(table=="mangle"&&target=="YB_R_OUT")||(table=="nat"&&target=="YB_R_NAT_OUT")))||($2=="PREROUTING"&&table=="mangle"&&target=="YB_R_PRE")))
+                if(!valid) { print "conflict:" family ":" table ":external_reference_to_" target; bad=1; exit }
+            }
+        }
+        END { if (!bad) print (found ? (signature ? "signature" : "unproven:" first) : "absent") }')
+    case "$ownership" in
+        conflict:*) conflict chain "${ownership#conflict:}";;
+        unproven:*) [ -f "$WORK/owned" ] || [ "$NETWORK_SAVED" = 1 ] || conflict chain "${ownership#unproven:}";;
+        signature)
+            if [ ! -f "$WORK/owned" ]; then
+                : > "$WORK/owned"
+                printf 'ROOT_RULE_RECOVERED source=signature\n'
+            fi;;
+    esac
+    if [ "$NETWORK_SAVED" = 0 ]; then
+        recovernetwork
+        if [ "$ROUTING_OWNED" = 1 ] && [ -f "$WORK/owned" ]; then savenetwork || fail ROOT_RULE_INSTALL_FAILED; fi
+    fi
+    if [ "$NETWORK_SAVED" = 1 ] && [ ! -f "$WORK/owned" ]; then
+        : > "$WORK/owned"
+        printf 'ROOT_RULE_RECOVERED source=journal\n'
+    fi
+}
+selectnetwork() {
+    inventorynetwork
+    selection=$(printf '%s\n' "$NETWORK_INVENTORY" | awk '
+        function number(text, i,n,c) {
+            if (text ~ /^0[xX]/) { text=tolower(substr(text,3)); n=0; for(i=1;i<=length(text);i++) { c=index("0123456789abcdef",substr(text,i,1))-1; if(c<0) return -1; n=n*16+c }; return n }
+            return text ~ /^[0-9]+$/ ? text+0 : -1
+        }
+        function band(a,b, n,p) { n=0;p=1;while(a>0&&b>0) { if(a%2&&b%2)n+=p;a=int(a/2);b=int(b/2);p*=2 };return n }
+        function mark(text, conn, write, a,n,v,m) {
+            n=split(text,a,"/");v=number(a[1]);m=n>1?number(a[2]):4294967295
+            if(v<0||m<0||v>4294967295||m>4294967295) { malformed=1;return }
+            if(conn) { cv[++cn]=v;cm[cn]=m } else { pv[++pn]=v;pm[pn]=write?m:0 }
+        }
+        $1=="@@" { section=$2;next }
+        # Owned chains are rebuilt. Never ignore a mark in a system/third-party chain.
+        ($1=="-N"||$1=="-A") && $2 ~ /^YB_R_/ { next }
+        $1=="-A" {
+            module="";target=""
+            for(i=3;i<NF;i++) if($i=="-j") target=$(i+1)
+            for(i=3;i<NF;i++) {
+                if($i=="-m") module=$(i+1)
+                if($i=="--mark") mark($(i+1),module=="connmark",0)
+                if($i=="--tproxy-mark") mark($(i+1),0,1)
+                if($i=="--set-xmark"||$i=="--set-mark") mark($(i+1),target=="CONNMARK",1)
+                if($i=="--or-mark"||$i=="--xor-mark") mark($(i+1),target=="CONNMARK",0)
+                if($i=="--and-mark") { v=number($(i+1)); if(v<0) malformed=1;else if(target=="CONNMARK") mark(4294967295-v,1,0);else mark(4294967295-v,0,0) }
+            }
+        }
+        section=="rules" && $1 ~ /^[0-9]+:$/ {
+            pref=$1;sub(/:$/,"",pref);usedpref[pref+0]=1
+            hasmark=0
+            for(i=2;i<NF;i++) {
+                if($i=="fwmark") { mark($(i+1),0,0); hasmark=1 }
+                if($i=="lookup"||$i=="table") usedtable[$(i+1)]=1
+            }
+            if(pref>0&&!hasmark&&(earliest==0||pref<earliest))earliest=pref
+        }
+        section=="routes" { for(i=1;i<NF;i++) if($i=="table") usedtable[$(i+1)]=1 }
+        END {
+            if(malformed) { print "error:mark_inventory";exit }
+            for(markbit=16777216;markbit<=1073741824;markbit*=2) {
+                busy=0;for(i=1;i<=pn;i++)if(band(pv[i],markbit)||band(pm[i],markbit))busy=1
+                if(!busy)break
+            }
+            if(markbit>1073741824) { printf "error:packet_mark_pool_exhausted,count:%d,first:%.0f:%.0f:%.0f\n",pn,pv[1],pv[2],pv[3];exit }
+            for(offset=0;offset<256;offset++) {
+                base=(22784+(85+offset)%256)*65536;busy=0
+                for(i=1;i<=cn;i++) for(slot=0;slot<=128;slot++) if(band(base+slot,cm[i])==band(cv[i],cm[i])) { busy=1;break }
+                if(!busy)break
+            }
+            if(offset==256) { printf "error:connmark_pool_exhausted,count:%d,first:%.0f:%.0f:%.0f\n",cn,cv[1],cv[2],cv[3];exit }
+            priority=9000
+            if(earliest>0&&earliest<=priority+1) priority=int((earliest-2)/2)*2
+            for(;priority>=2;priority-=2) if(!usedpref[priority]&&!usedpref[priority+1])break
+            if(priority<2) { n=0;for(value in usedpref) { if(n<3)sample[++n]=value+0;total++ };printf "error:priority_pool_exhausted,count:%d,first:%d:%d:%d\n",total,sample[1],sample[2],sample[3];exit }
+            for(table=20200;table<=20455;table++)if(!usedtable[table])break
+            if(table>20455) { n=0;for(value in usedtable)if(value ~ /^[0-9]+$/) { if(n<3)sample[++n]=value+0;total++ };printf "error:table_pool_exhausted,count:%d,first:%d:%d:%d\n",total,sample[1],sample[2],sample[3];exit }
+            printf "%.0f %.0f %d %d %d\n",markbit,base,priority,priority+1,table
+        }')
+    case "$selection" in error:*) conflict allocation "${selection#error:}";; esac
+    read -r PACKET_MARK CONNMARK_BASE ROUTE_PREF BLOCK_PREF ROUTE_TABLE <<EOF
+$selection
+EOF
+    # Named route-table aliases also have to be checked through their numeric ID.
+    while :; do
+        readroutes || conflict inspect "table:$ROUTE_TABLE"
+        table_referenced=0
+        if printf '%s\n' "$NETWORK_INVENTORY" | awk -v table="$ROUTE_TABLE" '
+            $1=="@@" { section=$2; next }
+            section=="rules" { for(i=1;i<NF;i++) if(($i=="lookup"||$i=="table")&&$(i+1)==table)found=1 }
+            section=="routes" { for(i=1;i<NF;i++) if($i=="table"&&$(i+1)==table)found=1 }
+            END { exit !found }'; then table_referenced=1; fi
+        if [ -z "$routes" ] && [ "$table_referenced" = 0 ]; then break; fi
+        [ "$ROUTE_TABLE" -lt 20455 ] || conflict allocation table_pool_exhausted,count:256,range:20200:20455
+        ROUTE_TABLE=$((ROUTE_TABLE+1))
+    done
+    networkformat
+    [ "$PACKET_MARK" = 16777216 ] || printf 'ROOT_RULE_AVOIDED kind=mark value=16777216\n'
+    [ "$CONNMARK_BASE" = 1498742784 ] || printf 'ROOT_RULE_AVOIDED kind=connmark value=1498742784\n'
+    [ "$ROUTE_PREF" = 9000 ] || printf 'ROOT_RULE_AVOIDED kind=priority value=9000\n'
+    [ "$ROUTE_TABLE" = 20200 ] || printf 'ROOT_RULE_AVOIDED kind=table value=20200\n'
+    savenetwork || fail ROOT_RULE_INSTALL_FAILED
+    ROUTING_OWNED=1
+    printf 'ROOT_RULE_SELECTED mark=%s connmark=%s table=%s priority=%s fallback_priority=%s\n' "$PACKET_MARK" "$CONNMARK_BASE" "$ROUTE_TABLE" "$ROUTE_PREF" "$BLOCK_PREF"
+}
+hasrule() {
+    # Require the complete selector, not a substring that might match another owner.
+    printf '%s\n' "$rules" | awk -v pref="$1:" -v mark="$MARK_MATCH" -v action="$2" -v table="$ROUTE_TABLE" '
+        $1==pref && $2=="from" && $3=="all" && $4=="fwmark" && $5==mark {
+            if(action=="lookup" && $6=="lookup" && $7==table && NF==7)found=1
+            if(action=="unreachable" && $6=="unreachable" && NF==6)found=1
+        } END { exit !found }'
+}
+clearrouting() {
+    [ "$ROUTING_OWNED" = 1 ] || return 0
+    while :; do
+        rules=$(ip -4 rule show) || return 1
+        hasrule "$ROUTE_PREF" lookup || break
+        ip -4 rule del pref "$ROUTE_PREF" fwmark "$MARK_MATCH" lookup "$ROUTE_TABLE" || return 1
+    done
+    while :; do
+        rules=$(ip -4 rule show) || return 1
+        hasrule "$BLOCK_PREF" unreachable || break
+        ip -4 rule del pref "$BLOCK_PREF" fwmark "$MARK_MATCH" unreachable || return 1
+    done
+    readroutes || return 1
+    if printf '%s\n' "$routes" | grep -q '^local default dev lo '; then ip -4 route del local 0.0.0.0/0 dev lo table "$ROUTE_TABLE" || return 1; fi
+    readroutes || return 1
+    if printf '%s\n' "$routes" | grep -Eq "^default dev $TUN_NAME( |$)"; then ip -4 route del default dev "$TUN_NAME" table "$ROUTE_TABLE" || return 1; fi
+    readroutes || return 1
+    # Other programs may have added routes to the same table after allocation.
+    # Only our exact local/TUN route is ours to remove; retain every other row.
+    ! printf '%s\n' "$routes" | grep -Eq "^(local default dev lo |default dev $TUN_NAME( |$))"
 }
 clearcapture() {
     FAMILY=iptables
@@ -485,20 +750,24 @@ install() {
     if [ "$CAPTURE" = tun ] || [ "$CAPTURE" = bpf ]; then
         [ "$CHANNEL_COUNT" -eq 0 ] || fail ROOT_APP_RULE_UNSUPPORTED
     fi
-    # owned is created BEFORE the first mutation; failures retain journal and firewall responsibility.
-    if [ ! -f "$WORK/owned" ]; then
-        for FAMILY in iptables ip6tables; do
-            for table in filter mangle nat; do
-                case "$FAMILY:$table" in ip6tables:mangle|ip6tables:nat) continue;; esac
-                rules=$(ipt -t "$table" -S) || fail ROOT_RULE_CONFLICT
-                if printf '%s\n' "$rules" | grep -Eq 'YB_R_|0x1000000|0x5955'; then fail ROOT_RULE_CONFLICT; fi
+    checkownership
+    # Retain the old fail-closed gate while replacing owned capture and routing.
+    if [ -f "$WORK/owned" ]; then
+        gate
+        killone supervisor || fail ROOT_CLEANUP_FAILED
+        detachbpf || fail ROOT_CLEANUP_FAILED
+        killone bridge || fail ROOT_CLEANUP_FAILED
+        killone core || fail ROOT_CLEANUP_FAILED
+        clearcapture
+        clearrouting || fail ROOT_CLEANUP_FAILED
+        FAMILY=iptables
+        for protocol in tcp udp; do
+            while ipt -t filter -C YB_R_GUARD -p "$protocol" -d 127.0.0.1 --dport 12380:12508 -m owner ! --uid-owner 0 -m conntrack ! --ctstate DNAT -m mark ! --mark "$MARK_MATCH" -j DROP 2>/dev/null; do
+                ipt -t filter -D YB_R_GUARD -p "$protocol" -d 127.0.0.1 --dport 12380:12508 -m owner ! --uid-owner 0 -m conntrack ! --ctstate DNAT -m mark ! --mark "$MARK_MATCH" -j DROP
             done
         done
-        rules=$(ip -4 rule show) || fail ROOT_RULE_CONFLICT
-        if printf '%s\n' "$rules" | grep -Eq '^900[01]:|lookup 20200|fwmark 0x1000000'; then fail ROOT_RULE_CONFLICT; fi
-        readroutes || fail ROOT_RULE_CONFLICT
-        [ -z "$routes" ] || fail ROOT_RULE_CONFLICT
     fi
+    selectnetwork
     : > "$WORK/owned"
     gate
     killone supervisor || fail ROOT_CLEANUP_FAILED
@@ -514,7 +783,7 @@ install() {
         if [ "$FAMILY" = iptables ]; then
             capturedev=lo
             [ "$CAPTURE" != tun ] || capturedev=$TUN_NAME
-            ipt -t filter -A YB_R_PASS -m mark --mark 0x01000000/0x01000000 -o "$capturedev" -j RETURN
+            ipt -t filter -A YB_R_PASS -m mark --mark "$MARK_MATCH" -o "$capturedev" -j RETURN
         fi
         ipt -t filter -A YB_R_PASS -j DROP
         newchain filter YB_R_SCOPE
@@ -526,8 +795,8 @@ install() {
     FAMILY=iptables
     for c in YB_R_OUT YB_R_CLASS YB_R_PRE; do newchain mangle "$c"; done
     scope mangle YB_R_OUT YB_R_CLASS
-    ipt -t mangle -A YB_R_CLASS -p tcp -j CONNMARK --set-xmark 0x59550000/0xffffffff
-    ipt -t mangle -A YB_R_CLASS -p udp -j CONNMARK --set-xmark 0x59550000/0xffffffff
+    ipt -t mangle -A YB_R_CLASS -p tcp -j CONNMARK --set-xmark "$CONNMARK_HEX/0xffffffff"
+    ipt -t mangle -A YB_R_CLASS -p udp -j CONNMARK --set-xmark "$CONNMARK_HEX/0xffffffff"
     # All modes send managed DNS to the selected core. The core runs as root
     # and is excluded from OUTPUT capture, so its upstream queries cannot loop.
     for c in YB_R_NAT_OUT YB_R_DNS; do newchain nat "$c"; done
@@ -538,13 +807,13 @@ install() {
     done
     slot=0
     for uid in $CHANNEL_UIDS; do
-        slot=$((slot + 1)); ct=$((0x59550000 + slot)); port=$((12380 + slot))
+        slot=$((slot + 1)); ct=$((CONNMARK_BASE + slot)); port=$((12380 + slot))
         if [ "$CAPTURE" = redirect ]; then
             ipt -t nat -A YB_R_DNS -p tcp -m owner --uid-owner "$uid" -j REDIRECT --to-ports "$port"
         elif [ "$CAPTURE" = tproxy ]; then
             for protocol in tcp udp; do
                 ipt -t mangle -A YB_R_CLASS -p "$protocol" -m owner --uid-owner "$uid" -j CONNMARK --set-xmark "$ct/0xffffffff"
-                ipt -t mangle -A YB_R_PRE -i lo -m mark --mark 0x01000000/0x01000000 -m connmark --mark "$ct/0xffffffff" -p "$protocol" -j TPROXY --on-ip 127.0.0.1 --on-port "$port" --tproxy-mark 0x01000000/0x01000000
+                ipt -t mangle -A YB_R_PRE -i lo -m mark --mark "$MARK_MATCH" -m connmark --mark "$ct/0xffffffff" -p "$protocol" -j TPROXY --on-ip 127.0.0.1 --on-port "$port" --tproxy-mark "$MARK_MATCH"
             done
         else
             fail ROOT_APP_RULE_UNSUPPORTED
@@ -554,31 +823,31 @@ install() {
         ipt -t nat -A YB_R_DNS -p tcp -j REDIRECT --to-ports 12380
     else
         for protocol in tcp udp; do
-            ipt -t mangle -A YB_R_CLASS -p "$protocol" -j MARK --set-xmark 0x01000000/0x01000000
+            ipt -t mangle -A YB_R_CLASS -p "$protocol" -j MARK --set-xmark "$MARK_MATCH"
             if [ "$CAPTURE" = tproxy ]; then
-                ipt -t mangle -A YB_R_PRE -i lo -m mark --mark 0x01000000/0x01000000 -m connmark --mark 0x59550000/0xffffffff -p "$protocol" -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000
+                ipt -t mangle -A YB_R_PRE -i lo -m mark --mark "$MARK_MATCH" -m connmark --mark "$CONNMARK_HEX/0xffffffff" -p "$protocol" -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark "$MARK_MATCH"
             fi
         done
     fi
     # Missing TC programs and unknown connmarks cannot fall through to direct.
-    ipt -t mangle -A YB_R_PRE -i lo -m mark --mark 0x01000000/0x01000000 -j DROP
+    ipt -t mangle -A YB_R_PRE -i lo -m mark --mark "$MARK_MATCH" -j DROP
     if [ "$CAPTURE" = tun ]; then
         # The TUN appears only after launch. The lower unreachable rule protects
         # the empty table until the confirmed process owns and configures it.
         readroutes || fail ROOT_RULE_INSTALL_FAILED
         if printf '%s\n' "$routes" | grep -q '^local default dev lo '; then
-            ip -4 route del local 0.0.0.0/0 dev lo table 20200
+            ip -4 route del local 0.0.0.0/0 dev lo table "$ROUTE_TABLE"
         fi
     else
-        ip -4 route replace local 0.0.0.0/0 dev lo table 20200
+        ip -4 route replace local 0.0.0.0/0 dev lo table "$ROUTE_TABLE"
     fi
     rules=$(ip -4 rule show) || fail ROOT_RULE_INSTALL_FAILED
-    if ! printf '%s\n' "$rules" | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable'; then
-        ip -4 rule add pref 9001 fwmark 0x01000000/0x01000000 unreachable
+    if ! hasrule "$BLOCK_PREF" unreachable; then
+        ip -4 rule add pref "$BLOCK_PREF" fwmark "$MARK_MATCH" unreachable
     fi
     rules=$(ip -4 rule show) || fail ROOT_RULE_INSTALL_FAILED
-    if ! printf '%s\n' "$rules" | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200'; then
-        ip -4 rule add pref 9000 fwmark 0x01000000/0x01000000 lookup 20200
+    if ! hasrule "$ROUTE_PREF" lookup; then
+        ip -4 rule add pref "$ROUTE_PREF" fwmark "$MARK_MATCH" lookup "$ROUTE_TABLE"
     fi
     link mangle PREROUTING YB_R_PRE
     link mangle OUTPUT YB_R_OUT
@@ -689,8 +958,8 @@ verify() {
     ipt -t mangle -C PREROUTING -j YB_R_PRE || return 1
     ipt -t nat -C OUTPUT -j YB_R_NAT_OUT || return 1
     rules=$(ip -4 rule show) || return 1
-    printf '%s\n' "$rules" | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200' || return 1
-    printf '%s\n' "$rules" | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable' || return 1
+    hasrule "$ROUTE_PREF" lookup || return 1
+    hasrule "$BLOCK_PREF" unreachable || return 1
     readroutes || return 1
     if [ "$CAPTURE" = tun ]; then
         printf '%s\n' "$routes" | grep -Eq "^default dev $TUN_NAME( |$)" || return 1
@@ -707,39 +976,42 @@ stopall() {
     # A partial journal loss must not leave a live backend or TC attachment behind.
     # These private identity records are independently verified by killone/helper.
     adoptresidual
-    if [ -f "$WORK/owned" ]; then gate; fi
+    STOP_GATED=0
+    if [ -f "$WORK/owned" ]; then gate; STOP_GATED=1; fi
     cleanprobe
+    stop_residual=0
+    if [ -f "$WORK/owned" ]; then stop_residual=1; else
+        # Probe-only failure cleanup must not require capture tables that its
+        # capability probe never reached. Inspect available tables without claiming
+        # anything; actual private chains trigger the complete ownership check.
+        for FAMILY in iptables ip6tables; do
+            for table in filter mangle nat; do
+                if stop_inspected=$(ipt -t "$table" -S 2>/dev/null); then
+                    if printf '%s\n' "$stop_inspected" | awk '($1=="-N"||$1=="-A")&&$2~/^YB_R_/&&$2!="YB_R_PROBE" { found=1 } END { exit !found }'; then stop_residual=1; fi
+                fi
+            done
+        done
+    fi
+    if [ "$stop_residual" = 1 ]; then checkownership; fi
     if [ -f "$WORK/owned" ]; then
+        if [ "$STOP_GATED" = 0 ]; then gate; fi
         killone supervisor || fail ROOT_CLEANUP_FAILED
         detachbpf || fail ROOT_CLEANUP_FAILED
         killone bridge || fail ROOT_CLEANUP_FAILED
         killone core || fail ROOT_CLEANUP_FAILED
         clearcapture
-        while :; do
-            rules=$(ip -4 rule show) || fail ROOT_CLEANUP_FAILED
-            printf '%s\n' "$rules" | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200' || break
-            ip -4 rule del pref 9000 fwmark 0x01000000/0x01000000 lookup 20200
-        done
-        while :; do
-            rules=$(ip -4 rule show) || fail ROOT_CLEANUP_FAILED
-            printf '%s\n' "$rules" | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable' || break
-            ip -4 rule del pref 9001 fwmark 0x01000000/0x01000000 unreachable
-        done
-        readroutes || fail ROOT_CLEANUP_FAILED
-        if printf '%s\n' "$routes" | grep -q '^local default dev lo '; then ip -4 route del local 0.0.0.0/0 dev lo table 20200; fi
-        readroutes || fail ROOT_CLEANUP_FAILED
-        if printf '%s\n' "$routes" | grep -Eq "^default dev $TUN_NAME( |$)"; then ip -4 route del default dev "$TUN_NAME" table 20200; fi
-        readroutes || fail ROOT_CLEANUP_FAILED
-        [ -z "$routes" ] || fail ROOT_CLEANUP_FAILED
+        clearrouting || fail ROOT_CLEANUP_FAILED
         [ ! -e "/sys/class/net/$TUN_NAME" ] || fail ROOT_CLEANUP_FAILED
         for FAMILY in iptables ip6tables; do
             unlink filter OUTPUT YB_R_GUARD
             removegates
             for c in YB_R_GUARD YB_R_SCOPE YB_R_PASS YB_R_HOLD; do removechain filter "$c"; done
         done
-        rm -f "$WORK/owned" "$WORK/fault" "$WORK"/policy.iptables.* "$WORK"/policy.ip6tables.* "$WORK"/local-addresses.[46] "$WORK"/local-addresses.[46].next
+        rm -f "$WORK/owned" "$WORK/network.state" "$WORK/network.state.next" "$WORK/fault" "$WORK"/policy.iptables.* "$WORK"/policy.ip6tables.* "$WORK"/local-addresses.[46] "$WORK"/local-addresses.[46].next
     fi
-    for marker in owned probe.owned bpf.state core.pid bridge.pid supervisor.pid; do
+    # An interrupted atomic write has never authorized or applied its allocation.
+    rm -f "$WORK/network.state.next" || fail ROOT_CLEANUP_FAILED
+    for marker in owned network.state network.state.next probe.owned bpf.state core.pid bridge.pid supervisor.pid; do
         [ ! -e "$WORK/$marker" ] || fail ROOT_CLEANUP_FAILED
     done
     echo ROOT_CLEANUP_CONFIRMED
@@ -747,11 +1019,12 @@ stopall() {
 # Mutations serialize across su invocations; mkdir is atomic on Android, no flock dependency.
 [ "$ACTION" = supervise ] || {
     if ! mkdir "$WORK/control.lock" 2>/dev/null; then
-        read -r lockpid lockstart < "$WORK/control.lock/owner" || fail ROOT_RULE_CONFLICT
-        [ "$(starttime "$lockpid" 2>/dev/null)" != "$lockstart" ] || fail ROOT_RULE_CONFLICT
+        read -r lockpid lockstart < "$WORK/control.lock/owner" || conflict lock owner_record_unreadable
+        case "$lockpid:$lockstart" in *[!0-9:]*|:*|*:) conflict lock owner_record_invalid;; esac
+        [ "$(starttime "$lockpid" 2>/dev/null)" != "$lockstart" ] || conflict lock live_control_command
         rm -f "$WORK/control.lock/owner"
-        rmdir "$WORK/control.lock" || fail ROOT_RULE_CONFLICT
-        mkdir "$WORK/control.lock" || fail ROOT_RULE_CONFLICT
+        rmdir "$WORK/control.lock" || conflict lock stale_directory_not_empty
+        mkdir "$WORK/control.lock" || conflict lock concurrent_control_command
     fi
     echo "$$ $(starttime "$$")" > "$WORK/control.lock/owner"
     trap 'if [ "${PROBE_TMP_OWNED:-0}" = 1 ] && [ "${PROBE_FINISH_ATTEMPTED:-0}" = 0 ]; then probe_finish || :; fi; rm -f "$WORK/control.lock/owner"; rmdir "$WORK/control.lock"' EXIT
@@ -829,7 +1102,7 @@ case "$ACTION" in
             ip -4 addr replace "$TUN_ADDRESS" dev "$TUN_NAME" || supervisor_error ROOT_KERNEL_UNSUPPORTED
             ip link set dev "$TUN_NAME" up || supervisor_error ROOT_KERNEL_UNSUPPORTED
             if [ "$CAPTURE" = tun ]; then
-                ip -4 route replace default dev "$TUN_NAME" table 20200 || supervisor_error ROOT_RULE_INSTALL_FAILED
+                ip -4 route replace default dev "$TUN_NAME" table "$ROUTE_TABLE" || supervisor_error ROOT_RULE_INSTALL_FAILED
             else
                 if "$BPF" attach "$TUN_NAME" "$WORK" >/dev/null 2>&1; then :; else
                     case "$?" in
@@ -852,5 +1125,5 @@ case "$ACTION" in
             sleep 2
         done
         exit 1 ;;
-    *) fail ROOT_RULE_CONFLICT ;;
+    *) conflict command unknown_action ;;
 esac

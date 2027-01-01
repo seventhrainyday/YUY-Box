@@ -48,17 +48,34 @@ if tool=='ip':
   done(output=s.get('addresses6','1: lo    inet6 ::1/128 scope host\n2: wlan0    inet6 fe80::2/64 scope link\n2: wlan0    inet6 2001:db8::2/64 scope global\n'))
  if a[:4]==['-4','rule','show'] or a[:3]==['-4','rule','show']: done(output='\n'.join(s['rules'])+'\n' if s['rules'] else '')
  if a[:3]==['-4','route','show']:
-  if a[3:]==['table','20200'] and not s['route']: done(2)
-  done(output='local default dev lo table '+s.get('table_name','20200')+' scope host\n' if s['route'] else '')
- if a[:3]==['-4','route','replace']: s['route']=True; done()
- if a[:3]==['-4','route','del']: s['route']=False; done()
+  table=a[a.index('table')+1]
+  own_table=s.get('route_table','20200')
+  own='local default dev lo table '+s.get('table_name',own_table)+' scope host\n' if s['route'] else ''
+  foreign=s.get('foreign_routes',{})
+  if table=='all': done(output=own+''.join(foreign.values()))
+  selected=(own if table==own_table else '')+foreign.get(table,'')
+  if selected: done(output=selected)
+  done(2)
+ if a[:3]==['-4','route','replace']:
+  s['route']=True; s['route_table']=a[a.index('table')+1]; done()
+ if a[:3]==['-4','route','del']:
+  table=a[a.index('table')+1]
+  if table==s.get('route_table','20200') and s['route']: s['route']=False; done()
+  if table in s.get('foreign_routes',{}): del s['foreign_routes'][table]; done()
+  done(2)
  if a[:3]==['-4','rule','add']:
   n=a[a.index('pref')+1]
-  line=n+': from all fwmark 0x1000000/0x1000000 '+('unreachable' if 'unreachable' in a else 'lookup 20200')
+  value=a[a.index('fwmark')+1]
+  mark='/'.join(hex(int(part,0)) for part in value.split('/'))
+  line=n+': from all fwmark '+mark+' '+('unreachable' if 'unreachable' in a else 'lookup '+a[a.index('lookup')+1])
   if line in s['rules']: done(2)
   s['rules'].append(line); done()
  if a[:3]==['-4','rule','del']:
-  n=a[a.index('pref')+1]; s['rules']=[r for r in s['rules'] if not r.startswith(n+':')]; done()
+  n=a[a.index('pref')+1]; value=a[a.index('fwmark')+1]
+  mark='/'.join(hex(int(part,0)) for part in value.split('/'))
+  expected=n+': from all fwmark '+mark+' '+('unreachable' if 'unreachable' in a else 'lookup '+a[a.index('lookup')+1])
+  if expected not in s['rules']: done(2)
+  s['rules'].remove(expected); done()
  done(2)
 if tool not in ('iptables','ip6tables'): done(2)
 if a[:2]==['-w','5']: a=a[2:]
@@ -296,20 +313,156 @@ class RootFirewallTest(unittest.TestCase):
             (self.work/'policy.ip6tables.filter').unlink()
             self.assertNotEqual(0,self.run_control('verify').returncode)
 
-    def test_existing_private_table_cannot_hide_behind_a_named_alias(self):
-        state=self.snapshot(); state.update(route=True,table_name='foreign')
+    def test_existing_private_table_with_named_alias_is_avoided_and_preserved(self):
+        state=self.snapshot(); state['foreign_routes']={'20200':'local default dev lo table foreign scope host\n'}
+        self.state.write_text(json.dumps(state))
+        result=self.run_control('install')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('ROOT_RULE_AVOIDED kind=table value=20200',result.stdout)
+        self.assertEqual('20201',self.snapshot()['route_table'])
+        self.assertEqual(0,self.run_control('stop').returncode)
+        self.assertEqual(state['foreign_routes'],self.snapshot()['foreign_routes'])
+
+    def test_foreign_priority_is_avoided_and_preserved(self):
+        state=self.snapshot(); state['rules']=['9000: from all lookup 100']; self.state.write_text(json.dumps(state))
+        result=self.run_control('install')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('priority=8998 fallback_priority=8999',result.stdout)
+        self.assertIn('ROOT_RULE_AVOIDED kind=priority value=9000',result.stdout)
+        self.assertEqual(0,self.run_control('stop').returncode)
+        self.assertEqual(state['rules'],self.snapshot()['rules'])
+
+    def test_packet_connmark_priority_and_table_collisions_share_one_persisted_plan(self):
+        state=self.snapshot()
+        state['chains']['iptables:mangle']={'OUTPUT':[], 'PREROUTING':[], 'THIRD_PARTY':[
+            ['-m','mark','--mark','16777216/16777216','-j','RETURN'],
+            ['-m','connmark','--mark','0x59550000/0xffff0000','-j','RETURN']]}
+        state['rules']=['9000: from all fwmark 0x1000000/0x1000000 lookup 20200',
+                        '9001: from all lookup 100',
+                        '8998: from all fwmark 0x2000000/0x2000000 lookup 20201']
+        state['foreign_routes']={'20200':'local default dev lo table 20200 scope host\n',
+                                 '20201':'default via 192.0.2.1 table 20201\n'}
+        self.state.write_text(json.dumps(state))
+        result=self.run_control('install')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('ROOT_RULE_SELECTED mark=67108864 connmark=1498808320 table=20202 priority=8996 fallback_priority=8997',result.stdout)
+        saved=(self.work/'network.state').read_text()
+        self.assertEqual('v1 10999 67108864 1498808320 8996 8997 20202\n',saved)
+        self.assert_protected(self.snapshot())
+        (self.work/'network.state').unlink(); (self.work/'owned').unlink()
+        result=self.run_control('install')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('ROOT_RULE_RECOVERED source=signature',result.stdout)
+        self.assertEqual(saved,(self.work/'network.state').read_text())
+        (self.work/'network.state').unlink(); (self.work/'owned').unlink()
+        failed=self.run_control('stop','ip -4 rule del pref 8996')
+        self.assertNotEqual(0,failed.returncode)
+        self.assertTrue((self.work/'network.state').exists())
+        self.assert_protected(self.snapshot())
+        self.assertEqual(0,self.run_control('stop').returncode)
+        cleaned=self.snapshot()
+        self.assertEqual(state['rules'],cleaned['rules'])
+        self.assertEqual(state['foreign_routes'],cleaned['foreign_routes'])
+        self.assertEqual(state['chains']['iptables:mangle']['THIRD_PARTY'],cleaned['chains']['iptables:mangle']['THIRD_PARTY'])
+        self.assertFalse((self.work/'network.state').exists())
+
+    def test_missing_owned_journal_recovers_from_persisted_network_plan(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        (self.work/'owned').unlink()
+        result=self.run_control('install')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('ROOT_RULE_RECOVERED source=signature',result.stdout)
+        self.assert_protected(self.snapshot())
+        self.assertEqual(0,self.run_control('stop').returncode)
+
+    def test_legacy_self_owned_chain_signature_is_recovered_without_old_journals(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        (self.work/'owned').unlink(); (self.work/'network.state').unlink()
+        result=self.run_control('install')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('ROOT_RULE_RECOVERED source=signature',result.stdout)
+        self.assertEqual(0,self.run_control('stop').returncode)
+
+    def test_unknown_reserved_chain_has_specific_diagnostic_and_is_never_deleted(self):
+        state=self.snapshot()
+        state['chains']['iptables:mangle']={'OUTPUT':[], 'PREROUTING':[], 'YB_R_FOREIGN':[['-j','RETURN']]}
         self.state.write_text(json.dumps(state))
         result=self.run_control('install')
         self.assertNotEqual(0,result.returncode)
-        self.assertIn('ROOT_RULE_CONFLICT',result.stdout)
+        self.assertIn('ROOT_RULE_CONFLICT kind=chain summary=iptables:mangle:YB_R_FOREIGN',result.stderr)
+        self.assertEqual(state['chains']['iptables:mangle'],self.snapshot()['chains']['iptables:mangle'])
         self.assertFalse((self.work/'owned').exists())
 
-    def test_foreign_priority_refused_before_claim_or_mutation(self):
-        state=self.snapshot(); state['rules']=['9000: from all lookup 100']; self.state.write_text(json.dumps(state))
+    def test_exhausted_mark_pool_reports_bounded_numeric_occupants_without_comments(self):
+        state=self.snapshot()
+        occupied=[['-m','mark','--mark',str(1<<bit)+'/'+str(1<<bit),
+                   '-m','comment','--comment','DO_NOT_LOG_PRIVATE_ANNOTATION','-j','RETURN'] for bit in range(24,31)]
+        state['chains']['iptables:mangle']={'OUTPUT':[], 'PREROUTING':[], 'FOREIGN_MARKS':occupied}
+        self.state.write_text(json.dumps(state))
         result=self.run_control('install')
-        self.assertNotEqual(0,result.returncode); self.assertIn('ROOT_RULE_CONFLICT',result.stdout)
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('ROOT_RULE_CONFLICT kind=allocation summary=packet_mark_pool_exhausted,count:7,first:16777216:33554432:67108864',result.stderr)
+        self.assertNotIn('DO_NOT_LOG_PRIVATE_ANNOTATION',result.stdout+result.stderr)
+        self.assertLess(len(result.stderr),512)
+        self.assertFalse((self.work/'owned').exists())
+        self.assertEqual(occupied,self.snapshot()['chains']['iptables:mangle']['FOREIGN_MARKS'])
+
+    def test_gate_only_residual_does_not_claim_foreign_default_routing_tuple(self):
+        state=self.snapshot()
+        state['chains']['iptables:filter']={'OUTPUT':[], 'PREROUTING':[],
+            'YB_R_NEXT_1234':[['-m','owner','--uid-owner','10999','-j','RETURN']]}
+        state['rules']=['9000: from all fwmark 0x1000000/0x1000000 lookup 20200',
+                        '9001: from all fwmark 0x1000000/0x1000000 unreachable']
+        state['foreign_routes']={'20200':'local default dev lo table 20200 scope host\n'}
+        self.state.write_text(json.dumps(state))
+        result=self.run_control('install')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('mark=33554432',result.stdout)
+        self.assertEqual(0,self.run_control('stop').returncode)
+        self.assertEqual(state['rules'],self.snapshot()['rules'])
+        self.assertEqual(state['foreign_routes'],self.snapshot()['foreign_routes'])
+
+    def test_malformed_network_journal_cannot_be_executed_or_reused(self):
+        (self.work/'network.state').write_text('v1 10999 $(touch '+str(self.base/'executed')+') 0 0 0 0\n')
+        result=self.run_control('install')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('ROOT_RULE_CONFLICT kind=ownership summary=network_state_invalid',result.stderr)
+        self.assertFalse((self.base/'executed').exists())
+        self.assertEqual([['cat',str(self.work/'network.state')]],self.snapshot()['calls'])
+
+    def test_uncommitted_network_journal_is_removed_without_claiming_routing(self):
+        pending=self.work/'network.state.next'
+        pending.write_text('$(touch '+str(self.base/'executed')+')\n')
+        state=self.snapshot()
+        state['rules']=['9000: from all fwmark 0x1000000/0x1000000 lookup 20200']
+        state['foreign_routes']={'20200':'local default dev lo table 20200 scope host\n'}
+        self.state.write_text(json.dumps(state))
+        result=self.run_control('stop')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        self.assertFalse(pending.exists())
+        self.assertFalse((self.base/'executed').exists())
         self.assertFalse((self.work/'owned').exists())
         self.assertEqual(state['rules'],self.snapshot()['rules'])
+        self.assertEqual(state['foreign_routes'],self.snapshot()['foreign_routes'])
+
+    def test_lone_process_or_owned_marker_never_claims_foreign_default_routing(self):
+        self.selection('ROOT_BPF2SOCKS')
+        baseline=self.snapshot()
+        baseline['rules']=['9000: from all fwmark 0x1000000/0x1000000 lookup 20200',
+                           '9001: from all fwmark 0x1000000/0x1000000 unreachable']
+        baseline['foreign_routes']={'20200':'local default dev lo table 20200 scope host\n'}
+        for marker in ('owned','bpf.state'):
+            with self.subTest(marker=marker):
+                self.state.write_text(json.dumps(baseline))
+                (self.work/marker).write_text('adapter-owned\n')
+                result=self.run_control('stop')
+                self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+                self.assertEqual(baseline['rules'],self.snapshot()['rules'])
+                self.assertEqual(baseline['foreign_routes'],self.snapshot()['foreign_routes'])
+                self.assertFalse((self.work/'owned').exists())
+                self.assertFalse((self.work/'bpf.state').exists())
+                self.assertFalse((self.work/'network.state').exists())
 
     def test_block_before_ownership_does_not_leave_orphan_chains(self):
         result=self.run_control('block')

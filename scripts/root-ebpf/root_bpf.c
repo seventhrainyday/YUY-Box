@@ -57,7 +57,7 @@ static int configured_mark(unsigned *mark) {
     if (!value) return 0;
     if (!*value || strlen(value) > 10 || strspn(value, "0123456789") != strlen(value)) return -1;
     errno = 0;
-    char *end; unsigned long parsed = strtoul(value, &end, 10);
+    char *end; unsigned long long parsed = strtoull(value, &end, 10);
     if (errno || *end || parsed > UINT32_MAX || !valid_mark((unsigned)parsed)) return -1;
     *mark = (unsigned)parsed; return 0;
 }
@@ -203,11 +203,11 @@ static int parse_state(FILE *f, struct session *s) {
         !s->count || s->count > MAX_INTERFACES || strlen(tag) != BPF_TAG_SIZE * 2 || strlen(s->boot) != 36) ok = 0;
     s->mark = CAPTURE_MARK;
     if (ok && !legacy) {
-        char value[12]; unsigned long parsed = 0;
+        char value[12]; unsigned long long parsed = 0;
         if (fscanf(f, "%11s", value) != 1 || !*value ||
             strspn(value, "0123456789") != strlen(value)) ok = 0;
         else {
-            errno = 0; parsed = strtoul(value, NULL, 10);
+            errno = 0; parsed = strtoull(value, NULL, 10);
             if (errno || parsed > UINT32_MAX || !valid_mark((unsigned)parsed)) ok = 0;
         }
         s->mark = (unsigned)parsed;

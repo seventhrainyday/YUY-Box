@@ -2,7 +2,9 @@
 
 ## [2.0.0] - 开发中
 
-运行模式统一选择 VPN Service、TPROXY(ROOT)、TUN(ROOT)、eBPF(ROOT)、TUN2SOCKS(ROOT)、BPF2SOCKS(ROOT)、REDIRECT(ROOT)，保留仅代理。root 通过独立三核 CLI、桥与真实 TC/eBPF 后端执行，一键准备会话所需设置并交接本 App 的 VPN/守卫，保留用户原偏好。17 个支持组合与 Xray/eBPF 拒绝边界见 [功能矩阵](FEATURE_MATRIX.md)。REDIRECT 只代理 TCP，独立 DNS 处理 TCP/UDP 53，其余受管 UDP 与所有受管 IPv6 阻断；TUN/桥不支持规则模式的 PACKAGE/UID 出站规则。
+运行模式统一选择 VPN Service、TPROXY(ROOT)、TUN(ROOT)、eBPF(ROOT)、TUN2SOCKS(ROOT)、BPF2SOCKS(ROOT)、REDIRECT(ROOT)，保留仅代理。root 通过独立三核 CLI、桥与真实 TC/eBPF 后端执行，一键准备会话所需设置并交接本 App 的 VPN/守卫，保留用户原偏好。17 个支持组合与 Xray/eBPF 拒绝边界见 [功能矩阵](FEATURE_MATRIX.md)。REDIRECT 只代理 TCP，独立 DNS 处理 TCP/UDP 53，其余受管 UDP 与所有受管 IPv6 阻断；TUN/桥会等价处理截流范围内恒真/恒假的 PACKAGE/UID 规则，实际依赖不同应用身份时给出规则位置与明确拒绝。
+
+root 安装自动回收已确认归属的残留，为被占用的 mark、connmark、策略优先级和路由表选择空闲值。日志明示冲突项、自动避让与本次分配；分配 journal 与 eBPF 实际程序绑定，重试、监督与停止按会话记录精确处理，其他软件规则保留。
 
 root 启停和重建按命令代次串行，建立持久阻断后再交接；核对进程、监听、链内容和路由后才报告运行。异常保留归属及阻断，显式停止并确认精确清理后才解除。显式停止取消迟到的编辑和自动恢复。规则资源使用私有会话快照。root 遥测、自动健康切换与 VPN 规则拨测暂不提供。
 

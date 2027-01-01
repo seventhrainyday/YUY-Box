@@ -4,11 +4,13 @@
 
 运行模式统一为 VPN Service、TPROXY(ROOT)、TUN(ROOT)、eBPF(ROOT)、TUN2SOCKS(ROOT)、BPF2SOCKS(ROOT)、REDIRECT(ROOT)，保留仅代理。主页连接会按实际选择启动；root 先建立持久阻断，再交接本 App 的 VPN/守卫。系统能力、授权或所需程序不足会明确失败。普通 VPN 默认行为继续保留。
 
-root 使用独立三核 CLI。TPROXY 三核原生；TUN 由 sing-box/Mihomo 原生处理，Xray 明示使用 SOCKS 桥；eBPF 为真实 TC/SCHED_CLS 到 TUN 的实验后端（Xray 不支持）；TUN2SOCKS/BPF2SOCKS 经独立桥服务三核；REDIRECT 仅 TCP，除独立 DNS 外的受管 UDP 被阻断。TUN/桥无法可靠保留应用 UID，规则模式下 PACKAGE/UID 出站规则明确拒绝，应用截流名单仍在 OUTPUT 按 UID 分类。
+root 使用独立三核 CLI。TPROXY 三核原生；TUN 由 sing-box/Mihomo 原生处理，Xray 明示使用 SOCKS 桥；eBPF 为真实 TC/SCHED_CLS 到 TUN 的实验后端（Xray 不支持）；TUN2SOCKS/BPF2SOCKS 经独立桥服务三核；REDIRECT 仅 TCP，除独立 DNS 外的受管 UDP 被阻断。TUN/桥先按本次应用截流集合等价计算 PACKAGE/UID 规则，恒真或恒假的规则可自动处理；确实需要区分受管应用时才明确拒绝，并记录规则索引与类型。所有模式的应用截流名单仍在 OUTPUT 按 UID 分类。
 
 IPv6、FakeIP、本地 mixed/LAN 分享只在 root 会话副本中关闭，用户偏好不改写。受管 IPv6 阻断；系统 netd DNS 不能冒充调用应用 UID。root 暂不提供流量遥测、自动健康切换和 VPN 规则拨测。所有设备数据面仍须按清单验收。
 
 root 能力探测按失败步骤给出错误码；日志包含具体命令、退出码与脱敏 stderr，并保留首个失败和清理失败。su 标准输出和错误输出独立采集，管理器的 stderr 提示不影响身份判断。
+
+安装会核对并自动回收自有残留，按实际占用为本次会话选择 mark、connmark、策略优先级和路由表，日志记录避让项与选用值。分配结果持久保存，eBPF、监督和停止共用同份记录；无法确认归属的链给出具体诊断并保留。
 
 缺少 addrtype 扩展时，probe、阻断 gate 与安装共用逐个本机地址绕过：IPv4 使用 /32、IPv6 使用 /128，并限定回环出口；保留回环、未指定、组播与有限广播目的地址，不把普通私网/局域网网段整体直连。成功兼容会记录 ROOT_LOCAL_BYPASS_FALLBACK；地址读取、解析或规则安装失败仍明确拒绝，地址集合改变须阻断并重建。
 
