@@ -11,6 +11,17 @@ IPv6、FakeIP、本地 mixed/LAN 分享只在 root 会话副本中关闭，用�
 [模式和事务设计](docs/2.0.0-root-tproxy-design.md) · [完整验证清单](docs/2.0.0-root-tproxy-validation.md)。最终证据要求同 HEAD 的单测、双 API、双 lint、17 组合原生解析、五 CLI×四 ABI ELF、Android CLI 加载与签名验证。当前不引用旧 SHA 的通过数，不合 main、不改 v1.0.18 tag、不发 Release。
 
 
+# YUY-Box
+
+> 支持 **sing-box 1.14.12 / Mihomo v1.19.36 / Xray v26.12.22** 三内核的 Android 代理客户端，从零实现的全新项目（不基于 NekoBox 代码）。
+> 外观信息结构参考 NekoBox，界面与实现全部重写；使用 Kotlin + Jetpack Compose + Material 3。
+
+[![Android CI](https://github.com/seventhrainyday/YUY-Box/actions/workflows/android.yml/badge.svg)](https://github.com/seventhrainyday/YUY-Box/actions/workflows/android.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
+![minSdk](https://img.shields.io/badge/minSdk-26-3DDC84)
+![targetSdk](https://img.shields.io/badge/targetSdk-37-3DDC84)
+![kernels](https://img.shields.io/badge/kernels-sing--box%201.14.12%20%7C%20Mihomo%20v1.19.36%20%7C%20Xray%20v26.12.22-5E5E5E)
+
 ## 目录
 
 - [功能概览](#功能概览)

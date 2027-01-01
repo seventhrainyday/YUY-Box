@@ -6,19 +6,28 @@ ACTION=$2
 . "$WORK/plan.sh"
 MODE=${MODE:-ROOT_TPROXY}
 ENGINE=${ENGINE:-SING_BOX}
-CONFIG_FILE=${CONFIG_FILE:-$WORK/config.json}
+CONFIG=${CONFIG:-${CONFIG_FILE:-$WORK/config.json}}
+BRIDGE=${BRIDGE:-${CORE%/*}/libyuyroot_bridge.so}
+BRIDGE_CONFIG=${BRIDGE_CONFIG:-$WORK/bridge.yaml}
+BPF=${YUY_ROOT_BPF:-${BPF:-${CORE%/*}/libyuyroot_bpf.so}}
+TUN_NAME=${TUN_NAME:-yuyrtun}
+GEO_DIR=${GEO_DIR:-$WORK}
+DNS_PORT=12509
+TUN_ADDRESS=172.19.0.1/30
 # A probe of a new selection must not overwrite the running session's cleanup plan.
 if [ "$ACTION" = probe ]; then MODE=${3:-$MODE}; ENGINE=${4:-$ENGINE}; fi
 export PATH=/system/bin:/system/xbin:/vendor/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH
 fail() { echo "$1"; exit 1; }
 case "$ENGINE" in SING_BOX|MIHOMO|XRAY) ;; *) fail ROOT_ENGINE_UNSUPPORTED;; esac
+[ "$MODE:$ENGINE" != ROOT_EBPF:XRAY ] || fail ROOT_ENGINE_UNSUPPORTED
 case "$MODE" in
     ROOT_TPROXY) CAPTURE=tproxy;;
     ROOT_REDIRECT) CAPTURE=redirect;;
     ROOT_TUN|ROOT_TUN2SOCKS) CAPTURE=tun;;
     ROOT_EBPF|ROOT_BPF2SOCKS) CAPTURE=bpf;;
-    *) fail ROOT_METHOD_UNSUPPORTED;;
+    *) fail ROOT_MODE_UNSUPPORTED;;
 esac
+[ "$TUN_NAME" = yuyrtun ] || fail ROOT_RULE_CONFLICT
 USES_BRIDGE=0
 case "$MODE:$ENGINE" in ROOT_TUN2SOCKS:*|ROOT_BPF2SOCKS:*|ROOT_TUN:XRAY) USES_BRIDGE=1;; esac
 CHANNEL_COUNT=0
@@ -113,8 +122,10 @@ gate() {
         link filter OUTPUT YB_R_GUARD
         if [ "$FAMILY" = iptables ]; then
             for proto in tcp udp; do
-                ipt -t filter -C YB_R_GUARD -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m mark ! --mark 0x01000000/0x01000000 -j DROP 2>/dev/null ||
-                    ipt -t filter -I YB_R_GUARD 1 -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m mark ! --mark 0x01000000/0x01000000 -j DROP
+                # The bridge runs as root. Marking its SOCKS connection with the capture mark
+                # would feed it back into the TC backend, so only UID 0 gets this exception.
+                ipt -t filter -C YB_R_GUARD -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m owner ! --uid-owner 0 -m conntrack ! --ctstate DNAT -m mark ! --mark 0x01000000/0x01000000 -j DROP 2>/dev/null ||
+                    ipt -t filter -I YB_R_GUARD 1 -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m owner ! --uid-owner 0 -m conntrack ! --ctstate DNAT -m mark ! --mark 0x01000000/0x01000000 -j DROP
             done
         fi
         # Hold the previous scope while rebuilding; then protect the new scope as a union.
@@ -132,6 +143,7 @@ block() { gate; }
 cleanprobe() {
     if [ -f "$WORK/probe.owned" ]; then
         for FAMILY in iptables ip6tables; do removechain mangle YB_R_PROBE; done
+        FAMILY=iptables; removechain nat YB_R_PROBE
         rm -f "$WORK/probe.owned"
     fi
 }
@@ -140,10 +152,20 @@ probe() {
     for tool in ip iptables ip6tables readlink nohup; do command -v "$tool" >/dev/null 2>&1 || fail ROOT_TOOL_MISSING; done
     readroutes || fail ROOT_KERNEL_UNSUPPORTED
     ip -4 rule show >/dev/null || fail ROOT_KERNEL_UNSUPPORTED
+    if [ "$CAPTURE" = tun ] || [ "$CAPTURE" = bpf ]; then
+        [ -c /dev/net/tun ] || fail ROOT_KERNEL_UNSUPPORTED
+        [ ! -e "/sys/class/net/$TUN_NAME" ] || [ -f "$WORK/owned" ] || fail ROOT_RULE_CONFLICT
+    fi
+    if [ "$CAPTURE" = bpf ]; then
+        [ -x "$BPF" ] || fail ROOT_CORE_UNAVAILABLE
+        "$BPF" probe >/dev/null 2>&1 || fail ROOT_KERNEL_UNSUPPORTED
+    fi
     cleanprobe
     for FAMILY in iptables ip6tables; do
         if exists mangle YB_R_PROBE; then fail ROOT_RULE_CONFLICT; fi
     done
+    FAMILY=iptables
+    if exists nat YB_R_PROBE; then fail ROOT_RULE_CONFLICT; fi
     : > "$WORK/probe.owned"
     for FAMILY in iptables ip6tables; do
         ipt -t mangle -N YB_R_PROBE || fail ROOT_KERNEL_UNSUPPORTED
@@ -151,21 +173,51 @@ probe() {
         ipt -t mangle -A YB_R_PROBE -m owner --uid-owner "$APP_UID" -j MARK --set-xmark 0x01000000/0x01000000 || ok=0
         ipt -t mangle -A YB_R_PROBE -m connmark --mark 0x59550000/0xffff0000 -j CONNMARK --set-xmark 0x59550000/0xffffffff || ok=0
         ipt -t mangle -A YB_R_PROBE -m addrtype --dst-type LOCAL -j RETURN || ok=0
-        if [ "$FAMILY" = iptables ]; then
+        if [ "$FAMILY:$CAPTURE" = iptables:tproxy ]; then
             ipt -t mangle -A YB_R_PROBE -p tcp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || ok=0
             ipt -t mangle -A YB_R_PROBE -p udp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || ok=0
         fi
         removechain mangle YB_R_PROBE || fail ROOT_CLEANUP_FAILED
-        if [ "$ok" != 1 ]; then rm -f "$WORK/probe.owned"; fail ROOT_KERNEL_UNSUPPORTED; fi
+        if [ "$ok" != 1 ]; then cleanprobe; fail ROOT_KERNEL_UNSUPPORTED; fi
     done
+    FAMILY=iptables
+    ipt -t nat -N YB_R_PROBE || fail ROOT_KERNEL_UNSUPPORTED
+    ipt -t nat -A YB_R_PROBE -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || fail ROOT_KERNEL_UNSUPPORTED
+    ipt -t nat -A YB_R_PROBE -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || fail ROOT_KERNEL_UNSUPPORTED
+    removechain nat YB_R_PROBE || fail ROOT_CLEANUP_FAILED
     rm -f "$WORK/probe.owned"
     echo ROOT_PROBE_OK
 }
+# Cleanup does not depend on the new mode: a mode change removes its predecessor.
+detachbpf() {
+    if [ -f "$WORK/bpf.state" ]; then
+        [ -x "$BPF" ] || return 1
+        "$BPF" detach "$WORK" >/dev/null 2>&1 || return 1
+        [ ! -e "$WORK/bpf.state" ] || return 1
+    fi
+}
+adoptresidual() {
+    for marker in bpf.state core.pid bridge.pid supervisor.pid; do
+        if [ -f "$WORK/$marker" ]; then : > "$WORK/owned"; break; fi
+    done
+}
+clearcapture() {
+    FAMILY=iptables
+    unlink mangle OUTPUT YB_R_OUT
+    unlink mangle PREROUTING YB_R_PRE
+    unlink nat OUTPUT YB_R_NAT_OUT
+    for c in YB_R_OUT YB_R_CLASS YB_R_PRE; do removechain mangle "$c"; done
+    for c in YB_R_NAT_OUT YB_R_DNS; do removechain nat "$c"; done
+}
 install() {
+    if [ "$CAPTURE" = tun ] || [ "$CAPTURE" = bpf ]; then
+        [ "$CHANNEL_COUNT" -eq 0 ] || fail ROOT_APP_RULE_UNSUPPORTED
+    fi
     # owned is created BEFORE the first mutation; failures retain journal and firewall responsibility.
     if [ ! -f "$WORK/owned" ]; then
         for FAMILY in iptables ip6tables; do
-            for table in filter mangle; do
+            for table in filter mangle nat; do
+                [ "$FAMILY:$table" != ip6tables:nat ] || continue
                 rules=$(ipt -t "$table" -S) || fail ROOT_RULE_CONFLICT
                 if printf '%s\n' "$rules" | grep -Eq 'YB_R_|0x1000000|0x5955'; then fail ROOT_RULE_CONFLICT; fi
             done
@@ -178,18 +230,19 @@ install() {
     : > "$WORK/owned"
     gate
     killone supervisor || fail ROOT_CLEANUP_FAILED
+    detachbpf || fail ROOT_CLEANUP_FAILED
+    killone bridge || fail ROOT_CLEANUP_FAILED
     killone core || fail ROOT_CLEANUP_FAILED
-    FAMILY=iptables
-    unlink mangle OUTPUT YB_R_OUT
-    unlink mangle PREROUTING YB_R_PRE
-    for c in YB_R_OUT YB_R_CLASS YB_R_PRE; do removechain mangle "$c"; done
+    clearcapture
     for FAMILY in iptables ip6tables; do
         unlink filter YB_R_GUARD YB_R_SCOPE
         removechain filter YB_R_SCOPE
         removechain filter YB_R_PASS
         newchain filter YB_R_PASS
         if [ "$FAMILY" = iptables ]; then
-            ipt -t filter -A YB_R_PASS -m mark --mark 0x01000000/0x01000000 -o lo -j RETURN
+            capturedev=lo
+            [ "$CAPTURE" != tun ] || capturedev=$TUN_NAME
+            ipt -t filter -A YB_R_PASS -m mark --mark 0x01000000/0x01000000 -o "$capturedev" -j RETURN
         fi
         ipt -t filter -A YB_R_PASS -j DROP
         newchain filter YB_R_SCOPE
@@ -203,21 +256,50 @@ install() {
     scope mangle YB_R_OUT YB_R_CLASS
     ipt -t mangle -A YB_R_CLASS -p tcp -j CONNMARK --set-xmark 0x59550000/0xffffffff
     ipt -t mangle -A YB_R_CLASS -p udp -j CONNMARK --set-xmark 0x59550000/0xffffffff
+    # All modes send managed DNS to the selected core. The core runs as root
+    # and is excluded from OUTPUT capture, so its upstream queries cannot loop.
+    for c in YB_R_NAT_OUT YB_R_DNS; do newchain nat "$c"; done
+    scope nat YB_R_NAT_OUT YB_R_DNS
+    for protocol in tcp udp; do
+        ipt -t mangle -I YB_R_CLASS 1 -p "$protocol" --dport 53 -j RETURN
+        ipt -t nat -A YB_R_DNS -p "$protocol" --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+    done
     slot=0
     for uid in $CHANNEL_UIDS; do
         slot=$((slot + 1)); ct=$((0x59550000 + slot)); port=$((12380 + slot))
+        if [ "$CAPTURE" = redirect ]; then
+            ipt -t nat -A YB_R_DNS -p tcp -m owner --uid-owner "$uid" -j REDIRECT --to-ports "$port"
+        elif [ "$CAPTURE" = tproxy ]; then
+            for protocol in tcp udp; do
+                ipt -t mangle -A YB_R_CLASS -p "$protocol" -m owner --uid-owner "$uid" -j CONNMARK --set-xmark "$ct/0xffffffff"
+                ipt -t mangle -A YB_R_PRE -i lo -m mark --mark 0x01000000/0x01000000 -m connmark --mark "$ct/0xffffffff" -p "$protocol" -j TPROXY --on-ip 127.0.0.1 --on-port "$port" --tproxy-mark 0x01000000/0x01000000
+            done
+        else
+            fail ROOT_APP_RULE_UNSUPPORTED
+        fi
+    done
+    if [ "$CAPTURE" = redirect ]; then
+        ipt -t nat -A YB_R_DNS -p tcp -j REDIRECT --to-ports 12380
+    else
         for protocol in tcp udp; do
-            ipt -t mangle -A YB_R_CLASS -p "$protocol" -m owner --uid-owner "$uid" -j CONNMARK --set-xmark "$ct/0xffffffff"
-            ipt -t mangle -A YB_R_PRE -i lo -m mark --mark 0x01000000/0x01000000 -m connmark --mark "$ct/0xffffffff" -p "$protocol" -j TPROXY --on-ip 127.0.0.1 --on-port "$port" --tproxy-mark 0x01000000/0x01000000
+            ipt -t mangle -A YB_R_CLASS -p "$protocol" -j MARK --set-xmark 0x01000000/0x01000000
+            if [ "$CAPTURE" = tproxy ]; then
+                ipt -t mangle -A YB_R_PRE -i lo -m mark --mark 0x01000000/0x01000000 -m connmark --mark 0x59550000/0xffffffff -p "$protocol" -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000
+            fi
         done
-    done
-    for protocol in tcp udp; do
-        ipt -t mangle -A YB_R_CLASS -p "$protocol" -j MARK --set-xmark 0x01000000/0x01000000
-        ipt -t mangle -A YB_R_PRE -i lo -m mark --mark 0x01000000/0x01000000 -m connmark --mark 0x59550000/0xffffffff -p "$protocol" -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000
-    done
-    # Reject unexpected traffic on the capture route, including unrecognized connmark.
+    fi
+    # Missing TC programs and unknown connmarks cannot fall through to direct.
     ipt -t mangle -A YB_R_PRE -i lo -m mark --mark 0x01000000/0x01000000 -j DROP
-    ip -4 route replace local 0.0.0.0/0 dev lo table 20200
+    if [ "$CAPTURE" = tun ]; then
+        # The TUN appears only after launch. The lower unreachable rule protects
+        # the empty table until the confirmed process owns and configures it.
+        readroutes || fail ROOT_RULE_INSTALL_FAILED
+        if printf '%s\n' "$routes" | grep -q '^local default dev lo '; then
+            ip -4 route del local 0.0.0.0/0 dev lo table 20200
+        fi
+    else
+        ip -4 route replace local 0.0.0.0/0 dev lo table 20200
+    fi
     rules=$(ip -4 rule show) || fail ROOT_RULE_INSTALL_FAILED
     if ! printf '%s\n' "$rules" | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable'; then
         ip -4 rule add pref 9001 fwmark 0x01000000/0x01000000 unreachable
@@ -228,26 +310,63 @@ install() {
     fi
     link mangle PREROUTING YB_R_PRE
     link mangle OUTPUT YB_R_OUT
+    link nat OUTPUT YB_R_NAT_OUT
     recordpolicy || fail ROOT_RULE_INSTALL_FAILED
     echo ROOT_RULES_INSTALLED
+}
+# A matching port alone cannot confirm ownership of a privileged backend.
+socketinventory() {
+    SOCKET_OWNER=$1
+    SOCKET_INODES=' '
+    # Walk the process once, rather than fork readlink for every UID channel/socket pair.
+    for fd in /proc/"$SOCKET_OWNER"/fd/*; do
+        descriptor=$(readlink "$fd" 2>/dev/null) || continue
+        case "$descriptor" in socket:*)
+            descriptor=${descriptor#socket:}; descriptor=${descriptor#?}; descriptor=${descriptor%?}
+            case "$descriptor" in ''|*[!0-9]*) continue;; esac
+            SOCKET_INODES="$SOCKET_INODES$descriptor ";;
+        esac
+    done
+}
+socketowned() {
+    socketpid=$1; proto=$2; port=$3
+    [ "$socketpid" = "$SOCKET_OWNER" ] || return 1
+    hexport=$(printf '%04X' "$port")
+    found=0
+    while read -r sl local remote st queues timers retr uid timeout inode rest; do
+        [ "$local" = "0100007F:$hexport" ] || continue
+        if [ "$proto" = tcp ]; then [ "$st" = 0A ] || continue; else [ "$st" = 07 ] || continue; fi
+        case "$SOCKET_INODES" in *" $inode "*) found=1;; esac
+    done < "/proc/net/$proto"
+    [ "$found" = 1 ]
+}
+tunowned() {
+    tunprocess=core
+    [ "$USES_BRIDGE" = 0 ] || tunprocess=bridge
+    alive "$tunprocess" || return 1
+    [ -e "/sys/class/net/$TUN_NAME/tun_flags" ] || return 1
+    # The Linux TUN fdinfo associates the interface with the actual live process.
+    for info in /proc/"$savedpid"/fdinfo/*; do
+        if grep -Eq "^iff:[[:space:]]*$TUN_NAME$" "$info" 2>/dev/null; then return 0; fi
+    done
+    return 1
 }
 listeners() {
     alive core || return 1
     corepid=$savedpid
-    for port in $PORTS; do
-        hexport=$(printf '%04X' "$port")
-        for proto in tcp udp; do
-            found=0
-            while read -r sl local remote st queues timers retr uid timeout inode rest; do
-                [ "$local" = "0100007F:$hexport" ] || continue
-                if [ "$proto" = tcp ]; then [ "$st" = 0A ] || continue; else [ "$st" = 07 ] || continue; fi
-                for fd in /proc/"$corepid"/fd/*; do
-                    if [ "$(readlink "$fd" 2>/dev/null)" = "socket:[$inode]" ]; then found=1; break; fi
-                done
-            done < "/proc/net/$proto"
-            [ "$found" = 1 ] || return 1
+    socketinventory "$corepid"
+    for proto in tcp udp; do socketowned "$corepid" "$proto" "$DNS_PORT" || return 1; done
+    if [ "$CAPTURE" = tproxy ] || [ "$CAPTURE" = redirect ] || [ "$USES_BRIDGE" = 1 ]; then
+        for port in $PORTS; do
+            socketowned "$corepid" tcp "$port" || return 1
+            # SOCKS UDP relay sockets are established by UDP ASSOCIATE, not at
+            # listener startup. The bridge TUN and TCP SOCKS owner are both checked.
+            if [ "$CAPTURE" = tproxy ]; then socketowned "$corepid" udp "$port" || return 1; fi
         done
-    done
+    fi
+    if [ "$CAPTURE" = tun ] || [ "$CAPTURE" = bpf ]; then tunowned || return 1; fi
+    if [ "$CAPTURE" = bpf ]; then "$BPF" verify "$TUN_NAME" "$WORK" >/dev/null 2>&1 || return 1; fi
+    alive core || return 1
 }
 # Preserve the canonical private rules installed by successful commands. Checking hooks alone
 # misses flushed UID scopes or a removed IPv6 DROP. Do not include netd's unrelated chains.
@@ -255,7 +374,7 @@ privatepolicy() {
     policy=$(ipt -t "$1" -S) || return 1
     printf '%s\n' "$policy" | awk -v table="$1" '
         $1 == "-A" && $2 == "OUTPUT" && !output++ {
-            if (NF != 4 || $3 != "-j" || $4 != (table == "filter" ? "YB_R_GUARD" : "YB_R_OUT")) bad = 1
+            if (NF != 4 || $3 != "-j" || $4 != (table == "filter" ? "YB_R_GUARD" : (table == "nat" ? "YB_R_NAT_OUT" : "YB_R_OUT"))) bad = 1
         }
         table == "mangle" && $1 == "-A" && $2 == "PREROUTING" && !prerouting++ {
             if (NF != 4 || $3 != "-j" || $4 != "YB_R_PRE") bad = 1
@@ -269,8 +388,8 @@ privatepolicy() {
 }
 recordpolicy() {
     for FAMILY in iptables ip6tables; do
-        for table in filter mangle; do
-            [ "$FAMILY:$table" != ip6tables:mangle ] || continue
+        for table in filter mangle nat; do
+            case "$FAMILY:$table" in ip6tables:mangle|ip6tables:nat) continue;; esac
             policy=$(privatepolicy "$table") || return 1
             printf '%s\n' "$policy" > "$WORK/policy.$FAMILY.$table.next" || return 1
             mv -f "$WORK/policy.$FAMILY.$table.next" "$WORK/policy.$FAMILY.$table" || return 1
@@ -279,8 +398,8 @@ recordpolicy() {
 }
 checkpolicy() {
     for FAMILY in iptables ip6tables; do
-        for table in filter mangle; do
-            [ "$FAMILY:$table" != ip6tables:mangle ] || continue
+        for table in filter mangle nat; do
+            case "$FAMILY:$table" in ip6tables:mangle|ip6tables:nat) continue;; esac
             expected=$(cat "$WORK/policy.$FAMILY.$table") || return 1
             actual=$(privatepolicy "$table") || return 1
             [ -n "$expected" ] && [ "$actual" = "$expected" ] || return 1
@@ -294,26 +413,34 @@ verify() {
     FAMILY=iptables
     ipt -t mangle -C OUTPUT -j YB_R_OUT || return 1
     ipt -t mangle -C PREROUTING -j YB_R_PRE || return 1
+    ipt -t nat -C OUTPUT -j YB_R_NAT_OUT || return 1
     rules=$(ip -4 rule show) || return 1
     printf '%s\n' "$rules" | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200' || return 1
     printf '%s\n' "$rules" | grep -q '^9001:.*fwmark 0x1000000/0x1000000.*unreachable' || return 1
     readroutes || return 1
-    printf '%s\n' "$routes" | grep -q '^local default dev lo ' || return 1
+    if [ "$CAPTURE" = tun ]; then
+        printf '%s\n' "$routes" | grep -Eq "^default dev $TUN_NAME( |$)" || return 1
+        ip -4 addr show dev "$TUN_NAME" | grep -q 'inet 172.19.0.1/30 ' || return 1
+    else
+        printf '%s\n' "$routes" | grep -q '^local default dev lo ' || return 1
+    fi
     for FAMILY in iptables ip6tables; do
         ipt -t filter -C OUTPUT -j YB_R_GUARD || return 1
         ipt -t filter -C YB_R_GUARD -j YB_R_SCOPE || return 1
     done
 }
 stopall() {
+    # A partial journal loss must not leave a live backend or TC attachment behind.
+    # These private identity records are independently verified by killone/helper.
+    adoptresidual
+    if [ -f "$WORK/owned" ]; then gate; fi
     cleanprobe
     if [ -f "$WORK/owned" ]; then
-        gate
         killone supervisor || fail ROOT_CLEANUP_FAILED
+        detachbpf || fail ROOT_CLEANUP_FAILED
+        killone bridge || fail ROOT_CLEANUP_FAILED
         killone core || fail ROOT_CLEANUP_FAILED
-        FAMILY=iptables
-        unlink mangle OUTPUT YB_R_OUT
-        unlink mangle PREROUTING YB_R_PRE
-        for c in YB_R_OUT YB_R_CLASS YB_R_PRE; do removechain mangle "$c"; done
+        clearcapture
         while :; do
             rules=$(ip -4 rule show) || fail ROOT_CLEANUP_FAILED
             printf '%s\n' "$rules" | grep -q '^9000:.*fwmark 0x1000000/0x1000000.*lookup 20200' || break
@@ -327,7 +454,10 @@ stopall() {
         readroutes || fail ROOT_CLEANUP_FAILED
         if printf '%s\n' "$routes" | grep -q '^local default dev lo '; then ip -4 route del local 0.0.0.0/0 dev lo table 20200; fi
         readroutes || fail ROOT_CLEANUP_FAILED
+        if printf '%s\n' "$routes" | grep -Eq "^default dev $TUN_NAME( |$)"; then ip -4 route del default dev "$TUN_NAME" table 20200; fi
+        readroutes || fail ROOT_CLEANUP_FAILED
         [ -z "$routes" ] || fail ROOT_CLEANUP_FAILED
+        [ ! -e "/sys/class/net/$TUN_NAME" ] || fail ROOT_CLEANUP_FAILED
         for FAMILY in iptables ip6tables; do
             unlink filter OUTPUT YB_R_GUARD
             removegates
@@ -335,6 +465,9 @@ stopall() {
         done
         rm -f "$WORK/owned" "$WORK/fault" "$WORK"/policy.iptables.* "$WORK"/policy.ip6tables.*
     fi
+    for marker in owned probe.owned bpf.state core.pid bridge.pid supervisor.pid; do
+        [ ! -e "$WORK/$marker" ] || fail ROOT_CLEANUP_FAILED
+    done
     echo ROOT_CLEANUP_CONFIRMED
 }
 # Mutations serialize across su invocations; mkdir is atomic on Android, no flock dependency.
@@ -355,28 +488,87 @@ case "$ACTION" in
     verify) verify || fail ROOT_LISTENER_UNCONFIRMED; echo ROOT_LISTENERS_CONFIRMED ;;
     release) verify; for FAMILY in iptables ip6tables; do unlink filter YB_R_SCOPE YB_R_HOLD; done; echo ROOT_RUNNING ;;
     block)
+        adoptresidual
         if [ -f "$WORK/owned" ]; then
             block
             killone supervisor || fail ROOT_CLEANUP_FAILED
+            detachbpf || fail ROOT_CLEANUP_FAILED
+            killone bridge || fail ROOT_CLEANUP_FAILED
             killone core || fail ROOT_CLEANUP_FAILED
         fi
         echo ROOT_BLOCKED ;;
     stop) stopall ;;
     launch)
+        [ -f "$WORK/owned" ] || fail ROOT_RULE_INSTALL_FAILED
+        checkpolicy || fail ROOT_RULE_INSTALL_FAILED
+        for FAMILY in iptables ip6tables; do
+            ipt -t filter -C YB_R_SCOPE -j YB_R_HOLD || fail ROOT_RULE_INSTALL_FAILED
+        done
         [ -x "$CORE" ] || fail ROOT_CORE_UNAVAILABLE
-        "$CORE" check -D "$WORK" -c "$WORK/config.json" >/dev/null 2>&1 || fail ROOT_CONFIG_INVALID
-        rm -f "$WORK/fault"
+        [ "$USES_BRIDGE" = 0 ] || [ -x "$BRIDGE" ] || fail ROOT_CORE_UNAVAILABLE
+        [ -d "$GEO_DIR" ] || fail ROOT_RESOURCES_UNAVAILABLE
+        export XRAY_LOCATION_ASSET="$GEO_DIR"
+        case "$ENGINE" in
+            SING_BOX) "$CORE" check -D "$WORK" -c "$CONFIG" >/dev/null 2>&1 || fail ROOT_CONFIG_INVALID;;
+            MIHOMO) "$CORE" -t -d "$GEO_DIR" -f "$CONFIG" >/dev/null 2>&1 || fail ROOT_CONFIG_INVALID;;
+            XRAY) "$CORE" run -test -config "$CONFIG" >/dev/null 2>&1 || fail ROOT_CONFIG_INVALID;;
+        esac
+        : > "$WORK/fault"
         nohup /system/bin/sh "$WORK/control.sh" "$WORK" supervise </dev/null >/dev/null 2>&1 &
         supervisorpid=$!
         echo "$supervisorpid $(starttime "$supervisorpid")" > "$WORK/supervisor.pid"
         echo ROOT_LAUNCH_REQUESTED ;;
     supervise)
-        trap 'block; killone core; echo ROOT_PROCESS_DIED > "$WORK/fault"; exit' TERM INT HUP
+        supervisor_exit() {
+            trap - EXIT TERM INT HUP
+            [ -s "$WORK/fault" ] || echo ROOT_PROCESS_DIED > "$WORK/fault"
+            block
+            detachbpf
+            killone bridge
+            killone core
+            exit 1
+        }
+        supervisor_error() { echo "$1" > "$WORK/fault"; exit 1; }
+        trap supervisor_exit EXIT TERM INT HUP
         export YUY_ROOT_EVENTS="$WORK/events"
-        "$CORE" run -D "$WORK" -c "$WORK/config.json" </dev/null >/dev/null 2>&1 &
+        export XRAY_LOCATION_ASSET="$GEO_DIR"
+        cd "$WORK"
+        case "$ENGINE" in
+            SING_BOX) "$CORE" run -D "$WORK" -c "$CONFIG" </dev/null >/dev/null 2>&1 &;;
+            MIHOMO) "$CORE" -d "$GEO_DIR" -f "$CONFIG" </dev/null >/dev/null 2>&1 &;;
+            XRAY) "$CORE" run -config "$CONFIG" </dev/null >/dev/null 2>&1 &;;
+        esac
         corepid=$!
         echo "$corepid $(starttime "$corepid")" > "$WORK/core.pid"
+        if [ "$USES_BRIDGE" = 1 ]; then
+            "$BRIDGE" "$BRIDGE_CONFIG" </dev/null >/dev/null 2>&1 &
+            bridgepid=$!
+            echo "$bridgepid $(starttime "$bridgepid")" > "$WORK/bridge.pid"
+        fi
+        if [ "$CAPTURE" = tun ] || [ "$CAPTURE" = bpf ]; then
+            attempts=0
+            until tunowned; do
+                alive core || supervisor_error ROOT_PROCESS_DIED
+                attempts=$((attempts + 1)); [ "$attempts" -le 40 ] || supervisor_error ROOT_LISTENER_UNCONFIRMED
+                sleep 0.1
+            done
+            ip -4 addr replace "$TUN_ADDRESS" dev "$TUN_NAME" || supervisor_error ROOT_KERNEL_UNSUPPORTED
+            ip link set dev "$TUN_NAME" up || supervisor_error ROOT_KERNEL_UNSUPPORTED
+            if [ "$CAPTURE" = tun ]; then
+                ip -4 route replace default dev "$TUN_NAME" table 20200 || supervisor_error ROOT_RULE_INSTALL_FAILED
+            else
+                if "$BPF" attach "$TUN_NAME" "$WORK" >/dev/null 2>&1; then :; else
+                    case "$?" in
+                        2) supervisor_error ROOT_KERNEL_UNSUPPORTED;;
+                        3) supervisor_error ROOT_RULE_CONFLICT;;
+                        *) supervisor_error ROOT_RULE_INSTALL_FAILED;;
+                    esac
+                fi
+            fi
+        fi
         while [ "$(starttime "$OWNER_PID" 2>/dev/null)" = "$OWNER_START" ] && alive core; do
+            [ "$USES_BRIDGE" = 0 ] || alive bridge || break
+            [ "$CAPTURE" != bpf ] || "$BPF" verify "$TUN_NAME" "$WORK" >/dev/null 2>&1 || break
             heartbeat=$(cat "$WORK/heartbeat" 2>/dev/null) || break
             case "$heartbeat" in ''|*[!0-9]*) break;; esac
             read -r uptime rest < /proc/uptime
@@ -384,8 +576,6 @@ case "$ACTION" in
             [ "$uptime" -ge "$heartbeat" ] && [ "$((uptime - heartbeat))" -le 12 ] || break
             sleep 2
         done
-        block
-        killone core
-        echo ROOT_PROCESS_DIED > "$WORK/fault" ;;
+        exit 1 ;;
     *) fail ROOT_RULE_CONFLICT ;;
 esac

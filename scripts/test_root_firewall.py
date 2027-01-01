@@ -6,10 +6,12 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+CONTROL_SCRIPT = (ROOT / 'app/src/main/assets/root/control.sh').read_bytes()
 ADAPTER = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -20,6 +22,16 @@ def done(code=0, output=''):
  p.write_text(json.dumps(s)); print(output, end=''); sys.exit(code)
 if os.environ.get('YUY_ROOT_FAIL') and os.environ['YUY_ROOT_FAIL'] in ' '.join([tool]+a): done(91)
 if tool=='id': done(output='0\n')
+if tool=='root-core':
+ s['native_asset_dir']=os.environ.get('XRAY_LOCATION_ASSET')
+ done(71)  # Refuse the fixture config before a supervisor can be spawned.
+if tool=='root-bpf':
+ if a[:1]==['probe']: done(output='ROOT_BPF_PROBE_OK\n')
+ if a[:1]==['detach']:
+  journal=Path(a[1])/'bpf.state'
+  if not os.environ.get('YUY_ROOT_BPF_LEAVE_STATE'): journal.unlink(missing_ok=True)
+  done(output='ROOT_BPF_DETACHED\n')
+ done(2)
 if tool=='ip':
  if a[:4]==['-4','rule','show'] or a[:3]==['-4','rule','show']: done(output='\n'.join(s['rules'])+'\n' if s['rules'] else '')
  if a[:3]==['-4','route','show']:
@@ -72,19 +84,34 @@ class RootFirewallTest(unittest.TestCase):
         self.base = Path(self.tmp.name)
         self.bin = self.base / 'bin'; self.bin.mkdir()
         self.work = self.base / 'work'; self.work.mkdir()
+        (self.work / 'control.sh').write_bytes(CONTROL_SCRIPT)
         self.state = self.base / 'state.json'
         self.state.write_text(json.dumps({'chains': {}, 'rules': [], 'route': False, 'calls': []}))
-        for tool in ('iptables', 'ip6tables', 'ip', 'id'):
-            path = self.bin / tool; path.write_text(ADAPTER); path.chmod(0o700)
+        for tool in ('iptables', 'ip6tables', 'ip', 'id', 'root-bpf', 'root-core'):
+            path = self.bin / tool; path.write_text(ADAPTER.replace('#!/usr/bin/env python3', '#!' + sys.executable, 1)); path.chmod(0o700)
         (self.work / 'plan.sh').write_text("APP_UID=10999\nSCOPE=allow\nSCOPE_UIDS='10123'\nCHANNEL_UIDS='10123'\nPORTS='12380 12381'\nCORE=/bin/false\nOWNER_PID=1\nOWNER_START=1\n")
 
-    def run_control(self, action, failure=None):
+    def run_control(self, action, failure=None, arguments=(), overrides=None):
         env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'], YUY_ROOT_TEST_STATE=str(self.state))
         if failure: env['YUY_ROOT_FAIL'] = failure
-        return subprocess.run(['sh', str(ROOT / 'app/src/main/assets/root/control.sh'), str(self.work), action], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        if overrides: env.update(overrides)
+        return subprocess.run(['sh', str(self.work / 'control.sh'), str(self.work), action, *arguments], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
 
     def snapshot(self):
         return json.loads(self.state.read_text())
+
+    def selection(self, mode, engine='SING_BOX', channels=''):
+        (self.work / 'plan.sh').write_text(
+            "APP_UID=10999\nSCOPE=allow\nSCOPE_UIDS='10123'\n" +
+            f"MODE='{mode}'\nENGINE='{engine}'\nCHANNEL_UIDS='{channels}'\nPORTS='12380'\n" +
+            f"BPF='{self.bin / 'root-bpf'}'\nCORE=/bin/false\nOWNER_PID=1\nOWNER_START=1\n")
+
+    def dns_listeners(self):
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            listener=socket.socket(socket.AF_INET,kind)
+            self.addCleanup(listener.close)
+            listener.bind(('127.0.0.1',12509))
+            if kind == socket.SOCK_STREAM: listener.listen()
 
     def assert_protected(self, state):
         for family in ('iptables','ip6tables'):
@@ -168,6 +195,7 @@ class RootFirewallTest(unittest.TestCase):
 
     def test_live_sockets_do_not_hide_failed_firewall_or_policy_checks(self):
         self.assertEqual(0,self.run_control('install').returncode)
+        self.dns_listeners()
         # These are real process-owned loopback sockets; no root or host firewall changes.
         with socket.socket() as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
             tcp.bind(('127.0.0.1',0)); tcp.listen()
@@ -199,6 +227,7 @@ class RootFirewallTest(unittest.TestCase):
 
     def test_changed_private_policy_or_hook_order_cannot_confirm_readiness(self):
         self.assertEqual(0,self.run_control('install').returncode)
+        self.dns_listeners()
         # Real listeners remain healthy throughout; only firewall semantics change.
         with socket.socket() as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
             tcp.bind(('127.0.0.1',0)); tcp.listen()
@@ -312,5 +341,140 @@ class RootFirewallTest(unittest.TestCase):
         for chains in self.snapshot()['chains'].values():
             self.assertEqual([],chains['OUTPUT']); self.assertEqual([],chains['PREROUTING'])
             self.assertNotIn('YB_R_PROBE',chains)
+
+    def test_all_supported_mode_engine_plans_install_and_clean_their_capture_graph(self):
+        modes=('ROOT_TPROXY','ROOT_TUN','ROOT_EBPF','ROOT_TUN2SOCKS','ROOT_BPF2SOCKS','ROOT_REDIRECT')
+        for mode in modes:
+            for engine in ('SING_BOX','MIHOMO','XRAY'):
+                if (mode,engine)==('ROOT_EBPF','XRAY'): continue
+                with self.subTest(mode=mode,engine=engine):
+                    self.selection(mode,engine)
+                    result=self.run_control('install')
+                    self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+                    state=self.snapshot(); self.assert_protected(state)
+                    self.assertEqual(mode not in ('ROOT_TUN','ROOT_TUN2SOCKS'),state['route'])
+                    nat=state['chains']['iptables:nat']['YB_R_DNS']
+                    self.assertTrue(any('--dport' in rule and '53' in rule and 'udp' in rule for rule in nat))
+                    classes=state['chains']['iptables:mangle']['YB_R_CLASS']
+                    self.assertEqual(mode!='ROOT_REDIRECT',any('MARK' in rule and '--set-xmark' in rule for rule in classes))
+                    pre=state['chains']['iptables:mangle']['YB_R_PRE']
+                    self.assertEqual(mode=='ROOT_TPROXY',any('TPROXY' in rule for rule in pre))
+                    result=self.run_control('stop')
+                    self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+                    self.assertFalse((self.work/'owned').exists())
+                    self.assertFalse(self.snapshot()['route'])
+                    self.assertEqual([],self.snapshot()['rules'])
+
+    def test_xray_ebpf_rejects_without_owning_or_mutating_firewall(self):
+        self.selection('ROOT_EBPF','XRAY')
+        result=self.run_control('install')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('ROOT_ENGINE_UNSUPPORTED',result.stdout)
+        self.assertFalse((self.work/'owned').exists())
+        self.assertEqual([],self.snapshot()['calls'])
+
+    def test_uid_channels_rejected_before_install_for_tun_and_bpf_modes(self):
+        for mode in ('ROOT_TUN','ROOT_TUN2SOCKS','ROOT_EBPF','ROOT_BPF2SOCKS'):
+            with self.subTest(mode=mode):
+                self.selection(mode,channels='10123')
+                result=self.run_control('install')
+                self.assertNotEqual(0,result.returncode)
+                self.assertIn('ROOT_APP_RULE_UNSUPPORTED',result.stdout)
+                self.assertFalse((self.work/'owned').exists())
+                self.assertEqual({},self.snapshot()['chains'])
+
+    def test_redirect_only_redirects_tcp_beyond_managed_tcp_udp_dns(self):
+        self.selection('ROOT_REDIRECT',channels='10123')
+        result=self.run_control('install')
+        self.assertEqual(0,result.returncode,result.stderr)
+        state=self.snapshot()
+        nat=state['chains']['iptables:nat']['YB_R_DNS']
+        self.assertIn(['-p','tcp','-m','owner','--uid-owner','10123','-j','REDIRECT','--to-ports','12381'],nat)
+        self.assertIn(['-p','tcp','-j','REDIRECT','--to-ports','12380'],nat)
+        for rule in nat:
+            if 'udp' in rule: self.assertIn('--dport',rule); self.assertIn('53',rule)
+        self.assertEqual(['-j','DROP'],state['chains']['iptables:filter']['YB_R_PASS'][-1])
+        self.assertFalse(any('MARK' in r for r in state['chains']['iptables:mangle']['YB_R_CLASS']))
+
+    def test_selected_probe_does_not_replace_the_previous_cleanup_plan(self):
+        before=(self.work/'plan.sh').read_text()
+        result=self.run_control('probe',arguments=('ROOT_REDIRECT','XRAY'))
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertEqual(before,(self.work/'plan.sh').read_text())
+        self.assertFalse(any('TPROXY' in call for call in self.snapshot()['calls']))
+        self.assertFalse((self.work/'owned').exists())
+
+    def test_orphan_bpf_journal_is_detached_before_cleanup_success(self):
+        self.selection('ROOT_BPF2SOCKS')
+        (self.work/'bpf.state').write_text('adapter-owned\n')
+        result=self.run_control('stop')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        self.assertFalse((self.work/'bpf.state').exists())
+        self.assertFalse((self.work/'owned').exists())
+        self.assertIn(['root-bpf','detach',str(self.work)],self.snapshot()['calls'])
+
+    def test_failed_orphan_bpf_cleanup_keeps_a_gate_and_journal_for_retry(self):
+        self.selection('ROOT_BPF2SOCKS')
+        (self.work/'bpf.state').write_text('adapter-owned\n')
+        result=self.run_control('stop','root-bpf detach')
+        self.assertNotEqual(0,result.returncode)
+        self.assertNotIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        self.assertTrue((self.work/'bpf.state').exists())
+        self.assertTrue((self.work/'owned').exists())
+        self.assert_protected(self.snapshot())
+        result=self.run_control('stop')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+
+    def test_success_exit_from_helper_cannot_hide_its_residual_bpf_journal(self):
+        self.selection('ROOT_EBPF')
+        (self.work/'bpf.state').write_text('adapter-owned\n')
+        result=self.run_control('stop',overrides={'YUY_ROOT_BPF_LEAVE_STATE':'1'})
+        self.assertNotEqual(0,result.returncode)
+        self.assertNotIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        self.assertTrue((self.work/'bpf.state').exists())
+        self.assert_protected(self.snapshot())
+
+    def test_orphan_process_records_are_independently_cleaned(self):
+        for name in ('core','bridge','supervisor'):
+            (self.work/(name+'.pid')).write_text('999999999 1\n')
+        result=self.run_control('stop')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        for name in ('core','bridge','supervisor'):
+            self.assertFalse((self.work/(name+'.pid')).exists())
+
+    def test_native_parsers_use_the_exact_selected_core_and_session_asset_directory(self):
+        self.selection('ROOT_TPROXY')
+        self.assertEqual(0,self.run_control('install').returncode)
+        assets=self.work/'session assets'; assets.mkdir()
+        config=self.work/'private config.json'
+        expected={
+            'SING_BOX':['check','-D',str(self.work),'-c',str(config)],
+            'MIHOMO':['-t','-d',str(assets),'-f',str(config)],
+            'XRAY':['run','-test','-config',str(config)],
+        }
+        for engine,args in expected.items():
+            with self.subTest(engine=engine):
+                self.selection('ROOT_TPROXY',engine)
+                plan=self.work/'plan.sh'
+                plan.write_text(plan.read_text()+f"CORE='{self.bin/'root-core'}'\nGEO_DIR='{assets}'\nCONFIG='{config}'\n")
+                result=self.run_control('launch')
+                self.assertNotEqual(0,result.returncode)
+                self.assertIn('ROOT_CONFIG_INVALID',result.stdout)
+                self.assertEqual(['root-core',*args],self.snapshot()['calls'][-1])
+                self.assertEqual(str(assets),self.snapshot()['native_asset_dir'])
+                self.assert_protected(self.snapshot())
+        plan.write_text(plan.read_text()+f"GEO_DIR='{assets/'absent'}'\n")
+        before=sum(call[0]=='root-core' for call in self.snapshot()['calls'])
+        result=self.run_control('launch')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('ROOT_RESOURCES_UNAVAILABLE',result.stdout)
+        self.assertEqual(before,sum(call[0]=='root-core' for call in self.snapshot()['calls']))
+
+    def test_launch_without_a_confirmed_persistent_gate_never_executes_a_core(self):
+        result=self.run_control('launch')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('ROOT_RULE_INSTALL_FAILED',result.stdout)
+        self.assertEqual([],self.snapshot()['calls'])
 
 if __name__ == '__main__': unittest.main()

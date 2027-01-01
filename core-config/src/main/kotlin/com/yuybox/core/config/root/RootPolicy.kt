@@ -33,6 +33,7 @@ enum class RootError(val description: String) {
     ROOT_TOO_MANY_UIDS("root UID 通道超过上限，未截断规则"),
     ROOT_EMPTY_ALLOWLIST("root 应用允许名单为空，未启动空截流会话"),
     ROOT_CONFIG_INVALID("root 配置生成或原生校验失败，请核对节点和规则"),
+    ROOT_RESOURCES_UNAVAILABLE("所选 root 内核需要的 GeoIP/GeoSite 或 SRS 资源未就绪或校验失败；请联网更新数据后重试，原规则未禁用"),
     ROOT_CORE_UNAVAILABLE("此安装包缺少所选模式所需的可执行 root 内核或桥接程序"),
     ROOT_LISTENER_UNCONFIRMED("root 进程或 TCP/UDP 监听归属未确认，阻断保护保留"),
     ROOT_PROCESS_DIED("root 内核或控制进程已退出，阻断保护保留"),
