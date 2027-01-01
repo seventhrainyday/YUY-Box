@@ -24,6 +24,10 @@ def command(*args, **kwargs):
 
 
 def inside(binary):
+    # These net.* sysctls belong only to this disposable namespace. Avoid
+    # unrelated IPv6 DAD/RA packets preceding the IPv4 capture under test.
+    for scope in ('all', 'default'):
+        Path(f'/proc/sys/net/ipv6/conf/{scope}/disable_ipv6').write_text('1\n')
     command('ip', 'link', 'set', 'lo', 'up')
     command('ip', 'link', 'add', 'testuplink', 'type', 'dummy')
     command('ip', 'addr', 'add', '192.0.2.1/24', 'dev', 'testuplink')
@@ -53,7 +57,8 @@ def inside(binary):
                 assert select.select([fd], [], [], 3)[0], 'marked IPv4 did not reach the userspace TUN'
                 packet = os.read(fd, 65536)
                 ihl = (packet[0] & 15) * 4
-                assert packet[0] >> 4 == 4 and packet[9] == 17
+                assert packet[0] >> 4 == 4 and packet[9] == 17, (
+                    'unexpected TUN framing', packet[0] >> 4, len(packet))
                 assert packet[16:20] == socket.inet_aton('203.0.113.10')
                 assert struct.unpack_from('!H', packet, ihl + 2)[0] == 46123
                 assert packet[ihl + 8:] == b'yuy-bpf-kernel-test'
