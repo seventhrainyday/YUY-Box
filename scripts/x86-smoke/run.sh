@@ -14,6 +14,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 apk="app/build/outputs/apk/$1/app-x86-$1.apk"
 adb install -t "$apk"
+# Confirm Android accepts an in-place install of the signed split as well.
+adb install -r -t "$apk"
 installed=$(adb shell pm path "$package" | tr -d '\r')
 [[ "$installed" == package:/data/app/*/base.apk ]]
 digest=$(sha256sum "$apk" | cut -d' ' -f1)
@@ -43,3 +45,14 @@ for engine in sing-box mihomo xray; do
         "$work/result.txt" | sed 's/^INSTRUMENTATION_RESULT: runtime=//' >> "$work/smoke.txt"
 done
 cp "$work/smoke.txt" x86-smoke.txt
+head -n 2 "$work/smoke.txt" > "$work/root.txt"
+echo 'overwrite-install=success' >> "$work/root.txt"
+for executable in libyuyroot.so libyuyroot_mihomo.so libyuyroot_xray.so libyuyroot_bridge.so libyuyroot_bpf.so; do
+    adb shell am force-stop com.yuybox.smoke
+    timeout 90 adb shell am instrument -w -r -e type "$1" -e executable "$executable" \
+        com.yuybox.smoke/.KernelSmoke | tr -d '\r' | tee "$work/result.txt"
+    grep -Fxq 'INSTRUMENTATION_CODE: -1' "$work/result.txt"
+    grep -E '^INSTRUMENTATION_RESULT: rootRuntime=ROOT_NATIVE_LOADED abi=x86 executable=[a-z0-9_.]+ sha256=[a-f0-9]{64} version=[0-9.]+$' \
+        "$work/result.txt" | sed 's/^INSTRUMENTATION_RESULT: rootRuntime=//' >> "$work/root.txt"
+done
+cp "$work/root.txt" root-native-smoke.txt

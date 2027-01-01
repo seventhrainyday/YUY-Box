@@ -32,6 +32,13 @@ PARSER_FILES = {
         ['explicit-reality', 'wireguard-custom-ranges', 'lan-node-bootstrap'] +
         (['lan-wireguard-endpoint-bootstrap'] if engine != 'xray' else []))
 }
+ROOT_RUNTIME_ROOT = Path('core-config/build/root-runtime-configs')
+ROOT_RUNTIME_FILES = {
+    (engine, mode): (ROOT_RUNTIME_ROOT / f'{engine}-{mode}.{extension}').as_posix()
+    for engine, extension in (('singbox', 'json'), ('mihomo', 'yaml'), ('xray', 'json'))
+    for mode in ('tproxy', 'tun', 'ebpf', 'tun2socks', 'bpf2socks', 'redirect')
+    if (engine, mode) != ('xray', 'ebpf')
+}
 
 
 def require(condition, message):
@@ -46,12 +53,17 @@ def verify_tree(root, commit):
     unit = f'unit-evidence-{commit}'
     native = f'native-parser-evidence-{commit}'
     allowed_files = {'run.json', f'{unit}/unit-results.json', f'x86-evidence-{commit}/x86-smoke.txt',
+                     f'x86-evidence-{commit}/root-native-smoke.txt',
+                     f'x86-evidence-{commit}/app/build/outputs/root-executables.json',
                      f'{native}/native-config-parser-results.txt'}
     allowed_files.update(f'{native}/{name}' for _, name in PARSER_FILES)
     root_folder = f'root-tproxy-evidence-{commit}'
     allowed_files.add(f'{root_folder}/root-config-parser-results.txt')
     allowed_files.update(f'{root_folder}/core-config/build/root-tproxy-configs/{name}.json'
                          for name in ('uid-rules', 'global', 'direct'))
+    runtime_folder = f'root-runtime-evidence-{commit}'
+    allowed_files.add(f'{runtime_folder}/root-runtime-parser-results.txt')
+    allowed_files.update(f'{runtime_folder}/{name}' for name in ROOT_RUNTIME_FILES.values())
     allowed_roots = [f'{unit}/{name}/' for name in UNIT_ROOTS]
     for api in (26, 34):
         folder = f'instrumented-evidence-{commit}-api{api}'
@@ -234,14 +246,85 @@ def verify_root_tproxy(directory, commit):
         config = directory / 'core-config/build/root-tproxy-configs' / (name + '.json')
         require(hashlib.sha256(config.read_bytes()).hexdigest() == digest, 'Root parser configuration digest mismatch')
         parsed = json.loads(config.read_text())
-        require(parsed['inbounds'] and all(i['type'] == 'tproxy' and i['listen'] == '127.0.0.1' for i in parsed['inbounds']),
+        transparent = [i for i in parsed['inbounds'] if i.get('tag') != 'root-dns']
+        dns = [i for i in parsed['inbounds'] if i.get('tag') == 'root-dns']
+        require(transparent and all(i['type'] == 'tproxy' and i['listen'] == '127.0.0.1' for i in transparent),
                 'Root parser configuration is not the transparent inbound path')
+        if dns:
+            require(len(dns) == 1 and dns[0].get('type') == 'direct' and
+                    dns[0].get('listen') == '127.0.0.1' and dns[0].get('listen_port') == 12509,
+                    'Unexpected private root DNS listener')
+            rules = parsed.get('route', {}).get('rules', [])
+            require(rules and rules[0].get('inbound') == ['root-dns'] and
+                    rules[0].get('action') == 'hijack-dns', 'Root DNS does not enter the DNS pipeline')
         seen.add(name)
     require(seen == expected, 'Missing root parser configurations')
     return len(seen)
 
 
-def verify(root, commit, apk_type=None, root_tproxy=False):
+def verify_root_runtimes(directory, commit):
+    lines = (directory / 'root-runtime-parser-results.txt').read_text().splitlines()
+    require(lines[:1] == [f'commit={commit}'], 'Root runtime evidence SHA mismatch')
+    seen = set()
+    for line in lines[1:]:
+        match = re.fullmatch(
+            r'ROOT_RUNTIME_PARSER_CONFIRMED engine=(singbox|mihomo|xray) '
+            r'mode=(tproxy|tun|ebpf|tun2socks|bpf2socks|redirect) file=(\S+) sha256=([a-f0-9]{64})', line)
+        require(match is not None, 'Malformed root runtime parser evidence')
+        engine, mode, name, digest = match.groups()
+        key = engine, mode
+        require(key in ROOT_RUNTIME_FILES, 'Unsupported root runtime combination')
+        require(key not in seen, 'Duplicate root runtime configuration')
+        require(name == ROOT_RUNTIME_FILES[key], 'Unexpected root runtime configuration path')
+        data = (directory / name).read_bytes()
+        require(data and hashlib.sha256(data).hexdigest() == digest, 'Root runtime configuration digest mismatch')
+        seen.add(key)
+    require(seen == set(ROOT_RUNTIME_FILES), 'Missing root runtime parser combinations')
+    actual_files = {p.relative_to(directory).as_posix()
+                    for p in (directory / ROOT_RUNTIME_ROOT).rglob('*') if p.is_file()}
+    require(actual_files == set(ROOT_RUNTIME_FILES.values()), 'Root runtime configuration manifest mismatch')
+    return len(seen)
+
+
+ROOT_EXECUTABLES = ('libyuyroot.so', 'libyuyroot_mihomo.so', 'libyuyroot_xray.so',
+                    'libyuyroot_bridge.so', 'libyuyroot_bpf.so')
+
+
+def verify_root_native(path, commit, apk):
+    lines = path.read_text().splitlines()
+    require(lines[:3] == [f'commit={commit}', apk, 'overwrite-install=success'],
+            'Root executable smoke APK, SHA or overwrite install mismatch')
+    require(len(lines) == 3 + len(ROOT_EXECUTABLES), 'Incomplete root executable smoke evidence')
+    manifest = json.loads((path.parent / 'app/build/outputs/root-executables.json').read_text())
+    require(manifest.get('revision') == commit, 'Packaged root executable revision mismatch')
+    records = manifest.get('splits', [])
+    require(len(records) == 4 and {r.get('abi') for r in records} ==
+            {'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'}, 'Missing or duplicate root ABI splits')
+    for record in records:
+        require(record.get('apk') == f'app-{record["abi"]}-' + apk.split('-')[-1], 'Wrong root executable split name')
+        require(re.fullmatch(r'[a-f0-9]{64}', record.get('sha256', '')), 'Invalid root APK digest')
+        binaries = record.get('executables', {})
+        require(set(binaries) == set(ROOT_EXECUTABLES), 'Missing or unexpected packaged root executable')
+        for binary in binaries.values():
+            require(isinstance(binary.get('bytes'), int) and binary['bytes'] > 64 and
+                    re.fullmatch(r'[a-f0-9]{64}', binary.get('sha256', '')), 'Invalid packaged root ELF record')
+    packaged = next(r for r in records if r['abi'] == 'x86')
+    require(f'{packaged["sha256"]}  {packaged["apk"]}' == apk, 'Root smoke uses a different packaged APK')
+    expected = dict(zip(ROOT_EXECUTABLES, ('1.14.12', '1.19.36', '26.12.22', '2.18.0', '1')))
+    seen = set()
+    for line in lines[3:]:
+        match = re.fullmatch(r'ROOT_NATIVE_LOADED abi=x86 executable=(\S+) sha256=([a-f0-9]{64}) version=(\S+)', line)
+        require(match is not None, 'Malformed root executable smoke evidence')
+        name, digest, version = match.groups()
+        require(name in expected and name not in seen and version == expected[name],
+                'Unexpected, duplicated or wrong root executable version')
+        require(digest == packaged['executables'][name]['sha256'], 'Loaded root ELF differs from packaged ELF')
+        seen.add(name)
+    require(seen == set(expected), 'Missing root executable smoke evidence')
+    return len(seen)
+
+
+def verify(root, commit, apk_type=None, root_tproxy=False, root_runtimes=False):
     require(bool(re.fullmatch(r'[0-9a-f]{40}', commit)), 'Full commit SHA required')
     verify_tree(root, commit)
     result = {'commit': commit, 'unit': verify_tests(root / f'unit-evidence-{commit}',
@@ -249,10 +332,16 @@ def verify(root, commit, apk_type=None, root_tproxy=False):
     root_directory = root / f'root-tproxy-evidence-{commit}'
     if root_tproxy or root_directory.exists():
         result['root_parser_pass'] = verify_root_tproxy(root_directory, commit)
+    runtime_directory = root / f'root-runtime-evidence-{commit}'
+    if root_runtimes or runtime_directory.exists():
+        result['root_runtime_parser_pass'] = verify_root_runtimes(runtime_directory, commit)
     # Branch pushes without packaging still produce the four original artifacts.
     x86 = root / f'x86-evidence-{commit}'
     if apk_type or x86.exists():
         result['x86_apk'] = verify_x86(x86 / 'x86-smoke.txt', commit, apk_type)
+        smoke = x86 / 'root-native-smoke.txt'
+        if root_runtimes or smoke.exists():
+            result['root_executables_loaded'] = verify_root_native(smoke, commit, result['x86_apk'])
     for api in (26, 34):
         directory = root / f'instrumented-evidence-{commit}-api{api}'
         totals = verify_tests(directory, 'instrumented', commit,
@@ -318,6 +407,8 @@ def signed_docs(result, destination, source=Path('docs')):
         f'- 提交 `{sha}`，Actions 运行 `{run}`。',
         f'- 单元测试通过 {result["unit"]["passed"]} 项，原生配置解析通过 {result["parser_pass"]} 项。',
     ]
+    if 'root_runtime_parser_pass' in result:
+        lines.append(f'- root 全模式通过 {result["root_runtime_parser_pass"]} 个内核与运行模式组合的原生配置解析；设备数据面另行验收。')
     for api in (26, 34):
         record = result[f'api{api}']
         lines.append(f'- API {api} 通过 {record["totals"]["passed"]} 项，'
@@ -341,11 +432,12 @@ def main():
     parser.add_argument('directory', type=Path)
     parser.add_argument('--signed-docs', type=Path)
     parser.add_argument('--root-tproxy', action='store_true', help='Require same-HEAD root configuration parser evidence')
+    parser.add_argument('--root-runtimes', action='store_true', help='Require all 17 supported root runtime parser combinations')
     parser.add_argument('--apk-type', choices=('debug', 'release'), help='Require x86 runtime evidence for this build')
     args = parser.parse_args()
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     try:
-        result = verify(args.directory, commit, args.apk_type, args.root_tproxy)
+        result = verify(args.directory, commit, args.apk_type, args.root_tproxy, args.root_runtimes)
         if args.signed_docs:
             signed_docs(result, args.signed_docs)
         print(json.dumps(result, indent=2))

@@ -15,7 +15,8 @@ class ConfigExportRegenerationTest(unittest.TestCase):
         source = Path(__file__).with_name('test-config-export-regeneration.sh')
         self.script = self.root / 'scripts' / source.name
         shutil.copyfile(source, self.script)
-        self.dirs = ('core-config/build/native-parser-configs', 'core-config/build/kernel-config-samples')
+        self.dirs = ('core-config/build/native-parser-configs', 'core-config/build/kernel-config-samples',
+                     'core-config/build/root-tproxy-configs', 'core-config/build/root-runtime-configs')
         for name in self.dirs:
             folder = self.root / name
             folder.mkdir(parents=True)

@@ -240,7 +240,9 @@ static int exchange(struct netlink *nl, struct request *r, message_callback call
         ssize_t got; do { got = recvmsg(nl->fd, &msg, 0); } while (got < 0 && errno == EINTR);
         if (got <= 0 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || sender.nl_pid != 0) return -1;
         int remaining = (int)got;
-        for (struct nlmsghdr *n = (struct nlmsghdr *)buffer; NLMSG_OK(n, remaining); n = NLMSG_NEXT(n, remaining)) {
+        for (struct nlmsghdr *n = (struct nlmsghdr *)buffer;
+             remaining >= (int)sizeof(*n) && n->nlmsg_len >= sizeof(*n) &&
+             n->nlmsg_len <= (unsigned)remaining; n = NLMSG_NEXT(n, remaining)) {
             if (n->nlmsg_seq != nl->sequence) continue;
             if (n->nlmsg_flags & NLM_F_DUMP_INTR) return -1;
             if (n->nlmsg_type == NLMSG_ERROR) {

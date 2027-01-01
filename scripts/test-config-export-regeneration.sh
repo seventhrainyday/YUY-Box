@@ -8,7 +8,7 @@ if [[ "${YUYBOX_DUMP_KERNEL_CONFIGS:-}" != 1 || "${YUYBOX_UPDATE_GOLDEN:-0}" != 
 fi
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
-sample_dirs=(core-config/build/native-parser-configs core-config/build/kernel-config-samples)
+sample_dirs=(core-config/build/native-parser-configs core-config/build/kernel-config-samples core-config/build/root-tproxy-configs core-config/build/root-runtime-configs)
 manifest() {
   local directory
   for directory in "${sample_dirs[@]}"; do
@@ -18,7 +18,7 @@ manifest() {
 }
 manifest > "$scratch/before"
 test -s "$scratch/before"
-rm -rf core-config/build/native-parser-configs core-config/build/kernel-config-samples core-config/build/native-parser-work
+rm -rf "${sample_dirs[@]}" core-config/build/native-parser-work
 ./gradlew --no-daemon --console=plain --build-cache :core-config:test | tee "$scratch/gradle.log"
 if ! grep -Fxq '> Task :core-config:test' "$scratch/gradle.log"; then
   echo 'ERROR: configuration export did not execute the test task' >&2

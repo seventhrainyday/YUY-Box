@@ -124,7 +124,10 @@ jobs:
           cache: false
       - name: Test BPF instruction and ownership handling
         if: matrix.name == 'bpf'
-        run: python3 scripts/root-ebpf/test_root_bpf.py
+        run: |
+          python3 scripts/root-ebpf/test_root_bpf.py
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror scripts/root-ebpf/root_bpf.c -o "$RUNNER_TEMP/root-bpf"
+          sudo python3 scripts/root-ebpf/test_network.py "$RUNNER_TEMP/root-bpf"
       - name: Build pinned privileged Android executable for all four ABIs
         if: steps.root-core.outputs.cache-hit != 'true'
         run: |
@@ -467,6 +470,20 @@ jobs:
             core-config/build/root-tproxy-configs/
           if-no-files-found: error
 
+      - name: Parse all 17 supported root runtime combinations
+        run: |
+          SINGBOX_BIN="$RUNNER_TEMP/config-parsers/sing-box" MIHOMO_BIN="$RUNNER_TEMP/config-parsers/mihomo" XRAY_BIN="$RUNNER_TEMP/config-parsers/xray" \
+            bash scripts/verify-root-configs.sh
+
+      - name: Upload all root runtime configuration evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: root-runtime-evidence-${{ github.sha }}
+          path: |
+            root-runtime-parser-results.txt
+            core-config/build/root-runtime-configs/
+          if-no-files-found: error
+
       - name: Upload native parser evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -599,7 +616,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: x86-evidence-${{ github.sha }}
-          path: x86-smoke.txt
+          path: |
+            x86-smoke.txt
+            root-native-smoke.txt
+            app/build/outputs/root-executables.json
           if-no-files-found: error
           overwrite: true
 
@@ -643,7 +663,7 @@ jobs:
           args=()
           if [[ -n "$APK_TYPE" ]]; then args+=(--apk-type "$APK_TYPE"); fi
           if [[ "$APK_TYPE" == release ]]; then args+=(--signed-docs signed-docs); fi
-          python3 scripts/verify-ci-evidence.py ci-evidence --root-tproxy "${args[@]}"
+          python3 scripts/verify-ci-evidence.py ci-evidence --root-tproxy --root-runtimes "${args[@]}"
 
       - name: Upload audit and validation copies for this signed build
         if: needs.build.outputs.build_type == 'release'
