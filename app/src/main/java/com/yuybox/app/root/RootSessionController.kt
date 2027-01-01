@@ -12,6 +12,8 @@ import java.util.concurrent.atomic.AtomicLong
 internal class RootSessionController(private val effects: Effects, private val publish: (RootStatus) -> Unit) {
     interface Effects {
         fun residual(): Boolean
+        /** Probe-only off-hook chains need cleanup but do not own or block network traffic. */
+        fun ownsNetwork(): Boolean = residual()
         suspend fun probe()
         suspend fun prepareProbe() {}
         suspend fun authorizeCleanup() = probe()
@@ -39,7 +41,7 @@ internal class RootSessionController(private val effects: Effects, private val p
     }
     suspend fun start(token: Long) = mutex.withLock {
         if (sequence.get() != token) return@withLock
-        var claimed = effects.residual()
+        var claimed = effects.ownsNetwork()
         try {
             publish(RootStatus(RootPhase.PROBING, generation = token))
             // Validate a new request before disturbing an already running configuration.
@@ -56,7 +58,7 @@ internal class RootSessionController(private val effects: Effects, private val p
             effects.release(); current(token)
             publish(RootStatus(RootPhase.RUNNING, mode = mode, generation = token, engine = effects.engineName(), startedAt = System.currentTimeMillis()))
         } catch (failure: Exception) {
-            claimed = claimed || effects.residual()
+            claimed = claimed || effects.ownsNetwork()
             if (claimed) retainBlock()
             withContext(NonCancellable) { runCatching { effects.discardPrepared() } }
             if (sequence.get() == token) publish(RootStatus(
@@ -77,13 +79,18 @@ internal class RootSessionController(private val effects: Effects, private val p
             effects.stop(); current(token)
             publish(RootStatus(RootPhase.STOPPED, generation = token))
         } catch (_: Exception) {
-            retainBlock()
-            if (sequence.get() == token) publish(RootStatus(RootPhase.FAILED_BLOCKED, RootError.ROOT_CLEANUP_FAILED, mode = mode, generation = token, engine = engine))
+            val claimed = effects.ownsNetwork()
+            if (claimed) retainBlock()
+            if (sequence.get() == token) publish(RootStatus(
+                if (claimed) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED,
+                if (claimed) RootError.ROOT_CLEANUP_FAILED else RootError.ROOT_PROBE_CLEANUP_FAILED,
+                mode = mode, generation = token, engine = engine,
+            ))
         }
     }
     suspend fun fault(token: Long, error: RootError) = mutex.withLock {
         if (sequence.get() != token) return@withLock
-        val claimed = effects.residual()
+        val claimed = effects.ownsNetwork()
         if (claimed) retainBlock()
         publish(RootStatus(if (claimed) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED, error, mode = mode, generation = token, engine = engine))
     }
@@ -93,10 +100,16 @@ internal class RootSessionController(private val effects: Effects, private val p
             effects.prepareProbe(); current(token)
             effects.probe()
             current(token)
-            if (effects.residual()) effects.block()
-            publish(RootStatus(if (effects.residual()) RootPhase.FAILED_BLOCKED else RootPhase.STOPPED, generation = token, probePassed = true))
+            val claimed = effects.ownsNetwork()
+            if (claimed) effects.block()
+            val probeResidual = !claimed && effects.residual()
+            publish(RootStatus(
+                if (claimed) RootPhase.FAILED_BLOCKED else if (probeResidual) RootPhase.FAILED_UNOWNED else RootPhase.STOPPED,
+                if (probeResidual) RootError.ROOT_PROBE_CLEANUP_FAILED else null,
+                generation = token, probePassed = !probeResidual,
+            ))
         } catch (failure: Exception) {
-            val claimed = effects.residual()
+            val claimed = effects.ownsNetwork()
             if (claimed) retainBlock()
             if (sequence.get() == token) publish(RootStatus(
                 if (claimed) RootPhase.FAILED_BLOCKED else RootPhase.FAILED_UNOWNED,

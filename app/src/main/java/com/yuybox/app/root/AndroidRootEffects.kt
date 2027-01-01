@@ -37,7 +37,8 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     private var assetsClaimed = false
     private var networkIdentity: String? = null
     private var eventOffset = 0
-    override fun residual() = RootRuntime.hasResidual(app) || File(directory, "probe.owned").exists()
+    override fun residual() = RootRuntime.hasResidual(app)
+    override fun ownsNetwork() = RootRuntime.hasNetworkOwnership(app)
 
     private fun write(name: String, value: String) {
         try {

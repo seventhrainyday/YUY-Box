@@ -1,23 +1,29 @@
 package com.yuybox.app.root
 
+import android.content.ContextWrapper
 import com.yuybox.core.config.root.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class RootSessionControllerTest {
     private class Effects : RootSessionController.Effects {
         val calls = mutableListOf<String>()
         var owned = false
+        var probeResidual = false
         var failure: String? = null
+        var failureCode = RootError.ROOT_RULE_INSTALL_FAILED
         var claimFailureAfterWrite = false
         var cleanupWithoutCapabilityProbe = false
         var discarded = 0
         var pause: CompletableDeferred<Unit>? = null
-        private fun effect(name: String) { calls += name; if (failure == name) throw RootFailure(RootError.ROOT_RULE_INSTALL_FAILED) }
-        override fun residual() = owned
+        private fun effect(name: String) { calls += name; if (failure == name) throw RootFailure(failureCode) }
+        override fun residual() = owned || probeResidual
+        override fun ownsNetwork() = owned
         override suspend fun probe() = effect("probe")
         override suspend fun authorizeCleanup() { if (cleanupWithoutCapabilityProbe) effect("authorize"); else probe() }
         override suspend fun prepare(): String { effect("prepare"); return "RULE" }
@@ -30,7 +36,7 @@ class RootSessionControllerTest {
         override suspend fun confirm() = effect("confirm")
         override suspend fun release() = effect("release")
         override suspend fun block() = effect("block")
-        override suspend fun stop() { effect("stop"); owned = false }
+        override suspend fun stop() { effect("stop"); owned = false; probeResidual = false }
     }
     @Test fun noSuccessUntilListenAndRulesConfirmed() = runTest {
         val effects = Effects(); val states = mutableListOf<RootStatus>()
@@ -161,5 +167,115 @@ class RootSessionControllerTest {
         assertEquals("block", effects.calls.last())
         assertEquals(RootError.ROOT_CLEANUP_FAILED, states.last().error)
         assertEquals(RootPhase.FAILED_BLOCKED, states.last().phase)
+    }
+    @Test fun probeTemporaryChainsKeepTheOriginalFailureWithoutClaimingNetworkOrBlocking() = runTest {
+        for (starting in listOf(false, true)) {
+            val effects = Effects().apply {
+                probeResidual = true
+                failure = "probe"
+                failureCode = RootError.ROOT_PROBE_OWNER_FAILED
+            }
+            val states = mutableListOf<RootStatus>()
+            val c = RootSessionController(effects, states::add)
+            if (starting) c.start(c.accept()) else c.probeOnly(c.accept())
+            assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
+            assertEquals(RootError.ROOT_PROBE_OWNER_FAILED, states.last().error)
+            assertFalse(states.last().blocksVpn)
+            assertTrue(effects.residual())
+            assertFalse("block" in effects.calls)
+            assertFalse("claim" in effects.calls)
+        }
+    }
+    @Test fun probeCleanupFailureRemainsUnownedAndCanStillBeStoppedAndRetried() = runTest {
+        val effects = Effects().apply {
+            probeResidual = true
+            failure = "stop"
+            cleanupWithoutCapabilityProbe = true
+        }
+        val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add)
+        c.stop(c.accept())
+        assertEquals(listOf("authorize", "stop"), effects.calls)
+        assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
+        assertEquals(RootError.ROOT_PROBE_CLEANUP_FAILED, states.last().error)
+        assertTrue(effects.residual())
+        assertFalse(states.last().blocksVpn)
+        effects.failure = null
+        c.stop(c.accept())
+        assertEquals(RootPhase.STOPPED, states.last().phase)
+        assertFalse(effects.residual())
+        assertFalse("block" in effects.calls)
+    }
+    @Test fun probeSuccessCannotHideItsUncleanedTemporaryChains() = runTest {
+        val effects = Effects().apply { probeResidual = true }
+        val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add)
+        c.probeOnly(c.accept())
+        assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
+        assertEquals(RootError.ROOT_PROBE_CLEANUP_FAILED, states.last().error)
+        assertFalse(states.last().probePassed)
+        assertEquals(listOf("probe"), effects.calls)
+    }
+    @Test fun unrelatedFaultWithOnlyProbeResidueDoesNotCreateNetworkOwnership() = runTest {
+        val effects = Effects().apply { probeResidual = true }
+        val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add)
+        c.fault(c.accept(), RootError.ROOT_NOTIFICATION_DENIED)
+        assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
+        assertEquals(RootError.ROOT_NOTIFICATION_DENIED, states.last().error)
+        assertTrue(effects.calls.isEmpty())
+        assertTrue(effects.residual())
+    }
+    @Test fun runtimeRestoresAndDestroysProbeResidueWithoutOverwritingItsFirstFailure() {
+        withRuntimeDirectory { context, directory ->
+            File(directory, "probe.owned").writeText("probe-v2\n")
+            assertTrue(RootRuntime.hasResidual(context))
+            assertFalse(RootRuntime.hasNetworkOwnership(context))
+            assertTrue(RootRuntime.blocksVpn(context))
+            RootRuntime.restore(context)
+            assertEquals(RootPhase.FAILED_UNOWNED, RootRuntime.status.value.phase)
+            assertEquals(RootError.ROOT_PROBE_CLEANUP_FAILED, RootRuntime.status.value.error)
+            RootRuntime.status.value = RootStatus(RootPhase.FAILED_UNOWNED, RootError.ROOT_PROBE_CONNMARK_FAILED)
+            RootRuntime.restore(context)
+            RootRuntime.serviceDestroyed(context)
+            assertEquals(RootPhase.FAILED_UNOWNED, RootRuntime.status.value.phase)
+            assertEquals(RootError.ROOT_PROBE_CONNMARK_FAILED, RootRuntime.status.value.error)
+            assertFalse(RootRuntime.status.value.blocksVpn)
+            assertTrue(RootRuntime.blocksVpn(context))
+            assertTrue(File(directory, "probe.owned").exists())
+        }
+    }
+    @Test fun everyRealSessionMarkerStillRestoresBlockingResponsibility() {
+        withRuntimeDirectory { context, directory ->
+            File(directory, "probe.owned").writeText("probe-v2\n")
+            for (name in listOf("claimed", "owned", "bpf.state", "core.pid", "bridge.pid", "supervisor.pid")) {
+                val marker = File(directory, name).apply { writeText("owned") }
+                RootRuntime.status.value = RootStatus()
+                RootRuntime.restore(context)
+                assertTrue(name, RootRuntime.hasNetworkOwnership(context))
+                assertEquals(name, RootPhase.FAILED_BLOCKED, RootRuntime.status.value.phase)
+                RootRuntime.status.value = RootStatus(RootPhase.RUNNING)
+                File(directory, "heartbeat").writeText("1")
+                RootRuntime.serviceDestroyed(context)
+                assertEquals(name, RootPhase.FAILED_BLOCKED, RootRuntime.status.value.phase)
+                assertEquals(name, RootError.ROOT_PROCESS_DIED, RootRuntime.status.value.error)
+                assertFalse(File(directory, "heartbeat").exists())
+                assertTrue(marker.exists())
+                marker.delete()
+            }
+        }
+    }
+    private fun withRuntimeDirectory(block: (ContextWrapper, File) -> Unit) {
+        val files = Files.createTempDirectory("yuy-root-runtime-").toFile()
+        val context = object : ContextWrapper(null) { override fun getFilesDir(): File = files }
+        val previous = RootRuntime.status.value
+        try {
+            val directory = RootRuntime.directory(context).apply { mkdirs() }
+            RootRuntime.status.value = RootStatus()
+            block(context, directory)
+        } finally {
+            RootRuntime.status.value = previous
+            files.deleteRecursively()
+        }
     }
 }
