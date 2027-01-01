@@ -39,6 +39,9 @@ def inside():
     command('ip', 'link', 'set', 'lo', 'up')
     command('ip', 'link', 'add', 'fixture0', 'type', 'dummy')
     command('ip', 'addr', 'add', '192.0.2.1/24', 'dev', 'fixture0')
+    # Keep a usable source when the tested address is removed. Otherwise route
+    # selection fails before OUTPUT and cannot exercise the stale bypass rule.
+    command('ip', 'addr', 'add', '198.51.100.1/32', 'dev', 'fixture0')
     command('ip', '-6', 'addr', 'add', '2001:db8::1/64', 'dev', 'fixture0', 'nodad')
     command('ip', 'link', 'set', 'fixture0', 'up')
     command('ip', 'route', 'add', 'default', 'dev', 'fixture0')
@@ -114,6 +117,8 @@ signal.pause()
                 send(family, address)
                 assert drops(firewall) > before, 'a managed remote/neighbor destination bypassed the active filter'
             command('ip', 'addr', 'del', '192.0.2.1/24', 'dev', 'fixture0')
+            route = command('ip', '-4', 'route', 'get', '192.0.2.1', 'uid', '10123').stdout
+            assert 'dev fixture0' in route and 'src 198.51.100.1' in route, 'fixture lost its usable remote route'
             before = drops('iptables')
             send(socket.AF_INET, '192.0.2.1')
             assert drops('iptables') > before, 'a removed interface address became a direct bypass'
