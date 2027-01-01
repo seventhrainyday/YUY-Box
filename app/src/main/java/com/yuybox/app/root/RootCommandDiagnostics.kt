@@ -15,6 +15,14 @@ internal object RootCommandDiagnostics {
     private const val MAX_LINES = 48
     private const val MAX_LINE = 1024
 
+    // Accept only the fixed stdout protocol, never arbitrary stderr or interface addresses.
+    private val localBypassNotice = Regex("ROOT_LOCAL_BYPASS_FALLBACK family=(iptables|ip6tables) table=(filter|mangle|nat) strategy=interface_addresses")
+
+    fun notices(result: RootResult): List<String> = result.output.lineSequence()
+        .filter { localBypassNotice.matches(it) }.distinct().take(4)
+        .map { "[ROOT] $it：addrtype 不可用，已使用回环、逐个本机接口地址与本地保留目的地址绕过；普通局域网网段继续受管" }
+        .toList()
+
     class Report(val error: RootError, val lines: List<String>)
 
     fun report(

@@ -42,6 +42,10 @@ if tool=='root-bpf':
   done(output='ROOT_BPF_DETACHED\n')
  done(2)
 if tool=='ip':
+ if a==['-o','-4','addr','show']:
+  done(output=s.get('addresses4','1: lo    inet 127.0.0.1/8 scope host lo\n2: wlan0    inet 192.0.2.2/24 brd 192.0.2.255 scope global wlan0\n'))
+ if a==['-o','-6','addr','show']:
+  done(output=s.get('addresses6','1: lo    inet6 ::1/128 scope host\n2: wlan0    inet6 fe80::2/64 scope link\n2: wlan0    inet6 2001:db8::2/64 scope global\n'))
  if a[:4]==['-4','rule','show'] or a[:3]==['-4','rule','show']: done(output='\n'.join(s['rules'])+'\n' if s['rules'] else '')
  if a[:3]==['-4','route','show']:
   if a[3:]==['table','20200'] and not s['route']: done(2)
@@ -360,11 +364,9 @@ class RootFirewallTest(unittest.TestCase):
             ('iptables -w 5 -t mangle -N YB_R_PROBE','iptables_mangle_create','CHAIN'),
             ('iptables -w 5 -t mangle -A YB_R_PROBE -m owner','iptables_owner','OWNER'),
             ('iptables -w 5 -t mangle -A YB_R_PROBE -m connmark','iptables_connmark','CONNMARK'),
-            ('iptables -w 5 -t mangle -A YB_R_PROBE -m addrtype','iptables_addrtype','ADDRTYPE'),
             ('iptables -w 5 -t mangle -A YB_R_PROBE -p tcp -j TPROXY','tproxy_tcp','TPROXY_TCP'),
             ('iptables -w 5 -t mangle -A YB_R_PROBE -p udp -j TPROXY','tproxy_udp','TPROXY_UDP'),
             ('ip6tables -w 5 -t filter -A YB_R_PROBE -m owner','ip6tables_owner','OWNER'),
-            ('ip6tables -w 5 -t filter -A YB_R_PROBE -m addrtype','ip6tables_addrtype','ADDRTYPE'),
             ('ip6tables -w 5 -t filter -A YB_R_PROBE -j DROP','ip6tables_filter_drop','FILTER'),
             ('iptables -w 5 -t mangle -A YB_R_PROBE -j MARK','ipv4_mark','MARK'),
             ('iptables -w 5 -t nat -N YB_R_PROBE','nat_create','CHAIN'),
@@ -491,6 +493,158 @@ class RootFirewallTest(unittest.TestCase):
         result=self.run_control('probe',overrides={'YUY_ROOT_FAILURES':json.dumps(failures)})
         self.assertEqual(0,result.returncode,result.stdout+result.stderr)
         self.assertFalse(any('-j' in c and c[c.index('-j')+1] in ('MARK','TPROXY') for c in self.snapshot()['calls']))
+
+    def missing_addrtype(self, extra=None):
+        failures={'-m addrtype':[2,'Extension addrtype revision 0 not supported, missing kernel module\n']}
+        if extra: failures.update(extra)
+        return {'YUY_ROOT_FAILURES':json.dumps(failures)}
+
+    def test_addrtype_supported_keeps_native_local_match_without_enumeration(self):
+        for action in ('probe','install'):
+            result=self.run_control(action)
+            self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+            self.assertNotIn('ROOT_LOCAL_BYPASS_FALLBACK',result.stdout)
+        self.assertFalse(any(call[:2]==['ip','-o'] for call in self.snapshot()['calls']))
+        for table in ('filter','mangle','nat'):
+            chain={'filter':'YB_R_SCOPE','mangle':'YB_R_OUT','nat':'YB_R_NAT_OUT'}[table]
+            self.assertIn(['-m','addrtype','--dst-type','LOCAL','-j','RETURN'],self.snapshot()['chains']['iptables:'+table][chain])
+
+    def test_missing_addrtype_probe_and_install_share_exact_host_bypass_rules(self):
+        def bypasses(calls):
+            found={}
+            for call in calls:
+                if call[0] not in ('iptables','ip6tables') or '-A' not in call or '-d' not in call or call[-2:]!=['-j','RETURN']: continue
+                found.setdefault(call[0]+':'+call[call.index('-t')+1],set()).add(
+                    (call[call.index('-d')+1],call[call.index('-o')+1] if '-o' in call else None))
+            return found
+        env=self.missing_addrtype()
+        result=self.run_control('probe',overrides=env)
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertIn('ROOT_PROBE_OK',result.stdout)
+        self.assertIn('ROOT_LOCAL_BYPASS_FALLBACK family=iptables table=nat strategy=interface_addresses',result.stdout)
+        self.assertNotIn('ROOT_PROBE_FAILURE',result.stdout)
+        self.assertNotIn('192.0.2.2',result.stdout+result.stderr)
+        calls=self.snapshot()['calls']; probed=bypasses(calls)
+        self.assertFalse((self.work/'owned').exists())
+        self.assertFalse(list(self.work.glob('local-addresses.*')))
+        result=self.run_control('install',overrides=env)
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        installed=bypasses(self.snapshot()['calls'][len(calls):])
+        self.assertEqual(probed,installed)
+        self.assertEqual({'iptables:filter','iptables:mangle','iptables:nat','ip6tables:filter'},set(installed))
+        expected4={('0.0.0.0/32',None),('127.0.0.0/8',None),('224.0.0.0/4',None),('255.255.255.255/32',None),
+                   ('127.0.0.1/32','lo'),('192.0.2.2/32','lo')}
+        self.assertEqual(expected4,installed['iptables:mangle'])
+        self.assertIn(('2001:db8::2/128','lo'),installed['ip6tables:filter'])
+        self.assertIn(('fe80::2/128','lo'),installed['ip6tables:filter'])
+        self.assert_protected(self.snapshot())
+        self.assertEqual(0,self.run_control('stop',overrides=env).returncode)
+        self.assertFalse(list(self.work.glob('local-addresses.*')))
+
+    def test_all_six_capture_modes_probe_install_and_stop_without_addrtype(self):
+        production=(self.work/'control.sh').read_text()
+        (self.work/'control.sh').write_text(production.replace('/dev/net/tun','/dev/null'))
+        for mode in ('ROOT_TPROXY','ROOT_REDIRECT','ROOT_TUN','ROOT_TUN2SOCKS','ROOT_EBPF','ROOT_BPF2SOCKS'):
+            with self.subTest(mode=mode):
+                self.selection(mode)
+                for action in ('probe','install','stop'):
+                    result=self.run_control(action,overrides=self.missing_addrtype())
+                    self.assertEqual(0,result.returncode,mode+' '+action+' '+result.stdout+result.stderr)
+                    if action=='install':
+                        self.assert_protected(self.snapshot())
+                        if mode not in ('ROOT_TPROXY','ROOT_REDIRECT'):
+                            for table,chain in (('filter','YB_R_SCOPE'),('mangle','YB_R_OUT'),('nat','YB_R_NAT_OUT')):
+                                self.assertIn(['-d','172.19.0.1/32','-o','lo','-j','RETURN'],self.snapshot()['chains']['iptables:'+table][chain])
+
+    def test_local_bypass_inventory_query_and_parse_failures_remain_explicit(self):
+        for query in ('ip -o -4 addr show','ip -o -6 addr show'):
+            result=self.run_control('probe',overrides=self.missing_addrtype({query:[73,'address dump denied\n']}))
+            self.assertNotEqual(0,result.returncode)
+            self.assertIn('code=ROOT_PROBE_LOCAL_BYPASS_FAILED exit=73',result.stdout)
+            self.assertIn('ROOT_PROBE_COMMAND '+query,result.stdout)
+            self.assertNotIn('ROOT_PROBE_OK',result.stdout)
+        baseline=self.state.read_text()
+        for key,value in (('addresses4',''),('addresses4','2: wlan0 inet 999.1.2.3/24 scope global\n'),
+                          ('addresses4','2: wlan0 inet 192.0.2.2/24 scope global\n'),
+                          ('addresses6','2: wlan0 inet6 injected::oops/64 scope link\n')):
+            with self.subTest(key=key,value=value):
+                state=json.loads(baseline); state[key]=value; self.state.write_text(json.dumps(state))
+                result=self.run_control('probe',overrides=self.missing_addrtype())
+                self.assertNotEqual(0,result.returncode)
+                self.assertIn('local_addresses_parse code=ROOT_PROBE_LOCAL_BYPASS_FAILED',result.stdout)
+                self.assertNotIn('ROOT_PROBE_OK',result.stdout)
+                self.assertFalse((self.work/'probe.owned').exists())
+        self.state.write_text(baseline)
+
+    def test_failed_local_bypass_rule_does_not_convert_to_success_or_remove_existing_gate(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        env=self.missing_addrtype({'-d 192.0.2.2/32 -o lo':[74,'host bypass denied\n']})
+        result=self.run_control('probe',overrides=env)
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('local_bypass code=ROOT_PROBE_LOCAL_BYPASS_FAILED exit=74',result.stdout)
+        result=self.run_control('install',overrides=env)
+        self.assertNotEqual(0,result.returncode)
+        self.assertNotIn('ROOT_RULES_INSTALLED',result.stdout)
+        self.assertTrue((self.work/'owned').exists())
+        self.assert_protected(self.snapshot())
+
+    def test_empty_ipv6_address_inventory_does_not_require_enabled_ipv6(self):
+        state=self.snapshot(); state['addresses6']=''; self.state.write_text(json.dumps(state))
+        for action in ('probe','install','stop'):
+            result=self.run_control(action,overrides=self.missing_addrtype())
+            self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+
+    def test_missing_local_address_baseline_cannot_confirm_readiness(self):
+        for env in (None,self.missing_addrtype()):
+            self.assertEqual(0,self.run_control('install',overrides=env).returncode)
+            for version in (4,6):
+                baseline=self.work/f'local-addresses.{version}'
+                saved=baseline.read_text(); baseline.unlink()
+                result=self.run_control('launch',overrides=env)
+                self.assertNotEqual(0,result.returncode)
+                self.assertIn('ROOT_RULE_INSTALL_FAILED',result.stdout)
+                self.assertNotIn('ROOT_LAUNCH_REQUESTED',result.stdout)
+                self.assertTrue((self.work/'owned').exists())
+                self.assert_protected(self.snapshot())
+                baseline.write_text(saved)
+            self.assertEqual(0,self.run_control('stop',overrides=env).returncode)
+
+    def test_local_address_change_rejects_release_without_removing_block(self):
+        self.selection('ROOT_REDIRECT')
+        self.assertEqual(0,self.run_control('install',overrides=self.missing_addrtype()).returncode)
+        state=self.snapshot()
+        state['addresses4']='1: lo inet 127.0.0.1/8 scope host lo\n2: wlan0 inet 192.0.2.3/24 scope global wlan0\n'
+        self.state.write_text(json.dumps(state))
+        self.dns_listeners()
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1',0)); listener.listen()
+            plan=self.work/'plan.sh'; plan.write_text(plan.read_text()+f"PORTS='{listener.getsockname()[1]}'\n")
+            start=Path('/proc/self/stat').read_text().rsplit(') ',1)[1].split()[19]
+            (self.work/'core.pid').write_text(f'{os.getpid()} {start}\n')
+            result=self.run_control('release')
+            self.assertNotEqual(0,result.returncode)
+            self.assertNotIn('ROOT_RUNNING',result.stdout)
+            for family in ('iptables','ip6tables'):
+                self.assertIn(['-j','YB_R_HOLD'],self.snapshot()['chains'][family+':filter']['YB_R_SCOPE'])
+            (self.work/'core.pid').unlink()
+        result=self.run_control('block',overrides=self.missing_addrtype())
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assert_protected(self.snapshot())
+
+    def test_local_address_snapshot_ignores_own_tun_and_rechecks_fresh_at_install(self):
+        result=self.run_control('probe',overrides=self.missing_addrtype())
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        state=self.snapshot()
+        state['addresses4']='1: lo inet 127.0.0.1/8 scope host lo\n2: wlan0 inet 192.0.2.3/24 scope global wlan0\n9: yuyrtun inet 172.19.0.1/30 scope global yuyrtun\n'
+        self.state.write_text(json.dumps(state))
+        self.selection('ROOT_TUN')
+        result=self.run_control('install',overrides=self.missing_addrtype())
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        saved=(self.work/'local-addresses.4').read_text()
+        self.assertIn('192.0.2.3/32',saved)
+        self.assertNotIn('192.0.2.2',saved)
+        self.assertNotIn('172.19.0.1',saved)
+        self.assertNotIn('/24',saved)
 
     def test_new_probe_cleanup_journal_retries_without_unused_ipv6_mangle(self):
         result=self.run_control('probe','iptables -w 5 -t mangle -F YB_R_PROBE')

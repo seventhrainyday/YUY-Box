@@ -3,6 +3,7 @@
 # Android must redact its command/stderr records before storing or displaying them.
 # Never print configuration or node data.
 set -eu
+umask 077
 WORK=$1
 ACTION=$2
 . "$WORK/plan.sh"
@@ -36,6 +37,8 @@ CHANNEL_COUNT=0
 for channel_uid in $CHANNEL_UIDS; do CHANNEL_COUNT=$((CHANNEL_COUNT + 1)); done
 [ "$CHANNEL_COUNT" -le 128 ] || fail ROOT_TOO_MANY_UIDS
 GATE_SEQUENCE=0
+LOCAL4_READY=0 LOCAL6_READY=0 LOCAL4_FALLBACK=0 LOCAL6_FALLBACK=0
+LOCAL4_ADDRESSES='' LOCAL6_ADDRESSES=''
 ipt() { "$FAMILY" -w 5 "$@"; }
 exists() { ipt -t "$1" -nL "$2" >/dev/null 2>&1; }
 newchain() { exists "$1" "$2" || ipt -t "$1" -N "$2"; }
@@ -111,13 +114,115 @@ killone() {
     if [ -f "$WORK/$1.pid" ]; then processgone || return 1; fi
     rm -f "$WORK/$1.pid"
 }
+# Enumerate addresses, never their connected subnets. Reject an unparseable dump instead of
+# substituting an empty bypass. Exclude our late-created TUN from the changing network snapshot.
+parselocals() {
+    awk -v version="$local_version" -v tun="$TUN_NAME" '
+        function ipv4(value, parts, n, i) {
+            n = split(value, parts, "."); if (n != 4) return 0
+            for (i = 1; i <= n; i++) if (parts[i] !~ /^[0-9]+$/ || parts[i] + 0 > 255) return 0
+            return 1
+        }
+        NF {
+            if ($1 !~ /^[0-9]+:$/ || $3 != (version == 4 ? "inet" : "inet6")) { bad = 1; next }
+            n = split($4, address, "/")
+            if (n != 2 || address[2] !~ /^[0-9]+$/ || address[2] + 0 > (version == 4 ? 32 : 128)) { bad = 1; next }
+            if (version == 4) {
+                if (!ipv4(address[1])) { bad = 1; next }
+                if (address[1] ~ /^127\./) loopback = 1
+            } else if (address[1] !~ /^[0-9a-fA-F:]+$/ || address[1] !~ /:/) { bad = 1; next }
+            name = $2; sub(/@.*/, "", name)
+            if (name != tun) print tolower(address[1]) (version == 4 ? "/32" : "/128")
+        }
+        END { if (bad || (version == 4 && !loopback)) exit 1 }'
+}
+readlocals() {
+    local_version=$1
+    if [ "$ACTION" = probe ]; then
+        probe_run "${FAMILY}_local_addresses" ROOT_PROBE_LOCAL_BYPASS_FAILED ip -o "-$local_version" addr show || return 1
+        local_dump=$(cat "$PROBE_TMP/out") || return 1
+    else
+        local_dump=$(ip -o "-$local_version" addr show) || return 1
+    fi
+    if local_parsed=$(printf '%s\n' "$local_dump" | parselocals); then :; else
+        if [ "$ACTION" = probe ]; then
+            probe_report "${FAMILY}_local_addresses_parse" ROOT_PROBE_LOCAL_BYPASS_FAILED 1 'Invalid local interface address inventory' ip -o "-$local_version" addr show
+        fi
+        return 1
+    fi
+    if LOCAL_ADDRESSES=$(printf '%s\n' "$local_parsed" | LC_ALL=C sort -u); then :; else
+        if [ "$ACTION" = probe ]; then
+            probe_report "${FAMILY}_local_addresses_sort" ROOT_PROBE_LOCAL_BYPASS_FAILED 1 'Cannot normalize local interface address inventory' sort -u
+        fi
+        return 1
+    fi
+}
+localrule() {
+    if [ "$ACTION" = probe ]; then
+        probe_run "${FAMILY}_local_bypass" ROOT_PROBE_LOCAL_BYPASS_FAILED "$FAMILY" -w 5 "$@"
+    else
+        ipt "$@"
+    fi
+}
+# The same local exemption is tested in probe and installed in every gate/capture scope.
+# Reserved non-unicast destinations do not imply a blanket RFC1918/ULA/LAN exemption.
+localbypass() {
+    local_table=$1 local_chain=$2
+    if [ "$FAMILY" = iptables ]; then
+        local_reserved='0.0.0.0/32 127.0.0.0/8 224.0.0.0/4 255.255.255.255/32'
+    else
+        local_reserved='::/128 ::1/128 ff00::/8'
+    fi
+    for local_destination in $local_reserved; do
+        localrule -t "$local_table" -A "$local_chain" -d "$local_destination" -j RETURN || return 1
+    done
+    if [ "$ACTION" = probe ]; then
+        if probe_capture "$FAMILY" -w 5 -t "$local_table" -A "$local_chain" -m addrtype --dst-type LOCAL -j RETURN; then return 0; fi
+    else
+        if ipt -t "$local_table" -A "$local_chain" -m addrtype --dst-type LOCAL -j RETURN >/dev/null 2>&1; then return 0; fi
+    fi
+    if [ "$FAMILY" = iptables ]; then
+        if [ "$LOCAL4_READY" = 0 ]; then readlocals 4 || return 1; LOCAL4_ADDRESSES=$LOCAL_ADDRESSES; LOCAL4_READY=1; fi
+        local_addresses=$LOCAL4_ADDRESSES
+        if [ "$CAPTURE" = tun ] || [ "$CAPTURE" = bpf ]; then local_addresses="$local_addresses 172.19.0.1/32"; fi
+        LOCAL4_FALLBACK=1
+    else
+        if [ "$LOCAL6_READY" = 0 ]; then readlocals 6 || return 1; LOCAL6_ADDRESSES=$LOCAL_ADDRESSES; LOCAL6_READY=1; fi
+        local_addresses=$LOCAL6_ADDRESSES
+        LOCAL6_FALLBACK=1
+    fi
+    for local_destination in $local_addresses; do
+        # A removed interface address must never become a physical-network bypass.
+        localrule -t "$local_table" -A "$local_chain" -d "$local_destination" -o lo -j RETURN || return 1
+    done
+    printf 'ROOT_LOCAL_BYPASS_FALLBACK family=%s table=%s strategy=interface_addresses\n' "$FAMILY" "$local_table"
+}
+recordlocals() {
+    for local_version in 4 6; do
+        if [ "$local_version" = 4 ]; then local_active=$LOCAL4_FALLBACK; local_addresses=$LOCAL4_ADDRESSES
+        else local_active=$LOCAL6_FALLBACK; local_addresses=$LOCAL6_ADDRESSES; fi
+        if [ "$local_active" = 1 ]; then
+            printf '%s\n' "$local_addresses"
+        else printf 'native-addrtype\n'; fi > "$WORK/local-addresses.$local_version.next" || return 1
+        mv -f "$WORK/local-addresses.$local_version.next" "$WORK/local-addresses.$local_version" || return 1
+    done
+}
+checklocals() {
+    for local_check_version in 4 6; do
+        local_expected=$(cat "$WORK/local-addresses.$local_check_version") || return 1
+        if [ "$local_expected" != native-addrtype ]; then
+            readlocals "$local_check_version" || return 1
+            [ "$LOCAL_ADDRESSES" = "$local_expected" ] || return 1
+        fi
+    done
+}
 # Same UID scope for IPv4, IPv6, gate and capture. No unknown identity falls through to direct.
 scope() {
     table=$1 chain=$2 target=$3
     ipt -t "$table" -A "$chain" -m owner --uid-owner 0 -j RETURN
     ipt -t "$table" -A "$chain" -m owner --uid-owner 2000 -j RETURN
     ipt -t "$table" -A "$chain" -m owner --uid-owner "$APP_UID" -j RETURN
-    ipt -t "$table" -A "$chain" -m addrtype --dst-type LOCAL -j RETURN
+    localbypass "$table" "$chain" || return 1
     if [ "$SCOPE" = allow ]; then
         for uid in $SCOPE_UIDS; do ipt -t "$table" -A "$chain" -m owner --uid-owner "$uid" -j "$target"; done
     else
@@ -324,7 +429,7 @@ probe() {
     for FAMILY in iptables ip6tables; do
         probe_run "${FAMILY}_filter_create" ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t filter -N YB_R_PROBE || probe_abort
         probe_run "${FAMILY}_owner" ROOT_PROBE_OWNER_FAILED "$FAMILY" -w 5 -t filter -A YB_R_PROBE -m owner --uid-owner "$APP_UID" -j RETURN || probe_abort
-        probe_run "${FAMILY}_addrtype" ROOT_PROBE_ADDRTYPE_FAILED "$FAMILY" -w 5 -t filter -A YB_R_PROBE -m addrtype --dst-type LOCAL -j RETURN || probe_abort
+        localbypass filter YB_R_PROBE || probe_abort
         probe_run "${FAMILY}_filter_drop" ROOT_PROBE_FILTER_FAILED "$FAMILY" -w 5 -t filter -A YB_R_PROBE -j DROP || probe_abort
         probe_removechain filter || probe_abort
     done
@@ -337,7 +442,7 @@ probe() {
     probe_run iptables_mangle_create ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t mangle -N YB_R_PROBE || probe_abort
     probe_run iptables_owner ROOT_PROBE_OWNER_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m owner --uid-owner "$APP_UID" -j RETURN || probe_abort
     probe_run iptables_connmark ROOT_PROBE_CONNMARK_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m connmark --mark 0x59550000/0xffff0000 -j CONNMARK --set-xmark 0x59550000/0xffffffff || probe_abort
-    probe_run iptables_addrtype ROOT_PROBE_ADDRTYPE_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m addrtype --dst-type LOCAL -j RETURN || probe_abort
+    localbypass mangle YB_R_PROBE || probe_abort
     if [ "$CAPTURE" != redirect ]; then
         probe_run ipv4_mark ROOT_PROBE_MARK_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -j MARK --set-xmark 0x01000000/0x01000000 || probe_abort
     fi
@@ -349,6 +454,7 @@ probe() {
     probe_run nat_create ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t nat -N YB_R_PROBE || probe_abort
     probe_run redirect_tcp ROOT_PROBE_REDIRECT_TCP_FAILED "$FAMILY" -w 5 -t nat -A YB_R_PROBE -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || probe_abort
     probe_run redirect_udp ROOT_PROBE_REDIRECT_UDP_FAILED "$FAMILY" -w 5 -t nat -A YB_R_PROBE -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || probe_abort
+    localbypass nat YB_R_PROBE || probe_abort
     probe_removechain nat || probe_abort
     probe_run cleanup_journal ROOT_PROBE_CLEANUP_FAILED rm -f "$WORK/probe.owned" || probe_abort
     probe_finish || fail "$PROBE_FIRST_ERROR"
@@ -477,6 +583,7 @@ install() {
     link mangle PREROUTING YB_R_PRE
     link mangle OUTPUT YB_R_OUT
     link nat OUTPUT YB_R_NAT_OUT
+    recordlocals || fail ROOT_RULE_INSTALL_FAILED
     recordpolicy || fail ROOT_RULE_INSTALL_FAILED
     echo ROOT_RULES_INSTALLED
 }
@@ -563,6 +670,7 @@ recordpolicy() {
     done
 }
 checkpolicy() {
+    checklocals || return 1
     for FAMILY in iptables ip6tables; do
         for table in filter mangle nat; do
             case "$FAMILY:$table" in ip6tables:mangle|ip6tables:nat) continue;; esac
@@ -629,7 +737,7 @@ stopall() {
             removegates
             for c in YB_R_GUARD YB_R_SCOPE YB_R_PASS YB_R_HOLD; do removechain filter "$c"; done
         done
-        rm -f "$WORK/owned" "$WORK/fault" "$WORK"/policy.iptables.* "$WORK"/policy.ip6tables.*
+        rm -f "$WORK/owned" "$WORK/fault" "$WORK"/policy.iptables.* "$WORK"/policy.ip6tables.* "$WORK"/local-addresses.[46] "$WORK"/local-addresses.[46].next
     fi
     for marker in owned probe.owned bpf.state core.pid bridge.pid supervisor.pid; do
         [ ! -e "$WORK/$marker" ] || fail ROOT_CLEANUP_FAILED
@@ -733,6 +841,7 @@ case "$ACTION" in
             fi
         fi
         while [ "$(starttime "$OWNER_PID" 2>/dev/null)" = "$OWNER_START" ] && alive core; do
+            checklocals || supervisor_error ROOT_NETWORK_CHANGED
             [ "$USES_BRIDGE" = 0 ] || alive bridge || break
             [ "$CAPTURE" != bpf ] || "$BPF" verify "$TUN_NAME" "$WORK" >/dev/null 2>&1 || break
             heartbeat=$(cat "$WORK/heartbeat" 2>/dev/null) || break

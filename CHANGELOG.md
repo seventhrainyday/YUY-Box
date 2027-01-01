@@ -10,6 +10,8 @@ root 启停和重建按命令代次串行，建立持久阻断后再交接；核
 
 修复 root 探测和启动对未使用的 IPv6 mangle 能力的额外要求，IPv6 继续按 filter 规则阻断；REDIRECT 不再要求 MARK target 或 TPROXY。旧 probe 残留继续保守核查，新记录按实际表精确清理。
 
+缺少 addrtype 扩展时，probe、阻断 gate 与安装共用逐个本机地址绕过：IPv4 使用 /32、IPv6 使用 /128，并限定回环出口；保留回环、未指定、组播与有限广播目的地址，不把普通私网/局域网网段整体直连。成功兼容会记录 ROOT_LOCAL_BYPASS_FALLBACK；地址读取、解析或规则安装失败仍明确拒绝，地址集合改变须阻断并重建。
+
 [设计与事务](docs/2.0.0-root-tproxy-design.md) · [完整验证清单](docs/2.0.0-root-tproxy-validation.md)。最终同 HEAD CI 要求 JVM、双 API、双 lint、47 场景普通 parser、17 组合 root parser、五 CLI 四 ABI ELF、Android 加载、BPF namespace 和签名证据。CI 和容器结果不代表 OEM/SELinux 真机数据面通过；只在功能、自检与 CI 完成后交付最终测试包，本分支不合 main、不打 tag、不发 Release。
 
 ## 1.0.18（2026-12-31）

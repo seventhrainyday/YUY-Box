@@ -303,13 +303,20 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         (listOf(directory.absolutePath, action) + arguments).joinToString(separator = " ", prefix = " ", transform = RootQuote::word)
     private suspend fun commandOrNull(action: String, expected: String): Boolean = runCatching {
         val result = shell.run(invocation(action))
+        recordNotices(result)
         result.ok && result.output.lineSequence().any { it == expected }
     }.getOrDefault(false)
     private suspend fun command(action: String, expected: String, fallback: RootError, arguments: List<String> = emptyList()) {
         val script = invocation(action, arguments)
         val result = shell.run(script)
+        recordNotices(result)
         if (!result.ok || result.output.lineSequence().none { it == expected }) {
             throw RootFailure(recordFailure(action, script, result, fallback))
+        }
+    }
+    private fun recordNotices(result: RootResult) {
+        RootCommandDiagnostics.notices(result).forEach {
+            com.yuybox.app.logging.PersistentLog.append("WARN", it)
         }
     }
     private fun recordFailure(action: String, command: String, result: RootResult, fallback: RootError): RootError {

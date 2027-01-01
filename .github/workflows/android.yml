@@ -152,6 +152,7 @@ jobs:
           python3 scripts/root-ebpf/test_root_bpf.py
           cc -std=c11 -D_GNU_SOURCE -DYUY_BPF_DIAGNOSTIC -O2 -Wall -Wextra -Werror scripts/root-ebpf/root_bpf.c -o "$RUNNER_TEMP/root-bpf"
           sudo python3 scripts/root-ebpf/test_network.py "$RUNNER_TEMP/root-bpf"
+          sudo python3 scripts/root-firewall/test_local_bypass_network.py
       - name: Build pinned privileged Android executable for all four ABIs
         if: steps.root-core.outputs.cache-hit != 'true'
         run: |

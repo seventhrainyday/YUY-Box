@@ -5,6 +5,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RootCommandDiagnosticsTest {
+    @Test fun successfulLocalBypassFallbackIsExplicitWithoutLoggingAddressInventory() {
+        val notice = "ROOT_LOCAL_BYPASS_FALLBACK family=iptables table=mangle strategy=interface_addresses"
+        val result = RootResult(0, "$notice\n$notice\nROOT_PROBE_OK\n", "private stderr")
+        val lines = RootCommandDiagnostics.notices(result)
+        assertEquals(1, lines.size)
+        assertTrue(lines.single().startsWith("[ROOT] $notice"))
+        assertTrue(lines.single().contains("addrtype 不可用"))
+        assertTrue(lines.single().contains("普通局域网网段继续受管"))
+        assertFalse(lines.single().contains("private stderr"))
+    }
+
+    @Test fun localBypassNoticeRequiresTheExactStdoutProtocol() {
+        val valid = "ROOT_LOCAL_BYPASS_FALLBACK family=ip6tables table=filter strategy=interface_addresses"
+        for (forged in listOf("ROOT_PROBE_STDERR $valid", "$valid peer=203.0.113.1",
+            valid.replace("ip6tables", "injected"), valid.replace("filter", "raw"),
+            valid.replace("interface_addresses", "allow_all"))) {
+            assertTrue(RootCommandDiagnostics.notices(RootResult(0, forged, valid)).isEmpty())
+        }
+        assertTrue(RootCommandDiagnostics.notices(RootResult(0, "", valid)).isEmpty())
+        assertEquals(1, RootCommandDiagnostics.notices(RootResult(1, valid)).size)
+    }
+
     private fun report(result: RootResult, command: String = "sh /private/work/control.sh /private/work probe") =
         RootCommandDiagnostics.report("probe", command, result, RootError.ROOT_PROBE_PROTOCOL_FAILED,
             mapOf("/private/work" to "<root-work>", "/private/native" to "<native-lib>"))

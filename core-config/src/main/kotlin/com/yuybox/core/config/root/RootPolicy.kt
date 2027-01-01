@@ -28,6 +28,7 @@ enum class RootError(val description: String) {
     ROOT_PROBE_MARK_FAILED("探测防火墙 MARK 扩展失败；请查看命令与 stderr"),
     ROOT_PROBE_CONNMARK_FAILED("探测防火墙 CONNMARK 扩展失败；请查看命令与 stderr"),
     ROOT_PROBE_ADDRTYPE_FAILED("探测防火墙 addrtype 扩展失败；请查看命令与 stderr"),
+    ROOT_PROBE_LOCAL_BYPASS_FAILED("探测本机地址兼容绕过失败；请查看命令与 stderr"),
     ROOT_PROBE_TPROXY_TCP_FAILED("探测 TCP TPROXY 失败；请查看命令与 stderr"),
     ROOT_PROBE_TPROXY_UDP_FAILED("探测 UDP TPROXY 失败；请查看命令与 stderr"),
     ROOT_PROBE_REDIRECT_TCP_FAILED("探测 TCP REDIRECT 失败；请查看命令与 stderr"),

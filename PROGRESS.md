@@ -10,6 +10,8 @@ IPv6、FakeIP、本地 mixed/LAN 分享只在 root 会话副本中关闭，用�
 
 root 能力探测按失败步骤给出错误码；日志包含具体命令、退出码与脱敏 stderr，并保留首个失败和清理失败。su 标准输出和错误输出独立采集，管理器的 stderr 提示不影响身份判断。
 
+缺少 addrtype 扩展时，probe、阻断 gate 与安装共用逐个本机地址绕过：IPv4 使用 /32、IPv6 使用 /128，并限定回环出口；保留回环、未指定、组播与有限广播目的地址，不把普通私网/局域网网段整体直连。成功兼容会记录 ROOT_LOCAL_BYPASS_FALLBACK；地址读取、解析或规则安装失败仍明确拒绝，地址集合改变须阻断并重建。
+
 [模式和事务设计](docs/2.0.0-root-tproxy-design.md) · [完整验证清单](docs/2.0.0-root-tproxy-validation.md)。最终证据要求同 HEAD 的单测、双 API、双 lint、17 组合原生解析、五 CLI×四 ABI ELF、Android CLI 加载与签名验证。当前不引用旧 SHA 的通过数，不合 main、不改 v1.0.18 tag、不发 Release。
 
 
