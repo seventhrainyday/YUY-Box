@@ -42,19 +42,30 @@ internal object RootCommandDiagnostics {
         add("ROOT_COMMAND_FAILED action=$safeAction code=${code.name} exit=${result.exitCode}")
         if (headers.isNotEmpty()) {
             var step: String? = null
+            val stderr = ArrayList<String>()
+            fun flushStderr() {
+                // Preserve YAML/header continuation context for the common credential redactor.
+                val safe = sanitize(stderr.joinToString("\n"), privatePaths)
+                if (stderr.isNotEmpty()) safe.lineSequence().forEach {
+                    add("ROOT_PROBE_STDERR step=$step stderr=$it")
+                }
+                stderr.clear()
+            }
             for (line in result.output.lineSequence()) {
                 val header = failure.matchEntire(line)
                 when {
                     header != null && header.groupValues[3].toInt() in 0..255 -> {
+                        flushStderr()
                         step = header.groupValues[1]
                         add("${header.value} action=$safeAction")
                     }
                     step != null && line.startsWith("ROOT_PROBE_COMMAND ") ->
                         add("ROOT_PROBE_COMMAND step=$step command=" + line.removePrefix("ROOT_PROBE_COMMAND "))
                     step != null && line.startsWith("ROOT_PROBE_STDERR ") ->
-                        add("ROOT_PROBE_STDERR step=$step stderr=" + line.removePrefix("ROOT_PROBE_STDERR "))
+                        stderr.add(line.removePrefix("ROOT_PROBE_STDERR "))
                 }
             }
+            flushStderr()
         } else {
             add("ROOT_COMMAND action=$safeAction command=$command")
             val safeOutput = sanitize(result.output, privatePaths)

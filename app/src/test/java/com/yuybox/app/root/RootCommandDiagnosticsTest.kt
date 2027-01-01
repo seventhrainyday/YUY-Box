@@ -69,6 +69,25 @@ class RootCommandDiagnosticsTest {
         assertTrue(report(RootResult(1)).lines.any { it.contains("stderr=<empty>") })
     }
 
+    @Test fun framedStderrKeepsMultilineCredentialContextUntilItHasBeenRedacted() {
+        val result = report(RootResult(1, """
+            ROOT_PROBE_FAILURE step=bpf code=ROOT_PROBE_BPF_FAILED exit=77
+            ROOT_PROBE_COMMAND /private/native/libyuyroot_bpf.so probe
+            ROOT_PROBE_STDERR authentication:
+            ROOT_PROBE_STDERR   - "alice:fixture-secret"
+            ROOT_PROBE_FAILURE step=cleanup code=ROOT_PROBE_CLEANUP_FAILED exit=91
+            ROOT_PROBE_COMMAND rmdir /private/work/diagnostic
+            ROOT_PROBE_STDERR Directory not empty
+            ROOT_PROBE_BPF_FAILED
+        """.trimIndent()))
+        val text = result.lines.joinToString("\n")
+        assertEquals(RootError.ROOT_PROBE_BPF_FAILED, result.error)
+        assertFalse(text.contains("alice"))
+        assertFalse(text.contains("fixture-secret"))
+        assertTrue(text.contains("ROOT_PROBE_STDERR step=bpf stderr=authentication:"))
+        assertTrue(text.contains("ROOT_PROBE_STDERR step=cleanup stderr=Directory not empty"))
+    }
+
     @Test fun malformedMetadataCannotThrowOrReplaceTheFallback() {
         for (line in listOf(
             "ROOT_PROBE_FAILURE step=ipv4 code=ROOT_PROBE_OWNER_FAILED exit=999",
@@ -79,7 +98,7 @@ class RootCommandDiagnosticsTest {
 
     @Test fun diagnosticsStayBoundedAndControlCharactersCannotForgeLogLines() {
         val stderr = "\u001b[31mpass\u0000word=hidden words\u001b[0m\n" +
-            (1..100).joinToString("\n") { "line$it " + "x".repeat(1200) }
+            (1..100).joinToString("\n") { "line$it " + "x ".repeat(600) }
         val result = report(RootResult(124, stderr = stderr), "sh control.sh\nROOT_PROBE_OK")
         assertTrue(result.lines.size <= 49)
         assertTrue(result.lines.last().contains("DIAGNOSTICS_TRUNCATED"))
