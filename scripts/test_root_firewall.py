@@ -124,6 +124,25 @@ class RootFirewallTest(unittest.TestCase):
         result=self.run_control('install'); self.assertEqual(0,result.returncode,result.stderr)
         self.assert_protected(self.snapshot())
 
+    def test_repeated_block_gates_are_cleaned_on_stop(self):
+        self.assertEqual(0,self.run_control('install').returncode)
+        for _ in range(2):
+            result=self.run_control('block')
+            self.assertEqual(0,result.returncode,result.stderr)
+            self.assert_protected(self.snapshot())
+        # Legacy gates from a prior installed script must be removed as well.
+        state=self.snapshot()
+        for family in ('iptables','ip6tables'):
+            chains=state['chains'][family+':filter']
+            chains['YB_R_NEXT_12345']=[]
+            chains['YB_R_GUARD'].append(['-j','YB_R_NEXT_12345'])
+        self.state.write_text(json.dumps(state))
+        result=self.run_control('stop')
+        self.assertEqual(0,result.returncode,result.stderr)
+        self.assertIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        for chains in self.snapshot()['chains'].values():
+            self.assertFalse(any(name.startswith('YB_R_') for name in chains),chains)
+
     def test_failed_cleanup_does_not_remove_final_guard_or_journal(self):
         self.assertEqual(0,self.run_control('install').returncode)
         result=self.run_control('stop', 'ip -4 rule del')

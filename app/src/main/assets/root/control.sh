@@ -100,7 +100,7 @@ scope() {
 removegates() {
     # Per-command staging chains are built off-hook. Never flush an attached scope after a crash.
     allrules=$(ipt -t filter -S) || return 1
-    gates=$(printf '%s\n' "$allrules" | awk '$1 == "-N" && $2 ~ /^YB_R_NEXT_[0-9]+$/ { print $2 }')
+    gates=$(printf '%s\n' "$allrules" | awk '$1 == "-N" && $2 ~ /^YB_R_NEXT_[0-9]+(_[0-9]+)?$/ { print $2 }')
     for oldgate in $gates; do unlink filter YB_R_GUARD "$oldgate"; removechain filter "$oldgate"; done
 }
 gate() {
