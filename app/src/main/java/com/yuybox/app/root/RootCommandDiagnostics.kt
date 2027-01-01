@@ -17,11 +17,39 @@ internal object RootCommandDiagnostics {
 
     // Accept only the fixed stdout protocol, never arbitrary stderr or interface addresses.
     private val localBypassNotice = Regex("ROOT_LOCAL_BYPASS_FALLBACK family=(iptables|ip6tables) table=(filter|mangle|nat) strategy=interface_addresses")
+    private val selectedRuleNotice = Regex("ROOT_RULE_SELECTED mark=([0-9]{1,10}) connmark=([0-9]{1,10}) table=([0-9]{1,10}) priority=([0-9]{1,5}) fallback_priority=([0-9]{1,5})")
+    private val recoveredRuleNotice = Regex("ROOT_RULE_RECOVERED source=(journal|signature)")
+    private val avoidedRuleNotice = Regex("ROOT_RULE_AVOIDED kind=(mark|connmark|priority|table) value=([0-9]{1,10})")
 
     fun notices(result: RootResult): List<String> = result.output.lineSequence()
-        .filter { localBypassNotice.matches(it) }.distinct().take(4)
-        .map { "[ROOT] $it：addrtype 不可用，已使用回环、逐个本机接口地址与本地保留目的地址绕过；普通局域网网段继续受管" }
+        .mapNotNull { line ->
+            when {
+                localBypassNotice.matches(line) ->
+                    "[ROOT] $line：addrtype 不可用，已使用回环、逐个本机接口地址与本地保留目的地址绕过；普通局域网网段继续受管"
+                recoveredRuleNotice.matches(line) ->
+                    "[ROOT] $line：已确认本 App 残留规则归属，自动清理并重建"
+                validSelectedRuleNotice(line) ->
+                    "[ROOT] $line：本次会话使用以上共存资源，停止时按记录精确清理"
+                validAvoidedRuleNotice(line) ->
+                    "[ROOT] $line：该资源已被占用，已自动避让"
+                else -> null
+            }
+        }.distinct().take(24)
         .toList()
+
+    private fun validSelectedRuleNotice(line: String): Boolean {
+        val match = selectedRuleNotice.matchEntire(line) ?: return false
+        val values = match.groupValues.drop(1).map { it.toLongOrNull() ?: return false }
+        val (mark, connmark, table, priority, fallbackPriority) = values
+        return mark in 1L..0xffffffffL && (mark and (mark - 1)) == 0L &&
+            connmark in 1L..0xffffffffL && table in 1L..0xffffffffL &&
+            priority in 1L..32765L && fallbackPriority in 1L..32765L && priority < fallbackPriority
+    }
+
+    private fun validAvoidedRuleNotice(line: String): Boolean {
+        val value = avoidedRuleNotice.matchEntire(line)?.groupValues?.get(2)?.toLongOrNull() ?: return false
+        return value in 1L..0xffffffffL
+    }
 
     class Report(val error: RootError, val lines: List<String>)
 

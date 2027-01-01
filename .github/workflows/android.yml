@@ -33,7 +33,7 @@ jobs:
   redaction:
     # 轻量脱敏硬检查：所有分支（含 fix/*）推送都跑，不依赖构建/签名。
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

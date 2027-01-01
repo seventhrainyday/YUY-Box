@@ -5,6 +5,48 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RootCommandDiagnosticsTest {
+    @Test fun successfulConflictRecoveryAndSelectedResourcesRemainVisible() {
+        val selected = "ROOT_RULE_SELECTED mark=33554432 connmark=1498742784 table=20201 priority=8998 fallback_priority=8999"
+        val recovered = "ROOT_RULE_RECOVERED source=signature"
+        val avoided = "ROOT_RULE_AVOIDED kind=mark value=16777216"
+        val lines = RootCommandDiagnostics.notices(RootResult(0, "$recovered\n$avoided\n$selected\n$selected\nROOT_RULES_INSTALLED\n"))
+        assertEquals(3, lines.size)
+        assertTrue(lines.any { it.contains(selected) && it.contains("精确清理") })
+        assertTrue(lines.any { it.contains(recovered) && it.contains("残留规则") })
+        assertTrue(lines.any { it.contains(avoided) && it.contains("自动避让") })
+    }
+
+    @Test fun resourceNoticesRejectForgedOrInvalidValues() {
+        val valid = "ROOT_RULE_SELECTED mark=33554432 connmark=1498742784 table=20201 priority=8998 fallback_priority=8999"
+        val invalid = listOf(
+            "ROOT_PROBE_STDERR $valid", "$valid peer=203.0.113.1",
+            valid.replace("mark=33554432", "mark=3"),
+            valid.replace("mark=33554432", "mark=4294967296"),
+            valid.replace("priority=8998", "priority=32766"),
+            valid.replace("fallback_priority=8999", "fallback_priority=8997"),
+            "ROOT_RULE_RECOVERED source=foreign", "ROOT_RULE_RECOVERED source=journal unsafe",
+            "ROOT_RULE_AVOIDED kind=mark value=4294967296",
+            "ROOT_RULE_AVOIDED kind=mark value=0",
+            "ROOT_RULE_AVOIDED kind=unknown value=1",
+        )
+        for (line in invalid) assertTrue(line, RootCommandDiagnostics.notices(RootResult(0, line, valid)).isEmpty())
+        assertTrue(RootCommandDiagnostics.notices(RootResult(0, stderr = valid)).isEmpty())
+    }
+
+    @Test fun installConflictKeepsResourceDetailsAndRedactsForeignSummary() {
+        val result = RootCommandDiagnostics.report("install", "sh control.sh install",
+            RootResult(1, "ROOT_RULE_CONFLICT\n",
+                "ROOT_RULE_CONFLICT kind=chain summary=family=iptables table=mangle chain=YB_R_OUT\n" +
+                    "existing pref=9000 mark=0x1000000 lookup=20200 peer=203.0.113.42 password=fixture-secret"),
+            RootError.ROOT_RULE_INSTALL_FAILED)
+        assertEquals(RootError.ROOT_RULE_CONFLICT, result.error)
+        val text = result.lines.joinToString("\n")
+        assertTrue(text.contains("kind=chain summary=family=iptables table=mangle chain=YB_R_OUT"))
+        assertTrue(text.contains("pref=9000 mark=0x1000000 lookup=20200"))
+        assertFalse(text.contains("203.0.113.42"))
+        assertFalse(text.contains("fixture-secret"))
+    }
+
     @Test fun successfulLocalBypassFallbackIsExplicitWithoutLoggingAddressInventory() {
         val notice = "ROOT_LOCAL_BYPASS_FALLBACK family=iptables table=mangle strategy=interface_addresses"
         val result = RootResult(0, "$notice\n$notice\nROOT_PROBE_OK\n", "private stderr")
