@@ -23,7 +23,9 @@ def command(*args, **kwargs):
     return result
 
 
-def inside(binary):
+def inside(binary, mark):
+    os.environ['YUY_ROOT_CAPTURE_MARK'] = str(mark)
+    mark_match = f'{hex(mark)}/{hex(mark)}'
     # These net.* sysctls belong only to this disposable namespace. Avoid
     # unrelated IPv6 DAD/RA packets preceding the IPv4 capture under test.
     for scope in ('all', 'default'):
@@ -39,15 +41,21 @@ def inside(binary):
         command('ip', 'addr', 'add', '172.19.0.1/30', 'dev', 'yuyrtun')
         command('ip', 'link', 'set', 'yuyrtun', 'up')
         command('ip', 'route', 'add', 'local', 'default', 'dev', 'lo', 'table', '20200')
-        command('ip', 'rule', 'add', 'pref', '9000', 'fwmark', '0x01000000/0x01000000', 'lookup', '20200')
+        command('ip', 'rule', 'add', 'pref', '9000', 'fwmark', mark_match, 'lookup', '20200')
         command('iptables', '-t', 'mangle', '-A', 'OUTPUT', '-p', 'udp', '--dport', '46123',
-                '-j', 'MARK', '--set-xmark', '0x01000000/0x01000000')
+                '-j', 'MARK', '--set-xmark', mark_match)
         command('iptables', '-t', 'mangle', '-A', 'PREROUTING', '-m', 'mark', '--mark',
-                '0x01000000/0x01000000', '-j', 'DROP')
+                mark_match, '-j', 'DROP')
         with tempfile.TemporaryDirectory(prefix='yuy-bpf-kernel-') as directory:
             command(binary, 'probe')
             command(binary, 'attach', 'yuyrtun', directory)
             command(binary, 'verify', 'yuyrtun', directory)
+            assert (Path(directory) / 'bpf.state').read_text().splitlines()[0].endswith(' ' + str(mark))
+            other_mark = 0x02000000 if mark == 0x01000000 else 0x01000000
+            mismatch_env = dict(os.environ, YUY_ROOT_CAPTURE_MARK=str(other_mark))
+            mismatch = subprocess.run([binary, 'verify', 'yuyrtun', directory],
+                                      env=mismatch_env, capture_output=True)
+            assert mismatch.returncode != 0, 'verify accepted a different capture mark'
             duplicate = subprocess.run([binary, 'attach', 'yuyrtun', directory], capture_output=True)
             assert duplicate.returncode != 0, 'duplicate attach replaced the owned filter'
             command(binary, 'verify', 'yuyrtun', directory)
@@ -66,7 +74,8 @@ def inside(binary):
                 command('tc', 'filter', 'add', 'dev', 'lo', 'egress', 'pref', '2',
                         'protocol', 'all', 'matchall', 'action', 'pass')
                 command(binary, 'verify', 'yuyrtun', directory)
-                command(binary, 'detach', directory)
+                # Recovery uses the persisted program identity, even if a new plan chose another mark.
+                command(binary, 'detach', directory, env=mismatch_env)
                 command(binary, 'detach', directory)
                 filters = command('tc', 'filter', 'show', 'dev', 'lo', 'egress', text=True).stdout
                 assert 'pref 2' in filters and 'yuyrtcap' not in filters
@@ -79,22 +88,25 @@ def inside(binary):
     finally:
         os.close(fd)
     print('ROOT_BPF_NETNS_CONFIRMED: redirect, duplicate rejection, foreign filter preservation, detach, fallback drop')
+    print(f'ROOT_BPF_DYNAMIC_MARK_CONFIRMED mark={mark}')
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == '--inside':
-        inside(sys.argv[2])
+    if len(sys.argv) == 4 and sys.argv[1] == '--inside':
+        inside(sys.argv[2], int(sys.argv[3]))
         return
     if len(sys.argv) != 2 or os.geteuid() != 0:
         raise SystemExit('root and a compiled helper are required')
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     namespace = 'yuy-bpf-test-' + str(os.getpid())
-    command('ip', 'netns', 'add', namespace)
-    try:
-        subprocess.run(['ip', 'netns', 'exec', namespace, sys.executable,
-                        str(Path(__file__).resolve()), '--inside', binary], check=True, timeout=40)
-    finally:
-        command('ip', 'netns', 'del', namespace)
+    for mark in (0x01000000, 0x02000000):
+        command('ip', 'netns', 'add', namespace)
+        try:
+            subprocess.run(['ip', 'netns', 'exec', namespace, sys.executable,
+                            str(Path(__file__).resolve()), '--inside', binary, str(mark)],
+                           check=True, timeout=40)
+        finally:
+            command('ip', 'netns', 'del', namespace)
 
 
 if __name__ == '__main__':

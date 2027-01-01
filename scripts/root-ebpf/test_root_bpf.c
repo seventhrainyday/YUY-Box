@@ -6,9 +6,9 @@
 /* Run the actual emitted instructions with the packet fields the classifier
  * may inspect. This test never loads a BPF program or changes a network link.
  */
-static int run_program(unsigned mark, unsigned protocol, unsigned target, unsigned *result_mark) {
+static int run_program_mark(unsigned mark, unsigned protocol, unsigned target, unsigned capture, unsigned *result_mark) {
     struct bpf_insn code[32];
-    size_t count = redirect_program(code, target);
+    size_t count = redirect_program(code, target, capture);
     struct __sk_buff packet; memset(&packet, 0, sizeof(packet));
     packet.mark = mark; packet.protocol = protocol;
     uint64_t reg[11] = {0}; reg[1] = (uint64_t)(uintptr_t)&packet;
@@ -42,6 +42,9 @@ static int run_program(unsigned mark, unsigned protocol, unsigned target, unsign
     }
     assert(!"unterminated BPF program"); return -999;
 }
+static int run_program(unsigned mark, unsigned protocol, unsigned target, unsigned *result_mark) {
+    return run_program_mark(mark, protocol, target, CAPTURE_MARK, result_mark);
+}
 static void test_program(void) {
     unsigned result;
     assert(run_program(0, htons(ETH_P_IP), 9, &result) == TC_ACT_UNSPEC && result == 0);
@@ -50,6 +53,29 @@ static void test_program(void) {
     assert(run_program(CAPTURE_MARK | 0x55, htons(ETH_P_IP), 127, &result) == TC_ACT_REDIRECT && result == 0x55);
     assert(run_program(CAPTURE_MARK, htons(ETH_P_IPV6), 9, &result) == TC_ACT_SHOT && result == CAPTURE_MARK);
     assert(run_program(CAPTURE_MARK, htons(ETH_P_ARP), 9, &result) == TC_ACT_SHOT);
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        unsigned capture = 1U << bit, foreign = (bit == 31 ? 1U : 0x80000000U);
+        assert(run_program_mark(capture | foreign, htons(ETH_P_IP), 9, capture, &result) == TC_ACT_REDIRECT);
+        assert(result == foreign);
+        assert(run_program_mark(foreign, htons(ETH_P_IP), 9, capture, &result) == TC_ACT_UNSPEC);
+        assert(result == foreign);
+        assert(run_program_mark(capture, htons(ETH_P_IPV6), 9, capture, &result) == TC_ACT_SHOT);
+    }
+}
+static void test_configured_mark(void) {
+    unsigned mark;
+    unsetenv("YUY_ROOT_CAPTURE_MARK");
+    assert(configured_mark(&mark) == 0 && mark == CAPTURE_MARK);
+    const char *invalid[] = {"", "-1", "+1", "0", "3", "0x1000000", "4294967296", " 2", "2\n", "2;true"};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        assert(setenv("YUY_ROOT_CAPTURE_MARK", invalid[i], 1) == 0);
+        assert(configured_mark(&mark) != 0);
+    }
+    assert(setenv("YUY_ROOT_CAPTURE_MARK", "33554432", 1) == 0);
+    assert(configured_mark(&mark) == 0 && mark == 0x02000000U);
+    assert(setenv("YUY_ROOT_CAPTURE_MARK", "2147483648", 1) == 0);
+    assert(configured_mark(&mark) == 0 && mark == 0x80000000U);
+    unsetenv("YUY_ROOT_CAPTURE_MARK");
 }
 static void make_filter(struct request *r, unsigned device, unsigned id, unsigned flags) {
     request_init(r, RTM_NEWTFILTER, 0, device);
@@ -98,7 +124,13 @@ static void test_state(void) {
     struct session s;
     const char *valid = "YUYBPF1 00000000-0000-0000-0000-000000000000 77 9 yuyrtun 1 0123456789abcdef\n1 lo\n";
     assert(parse(valid, &s) == 0 && s.program == 77 && s.tun == 9 && s.count == 1);
+    assert(s.mark == CAPTURE_MARK);
     assert(!strcmp(s.devices[0].name, "lo") && s.tag[0] == 1 && s.tag[7] == 0xef);
+    const char *dynamic = "YUYBPF2 00000000-0000-0000-0000-000000000000 77 9 yuyrtun 1 0123456789abcdef 33554432\n1 lo\n";
+    assert(parse(dynamic, &s) == 0 && s.mark == 0x02000000U);
+    assert(parse("YUYBPF2 00000000-0000-0000-0000-000000000000 77 9 yuyrtun 1 0123456789abcdef 3\n1 lo\n", &s) != 0);
+    assert(parse("YUYBPF2 00000000-0000-0000-0000-000000000000 77 9 yuyrtun 1 0123456789abcdef 4294967296\n1 lo\n", &s) != 0);
+    assert(parse("YUYBPF2 00000000-0000-0000-0000-000000000000 77 9 yuyrtun 1 0123456789abcdef -2147483648\n1 lo\n", &s) != 0);
     assert(parse("YUYBPF2 00000000-0000-0000-0000-000000000000 77 9 yuyrtun 1 0123456789abcdef\n1 lo\n", &s) != 0);
     assert(parse("YUYBPF1 00000000-0000-0000-0000-000000000000 0 9 yuyrtun 1 0123456789abcdef\n1 lo\n", &s) != 0);
     assert(parse("YUYBPF1 00000000-0000-0000-0000-000000000000 77 9 yuyrtun 0 0123456789abcdef\n", &s) != 0);
@@ -117,6 +149,6 @@ static void test_local_capture(void) {
     assert(attribute(&r, TCA_KIND, "bpf", 4) != 0);
 }
 int main(void) {
-    test_program(); test_filter_ownership(); test_state(); test_local_capture();
+    test_program(); test_configured_mark(); test_filter_ownership(); test_state(); test_local_capture();
     puts("root-bpf instruction, ownership, state, local-capture: PASS"); return 0;
 }

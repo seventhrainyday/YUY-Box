@@ -40,13 +40,27 @@ enum { FAILED = 1, UNSUPPORTED = 2, CONFLICT = 3, OWNERSHIP = 4 };
 struct device { unsigned index; char name[IFNAMSIZ]; };
 struct session {
     char boot[37];
-    unsigned program, tun, count;
+    unsigned program, tun, count, mark;
     unsigned char tag[BPF_TAG_SIZE];
     char tun_name[IFNAMSIZ];
     struct device devices[MAX_INTERFACES];
 };
 struct request { struct nlmsghdr n; struct tcmsg t; unsigned char attrs[1024]; };
 struct netlink { int fd; uint32_t sequence; };
+
+static int valid_mark(unsigned mark) {
+    return mark && !(mark & (mark - 1U));
+}
+static int configured_mark(unsigned *mark) {
+    const char *value = getenv("YUY_ROOT_CAPTURE_MARK");
+    *mark = CAPTURE_MARK;
+    if (!value) return 0;
+    if (!*value || strlen(value) > 10 || strspn(value, "0123456789") != strlen(value)) return -1;
+    errno = 0;
+    char *end; unsigned long parsed = strtoul(value, &end, 10);
+    if (errno || *end || parsed > UINT32_MAX || !valid_mark((unsigned)parsed)) return -1;
+    *mark = (unsigned)parsed; return 0;
+}
 
 /* CI namespace diagnostics contain fixed operation names and errno only. */
 static void diagnostic(const char *operation) {
@@ -62,16 +76,16 @@ static void diagnostic(const char *operation) {
  * and unmarked traffic continues through any later administrator filters.
  */
 #define INS(C,D,S,O,I) ((struct bpf_insn){ .code=(C), .dst_reg=(D), .src_reg=(S), .off=(O), .imm=(I) })
-static size_t redirect_program(struct bpf_insn *p, unsigned target) {
+static size_t redirect_program(struct bpf_insn *p, unsigned target, unsigned mark) {
     const struct bpf_insn instructions[] = {
         INS(BPF_ALU64 | BPF_MOV | BPF_X, 6, 1, 0, 0),
         INS(BPF_LDX | BPF_W | BPF_MEM, 2, 6, offsetof(struct __sk_buff, mark), 0),
-        INS(BPF_ALU | BPF_AND | BPF_K, 2, 0, 0, CAPTURE_MARK),
+        INS(BPF_ALU | BPF_AND | BPF_K, 2, 0, 0, (int)mark),
         INS(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, 11, 0),
         INS(BPF_LDX | BPF_W | BPF_MEM, 2, 6, offsetof(struct __sk_buff, protocol), 0),
         INS(BPF_JMP | BPF_JNE | BPF_K, 2, 0, 7, (int)htons(ETH_P_IP)),
         INS(BPF_LDX | BPF_W | BPF_MEM, 2, 6, offsetof(struct __sk_buff, mark), 0),
-        INS(BPF_ALU | BPF_AND | BPF_K, 2, 0, 0, (int)~CAPTURE_MARK),
+        INS(BPF_ALU | BPF_AND | BPF_K, 2, 0, 0, (int)~mark),
         INS(BPF_STX | BPF_W | BPF_MEM, 6, 2, offsetof(struct __sk_buff, mark), 0),
         INS(BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, (int)target),
         INS(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 0),
@@ -89,7 +103,7 @@ static size_t redirect_program(struct bpf_insn *p, unsigned target) {
 static int bpf_call(enum bpf_cmd command, union bpf_attr *attr) {
     return (int)syscall(__NR_bpf, command, attr, sizeof(*attr));
 }
-static int load_program(unsigned target, struct bpf_prog_info *info) {
+static int load_program(unsigned target, unsigned mark, struct bpf_prog_info *info) {
     struct bpf_insn program[32];
     static const char license[] = "Apache";
     union bpf_attr attr;
@@ -97,7 +111,7 @@ static int load_program(unsigned target, struct bpf_prog_info *info) {
     (void)setrlimit(RLIMIT_MEMLOCK, &limit);
     memset(&attr, 0, sizeof(attr));
     attr.prog_type = BPF_PROG_TYPE_SCHED_CLS;
-    attr.insn_cnt = (uint32_t)redirect_program(program, target);
+    attr.insn_cnt = (uint32_t)redirect_program(program, target, mark);
     attr.insns = (uint64_t)(uintptr_t)program;
     attr.license = (uint64_t)(uintptr_t)license;
     memcpy(attr.prog_name, PROGRAM_NAME, sizeof(PROGRAM_NAME));
@@ -171,9 +185,9 @@ static int write_state(int dir, const struct session *s) {
     if (fd < 0) return -1;
     FILE *f = fdopen(fd, "w");
     if (!f) { close(fd); return -1; }
-    int ok = fprintf(f, "YUYBPF1 %s %u %u %s %u ", s->boot, s->program, s->tun, s->tun_name, s->count) > 0;
+    int ok = fprintf(f, "YUYBPF2 %s %u %u %s %u ", s->boot, s->program, s->tun, s->tun_name, s->count) > 0;
     for (unsigned i = 0; i < BPF_TAG_SIZE; ++i) if (fprintf(f, "%02x", s->tag[i]) != 2) ok = 0;
-    if (fputc('\n', f) == EOF) ok = 0;
+    if (fprintf(f, " %u\n", s->mark) <= 0) ok = 0;
     for (unsigned i = 0; i < s->count; ++i)
         if (fprintf(f, "%u %s\n", s->devices[i].index, s->devices[i].name) <= 0) ok = 0;
     if (fflush(f) != 0 || fsync(fd) != 0) ok = 0;
@@ -181,11 +195,23 @@ static int write_state(int dir, const struct session *s) {
     return ok ? 0 : -1;
 }
 static int parse_state(FILE *f, struct session *s) {
-    char magic[9], tag[17], extra;
+    char magic[9] = {0}, tag[17] = {0}, extra;
     memset(s, 0, sizeof(*s));
     int ok = fscanf(f, "%8s %36s %u %u %15s %u %16s", magic, s->boot, &s->program, &s->tun, s->tun_name, &s->count, tag) == 7;
-    if (!ok || strcmp(magic, "YUYBPF1") || !s->program || !s->tun || !good_name(s->tun_name) ||
+    int legacy = !strcmp(magic, "YUYBPF1");
+    if (!ok || (!legacy && strcmp(magic, "YUYBPF2")) || !s->program || !s->tun || !good_name(s->tun_name) ||
         !s->count || s->count > MAX_INTERFACES || strlen(tag) != BPF_TAG_SIZE * 2 || strlen(s->boot) != 36) ok = 0;
+    s->mark = CAPTURE_MARK;
+    if (ok && !legacy) {
+        char value[12]; unsigned long parsed = 0;
+        if (fscanf(f, "%11s", value) != 1 || !*value ||
+            strspn(value, "0123456789") != strlen(value)) ok = 0;
+        else {
+            errno = 0; parsed = strtoul(value, NULL, 10);
+            if (errno || parsed > UINT32_MAX || !valid_mark((unsigned)parsed)) ok = 0;
+        }
+        s->mark = (unsigned)parsed;
+    }
     for (unsigned i = 0; ok && i < BPF_TAG_SIZE; ++i) {
         unsigned value; char part[3] = {tag[i * 2], tag[i * 2 + 1], 0};
         if (strspn(part, "0123456789abcdef") != 2 || sscanf(part, "%2x", &value) != 1) ok = 0;
@@ -381,7 +407,9 @@ static int program_identity(const struct session *s) {
 }
 static int verify_session(struct netlink *nl, const struct session *s, const char *tun) {
     struct session current; memset(&current, 0, sizeof(current));
-    if (!good_name(tun) || strcmp(tun, s->tun_name) || if_nametoindex(tun) != s->tun ||
+    unsigned mark;
+    if (configured_mark(&mark) != 0 || mark != s->mark ||
+        !good_name(tun) || strcmp(tun, s->tun_name) || if_nametoindex(tun) != s->tun ||
         read_boot(current.boot) != 0 || strcmp(current.boot, s->boot) ||
         list_devices(&current, tun) != 0 || current.count != s->count || program_identity(s) != 0) return -1;
     for (unsigned i = 0; i < s->count; ++i) {
@@ -393,12 +421,13 @@ static int verify_session(struct netlink *nl, const struct session *s, const cha
 }
 static int attach_session(struct netlink *nl, int dir, const char *tun) {
     struct session s; memset(&s, 0, sizeof(s));
+    if (configured_mark(&s.mark) != 0) return FAILED;
     struct stat st;
     if (fstatat(dir, STATE_NAME, &st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) return CONFLICT;
     if (!good_name(tun) || !(s.tun = if_nametoindex(tun)) ||
         read_boot(s.boot) != 0 || list_devices(&s, tun) != 0) return UNSUPPORTED;
     memcpy(s.tun_name, tun, strlen(tun) + 1);
-    struct bpf_prog_info info; int program = load_program(s.tun, &info);
+    struct bpf_prog_info info; int program = load_program(s.tun, s.mark, &info);
     if (program < 0) return UNSUPPORTED;
     s.program = info.id; memcpy(s.tag, info.tag, BPF_TAG_SIZE);
     int result = 0;
@@ -444,7 +473,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--version")) { puts("YUY-Box root-bpf 1"); return 0; }
     if (geteuid() != 0) { fputs("ROOT_BPF_PERMISSION_DENIED\n", stderr); return UNSUPPORTED; }
     if (argc == 2 && !strcmp(argv[1], "probe")) {
-        struct bpf_prog_info info; int fd = load_program(1, &info);
+        unsigned mark;
+        if (configured_mark(&mark) != 0) { fputs("ROOT_BPF_INVALID_MARK\n", stderr); return FAILED; }
+        struct bpf_prog_info info; int fd = load_program(1, mark, &info);
         if (fd < 0) { fputs("ROOT_BPF_UNSUPPORTED\n", stderr); return UNSUPPORTED; }
         close(fd); puts("ROOT_BPF_PROBE_OK"); return 0;
     }
