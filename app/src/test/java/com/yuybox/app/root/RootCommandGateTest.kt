@@ -32,4 +32,19 @@ class RootCommandGateTest {
         assertNotEquals(stopped, gate.version())
         assertNotEquals(captured, gate.version())
     }
+    @Test fun aFreshProcessCanRestoreAfterAnUnacceptedAutomaticEdit() {
+        val gate = RootCommandGate()
+        assertFalse(gate.start(false))
+        assertTrue(gate.start(false, automaticRestore = true))
+        assertTrue(gate.automaticStartAllowed())
+    }
+    @Test fun aStopAcceptedAfterThePersistentMarkerReadWinsOverAutomaticRestore() {
+        val gate = RootCommandGate()
+        gate.start(true)
+        // Boot/recovery read the disk marker before the user accepted a stop.
+        gate.stop()
+        assertFalse(gate.start(false, automaticRestore = true))
+        assertFalse(gate.automaticStartAllowed())
+        assertTrue(gate.start(true))
+    }
 }

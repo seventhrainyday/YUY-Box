@@ -25,7 +25,7 @@ object RootRuntime {
     fun dispatch(context: Context, action: String, userInitiated: Boolean = true, automaticRestore: Boolean = false) {
         restore(context)
         if (action == RootTproxyService.START && automaticRestore && com.yuybox.app.system.ProcessRestart.hasUserStopMarker(context)) return
-        if (action == RootTproxyService.START && !commands.start(userInitiated || automaticRestore)) return
+        if (action == RootTproxyService.START && !commands.start(userInitiated, automaticRestore)) return
         if (action == RootTproxyService.STOP) commands.stop()
         if (action == RootTproxyService.STOP) com.yuybox.app.system.ProcessRestart.recordUserStop(context)
         if (action == RootTproxyService.STOP) status.value = RootStatus(RootPhase.STOPPING)
