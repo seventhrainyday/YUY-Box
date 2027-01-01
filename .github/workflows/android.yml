@@ -100,32 +100,52 @@ jobs:
     needs: redaction
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: singbox, executable: libyuyroot.so, source: 'scripts/root-singbox/**'}
+          - {name: mihomo, executable: libyuyroot_mihomo.so, source: 'scripts/build-root-mihomo.sh'}
+          - {name: xray, executable: libyuyroot_xray.so, source: 'scripts/build-root-xray.sh'}
+          - {name: bridge, executable: libyuyroot_bridge.so, source: 'scripts/build-root-bridge.sh'}
+          - {name: bpf, executable: libyuyroot_bpf.so, source: 'scripts/root-ebpf/**'}
+    name: Root executable (${{ matrix.name }})
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: root-core
         with:
-          path: app/src/main/jniLibs
-          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh', 'scripts/root-singbox/**') }}
+          path: app/src/main/jniLibs/*/${{ matrix.executable }}
+          key: root-runtime-${{ matrix.name }}-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/root-native-common.sh', format('scripts/build-root-{0}.sh', matrix.name), matrix.source) }}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.root-core.outputs.cache-hit != 'true'
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - name: Build privileged Android executable for all four ABIs
+      - name: Test BPF instruction and ownership handling
+        if: matrix.name == 'bpf'
+        run: python3 scripts/root-ebpf/test_root_bpf.py
+      - name: Build pinned privileged Android executable for all four ABIs
         if: steps.root-core.outputs.cache-hit != 'true'
         run: |
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -1)"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" "ndk;$NDK_VERSION"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
-          bash scripts/build-root-singbox.sh
+          bash scripts/build-root-${{ matrix.name }}.sh
       - name: Assert privileged executable format
         run: |
           for abi in arm64-v8a armeabi-v7a x86 x86_64; do
-            test -s "app/src/main/jniLibs/$abi/libyuyroot.so"
-            file "app/src/main/jniLibs/$abi/libyuyroot.so" | grep -q 'ELF.*executable'
+            test -s "app/src/main/jniLibs/$abi/${{ matrix.executable }}"
+            file "app/src/main/jniLibs/$abi/${{ matrix.executable }}" | grep -q 'ELF.*executable'
           done
+      - name: Upload executable for this revision
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: root-native-${{ matrix.name }}-${{ github.sha }}
+          path: app/src/main/jniLibs/*/${{ matrix.executable }}
+          if-no-files-found: error
+          retention-days: 7
 
   instrumented:
     # 1.0.17：Android ICU 正则兼容性 / Application 启动冒烟（instrumented test 跑在真实 Android 运行时，
@@ -191,12 +211,15 @@ jobs:
           path: app/libs/libxray.aar
           key: libxray-26.12.22-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**', 'core-config/src/test/resources/golden/xray/*.json') }}
 
-      - name: Restore privileged sing-box executables
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore all five privileged executables built for this revision
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          fail-on-cache-miss: true
+          pattern: root-native-*-${{ github.sha }}
           path: app/src/main/jniLibs
-          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh', 'scripts/root-singbox/**') }}
+          merge-multiple: true
+
+      - name: Restore executable permissions after artifact download
+        run: chmod 755 app/src/main/jniLibs/*/libyuyroot*.so
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86 / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
@@ -336,12 +359,15 @@ jobs:
           path: app/libs/libxray.aar
           key: libxray-26.12.22-go${{ env.GO_VERSION }}-gomobile${{ env.GOMOBILE_VERSION }}-ndk${{ env.NDK_VERSION }}-jdk17-${{ hashFiles('scripts/build-xray.sh', 'xray-jni/**', 'core-config/src/test/resources/golden/xray/*.json') }}
 
-      - name: Restore privileged sing-box executables
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore all five privileged executables built for this revision
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          fail-on-cache-miss: true
+          pattern: root-native-*-${{ github.sha }}
           path: app/src/main/jniLibs
-          key: root-singbox-1.14.12-go${{ env.GO_VERSION }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-root-singbox.sh', 'scripts/root-singbox/**') }}
+          merge-multiple: true
+
+      - name: Restore executable permissions after artifact download
+        run: chmod 755 app/src/main/jniLibs/*/libyuyroot*.so
 
       - name: Assert all three kernel AARs contain arm64-v8a / armeabi-v7a / x86 / x86_64 .so
         run: bash scripts/assert-kernel-aars.sh
