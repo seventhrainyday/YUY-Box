@@ -40,7 +40,7 @@ class RootTproxyService : Service() {
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(state.message))
         }
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, "Root TPROXY", NotificationManager.IMPORTANCE_LOW))
+            NotificationChannel(CHANNEL, "Root runtime", NotificationManager.IMPORTANCE_LOW))
         startForeground(NOTIFICATION, notification(RootRuntime.status.value.message))
         val packages = android.content.IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED); addAction(Intent.ACTION_PACKAGE_REMOVED)
@@ -83,7 +83,7 @@ class RootTproxyService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val stop = PendingIntent.getService(this, 1, Intent(this, RootTproxyService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle("YUY-Box root TPROXY").setContentText(message).setContentIntent(open)
+            .setContentTitle("YUY-Box root").setContentText(message).setContentIntent(open)
             .addAction(0, "停止并清理", stop).setOngoing(true).build()
     }
     override fun onDestroy() {
@@ -92,7 +92,7 @@ class RootTproxyService : Service() {
         scope.cancel()
         if (effects.residual()) {
             java.io.File(RootRuntime.directory(this), "heartbeat").delete()
-            RootRuntime.status.value = RootStatus(RootPhase.FAILED_BLOCKED, RootError.ROOT_PROCESS_DIED)
+            RootRuntime.status.value = RootRuntime.status.value.copy(phase = RootPhase.FAILED_BLOCKED, error = RootError.ROOT_PROCESS_DIED)
         }
         super.onDestroy()
     }

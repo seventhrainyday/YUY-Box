@@ -14,6 +14,7 @@ import com.yuybox.core.config.*
 import com.yuybox.core.config.root.*
 import com.yuybox.core.model.ServiceMode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionController.Effects {
@@ -21,6 +22,7 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     private val directory = RootRuntime.directory(app)
     private var plan: RootUidPlan? = null
     private var config: String? = null
+    private var spec: RootLaunchSpec? = null
     private var networkIdentity: String? = null
     private var eventOffset = 0
     override fun residual() = RootRuntime.hasResidual(app) || File(directory, "probe.owned").exists()
@@ -39,15 +41,30 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
     }
     private suspend fun authorize() {
         shell.probe()
-        if (!File(directory, "plan.sh").exists()) writePlan(RootUidPlan(Process.myUid(), false, emptySet(), emptyList(), emptyMap()))
+        if (!File(directory, "plan.sh").exists()) writePlan(
+            RootUidPlan(Process.myUid(), false, emptySet(), emptyList(), emptyMap()),
+            RootLaunchSpec(ServiceMode.ROOT_TPROXY, com.yuybox.core.model.KernelEngine.SING_BOX),
+        )
         // Install script atomically; a surviving supervisor keeps its open old script descriptor.
         write("control.sh", app.assets.open("root/control.sh").bufferedReader().use { it.readText() })
     }
     override suspend fun probe() {
         authorize()
-        command("probe", "ROOT_PROBE_OK", RootError.ROOT_KERNEL_UNSUPPORTED)
+        val selected = checkNotNull(spec)
+        // Probe arguments select capabilities without replacing a surviving session's cleanup plan.
+        command("probe", "ROOT_PROBE_OK", RootError.ROOT_KERNEL_UNSUPPORTED, listOf(selected.mode.name, selected.engine.name))
+    }
+    override suspend fun prepareProbe() {
+        val request = request()
+        val selected = RootLaunchSpec(request.settings.serviceMode, EngineSelection.resolve(request), request.settings.tunMtu)
+        RootPolicy.validate(request.settings, selected.engine)
+        requireExecutables(selected)
+        spec = selected
     }
     override suspend fun authorizeCleanup() { authorize() }
+    private fun ownVpnPresent(): Boolean =
+        ServiceState.status.value in setOf(ConnectionStatus.STARTED, ConnectionStatus.STARTING, ConnectionStatus.STOPPING) ||
+            !ServiceState.engineStopConfirmed.value || GuardVpnService.isBlocking(app) || GuardVpnService.isGuardProcessAlive(app)
     fun vpnPresent(): Boolean {
         if (ServiceState.status.value in setOf(ConnectionStatus.STARTED, ConnectionStatus.STARTING, ConnectionStatus.STOPPING)) return true
         if (GuardVpnService.isBlocking(app) || GuardVpnService.isGuardProcessAlive(app)) return true
@@ -56,53 +73,89 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         return manager.allNetworks.any { manager.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
     }
     override suspend fun prepare(): String {
-        if (vpnPresent()) throw RootFailure(RootError.ROOT_VPN_CONFLICT)
-        val settings = app.settingsRepository.currentState().requireConnectionSettings()
-        if (settings.serviceMode != ServiceMode.PROXY_ONLY) throw RootFailure(RootError.ROOT_VPN_CONFLICT)
-        val profiles = app.repository.snapshotProfiles()
-        val groups = app.repository.snapshotGroups()
-        val rules = app.repository.snapshotRules()
-        val request = ConfigRequest(profiles, groups, rules, settings.selectedProfileId, settings,
-            ruleSetDir = app.ruleSetUpdater.directory.absolutePath,
-            availableRuleSets = app.ruleSetUpdater.cachedTags(), workingDir = directory.absolutePath,
-            platform = ConfigPlatform(isAndroid = false, tunAvailable = false, ipv6Available = false,
-                lanDnsServers = ConnectionManager.lanDnsServers(app)))
-        RootPolicy.validate(settings, EngineSelection.resolve(request))
+        // Our VPN/guard is stopped only after install() has established the persistent root gate.
+        if (vpnPresent() && !ownVpnPresent()) throw RootFailure(RootError.ROOT_VPN_CONFLICT)
+        val request = request()
+        val settings = request.settings
+        val rules = request.rules
+        val selected = RootLaunchSpec(settings.serviceMode, EngineSelection.resolve(request), settings.tunMtu)
+        RootPolicy.validate(settings, selected.engine)
+        requireExecutables(selected)
         val pm = app.packageManager
         val next = RootUidPlan.resolve(settings, rules, Process.myUid(),
             { runCatching { pm.getPackageUid(it, 0) }.getOrNull() },
             { pm.getPackagesForUid(it)?.toList().orEmpty() })
         val result = RootConfigCompiler.generate(request, next) as? ConfigResult.Success
             ?: throw RootFailure(RootError.ROOT_CONFIG_INVALID)
-        val core = File(app.applicationInfo.nativeLibraryDir, "libyuyroot.so")
-        if (!core.isFile || !core.canExecute()) throw RootFailure(RootError.ROOT_CORE_UNAVAILABLE)
-        networkIdentity = networkKey()
         config = result.json
         plan = next
-        return settings.routeMode.name
+        spec = selected
+        return selected.mode.name
     }
+    private suspend fun request(): ConfigRequest {
+        val original = app.settingsRepository.currentState().requireConnectionSettings()
+        val settings = RootPolicy.sessionSettings(original)
+        val profiles = app.repository.snapshotProfiles()
+        val groups = app.repository.snapshotGroups()
+        val rules = app.repository.snapshotRules()
+        return ConfigRequest(profiles, groups, rules, settings.selectedProfileId, settings,
+            ruleSetDir = app.ruleSetUpdater.directory.absolutePath,
+            availableRuleSets = app.ruleSetUpdater.cachedTags(), workingDir = directory.absolutePath,
+            platform = ConfigPlatform(isAndroid = false, tunAvailable = false, ipv6Available = false,
+                lanDnsServers = ConnectionManager.lanDnsServers(app)))
+    }
+    private fun requireExecutables(selected: RootLaunchSpec) {
+        if (selected.requiredExecutables.any { name ->
+            val executable = File(app.applicationInfo.nativeLibraryDir, name)
+            !executable.isFile || !executable.canExecute()
+        }) throw RootFailure(RootError.ROOT_CORE_UNAVAILABLE)
+    }
+    override fun engineName(): String = spec?.engine?.name.orEmpty()
     override suspend fun claim() {
         // Cross-mode exclusion marker precedes any firewall mutation.
-        write("claimed", "root-tproxy-v1\n")
+        write("claimed", "root-runtime-v2\n")
         if (File(directory, "owned").exists()) command("block", "ROOT_BLOCKED", RootError.ROOT_RULE_INSTALL_FAILED)
-        write("config.json", checkNotNull(config))
-        writePlan(checkNotNull(plan))
+        val selected = checkNotNull(spec)
+        write(selected.configName, checkNotNull(config))
+        if (selected.bridge) write(RootLaunchSpec.BRIDGE_CONFIG_NAME, selected.bridgeConfig)
+        writePlan(checkNotNull(plan), selected)
+        write("session.meta", selected.mode.name + "\n" + selected.engine.name + "\n")
         heartbeat()
     }
-    private fun writePlan(plan: RootUidPlan) {
+    private fun writePlan(plan: RootUidPlan, selected: RootLaunchSpec) {
         val ownerStart = File("/proc/self/stat").readText().substringAfterLast(") ").split(' ')[19]
-        val core = File(app.applicationInfo.nativeLibraryDir, "libyuyroot.so").absolutePath
+        fun executable(name: String) = RootQuote.word(File(app.applicationInfo.nativeLibraryDir, name).absolutePath)
         write("plan.sh", listOf(
+            "MODE=" + RootQuote.word(selected.mode.name),
+            "ENGINE=" + RootQuote.word(selected.engine.name),
             "APP_UID=" + plan.appUid,
             "SCOPE=" + if (plan.allowlist) "allow" else "deny",
             "SCOPE_UIDS=" + RootQuote.word(plan.scopeUids.sorted().joinToString(" ")),
             "CHANNEL_UIDS=" + RootQuote.word(plan.channelUids.joinToString(" ")),
             "PORTS=" + RootQuote.word(plan.ports.joinToString(" ")),
-            "CORE=" + RootQuote.word(core),
+            "CORE=" + executable(selected.coreName),
+            "CONFIG=" + RootQuote.word(File(directory, selected.configName).absolutePath),
+            "BRIDGE=" + executable(RootLaunchSpec.BRIDGE_NAME),
+            "BRIDGE_CONFIG=" + RootQuote.word(File(directory, RootLaunchSpec.BRIDGE_CONFIG_NAME).absolutePath),
+            "BPF=" + executable(RootLaunchSpec.BPF_NAME),
+            "TUN_NAME=" + RootQuote.word(RootPolicy.TUN_NAME),
             "OWNER_PID=" + Process.myPid(), "OWNER_START=" + ownerStart,
         ).joinToString("\n", postfix = "\n"))
     }
     override suspend fun install() { command("install", "ROOT_RULES_INSTALLED", RootError.ROOT_RULE_INSTALL_FAILED) }
+    override suspend fun handoff() {
+        if (ownVpnPresent()) {
+            ConnectionManager.stopService(app)
+            val stopped = withTimeoutOrNull(15_000) {
+                while (ownVpnPresent() || vpnPresent()) delay(100)
+                true
+            } ?: false
+            if (!stopped) throw RootFailure(RootError.ROOT_VPN_CONFLICT)
+        }
+        if (vpnPresent()) throw RootFailure(RootError.ROOT_VPN_CONFLICT)
+        networkIdentity = networkKey()
+        heartbeat()
+    }
     override suspend fun launch() {
         if (vpnPresent()) throw RootFailure(RootError.ROOT_VPN_CONFLICT)
         write("events", "")
@@ -125,8 +178,8 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         command("stop", "ROOT_CLEANUP_CONFIRMED", RootError.ROOT_CLEANUP_FAILED)
         if (File(directory, "owned").exists()) throw RootFailure(RootError.ROOT_CLEANUP_FAILED)
         if (File(directory, "claimed").exists() && !File(directory, "claimed").delete()) throw RootFailure(RootError.ROOT_STORAGE_FAILED)
-        plan = null; config = null
-        File(directory, "config.json").delete()
+        plan = null; config = null; spec = null
+        for (name in listOf("config.json", "config.yaml", RootLaunchSpec.BRIDGE_CONFIG_NAME, "session.meta")) File(directory, name).delete()
     }
     private fun networkKey(): String {
         val cm = app.getSystemService(ConnectivityManager::class.java)
@@ -154,14 +207,14 @@ internal class AndroidRootEffects(private val app: YuyBoxApp) : RootSessionContr
         heartbeat()
         return null
     }
-    private fun invocation(action: String): String = "/system/bin/sh " + RootQuote.word(File(directory, "control.sh").absolutePath) +
-        " " + RootQuote.word(directory.absolutePath) + " " + RootQuote.word(action)
+    private fun invocation(action: String, arguments: List<String> = emptyList()): String = "/system/bin/sh " + RootQuote.word(File(directory, "control.sh").absolutePath) +
+        (listOf(directory.absolutePath, action) + arguments).joinToString(separator = " ", prefix = " ", transform = RootQuote::word)
     private suspend fun commandOrNull(action: String, expected: String): Boolean = runCatching {
         val result = shell.run(invocation(action))
         result.ok && result.output.lineSequence().any { it == expected }
     }.getOrDefault(false)
-    private suspend fun command(action: String, expected: String, fallback: RootError) {
-        val result = shell.run(invocation(action))
+    private suspend fun command(action: String, expected: String, fallback: RootError, arguments: List<String> = emptyList()) {
+        val result = shell.run(invocation(action, arguments))
         if (!result.ok || result.output.lineSequence().none { it == expected }) {
             throw RootFailure(result.output.lineSequence().mapNotNull { line -> RootError.entries.firstOrNull { it.name == line } }.firstOrNull() ?: fallback)
         }

@@ -11,10 +11,15 @@ object RootRuntime {
     internal val commands = RootCommandGate()
     val status = MutableStateFlow(RootStatus())
     fun directory(context: Context) = File(context.filesDir, "root-tproxy")
-    fun hasResidual(context: Context): Boolean = File(directory(context), "claimed").exists() || File(directory(context), "owned").exists()
+    fun hasResidual(context: Context): Boolean = listOf("claimed", "owned", "probe.owned", "bpf.state").any { File(directory(context), it).exists() }
     fun blocksVpn(context: Context): Boolean = hasResidual(context) || status.value.blocksVpn
     fun restore(context: Context) {
-        if (hasResidual(context) && !status.value.blocksVpn) status.value = RootStatus(RootPhase.FAILED_BLOCKED)
+        if (hasResidual(context) && !status.value.blocksVpn) {
+            val metadata = runCatching { File(directory(context), "session.meta").takeIf { it.length() <= 128 }?.readLines() }.getOrNull().orEmpty()
+            val mode = metadata.getOrNull(0)?.takeIf { name -> com.yuybox.core.model.ServiceMode.entries.any { it.isRoot && it.name == name } }.orEmpty()
+            val engine = metadata.getOrNull(1)?.takeIf { name -> com.yuybox.core.model.KernelEngine.entries.any { it.name == name } }.orEmpty()
+            status.value = RootStatus(RootPhase.FAILED_BLOCKED, mode = mode, engine = engine)
+        }
     }
     fun dispatch(context: Context, action: String, userInitiated: Boolean = true) {
         restore(context)

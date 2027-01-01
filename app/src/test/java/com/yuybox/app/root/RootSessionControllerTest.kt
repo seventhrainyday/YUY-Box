@@ -20,8 +20,10 @@ class RootSessionControllerTest {
         override suspend fun probe() = effect("probe")
         override suspend fun authorizeCleanup() { if (cleanupWithoutCapabilityProbe) effect("authorize"); else probe() }
         override suspend fun prepare(): String { effect("prepare"); return "RULE" }
+        override fun engineName() = "MIHOMO"
         override suspend fun claim() { effect("claim"); owned = true; if (claimFailureAfterWrite) throw RootFailure(RootError.ROOT_STORAGE_FAILED) }
         override suspend fun install() { effect("install"); pause?.await() }
+        override suspend fun handoff() = effect("handoff")
         override suspend fun launch() = effect("launch")
         override suspend fun confirm() = effect("confirm")
         override suspend fun release() = effect("release")
@@ -32,13 +34,14 @@ class RootSessionControllerTest {
         val effects = Effects(); val states = mutableListOf<RootStatus>()
         val c = RootSessionController(effects, states::add)
         c.start(c.accept())
-        assertEquals(listOf("probe", "prepare", "claim", "install", "launch", "confirm", "release"), effects.calls)
+        assertEquals(listOf("prepare", "probe", "claim", "install", "handoff", "launch", "confirm", "release"), effects.calls)
         assertEquals(RootPhase.RUNNING, states.last().phase)
+        assertEquals("MIHOMO", states.last().engine)
         c.stop(c.accept()); c.stop(c.accept())
         assertEquals(RootPhase.STOPPED, states.last().phase)
     }
     @Test fun everyFailureAfterClaimKeepsBlockAndNeverStopsAutomatically() = runTest {
-        for (stage in listOf("install", "launch", "confirm", "release")) {
+        for (stage in listOf("install", "handoff", "launch", "confirm", "release")) {
             val effects = Effects().apply { failure = stage }; val states = mutableListOf<RootStatus>()
             val c = RootSessionController(effects, states::add)
             c.start(c.accept())
@@ -51,7 +54,26 @@ class RootSessionControllerTest {
         val effects = Effects().apply { failure = "probe" }; val states = mutableListOf<RootStatus>()
         val c = RootSessionController(effects, states::add); c.start(c.accept())
         assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
-        assertFalse(states.last().blocksVpn); assertEquals(listOf("probe"), effects.calls)
+        assertFalse(states.last().blocksVpn); assertEquals(listOf("prepare", "probe"), effects.calls)
+    }
+    @Test fun invalidSelectionNeverRequestsSuOrDisturbsVpn() = runTest {
+        val effects = Effects().apply { failure = "prepare" }; val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add); c.start(c.accept())
+        assertEquals(listOf("prepare"), effects.calls)
+        assertEquals(RootPhase.FAILED_UNOWNED, states.last().phase)
+    }
+    @Test fun handoffFailureNeverLaunchesAndKeepsPersistentBlock() = runTest {
+        val effects = Effects().apply { failure = "handoff" }; val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add); c.start(c.accept())
+        assertEquals(listOf("prepare", "probe", "claim", "install", "handoff", "block"), effects.calls)
+        assertEquals(RootPhase.FAILED_BLOCKED, states.last().phase)
+    }
+    @Test fun faultRetainsAppliedModeAndEngine() = runTest {
+        val effects = Effects(); val states = mutableListOf<RootStatus>()
+        val c = RootSessionController(effects, states::add); val token = c.accept()
+        c.start(token); c.fault(token, RootError.ROOT_PROCESS_DIED)
+        assertEquals("RULE", states.last().mode)
+        assertEquals("MIHOMO", states.last().engine)
     }
     @Test fun persistedClaimSurvivesPartialStorageFailure() = runTest {
         val effects = Effects().apply { claimFailureAfterWrite = true }; val states = mutableListOf<RootStatus>()
