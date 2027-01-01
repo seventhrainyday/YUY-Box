@@ -46,6 +46,15 @@ if tool=='ip':
   done(output=s.get('addresses4','1: lo    inet 127.0.0.1/8 scope host lo\n2: wlan0    inet 192.0.2.2/24 brd 192.0.2.255 scope global wlan0\n'))
  if a==['-o','-6','addr','show']:
   done(output=s.get('addresses6','1: lo    inet6 ::1/128 scope host\n2: wlan0    inet6 fe80::2/64 scope link\n2: wlan0    inet6 2001:db8::2/64 scope global\n'))
+ if a==['-4','-N','route','show','table','all']:
+  own_table=s.get('route_table','20200')
+  own='local default dev lo table '+own_table+' scope host\n' if s['route'] else ''
+  routes=[]
+  for table,route in s.get('foreign_routes',{}).items():
+   fields=route.split()
+   if 'table' in fields: fields[fields.index('table')+1]=table
+   routes.append(' '.join(fields)+'\n')
+  done(output=own+''.join(routes))
  if a[:4]==['-4','rule','show'] or a[:3]==['-4','rule','show']: done(output='\n'.join(s['rules'])+'\n' if s['rules'] else '')
  if a[:3]==['-4','route','show']:
   table=a[a.index('table')+1]
@@ -320,8 +329,22 @@ class RootFirewallTest(unittest.TestCase):
         self.assertEqual(0,result.returncode,result.stdout+result.stderr)
         self.assertIn('ROOT_RULE_AVOIDED kind=table value=20200',result.stdout)
         self.assertEqual('20201',self.snapshot()['route_table'])
+        self.assertIn(['ip','-4','-N','route','show','table','all'],self.snapshot()['calls'])
         self.assertEqual(0,self.run_control('stop').returncode)
         self.assertEqual(state['foreign_routes'],self.snapshot()['foreign_routes'])
+
+    def test_named_route_alias_numeric_dump_failure_cannot_confirm_stop(self):
+        state=self.snapshot(); state['foreign_routes']={'20200':'local default dev lo table foreign scope host\n'}
+        self.state.write_text(json.dumps(state))
+        self.assertEqual(0,self.run_control('install').returncode)
+        result=self.run_control('stop','ip -4 -N route show table all')
+        self.assertNotEqual(0,result.returncode)
+        self.assertNotIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        self.assertTrue((self.work/'owned').exists())
+        self.assertTrue((self.work/'network.state').exists())
+        self.assert_protected(self.snapshot())
+        self.assertEqual(state['foreign_routes'],self.snapshot()['foreign_routes'])
+        self.assertEqual(0,self.run_control('stop').returncode)
 
     def test_foreign_priority_is_avoided_and_preserved(self):
         state=self.snapshot(); state['rules']=['9000: from all lookup 100']; self.state.write_text(json.dumps(state))

@@ -101,7 +101,11 @@ readroutes() {
     allroutes=$(ip -4 route show table all) || return 1
     if routes=$(ip -4 route show table "$ROUTE_TABLE" 2>/dev/null); then return 0; fi
     # Some ip versions fail on an absent table. Accept only a complete dump proving absence;
-    # an unknown table alias could name 20200, so it cannot prove that cleanup succeeded.
+    # resolve other applications' table aliases numerically before checking the selected ID.
+    # A failed numeric dump or an unresolved alias cannot prove that cleanup succeeded.
+    if printf '%s\n' "$allroutes" | awk '{ for (i = 1; i < NF; i++) if ($i == "table") { t = $(i + 1); if (t !~ /^[0-9]+$/ && t != "local" && t != "main" && t != "default") alias = 1 } } END { exit !alias }'; then
+        allroutes=$(ip -4 -N route show table all) || return 1
+    fi
     if printf '%s\n' "$allroutes" | awk -v selected="$ROUTE_TABLE" '{ for (i = 1; i < NF; i++) if ($i == "table") { t = $(i + 1); if (t == selected || (t !~ /^[0-9]+$/ && t != "local" && t != "main" && t != "default")) bad = 1 } } END { exit !bad }'; then return 1; fi
     routes=''
 }
