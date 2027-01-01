@@ -8,6 +8,8 @@ root 启停和重建按命令代次串行，建立持久阻断后再交接；核
 
 能力探测失败按身份、工具、路由、策略、owner/MARK/CONNMARK、TPROXY TCP/UDP、REDIRECT TCP/UDP、TUN、BPF、阻断与清理步骤区分错误码。日志保留具体命令、真实退出码及脱敏 stderr；首个失败与后续清理失败分别记录，空 stderr 明示为空。su 标准输出与错误输出独立采集，授权管理器的 stderr 提示不再干扰 root 身份判断。凭据、外部地址和私有路径在日志入口脱敏。
 
+修复 root 探测和启动对未使用的 IPv6 mangle 能力的额外要求，IPv6 继续按 filter 规则阻断；REDIRECT 不再要求 MARK target 或 TPROXY。旧 probe 残留继续保守核查，新记录按实际表精确清理。
+
 [设计与事务](docs/2.0.0-root-tproxy-design.md) · [完整验证清单](docs/2.0.0-root-tproxy-validation.md)。最终同 HEAD CI 要求 JVM、双 API、双 lint、47 场景普通 parser、17 组合 root parser、五 CLI 四 ABI ELF、Android 加载、BPF namespace 和签名证据。CI 和容器结果不代表 OEM/SELinux 真机数据面通过；只在功能、自检与 CI 完成后交付最终测试包，本分支不合 main、不打 tag、不发 Release。
 
 ## 1.0.18（2026-12-31）

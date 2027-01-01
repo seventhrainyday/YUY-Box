@@ -27,10 +27,10 @@ for pattern,details in json.loads(os.environ.get('YUY_ROOT_FAILURES','{}')).item
 if os.environ.get('YUY_ROOT_FAIL') and os.environ['YUY_ROOT_FAIL'] in call:
  done(91,error=os.environ.get('YUY_ROOT_FAIL_STDERR','injected adapter failure\n'))
 if tool=='id': done(output=os.environ.get('YUY_ROOT_UID','0')+'\n')
-if tool=='cat':
+if tool in ('cat','rmdir','rm'):
  import subprocess
- result=subprocess.run(['/bin/cat',*a],capture_output=True,text=True)
- done(result.returncode,result.stdout)
+ result=subprocess.run(['/bin/'+tool,*a],capture_output=True,text=True)
+ done(result.returncode,result.stdout,result.stderr)
 if tool=='root-core':
  s['native_asset_dir']=os.environ.get('XRAY_LOCATION_ASSET')
  done(71)  # Refuse the fixture config before a supervisor can be spawned.
@@ -358,12 +358,15 @@ class RootFirewallTest(unittest.TestCase):
             ('ip -4 rule show','policy_rules','RULE'),
             ('iptables -w 5 -t mangle -S','iptables_mangle_inspect','CHAIN'),
             ('iptables -w 5 -t mangle -N YB_R_PROBE','iptables_mangle_create','CHAIN'),
-            ('iptables -w 5 -t mangle -A YB_R_PROBE -m owner','iptables_owner_mark','OWNER'),
+            ('iptables -w 5 -t mangle -A YB_R_PROBE -m owner','iptables_owner','OWNER'),
             ('iptables -w 5 -t mangle -A YB_R_PROBE -m connmark','iptables_connmark','CONNMARK'),
             ('iptables -w 5 -t mangle -A YB_R_PROBE -m addrtype','iptables_addrtype','ADDRTYPE'),
             ('iptables -w 5 -t mangle -A YB_R_PROBE -p tcp -j TPROXY','tproxy_tcp','TPROXY_TCP'),
             ('iptables -w 5 -t mangle -A YB_R_PROBE -p udp -j TPROXY','tproxy_udp','TPROXY_UDP'),
-            ('ip6tables -w 5 -t mangle -A YB_R_PROBE -m owner','ip6tables_owner_mark','OWNER'),
+            ('ip6tables -w 5 -t filter -A YB_R_PROBE -m owner','ip6tables_owner','OWNER'),
+            ('ip6tables -w 5 -t filter -A YB_R_PROBE -m addrtype','ip6tables_addrtype','ADDRTYPE'),
+            ('ip6tables -w 5 -t filter -A YB_R_PROBE -j DROP','ip6tables_filter_drop','FILTER'),
+            ('iptables -w 5 -t mangle -A YB_R_PROBE -j MARK','ipv4_mark','MARK'),
             ('iptables -w 5 -t nat -N YB_R_PROBE','nat_create','CHAIN'),
             ('iptables -w 5 -t nat -A YB_R_PROBE -p tcp','redirect_tcp','REDIRECT_TCP'),
             ('iptables -w 5 -t nat -A YB_R_PROBE -p udp','redirect_udp','REDIRECT_UDP'),
@@ -431,7 +434,7 @@ class RootFirewallTest(unittest.TestCase):
         self.assertIn('code=ROOT_PROBE_CONFLICT_FAILED exit=0',result.stdout)
         self.assertIn('ROOT_PROBE_STDERR <empty>',result.stdout)
         self.assertFalse((self.work/'probe.owned').exists())
-        self.assertEqual(state['chains'],self.snapshot()['chains'])
+        self.assertEqual(state['chains']['iptables:mangle'],self.snapshot()['chains']['iptables:mangle'])
         self.assertFalse(any('-F' in c or '-X' in c for c in self.snapshot()['calls']))
 
     def test_probe_absent_private_route_table_is_valid_but_ambiguous_failure_is_reported(self):
@@ -468,6 +471,86 @@ class RootFirewallTest(unittest.TestCase):
                     self.assertNotEqual(0,result.returncode)
                     self.assertIn('step=bpf_capability code=ROOT_PROBE_BPF_FAILED exit=91',result.stdout)
                     self.assertIn('ROOT_PROBE_COMMAND '+str(self.bin/'root-bpf')+' probe',result.stdout)
+
+    def test_unused_ipv6_mangle_is_not_required_by_new_probe_install_or_stop(self):
+        for mode in ('ROOT_TPROXY','ROOT_REDIRECT'):
+            with self.subTest(mode=mode):
+                self.selection(mode)
+                result=self.run_control('probe','ip6tables -w 5 -t mangle')
+                self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+                result=self.run_control('install','ip6tables -w 5 -t mangle')
+                self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+                self.assert_protected(self.snapshot())
+                self.assertNotIn('ip6tables:mangle',self.snapshot()['chains'])
+                result=self.run_control('stop','ip6tables -w 5 -t mangle')
+                self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+
+    def test_redirect_probe_does_not_require_mark_target_or_tproxy(self):
+        self.selection('ROOT_REDIRECT')
+        failures={'-j MARK':[71,'unavailable target\n'],'-j TPROXY':[72,'unavailable target\n']}
+        result=self.run_control('probe',overrides={'YUY_ROOT_FAILURES':json.dumps(failures)})
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertFalse(any('-j' in c and c[c.index('-j')+1] in ('MARK','TPROXY') for c in self.snapshot()['calls']))
+
+    def test_new_probe_cleanup_journal_retries_without_unused_ipv6_mangle(self):
+        result=self.run_control('probe','iptables -w 5 -t mangle -F YB_R_PROBE')
+        self.assertNotEqual(0,result.returncode)
+        self.assertEqual('probe-v2\n',(self.work/'probe.owned').read_text())
+        result=self.run_control('probe','ip6tables -w 5 -t mangle')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertFalse((self.work/'probe.owned').exists())
+
+    def test_legacy_probe_cleanup_still_requires_proof_of_old_ipv6_chain_removal(self):
+        state=self.snapshot()
+        state['chains']['ip6tables:mangle']={'OUTPUT':[],'PREROUTING':[],'YB_R_PROBE':[['-j','RETURN']]}
+        self.state.write_text(json.dumps(state))
+        (self.work/'probe.owned').touch()
+        result=self.run_control('probe','ip6tables -w 5 -t mangle -S')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('step=ip6tables_mangle_cleanup_list code=ROOT_PROBE_CLEANUP_FAILED exit=91',result.stdout)
+        self.assertTrue((self.work/'probe.owned').exists())
+        self.assertIn('YB_R_PROBE',self.snapshot()['chains']['ip6tables:mangle'])
+        result=self.run_control('probe')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        self.assertNotIn('YB_R_PROBE',self.snapshot()['chains']['ip6tables:mangle'])
+        self.assertFalse((self.work/'probe.owned').exists())
+
+    def test_diagnostic_cleanup_failure_is_reported_without_network_ownership_and_retried(self):
+        for tool,step in (('rm','diagnostic_files'),('rmdir','diagnostic_directory')):
+            with self.subTest(tool=tool):
+                adapter=self.bin/tool
+                adapter.write_text(ADAPTER.replace('#!/usr/bin/env python3','#!'+sys.executable,1)); adapter.chmod(0o700)
+                failure=tool+(' -f ' if tool=='rm' else ' ')+str(self.work)+'/probe.diagnostic.'
+                result=self.run_control('probe',failure)
+                self.assertNotEqual(0,result.returncode)
+                self.assertIn('step='+step+' code=ROOT_PROBE_CLEANUP_FAILED exit=91',result.stdout)
+                self.assertIn('ROOT_PROBE_COMMAND '+failure,result.stdout)
+                self.assertFalse((self.work/'probe.owned').exists())
+                directories=list(self.work.glob('probe.diagnostic.*'))
+                self.assertEqual(1,len(directories))
+                self.assertEqual(0o700,directories[0].stat().st_mode & 0o777)
+                for output in directories[0].iterdir(): self.assertEqual(0o600,output.stat().st_mode & 0o777)
+                result=self.run_control('probe')
+                self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+                self.assertFalse(list(self.work.glob('probe.diagnostic.*')))
+
+    def test_diagnostic_recovery_refuses_symlinks_and_preserves_foreign_files(self):
+        unrelated=self.work/'probe.diagnostic.foreign.12345'; unrelated.mkdir()
+        (unrelated/'out').write_text('untouched')
+        outside=self.base/'outside'; outside.mkdir()
+        (outside/'out').write_text('untouched')
+        diagnostic=self.work/'probe.diagnostic.12345'; diagnostic.symlink_to(outside,target_is_directory=True)
+        result=self.run_control('probe')
+        self.assertNotEqual(0,result.returncode)
+        self.assertIn('step=diagnostic_symlink code=ROOT_PROBE_CLEANUP_FAILED exit=1',result.stdout)
+        self.assertEqual('untouched',(outside/'out').read_text())
+        diagnostic.unlink(); diagnostic.mkdir()
+        (diagnostic/'foreign').write_text('untouched')
+        result=self.run_control('probe')
+        self.assertNotEqual(0,result.returncode)
+        self.assertEqual('untouched',(diagnostic/'foreign').read_text())
+        self.assertEqual('untouched',(unrelated/'out').read_text())
+        self.assertFalse((self.work/'probe.owned').exists())
 
     def test_all_supported_mode_engine_plans_install_and_clean_their_capture_graph(self):
         modes=('ROOT_TPROXY','ROOT_TUN','ROOT_EBPF','ROOT_TUN2SOCKS','ROOT_BPF2SOCKS','ROOT_REDIRECT')

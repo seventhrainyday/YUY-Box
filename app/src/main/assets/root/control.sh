@@ -194,22 +194,70 @@ probe_removechain() {
         probe_run "${FAMILY}_${probe_table}_cleanup_delete" ROOT_PROBE_CLEANUP_FAILED "$FAMILY" -w 5 -t "$probe_table" -X YB_R_PROBE || return 1
     fi
 }
+# Diagnostics alone do not claim network ownership. Reclaim only this private, fixed file set;
+# never recurse into an unknown directory or follow a symlink.
+cleanprobefiles() {
+    for probe_directory in "$WORK"/probe.diagnostic.*; do
+        [ "$probe_directory" != "${PROBE_TMP:-}" ] || continue
+        probe_directory_name=${probe_directory##*/}
+        probe_directory_pid=${probe_directory_name#probe.diagnostic.}
+        case "$probe_directory_pid" in ''|*[!0-9]*) continue;; esac
+        [ -e "$probe_directory" ] || [ -L "$probe_directory" ] || continue
+        if [ "$ACTION" = probe ]; then
+            probe_run diagnostic_symlink ROOT_PROBE_CLEANUP_FAILED test ! -L "$probe_directory" || return 1
+            probe_run diagnostic_files ROOT_PROBE_CLEANUP_FAILED rm -f "$probe_directory/out" "$probe_directory/err" || return 1
+            probe_run diagnostic_directory ROOT_PROBE_CLEANUP_FAILED rmdir "$probe_directory" || return 1
+        else
+            [ ! -L "$probe_directory" ] || return 1
+            rm -f "$probe_directory/out" "$probe_directory/err" || return 1
+            rmdir "$probe_directory" || return 1
+        fi
+    done
+}
+probe_finish() {
+    PROBE_FINISH_ATTEMPTED=1
+    if probe_finish_stderr=$(rm -f "$PROBE_TMP/out" "$PROBE_TMP/err" 2>&1); then :; else
+        probe_finish_exit=$?
+        probe_report diagnostic_files ROOT_PROBE_CLEANUP_FAILED "$probe_finish_exit" "$probe_finish_stderr" rm -f "$PROBE_TMP/out" "$PROBE_TMP/err"
+        return 1
+    fi
+    if probe_finish_stderr=$(rmdir "$PROBE_TMP" 2>&1); then :; else
+        probe_finish_exit=$?
+        probe_report diagnostic_directory ROOT_PROBE_CLEANUP_FAILED "$probe_finish_exit" "$probe_finish_stderr" rmdir "$PROBE_TMP"
+        return 1
+    fi
+    PROBE_TMP_OWNED=0
+}
 cleanprobe() {
     if [ -f "$WORK/probe.owned" ]; then
         if [ "$ACTION" = probe ]; then
-            for FAMILY in iptables ip6tables; do probe_removechain mangle || return 1; done
-            FAMILY=iptables; probe_removechain nat || return 1
+            probe_run cleanup_version ROOT_PROBE_CLEANUP_FAILED cat "$WORK/probe.owned" || return 1
+            probe_version=$(cat "$PROBE_TMP/out")
+        else probe_version=$(cat "$WORK/probe.owned") || return 1; fi
+        case "$probe_version" in
+            probe-v2) probe_objects='iptables:filter ip6tables:filter iptables:mangle iptables:nat';;
+            '') probe_objects='iptables:mangle ip6tables:mangle iptables:nat';;
+            *)
+                if [ "$ACTION" = probe ]; then
+                    probe_report cleanup_version ROOT_PROBE_CLEANUP_FAILED 0 'Unrecognized probe ownership journal' cat "$WORK/probe.owned"
+                fi
+                return 1;;
+        esac
+        for probe_object in $probe_objects; do
+            FAMILY=${probe_object%%:*}; probe_cleanup_table=${probe_object#*:}
+            if [ "$ACTION" = probe ]; then probe_removechain "$probe_cleanup_table" || return 1
+            else removechain "$probe_cleanup_table" YB_R_PROBE || return 1; fi
+        done
+        if [ "$ACTION" = probe ]; then
             probe_run cleanup_journal ROOT_PROBE_CLEANUP_FAILED rm -f "$WORK/probe.owned" || return 1
-        else
-            for FAMILY in iptables ip6tables; do removechain mangle YB_R_PROBE || return 1; done
-            FAMILY=iptables; removechain nat YB_R_PROBE || return 1
-            rm -f "$WORK/probe.owned" || return 1
-        fi
+        else rm -f "$WORK/probe.owned" || return 1; fi
     fi
+    cleanprobefiles
 }
 probe_abort() {
     # Cleanup diagnostics follow the original error; neither the first failure nor ownership is lost.
     cleanprobe || :
+    probe_finish || :
     fail "$PROBE_FIRST_ERROR"
 }
 probe_absent() {
@@ -224,6 +272,7 @@ probe() {
     PROBE_FIRST_ERROR=''
     PROBE_TMP="$WORK/probe.diagnostic.$$"
     PROBE_TMP_OWNED=0
+    PROBE_FINISH_ATTEMPTED=0
     umask 077
     if probe_init_stderr=$(mkdir -m 700 "$PROBE_TMP" 2>&1); then PROBE_TMP_OWNED=1; else
         probe_init_exit=$?
@@ -238,6 +287,7 @@ probe() {
     for tool in ip iptables ip6tables readlink nohup; do
         probe_run "tool_$tool" ROOT_PROBE_TOOL_FAILED command -v "$tool" || probe_abort
     done
+    cleanprobefiles || probe_abort
     probe_run route_all ROOT_PROBE_ROUTE_FAILED ip -4 route show table all || probe_abort
     allroutes=$(cat "$PROBE_TMP/out")
     if probe_capture ip -4 route show table 20200; then routes=$(cat "$PROBE_TMP/out"); else
@@ -262,26 +312,46 @@ probe() {
         probe_run bpf_capability ROOT_PROBE_BPF_FAILED "$BPF" probe || probe_abort
     fi
     cleanprobe || probe_abort
-    for FAMILY in iptables ip6tables; do probe_absent mangle || probe_abort; done
-    FAMILY=iptables; probe_absent nat || probe_abort
-    probe_run ownership_journal ROOT_PROBE_STORAGE_FAILED touch "$WORK/probe.owned" || probe_abort
     for FAMILY in iptables ip6tables; do
-        probe_run "${FAMILY}_mangle_create" ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t mangle -N YB_R_PROBE || probe_abort
-        probe_run "${FAMILY}_owner_mark" ROOT_PROBE_OWNER_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m owner --uid-owner "$APP_UID" -j MARK --set-xmark 0x01000000/0x01000000 || probe_abort
-        probe_run "${FAMILY}_connmark" ROOT_PROBE_CONNMARK_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m connmark --mark 0x59550000/0xffff0000 -j CONNMARK --set-xmark 0x59550000/0xffffffff || probe_abort
-        probe_run "${FAMILY}_addrtype" ROOT_PROBE_ADDRTYPE_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m addrtype --dst-type LOCAL -j RETURN || probe_abort
-        if [ "$FAMILY:$CAPTURE" = iptables:tproxy ]; then
-            probe_run tproxy_tcp ROOT_PROBE_TPROXY_TCP_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -p tcp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || probe_abort
-            probe_run tproxy_udp ROOT_PROBE_TPROXY_UDP_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -p udp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || probe_abort
-        fi
-        probe_removechain mangle || probe_abort
+        probe_absent filter || probe_abort
+    done
+    FAMILY=iptables; probe_absent mangle || probe_abort; probe_absent nat || probe_abort
+    if probe_journal_stderr=$({ printf 'probe-v2\n' > "$WORK/probe.owned"; } 2>&1); then :; else
+        probe_journal_exit=$?
+        probe_report ownership_journal ROOT_PROBE_STORAGE_FAILED "$probe_journal_exit" "$probe_journal_stderr" printf 'probe-v2\n' '>' "$WORK/probe.owned"
+        probe_abort
+    fi
+    for FAMILY in iptables ip6tables; do
+        probe_run "${FAMILY}_filter_create" ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t filter -N YB_R_PROBE || probe_abort
+        probe_run "${FAMILY}_owner" ROOT_PROBE_OWNER_FAILED "$FAMILY" -w 5 -t filter -A YB_R_PROBE -m owner --uid-owner "$APP_UID" -j RETURN || probe_abort
+        probe_run "${FAMILY}_addrtype" ROOT_PROBE_ADDRTYPE_FAILED "$FAMILY" -w 5 -t filter -A YB_R_PROBE -m addrtype --dst-type LOCAL -j RETURN || probe_abort
+        probe_run "${FAMILY}_filter_drop" ROOT_PROBE_FILTER_FAILED "$FAMILY" -w 5 -t filter -A YB_R_PROBE -j DROP || probe_abort
+        probe_removechain filter || probe_abort
     done
     FAMILY=iptables
+    for proto in tcp udp; do
+        probe_run "ipv4_guard_$proto" ROOT_PROBE_FILTER_FAILED "$FAMILY" -w 5 -t filter -N YB_R_PROBE || probe_abort
+        probe_run "ipv4_guard_$proto" ROOT_PROBE_FILTER_FAILED "$FAMILY" -w 5 -t filter -A YB_R_PROBE -p "$proto" -d 127.0.0.1 --dport 12380:12508 -m owner ! --uid-owner 0 -m conntrack ! --ctstate DNAT -m mark ! --mark 0x01000000/0x01000000 -j DROP || probe_abort
+        probe_removechain filter || probe_abort
+    done
+    probe_run iptables_mangle_create ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t mangle -N YB_R_PROBE || probe_abort
+    probe_run iptables_owner ROOT_PROBE_OWNER_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m owner --uid-owner "$APP_UID" -j RETURN || probe_abort
+    probe_run iptables_connmark ROOT_PROBE_CONNMARK_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m connmark --mark 0x59550000/0xffff0000 -j CONNMARK --set-xmark 0x59550000/0xffffffff || probe_abort
+    probe_run iptables_addrtype ROOT_PROBE_ADDRTYPE_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -m addrtype --dst-type LOCAL -j RETURN || probe_abort
+    if [ "$CAPTURE" != redirect ]; then
+        probe_run ipv4_mark ROOT_PROBE_MARK_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -j MARK --set-xmark 0x01000000/0x01000000 || probe_abort
+    fi
+    if [ "$CAPTURE" = tproxy ]; then
+        probe_run tproxy_tcp ROOT_PROBE_TPROXY_TCP_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -p tcp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || probe_abort
+        probe_run tproxy_udp ROOT_PROBE_TPROXY_UDP_FAILED "$FAMILY" -w 5 -t mangle -A YB_R_PROBE -p udp -j TPROXY --on-ip 127.0.0.1 --on-port 12380 --tproxy-mark 0x01000000/0x01000000 || probe_abort
+    fi
+    probe_removechain mangle || probe_abort
     probe_run nat_create ROOT_PROBE_CHAIN_FAILED "$FAMILY" -w 5 -t nat -N YB_R_PROBE || probe_abort
     probe_run redirect_tcp ROOT_PROBE_REDIRECT_TCP_FAILED "$FAMILY" -w 5 -t nat -A YB_R_PROBE -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || probe_abort
     probe_run redirect_udp ROOT_PROBE_REDIRECT_UDP_FAILED "$FAMILY" -w 5 -t nat -A YB_R_PROBE -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || probe_abort
     probe_removechain nat || probe_abort
     probe_run cleanup_journal ROOT_PROBE_CLEANUP_FAILED rm -f "$WORK/probe.owned" || probe_abort
+    probe_finish || fail "$PROBE_FIRST_ERROR"
     echo ROOT_PROBE_OK
 }
 # Cleanup does not depend on the new mode: a mode change removes its predecessor.
@@ -313,7 +383,7 @@ install() {
     if [ ! -f "$WORK/owned" ]; then
         for FAMILY in iptables ip6tables; do
             for table in filter mangle nat; do
-                [ "$FAMILY:$table" != ip6tables:nat ] || continue
+                case "$FAMILY:$table" in ip6tables:mangle|ip6tables:nat) continue;; esac
                 rules=$(ipt -t "$table" -S) || fail ROOT_RULE_CONFLICT
                 if printf '%s\n' "$rules" | grep -Eq 'YB_R_|0x1000000|0x5955'; then fail ROOT_RULE_CONFLICT; fi
             done
@@ -576,7 +646,7 @@ stopall() {
         mkdir "$WORK/control.lock" || fail ROOT_RULE_CONFLICT
     fi
     echo "$$ $(starttime "$$")" > "$WORK/control.lock/owner"
-    trap 'if [ "${PROBE_TMP_OWNED:-0}" = 1 ]; then rm -f "$PROBE_TMP/out" "$PROBE_TMP/err"; rmdir "$PROBE_TMP"; fi; rm -f "$WORK/control.lock/owner"; rmdir "$WORK/control.lock"' EXIT
+    trap 'if [ "${PROBE_TMP_OWNED:-0}" = 1 ] && [ "${PROBE_FINISH_ATTEMPTED:-0}" = 0 ]; then probe_finish || :; fi; rm -f "$WORK/control.lock/owner"; rmdir "$WORK/control.lock"' EXIT
 }
 case "$ACTION" in
     probe) probe ;;
