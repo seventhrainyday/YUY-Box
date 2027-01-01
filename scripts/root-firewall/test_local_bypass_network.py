@@ -91,7 +91,7 @@ def inside():
         assert 'ROOT_PROBE_OK' in probe.stdout and 'ROOT_LOCAL_BYPASS_FALLBACK' in probe.stdout
         installed = control('install')
         assert 'ROOT_RULES_INSTALLED' in installed.stdout and 'ROOT_LOCAL_BYPASS_FALLBACK' in installed.stdout
-        assert 'ROOT_RULE_SELECTED mark=33554432 connmark=1498808320 table=20201 priority=8998 fallback_priority=8999' in installed.stdout
+        assert 'ROOT_RULE_SELECTED mark=33554432 connmark=1498808320 table=20201 priority=8998 fallback_priority=8999' in installed.stdout, installed.stdout + installed.stderr
         allocation = (work / 'network.state').read_text()
         # Exercise upgrade/residual recovery without accepting chain names alone.
         (work / 'owned').unlink()
