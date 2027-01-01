@@ -657,7 +657,7 @@ selectnetwork() {
             }
         }
         section=="rules" && $1 ~ /^[0-9]+:$/ {
-            pref=$1;sub(/:$/,"",pref);usedpref[pref+0]=1
+            pref=$1;sub(/:$/,"",pref);pref+=0;usedpref[pref]=1
             hasmark=0
             for(i=2;i<NF;i++) {
                 if($i=="fwmark") { mark($(i+1),0,0); hasmark=1 }

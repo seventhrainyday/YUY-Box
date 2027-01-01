@@ -355,6 +355,21 @@ class RootFirewallTest(unittest.TestCase):
         self.assertEqual(0,self.run_control('stop').returncode)
         self.assertEqual(state['rules'],self.snapshot()['rules'])
 
+    def test_default_and_early_system_priorities_are_compared_numerically(self):
+        defaults=['0: from all lookup local', '32766: from all lookup main', '32767: from all lookup default']
+        for foreign, expected in ((None,9000), ('999: from all lookup 100',996),
+                                  ('9000: from all fwmark 0x1000000/0x1000000 lookup 20200',8998)):
+            with self.subTest(foreign=foreign):
+                state=self.snapshot(); state['rules']=defaults+([foreign] if foreign else [])
+                self.state.write_text(json.dumps(state))
+                result=self.run_control('install')
+                self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+                self.assertIn(f'priority={expected} fallback_priority={expected+1}',result.stdout)
+                allocation=(self.work/'network.state').read_text().split()
+                self.assertEqual([str(expected),str(expected+1)],allocation[4:6])
+                self.assertEqual(0,self.run_control('stop').returncode)
+                self.assertEqual(state['rules'],self.snapshot()['rules'])
+
     def test_packet_connmark_priority_and_table_collisions_share_one_persisted_plan(self):
         state=self.snapshot()
         state['chains']['iptables:mangle']={'OUTPUT':[], 'PREROUTING':[], 'THIRD_PARTY':[
