@@ -64,6 +64,13 @@ static void make_filter(struct request *r, unsigned device, unsigned id, unsigne
 }
 static void test_filter_ownership(void) {
     struct request r; struct filter_query q;
+    request_init(&r, RTM_NEWTFILTER, 0, 1);
+    r.t.tcm_parent = FILTER_PARENT; r.t.tcm_info = (FILTER_PRIORITY << 16) | htons(ETH_P_ALL);
+    assert(attribute(&r, TCA_KIND, "bpf", sizeof("bpf")) == 0);
+    q = (struct filter_query){1, 77, 0, 0};
+    assert(filter_message(&r.n, &q) == 0 && !q.seen && !q.conflict);
+    r.t.tcm_handle = FILTER_HANDLE;
+    assert(filter_message(&r.n, &q) == 0 && q.conflict); // An object without identity is never accepted.
     make_filter(&r, 1, 77, TCA_BPF_FLAG_ACT_DIRECT);
     q = (struct filter_query){1, 77, 0, 0};
     assert(filter_message(&r.n, &q) == 0 && q.seen == 1 && !q.conflict);

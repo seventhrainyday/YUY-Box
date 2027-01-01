@@ -329,6 +329,11 @@ static int filter_message(struct nlmsghdr *n, void *context) {
     }
     if (length) return -1;
     if (chain) return 0;
+    /* RTM_GETTFILTER also emits the classifier's protocol/priority header.
+     * cls_bpf dumps it with handle zero and no options, before the actual
+     * filter objects. It carries no program and cannot classify a packet.
+     * Still require the separate, fully identified owned object below. */
+    if (!t->tcm_handle && kind_ok && !options_ok && !id && !flags) return 0;
     if (t->tcm_handle == FILTER_HANDLE && priority == FILTER_PRIORITY) {
         ++q->seen;
         if (!q->expected_id || !kind_ok || !options_ok || id != q->expected_id ||
