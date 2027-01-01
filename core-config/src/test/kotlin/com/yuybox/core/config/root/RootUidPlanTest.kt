@@ -5,7 +5,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RootUidPlanTest {
-    private val settings = AppSettings(routeMode = RouteMode.RULE)
+    private val settings = AppSettings(serviceMode = ServiceMode.ROOT_TPROXY, routeMode = RouteMode.RULE)
     private fun plan(s: AppSettings = settings, rules: List<RouteRule> = emptyList(), shared: Boolean = false) = RootUidPlan.resolve(
         s, rules, 10999, { if (it == "example.app") 10123 else null },
         { if (it == 10123) if (shared) listOf("example.app", "example.shared") else listOf("example.app") else emptyList() },
@@ -34,6 +34,36 @@ class RootUidPlanTest {
         assertCode(RootError.ROOT_EMPTY_ALLOWLIST) { plan(settings.copy(perAppVpnEnabled = true, perAppVpnMode = PerAppVpnMode.ALLOWLIST)) }
         // UID is explicit intent even when the UID has multiple package owners.
         assertEquals(listOf(10123), plan(rules = listOf(rule(RuleType.UID, "10123")), shared = true).channelUids)
+    }
+    @Test fun maximumUidChannelsCannotOverlapTheIndependentDnsListener() {
+        val values = (10000 until 10000 + RootPolicy.MAX_UIDS).joinToString(",")
+        val maximum = plan(rules = listOf(rule(RuleType.UID, values)))
+        assertEquals(RootPolicy.MAX_UIDS + 1, maximum.ports.size)
+        assertTrue(maximum.ports.last() < RootPolicy.DNS_PORT)
+        assertCode(RootError.ROOT_TOO_MANY_UIDS) {
+            plan(rules = listOf(rule(RuleType.UID, "$values,110000")))
+        }
+    }
+    @Test fun tunAndBridgeModesRejectIdentityRulesButKeepCaptureScope() {
+        for (mode in listOf(ServiceMode.ROOT_TUN, ServiceMode.ROOT_EBPF, ServiceMode.ROOT_TUN2SOCKS, ServiceMode.ROOT_BPF2SOCKS)) {
+            val s = settings.copy(serviceMode = mode, perAppVpnEnabled = true,
+                perAppVpnMode = PerAppVpnMode.ALLOWLIST, perAppVpnPackages = listOf("example.app"))
+            assertTrue(plan(s).captures(10123))
+            assertFalse(plan(s).captures(10124))
+            for (type in listOf(RuleType.PACKAGE, RuleType.UID)) {
+                assertCode(RootError.ROOT_APP_RULE_UNSUPPORTED) {
+                    plan(s, listOf(rule(type, if (type == RuleType.PACKAGE) "example.app" else "10123")))
+                }
+            }
+            val inactive = listOf(rule(RuleType.PACKAGE, "missing.app"))
+            assertTrue(plan(s.copy(routeMode = RouteMode.GLOBAL), inactive).channelUids.isEmpty())
+            assertTrue(plan(s.copy(routeMode = RouteMode.DIRECT), inactive).channelUids.isEmpty())
+            val disabled = listOf(rule(RuleType.PACKAGE, "missing.app").copy(enabled = false),
+                rule(RuleType.UID, "invalid").copy(enabled = false))
+            val disabledPlan = plan(s, disabled)
+            assertTrue(disabledPlan.channelUids.isEmpty())
+            assertEquals(setOf(10123), disabledPlan.scopeUids)
+        }
     }
     private fun assertCode(code: RootError, block: () -> Unit) {
         try { block(); fail() } catch (e: RootFailure) { assertEquals(code, e.code) }

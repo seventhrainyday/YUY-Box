@@ -96,8 +96,26 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         return v
     }
 
-    override fun generate(request: ConfigRequest): EngineConfigResult {
-        val issues = EngineCapabilities.validate(request, KernelEngine.MIHOMO)
+    override fun generate(request: ConfigRequest): EngineConfigResult = generate(request, emptySet(), emptyMap(), null)
+
+    /** Only RootConfigCompiler can supply listeners and their exact trusted rule names. */
+    internal fun generateRoot(
+        request: ConfigRequest, inboundTags: Set<String>, overrides: Map<String, Any?>, dnsListen: String? = null,
+    ): EngineConfigResult = generate(request, inboundTags, overrides, dnsListen)
+
+    private fun generate(
+        request: ConfigRequest, rootInboundTags: Set<String>, rootOverrides: Map<String, Any?>, rootDnsListen: String?,
+    ): EngineConfigResult {
+        val validationRequest = request.copy(rules = request.rules.map { rule ->
+            if (rule.type != RuleType.INBOUND || rootInboundTags.isEmpty()) rule else rule.copy(
+                value = RuleValues.split(rule.type, rule.value).joinToString(",") {
+                    if (it in rootInboundTags) "tun-in" else it
+                },
+            )
+        })
+        val issues = EngineCapabilities.validate(validationRequest, KernelEngine.MIHOMO).filterNot {
+            rootInboundTags.isNotEmpty() && it.code == EngineCapabilities.errorCode("NO_INBOUND")
+        }
         val errors = EngineCapabilities.errorsOf(issues).toMutableList()
         val warnings = EngineCapabilities.warningsOf(issues).toMutableList()
         fun err(code: String, path: String, message: String, hint: String = "") {
@@ -950,6 +968,10 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 // (规则体, 目标后的选项后缀)；Mihomo 的目标在选项中前：IP-CIDR,<cidr>,<target>,no-resolve。
                 val bodies = ArrayList<Pair<String, String>>()
                 for (value in values) {
+                    if (rule.type == RuleType.INBOUND && value in rootInboundTags) {
+                        bodies += "IN-NAME,$value" to ""
+                        continue
+                    }
                     if (rule.type == RuleType.PACKAGE) {
                         // Android CMFA 从 TUN 元组查询真实 UID；PROCESS-NAME 无法区分未知或共享 UID。
                         val uid = request.packageUidMap[value.trim()]
@@ -1268,7 +1290,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
         if (!dns.cache) {
             warn("DNS_CACHE_ALWAYS_ON", "settings.dns.cache", "Mihomo 的 DNS 内存缓存常开，无法关闭（只支持 cache-algorithm 调优）", "缓存禁用仅对单次生成近似生效")
         }
-        val dnsMap: Map<String, Any?>? = if (!dnsEnabled) null else LinkedHashMap<String, Any?>().apply {
+        val dnsMap: MutableMap<String, Any?>? = if (!dnsEnabled) null else LinkedHashMap<String, Any?>().apply {
             put("enable", true)
             put("ipv6", dnsIpv6)
             put("enhanced-mode", if (fakeIpActive) "fake-ip" else "redir-host")
@@ -1379,6 +1401,10 @@ object MihomoConfigGenerator : EngineConfigGenerator {
                 "users" to listOf(linkedMapOf("username" to probe.username, "password" to probe.password)),
             ))
         }
+        if (rootDnsListen != null && dnsMap != null) {
+            dnsMap["enable"] = true
+            dnsMap["listen"] = rootDnsListen
+        }
         if (dnsMap != null) root["dns"] = dnsMap
         root["proxies"] = proxies
         if (proxyGroups.isNotEmpty()) root["proxy-groups"] = proxyGroups
@@ -1413,6 +1439,7 @@ object MihomoConfigGenerator : EngineConfigGenerator {
             }
         }
 
+        root.putAll(rootOverrides)
         if (errors.isNotEmpty()) return EngineConfigResult.Failure(engine, errors.distinct())
         if (finalTag.isBlank()) {
             return EngineConfigResult.Failure(engine, listOf(ConfigMessage("NO_ACTIVE_PROFILE", "selectedProfileId", "没有可用的选中节点，无法确定默认出站", "先选择可用节点或切换到直连")))

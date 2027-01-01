@@ -20,6 +20,7 @@ data class RootUidPlan(
             settings: AppSettings, rules: List<RouteRule>, appUid: Int,
             uidForPackage: (String) -> Int?, packagesForUid: (Int) -> List<String>,
         ): RootUidPlan {
+            if (settings.serviceMode.isRoot) RootPolicy.validateAppRules(settings, rules)
             val bindings = linkedMapOf<String, Int>()
             fun resolvePackage(pkg: String): Int {
                 val uid = uidForPackage(pkg)?.takeIf { it > 0 }

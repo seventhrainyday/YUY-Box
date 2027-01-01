@@ -123,8 +123,23 @@ object XrayConfigGenerator : EngineConfigGenerator {
         else -> raw.trim().lowercase()
     }
 
-    override fun generate(request: ConfigRequest): EngineConfigResult {
-        val issues = EngineCapabilities.validate(request, KernelEngine.XRAY)
+    override fun generate(request: ConfigRequest): EngineConfigResult = generate(request, emptySet())
+
+    /** RootConfigCompiler installs every supplied listener before this configuration is launched. */
+    internal fun generateRoot(request: ConfigRequest, inboundTags: Set<String>): EngineConfigResult =
+        generate(request, inboundTags)
+
+    private fun generate(request: ConfigRequest, rootInboundTags: Set<String>): EngineConfigResult {
+        val validationRequest = request.copy(rules = request.rules.map { rule ->
+            if (rule.type != RuleType.INBOUND || rootInboundTags.isEmpty()) rule else rule.copy(
+                value = RuleValues.split(rule.type, rule.value).joinToString(",") {
+                    if (it in rootInboundTags) "tun-in" else it
+                },
+            )
+        })
+        val issues = EngineCapabilities.validate(validationRequest, KernelEngine.XRAY).filterNot {
+            rootInboundTags.isNotEmpty() && it.code == EngineCapabilities.errorCode("NO_INBOUND")
+        }
         val errors = EngineCapabilities.errorsOf(issues).toMutableList()
         val warnings = EngineCapabilities.warningsOf(issues).toMutableList()
 
@@ -1216,13 +1231,13 @@ object XrayConfigGenerator : EngineConfigGenerator {
                         { put("port", values.joinToString(",") { it.replace(':', '-').filterNot(Char::isWhitespace) }) }
                     }
                     RuleType.PROTOCOL -> {
-                        if ((!settings.sniffEnabled && !fakeIpActive) || (!hasTunInbound && !hasMixedInbound)) {
+                        if ((!settings.sniffEnabled && !fakeIpActive) || (!hasTunInbound && !hasMixedInbound && rootInboundTags.isEmpty())) {
                             warn("XRAY_RULE_NEVER_MATCH", "$path.value", "没有启用嗅探的 Xray 入站，PROTOCOL 规则无法命中")
                         }
                         ({ putJsonArray("protocol") { values.forEach { add(JsonPrimitive(it.lowercase())) } } })
                     }
                     RuleType.INBOUND -> {
-                        val bad = values.filter { it !in XRAY_INBOUND_TAGS }
+                        val bad = values.filter { it !in XRAY_INBOUND_TAGS && it !in rootInboundTags }
                         if (bad.isNotEmpty()) {
                             err(
                                 "ERROR_INVALID_RULE", "$path.value",

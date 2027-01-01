@@ -7,7 +7,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RootConfigCompilerTest {
-    private val settings = AppSettings(ipv6Mode = Ipv6Mode.DISABLED, bypassLan = false, bypassCn = false)
+    private val settings = AppSettings(serviceMode = ServiceMode.ROOT_TPROXY, ipv6Mode = Ipv6Mode.DISABLED, bypassLan = false, bypassCn = false)
         .let { it.copy(dns = it.dns.copy(fakeIp = false)) }
     private fun success(result: ConfigResult): ConfigResult.Success {
         assertTrue((result as? ConfigResult.Failure)?.errors?.joinToString { it.code + " at " + it.path },
@@ -27,9 +27,13 @@ class RootConfigCompilerTest {
         }
         val json = AppJson.parseToJsonElement(result.json).jsonObject
         val inbounds = json.getValue("inbounds").jsonArray
-        assertEquals(3, inbounds.size)
-        assertTrue(inbounds.all { it.jsonObject.getValue("type").jsonPrimitive.content == "tproxy" })
+        assertEquals(4, inbounds.size)
+        assertTrue(inbounds.filter { it.jsonObject.getValue("tag").jsonPrimitive.content != RootPolicy.DNS_TAG }
+            .all { it.jsonObject.getValue("type").jsonPrimitive.content == "tproxy" })
         assertTrue(inbounds.all { it.jsonObject.getValue("listen").jsonPrimitive.content == "127.0.0.1" })
+        val dns = inbounds.single { it.jsonObject.getValue("tag").jsonPrimitive.content == RootPolicy.DNS_TAG }.jsonObject
+        assertEquals("direct", dns.getValue("type").jsonPrimitive.content)
+        assertEquals(RootPolicy.DNS_PORT, dns.getValue("listen_port").jsonPrimitive.int)
         val route = json.getValue("route").jsonObject
         assertFalse(route.containsKey("find_process"))
         val compiled = route.getValue("rules").jsonArray.map { it.jsonObject }

@@ -133,6 +133,17 @@ object EngineCapabilities {
             )
         } else null
 
+    /** Root listeners and routing must be installed together by the privileged compiler. */
+    internal fun rootCompilerRequiredError(settings: AppSettings): ConfigMessage? =
+        if (settings.serviceMode.isRoot) {
+            ConfigMessage(
+                errorCode("ROOT_COMPILER_REQUIRED"),
+                "settings.serviceMode",
+                "root 运行模式必须通过 root 配置编译器生成，普通配置入口无法安装截流入站",
+                "使用 root 启动入口，或切换到 VPN / 仅代理模式",
+            )
+        } else null
+
     /** 全部矩阵项（供文档/UI 展示）。 */
     val entries: List<CapabilityEntry> get() = EngineMatrix.entries
 

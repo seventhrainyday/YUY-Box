@@ -53,7 +53,7 @@ import java.io.File
 object ConfigGenerator {
     fun generate(request: ConfigRequest): ConfigResult = Generator(request).build()
 
-    /** RootConfigCompiler supplies these exact tags and installs their TPROXY listeners. */
+    /** RootConfigCompiler supplies these exact tags and installs the matching root listeners. */
     internal fun generateRoot(request: ConfigRequest, inboundTags: Set<String>): ConfigResult =
         Generator(request, inboundTags).build()
 
@@ -326,6 +326,9 @@ private class Generator(
     private fun safeName(name: String): String = name.take(40).replace('\n', ' ')
 
     private fun validateSettings() {
+        EngineCapabilities.rootCompilerRequiredError(settings)?.let {
+            addError(it.code.removePrefix(EngineCapabilities.ERROR_CODE_PREFIX), it.path, it.message, it.hint)
+        }
         if (settings.tunMtu !in 1280..65535) {
             addError("INVALID_MTU", "settings.tunMtu", "MTU 必须在 1280 到 65535 之间（当前 ${settings.tunMtu}）", "在 TUN 设置里改回常用值 9000 或 1500")
         }

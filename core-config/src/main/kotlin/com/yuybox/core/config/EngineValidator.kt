@@ -977,6 +977,7 @@ internal class EngineValidator(
      * 三核（sing-box/Mihomo/Xray）统一 WARN「lanShare 开启但本地入站未启用，无本地监听」，不阻断生成。
      */
     private fun validateLanShare() {
+        EngineCapabilities.rootCompilerRequiredError(settings)?.let { add(it) }
         EngineCapabilities.lanShareNoInboundWarning(settings)?.let { add(it) }
         EngineCapabilities.unauthenticatedMixedWarning(settings)?.let { add(it) }
         EngineCapabilities.missingProxyOnlyInboundError(settings)?.let { add(it) }
