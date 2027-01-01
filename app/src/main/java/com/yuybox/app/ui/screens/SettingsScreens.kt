@@ -358,6 +358,7 @@ private fun SettingsEditor(ui: UiState, viewModel: MainViewModel, page: Settings
                     when (ui.settings.serviceMode) {
                         ServiceMode.VPN -> tr("通过 Android VpnService 建立 TUN 虚拟网卡，应用流量进入所选内核。需要授予 VPN 权限。", "Uses Android VpnService to create a TUN interface; requires VPN permission.")
                         ServiceMode.PROXY_ONLY -> tr("不建立 VPN，只在本机提供 SOCKS/HTTP 混合入站（默认 127.0.0.1:${ui.settings.localSocksPort}）；应用需手动设置代理。", "No VPN tunnel; serves a local SOCKS/HTTP inbound only.")
+                        else -> tr("通过 root 截流服务接管应用流量；启动前检查所选内核和系统能力。", "Uses root capture; checks the selected core and system capabilities before starting.")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

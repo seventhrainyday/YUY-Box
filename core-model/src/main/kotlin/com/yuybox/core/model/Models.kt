@@ -312,7 +312,11 @@ enum class LogLevel(val wire: String) {
 }
 
 @Serializable
-enum class ServiceMode { VPN, PROXY_ONLY }
+enum class ServiceMode {
+    VPN, PROXY_ONLY, ROOT_TPROXY, ROOT_TUN, ROOT_EBPF, ROOT_TUN2SOCKS, ROOT_BPF2SOCKS, ROOT_REDIRECT;
+
+    val isRoot: Boolean get() = this != VPN && this != PROXY_ONLY
+}
 
 /** 路由模式。GLOBAL / DIRECT 下自定义规则不生效，界面必须明确提示。 */
 @Serializable

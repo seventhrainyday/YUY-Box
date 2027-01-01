@@ -4,8 +4,27 @@ set -eu
 WORK=$1
 ACTION=$2
 . "$WORK/plan.sh"
+MODE=${MODE:-ROOT_TPROXY}
+ENGINE=${ENGINE:-SING_BOX}
+CONFIG_FILE=${CONFIG_FILE:-$WORK/config.json}
+# A probe of a new selection must not overwrite the running session's cleanup plan.
+if [ "$ACTION" = probe ]; then MODE=${3:-$MODE}; ENGINE=${4:-$ENGINE}; fi
 export PATH=/system/bin:/system/xbin:/vendor/bin:/data/adb/ksu/bin:/data/adb/magisk:$PATH
 fail() { echo "$1"; exit 1; }
+case "$ENGINE" in SING_BOX|MIHOMO|XRAY) ;; *) fail ROOT_ENGINE_UNSUPPORTED;; esac
+case "$MODE" in
+    ROOT_TPROXY) CAPTURE=tproxy;;
+    ROOT_REDIRECT) CAPTURE=redirect;;
+    ROOT_TUN|ROOT_TUN2SOCKS) CAPTURE=tun;;
+    ROOT_EBPF|ROOT_BPF2SOCKS) CAPTURE=bpf;;
+    *) fail ROOT_METHOD_UNSUPPORTED;;
+esac
+USES_BRIDGE=0
+case "$MODE:$ENGINE" in ROOT_TUN2SOCKS:*|ROOT_BPF2SOCKS:*|ROOT_TUN:XRAY) USES_BRIDGE=1;; esac
+CHANNEL_COUNT=0
+for channel_uid in $CHANNEL_UIDS; do CHANNEL_COUNT=$((CHANNEL_COUNT + 1)); done
+[ "$CHANNEL_COUNT" -le 128 ] || fail ROOT_TOO_MANY_UIDS
+GATE_SEQUENCE=0
 ipt() { "$FAMILY" -w 5 "$@"; }
 exists() { ipt -t "$1" -nL "$2" >/dev/null 2>&1; }
 newchain() { exists "$1" "$2" || ipt -t "$1" -N "$2"; }
@@ -85,6 +104,7 @@ removegates() {
     for oldgate in $gates; do unlink filter YB_R_GUARD "$oldgate"; removechain filter "$oldgate"; done
 }
 gate() {
+    GATE_SEQUENCE=$((GATE_SEQUENCE + 1))
     for FAMILY in iptables ip6tables; do
         # This independent chain is never rebuilt while attached. Insert before any old policy.
         newchain filter YB_R_HOLD
@@ -99,7 +119,7 @@ gate() {
         fi
         # Hold the previous scope while rebuilding; then protect the new scope as a union.
         if exists filter YB_R_SCOPE; then link filter YB_R_SCOPE YB_R_HOLD; fi
-        nextchain=YB_R_NEXT_$$
+        nextchain=YB_R_NEXT_$$_$GATE_SEQUENCE
         exists filter "$nextchain" && fail ROOT_RULE_CONFLICT
         ipt -t filter -N "$nextchain"
         scope filter "$nextchain" YB_R_HOLD
