@@ -79,7 +79,23 @@ alive() {
     case "$savedpid:$savedstart" in *[!0-9:]*|:*) return 1;; esac
     [ "$(starttime "$savedpid" 2>/dev/null)" = "$savedstart" ]
 }
+processgone() {
+    [ -d "/proc/$savedpid" ] || return 0
+    # A denied/failed proc read is not proof that a privileged backend exited.
+    statline=$(cat "/proc/$savedpid/stat") || return 1
+    statline="${statline##*) }"
+    set -- $statline
+    [ "$#" -ge 20 ] || return 1
+    processstate=$1
+    shift 19
+    [ "$processstate" = Z ] || [ "$1" != "$savedstart" ]
+}
 killone() {
+    if [ -f "$WORK/$1.pid" ]; then
+        read -r savedpid savedstart < "$WORK/$1.pid" || return 1
+        case "$savedpid:$savedstart" in *[!0-9:]*|:*|*:) return 1;; esac
+        [ "$savedpid" -gt 1 ] && [ "$savedstart" -gt 0 ] || return 1
+    fi
     if alive "$1"; then
         kill "$savedpid" || return 1
         n=0
@@ -90,6 +106,7 @@ killone() {
             sleep 0.1
         done
     fi
+    if [ -f "$WORK/$1.pid" ]; then processgone || return 1; fi
     rm -f "$WORK/$1.pid"
 }
 # Same UID scope for IPv4, IPv6, gate and capture. No unknown identity falls through to direct.

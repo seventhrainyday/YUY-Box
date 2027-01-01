@@ -22,6 +22,10 @@ def done(code=0, output=''):
  p.write_text(json.dumps(s)); print(output, end=''); sys.exit(code)
 if os.environ.get('YUY_ROOT_FAIL') and os.environ['YUY_ROOT_FAIL'] in ' '.join([tool]+a): done(91)
 if tool=='id': done(output='0\n')
+if tool=='cat':
+ import subprocess
+ result=subprocess.run(['/bin/cat',*a],capture_output=True,text=True)
+ done(result.returncode,result.stdout)
 if tool=='root-core':
  s['native_asset_dir']=os.environ.get('XRAY_LOCATION_ASSET')
  done(71)  # Refuse the fixture config before a supervisor can be spawned.
@@ -87,7 +91,7 @@ class RootFirewallTest(unittest.TestCase):
         (self.work / 'control.sh').write_bytes(CONTROL_SCRIPT)
         self.state = self.base / 'state.json'
         self.state.write_text(json.dumps({'chains': {}, 'rules': [], 'route': False, 'calls': []}))
-        for tool in ('iptables', 'ip6tables', 'ip', 'id', 'root-bpf', 'root-core'):
+        for tool in ('iptables', 'ip6tables', 'ip', 'id', 'cat', 'root-bpf', 'root-core'):
             path = self.bin / tool; path.write_text(ADAPTER.replace('#!/usr/bin/env python3', '#!' + sys.executable, 1)); path.chmod(0o700)
         (self.work / 'plan.sh').write_text("APP_UID=10999\nSCOPE=allow\nSCOPE_UIDS='10123'\nCHANNEL_UIDS='10123'\nPORTS='12380 12381'\nCORE=/bin/false\nOWNER_PID=1\nOWNER_START=1\n")
 
@@ -442,6 +446,25 @@ class RootFirewallTest(unittest.TestCase):
         self.assertEqual(0,result.returncode,result.stdout+result.stderr)
         for name in ('core','bridge','supervisor'):
             self.assertFalse((self.work/(name+'.pid')).exists())
+
+    def test_failed_process_identity_read_cannot_confirm_cleanup(self):
+        process=subprocess.Popen(['sleep','60'])
+        def reap():
+            if process.poll() is None: process.kill()
+            process.wait(timeout=3)
+        self.addCleanup(reap)
+        identity=Path(f'/proc/{process.pid}/stat').read_text().rsplit(') ',1)[1].split()[19]
+        (self.work/'core.pid').write_text(f'{process.pid} {identity}\n')
+        result=self.run_control('stop',f'cat /proc/{process.pid}/stat')
+        self.assertNotEqual(0,result.returncode)
+        self.assertNotIn('ROOT_CLEANUP_CONFIRMED',result.stdout)
+        self.assertTrue((self.work/'core.pid').exists())
+        self.assertIsNone(process.poll())
+        self.assert_protected(self.snapshot())
+        result=self.run_control('stop')
+        self.assertEqual(0,result.returncode,result.stdout+result.stderr)
+        process.wait(timeout=3)
+        self.assertFalse((self.work/'core.pid').exists())
 
     def test_native_parsers_use_the_exact_selected_core_and_session_asset_directory(self):
         self.selection('ROOT_TPROXY')
